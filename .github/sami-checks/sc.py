@@ -16,6 +16,8 @@
   sc.py clippy-baseline LOG CRATE DIR METADATA   one crate's findings as clippy-baseline.txt lines (to regenerate it);
                                            a crate not linted whole keeps its baseline lines
   sc.py platforms PC OUT                   one result per platform from platform-checks' pc-report under PC
+  sc.py base-report DIR                    the report of a run of the merge base with E9 (SC_E9_REF), which a ts row's
+                                           failure of the base's own reads KNOWN by (base_report)
   sc.py summary RESULTS BUILD [KNOWN]      the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
                                            passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read
@@ -23,6 +25,8 @@
                                            file and SUMMARY read UNKNOWN, and the new exit line on stdout
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
   sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed is read or named (JSON)
+  sc.py skip-lines-list NOT_MARKERS        reads NOT_MARKERS alone, the gate input every run needs, and says how many
+                                           entries it holds; a list it cannot read stops it by name, as skip-lines does
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
   sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
                                            SCOPE whole-unit (the default) or own-process (nextest)
@@ -99,6 +103,16 @@ finding, the Rust rows too: their jobs' scripts write each `::error` they print 
 a cut is named at that cut even where the row read FAIL at the cut before for other findings. A
 step whose findings file is missing or was cut short reads UNKNOWN, named under "Not compared"; a
 step whose job did not run reads NOT RUN, which is no gap.
+
+The tested commit's lists: every list a check judges the tested commit by (known-failures.txt,
+partial-skips.txt, skip-forms-not-markers.txt and clippy-baseline.txt here, .github/sami's
+rust-test-cargo-workspaces.txt) is the tested commit's own, at its path under the tree under test
+(SC_TREE, the job's tree/ checkout; tree_list), never the dispatch branch's beside this script
+(tool/): a run dispatched on one branch against another commit reads the entries that commit
+carries. Each is read only as the regular file the commit holds (list_file): a link at the list, or
+at a directory between it and its .github, stops sc.py, since it would read a file the commit does
+not hold. The scripts and the code stay the dispatch branch's. pi-shell-seconds.txt stays there too;
+its header says why.
 """
 
 import fnmatch
@@ -571,7 +585,41 @@ def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=
     }
 
 
-PARTIAL_SKIPS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "partial-skips.txt")
+def tree_list(rel):
+    """The tested commit's list rel (a path under the tree, as .github/sami-checks/known-failures.txt)
+    in the tree under test: SC_TREE (the workflow sets it to the job's tree/ checkout), else ./tree."""
+    return os.path.join(os.environ.get("SC_TREE") or "tree", rel)
+
+
+def list_file(path):
+    """path, a list of the tested commit, when no link is on its way: at the list itself, or at a
+    directory between it and its .github (the list alone when no .github holds it). A link there
+    would read a file the commit does not hold, so it stops sc.py, naming the link. A path with
+    nothing there is returned as it is: tested_list_lines says what a missing list means."""
+    parts = os.path.normpath(path).split(os.sep)
+    top = max((i for i, p in enumerate(parts) if p == ".github"), default=len(parts) - 1)
+    for i in range(len(parts) - 1, top - 1, -1):
+        at = os.sep.join(parts[:i + 1]) or os.sep
+        if os.path.islink(at):
+            sys.exit(f"::error::{at} is a link, so {path} is not the file the tested commit holds: "
+                     "a list of the tested commit is read only as the regular file at its path")
+    return path
+
+
+def tested_list_lines(path, what):
+    """The lines of the list `what` of the tested commit at path, read only as the regular file the
+    commit holds (list_file). A list that is not there stops sc.py, naming it: a check that read an
+    empty list where the commit holds no list judged the commit by nothing, and a run that said
+    nothing about the list it could not read leaves no one to fix it."""
+    path = list_file(path)
+    try:
+        return open(path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError as e:
+        sys.exit(f"::error::no {what} at {path} ({e.strerror}), so the tested commit was judged by no such list")
+
+
+# The partial-skip list, under the tree (tree_list): the row jobs read the tested commit's.
+PARTIAL_SKIPS = ".github/sami-checks/partial-skips.txt"
 
 
 def literal_pattern(lit):
@@ -581,23 +629,27 @@ def literal_pattern(lit):
         re.escape(p[0]) if p in ("{{", "}}") else ".*" if p.startswith("{") else re.escape(p) for p in parts))
 
 
-def read_partial_skips(path=PARTIAL_SKIPS):
-    """partial-skips.txt: [test, format literal, witness regex, reason] per entry. An entry that holds
-    ABSENT_MARK is refused: only an `absent: ` entry of known-failures.txt reads an absence."""
+def read_partial_skips(path=None):
+    """partial-skips.txt (the tested commit's when path is None): [test, format literal, witness
+    regex, reason] per entry. A list that is not there, or one reached through a link, stops sc.py
+    by name (tested_list_lines): without it a test that skipped a part reads as one that skipped
+    whole, and nothing would name the list the reading needed.
+    An entry that holds ABSENT_MARK is refused: only an `absent: ` entry of known-failures.txt
+    reads an absence."""
     out = []
-    if path and os.path.exists(path):
-        for line in open(path, encoding="utf-8"):
-            if line.strip() and not line.startswith("#"):
-                f = line.rstrip("\n").split("\t")
-                if len(f) != 4:
-                    sys.exit(f"{path}: not four tab-separated fields: {line!r}")
-                if ABSENT_MARK in line:
-                    sys.exit(f"{path}: a partial-skip entry never reads an absence line (`{ABSENT_MARK}`): {line!r}")
-                out.append(f)
+    path = tree_list(PARTIAL_SKIPS) if path is None else path
+    for line in tested_list_lines(path, "partial-skip list"):
+        if line.strip() and not line.startswith("#"):
+            f = line.split("\t")
+            if len(f) != 4:
+                sys.exit(f"{path}: not four tab-separated fields: {line!r}")
+            if ABSENT_MARK in line:
+                sys.exit(f"{path}: a partial-skip entry never reads an absence line (`{ABSENT_MARK}`): {line!r}")
+            out.append(f)
     return out
 
 
-def partial_rules(path=PARTIAL_SKIPS):
+def partial_rules(path=None):
     """test -> [(the literal's line pattern, the witness, the reason)]."""
     rules = {}
     for test, lit, witness, reason in read_partial_skips(path):
@@ -639,6 +691,58 @@ def skip_verdict(res):
 
 
 EVENT_START = re.compile(r'\{\s*"type"\s*:')
+# A line of a report that starts a JSON object, whether or not it reaches the `type` key.
+OBJECT_START = re.compile(r'\s*\{\s*"')
+# What is left of an event a pipe split: libtest writes each event with one write_all, and a write
+# longer than a page first merges `len % 4096` bytes into the pipe's last page, so a child sharing
+# the pipe can write between those bytes and the rest. The tail then starts at the `type` key
+# (`.github/sami/libtest-bound.py` runs the binary and its children on one pipe).
+SPLIT_TAIL = re.compile(r'\s*"type"\s*:\s*"(?:test|suite)"')
+# The result libtest-bound.py recovered from libtest's --logfile because the event on stdout was
+# cut: the `stdout` of the event it writes is that note, never the test's own output.
+LOGFILE_RECOVERED = "its event on stdout was cut"
+# A JUnit report of a retry, as the runners write it beside the retry's log: `<stem>.retryN.xml`
+# (nextest keeps the output of passing tests, so a skip print of a retry is in there).
+RETRY_XML = re.compile(r"\.retry\d+\.xml$")
+# A line that ends inside an unfinished `type` key, wherever the object starts on it: `{"ty`,
+# `{ "type` and `{"type"` (libtest writes `{ "type": ...`, and a child's write can come first).
+KEY_CUT = re.compile(r'\{\s*"(?:t(?:y(?:p(?:e"?)?)?)?)?$')
+
+
+def whole_json(line):
+    """The JSON value the line holds whole, or None: the line, read past a byte-order mark and its
+    ending, parses as one value with nothing before or after it."""
+    s = line.lstrip("\ufeff").strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except ValueError:
+        return None
+
+
+def cut_short(line):
+    """A line that offers this run's report JSON and does not parse whole as one value: a write
+    that stopped mid-line (wherever it stopped, the `type` key included), a second object written
+    onto the end of a complete one, and an object with a program's text in front of it or behind
+    it. Such a line came from no writer this scan can read, and what it holds is unknown, so the
+    unit reads UNKNOWN by file and line rather than passing on what was read around it.
+    What is left of an event a pipe split is named by its own start (SPLIT_TAIL), because the head
+    of such a split can be one or two bytes (`{` or `{ ` with a child's text behind it) that no
+    rule here can tell from the program's own writing. That split happens in the middle of a live
+    stream, not only at a binary's end: the binary writes on and exits 0, and when the runner ends
+    the record itself the counts add up, so nothing else would report the event that was lost.
+    A line that offers no object at all is the program's own text, and a line that parses whole and
+    is no event is a test's own record (the ts runners write those by the thousand): neither is
+    named. A line cut before the first `"` of its object (`{` or `{ ` alone) is NOT named: a lone
+    brace is ordinary text in a stream that carries a program's own writes, and its event's tail is
+    named on the line below instead."""
+    s = line.lstrip("\ufeff").rstrip("\r\n")
+    if SPLIT_TAIL.match(s):
+        return True
+    if not (OBJECT_START.match(s) or EVENT_START.search(s) or KEY_CUT.search(s)):
+        return False
+    return whole_json(s) is None
 
 
 def runtime(row):
@@ -720,20 +824,31 @@ def open_unlinked_dir(path):
 
 
 def libtest_event(line):
-    """The libtest JSON event on a line, or None. A child process that writes to the binary's stdout
-    can leave a line unfinished, so an event can start after its text (`test x ... { "type": ...`,
-    run 45287678343) or have text after it."""
-    m = EVENT_START.search(line)
-    if not m:
+    """The libtest event a line is, or None. An event is a whole line of the report format and
+    nothing else: one complete JSON object whose `type` is `test` or `suite`, whose `event` is
+    text, and which names its test where it is a test's. JSON a test printed inside its own output,
+    an object a child wrote in front of an event or behind it, and a line that holds two objects
+    are no events, whatever they contain: the runner's writer emits one event to the line, so a
+    line of another shape is output, and a line that mixes the two is named (cut_short) rather than
+    read. Reading JSON nested in a test's own output let a child's record of a replayed result
+    stand for the run's own: a failed retry read as a pass."""
+    ev = whole_json(line)
+    if not isinstance(ev, dict) or not isinstance(ev.get("event"), str):
         return None
-    try:
-        ev, _ = json.JSONDecoder().raw_decode(line, m.start())
-    except ValueError:
-        return None
-    return ev if isinstance(ev, dict) else None
+    if ev.get("type") == "suite" or (ev.get("type") == "test" and isinstance(ev.get("name"), str)):
+        return ev
+    return None
 
 
-def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS, absent_dir=None):
+def line_events(lines):
+    """The libtest event of each line of a log that is one, in the order they were written."""
+    for line in lines:
+        ev = libtest_event(line)
+        if ev is not None:
+            yield ev
+
+
+def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None, absent_dir=None):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
     `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later.
@@ -751,13 +866,21 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
         if absent_dir is not None or runtime(row) == "gvisor":
             res["absent_unread"] = "its log cannot be read, so no absence record ties to a test"
         return res
-    for line in lines:
-        ev = libtest_event(line)
-        if ev is None:
-            continue
+    after_end = []
+    for ev in line_events(lines):
         if ev.get("type") == "suite" and ev.get("event") in ("ok", "failed"):
+            # The suite's own end closes this run's record. A second end, or a test event after
+            # it, was written by something this run did not write with: a child replaying a
+            # record of its own, or another run's log concatenated with this one. The whole-line
+            # rule says what an event looks like; this says when the run was still writing them.
+            if suite_end is not None:
+                after_end.append("a second suite end")
+                continue
             suite_end = ev
         elif ev.get("type") == "test":
+            if suite_end is not None:
+                after_end.append(ev.get("name", "?"))
+                continue
             name = ev.get("name", "?")
             e = ev.get("event")
             if e == "started":
@@ -830,6 +953,16 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
         return r("UNKNOWN", note)
     if suite_end is None:
         return r("UNKNOWN", "no suite result read (was it run with --format json?)")
+    if after_end:
+        return r("UNKNOWN", f"{len(after_end)} event(s) after this unit's own end, which the run "
+                            "that wrote that end did not write: " + ", ".join(after_end[:10]))
+    not_run = suite_end.get("not_run", 0)
+    if isinstance(not_run, bool) or not isinstance(not_run, int) or not_run != 0:
+        # libtest-bound.py ends the record after a stall and counts the tests libtest never
+        # reported. They ran no verdict of their own, so the unit passed nothing for them and is
+        # never PASS or KNOWN on this run, whatever its failures are.
+        return r("UNKNOWN", f"the runner's record says not_run={not_run!r}: that many test(s) of this unit "
+                            "never ran, so the unit was not tested whole")
     if (suite_end.get("passed"), suite_end.get("failed")) != (passed, failed):
         return r("UNKNOWN", f"the suite says passed={suite_end.get('passed')} failed={suite_end.get('failed')}, "
                             f"the events {passed} and {failed}")
@@ -930,7 +1063,7 @@ def junit_merge(out, paths):
     return sum(1 for _ in merged.iter("testcase"))
 
 
-def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=PARTIAL_SKIPS, absent_dir=None):
+def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=None, absent_dir=None):
     """The absence records of ABSENT_DIR (absent_records) are read beside the report, and
     `printed_absent` names each case whose output held an absence line instead of recording one."""
     try:
@@ -1042,7 +1175,7 @@ def parse_plain(exit_code, secs, row, unit, log):
 # release already has) without linting the release a second time: the findings the release has
 # are checked in, one line per (crate, file, lint code, message) with a count. See the file's
 # header for how to regenerate it.
-CLIPPY_BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clippy-baseline.txt")
+CLIPPY_BASELINE = ".github/sami-checks/clippy-baseline.txt"
 
 
 def read_lines(path):
@@ -1140,13 +1273,13 @@ def clippy_dropped(path, manifest, crate_dir, own):
     return out
 
 
-def read_clippy_baseline(path):
-    """{(crate, file, code, message): count} from the baseline file: `crate<TAB>file<TAB>code<TAB>
-    count<TAB>message` a line, `#` comments. A missing or malformed file stops sc.py: the crate then
-    has no result, and reads UNKNOWN."""
-    lines = read_lines(path)
-    if lines is None:
-        sys.exit(f"no clippy baseline at {path}")
+def read_clippy_baseline(path=None):
+    """{(crate, file, code, message): count} from the baseline file (the tested commit's when path is
+    None, tree_list): `crate<TAB>file<TAB>code<TAB>count<TAB>message` a line, `#` comments. A
+    missing or malformed file, or one reached through a link, stops sc.py: the crate then has no
+    result, and reads UNKNOWN."""
+    path = tree_list(CLIPPY_BASELINE) if path is None else path
+    lines = tested_list_lines(path, "clippy baseline")
     base = {}
     for n, line in enumerate(lines, 1):
         if not line.strip() or line.startswith("#"):
@@ -1159,7 +1292,7 @@ def read_clippy_baseline(path):
     return base
 
 
-def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=CLIPPY_BASELINE):
+def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=None):
     """The baseline lines of one crate's findings in its log (the regeneration step's input). A
     compile error with no code is never a baseline line; it and any line that did not parse are
     named in a comment line instead, so a regenerated baseline cannot take them in unseen. A crate
@@ -1305,7 +1438,7 @@ def clippy_not_linted(log, crate, metadata):
     return out, len(dict.fromkeys(units + failed)) - len(out)
 
 
-def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, metadata, baseline_path=CLIPPY_BASELINE):
+def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, metadata, baseline_path=None):
     """One crate's clippy result, by the cut's rule against the baseline. Its findings are those in
     files under its own directory (a dependency's are not this crate's). FAIL: a finding whose key
     the baseline lacks, a key with more places than the baseline counts, or a compile error with no
@@ -1571,12 +1704,9 @@ def expected_units(build_dir):
     for u in DOCS_UNITS:
         exp.append(("docs", u, "runner"))
     exp.append(("changelog", "changelogs", "runner"))
-    ws = rustfmt_workspaces()
-    if ws is None:
-        notes["rustfmt"] = f"no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST}, so no workspace can be checked"
-    else:
-        for m in ws:
-            exp.append(("rustfmt", m, "runner"))
+    # rustfmt_workspaces stops the plan, naming the list, when the tested commit has none.
+    for m in rustfmt_workspaces():
+        exp.append(("rustfmt", m, "runner"))
     exp.append(("membench", MEMBENCH_UNIT, "runner"))
     for u in BUILTINS_LINT_UNITS:
         exp.append(("builtins-lint", u, "runner"))
@@ -1608,33 +1738,37 @@ ABSENT_RELEASE = re.compile(r"\brelease-\d{8}\.\d+\b")
 
 def known_rows(path):
     """known-failures.txt's entries as lists of fields: five, or six for a `skips: ` or `absent: `
-    entry. An `absent: ` entry is refused unless its row is a gVisor row, its reason cites a source
-    file and line and a release, its line holds ABSENT_LINE, and its unit is not `*`."""
+    entry. A list that is not there, or one reached through a link, stops sc.py by name
+    (tested_list_lines): without it every known failure would read NEW and every `flaky: ` retry
+    would be skipped. No path at all (None) names no list, and has no entry. An `absent: ` entry is
+    refused unless its row is a gVisor row, its reason cites a source file and line and a release,
+    its line holds ABSENT_LINE, and its unit is not `*`."""
     rows = []
-    if path and os.path.exists(path):
-        for line in open(path, encoding="utf-8"):
-            if not line.strip() or line.startswith("#"):
-                continue
-            f = line.rstrip("\n").split("\t")
-            if len(f) != (6 if len(f) > 4 and f[4].startswith(("skips: ", "absent: ")) else 5):
-                sys.exit(f"known-failures.txt: not five tab-separated fields (six for `skips: ` and `absent: `): {line!r}")
-            if f[2] == "*" and f[0] not in ANY_UNIT_ROWS:
-                sys.exit(f"known-failures.txt: unit `*` only on the rows {', '.join(ANY_UNIT_ROWS)}: {line!r}")
-            if f[4].startswith("absent: "):
-                if runtime(f[0]) != "gvisor":
-                    sys.exit(f"known-failures.txt: an `absent: ` entry names a gVisor row (gv-*), never a host row: {line!r}")
-                if not (ABSENT_SOURCE.search(f[4]) and ABSENT_RELEASE.search(f[4])):
-                    sys.exit("known-failures.txt: an `absent: ` reason cites the runtime's source for the absence, a file "
-                             f"and line at a release (`<path>.go:<line> at release-<date>.<n>`): {line!r}")
-                if ABSENT_LINE not in f[5]:
-                    sys.exit(f"known-failures.txt: an `absent: ` entry's line is the probe's whole line, which holds "
-                             f"{ABSENT_LINE!r}: {line!r}")
-                if f[2] == "*":
-                    sys.exit(f"known-failures.txt: an `absent: ` entry names its unit, never `*`: {line!r}")
-            elif f[4].startswith("skips: ") and ABSENT_MARK in f[5]:
-                sys.exit(f"known-failures.txt: a `skips: ` entry never reads an absence line ({ABSENT_MARK!r}); only an "
-                         f"`absent: ` entry does: {line!r}")
-            rows.append(f)
+    if path is None:
+        return rows
+    for line in tested_list_lines(path, "known-failure list"):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.split("\t")
+        if len(f) != (6 if len(f) > 4 and f[4].startswith(("skips: ", "absent: ")) else 5):
+            sys.exit(f"known-failures.txt: not five tab-separated fields (six for `skips: ` and `absent: `): {line!r}")
+        if f[2] == "*" and f[0] not in ANY_UNIT_ROWS:
+            sys.exit(f"known-failures.txt: unit `*` only on the rows {', '.join(ANY_UNIT_ROWS)}: {line!r}")
+        if f[4].startswith("absent: "):
+            if runtime(f[0]) != "gvisor":
+                sys.exit(f"known-failures.txt: an `absent: ` entry names a gVisor row (gv-*), never a host row: {line!r}")
+            if not (ABSENT_SOURCE.search(f[4]) and ABSENT_RELEASE.search(f[4])):
+                sys.exit("known-failures.txt: an `absent: ` reason cites the runtime's source for the absence, a file "
+                         f"and line at a release (`<path>.go:<line> at release-<date>.<n>`): {line!r}")
+            if ABSENT_LINE not in f[5]:
+                sys.exit(f"known-failures.txt: an `absent: ` entry's line is the probe's whole line, which holds "
+                         f"{ABSENT_LINE!r}: {line!r}")
+            if f[2] == "*":
+                sys.exit(f"known-failures.txt: an `absent: ` entry names its unit, never `*`: {line!r}")
+        elif f[4].startswith("skips: ") and ABSENT_MARK in f[5]:
+            sys.exit(f"known-failures.txt: a `skips: ` entry never reads an absence line ({ABSENT_MARK!r}); only an "
+                     f"`absent: ` entry does: {line!r}")
+        rows.append(f)
     return rows
 
 
@@ -1797,25 +1931,28 @@ def printed(text, off):
 
 
 def read_not_markers(path):
-    """skip-forms-not-markers.txt: [path, start of the printed text with arguments as x, reason]."""
+    """skip-forms-not-markers.txt: [path, start of the printed text with arguments as x, reason]. A
+    list that is not there, or one reached through a link, stops sc.py by name (tested_list_lines):
+    without it every print the list sanctions would read as an unread skip."""
     out = []
-    for line in open(path, encoding="utf-8"):
+    for line in tested_list_lines(path, "skip-forms exception list"):
         if line.strip() and not line.startswith("#"):
-            f = line.rstrip("\n").split("\t")
+            f = line.split("\t")
             if len(f) != 3:
                 sys.exit(f"{path}: not three tab-separated fields: {line!r}")
             out.append(f)
     return out
 
 
-def skip_forms(tree, exceptions_path, partial_path=PARTIAL_SKIPS):
+def skip_forms(tree, exceptions_path, partial_path=None):
     """Every literal under <tree>/crates that says skip, not run, gave up or checked nothing must be
     read by SKIP_MARKER, with its arguments as each of ARG_SAMPLES, or be named in the exceptions file
     (`<path>\\t<start of the literal, arguments as x>\\t<reason>`) as not a skip marker. A literal of
-    the partial-skip list must still be printed somewhere. Returns (unread literals, exceptions and
-    partial-skip entries that match nothing, the number of .rs files read)."""
+    the partial-skip list (by default <tree>'s own, the scanned commit's) must still be printed
+    somewhere. Returns (unread literals, exceptions and partial-skip entries that match nothing, the
+    number of .rs files read)."""
     exc = [[e[0], e[1], False] for e in read_not_markers(exceptions_path)]
-    partial = [(e[0], e[1]) for e in read_partial_skips(partial_path)]
+    partial = [(e[0], e[1]) for e in read_partial_skips(os.path.join(tree, PARTIAL_SKIPS) if partial_path is None else partial_path)]
     partial_lits = {lit for _, lit in partial}
     printed_lits = set()
     unread, files_read = [], 0
@@ -1858,34 +1995,96 @@ def cmd_skip_forms(tree, exceptions_path):
     return result("skipforms", "tree", "runner", status, 0, 0, int(status == "PASS"), len(fails), failures=fails, note=note)
 
 
+def claims_log(report):
+    """Does REPORT, a JUnit report named for the log beside it, speak for that log's run? A report
+    the runner wrote holds the run's cases, and the log is then the program's own output. A report
+    with no case at all (a template, a report of a run that wrote nothing) says nothing about any
+    run, so the log is the only record there is and is read. A report this scan cannot read claims
+    the log, because the walk's own report branch already names it unreadable."""
+    if not os.path.exists(report):
+        return False
+    try:
+        return any(True for _ in junit_cases(report))
+    except (OSError, ET.ParseError):
+        return True
+
+
 def passing_outputs(results_dir, unreadable):
     """(report, test, output) of each test that passed in a results directory: the passing cases of
     each JUnit report (nextest, bun) and the `ok` events of each libtest log (the pi-shell set).
-    A report that does not parse is added to `unreadable`."""
+    Nothing read here is a list the tested commit is judged by, so nothing here stops sc.py: a
+    report that does not parse, one that cannot be read, a line of a libtest log that a write
+    stopped mid-line (cut_short), and an event whose `stdout` is present and is not a JSON string
+    (`null` included), are each named in `unreadable` (the file, and the line where one line is
+    what could not be read) and left out,
+    so the unit reads UNKNOWN by name rather than passing on what was read, or raising and taking
+    the other rows' verdicts with it."""
     for dp, dirs, files in os.walk(results_dir):
         dirs.sort()
         for f in sorted(files):
             p = os.path.join(dp, f)
-            if f.endswith(".junit.xml"):
+            rel = os.path.relpath(p, results_dir)
+            if f.endswith(".junit.xml") or RETRY_XML.search(f):
                 try:
                     cases = list(junit_cases(p))
                 except ET.ParseError:
-                    unreadable.append(os.path.relpath(p, results_dir))
+                    unreadable.append(rel)
+                    continue
+                except OSError as e:
+                    unreadable.append(f"{rel} ({e.strerror})")
                     continue
                 for name, kind, _, out, _ in cases:
                     if kind == "ok":
                         yield p, name, out
             elif f.endswith(".log"):
-                for line in open(p, encoding="utf-8", errors="replace"):
-                    ev = libtest_event(line)
-                    if ev and ev.get("type") == "test" and ev.get("event") == "ok":
-                        yield p, ev.get("name", "?"), ev.get("stdout") or ""
+                stem = f[:-len(".log")]
+                reports = [stem + ".junit.xml"] + ([stem + ".xml"] if RETRY_XML.search(stem + ".xml") else [])
+                if any(claims_log(os.path.join(dp, rep)) for rep in reports):
+                    # A runner that wrote a JUnit report beside its log (bun's shards, nextest, and
+                    # each of their retries) is read by that report; the log is the program's own
+                    # output, where a line of JSON is a test's `console.log`, not a record of this
+                    # run. A report holding no case of its own speaks for no run, so the log beside
+                    # it is still read (claims_log).
+                    continue
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        for n, line in enumerate(fh, 1):
+                            # A line that offers this run's report JSON and does not parse whole
+                            # (cut_short) is named, rather than the unit read without it. A line
+                            # that starts no object, and a whole JSON line that is no event (a ts
+                            # test's own records), are the program's own output: read by nobody.
+                            if cut_short(line):
+                                unreadable.append(f"{rel}:{n} (a report line that does not parse)")
+                                continue
+                            ev = libtest_event(line)
+                            if ev is not None:
+                                if ev.get("type") == "test" and ev.get("event") == "ok":
+                                    out = ev["stdout"] if "stdout" in ev else ""
+                                    if isinstance(out, str) and LOGFILE_RECOVERED in out:
+                                        # The runner recovered this result from libtest's --logfile
+                                        # because the event on stdout was cut: what the test
+                                        # printed, a skip line included, is not in the record.
+                                        unreadable.append(f"{rel}:{n} (the result comes from --logfile, "
+                                                          "so the test's own output was not read)")
+                                        continue
+                                    if not isinstance(out, str):
+                                        # `false`, `0`, `[]`, `{}` and `null` are output this scan
+                                        # cannot read, not output it read as empty; only `stdout`
+                                        # absent is a test that printed nothing.
+                                        unreadable.append(f"{rel}:{n} (`stdout` is {type(out).__name__}, not text)")
+                                        continue
+                                    yield p, ev.get("name", "?"), out
+                except OSError as e:
+                    unreadable.append(f"{rel} ({e.strerror})")
 
 
 def skip_lines(results_dir, exceptions_path):
     """The run-time half of skip-forms: each line a passing test printed that SKIP_WORD selects must be
     read by SKIP_MARKER or match an entry of the exceptions file (its text from the line's start,
-    each `x` any text). Returns ({unread line: [report and test, ...]}, tests read, unreadable reports)."""
+    each `x` any text). The exceptions file is the tested commit's list, so a read of it that fails
+    stops sc.py by name (read_not_markers); this run's own reports are not, so one of them that
+    cannot be read is named in the third value and leaves the unit UNKNOWN. Returns ({unread line:
+    [report and test, ...]}, tests read, reports that could not be read)."""
     pats = [re.compile(r"[ \t]*" + ".*?".join(re.escape(p) for p in e[1].split("x")))
             for e in read_not_markers(exceptions_path)]
     unread, tests, unreadable = {}, 0, []
@@ -1903,10 +2102,10 @@ def cmd_skip_lines(results_dir, exceptions_path):
              for line, w in sorted(unread.items())]
     if fails:
         status, note = "FAIL", ""
+    elif unreadable:
+        status, note = "UNKNOWN", f"{len(unreadable)} report(s) could not be read: " + ", ".join(unreadable[:5])
     elif not tests:
         status, note = "UNKNOWN", f"no passing test's output under {results_dir}: nothing was read"
-    elif unreadable:
-        status, note = "UNKNOWN", f"{len(unreadable)} JUnit report(s) do not parse: " + ", ".join(unreadable[:5])
     else:
         status, note = "PASS", f"every skip line of {tests} passing tests is read or named as not a marker"
     return result("skipforms", "runtime", "runner", status, 0, 0, int(status == "PASS"), len(fails), failures=fails, note=note)
@@ -1936,6 +2135,7 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", absent_di
     if scope not in ("whole-unit", "own-process"):
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
     outcome, ran = "fail", set()
+    after_end, not_run, recovered = [], 0, False
     if report.endswith(".xml"):
         try:
             for name, kind, _, out, _ in junit_cases(report):
@@ -1950,12 +2150,34 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", absent_di
             lines = open(report, encoding="utf-8", errors="replace").read().splitlines()
         except OSError:
             lines = []
-        for line in lines:
-            ev = libtest_event(line)
-            if ev and ev.get("type") == "test" and ev.get("event") in ("ok", "failed"):
-                ran.add(ev.get("name"))
-                if ev.get("name") == test:
-                    outcome = "fail" if ev["event"] == "failed" else passed_attempt(ev.get("stdout"))
+        ended = False
+        for ev in line_events(lines):
+            if ev.get("type") == "suite" and ev.get("event") in ("ok", "failed"):
+                if ended:
+                    after_end.append("a second suite end")
+                    continue
+                ended = True
+                n = ev.get("not_run", 0)
+                if isinstance(n, bool) or not isinstance(n, int) or n != 0:
+                    not_run = n
+                continue
+            if ev.get("type") != "test" or ev.get("event") not in ("ok", "failed"):
+                continue
+            if ended:
+                # The retry's own record ended before this event, so the retry did not write it
+                # (parse_libtest reads a first attempt the same way): it says nothing about a test.
+                after_end.append(ev.get("name", "?"))
+                continue
+            ran.add(ev.get("name"))
+            if ev.get("name") == test:
+                out = ev.get("stdout")
+                if isinstance(out, str) and LOGFILE_RECOVERED in out:
+                    # The runner recovered this result from libtest's --logfile, which holds the
+                    # verdict and no test output. The retry's own output for this test was never
+                    # read, so nothing here can show it passed, or passed after a skip marker.
+                    outcome, recovered = "fail", True
+                else:
+                    outcome = "fail" if ev["event"] == "failed" else passed_attempt(out)
     r = json.load(open(result_path, encoding="utf-8"))
     unit = {n for n, _ in r["tests"]} | set(r["failures"])
     of = len(unit)
@@ -1964,14 +2186,32 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", absent_di
         outcome = "partial"
     # The retry's own absence records: a test that recorded one in it left out what needs the
     # capability, so it is no pass; records that cannot be read leave the retry unread, so it is none either.
-    lines, why = absent_records(absent_dir, r["row"], ran)
-    record = {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
-    if why:
-        record["outcome"] = outcome = "fail"
-        record["absent_unread"] = why
+    lines, absent_why = absent_records(absent_dir, r["row"], ran)
+    entry = {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
+    if absent_why:
+        entry["outcome"] = outcome = "fail"
+        entry["absent_unread"] = absent_why
     elif test in (lines or {}) and outcome in ("pass", "partial"):
-        record["outcome"] = outcome = "skip"
-    r.setdefault("retries", {}).setdefault(test, []).append(record)
+        entry["outcome"] = outcome = "skip"
+    why = []
+    if not_run:
+        why.append(f"its record says not_run={not_run!r}: that many test(s) never ran")
+    if after_end:
+        why.append(f"{len(after_end)} event(s) after the retry's own end: " + ", ".join(after_end[:5]))
+    if recovered:
+        why.append("the result for this test comes from libtest's --logfile, so the retry's own "
+                   "output was not read")
+    if why:
+        entry["unread"] = "; ".join(why)
+    r.setdefault("retries", {}).setdefault(test, []).append(entry)
+    if not_run or after_end:
+        # A retry that reported tests it never ran, or whose log holds events the retry did not
+        # write, tested this unit no better than the attempt before it. The unit is UNKNOWN by
+        # that count, as a first attempt with the same record is, and no retry of it makes a
+        # failure known.
+        r["status"] = "UNKNOWN"
+        r["note"] = "; ".join(([r["note"]] if r.get("note") else [])
+                              + [f"retry of {test}: " + "; ".join(why)])
     json.dump(r, open(result_path, "w", encoding="utf-8"))
     return outcome
 
@@ -2065,6 +2305,47 @@ def compared_unit(row, unit):
     """The unit a failure is compared in: its own, or `*`, any unit of its row, in ANY_UNIT_ROWS (a
     coding-agent test moves to another shard when a file is added before it)."""
     return "*" if row in ANY_UNIT_ROWS else unit
+
+
+def read_base(path):
+    """The merge base's report for the BASE_COMPARED rows: PATH, the directory sc.py base-report
+    fills (that run's results.json; about.json naming the run, or why none could be read). Returns
+    (index, against, why). index is {(row, unit, test)} of the failures it holds, and against names
+    the report. index is None, and why says why, when there is nothing to compare with: no report
+    named, one the fetch step could not get, a results.json that is missing, does not parse or is no
+    list of unit results, and one that holds no result. A failure of a compared row that the
+    known-failure list does not name then reads UNKNOWN, never PASS and never known."""
+    if not path:
+        return None, "nothing", "no base report was given to the summary (SC_BASE is not set)"
+    about, about_path = {}, os.path.join(path, "about.json")
+    if os.path.exists(about_path):
+        try:
+            about = json.load(open(about_path, encoding="utf-8"))
+            if not isinstance(about, dict):
+                raise ValueError("it is no JSON object")
+        except (OSError, ValueError) as e:
+            return None, path, f"{about_path}, which names the base report, does not parse ({e})"
+    against = about.get("from") or path
+    if about.get("why"):
+        return None, against, about["why"]
+    results_path = os.path.join(path, "results.json")
+    try:
+        base = json.load(open(results_path, encoding="utf-8"))
+    except FileNotFoundError:
+        return None, against, (f"its results.json is not there ({results_path})"
+                               + ("" if about else "; no about.json says why"))
+    except (OSError, ValueError) as e:
+        return None, against, f"its results.json does not parse ({type(e).__name__}: {e})"[:400]
+    if not isinstance(base, list):
+        return None, against, f"its results.json is a JSON {type(base).__name__}, not a list of unit results"
+    if not base:
+        return None, against, "its results.json holds no unit result, so there is nothing to compare with"
+    index = set()
+    for r in base:
+        if isinstance(r, dict) and isinstance(r.get("failures"), list):
+            for f in r["failures"]:
+                index.add((r.get("row"), r.get("unit"), f))
+    return index, against, None
 
 
 def read_previous(path):
@@ -2424,6 +2705,89 @@ def previous_report(out_dir, api=gh_api):
     return done()
 
 
+
+# The rows whose failures the summary compares with a run of the merge base with the E9 composition
+# (base_report): a test row, whose failures are test names. A findings row (checkts) names no test,
+# so nothing of it is compared.
+BASE_COMPARED = ("ts-small", "ts-ca")
+# How many of the newest completed runs are looked through for one of the merge base.
+BASE_RUNS = 100
+
+
+def tested_commit(run):
+    """The commit a sami-checks run tested: a dispatch names it at the end of the run's title
+    (`sami checks <sha>`), and a push tested its own head."""
+    last = ((run.get("display_title") or "").split() or [""])[-1]
+    if len(last) == 40 and all(c in "0123456789abcdef" for c in last):
+        return last
+    return run.get("head_sha") or ""
+
+
+def base_report(out_dir, api=gh_api):
+    """sami-checks.yml's step before the summary: the report of a run of the tested commit's merge
+    base with the E9 composition (SC_E9_REF), which lets a BASE_COMPARED row read a failure of the
+    base's own KNOWN. The merge base comes from the compare API, so the sparse checkout needs no
+    history; the run is the newest completed sami-checks run that tested that commit and still holds
+    an sc-report. Its results.json goes to OUT_DIR beside about.json: {"run", "commit", "url",
+    "from", "why"}. why is null when results.json was written, else why it could not be, and such a
+    failure then reads UNKNOWN, never PASS. The rule reads nothing when the merge base is the tested
+    commit itself (a commit already in E9 would judge its own failures known). API: `gh api`."""
+    import io
+    import zipfile
+    os.makedirs(out_dir, exist_ok=True)
+    about = {"run": None, "commit": None, "url": None, "from": None, "why": None}
+
+    def done(why=None):
+        about["why"] = why
+        with open(os.path.join(out_dir, "about.json"), "w", encoding="utf-8") as f:
+            json.dump(about, f)
+        print(f"BASE {about['from'] or 'no run'}: " + (f"UNKNOWN: {why}" if why else "its results.json is read"))
+        return about
+
+    repo, commit = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("SC_COMMIT", "")
+    ref = os.environ.get("SC_E9_REF", "").strip()
+    if not repo or not commit or not ref:
+        return done("this run has no GITHUB_REPOSITORY, SC_COMMIT or SC_E9_REF, so no merge base could be looked for")
+    try:
+        compared = json.loads(api(f"repos/{repo}/compare/{ref}...{commit}"))
+        base = (compared.get("merge_base_commit") or {}).get("sha") or ""
+    except (RuntimeError, ValueError, KeyError, TypeError) as e:
+        return done(f"the merge base of {commit[:12]} and {ref} could not be read: {e}"[:400])
+    if not base:
+        return done(f"the compare of {ref} with {commit[:12]} names no merge base")
+    about["commit"] = base
+    if base == commit:
+        return done(f"the tested commit is itself the merge base with {ref}, so a failure of its own "
+                    "would read as the base's")
+    try:
+        runs = json.loads(api(f"repos/{repo}/actions/workflows/sami-checks.yml/runs"
+                              f"?status=completed&per_page={BASE_RUNS}"))["workflow_runs"]
+    except (RuntimeError, ValueError, KeyError, TypeError) as e:
+        return done(f"the runs of the merge base {base[:12]} could not be listed: {e}"[:400])
+    run = next((r for r in runs if tested_commit(r) == base), None)
+    if run is None:
+        return done(f"none of the newest {len(runs)} completed sami-checks runs tested the merge base {base[:12]}")
+    about.update(run=run["id"], url=run.get("html_url"),
+                 **{"from": f"run {run['id']}, of the merge base {base[:12]} with {ref}"})
+    try:
+        arts = json.loads(api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name=sc-report&per_page=10"))["artifacts"]
+        live = [a for a in arts if a.get("name") == "sc-report" and not a.get("expired")]
+        if not live:
+            gone = [a for a in arts if a.get("name") == "sc-report"]
+            return done(f"run {run['id']}'s sc-report expired at {gone[0].get('expires_at')} (an sc-report is kept 30 days)" if gone
+                        else f"run {run['id']} has no sc-report artifact (its summary job uploaded none)")
+        data = api(f"repos/{repo}/actions/artifacts/{live[0]['id']}/zip")
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if "results.json" not in set(z.namelist()):
+                return done(f"run {run['id']}'s sc-report holds no results.json "
+                            f"(it holds {', '.join(sorted(z.namelist())) or 'nothing'})")
+            with open(os.path.join(out_dir, "results.json"), "wb") as f:
+                f.write(z.read("results.json"))
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, zipfile.BadZipFile) as e:
+        return done(f"run {run['id']}'s sc-report could not be read: {e}"[:500])
+    return done()
+
+
 # A unit that counts its findings (its result's `breakdown`) lists this many of each kind (FAILED,
 # KNOWN, UNSORTED) among the summary's details, and its section lists this many lints and files.
 LISTED_PER_KIND = 25
@@ -2445,8 +2809,10 @@ def summary_rows():
 
 def cmd_summary(results_dir, build_dir, known_path=None):
     # A known-failure list the caller names and that is not there is a list the summary could not
-    # read: without it every known failure would read NEW, and no stale entry could be listed.
-    if known_path is not None and not os.path.isfile(known_path):
+    # read: without it every known failure would read NEW, and no stale entry could be listed. One
+    # reached through a link is not the tested commit's (list_file): both stop the summary, which
+    # then exits 2 with no verdict (summary_main).
+    if known_path is not None and not os.path.isfile(list_file(known_path)):
         sys.exit(f"::error::the known-failure list {known_path} is not a file, so no failure could be read as known")
     known = read_known(known_path)
     skips = read_known_skips(known_path)
@@ -2459,6 +2825,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         where each test has a process of its own (nextest), that process again (record_retry's
         scope): a retry of a test alone from a shared process does not show the race of the full run."""
         why = known_reason(known, row, r["who"], r["unit"], f)
+        if why is None and row in BASE_COMPARED and base_index is not None and (row, r["unit"], f) in base_index:
+            # The merge base with E9 fails this test too, so it is no finding of the tested commit.
+            why = f"it fails at the merge base with E9 as well ({base_from})"
+            return why, f"KNOWN ({why})"
         tries = r.get("retries", {}).get(f, [])
         outcomes = [t["outcome"] for t in tries]
 
@@ -2522,6 +2892,14 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     except Exception as e:
         prev_index, prev_rows = None, None
         prev_from, prev_why = os.environ.get("SC_PREVIOUS") or "nothing", f"reading it failed ({type(e).__name__}: {e})"[:400]
+    # The merge base's report, for a failure of a BASE_COMPARED row that the base fails too
+    # (read_base). A base that could not be read leaves such a failure UNKNOWN, never PASS: nothing
+    # here stops the summary, as nothing here is a list the tested commit is judged by.
+    try:
+        base_index, base_from, base_why = read_base(os.environ.get("SC_BASE"))
+    except Exception as e:
+        base_index, base_from = None, os.environ.get("SC_BASE") or "nothing"
+        base_why = f"reading it failed ({type(e).__name__}: {e})"[:400]
     first_seen = []
     lines = []
     commit = os.environ.get("SC_COMMIT", "?")
@@ -2655,6 +3033,12 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 r = dict(r, status="UNKNOWN",
                          note=f"{len(open_absent)} test(s) printed an absence line and recorded none, so nothing reads "
                               f"the absence: " + ", ".join(open_absent[:12]))
+            # A failure of a compared row that no list names and no base report could judge is not a
+            # finding this run read: the unit is UNKNOWN by name, never FAIL on an unmade comparison.
+            if (r["status"] == "FAIL" and key in BASE_COMPARED and base_index is None
+                    and any(failure_reason(r, key, f)[0] is None for f in r["failures"])):
+                r = dict(r, status="UNKNOWN",
+                         note=f"a failure here could not be compared with the merge base with E9 ({base_from}): {base_why}")
             rs.append(r)
         if key in notes and not units:
             verdict, counts = "UNKNOWN", "-"
@@ -3097,14 +3481,36 @@ def cmd_unreadable_pass(summary_md, verdict_path, why):
     print(said)
 
 
+def selftest_in_temp(body):
+    """Runs BODY in a temporary directory of its own and removes that directory however BODY ends:
+    a pass, a failure (`sys.exit`), or an error. Every file the selftest writes goes under that one
+    directory (each of its own `mkdtemp` calls passes `dir=`), so the one removal takes them all.
+    A run that kept its directory left about 31 MB of fixtures in $TMPDIR each time."""
+    import shutil
+    import tempfile
+
+    d = tempfile.mkdtemp(prefix="sc-selftest-")
+    try:
+        return body(d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def selftest():
+    return selftest_in_temp(selftest_body)
+
+
+def selftest_body(d):
     import contextlib
     import io
     import shutil
     import tempfile
 
-    d = tempfile.mkdtemp()
     fails = []
+    # The tested commit of the checks below that read a list by default (tree_list) is the
+    # repository this script runs from: the plan job has no tree/ checkout.
+    tool_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    os.environ["SC_TREE"] = tool_root
 
     def check(label, got, want):
         if got != want:
@@ -3165,7 +3571,9 @@ def selftest():
     r = lt([s0, a_s, a_ok, nr_s, nr_ok, nr_end], 0, nr_line)
     check("a NOT-RUN line is kept as that test's skip line", r["skip_lines"].get(busy_t), [nr_line.strip()])
     # A child that shares the binary's stdout left `test x ... ` unfinished, and the next event came
-    # after it on the same line (run 45287678343, pi-shell lib): the event still counts.
+    # after it on the same line (run 45287678343, pi-shell lib). The line is no line of the report
+    # format, so the event is not read: the suite's own counts then say a result is missing, and
+    # the unit reads UNKNOWN rather than passing on the events it could read.
     p = os.path.join(d, "glued.log")
     with open(p, "w") as f:
         f.write(json.dumps(s0) + "\n" + json.dumps(a_s) + "\n" + json.dumps(b_s) + "\nrunning 1 test\nTerminated\n"
@@ -3174,7 +3582,29 @@ def selftest():
                 + json.dumps({"type": "test", "event": "ok", "name": "b", "exec_time": 0.1}) + "\n"
                 + json.dumps({"type": "suite", "event": "ok", "passed": 2, "failed": 0}) + "\n")
     r = parse_libtest(p, "0", 1, "set-runner", "x", "runner")
-    check("libtest event after a child's unfinished line", (r["status"], r["passed"]), ("PASS", 2))
+    check("libtest event after a child's unfinished line is not read, and the suite counts say so",
+          (r["status"], r["passed"], "the events 1" in r["note"]), ("UNKNOWN", 1, True))
+    # libtest-bound.py ends the record after a stall and counts the tests libtest never reported.
+    # They ran no verdict, so the unit is UNKNOWN by that count, whatever its failures say; the
+    # control is the same record with none left to run.
+    stall_end = {"type": "suite", "event": "failed", "passed": 1, "failed": 1, "not_run": 7}
+    r = lt([s0, a_s, a_ok, b_s, b_f, stall_end], 101)
+    check("a stall record that never ran 7 tests", (r["status"], "not_run=7" in r["note"]), ("UNKNOWN", True))
+    r = lt([s0, a_s, a_ok, b_s, b_f, dict(stall_end, not_run=0)], 101)
+    check("the same record with nothing left to run", (r["status"], r["failures"]), ("FAIL", ["b"]))
+    # The suite's own end closes the record. An event after it was written by something the run
+    # that wrote that end did not write with (a child replaying a record of its own, two runs'
+    # logs in one file), so it is no result of this run and the unit is UNKNOWN by name. The
+    # control is the same events with the unit's end last.
+    end_f = {"type": "suite", "event": "failed", "passed": 1, "failed": 1}
+    r = lt([s0, a_s, a_ok, b_s, b_f, end_f, {"type": "test", "event": "ok", "name": "b", "exec_time": 0.1}], 101)
+    check("a test event after this unit's own end",
+          (r["status"], "after this unit's own end" in r["note"], r["note"].endswith("b")), ("UNKNOWN", True, True))
+    r = lt([s0, a_s, a_ok, b_s, b_f, end_f, {"type": "suite", "event": "ok", "passed": 2, "failed": 0}], 101)
+    check("a second suite end after this unit's own",
+          (r["status"], "a second suite end" in r["note"]), ("UNKNOWN", True))
+    r = lt([s0, a_s, a_ok, b_s, b_f, end_f], 101)
+    check("the same events with the unit's end last", (r["status"], r["failures"]), ("FAIL", ["b"]))
 
     ju = os.path.join(d, "j.xml")
     with open(ju, "w") as f:
@@ -3275,6 +3705,26 @@ def selftest():
     check("libtest: cow.rs's lines with the witness", lx("cow", cow_err), ("PASS", [], [["cow", 6, "tmpfs rows"]]))
     check("libtest: cow.rs's lines without the witness", lx("cow", "\n".join(cow) + "\n"), ("UNKNOWN", ["cow"], []))
     check("libtest: zftp's give-up", lx("zftp", zftp + "\n"), ("UNKNOWN", ["zftp"], []))
+    # The row jobs run `sc.py libtest` (set.sh, gvisor-run.sh) and `sc.py nextest` (nextest.sh) with no
+    # list: the partial-skip list they read is the tested commit's (SC_TREE), not the dispatch branch's
+    # beside this script. The same log reads a partial pass under a tree whose list names cow.rs's
+    # lines, and a self-skip under one whose list does not.
+    cow_cli_log = os.path.join(d, "cow-cli.log")
+    with open(cow_cli_log, "w") as f:
+        for e in (s0, {"type": "test", "event": "started", "name": "cow"},
+                  {"type": "test", "event": "ok", "name": "cow", "exec_time": 0.1, "stdout": cow_err}, end_ok):
+            f.write(json.dumps(e) + "\n")
+    cow_cli = {}
+    for label, partial_text in (("the tree's list names them", open(pf).read()), ("the tree's list does not", "# none\n")):
+        partial_tree = tempfile.mkdtemp(prefix="partial-tree-", dir=d)
+        os.makedirs(os.path.join(partial_tree, ".github", "sami-checks"))
+        open(os.path.join(partial_tree, PARTIAL_SKIPS), "w").write(partial_text)
+        cp = subprocess.run([sys.executable, os.path.abspath(__file__), "libtest", cow_cli_log, "0", "1", "set-runner", "u", "runner"],
+                            env=dict(os.environ, SC_TREE=partial_tree), capture_output=True, text=True)
+        cr = json.loads(cp.stdout) if cp.returncode == 0 else {}
+        cow_cli[label] = (cr.get("status"), cr.get("partial"))
+    check("libtest: the row jobs' partial-skip list is the tested commit's (SC_TREE), not the dispatch branch's", cow_cli,
+          {"the tree's list names them": ("PASS", [["cow", 6, "tmpfs rows"]]), "the tree's list does not": ("UNKNOWN", [])})
 
     check("assign is longest-first", assign(["a", "b", "c", "d"], {"a": 100, "b": 60, "c": 50, "d": 10}, 2),
           {"a": 1, "b": 2, "c": 2, "d": 1})
@@ -3337,6 +3787,24 @@ def selftest():
 
     def cl(text, ex, c=ctl, base=bl, arts=whole):
         return parse_clippy(write("c.log", arts + text), str(ex), 1, "pi-vfs", "crates/pi-vfs", c, "crates/pi-vfs/src/lib.rs", cmeta, base)
+
+    # The baseline the clippy row judges a crate by is the tested commit's (SC_TREE: clippy.sh's
+    # `sc.py clippy` names none), so a commit that adds a finding together with its baseline line
+    # reads KNOWN, whatever the dispatch branch's baseline says.
+    def cl_tree(baseline_text):
+        t = tempfile.mkdtemp(prefix="clippy-tree-", dir=d)
+        os.makedirs(os.path.join(t, ".github", "sami-checks"))
+        open(os.path.join(t, CLIPPY_BASELINE), "w").write(baseline_text)
+        kept = os.environ["SC_TREE"]
+        os.environ["SC_TREE"] = t
+        try:
+            return cl(own_a, 101, base=None)["status"]
+        finally:
+            os.environ["SC_TREE"] = kept
+
+    check("clippy: the baseline is the tested commit's (SC_TREE), not the dispatch branch's",
+          {"its line in the tree's baseline": cl_tree(open(bl).read()), "no line in the tree's baseline": cl_tree("# none\n")},
+          {"its line in the tree's baseline": "KNOWN", "no line in the tree's baseline": "FAIL"})
 
     r = cl(noise + dep_f + own_a + again + cast, 101)
     check("clippy: a key the baseline lacks fails, named by place and lint",
@@ -3833,8 +4301,17 @@ def selftest():
     check("rustfmt: the workspaces, the root's first, from the list's entry lines",
           rustfmt_workspaces(write("ws.txt", "# a comment\nsdk/a/Cargo.toml  why\n\nsdk/b/Cargo.toml  why\nsdk/a/Cargo.toml  again\n")),
           ["Cargo.toml", "sdk/a/Cargo.toml", "sdk/b/Cargo.toml"])
-    check("rustfmt: no list", rustfmt_workspaces(os.path.join(d, "absent.txt")), None)
-    check("rustfmt: the gate's list names a workspace beside the root's", len(rustfmt_workspaces() or []) > 1, True)
+    check("rustfmt: the gate's list names a workspace beside the root's", len(rustfmt_workspaces()) > 1, True)
+    # The rustfmt row's workspaces are the tested commit's list (SC_TREE): rustfmt.sh's `sc.py
+    # rustfmt-workspaces` names a workspace the tested commit adds, which the dispatch branch's list
+    # lacks, and so does the summary's plan of the row's units.
+    ws_tree = tempfile.mkdtemp(prefix="rustfmt-tree-", dir=d)
+    os.makedirs(os.path.join(ws_tree, ".github", "sami"))
+    open(os.path.join(ws_tree, RUSTFMT_WORKSPACES_LIST), "w").write("# the tested commit's\nsdk/rust/new-ws/Cargo.toml  standalone\n")
+    ws_cli = subprocess.run([sys.executable, os.path.abspath(__file__), "rustfmt-workspaces"], env=dict(os.environ, SC_TREE=ws_tree),
+                            capture_output=True, text=True)
+    check("rustfmt: the workspaces are the tested commit's list (SC_TREE), not the dispatch branch's",
+          (ws_cli.returncode, ws_cli.stdout.split()), (0, ["Cargo.toml", "sdk/rust/new-ws/Cargo.toml"]))
     # The plant's place: the first library (else binary) root by manifest path.
     def pkg(manifest, *targets):
         return {"manifest_path": f"{ftree}/{manifest}", "targets": [{"kind": k, "src_path": f"{ftree}/{s}"} for k, s in targets]}
@@ -4493,7 +4970,7 @@ def selftest():
 
     # The summary: a unit no job reported is UNKNOWN, and so is its row (the silent-shard control):
     # a pi-shell binary, a clippy crate, a platform, a cargo workspace of the rustfmt row and the memory bench.
-    fmt_ws = rustfmt_workspaces() or ["Cargo.toml"]
+    fmt_ws = rustfmt_workspaces()
     silent = {("set-root", "pi-shell::zle_pty", "root"), ("clippy", "pi-vfs", "runner"), ("windows", PLATFORM_CRATES, "runner"),
               ("rustfmt", fmt_ws[-1], "runner"), ("membench", MEMBENCH_UNIT, "runner")}
     res = os.path.join(d, "res")
@@ -4676,30 +5153,106 @@ def selftest():
     step_run = subprocess.run(["yq", "-r", '.jobs.summary.steps[] | select(.name == "Summary") | .run', WORKFLOW],
                               capture_output=True, text=True).stdout
     check("summary step: the workflow's Summary step is read", ("sc.py summary" in step_run, 'exit "$rc"' in step_run), (True, True))
-    tool_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-    def run_step(planted, dangling=False, unwritable=None):
+    def mirror(root, dst, files):
+        """dst: links to every entry of root, but each file of files {rel (a path under root): text},
+        which holds its text, in directories of links to the rest."""
+        def farm(src, at):
+            os.makedirs(at)
+            for name in os.listdir(src) if os.path.isdir(src) else ():
+                os.symlink(os.path.join(src, name), os.path.join(at, name))
+        farm(root, dst)
+        for rel, text in files.items():
+            src, at = root, dst
+            *dirs, name = rel.split("/")
+            for part in dirs:
+                src, at = os.path.join(src, part), os.path.join(at, part)
+                if os.path.islink(at):
+                    os.remove(at)
+                if not os.path.isdir(at):
+                    farm(src, at)
+            if os.path.lexists(os.path.join(at, name)):
+                os.remove(os.path.join(at, name))
+            open(os.path.join(at, name), "w").write(text)
+
+    def put(root, rel, text):
+        """The file rel under root, holding text."""
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        open(os.path.join(root, rel), "w").write(text)
+
+    def tested_tree(tree, files=None, links=None):
+        """tree/, the tested commit's checkout: the repository's own lists (.github/sami-checks/*.txt
+        and .github/sami/*.txt), each a regular file, but each of files {rel: text} holding its text,
+        or holding no file at all where its text is None, and each of links {rel: text} a link to a
+        file outside tree/ that holds text."""
+        for sub in (".github/sami-checks", ".github/sami"):
+            os.makedirs(os.path.join(tree, sub))
+            for name in os.listdir(os.path.join(tool_root, sub)):
+                if name.endswith(".txt"):
+                    shutil.copyfile(os.path.join(tool_root, sub, name), os.path.join(tree, sub, name))
+        for rel, text in (files or {}).items():
+            if text is None:
+                if os.path.lexists(os.path.join(tree, rel)):
+                    os.remove(os.path.join(tree, rel))
+                continue
+            put(tree, rel, text)
+        for rel, text in (links or {}).items():
+            target = os.path.join(os.path.dirname(tree), "outside-the-tree-" + rel.replace("/", "-"))
+            open(target, "w").write(text)
+            if os.path.lexists(os.path.join(tree, rel)):
+                os.remove(os.path.join(tree, rel))
+            os.symlink(target, os.path.join(tree, rel))
+
+    def run_step(planted, dangling=False, unwritable=None, lists=None, printed=None, rows="set-runner,checkts", logs=None):
         """(the step's exit, its output, the verdict file's verdict, summary.md, the step summary, the
-        notice's verdict) of the Summary step on a private copy of the passing results, with planted
-        {unit: FAIL or UNKNOWN}. unwritable names one report the step cannot write: output (the job's
-        output), step-summary, or results-json."""
+        notice's verdict, the skip-lines unit's status, the verdict file's rows) of the Summary step
+        on a private copy of the passing results, with planted {unit: FAIL or UNKNOWN}. unwritable
+        names one report the step cannot write: output (the job's output), step-summary, or
+        results-json. lists: (the dispatch branch's lists that differ from the repository's {rel:
+        text}, the tested commit's {rel: text}, and the tested commit's {rel: text} that are links
+        to a file outside its checkout), as tool/ and tree/ hold them in the summary job
+        (tested_tree); None: the repository's own in both. printed: a line a passing test printed,
+        in a libtest log among the results. rows: the plan's SC_ROWS. logs: {path under results:
+        its text, or None for a link to a file that is not there}, this run's own reports."""
         w = tempfile.mkdtemp(prefix="step-run-", dir=d)
-        os.symlink(tool_root, os.path.join(w, "tool"))
+        tool, tree = os.path.join(w, "tool"), os.path.join(w, "tree")
+        if lists is None:
+            os.symlink(tool_root, tool)
+            os.symlink(tool_root, tree)
+        else:
+            mirror(tool_root, tool, lists[0])
+            tested_tree(tree, *lists[1:])
         sc_dir = os.path.join(w, "sc")
         shutil.copytree(res, os.path.join(sc_dir, "results"))
         shutil.copytree(build, os.path.join(sc_dir, "build"))
+        if printed is not None:
+            put(sc_dir, "results/sc-res-probe/logs/probe.log",
+                json.dumps({"type": "test", "event": "ok", "name": "probe::prints", "stdout": printed + "\n"}) + "\n")
         for k, s in planted.items():
             json.dump(planted_unit(k, s), open(os.path.join(sc_dir, "results", os.path.basename(paths[k])), "w"))
         if dangling:
             os.symlink(os.path.join(w, "gone.json"), os.path.join(sc_dir, "results", "unreadable.json"))
         if unwritable == "results-json":
             os.makedirs(os.path.join(sc_dir, "report", "results.json"))
+        for rel, lines in (logs or {}).items():
+            at = os.path.join(sc_dir, "results", rel)
+            os.makedirs(os.path.dirname(at), exist_ok=True)
+            if lines is None:
+                os.symlink(os.path.join(w, "gone-" + os.path.basename(rel)), at)
+            else:
+                open(at, "w").write(lines)
+        if "skipforms" in rows.split(","):
+            # Where the run plans the skip prints row, the step writes its run-time unit itself, as
+            # the summary job's does: the passing fixture's own copy would be a second result for it.
+            fixture = os.path.join(sc_dir, "results", os.path.basename(paths[("skipforms", "runtime", "runner")]))
+            if os.path.exists(fixture):
+                os.remove(fixture)
         step_summary = "/dev/full" if unwritable == "step-summary" else os.path.join(w, "step-summary.md")
         env = dict(os.environ, SC=sc_dir, SC_VERDICT=os.path.join(sc_dir, "report", "verdict.json"),
                    GITHUB_STEP_SUMMARY=step_summary,
                    GITHUB_OUTPUT="/dev/full" if unwritable == "output" else os.path.join(w, "output"),
-                   SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT="selftest", SC_ROWS="set-runner,checkts",
-                   SC_RUST_TESTS="rust_test=success rust_test_macos=success")
+                   SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT="selftest", SC_ROWS=rows,
+                   SC_RUST_TESTS="rust_test=success rust_test_macos=success", SC_TREE=tree)
         p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step_run], cwd=w, env=env,
                            capture_output=True, text=True)
 
@@ -4712,9 +5265,14 @@ def selftest():
         out = p.stdout + p.stderr
         verdict_file = text(env["SC_VERDICT"])
         notice = next((ln.split("::", 2)[2] for ln in out.splitlines() if ln.startswith("::notice title=sami-checks verdict::")), "")
+        try:
+            skip_lines_status = json.load(open(os.path.join(sc_dir, "results", "sc-skip-lines", "skip-lines.json")))["status"]
+        except (OSError, ValueError):
+            skip_lines_status = None
         return (p.returncode, out, json.loads(verdict_file)["verdict"] if verdict_file else None,
                 text(os.path.join(sc_dir, "report", "summary.md")), "" if step_summary == "/dev/full" else text(step_summary),
-                json.loads(notice)["verdict"] if notice else None)
+                json.loads(notice)["verdict"] if notice else None, skip_lines_status,
+                json.loads(verdict_file)["rows"] if verdict_file else None)
 
     # Each case is a step of its own on its own copy, so they run side by side (4 at a time, the
     # runner's cores): one after another they would add about 20 s to the plan job.
@@ -4724,9 +5282,592 @@ def selftest():
     for what in ("results-json", "step-summary", "output"):
         step_cases[what] = ({}, False, what)
         step_cases[what + ", a fault"] = ({set_a: "FAIL"}, False, what)
+    # Every list the step reads is the tested commit's (tree/), not the dispatch branch's (tool/).
+    # known-failures.txt: an entry for the passing test `t` that only the tree's list has is listed
+    # for removal and fails the step; one that only the tool's list has is not read.
+    known_rel = ".github/sami-checks/known-failures.txt"
+    listed = "selftest: an entry whose test passes"
+    entry = "\t".join((set_a[0], set_a[2], set_a[1], "t", listed)) + "\n"
+    step_cases["the tree's list"] = ({}, False, None, ({known_rel: "# none\n"}, {known_rel: entry}))
+    step_cases["the tool's list"] = ({}, False, None, ({known_rel: entry}, {known_rel: "# none\n"}))
+    # A list reached through a link is not the file the tested commit holds: the planted failure
+    # that the linked entry would make KNOWN stops the summary at UNKNOWN (2), with no verdict, and
+    # the same entry as the tree's own file reads KNOWN (the control).
+    fault_entry = "\t".join((set_a[0], set_a[2], set_a[1], "planted::fault", "selftest: known")) + "\n"
+    step_cases["a fault, its entry the tree's file"] = ({set_a: "FAIL"}, False, None, ({}, {known_rel: fault_entry}))
+    step_cases["a fault, its entry through a link"] = ({set_a: "FAIL"}, False, None, ({}, {}, {known_rel: fault_entry}))
+    # skip-forms-not-markers.txt (sc.py skip-lines, the run-time half of skip-forms): a line a passing
+    # test printed that says it checked nothing, which only one of the lists names. The scan of this
+    # run's output is that row's unit, so these cases plan the row; the list itself is read whatever
+    # the plan, which the link case below shows.
+    not_markers_rel = ".github/sami-checks/skip-forms-not-markers.txt"
+    nm_said = "selftest probe: it checked nothing of the kind"
+    nm_entry = f"crates/probe/src/lib.rs\t{nm_said}\tselftest: no skip\n"
+    planned = "set-runner,checkts,skipforms"
+    step_cases["skip-lines, the tree's list"] = ({}, False, None, ({not_markers_rel: "# none\n"}, {not_markers_rel: nm_entry}), nm_said, planned)
+    step_cases["skip-lines, the tool's list"] = ({}, False, None, ({not_markers_rel: nm_entry}, {not_markers_rel: "# none\n"}), nm_said, planned)
+    # A list the step cannot read judges no skip print of the tested commit: a skip-forms-not-markers.txt
+    # reached through a link stops the step by name, with no verdict, on a run that does not even plan
+    # the row, where the same entry as the tree's own regular file leaves the step passing (the control).
+    step_cases["skip-lines, a link"] = ({}, False, None, ({}, {}, {not_markers_rel: nm_entry}), nm_said)
+    # This run's own reports are not lists the tested commit is judged by. One the scan cannot read
+    # (a libtest line whose `stdout` is an object, a report that is not there) leaves the skip prints
+    # row UNKNOWN, named by file and line, where every other row keeps its verdict and the summary
+    # still publishes one; and on a run that does not plan that row the scan does not read it at all.
+    probe_log, gone_log = "sc-res-probe/logs/probe.log", "sc-res-probe/logs/gone.log"
+    probe_ok = {"type": "test", "event": "ok", "name": "probe::prints"}
+    object_out = json.dumps(dict(probe_ok, stdout={"text": "hello from the probe\n"})) + "\n"
+    text_out = json.dumps(dict(probe_ok, stdout="hello from the probe\n")) + "\n"
+    step_cases["a text stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: text_out})
+    step_cases["an object stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: object_out})
+    step_cases["an object stdout, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: object_out})
+    step_cases["a report that is not there, the row planned"] = ({}, False, None, None, None, planned, {gone_log: None})
+    step_cases["a report that is not there, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {gone_log: None})
+    # A report line that does not parse, wherever the write stopped (after the key and its colon,
+    # or inside the `type` key itself), and an event whose `stdout` is present and is not a JSON
+    # string are this run's report too, whatever their type: each reads UNKNOWN by file and line,
+    # rather than the unit passing on what was read around them. The controls: a line that starts
+    # no JSON object is the binary's own text and is read by nobody, an event with no `stdout` at
+    # all is a test that printed nothing and passes, and a skip line no list names is a fault,
+    # which outranks a report that could not be read.
+    cut_line = '{"type": "test", "event": "ok", "name": "probe::cut", "stdout": "the writer stopp'
+    key_cut_line = '{"type'
+    truncated_out = text_out + cut_line + "\n"
+    key_cut_out = text_out + key_cut_line + "\n"
+    falsey_out = "".join(json.dumps(dict(probe_ok, stdout=v)) + "\n" for v in (False, 0, [], {}, None))
+    plain_out = ("running 2 tests\n" + text_out + "test probe::prints ... ok\n" + text_out
+                 + json.dumps({"level": "info", "msg": "a record of the runner's own"}) + "\n")
+    silent_out = json.dumps(probe_ok) + "\n" + text_out
+    fault_out = json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n" + cut_line + "\n"
+    # A write that stopped inside the `type` key after a program's own text, and one behind a
+    # byte-order mark: neither starts the line with the object, so the line is read past the mark
+    # and the key cut is named wherever it is. The control: the same prefix before a whole event
+    # is read, skip line and all.
+    prefix_cut_out = text_out + 'test probe::prints ... { "type' + "\n"
+    bom_cut_out = text_out + "\ufeff" + '{"name": "probe::cut", "even' + "\n"
+    prefix_whole_out = text_out + "test probe::prints ... " + json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n"
+    # An event is a whole line of the report format and nothing else. A child's own object in
+    # front of an event, a complete event with a cut one behind it, a cut behind a child's record
+    # or behind an ordinary JSON record: each line holds no event this run wrote on its own, and
+    # each is named by file and line rather than read in part.
+    skip_ok = json.dumps(dict(probe_ok, stdout=nm_said + "\n"))
+    child_first_out = text_out + '{"type": "log", "at": "probe"}' + skip_ok + "\n"
+    whole_then_cut_out = text_out + json.dumps(probe_ok) + '{"type": "test", "event": "ok", "name": "probe::cu' + "\n"
+    cut_after_event_out = text_out + json.dumps(probe_ok) + '{ "typ' + "\n"
+    cut_after_child_out = text_out + '{"type": "log", "at": "probe"}' + '{ "typ' + "\n"
+    cut_after_json_out = text_out + '{"message": "a child"}' + '{ "typ' + "\n"
+    # A pipe splits one event between two lines: the head can be `{` or `{ ` with a child's text
+    # behind it, which no rule tells from the program's own writing, so the tail is named by its
+    # own start. The runner then ends the record itself, and its counts add up.
+    tail = skip_ok[skip_ok.index('"type"'):] + "\n"
+    split1_out = text_out + "{CHILD-TEXT\n" + tail
+    split2_out = text_out + "{ CHILD-TEXT\n" + tail
+    split3_out = text_out + '{ "CHILD-TEXT\n' + skip_ok[skip_ok.index("type"):] + "\n"
+    # A result the runner recovered from libtest's --logfile holds the runner's note in place of
+    # the test's own output: what that test printed was not read at all.
+    recovered = json.dumps(dict(probe_ok, stdout="This result comes from libtest's --logfile "
+                                                 "(libtest-bound.py): its event on stdout was cut.\n"))
+    recovered_out = text_out + recovered + "\n"
+    # A runner that writes a JUnit report beside its log (the ts shards) is read by that report:
+    # a whole JSON record its tests printed is the program's own output, and a line its shard cut
+    # short is no report line of this run either, because this log is no report of it.
+    bun_log, bun_junit = "sc-res-probe/logs/bun.log", "sc-res-probe/logs/bun.junit.xml"
+    # The runners write a JUnit report of each retry beside the retry's log, `<stem>.retryN.xml`,
+    # and nextest keeps the output of the tests that passed in it: that report is this run's too.
+    retry_log, retry_xml = "sc-res-probe/logs/shard_1.retry1.log", "sc-res-probe/logs/shard_1.retry1.xml"
+    # The control for that: a log beside an XML file of another kind (a runner's own listing, say)
+    # is still read as a log, because nothing else reads that file.
+    other_log, other_xml = "sc-res-probe/logs/shard_2.log", "sc-res-probe/logs/shard_2.xml"
+    other_log_out = json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n"
+    retry_log_out = "running 1 test\nordinary retry text\n"
+    retry_xml_out = ('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="bun" tests="1" failures="0">'
+                     '<testcase name="recalls" classname="bun/recalls.test.ts" time="0.1"><system-out>'
+                     + nm_said + '\n</system-out></testcase></testsuite></testsuites>\n')
+    bun_out = 'running 1 test\n{"recallRequests":1}\n{"rate":2,"states":{"a":1}}\n{"type'
+    bun_junit_out = ('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="bun" tests="1" failures="0">'
+                     '<testcase name="recalls" classname="bun/recalls.test.ts" time="0.1"/></testsuite></testsuites>\n')
+    step_cases["a truncated event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: truncated_out})
+    step_cases["a truncated event, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: truncated_out})
+    step_cases["an event cut inside the type key, the row planned"] = ({}, False, None, None, None, planned, {probe_log: key_cut_out})
+    step_cases["false, 0, [], {} and null as stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: falsey_out})
+    step_cases["ordinary text and whole JSON records beside the events, the row planned"] = ({}, False, None, None, None, planned, {probe_log: plain_out})
+    step_cases["no stdout at all, the row planned"] = ({}, False, None, None, None, planned, {probe_log: silent_out})
+    step_cases["a prefixed event cut inside its key, the row planned"] = ({}, False, None, None, None, planned, {probe_log: prefix_cut_out})
+    step_cases["a byte-order mark before a cut object, the row planned"] = ({}, False, None, None, None, planned, {probe_log: bom_cut_out})
+    step_cases["a prefixed whole event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: prefix_whole_out})
+    step_cases["a child's JSON object in front of an event, the row planned"] = ({}, False, None, None, None, planned,
+                                                                                 {probe_log: child_first_out})
+    step_cases["a whole event and a cut one on one line, the row planned"] = ({}, False, None, None, None, planned,
+                                                                              {probe_log: whole_then_cut_out})
+    step_cases["a key cut behind a complete event, the row planned"] = ({}, False, None, None, None, planned,
+                                                                        {probe_log: cut_after_event_out})
+    step_cases["a key cut behind a child's record, the row planned"] = ({}, False, None, None, None, planned,
+                                                                        {probe_log: cut_after_child_out})
+    step_cases["a key cut behind an ordinary JSON record, the row planned"] = ({}, False, None, None, None, planned,
+                                                                               {probe_log: cut_after_json_out})
+    step_cases["an event a pipe split after one byte, the row planned"] = ({}, False, None, None, None, planned,
+                                                                           {probe_log: split1_out})
+    step_cases["an event a pipe split after two bytes, the row planned"] = ({}, False, None, None, None, planned,
+                                                                            {probe_log: split2_out})
+    step_cases["an event a pipe split after three bytes, the row planned"] = ({}, False, None, None, None, planned,
+                                                                              {probe_log: split3_out})
+    step_cases["a result the runner took from --logfile, the row planned"] = ({}, False, None, None, None, planned,
+                                                                              {probe_log: recovered_out})
+    step_cases["a retry's JUnit report beside its log, the row planned"] = ({}, False, None, None, None, planned,
+                                                                            {retry_log: retry_log_out, retry_xml: retry_xml_out})
+    step_cases["a log beside an XML file that is no report, the row planned"] = ({}, False, None, None, None, planned,
+                                                                                 {other_log: other_log_out, other_xml: retry_xml_out})
+    step_cases["a runner's log beside its JUnit report, the row planned"] = ({}, False, None, None, None, planned,
+                                                                            {bun_log: bun_out, bun_junit: bun_junit_out})
+    # A report holding no case of its own (a template, a report of a run that wrote nothing) speaks
+    # for no run, so the log beside it is still the only record of what ran and is read. The two
+    # rows above are the control: the same deferral where the report does hold the run's cases.
+    empty_log, empty_junit = "sc-res-probe/logs/unclaimed.log", "sc-res-probe/logs/unclaimed.junit.xml"
+    empty_retry_log = "sc-res-probe/logs/unclaimed_2.retry1.log"
+    empty_retry_xml = "sc-res-probe/logs/unclaimed_2.retry1.xml"
+    empty_xml_out = '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites tests="0"/>\n'
+    step_cases["a log beside a report with no case, the row planned"] = ({}, False, None, None, None, planned,
+                                                                         {empty_log: other_log_out, empty_junit: empty_xml_out})
+    step_cases["a log beside a retry report with no case, the row planned"] = ({}, False, None, None, None, planned,
+                                                                               {empty_retry_log: other_log_out,
+                                                                                empty_retry_xml: empty_xml_out})
+    step_cases["a fault beside an unreadable event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: fault_out})
+    # A skip-forms list the step cannot read stops it on any plan: the tested commit holding no such
+    # file at all stops a run that plans only checkts, where the tree's own regular file leaves it
+    # passing (the control above).
+    step_cases["skip-lines, no list at all"] = ({}, False, None, ({}, {not_markers_rel: None}), nm_said)
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         ran = dict(zip(step_cases, pool.map(lambda a: run_step(*a), step_cases.values())))
+    check("summary step: the known-failure list is the tested commit's (tree/), not the dispatch branch's (tool/)",
+          {k: (ran[k][0], f"`t`: passed (listed for: {listed})" in ran[k][3]) for k in ("the tree's list", "the tool's list")},
+          {"the tree's list": (1, True), "the tool's list": (0, False)})
+    check("summary step: a known-failure list reached through a link stops the summary at UNKNOWN, with no verdict",
+          {k: (ran[k][0], ran[k][2], "is a link, so" in ran[k][1]) for k in ("a fault, its entry the tree's file", "a fault, its entry through a link")},
+          {"a fault, its entry the tree's file": (0, "PASS", False), "a fault, its entry through a link": (2, None, True)})
+    check("summary step: skip-lines reads the tested commit's skip-forms-not-markers.txt (tree/), not the dispatch branch's",
+          {k: ran[k][6] for k in ("skip-lines, the tree's list", "skip-lines, the tool's list")},
+          {"skip-lines, the tree's list": "PASS", "skip-lines, the tool's list": "FAIL"})
+    check("summary step: a skip-forms list the step cannot read stops it by name, with no verdict, on any plan",
+          {k: (ran[k][0], ran[k][2], ran[k][6], said in ran[k][1])
+           for k, said in (("skip-lines, the tree's list", "is a link, so"),
+                           ("skip-lines, a link", "is a link, so"),
+                           ("skip-lines, no list at all", "no skip-forms exception list at"))},
+          {"skip-lines, the tree's list": (0, "PASS", "PASS", False),
+           "skip-lines, a link": (2, None, None, True),
+           "skip-lines, no list at all": (2, None, None, True)})
+    check("summary step: a run-time report the scan cannot read reads UNKNOWN by name, keeps every other row's verdict, and is not read at all for a row the run does not plan",
+          {k: (ran[k][0], ran[k][2], ran[k][6], (ran[k][7] or {}).get("checkts"), name in ran[k][3])
+           for k, name in (("a text stdout, the row planned", "probe.log"),
+                           ("an object stdout, the row planned", "probe.log:1"),
+                           ("an object stdout, the row not planned", "probe.log"),
+                           ("a report that is not there, the row planned", "gone.log"),
+                           ("a report that is not there, the row not planned", "gone.log"))},
+          {"a text stdout, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "an object stdout, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "an object stdout, the row not planned": (0, "PASS", None, "PASS", False),
+           "a report that is not there, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a report that is not there, the row not planned": (0, "PASS", None, "PASS", False)})
+    check("summary step: a report line the scan cannot read is named by file and line wherever the write stopped, where the binary's own text and a test that printed nothing are read as they are and a fault outranks what could not be read",
+          {k: (ran[k][0], ran[k][2], ran[k][6], (ran[k][7] or {}).get("checkts"), all(n in ran[k][3] for n in names))
+           for k, names in (("a truncated event, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a truncated event, the row not planned", ("probe.log",)),
+                            ("an event cut inside the type key, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("false, 0, [], {} and null as stdout, the row planned",
+                             ("5 report(s) could not be read", "probe.log:1 (`stdout` is bool, not text)",
+                              "probe.log:2 (`stdout` is int, not text)", "probe.log:3 (`stdout` is list, not text)",
+                              "probe.log:4 (`stdout` is dict, not text)", "probe.log:5 (`stdout` is NoneType, not text)")),
+                            ("ordinary text and whole JSON records beside the events, the row planned", ("report(s) could not be read",)),
+                            ("no stdout at all, the row planned", ("report(s) could not be read",)),
+                            ("a prefixed event cut inside its key, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a byte-order mark before a cut object, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a child's JSON object in front of an event, the row planned",
+                             ("probe.log:2 (a report line that does not parse)",)),
+                            ("a key cut behind a complete event, the row planned",
+                             ("probe.log:2 (a report line that does not parse)",)),
+                            ("a key cut behind a child's record, the row planned",
+                             ("probe.log:2 (a report line that does not parse)",)),
+                            ("a key cut behind an ordinary JSON record, the row planned",
+                             ("probe.log:2 (a report line that does not parse)",)),
+                            ("an event a pipe split after one byte, the row planned",
+                             ("probe.log:3 (a report line that does not parse)",)),
+                            ("an event a pipe split after two bytes, the row planned",
+                             ("probe.log:3 (a report line that does not parse)",)),
+                            ("an event a pipe split after three bytes, the row planned",
+                             ("probe.log:2 (a report line that does not parse)",)),
+                            ("a result the runner took from --logfile, the row planned",
+                             ("--logfile", "the test's own output was not read")),
+                            ("a retry's JUnit report beside its log, the row planned", (nm_said,)),
+                            ("a log beside an XML file that is no report, the row planned", (nm_said,)),
+                            ("a log beside a report with no case, the row planned", (nm_said,)),
+                            ("a log beside a retry report with no case, the row planned", (nm_said,)),
+                            ("a whole event and a cut one on one line, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a prefixed whole event, the row planned",
+                             ("probe.log:2 (a report line that does not parse)",)),
+                            ("a runner's log beside its JUnit report, the row planned", ("report(s) could not be read",)),
+                            ("a fault beside an unreadable event, the row planned", ("report(s) could not be read",)))},
+          {"a truncated event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a truncated event, the row not planned": (0, "PASS", None, "PASS", False),
+           "an event cut inside the type key, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "false, 0, [], {} and null as stdout, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "ordinary text and whole JSON records beside the events, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "no stdout at all, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "a prefixed event cut inside its key, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a byte-order mark before a cut object, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a child's JSON object in front of an event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a key cut behind a complete event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a key cut behind a child's record, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a key cut behind an ordinary JSON record, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "an event a pipe split after one byte, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "an event a pipe split after two bytes, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "an event a pipe split after three bytes, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a result the runner took from --logfile, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a retry's JUnit report beside its log, the row planned": (1, "FAIL", "FAIL", "PASS", True),
+           "a log beside an XML file that is no report, the row planned": (1, "FAIL", "FAIL", "PASS", True),
+           "a log beside a report with no case, the row planned": (1, "FAIL", "FAIL", "PASS", True),
+           "a log beside a retry report with no case, the row planned": (1, "FAIL", "FAIL", "PASS", True),
+           "a whole event and a cut one on one line, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a prefixed whole event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a runner's log beside its JUnit report, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "a fault beside an unreadable event, the row planned": (1, "FAIL", "FAIL", "PASS", False)})
+    # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
+    # rust-test-known-failures.txt (tree/), the list the seeded and cold gates ran with (the gate
+    # rows below), not the dispatch branch's (tool/). The two runs' attempts differ for a test of a
+    # target that only one of the lists marks `flaky: `: the step passes when the tree's list marks
+    # it, and fails when only the tool's list does. A tree's list reached through a link reads
+    # UNKNOWN by name and fails the step.
+    cmp_run = subprocess.run(["yq", "-r", '.jobs["rust-test-compare"].steps[] | select(.name == "The seeded results against the cold ones") | .run',
+                              WORKFLOW], capture_output=True, text=True).stdout
+    check("compare step: the workflow's comparison step is read", "rust-test-results-compare.sh" in cmp_run, True)
+    rust_list = ".github/sami/rust-test-known-failures.txt"
+    flaky_line = "//crates/x:x_test x::t  flaky: selftest, its attempts may differ\n"
+
+    def run_compare(tool_text, tree_text, link=None):
+        """(the comparison step's exit, whether it found the attempts differ, whether it named a link)
+        with tool_text and tree_text as tool/'s and tree/'s list; link names what in tree/ is a link
+        to a path outside it: `the list`, `.github/sami` or `.github`. A link at any of the three
+        reads a file the tested commit does not hold."""
+        w = tempfile.mkdtemp(prefix="compare-run-", dir=d)
+        mirror(tool_root, os.path.join(w, "tool"), {rust_list: tool_text})
+        # The rust-test-compare job's checkout of the tested commit holds .github/sami alone.
+        put(os.path.join(w, "tree"), rust_list, tree_text)
+        if link is not None:
+            at = rust_list if link == "the list" else link
+            os.rename(os.path.join(w, "tree", at), os.path.join(w, "outside"))
+            os.symlink(os.path.join(w, "outside"), os.path.join(w, "tree", at))
+        for side, ran in (("cold", "main:failed,ok"), ("seeded", "main:ok")):
+            put(os.path.join(w, "sc"), f"{side}/results.tsv", f"//crates/x:x_test\tx::t\tok\t{ran}\n")
+        env = dict(os.environ, SC=os.path.join(w, "sc"), SC_TREE=os.path.join(w, "tree"),
+                   SAMI_FINDINGS=os.path.join(w, "sc", "findings", "compare.tsv"))
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", cmp_run], cwd=w, env=env,
+                           capture_output=True, text=True)
+        out = p.stdout + p.stderr
+        return p.returncode, "the invocations or attempts differ" in out, "is a link, so" in out
+
+    check("compare step: the flaky targets are the tested commit's (tree/), not the dispatch branch's (tool/), and a link at the list, at .github/sami or at .github reads UNKNOWN",
+          {"the tree's list": run_compare("# none\n", flaky_line), "the tool's list": run_compare(flaky_line, "# none\n"),
+           "the tree's list through a link": run_compare("# none\n", flaky_line, "the list"),
+           "a linked .github/sami": run_compare("# none\n", flaky_line, ".github/sami"),
+           "a linked .github": run_compare("# none\n", flaky_line, ".github")},
+          {"the tree's list": (0, False, False), "the tool's list": (1, True, False),
+           "the tree's list through a link": (1, False, True),
+           "a linked .github/sami": (1, False, True), "a linked .github": (1, False, True)})
+
+    # One reader of a `flaky: ` line, rust-test-lists.sh's list_marked: the gate's marked
+    # (rust-test.sh) and the comparison above both call it, so the gate retries a target exactly
+    # when the comparison lets that target's attempts differ. A tab between the two spaces and the
+    # marker is the case the two read differently while each had a reader of its own; the line with
+    # spaces only and a list with no `flaky: ` line are the controls.
+    gate_src = open(os.path.join(tool_root, ".github", "sami", "rust-test.sh"), encoding="utf-8").read().splitlines()
+    marked_at = gate_src.index("marked() {")
+    marked_fn = "\n".join(gate_src[marked_at:gate_src.index("}", marked_at) + 1])
+
+    def gate_marked(text):
+        """The targets the gate's own `marked` reads as flaky in a known-failure list holding text."""
+        w = tempfile.mkdtemp(prefix="gate-marked-", dir=d)
+        put(w, "sami/rust-test-known-failures.txt", text)
+        script = "\n".join(['. "$lists_sh"', marked_fn, "marked rust-test-known-failures.txt 'flaky: '"])
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], capture_output=True, text=True,
+                           env=dict(os.environ, sami=os.path.join(w, "sami"),
+                                    lists_sh=os.path.join(tool_root, ".github", "sami", "rust-test-lists.sh")))
+        return [ln.split("\t")[0] for ln in p.stdout.splitlines()]
+
+    tab_flaky_line = "//crates/x:x_test x::t  \tflaky: selftest, a tab before the marker\n"
+    no_flaky_line = "//crates/x:x_test x::t  selftest: a known failure that is no race\n"
+    check("lists: the gate and the comparison read a `flaky: ` line with one reader (list_marked)",
+          {what: (gate_marked(text), run_compare("# none\n", text)[0])
+           for what, text in (("a tab before the marker", tab_flaky_line), ("spaces only", flaky_line),
+                              ("no flaky line", no_flaky_line))},
+          {"a tab before the marker": (["//crates/x:x_test"], 0), "spaces only": (["//crates/x:x_test"], 0),
+           "no flaky line": ([], 1)})
+
+    def tested_list_rows():
+        """The rows of the lists the checks judge the tested commit by (a function of its own, so its
+        names are its own)."""
+        # The Rust gate (sami-rust-test.yml, both jobs) runs the dispatch branch's scripts with the tested
+        # commit's lists. Its step "The gate's scripts and the tested commit's lists", run in tree/ beside
+        # tool/ as the jobs run it, leaves the tree's own rust-test-known-failures.txt at .github/sami (the
+        # list the comparison above reads) and the tool's rust-test.sh, and names a list only the tool
+        # has. A list reached through a link, a linked .github/sami and a commit with no list fail it.
+        rust_wf = os.path.join(os.path.dirname(WORKFLOW), "sami-rust-test.yml")
+        gate_name = "The gate's scripts and the tested commit's lists"
+        gate_runs = [subprocess.run(["yq", "-r", f'.jobs.{job}.steps[] | select(.name == "{gate_name}") | .run', rust_wf],
+                                    capture_output=True, text=True).stdout for job in ("rust_test", "rust_test_macos")]
+        check("gate lists: both Rust jobs run the same step", (gate_runs[0].strip() != "", gate_runs[0] == gate_runs[1]), (True, True))
+        tool_only = ".github/sami/rust-test-selftest-tool-only.txt"
+        tool_script = open(os.path.join(tool_root, ".github", "sami", "rust-test.sh"), encoding="utf-8").read()
+
+        def run_gate(case):
+            """(the step's exit, the tree's rust-test-known-failures.txt after it, whether its rust-test.sh
+            is the tool's, whether the tool-only list is there, whether the step named it, whether it
+            named a link, whether it named a commit with no list) of the gate's list step on a tree
+            whose own list says `# none` and a tool whose list marks a target flaky. case: as the
+            jobs see it, or the tree's list, its .github/sami or its .github a link, or a tree with
+            no list."""
+            w = tempfile.mkdtemp(prefix="gate-run-", dir=d)
+            mirror(tool_root, os.path.join(w, "tool"), {rust_list: flaky_line, tool_only: "# the dispatch branch's alone\n"})
+            tree = os.path.join(w, "tree")
+            put(tree, ".github/sami/rust-test.sh", "# the tested commit's own script\n")
+            if case != "no list":
+                put(tree, rust_list, "# none\n")
+            if case == "a linked list":
+                os.rename(os.path.join(tree, rust_list), os.path.join(w, "outside.txt"))
+                os.symlink(os.path.join(w, "outside.txt"), os.path.join(tree, rust_list))
+            elif case == "a linked .github/sami":
+                os.rename(os.path.join(tree, ".github", "sami"), os.path.join(w, "outside-sami"))
+                os.symlink(os.path.join(w, "outside-sami"), os.path.join(tree, ".github", "sami"))
+            elif case == "a linked .github":
+                os.rename(os.path.join(tree, ".github"), os.path.join(w, "outside-github"))
+                os.symlink(os.path.join(w, "outside-github"), os.path.join(tree, ".github"))
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", gate_runs[0]], cwd=tree,
+                               env=dict(os.environ, GIT_CEILING_DIRECTORIES=w), capture_output=True, text=True)
+            out = p.stdout + p.stderr
+
+            def text(rel):
+                try:
+                    return open(os.path.join(tree, rel), encoding="utf-8").read()
+                except OSError:
+                    return None
+            return (p.returncode, text(rust_list), text(".github/sami/rust-test.sh") == tool_script, os.path.lexists(os.path.join(tree, tool_only)),
+                    "rust-test-selftest-tool-only.txt is a list of the dispatch branch" in out, "is a link" in out,
+                    "UNKNOWN: the tested commit has no list" in out)
+
+        # A step that fails on a link changes nothing in the tree (its list still reads through the link).
+        check("gate lists: the gate runs the dispatch branch's scripts with the tested commit's lists, read only as its regular files",
+              {c: run_gate(c) for c in ("as the jobs see it", "a linked list", "a linked .github/sami", "a linked .github", "no list")},
+              {"as the jobs see it": (0, "# none\n", True, False, True, False, False),
+               "a linked list": (1, "# none\n", False, False, False, True, False),
+               "a linked .github/sami": (1, "# none\n", False, False, False, True, False),
+               "a linked .github": (1, "# none\n", False, False, False, True, False),
+               "no list": (1, None, False, False, False, False, True)})
+
+        # Every reader of a list of the tested commit refuses one reached through a link (list_file): at
+        # the list, at its directory or at .github. A link above .github (the checkout itself, as this
+        # selftest's own tree/ often is) is no content of the commit, and the list reads.
+        readers = {known_rel: known_rows, PARTIAL_SKIPS: read_partial_skips, not_markers_rel: read_not_markers,
+                   CLIPPY_BASELINE: read_clippy_baseline, RUSTFMT_WORKSPACES_LIST: rustfmt_workspaces}
+
+        def refused(reader, path):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    reader(path)
+                return False
+            except SystemExit as e:
+                return "is a link, so" in str(e.code)
+
+        got_links = {}
+        for rel, reader in readers.items():
+            top, sub, _ = rel.split("/")
+            got_links[rel] = {}
+            for where in ("nowhere", "the list", "its directory", ".github", "the checkout"):
+                w = tempfile.mkdtemp(prefix="linked-list-", dir=d)
+                real, tree = os.path.join(w, "outside" if where != "nowhere" else "tree"), os.path.join(w, "tree")
+                put(real, rel, "# a list\n")
+                if where == "the list":
+                    os.makedirs(os.path.join(tree, top, sub))
+                    os.symlink(os.path.join(real, rel), os.path.join(tree, rel))
+                elif where == "its directory":
+                    os.makedirs(os.path.join(tree, top))
+                    os.symlink(os.path.join(real, top, sub), os.path.join(tree, top, sub))
+                elif where == ".github":
+                    os.makedirs(tree)
+                    os.symlink(os.path.join(real, top), os.path.join(tree, top))
+                elif where == "the checkout":
+                    os.symlink(real, tree)
+                got_links[rel][where] = refused(reader, os.path.join(tree, rel))
+        check("lists: each reader refuses a list reached through a link below the checkout", got_links,
+              {rel: {"nowhere": False, "the list": True, "its directory": True, ".github": True, "the checkout": False} for rel in readers})
+
+        # A list the tested commit does not hold is named too, and stops the reader: a check that
+        # read it as an empty list would judge the commit by nothing and say nothing about it. The
+        # same readers on a list that is there (the "nowhere" case above) return their entries.
+        def missing_named(reader, path):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    reader(path)
+                return "read it as an empty list"
+            except SystemExit as e:
+                return path in str(e.code) and "no " in str(e.code)
+
+        got_missing = {}
+        for rel, reader in readers.items():
+            w = tempfile.mkdtemp(prefix="missing-list-", dir=d)
+            os.makedirs(os.path.join(w, "tree", *rel.split("/")[:-1]))
+            got_missing[rel] = missing_named(reader, os.path.join(w, "tree", rel))
+        check("lists: each reader stops, naming the list, when the tested commit holds none",
+              got_missing, {rel: True for rel in readers})
+
+        # The skip-forms job's Scan step, run as that job runs it, reads the tested commit's
+        # skip-forms-not-markers.txt and partial-skips.txt (tree/), not the dispatch branch's: a tree that
+        # renamed a partial-skip literal and names a print that checked nothing passes with its own lists,
+        # and fails when those lists are the tool's (a stale partial-skip entry and an unread print).
+        scan_run = subprocess.run(["yq", "-r", '.jobs["skip-forms"].steps[] | select(.name == "Scan") | .run', WORKFLOW],
+                                  capture_output=True, text=True).stdout
+        check("skip-forms step: the workflow's Scan step is read", "sc.py skip-forms" in scan_run, True)
+        old_lit = "{case}: skipped, this filesystem does not clone"
+        new_lit = old_lit + " (renamed)"
+        scan_lists = {"the tree's": {PARTIAL_SKIPS: f"c::t\t{new_lit}\t^w$\tr\n", not_markers_rel: f"crates/c/src/lib.rs\t{nm_said}\tselftest: no skip\n"},
+                      "the tool's": {PARTIAL_SKIPS: f"c::t\t{old_lit}\t^w$\tr\n", not_markers_rel: "# none\n"}}
+
+        def run_scan(tool_files, tree_files):
+            """(the Scan step's exit, the result's status, its failures) with tool_files and tree_files
+            as tool/'s and tree/'s lists."""
+            w = tempfile.mkdtemp(prefix="scan-run-", dir=d)
+            mirror(tool_root, os.path.join(w, "tool"), tool_files)
+            tree = os.path.join(w, "tree")
+            put(tree, "crates/c/src/lib.rs", f'fn t(case: &str) {{\n    eprintln!("{new_lit}");\n    eprintln!("{nm_said}");\n}}\n')
+            for rel, text in tree_files.items():
+                put(tree, rel, text)
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", scan_run], cwd=w,
+                               env=dict(os.environ, SC=os.path.join(w, "sc")), capture_output=True, text=True)
+            try:
+                r = json.load(open(os.path.join(w, "sc", "res", "skip-forms.json")))
+            except (OSError, ValueError):
+                r = {}
+            return p.returncode, r.get("status"), len(r.get("failures", []))
+
+        check("skip-forms step: the scan's lists are the tested commit's (tree/), not the dispatch branch's (tool/)",
+              {"the tree's lists in tree/": run_scan(scan_lists["the tool's"], scan_lists["the tree's"]),
+               "the tool's lists in tree/": run_scan(scan_lists["the tree's"], scan_lists["the tool's"])},
+              {"the tree's lists in tree/": (0, "PASS", 0), "the tool's lists in tree/": (1, "FAIL", 2)})
+
+        # Each row script's `flaky: ` retry (set.sh, nextest.sh, ts.sh, gvisor-run.sh) reads the tested
+        # commit's known-failures.txt: each flaky-failed call, run with the script's own `tool=` and
+        # `known=` lines, picks a failure that only the tree's list marks `flaky: `, and none that only
+        # the tool's list marks. Each call is two lines, the read and the mapfile of what it printed:
+        # a list the reader could not read (one the commit does not hold, one through a link) stops
+        # the step there, since a step that selected no retry from a list it never read would report
+        # a known flaky failure as NEW.
+        flaky_entry = "checkts\trunner\tcheck:ts\tselftest::flaky\tflaky: selftest\n"
+        scripts_dir = os.path.dirname(os.path.abspath(__file__))
+        retry_calls, call_names = [], []
+        for name, count in (("set.sh", 1), ("nextest.sh", 1), ("ts.sh", 1), ("gvisor-run.sh", 2)):
+            script = open(os.path.join(scripts_dir, name), encoding="utf-8").read().splitlines()
+            tool_lines = [ln for ln in script if ln.startswith("tool=")]
+            known_lines = [ln for ln in script if ln.startswith("known=")]
+            calls = [(script[i].strip(), script[i + 1].strip()) for i, ln in enumerate(script) if "flaky-failed" in ln]
+            check(f"row retries: {name} has one tool= line, one known= line and {count} guarded flaky-failed call(s)",
+                  (len(tool_lines), len(known_lines), len(calls),
+                   [("exit 1" in read, mapped.startswith("mapfile -t flaky")) for read, mapped in calls]),
+                  (1, 1, count, [(True, True)] * count))
+            for i, call in enumerate(calls, 1):
+                call_names.append(f"{name}:{i}")
+                retry_calls.append("\n".join(tool_lines + known_lines + list(call) + [f'printf "%s\\t%s\\n" {name}:{i} "${{flaky[*]}}"']))
+
+        def run_retries(tool_text, tree_text, link=False):
+            """{script:call: the failures it retries, or `stopped <exit>` when it stopped the step} with
+            tool_text and tree_text as tool/'s and tree/'s list. tree_text None: the tested commit holds
+            no list; link: its list is a link to a file outside tree/."""
+            w = tempfile.mkdtemp(prefix="row-retry-", dir=d)
+            mirror(tool_root, os.path.join(w, "tool"), {known_rel: tool_text})
+            os.makedirs(os.path.join(w, "tree", os.path.dirname(known_rel)))
+            if tree_text is not None:
+                put(os.path.join(w, "tree"), known_rel, tree_text)
+            if link:
+                os.rename(os.path.join(w, "tree", known_rel), os.path.join(w, "outside.txt"))
+                os.symlink(os.path.join(w, "outside.txt"), os.path.join(w, "tree", known_rel))
+            failed = json.dumps(result("checkts", "check:ts", "runner", "FAIL", 1, 1, failed=1, failures=["selftest::flaky"]))
+            for rel in ("res/fixture.json", "guest/fixture.json", "guest/gv-builtins.json"):
+                put(w, rel, failed)
+            env = dict(os.environ, GITHUB_WORKSPACE=w, SC=w, SC_TREE=os.path.join(w, "tree"), safe="fixture",
+                       res=os.path.join(w, "guest"))
+            got = {}
+            for name, calls in zip(call_names, retry_calls):
+                p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", calls], cwd=w, env=env,
+                                   capture_output=True, text=True)
+                said = dict(ln.split("\t", 1) for ln in p.stdout.splitlines() if "\t" in ln)
+                got[name] = said.get(name) if p.returncode == 0 else f"stopped {p.returncode}"
+            return got
+
+        check("row retries: each `flaky: ` retry reads the tested commit's list (tree/), not the dispatch "
+              "branch's (tool/), and stops the step when it cannot read it",
+              {"the tree's list": run_retries("# none\n", flaky_entry), "the tool's list": run_retries(flaky_entry, "# none\n"),
+               "no list in the tested commit": run_retries(flaky_entry, None),
+               "the tree's list through a link": run_retries("# none\n", flaky_entry, link=True)},
+              {"the tree's list": {k: "selftest::flaky" for k in call_names}, "the tool's list": {k: "" for k in call_names},
+               "no list in the tested commit": {k: "stopped 1" for k in call_names},
+               "the tree's list through a link": {k: "stopped 1" for k in call_names}})
+
+        # The clippy row's step (clippy.sh) judges each crate against the tested commit's
+        # clippy-baseline.txt. A baseline that is not there, or one reached through a link, leaves the
+        # crate with no result: the step stops there by name, rather than ending 0 with an empty file
+        # the row would read UNKNOWN. The control is the same statement with the tree's own baseline.
+        clippy_src = open(os.path.join(scripts_dir, "clippy.sh"), encoding="utf-8").read().splitlines()
+        verdict_at = next((i for i, ln in enumerate(clippy_src) if ln.strip().startswith('python3 "$tool/sc.py" clippy ')), None)
+        verdict_end = next((i for i in range(verdict_at or 0, len(clippy_src)) if "exit 1" in clippy_src[i]), None)
+        check("clippy step: the row's verdict call is read, and it stops the step when the reader fails",
+              (verdict_at is not None, verdict_end is not None and verdict_end > verdict_at), (True, True))
+        clippy_call = "\n".join(["declare -A rc secs dir lib", 'rc[$c]=0; secs[$c]=1; dir[$c]=-; lib[$c]=-'] +
+                                [ln.strip() for ln in clippy_src[verdict_at or 0:(verdict_end or verdict_at or 0) + 1]])
+
+        def run_clippy_step(case):
+            """(the step's exit, whether it named the baseline it could not read, the crate's status)
+            of the clippy row's verdict call on a tree whose clippy-baseline.txt is its own file, is
+            not there, or is a link to a file outside the tree."""
+            w = tempfile.mkdtemp(prefix="clippy-step-", dir=d)
+            tree = os.path.join(w, "tree")
+            os.makedirs(os.path.join(tree, os.path.dirname(CLIPPY_BASELINE)))
+            if case != "no baseline":
+                put(tree, CLIPPY_BASELINE, "# none\n")
+            if case == "a linked baseline":
+                os.rename(os.path.join(tree, CLIPPY_BASELINE), os.path.join(w, "outside.txt"))
+                os.symlink(os.path.join(w, "outside.txt"), os.path.join(tree, CLIPPY_BASELINE))
+            os.makedirs(os.path.join(w, "sc", "res", "logs"))
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", clippy_call], cwd=tree,
+                               env=dict(os.environ, tool=scripts_dir, SC=os.path.join(w, "sc"), SC_TREE=tree,
+                                        res=os.path.join(w, "sc", "res"), c="pi-vfs"), capture_output=True, text=True)
+            out = p.stdout + p.stderr
+            try:
+                status = json.load(open(os.path.join(w, "sc", "res", "clippy-pi-vfs.json")))["status"]
+            except (OSError, ValueError):
+                status = None
+            return p.returncode, ("no clippy baseline at" in out or "is a link, so" in out), status
+
+        check("clippy step: a clippy baseline the step cannot read stops it by name, and leaves no result",
+              {c: run_clippy_step(c) for c in ("its baseline the tree's file", "no baseline", "a linked baseline")},
+              {"its baseline the tree's file": (0, False, "UNKNOWN"), "no baseline": (1, True, None),
+               "a linked baseline": (1, True, None)})
+
+        # Every checkout of the tree under test is the tested commit, whose lists the jobs read: each
+        # `path: tree` checkout of sami-checks.yml names ref ${{ needs.plan.outputs.commit }}, each of the
+        # workflows it calls with that commit (sami-checks-gvisor.yml, sami-rust-test.yml) names
+        # ${{ inputs.commit }}, and each such call passes the plan's commit. A checkout with no ref is the
+        # dispatch branch's, whose lists its job would then read.
+        wf_dir = os.path.dirname(WORKFLOW)
+        refs = {}
+        for name, want in (("sami-checks.yml", "${{ needs.plan.outputs.commit }}"), ("sami-checks-gvisor.yml", "${{ inputs.commit }}"),
+                           ("sami-rust-test.yml", "${{ inputs.commit }}")):
+            q = subprocess.run(["yq", "-r", '.jobs[] | select(has("steps")) | .steps[] | select(.with.path == "tree") | (.with.ref // "none")',
+                                os.path.join(wf_dir, name)], capture_output=True, text=True)
+            got = q.stdout.splitlines()
+            refs[name] = (q.returncode, len(got) > 0, sorted(set(got)) == [want])
+        q = subprocess.run(["yq", "-r", '.jobs[] | select(has("uses")) | select(.uses | test("sami-checks-gvisor|sami-rust-test")) | (.with.commit // "none")',
+                            WORKFLOW], capture_output=True, text=True)
+        got = q.stdout.splitlines()
+        refs["the calls of sami-checks.yml"] = (q.returncode, len(got) > 0, sorted(set(got)) == ["${{ needs.plan.outputs.commit }}"])
+        check("checkouts: every tree/ checkout is the tested commit (each ref read, none missing)", refs, {k: (0, True, True) for k in refs})
+
+    tested_list_rows()
     check("summary step: the step ends with the summary's exit", {k: ran[k][0] for k in ("pass", "fail", "unknown", "fail and unknown")},
           {"pass": 0, "fail": 1, "unknown": 2, "fail and unknown": 1})
     rc, out = ran["dangling"][:2]
@@ -4737,7 +5878,7 @@ def selftest():
     # and ends 2, with an UNKNOWN annotation; a fault stays FAIL and 1.
     got_unwritten = {}
     for what in ("results-json", "step-summary", "output"):
-        rc, out, vf, md, ss, notice = ran[what]
+        rc, out, vf, md, ss, notice = ran[what][:6]
         got_unwritten[what] = (rc, vf, notice, "**Exit 2 (UNKNOWN)**: every row that ran passed, but" in md, "**Exit 0 (PASS)**" in md,
                                "::error title=sami-checks summary::UNKNOWN: " in out)
         got_unwritten[what + ", a fault"] = tuple(ran[what + ", a fault"][i] for i in (0, 2, 5))
@@ -4891,12 +6032,76 @@ def selftest():
     o1 = record_retry(rj, "k", rl, "4 threads")
     open(rl, "w").write(ev("k", "ok"))
     o2 = record_retry(rj, "k", rl, "alone")
+    # An event glued behind a child's unfinished line is read by nobody, so the retry that holds
+    # one did not report that test: `fail`, never a pass on a line of another shape.
     open(rl, "w").write(ev("a", "ok") + "test k ... " + ev("k", "ok") + ev("q", "failed"))
     o3 = record_retry(rj, "k", rl, "4 threads")
     check("record_retry of the whole unit and of the test alone", (o1, o2, o3, json.load(open(rj))["retries"]["k"]),
-          ("fail", "partial", "pass", [{"outcome": "fail", "ran": 3, "of": 3, "shape": "4 threads", "scope": "whole-unit"},
+          ("fail", "partial", "fail", [{"outcome": "fail", "ran": 3, "of": 3, "shape": "4 threads", "scope": "whole-unit"},
                                        {"outcome": "partial", "ran": 1, "of": 3, "shape": "alone", "scope": "whole-unit"},
-                                       {"outcome": "pass", "ran": 3, "of": 3, "shape": "4 threads", "scope": "whole-unit"}]))
+                                       {"outcome": "fail", "ran": 2, "of": 3, "shape": "4 threads", "scope": "whole-unit"}]))
+    # A child's own record holding an `ok` event of the same test inside one of its fields is no
+    # result either: the retry failed, and reading JSON nested in output would have passed it.
+    nested = json.dumps({"type": "log", "replayed_result": json.loads(ev("k", "ok"))})
+    open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + nested + "\n" + ev("q", "failed"))
+    check("record_retry with an ok event nested in a child's record", record_retry(rj, "k", rl, "4 threads"), "fail")
+
+    def fresh_retry(name):
+        """A result of the same failed unit, for a row that reads what the retry wrote into it."""
+        path = os.path.join(d, name)
+        json.dump(result("set-runner", "pi-shell::zle_pty", "runner", "FAIL", 101, 1, passed=1, failed=2,
+                         failures=["k", "q"], tests=[("a", 1.0), ("k", 1.0), ("q", 1.0)]), open(path, "w"))
+        return path
+
+    def suite_ev(event="ok", **kw):
+        return json.dumps(dict({"type": "suite", "event": event}, **kw)) + "\n"
+
+    # The runner recovers a result from libtest's --logfile when the event on stdout was cut. That
+    # file holds the verdict and not a line of the test's own output, so the retry read nothing
+    # that can pass the test: `fail`, and the retry says why. The control is the same event with
+    # the test's own output.
+    rjr = fresh_retry("retry-recovered.json")
+    recovery = ("This result comes from libtest's --logfile (libtest-bound.py): its event on stdout "
+                "was cut.\n")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "ok", recovery) + ev("q", "ok") + suite_ev(passed=3, failed=0))
+    o_rec = record_retry(rjr, "k", rl, "4 threads")
+    got_rec = json.load(open(rjr))
+    rjc = fresh_retry("retry-recovered-control.json")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "ok", "ordinary output\n") + ev("q", "ok") + suite_ev(passed=3, failed=0))
+    o_ctl = record_retry(rjc, "k", rl, "4 threads")
+    check("record_retry of a result the runner took from --logfile, and of the same event with the test's own output",
+          (o_rec, "--logfile" in got_rec["retries"]["k"][0].get("unread", ""), got_rec.get("status"), o_ctl,
+           json.load(open(rjc))["status"]),
+          ("fail", True, "FAIL", "pass", "FAIL"))
+    # A retry whose runner reports tests it never ran tested this unit no better than the attempt
+    # before it, however its own events read: the unit is UNKNOWN by that count, as a first
+    # attempt with the same record is. The control is the same retry with none left to run.
+    rjn = fresh_retry("retry-not-run.json")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "ok") + ev("q", "ok") + suite_ev("failed", passed=3, failed=0, not_run=7))
+    o_nr = record_retry(rjn, "k", rl, "4 threads")
+    got_nr = json.load(open(rjn))
+    rjn0 = fresh_retry("retry-not-run-none.json")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "ok") + ev("q", "ok") + suite_ev(passed=3, failed=0, not_run=0))
+    o_nr0 = record_retry(rjn0, "k", rl, "4 threads")
+    check("record_retry of a retry whose runner reported 7 tests it never ran, and of the same retry with none left to run",
+          (o_nr, got_nr["status"], "not_run=7" in got_nr.get("note", ""),
+           "not_run=7" in got_nr["retries"]["k"][0].get("unread", ""), o_nr0, json.load(open(rjn0))["status"]),
+          ("pass", "UNKNOWN", True, True, "pass", "FAIL"))
+    # An `ok` of the same test written after the retry's own suite end (a child replaying a record,
+    # another run's log in the same file) is no result of that retry: it passes nothing, and the
+    # unit is UNKNOWN by name. The control is the same failed retry without that line.
+    rja = fresh_retry("retry-after-end.json")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + ev("q", "failed")
+                        + suite_ev("failed", passed=1, failed=2) + ev("k", "ok"))
+    o_af = record_retry(rja, "k", rl, "4 threads")
+    got_af = json.load(open(rja))
+    rjg = fresh_retry("retry-genuine-failed.json")
+    open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + ev("q", "failed") + suite_ev("failed", passed=1, failed=2))
+    o_gf = record_retry(rjg, "k", rl, "4 threads")
+    check("record_retry with an ok after the retry's own end, and the same failed retry without it",
+          (o_af, got_af["status"], "after the retry's own end: k" in got_af.get("note", ""), o_gf,
+           json.load(open(rjg))["status"]),
+          ("fail", "UNKNOWN", True, "fail", "FAIL"))
     # nextest's and bun's retries are JUnit reports of the whole unit.
     jb = os.path.join(d, "bun-retry.xml")
     open(jb, "w").write('<testsuites><testsuite name="test/x.test.ts"><testsuite name="PDF pages"><testcase '
@@ -6363,9 +7568,11 @@ def selftest():
             json.dump(about, open(os.path.join(prev3, "about.json"), "w"))
         return prev3
 
-    def summary3(previous, plant_env="", rows_env=None, rust_env="rust_test=failure rust_test_macos=success"):
-        """cmd_summary on res3 against PREVIOUS (SC_PREVIOUS; None: unset): (its summary, its verdict record)."""
-        env = dict(SC_PLANT=plant_env, SC_VERDICT=vfile, SC_ROWS=rows_env, SC_RUST_TESTS=rust_env, SC_PREVIOUS=previous)
+    def summary3(previous, plant_env="", rows_env=None, rust_env="rust_test=failure rust_test_macos=success", base=None):
+        """cmd_summary on res3 against PREVIOUS (SC_PREVIOUS; None: unset) and BASE (SC_BASE, the
+        merge base's report; None: unset): (its summary, its verdict record)."""
+        env = dict(SC_PLANT=plant_env, SC_VERDICT=vfile, SC_ROWS=rows_env, SC_RUST_TESTS=rust_env, SC_PREVIOUS=previous,
+                   SC_BASE=base)
         kept_env = {k: os.environ.get(k) for k in env}
         for k, v in env.items():
             if v is None:
@@ -6467,6 +7674,44 @@ def selftest():
     check("finding_keys: a CHANGELOG counts each kind of rewrite it needs",
           finding_keys("changelog", clog3.format(2)), {"packages/y/CHANGELOG.md: removed empty heading(s)": 2,
                                                        "packages/y/CHANGELOG.md: collapsed release(s)": 3})
+    # A ts row's failure that the tested commit's merge base with E9 fails as well is the base's,
+    # not this commit's: it reads KNOWN, naming the run the comparison read (read_base). A failure
+    # the base does not have still FAILs, whatever else the base fails; a row that is no test row
+    # (set-runner here, and checkts) is never compared, so its failure stays FAIL even when the
+    # base report holds it; and a base report that could not be read leaves the failure UNKNOWN,
+    # named, never PASS and never known.
+    base3dir = prev3 + "-base"
+    from_base3 = "run 2 (a hand-made merge base), of bbbbbbbbbbbb"
+
+    def base3(results=None, about=None):
+        """A merge base's report in base3dir: results.json (RESULTS) and about.json (ABOUT)."""
+        shutil.rmtree(base3dir, ignore_errors=True)
+        os.makedirs(base3dir)
+        if results is not None:
+            json.dump(results, open(os.path.join(base3dir, "results.json"), "w"))
+        if about is not None:
+            json.dump(about, open(os.path.join(base3dir, "about.json"), "w"))
+        return base3dir
+
+    base_read = {}
+    for label, base3arg in (
+            ("the base fails the same test", lambda: base3([unit3(ca3[0], ["moved::t"]), unit3(set3, ["standing::t", "newly::t"])],
+                                                           {"from": from_base3})),
+            ("the base fails another test", lambda: base3([unit3(ca3[0], ["elsewhere::t"])], {"from": from_base3})),
+            ("the base fails it in another unit", lambda: base3([unit3(ca3[1], ["moved::t"])], {"from": from_base3})),
+            ("no base report", lambda: None),
+            ("a base report the step could not get", lambda: base3(None, {"from": from_base3, "why": "run 2's sc-report expired"}))):
+        out3b, rec3b = summary3(previous3(prev_units3), base=base3arg())
+        rows3b = rec3b.get("rows") or {}
+        base_read[label] = (rows3b.get("ts-ca"), rows3b.get("set-runner"), from_base3 in out3b)
+    check("summary: a ts failure the merge base fails too reads KNOWN by the base's run, one it does not have still FAILs, "
+          "a row that is no test row is never compared, and a base report that could not be read reads UNKNOWN, never PASS",
+          base_read,
+          {"the base fails the same test": ("KNOWN", "FAIL", True),
+           "the base fails another test": ("FAIL", "FAIL", False),
+           "the base fails it in another unit": ("FAIL", "FAIL", False),
+           "no base report": ("UNKNOWN", "FAIL", False),
+           "a base report the step could not get": ("UNKNOWN", "FAIL", True)})
     # A previous report that could not be read is UNKNOWN, naming why, never an empty first_seen: none
     # named, its results.json missing, one that does not parse, one that holds no result or no unit
     # results, and the fetch step's own reason (about.json).
@@ -6665,6 +7910,59 @@ def selftest():
           (None, "none of the newest 2 completed sami-checks runs on a push of release-candidate is a run before this one, of another commit"))
     check("previous-report: the list of runs could not be read", fetch({})[:2],
           (None, f"the previous run could not be found: gh api {runs_at} exited 1: gh: Not Found (HTTP 404)"))
+    # base-report, the step that fetches it: the newest completed run that tested the merge base,
+    # which the compare API names without a fetch. A merge base that is the tested commit itself
+    # (a member already composed into E9) reads nothing, so that no commit judges its own failures.
+    base_runs_at = f"repos/o/r/actions/workflows/sami-checks.yml/runs?status=completed&per_page={BASE_RUNS}"
+    base_arts_at = "repos/o/r/actions/runs/{}/artifacts?name=sc-report&per_page=10"
+
+    def base_arts(i, expired=False):
+        return {"artifacts": [{"id": 50 + i, "name": "sc-report", "expired": expired, "expires_at": "2026-12-01T00:00:00Z"}]}
+
+    def base_run(i, sha):
+        return {"id": i, "head_sha": "d" * 40, "display_title": f"sami checks {sha * 40}",
+                "html_url": f"https://github.com/o/r/actions/runs/{i}"}
+
+    base_good = {"repos/o/r/compare/e9...{}".format("c" * 40): {"merge_base_commit": {"sha": "b" * 40}},
+                 base_runs_at: {"workflow_runs": [base_run(200, "c"), base_run(199, "b"), base_run(198, "b")]},
+                 base_arts_at.format(199): base_arts(199),
+                 "repos/o/r/actions/artifacts/249/zip": zipped({"results.json": json.dumps([unit3(ca3[0], ["moved::t"])])})}
+    fetched_base = os.path.join(d, "fetched-base")
+
+    def fetch_base(routes, commit="c" * 40, ref="e9"):
+        shutil.rmtree(fetched_base, ignore_errors=True)
+        env = dict(GITHUB_REPOSITORY="o/r", SC_COMMIT=commit, SC_E9_REF=ref)
+        kept_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                about = base_report(fetched_base, fake_api(routes))
+        finally:
+            for k, v in kept_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return about["run"], about["why"], sorted(os.listdir(fetched_base))
+
+    own_base = dict(base_good, **{"repos/o/r/compare/e9...{}".format("c" * 40): {"merge_base_commit": {"sha": "c" * 40}}})
+    check("base-report: the newest completed run of the merge base, and no run of a commit that is its own merge base",
+          {"a merge base with a run": fetch_base(base_good),
+           "the tested commit is the merge base": fetch_base(own_base),
+           "no run of the merge base": fetch_base(dict(base_good, **{base_runs_at: {"workflow_runs": [base_run(200, "c")]}})),
+           "the merge base's sc-report expired": fetch_base(dict(base_good, **{base_arts_at.format(199): base_arts(199, expired=True)})),
+           "the compare could not be read": fetch_base({k: v for k, v in base_good.items() if not k.startswith("repos/o/r/compare")})},
+          {"a merge base with a run": (199, None, ["about.json", "results.json"]),
+           "the tested commit is the merge base":
+               (None, "the tested commit is itself the merge base with e9, so a failure of its own would read as the base's",
+                ["about.json"]),
+           "no run of the merge base": (None, "none of the newest 1 completed sami-checks runs tested the merge base bbbbbbbbbbbb",
+                                        ["about.json"]),
+           "the merge base's sc-report expired":
+               (199, "run 199's sc-report expired at 2026-12-01T00:00:00Z (an sc-report is kept 30 days)", ["about.json"]),
+           "the compare could not be read":
+               (None, "the merge base of cccccccccccc and e9 could not be read: gh api repos/o/r/compare/e9..."
+                + "c" * 40 + " exited 1: gh: Not Found (HTTP 404)", ["about.json"])})
     check("previous-report: the run the dispatch input names", fetch(dict(good, **{"repos/o/r/actions/runs/97": gh_run(97, "a")}), "97"),
           (97, None, ["about.json", "results.json"]))
     check("previous-report: a named run that is not there", fetch(good, "7")[:2],
@@ -6924,6 +8222,31 @@ def selftest():
           read_findings(findings_at({("rust-test", "rust-test"): "finding\tt\tm\nend\t\u00b2\n"})
                         + "/sc-findings-rust-test/rust-test.tsv")[1],
           "its line 2 is no record of a findings file: 'end\\t\u00b2'")
+
+    # The selftest removes the directory it makes however it ends. The count is of what appears
+    # under a TMPDIR of this row's own, so it reads the entry point a real run goes through
+    # (selftest_in_temp), not a copy of its rule; the three bodies are the three ways a run ends.
+    left = {}
+    for case, body in (("a body that returns", lambda w: "done"),
+                       ("a body that fails", lambda w: sys.exit("the body failed")),
+                       ("a body that raises", lambda w: 1 / 0)):
+        private = tempfile.mkdtemp(prefix="selftest-tmpdir-", dir=d)
+        kept_tmpdir, kept_tempdir = os.environ.get("TMPDIR"), tempfile.tempdir
+        os.environ["TMPDIR"], tempfile.tempdir = private, private
+        before = len(os.listdir(private))
+        try:
+            selftest_in_temp(body)
+        except (SystemExit, ZeroDivisionError):
+            pass
+        finally:
+            tempfile.tempdir = kept_tempdir
+            if kept_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = kept_tmpdir
+        left[case] = (before, len(os.listdir(private)))
+    check("the selftest removes the directory it makes, on a pass and on a failure", left,
+          {"a body that returns": (0, 0), "a body that fails": (0, 0), "a body that raises": (0, 0)})
 
     if fails:
         for f in fails:
@@ -7445,7 +8768,7 @@ def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="chan
 # fails while a tracked Cargo.toml outside the root workspace is missing there; the Rust tests run
 # each one listed). rustfmt reads the rustfmt.toml nearest each file, so a workspace with none of its
 # own takes the root's, as a developer's `cargo fmt` there does.
-RUSTFMT_WORKSPACES_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sami", "rust-test-cargo-workspaces.txt")
+RUSTFMT_WORKSPACES_LIST = ".github/sami/rust-test-cargo-workspaces.txt"
 # `cargo fmt -v` lists each target root it gives rustfmt (`[lib (2024)] "<path>"`); `--check` prints
 # `Diff in <path>:<line>:` before each block of changes, then its lines (` `, `-`, `+`), and
 # `Incorrect newline style in <path>` for a file whose line endings rustfmt.toml's newline_style
@@ -7468,15 +8791,14 @@ RUSTFMT_CONFIG = re.compile(r"^Using rustfmt config file (.+) for (.+)$")
 DIFF_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def rustfmt_workspaces(path=RUSTFMT_WORKSPACES_LIST):
+def rustfmt_workspaces(path=None):
     """The manifests of the cargo workspaces the rustfmt row checks, relative to the tree: Cargo.toml,
-    then the first word of each entry line of the list (as rust-test-lists.sh's list_entries reads
-    it), in its order. None when the list cannot be read."""
-    lines = read_lines(path)
-    if lines is None:
-        return None
+    then the first word of each entry line of the list (by default the tested commit's, tree_list), as
+    rust-test-lists.sh's list_entries reads it, in its order. A list that is not there, or one
+    reached through a link, stops sc.py by name (tested_list_lines): the row would otherwise check
+    the root workspace alone and say nothing of the list it could not read."""
     out = ["Cargo.toml"]
-    for line in lines:
+    for line in tested_list_lines(tree_list(RUSTFMT_WORKSPACES_LIST) if path is None else path, "list of cargo workspaces"):
         if line.strip() and not line.startswith("#") and line.split()[0] not in out:
             out.append(line.split()[0])
     return out
@@ -7813,10 +9135,7 @@ def plant_rustfmt(tree):
     """The rustfmt row's plant: PLANTS' function line appended to each listed workspace's first
     target root."""
     _, text, _ = PLANTS["rustfmt"]
-    workspaces = rustfmt_workspaces()
-    if workspaces is None:
-        sys.exit(f"::error::no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST} for the rustfmt plant")
-    for m in workspaces:
+    for m in rustfmt_workspaces():
         try:
             meta = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path",
                                               os.path.join(tree, m)], capture_output=True, text=True, check=True).stdout)
@@ -8389,6 +9708,8 @@ def main(argv):
         print(json.dumps(cmd_skip_forms(*a)))
     elif c == "skip-lines":
         print(json.dumps(cmd_skip_lines(*a)))
+    elif c == "skip-lines-list":
+        print(f"{len(read_not_markers(*a))} entries in {a[0]}")
     elif c == "flaky-failed":
         for f in flaky_failed(*a):
             print(f)
@@ -8402,10 +9723,7 @@ def main(argv):
     elif c == "changelog":
         print(json.dumps(parse_changelog(*a)))
     elif c == "rustfmt-workspaces":
-        ws = rustfmt_workspaces()
-        if ws is None:
-            sys.exit(f"::error::no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST}")
-        print("\n".join(ws))
+        print("\n".join(rustfmt_workspaces()))
     elif c == "rustfmt":
         print(json.dumps(parse_rustfmt(*a)))
     elif c == "membench-bin":
@@ -8431,6 +9749,8 @@ def main(argv):
         print(json.dumps(parse_subagent_memory(*a)))
     elif c == "subagent-memory-plant":
         cmd_subagent_memory_plant(*a)
+    elif c == "base-report":
+        base_report(*a)
     elif c == "previous-report":
         previous_report(*a)
     elif c == "rust-findings":
