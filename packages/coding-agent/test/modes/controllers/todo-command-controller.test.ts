@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { TodoCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/todo-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -16,7 +17,15 @@ function setup(phases: TodoPhase[] = []) {
 	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
 	const sessionManager = { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() };
-	const session = { getTodoPhases: () => phases, commitTodoPhases: vi.fn(), sessionManager };
+	const session = {
+		getTodoPhases: () => phases,
+		commitTodoPhases: vi.fn(),
+		recordIdle: ({ make, save }: IdleRecord) => {
+			make?.();
+			save?.();
+		},
+		sessionManager,
+	};
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
 		session,

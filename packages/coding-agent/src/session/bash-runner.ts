@@ -13,6 +13,8 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { OutputSink } from "../tools/streaming-output";
+import type { IdleRecord } from "./agent-session-types";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -64,12 +66,16 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
+	/** Undefined admits the command at once; otherwise resolves once it may start, or false when it never may. */
+	admitCommand(signal: AbortSignal): Promise<boolean> | undefined;
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
 export class BashRunner {
 	readonly #host: BashRunnerHost;
-	#abortControllers = new Set<AbortController>();
+	#abortControllers = new Map<AbortController, "waiting" | "active">();
+	#disposing = false;
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -95,12 +101,30 @@ export class BashRunner {
 		onChunk?: (chunk: string) => void,
 		options?: BashExecuteOptions,
 	): Promise<BashResult> {
+		const abortController = new AbortController();
+		this.#abortControllers.set(abortController, "waiting");
+		try {
+			while (!this.#disposing && !abortController.signal.aborted) {
+				const admission = this.#host.admitCommand(abortController.signal);
+				if (!admission) break;
+				if (!(await admission)) {
+					abortController.abort();
+					break;
+				}
+			}
+			if (this.#disposing || abortController.signal.aborted) {
+				this.#abortControllers.delete(abortController);
+				return { exitCode: undefined, cancelled: true, ...(await new OutputSink().dump("cancelled")) };
+			}
+		} catch (error) {
+			this.#abortControllers.delete(abortController);
+			throw error;
+		}
+		this.#abortControllers.set(abortController, "active");
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
-		const abortController = new AbortController();
-		this.#abortControllers.add(abortController);
 		try {
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_bash")) {
@@ -190,9 +214,23 @@ export class BashRunner {
 		});
 	}
 
-	/** Cancels every running bash command. */
-	abort(): void {
-		for (const abortController of this.#abortControllers) abortController.abort();
+	/** Cancels every running bash command and, unless `activeOnly`, every one that still waits for its admission. */
+	abort(options?: { activeOnly?: boolean }): void {
+		for (const [controller, state] of this.#abortControllers) {
+			if (options?.activeOnly && state === "waiting") continue;
+			controller.abort();
+			if (state === "waiting") this.#abortControllers.delete(controller);
+		}
+	}
+
+	/** Cancels the commands that wait for their admission: none starts once disposal began. */
+	beginDispose(): void {
+		this.#disposing = true;
+		for (const [controller, state] of this.#abortControllers) {
+			if (state !== "waiting") continue;
+			controller.abort();
+			this.#abortControllers.delete(controller);
+		}
 	}
 
 	/** Waits for every cancelled command's native TERM→KILL cleanup, whichever session it started under. */
@@ -202,7 +240,17 @@ export class BashRunner {
 
 	/** Whether a bash command is currently running. */
 	get isRunning(): boolean {
-		return this.#abortControllers.size > 0;
+		return this.#hasCommand("active");
+	}
+
+	/** Whether a bash command waits for its admission. */
+	get isWaiting(): boolean {
+		return this.#hasCommand("waiting");
+	}
+
+	#hasCommand(state: "waiting" | "active"): boolean {
+		for (const current of this.#abortControllers.values()) if (current === state) return true;
+		return false;
 	}
 
 	/** Whether bash results are waiting for a safe persistence boundary. */
@@ -398,10 +446,14 @@ export class BashRunner {
 
 	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
 		switch (destination.kind) {
-			case "current":
-				this.#host.agent.appendMessage(message);
-				destination.manager.appendMessage(message);
+			case "current": {
+				const { manager } = destination;
+				this.#host.recordIdle({
+					make: () => this.#host.agent.appendMessage(message),
+					save: () => manager.appendMessage(message),
+				});
 				break;
+			}
 			case "detached":
 				destination.manager.appendMessage(message);
 				break;

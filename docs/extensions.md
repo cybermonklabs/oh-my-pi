@@ -429,6 +429,18 @@ immediately; `"nextTurn"` delivery does not emit that immediate display event.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
 
+No turn starts while `/new`, `/clear`, a session switch or a reload replaces the
+conversation. A message that starts no turn is saved at once in the session that
+is being left. A message that asks for a turn (`triggerTurn`, or `"aside"` while
+idle) counts in `ctx.hasPendingMessages()` until the change ends. It then gets
+its turn if its session goes on: after a reload, a refused `/new` or an undone
+switch. If `/new`, `/clear` or a switch left that session, the message is dropped
+with a warning in the log and is saved in neither session, so an extension that
+must not lose it checks the session for it. `pi.sendUserMessage` rejects with
+`PromptDroppedError` meanwhile. What a `session_switch` handler sends belongs to
+the session that was opened and is delivered once the switch ends; the call does
+not wait for that.
+
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
 while streaming, omission queues a steer. Explicit `"steer"` or `"followUp"`

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -72,6 +72,19 @@ describe("AgentSession tool-call loop guard", () => {
 			{ customType: "tool-call-loop-redirect", startedTurn: true },
 			{ message: { role: "assistant" } },
 		]);
+	});
+
+	it("saves the redirect with its own time, so a resume keeps its place", async () => {
+		// Only the message takes its time from `Date.now()`; the entry's own time comes from `new Date()`.
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() - 60_000);
+		const call: [string, Record<string, unknown>] = ["bash", { command: "pytest -q" }];
+		const { session, redirects } = await run(mockTool("bash", "1263 passed"), [call, call], ["wait"]);
+		expect(redirects).toHaveLength(1);
+		const saved = session.sessionManager
+			.buildSessionContext()
+			.messages.find(message => message.role === "custom" && message.customType === "tool-call-loop-redirect");
+		expect(saved?.timestamp).toBe(redirects[0]!.timestamp);
 	});
 
 	it.each([

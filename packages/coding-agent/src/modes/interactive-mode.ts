@@ -1109,32 +1109,37 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
-	 * session there, a display-only message: it emits no message events (this draws it) and, never
-	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed.
+	 * Save a fleet row in the main session and draw it at the end of its transcript (when that is
+	 * shown), a display-only message: it emits no message events (this draws it) and, never in
+	 * context, needs no turn boundary, so a row landing mid-run is saved where it showed.
 	 */
 	#recordFleetRow(row: FleetRow): void {
 		const timestamp = Date.now();
-		if (this.focusedAgentId === undefined) {
-			this.#presenter.presentMessage({
-				role: "custom",
-				customType: row.customType,
-				content: row.content,
-				display: true,
-				details: row.details,
-				excludeFromContext: true,
-				timestamp,
-			});
-		}
-		this.session.sessionManager.appendCustomMessageEntry(
-			row.customType,
-			row.content,
-			true,
-			row.details,
-			"agent",
-			timestamp,
-			true,
-		);
+		const { session } = this;
+		session.recordIdle({
+			save: () =>
+				session.sessionManager.appendCustomMessageEntry(
+					row.customType,
+					row.content,
+					true,
+					row.details,
+					"agent",
+					timestamp,
+					true,
+				),
+			paint: () => {
+				if (this.focusedAgentId !== undefined) return;
+				this.#presenter.presentMessage({
+					role: "custom",
+					customType: row.customType,
+					content: row.content,
+					display: true,
+					details: row.details,
+					excludeFromContext: true,
+					timestamp,
+				});
+			},
+		});
 	}
 
 	/**

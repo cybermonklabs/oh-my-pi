@@ -2583,6 +2583,9 @@ export interface ExtensionAPI {
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
 	 *
+	 * A message that asks for a turn while `/new`, `/clear` or a switch leaves the session is dropped with a
+	 * warning in the log; an extension that must not lose it checks the session for it. A reload keeps it.
+	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session.
 	 */
@@ -2599,7 +2602,8 @@ export interface ExtensionAPI {
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
 	 *  `origin: "outside"` marks input relayed from outside the session (see {@link sendMessage}).
-	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap). */
+	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort, cost cap, or a session
+	 *  change under way). From a `session_switch` handler it is sent once the switch ends. */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
 
 	/**

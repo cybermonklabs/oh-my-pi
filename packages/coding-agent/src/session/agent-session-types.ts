@@ -127,6 +127,13 @@ export interface HandedOffJob {
 	label: string;
 }
 
+/** A no-turn append. Held records are all made and saved before any of their paints run. */
+export interface IdleRecord {
+	readonly make?: () => void;
+	readonly save?: () => void;
+	readonly paint?: () => void;
+}
+
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
 	/** Full command line of a job that runs a process. */
@@ -912,6 +919,8 @@ export interface EphemeralTurnOptions {
 	 * Names the turn in the session journal (`recap`, `btw`). When set and no
 	 * `onUsage` is given, every billed attempt is written as a `model_usage` entry
 	 * with its reply; the prompt is left out, since the turn reads the conversation.
+	 * A `/btw` entry stays off the active path, so billing cannot invalidate the answer's promotion, and the
+	 * result's {@link BtwAssistantMessage.btwUsageOrigin} names it for `AgentSession.branchFromBtw`.
 	 */
 	purpose?: string;
 	signal?: AbortSignal;
@@ -920,10 +929,28 @@ export interface EphemeralTurnOptions {
 	replyMaxBytes?: number;
 }
 
+/**
+ * The `model_usage` row that billed a `/btw` answer, named by its persisted identity. Plain JSON, so the
+ * binding survives a caller serializing the answer; `AgentSession.branchFromBtw` checks it against that row and
+ * strips it before the answer joins a conversation.
+ */
+export interface BtwUsageOrigin {
+	/** Journal (`SessionManager.getSessionId()`) the row was written to. */
+	sessionId: string;
+	entryId: string;
+	/** The leaf the side turn read, which the row hangs under and promotion must still stand on. */
+	parentId: string | null;
+	/** The row's timestamp: the provider reply's own time. */
+	timestamp: string;
+}
+
+/** A side turn's reply; a `/btw` turn whose call was billed carries its billing row. */
+export type BtwAssistantMessage = AssistantMessage & { btwUsageOrigin?: BtwUsageOrigin };
+
 /** A side-turn response that is not appended to session history. */
 export interface EphemeralTurnResult {
 	replyText: string;
-	assistantMessage: AssistantMessage;
+	assistantMessage: BtwAssistantMessage;
 	/**
 	 * What the turn added after its prompt, in order: each tool round's call and results (`readTools`), then the
 	 * final reply without tool calls. Replayed as `history` (after the prompt), a later side turn sees what this

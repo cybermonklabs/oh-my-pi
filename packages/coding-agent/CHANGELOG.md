@@ -43,7 +43,8 @@
 
 - The HTML export (`/export`, `omp --export`) shows the images of subagent transcripts, which came out as broken pictures. Images that a transcript holds by reference are read in, and nothing is written back to the session store.
 - `/share` and `omp share` replace held secrets in every field of a session that its viewer does not link by, the workspace path and a provider's reason for rewriting the input among them. The session store keeps those fields as they are.
-- A prompt sent while `/new`, a session switch or a reload is under way waits and runs in the session that follows. Before, it could be answered from the old conversation and stored in neither session.
+- While `/new`, `/clear`, a session switch or a reload replaces the conversation, no turn starts. A prompt, a steer or a follow-up sent meanwhile is refused, and its text goes back into the editor; before, it could be answered from the old conversation and stored in neither session. A `!` or `$` command waits and runs in the session that follows. A finished job's result is saved in the session that is left. A message that asks for a turn gets it if its session goes on, and a peer's message is delivered afterwards.
+- `/new` and a session switch that are refused or undone leave the queued messages in the queue, instead of sending them at once.
 - `omp --continue` opens the newest stored session when it cannot be told whether another process holds it, instead of passing it over for an older one.
 - After a `/clear`, a `smolscan` summary no longer brings the cleared conversation back, and an automatic shake no longer counts what it freed there.
 - A thinking level picked between two fallback models is restored on resume.

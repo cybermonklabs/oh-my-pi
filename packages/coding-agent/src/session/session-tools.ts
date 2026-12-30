@@ -2939,6 +2939,33 @@ export class SessionTools {
 		this.#announcedMounts = projection.announcedMounts;
 	}
 
+	/** The roster difference told so far; read around a prompt's notice takes, for {@link returnPromptNotices}. */
+	get toldRoster(): ToolRosterNoticeDetails {
+		return this.#rosterAdvertised;
+	}
+
+	/**
+	 * Counts the mount and roster notices of a prompt that never ran as untold, so the next request carries them. Called
+	 * for the newest prompt first. What a later notice has told since stays told, and a mount or unmount that was undone
+	 * since needs no notice.
+	 */
+	returnPromptNotices(
+		mount: CustomMessage<ToolCommandMountNoticeDetails> | undefined,
+		roster: { before: ToolRosterNoticeDetails; after: ToolRosterNoticeDetails },
+	): void {
+		if (this.#rosterAdvertised === roster.after) this.#rosterAdvertised = roster.before;
+		if (!mount?.details) return;
+		const { added, removed } = mount.details;
+		for (const name of added) this.#announcedMounts.delete(name);
+		for (const name of removed) this.#announcedMounts.add(name);
+		const pending = this.#pendingToolCommandMountDelta;
+		this.#pendingToolCommandMountDelta = coalesceNameDelta(
+			pending,
+			added.filter(name => this.#presentedMounts.has(name) || pending?.removed.has(name)),
+			removed.filter(name => !this.#presentedMounts.has(name) || pending?.added.has(name)),
+		);
+	}
+
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
 	#toolCommandNoticeContentKey(notice: CustomMessage<ToolCommandMountNoticeDetails> | undefined): string {
 		if (!notice) return "";

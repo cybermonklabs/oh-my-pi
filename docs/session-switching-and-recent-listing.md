@@ -192,6 +192,18 @@ Failures after the snapshot restore the outgoing runtime state, reconnect/reconc
 
 The recorded model resolves as in startup resume: the first role/default candidate that is registered, enabled, and has credentials configured, retried once after a provider-scoped discovery refresh. When none resolves for a different session, the switch throws `Could not restore model <provider/id>` before `session_switch` and rolls back. A session created with `hasUI` and `allowSessionModelFallback` (the TUI) instead keeps its current model when `retry.modelFallback` is on, and reports `Could not restore model <provider/id>. Using <provider/id>` through `onModelFallback` or a `notice` event. A same-file reload keeps the current model. Callers that choose the model pass `model` (RPC `open_session`/`switch_session` with `provider`/`modelId`); collab replicas pass `keepModel`, since the host's state supplies theirs.
 
+### Input while the conversation is replaced
+
+A switch and a reload hold a reset window from step 2 until the switch can no longer be undone. `/new` holds it until the new session is set up, just before its `session_switch`, and `/clear` until its boundary is stored. Nothing starts a turn in it:
+
+- A prompt, a steer or a follow-up is refused (`PromptDroppedError`), and the TUI puts its text back into the editor.
+- A message that starts no turn (a finished job, a `/tan` result) is saved at once in the session that is being left. Once the target is loaded, a record goes to the session that was opened.
+- A message that asks for a turn gets it afterwards if its session goes on, by a reload or because the switch was undone. Otherwise it is dropped with a warning in the log.
+- A peer's message is kept for a wake afterwards, in the session it was delivered to. A reload delivers what waited before it as well.
+- `!` and `$` commands wait, can be cancelled meanwhile, and run in the session that follows.
+- A `/schedule` prompt that comes due stays pending in its own session.
+- What a `session_switch` handler sends is delivered once the switch ends, and is dropped if the switch is undone.
+
 ## UI state rebuild after interactive switch
 
 `SelectorController.handleResumeSession` invokes `switchSession` first (on the copy a continuation names, found here with `followContinuation` or handed in by the caller). If it returns `false`, the selector stops before applying any new-session UI updates and leaves the existing session/UI unchanged. After a successful switch, it:

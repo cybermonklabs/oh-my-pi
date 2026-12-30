@@ -10,6 +10,7 @@ import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { ty
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { IdleRecord } from "./agent-session-types";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import { takeQueuedGroups } from "./queued-messages";
@@ -24,6 +25,7 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -98,6 +100,11 @@ export class IrcBridge {
 	 */
 	hasWakeable(): boolean {
 		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#idleWakes.length > 0;
+	}
+
+	/** Whether a record that {@link hasWakeable} counts passes `predicate`. */
+	someWakeable(predicate: (record: AgentMessage) => boolean): boolean {
+		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
 	}
 
 	/** Whether any undelivered IRC record remains queued. */
@@ -178,6 +185,17 @@ export class IrcBridge {
 		this.#asides = [];
 		this.#deferredWakes = [];
 		this.#idleWakes = [];
+		return snapshot;
+	}
+
+	/** Snapshots and discards what {@link clearPending} does, for an in-place context reset
+	 *  (`/clear`), except a peer's deferred wake: it waits on a wake hold or on a turn of its
+	 *  own, not on the cleared transcript, so it stays queued. */
+	clearPendingForContextReset(): IrcPendingSnapshot {
+		const snapshot = this.clearPending();
+		const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
+		this.#deferredWakes = snapshot.deferredWakes.filter(isPeer);
+		snapshot.deferredWakes = snapshot.deferredWakes.filter(record => !isPeer(record));
 		return snapshot;
 	}
 
@@ -340,14 +358,10 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
-			this.#host.sessionManager.appendCustomMessageEntry(
-				record.customType,
-				record.content,
-				record.display,
-				record.details,
-				record.attribution ?? "agent",
-			);
+			this.#host.recordIdle({
+				make: () => this.#host.agent.appendMessage(record),
+				save: () => this.#host.sessionManager.appendCustomMessage(record),
+			});
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
