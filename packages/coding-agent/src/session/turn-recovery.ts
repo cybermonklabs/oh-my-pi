@@ -8,7 +8,9 @@ import {
 	isSyntheticToolResultMessage,
 	lastContextIndex,
 	type ThinkingLevel,
+	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
+import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
 	AssistantRetryRecovery,
@@ -74,6 +76,7 @@ import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel, previewLine } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
+import { observedPromptCacheTier, resolvePromptCacheTier } from "./cache-warmer";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
 	EphemeralTurnOptions,
@@ -108,6 +111,7 @@ import { escapeHarnessTags } from "./harness-tags";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "./session-context";
 import {
 	assistantTurnProducedOutput,
+	createBranchSummaryMessage,
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
@@ -143,15 +147,30 @@ import {
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
-import type { CappedRoute, ModelRouter, RouteAnswer, RouteCandidate, RouteFailure, RouteRequest } from "./model-router";
+import {
+	type CappedRoute,
+	FALLBACK_HOLD_ENDED_ENTRY_TYPE,
+	knownCoolingCause,
+	MODEL_COOLDOWN_ENTRY_TYPE,
+	type ModelCooldownEntryData,
+	type ModelRouter,
+	type RouteAnswer,
+	type RouteCandidate,
+	type RouteFailure,
+	type RouteRequest,
+} from "./model-router";
 import {
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	isRouterModelChange,
 	type ModelFallbackCause,
+	PREWALK_MODEL_CHANGE_ROLE,
 	type SessionEntry,
 	type SessionMessageEntry,
 } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { SHAKE_DELTA_TYPE } from "./shake-delta";
+import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage, judgeGateOpen } from "../judgment";
@@ -170,9 +189,12 @@ import {
 import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgFeaturesYieldToAsk,
+	cfgProvidersCacheRetention,
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryFallbackNotice,
+	cfgRetryFallbackReturn,
+	cfgRetryFallbackReturnMaxTokens,
 	cfgRetryModelFallback,
 	cfgRetryRateLimitFallbackMaxContextTokens,
 	cfgRetryUsageAwareFallback,
@@ -407,6 +429,90 @@ export type TextOutputSink = "buffered" | "committed" | "discardable";
  */
 function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean {
 	return stopDetails?.type === "schema_enforcement_failed" || stopDetails?.category === "schema_enforcement_failed";
+}
+
+/** What the return before a compaction takes off a prompt cache's lifetime: a tenth of it, at most five minutes. */
+const FALLBACK_RETURN_CACHE_MARGIN_MS = 5 * 60 * 1000;
+
+/**
+ * The `scheduleAgentContinue` sources of a run that continues a failed or broken call: a retry, `/retry`, a stall,
+ * an empty, unexpected or length stop, a malformed function call, and a context overflow resent after a shake, a
+ * compaction or a context promotion. Such a run is routed as without the hold of `retry.fallbackReturn`, so the
+ * setting does not change where a failed call is retried.
+ */
+export const FAILED_CALL_CONTINUE_SOURCES: ReadonlySet<string> = new Set([
+	// TurnRecovery
+	"automatic-retry",
+	"manual-retry",
+	"malformed-function-call-retry",
+	"stream-stall-continue",
+	"empty-stop-retry",
+	"unexpected-stop-retry",
+	// SessionMaintenance
+	"incomplete-retry",
+	"shake-retry",
+	"compaction-retry",
+	"experimental-context-rollover-retry",
+	"context-promotion-overflow",
+	"promoted-model-overflow",
+	"context-promotion-incomplete",
+]);
+
+/**
+ * Anthropic's error type for an HTTP 429 rate limit, in its own body (`{"type":"rate_limit_error",...}`), escaped in a
+ * gateway's wrapper, or in the short form `429 rate_limit_error: ...`.
+ */
+const ANTHROPIC_RATE_LIMIT_TYPE = /\brate_limit_error\b/;
+/** A spend limit, credits or a plan: the allowances a 429 names when it is spent rather than rate-limited. */
+const SPENT_ALLOWANCE = /\bspend(?:ing)?[\s_-]?(?:limit|cap)|\bcredit|\b(?:plan|subscription|membership)s?\b/i;
+
+/**
+ * Whether the error text of a failed reply is a rate limit or an overload, the failures after which
+ * `retry.fallbackReturn: compaction` holds a session on its fallback: an HTTP 429, 529 or 503, or a text the
+ * rate-limit parser reads as a rate, concurrency or capacity limit. Anthropic's `rate_limit_error` (with no other
+ * status) holds unless it names a spend limit, credits or a plan: its message "would exceed your account's rate limit"
+ * is a rate limit, though the parser reads it as a spent quota. Any other quota the parser reads as exhausted (a plan's
+ * usage limit, the usage check before a turn) holds nothing, whatever its status, nor does any other status (401,
+ * 404, 400, 500).
+ */
+function holdsFallbackText(text: string): boolean {
+	const status = /^\s*(\d{3})\b/.exec(text)?.[1];
+	if ((status === undefined || status === "429") && ANTHROPIC_RATE_LIMIT_TYPE.test(text)) {
+		return !SPENT_ALLOWANCE.test(text);
+	}
+	const reason = parseRateLimitReason(text);
+	if (reason === "QUOTA_EXHAUSTED") return false;
+	if (status !== undefined) return status === "429" || status === "529" || status === "503";
+	return reason === "RATE_LIMIT_EXCEEDED" || reason === "CONCURRENT_LIMIT" || reason === "MODEL_CAPACITY_EXHAUSTED";
+}
+
+/** The kinds a cooldown of a rate limit or an overload records ({@link ModelRouter}), read when no reply text is at hand. */
+const HOLDING_COOLDOWN_KINDS: ReadonlySet<string> = new Set(["rate limit", "too many requests at once", "overloaded"]);
+
+/**
+ * Whether a cooldown of the requested model holds the session on its fallback. `cause` is the kind the cooldown's
+ * transcript entry records; `failure` is the whole error text of the requested model's newest failed reply there, which
+ * decides when present ({@link holdsFallbackText}): the kind of a 429 that carries the usage-limit flag is a usage
+ * limit, whatever its text. A refusal and an extension's report hold nothing. Without a reply, the kind decides: a
+ * rate limit, a concurrency limit or an overload holds. A transcript of an older build records the provider's text as
+ * `<cause>: <text>`, cut after 157 characters; a reply's whole text that the cut text starts decides then.
+ */
+function holdsFallback(cause: string, failure: string | undefined): boolean {
+	const kind = knownCoolingCause(cause);
+	if (kind === undefined) {
+		const recorded = /^(?:error|usage): ([\s\S]*)$/.exec(cause)?.[1];
+		if (recorded === undefined) return false;
+		const cut = /^([\s\S]*)\.\.\.$/.exec(recorded)?.[1];
+		const whole = failure?.trim();
+		return holdsFallbackText(
+			cut !== undefined && whole !== undefined && whole.length > cut.length && whole.startsWith(cut)
+				? whole
+				: recorded,
+		);
+	}
+	if (kind === "content refused" || kind === "reported by an extension") return false;
+	if (failure !== undefined) return holdsFallbackText(failure);
+	return HOLDING_COOLDOWN_KINDS.has(kind);
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -1174,6 +1280,7 @@ export class TurnRecovery {
 
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
+		this.endHoldOnSettledFailure(message, compaction);
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		const saga = this.#takeRetrySaga();
@@ -1197,6 +1304,41 @@ export class TurnRecovery {
 	/** Records that `loopReply`, the object a loop ends with, and `held`, the copy recovery works on, are one reply. */
 	noteLoopReply(held: AssistantMessage, loopReply: AssistantMessage): void {
 		this.#heldReplies.set(loopReply, held);
+	}
+
+	/**
+	 * Ends the hold of a failed turn that no retry or compaction continuation took over ({@link #endHoldOnFailure}):
+	 * the error tail's check, also made by a path that returns before that tail (an active goal's blocked compaction).
+	 */
+	endHoldOnSettledFailure(message: AssistantMessage, compaction: RecoveryCompactionResult): void {
+		if (message.stopReason === "error" && !compaction.continuationScheduled) this.#endHoldOnFailure(message);
+	}
+
+	/**
+	 * Ends the hold of `retry.fallbackReturn: compaction` when the fallback ended a turn with an error nothing retries
+	 * (a 400, 401 or 404 of a model without a chain of its own, a context overflow no compaction cleared): each later
+	 * turn, and the handoff that would end the hold, would fail the same way. A rate limit, an overload, a lost
+	 * connection, a refusal and an abort keep it.
+	 */
+	#endHoldOnFailure(message: AssistantMessage): void {
+		if (cfgRetryFallbackReturn.get(this.#host.settings) !== "compaction") return;
+		const requested = this.#host.requestedModel();
+		const serving = this.#host.model();
+		if (!requested || !serving) return;
+		if (formatModelStringWithRouting(serving) === formatModelStringWithRouting(requested)) return;
+		if (this.#isUsagePreflightBlocked(message)) return;
+		if (this.isClassifierRefusal(message)) return;
+		const id = this.#classifyRetryMessage(message);
+		if (
+			AIError.retriable(id) ||
+			AIError.is(id, AIError.Flag.Abort) ||
+			AIError.is(id, AIError.Flag.UserInterrupt) ||
+			AIError.is(id, AIError.Flag.AccountPolicy) ||
+			holdsFallbackText(message.errorMessage ?? "")
+		) {
+			return;
+		}
+		this.#host.sessionManager.appendCustomEntry(FALLBACK_HOLD_ENDED_ENTRY_TYPE);
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -3206,14 +3348,211 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * With `retry.fallbackReturn: compaction`, the position in `candidates` of the fallback the session stays on
+	 * after a rate limit or an overload of `requested`, its requested model; undefined when it may return. Read from
+	 * the transcript, so a resume, a fork and a revived subagent answer alike: the newest reply came from a fallback,
+	 * and since `requested` last answered there was no compaction `requested` reads, no `/clear` and no model
+	 * choice, or it failed again after it. The failure is the newest cooldown of `requested` recorded there
+	 * ({@link holdsFallback}); with none recorded there, another session's cooldown of `requested` moved this one,
+	 * and that holds too. The router's own records of its moves and returns ({@link isRouterModelChange}) are no
+	 * choice: they end nothing and are read past. A compaction `requested` cannot read (an OpenAI native one) would
+	 * hand it the messages before it, so it ends nothing, and the read goes on past it (the whole branch, not the
+	 * cut: such a compaction is the serving model's cut) with no early return after it: the next automatic compaction
+	 * writes none while `requested` reads the session's routes. An automatic switch (a prewalk or a context promotion)
+	 * is no choice and ends nothing, whichever model it names, unless it switched to the model the newest reply came
+	 * from: those replies are not a fallback's. No hold with compaction off, which nothing would end, or with
+	 * usage-aware fallback under `fail-closed`, whose check before a call ends the turn on a held fallback at its
+	 * reserve. `retry.fallbackReturnMaxTokens` lets a session return while `requested`'s prompt cache still holds the
+	 * prompt it last answered ({@link #promptCacheLifeMs}), no history it read was rewritten since (a shake, a
+	 * tool-result prune, an image drop), and what was added since, `pending` (the run's input no entry records yet)
+	 * included, is at most that many tokens as `requested` counts them.
+	 */
+	#stayingOn(
+		requested: Model,
+		candidates: readonly RouteCandidate[],
+		pending: readonly AgentMessage[],
+	): number | undefined {
+		const settings = this.#host.settings;
+		if (cfgRetryFallbackReturn.get(settings) !== "compaction" || !cfgCompactionEnabled.get(settings)) {
+			return undefined;
+		}
+		if (cfgRetryUsageAwareFallback.get(settings) && cfgRetryUsageReservePolicy.get(settings) === "fail-closed") {
+			return undefined;
+		}
+		const requestedRoute = formatModelStringWithRouting(requested);
+		const asked = this.#host.requestedModel();
+		if (asked && formatModelStringWithRouting(asked) !== requestedRoute) return undefined;
+		const branch = this.#host.sessionManager.getBranchView();
+		let staying: number | undefined;
+		let released = false;
+		let unreadable = false;
+		// A shake or an image drop after the newest answer of `requested` rewrote the history it read.
+		let rewritten = false;
+		let cause: string | undefined;
+		// The newest failed reply of `requested`: its whole error text, which the cooldown's record does not keep.
+		let failure: string | undefined;
+		let switchChecked = false;
+		let answer: AssistantMessage | undefined;
+		let answerIndex = 0;
+		const added: AgentMessage[] = [];
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			// `/clear` drops the context: `requested` is sent only what follows it.
+			if (entry.type === "reset_boundary") {
+				released = true;
+				break;
+			}
+			if (entry.type === "compaction") {
+				if (!canReplayRemoteCompaction(entry.preserveData, requested)) {
+					unreadable = true;
+					continue;
+				}
+				released = true;
+				break;
+			}
+			if (entry.type === "model_change") {
+				// The router's move to a fallback, or its return, is the route serving the session, not a choice.
+				if (isRouterModelChange(entry)) continue;
+				if (entry.role === PREWALK_MODEL_CHANGE_ROLE || entry.role === EPHEMERAL_MODEL_CHANGE_ROLE) {
+					// Only the newest automatic switch before the newest reply chose the model that reply came from.
+					if (staying !== undefined && !switchChecked) {
+						switchChecked = true;
+						const serving = candidates[staying]!.model;
+						if (entry.model === `${serving.provider}/${serving.id}`) return undefined;
+					}
+					continue;
+				}
+				released = true;
+				break;
+			}
+			if (entry.type === "custom") {
+				// The fallback failed for good and nothing served since ({@link #endHoldOnFailure}).
+				if (entry.customType === FALLBACK_HOLD_ENDED_ENTRY_TYPE) {
+					if (staying === undefined) return undefined;
+				} else if (entry.customType === MODEL_COOLDOWN_ENTRY_TYPE) {
+					const data = entry.data as ModelCooldownEntryData | undefined;
+					if (data?.route === requestedRoute && data.cause !== undefined) cause ??= data.cause;
+				} else if (entry.customType === SHAKE_DELTA_TYPE) {
+					rewritten = true;
+				}
+				continue;
+			}
+			// An extension's message and a branch summary are sent with the conversation, so they count.
+			if (entry.type === "custom_message") {
+				const message = customMessageEntryMessage(entry);
+				if (message) added.push(message);
+				continue;
+			}
+			if (entry.type === "branch_summary") {
+				if (entry.summary) added.push(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+				continue;
+			}
+			if (entry.type !== "message") continue;
+			const { message } = entry;
+			if (
+				message.role === "assistant" &&
+				message.stopReason === "error" &&
+				message.provider === requested.provider &&
+				message.model === requested.id
+			) {
+				failure ??= message.errorMessage;
+			}
+			if (message.role === "assistant" && message.stopReason !== "error") {
+				const { provider, model } = message;
+				if (provider === requested.provider && model === requested.id) {
+					answer = message;
+					answerIndex = index;
+					break;
+				}
+				if (staying === undefined) {
+					staying = candidates.findIndex(({ model: route }) => route.provider === provider && route.id === model);
+					if (staying < 1) return undefined;
+				}
+			}
+			added.push(message);
+		}
+		// A run compacts after its return gate, so the fallback may answer once more: only a new failure holds again.
+		if (staying === undefined || (released && cause === undefined)) return undefined;
+		if (cause !== undefined && !holdsFallback(cause, failure)) return undefined;
+		const maxTokens = cfgRetryFallbackReturnMaxTokens.get(settings);
+		if (maxTokens <= 0 || answer === undefined || unreadable || rewritten) return staying;
+		const lifeMs = this.#promptCacheLifeMs(requested, answer);
+		if (lifeMs === undefined || Date.now() - answer.timestamp >= lifeMs) return staying;
+		// The prompt `requested` cached is gone once the history it read was rewritten (a prune, an image drop): a
+		// return would write it again.
+		for (let index = 0; index < answerIndex; index++) {
+			const entry = branch[index]!;
+			if (entry.type !== "message") continue;
+			const { message } = entry;
+			const rewrittenAt =
+				message.role === "toolResult"
+					? message.prunedAt
+					: message.role === "user"
+						? message.historyRewriteAt
+						: undefined;
+			if (rewrittenAt !== undefined && rewrittenAt >= answer.timestamp) return staying;
+		}
+		const tokenizer = this.#tokenizerFor(requested);
+		let tokens = 0;
+		for (const messages of [pending, added]) {
+			for (const message of messages) {
+				tokens += tokenizer.countMessage(message);
+				if (tokens > maxTokens) return staying;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * How long after `answer`, its last reply, `requested`'s prompt cache is taken to hold the prompt: the lifetime of
+	 * the tier the reply wrote, else of the tier its requests ask for (the model's own, else Anthropic's five minutes
+	 * or hour), less {@link FALLBACK_RETURN_CACHE_MARGIN_MS}; undefined when its requests cache nothing.
+	 */
+	#promptCacheLifeMs(requested: Model, answer: AssistantMessage): number | undefined {
+		const retention = cfgProvidersCacheRetention.get(this.#host.settings);
+		const isOAuth = requested.api === "anthropic-messages" && this.#host.modelRegistry.isUsingOAuth(requested);
+		const tier =
+			(answer.usage ? observedPromptCacheTier(answer.usage) : undefined) ??
+			resolvePromptCacheTier(requested, { cacheRetention: retention === "auto" ? undefined : retention }, isOAuth);
+		if (tier === undefined) return undefined;
+		const lifeMs = (requested.promptCache?.[tier] ?? (tier === "long" ? 3600 : 300)) * 1000;
+		return lifeMs - Math.min(FALLBACK_RETURN_CACHE_MARGIN_MS, lifeMs / 10);
+	}
+
+	/** A tokenizer that counts as `model`'s requests do: the agent's when it counts alike, else one kept for it. */
+	#tokenizerFor(model: Model): Tokenizer {
+		const live = this.#host.agent.tokenizer;
+		if (live.countsAlike(model)) return live;
+		if (!this.#returnTokenizer?.countsAlike(model)) this.#returnTokenizer = new Tokenizer(model);
+		return this.#returnTokenizer;
+	}
+
+	#returnTokenizer: Tokenizer | undefined;
+
+	/**
 	 * What the router is asked for a run whose requested model is `requested`: its candidates
 	 * ({@link routeCandidates}), the session's effort cap, and the session's own tests of a candidate. The agent's
 	 * route hook and the record site ask this one request, so the route the record site
 	 * counts on is the route the next run takes. `failed` is the reply the record site drops: the next run sends the
-	 * context without it.
+	 * context without it. While the session stays on a fallback ({@link #stayingOn}), the candidates before that
+	 * fallback, the requested model first, serve only when no other can: among the candidates the usage check admits,
+	 * so a held candidate's own usage still decides first. The hold leaves a failed call alone, which the setting must
+	 * not change: nothing is held while a retry saga is open (`#retryAttempt`: the walk after a failure and the route
+	 * of each retried run), and `options.hold: false` asks without the hold (the run of a continuation of a failed call,
+	 * {@link FAILED_CALL_CONTINUE_SOURCES}). `options.pending` is the input of the run about to start, which the hold's
+	 * early return counts.
 	 */
-	routeRequest(requested: Model, failed?: AssistantMessage): Omit<RouteRequest<RouteCandidate>, "signal"> {
+	routeRequest(
+		requested: Model,
+		failed?: AssistantMessage,
+		options?: { hold?: boolean; pending?: readonly AgentMessage[] },
+	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const candidates = this.routeCandidates(requested);
+		const held =
+			options?.hold === false || this.#retryAttempt > 0
+				? undefined
+				: this.#stayingOn(requested, candidates, options?.pending ?? []);
+		const staying = new Set(candidates.slice(0, held ?? 0));
 		const serving = this.#host.model();
 		const servingRoute = serving && formatModelStringWithRouting(serving);
 		const left = new Set<RouteCandidate>();
@@ -3242,6 +3581,7 @@ export class TurnRecovery {
 		// route that serves are asked whatever their occupancy: a context over their window compacts for them. A new
 		// turn that no fitting model can serve now goes to another one too, where automatic compaction makes room.
 		const router = this.#host.modelRouter();
+		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const mayCompact = !this.isRetrying && cfgCompactionEnabled.get(this.#host.settings);
 		const fitting = new Map<RouteCandidate, boolean>();
 		const fits = (candidate: RouteCandidate): boolean => {
@@ -3262,7 +3602,9 @@ export class TurnRecovery {
 			}
 			if (!mayCompact) return true;
 			anotherFits ??= candidates.some(
-				other => !turnExcludes(other) && router.cooldownOf(other) === undefined && fits(other),
+				other =>
+					// A held session compacts on its fallback; it does not take the whole context back.
+					!staying.has(other) && !turnExcludes(other) && router.cooldownOf(other) === undefined && fits(other),
 			);
 			return anotherFits;
 		};
@@ -3270,9 +3612,18 @@ export class TurnRecovery {
 			candidates,
 			ceiling: model => (model ? this.#host.thinkingLevelCeiling(model) : undefined),
 			excludes: candidate => turnExcludes(candidate) || unfit(candidate),
-			admits: cfgRetryUsageAwareFallback.get(this.#host.settings)
-				? (candidate, signal) => this.#admitsUsage(candidate, signal)
-				: undefined,
+			// A candidate the hold puts back serves only when no candidate after it can, once its usage admits it, and
+			// the hold is the reason it was passed over.
+			admits:
+				usageAware || staying.size > 0
+					? async (candidate, signal) => {
+							const admitted = usageAware ? await this.#admitsUsage(candidate, signal) : true;
+							if (admitted !== true || !staying.has(candidate)) return admitted;
+							return {
+								reserve: `${formatModelStringWithRouting(candidate.model)} waits for the next compaction (retry.fallbackReturn: compaction)`,
+							};
+						}
+					: undefined,
 		};
 	}
 
