@@ -2689,14 +2689,15 @@ export class AcpAgent implements Agent {
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const { errorMessage = "", stopDetails } = lastAssistant;
-				// A refused connection is a transport failure, not a model refusal.
+				const { errorMessage = "", stopDetails, heldByModelCallGuard } = lastAssistant;
+				// A refused connection is a transport failure, not a model refusal, and a held call reached no model.
 				if (
-					stopDetails?.type === "refusal" ||
-					stopDetails?.type === "sensitive" ||
-					/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
-					(/\brefused\b/i.test(errorMessage) &&
-						!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient))
+					!heldByModelCallGuard &&
+					(stopDetails?.type === "refusal" ||
+						stopDetails?.type === "sensitive" ||
+						/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
+						(/\brefused\b/i.test(errorMessage) &&
+							!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient)))
 				) {
 					return "refusal";
 				}

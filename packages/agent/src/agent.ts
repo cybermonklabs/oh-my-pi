@@ -15,6 +15,7 @@ import {
 	type Model,
 	type ModelDoses,
 	type ProviderSessionState,
+	runInModelCallScope,
 	type ServiceTier,
 	type SimpleStreamOptions,
 	streamSimple,
@@ -934,6 +935,12 @@ export class Agent {
 	 * owning session's `sessionId`), so in-process agents' records stay apart.
 	 */
 	logContext: Readonly<Record<string, unknown>> | undefined;
+
+	/**
+	 * The scope of every model call made while this agent runs, its tools' and its hooks' included
+	 * (`runInModelCallScope` in pi-ai). The owning session sets it.
+	 */
+	modelCallScope: object | undefined;
 
 	/**
 	 * Static metadata forwarded to every API request when no resolver is installed
@@ -2529,9 +2536,11 @@ export class Agent {
 		}
 	}
 
-	/** Run `fn` with {@link logContext} on every record it logs. */
+	/** Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}. */
 	#inLogContext<T>(fn: () => T): T {
-		return this.logContext ? logger.withContext(this.logContext, fn) : fn();
+		return runInModelCallScope(this.modelCallScope, () =>
+			this.logContext ? logger.withContext(this.logContext, fn) : fn(),
+		);
 	}
 
 	/**

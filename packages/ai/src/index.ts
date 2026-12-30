@@ -13,6 +13,7 @@ export * from "./rerank";
 export * from "./speech";
 export * from "./transcription";
 export * from "./video";
+export * from "./model-call-guard";
 export * from "./oneshot-retry";
 export * from "./provider-details";
 export * from "./provider-session-state";

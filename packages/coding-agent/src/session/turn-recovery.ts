@@ -2644,6 +2644,7 @@ export class TurnRecovery {
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
 			errorRequiresCompaction: message.errorRequiresCompaction,
+			heldByModelCallGuard: message.heldByModelCallGuard,
 		});
 		message.errorId = id;
 		return id;
@@ -3981,7 +3982,7 @@ export class TurnRecovery {
 	 * replay-unsafe output.
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || message.heldByModelCallGuard) return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;

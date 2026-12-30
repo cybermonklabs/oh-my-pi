@@ -8347,6 +8347,7 @@ export class SessionMaintenance {
 								!summaryProviderRetried &&
 								retrySettings.enabled &&
 								attempt < retrySettings.maxRetries &&
+								!AIError.isHeldModelCall(error) &&
 								!AIError.is(id, AIError.Flag.ContextOverflow) &&
 								(retryAfterMs !== undefined ||
 									AIError.is(id, AIError.Flag.Transient) ||

@@ -9,6 +9,7 @@ It explicitly excludes context-overflow recovery via auto-compaction. Overflow i
 - [`../packages/coding-agent/src/session/agent-session.ts`](../packages/coding-agent/src/session/agent-session.ts)
 - [`../packages/coding-agent/src/session/turn-recovery.ts`](../packages/coding-agent/src/session/turn-recovery.ts) — retry classification, backoff, credential rotation, and model fallback
 - [`../packages/coding-agent/src/session/model-router.ts`](../packages/coding-agent/src/session/model-router.ts) — the model that serves a run, and the record of cooling models
+- [`../packages/coding-agent/src/session/model-cooldown-guard.ts`](../packages/coding-agent/src/session/model-cooldown-guard.ts) — holds the requests beside a run to a cooling model
 - [`../packages/coding-agent/src/session/settings.ts`](../packages/coding-agent/src/session/settings.ts) — `retry.*` setting definitions
 - [`../packages/coding-agent/src/modes/controllers/event-controller.ts`](../packages/coding-agent/src/modes/controllers/event-controller.ts)
 - [`../packages/coding-agent/src/modes/controllers/input-controller.ts`](../packages/coding-agent/src/modes/controllers/input-controller.ts)
@@ -74,6 +75,8 @@ A failure that ends the retries on a model cools it: for the time the provider s
 Every session of the process reads one record, so a model that failed for one agent is passed over by the others. The record names the kind of failure (`rate limit`, `overloaded`); the provider's text stays with the session whose request failed. Worker threads send their cooldowns to the main thread and keep its answer. The session that recorded a cooldown writes it to its transcript (`model-cooldown`), so a resume in a new process keeps it.
 
 A cooldown whose end no provider stated is a guess, that of a usage limit without a time included. It steers a session to another model, and holds none that has no other model to go to or to wait for, such as one whose fallbacks have no key: that session's requests go out at once, whichever session failed. An end the provider stated (a time in the error, a reset in a usage report) holds such a session too, except the one whose own failure recorded it: its next prompt goes out at once.
+
+A cooldown holds the requests beside the runs too, whichever caller makes them: titles, `/btw`, compactions, handoffs, branch summaries, judges, advisors, and an extension's own `completeSimple`. Such a request sends nothing and ends with the error `The route is cooling; no request goes to <model> until <time> (<cause>).` Its reply carries `heldByModelCallGuard: true`; it is not retried and does not count as a failure of the provider. A caller with a next model of its own (a title, a judge, an automatic compaction, an advisor with a chain) goes on to that one. A guess holds a request to the model the session asks for only while its chain names another model to go to or to wait for, with a key or without one. Image, speech, video, embedding, rerank and web-search requests are not held.
 
 ## Retry classification
 

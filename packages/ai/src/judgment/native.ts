@@ -37,6 +37,7 @@ import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copil
 import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
@@ -236,6 +237,8 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 	imageInput?: JudgmentImageInput;
 	/** Fields merged over every encoded request body (e.g. OpenRouter `provider` routing preferences). */
 	extraBody?: Record<string, unknown>;
+	/** The catalog model the judge calls: the model-call guards read it (`addModelCallGuard`). Unset: none is asked. */
+	catalogModel?: Model;
 }
 
 /** Per-call options for {@link NativeJudge.judge}. */
@@ -421,6 +424,7 @@ export class NativeJudge implements Judge {
 	readonly #maxQuestions: number | undefined;
 	readonly #imageInput: JudgmentImageInput | undefined;
 	readonly #extraBody: Record<string, unknown> | undefined;
+	readonly #catalogModel: Model | undefined;
 
 	constructor(options: NativeJudgeOptions) {
 		this.#apiKey = options.apiKey;
@@ -439,6 +443,7 @@ export class NativeJudge implements Judge {
 		this.#maxQuestions = options.maxQuestions;
 		this.#imageInput = options.imageInput;
 		this.#extraBody = options.extraBody;
+		this.#catalogModel = options.catalogModel;
 		const optedIntoImages = options.supportsImages ?? this.#wire.imagesRequireOptIn !== true;
 		if (this.#wire.images !== undefined && optedIntoImages) this.supportsImages = true;
 		this.label = `${this.provider}/${this.model}`;
@@ -448,6 +453,7 @@ export class NativeJudge implements Judge {
 		request: JudgmentRequest<Q>,
 		options?: NativeJudgeCallOptions,
 	): Promise<JudgmentResult<Q>> {
+		if (this.#catalogModel) assertModelCallAllowed(this.#catalogModel);
 		// The state goes to the wire as is, past the message transforms that redact chat requests.
 		const redacted = redactSensitiveInObject(request.state);
 		if (redacted.changed) request = { ...request, state: redacted.result as JudgmentState };
@@ -656,6 +662,7 @@ export class NativeJudge implements Judge {
 			// Each attempt, retries included, waits on the caller's hold (a process pause) before it is sent.
 			await hold?.();
 			signal?.throwIfAborted();
+			if (this.#catalogModel) assertModelCallAllowed(this.#catalogModel);
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
 			try {
@@ -731,6 +738,7 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),
 		extraBody: openRouterDecisionsBody(model),
+		catalogModel: model,
 	});
 }
 

@@ -16,6 +16,7 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -1230,6 +1231,7 @@ export async function requestOpenAiRemoteCompaction(
 	}
 
 	await opts?.beforeDispatch?.();
+	assertModelCallAllowed(model);
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers,
@@ -1348,6 +1350,7 @@ export async function requestRemoteCompaction(
 	if (replacement !== undefined) body = replacement;
 
 	await opts?.beforeDispatch?.();
+	if (opts?.model) assertModelCallAllowed(opts.model);
 	const response = await (opts?.fetch ?? fetch)(endpoint, {
 		method: "POST",
 		headers,

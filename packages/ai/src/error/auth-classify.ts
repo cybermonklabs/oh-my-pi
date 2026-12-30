@@ -8,6 +8,7 @@ import {
 	isClinePassSurfaceGateMessage,
 	isClientAccessDisabledMessage,
 	isCyberPolicyRefusal,
+	isHeldModelCall,
 	isOAuthExpiry,
 	isOpenCodeFreeTierGateMessage,
 	isUsageLimit,
@@ -103,6 +104,7 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
  * 429s (`Too many requests`, per-minute caps) stay in the upstream-backoff lane.
  */
 export function isAuthRetryableError(error: unknown): boolean {
+	if (isHeldModelCall(error)) return false;
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
 	if (isCyberPolicyRefusal(error)) return false;
 	const { status, message } = upstreamFailure(error);

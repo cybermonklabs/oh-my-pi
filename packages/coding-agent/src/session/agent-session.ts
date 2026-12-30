@@ -96,6 +96,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import {
 	type Effort,
+	runInModelCallScope,
 	SERVICE_TIER_UNAVAILABLE_FEATURE,
 	serviceTierFamily,
 	streamSimple,
@@ -615,6 +616,7 @@ import {
 import { expandLeftOutTurns } from "./left-out-turns";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
+import { installModelCooldownGuard } from "./model-cooldown-guard";
 import {
 	type CappedRoute,
 	keylessServing,
@@ -2316,6 +2318,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	readonly #router: ModelRouter;
+	/** The scope of this session's model calls: its cooldown guard judges them, and no other session's does. */
+	readonly #modelCallScope: object = {};
 	/**
 	 * Only a choice writes it: a person's, a setting's, an extension's, prewalk's, a context promotion's, a restore's, a
 	 * host's own write to the agent ({@link requestedModel}).
@@ -4131,10 +4135,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(() => disposed.abort(new Error("Session disposed")));
 		this.#sideStreamFn = (model, context, options) => {
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed.signal]) : disposed.signal;
-			return sideStreamFn(model, context, {
-				...options,
-				beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
-			});
+			return runInModelCallScope(this.#modelCallScope, () =>
+				sideStreamFn(model, context, {
+					...options,
+					beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
+				}),
+			);
 		};
 		this.#sideTools = config.sideTools;
 		this.#sideTernTool = config.sideTernTool;
@@ -4620,6 +4626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return sessionManager.getSessionId();
 			},
 		};
+		this.agent.modelCallScope = this.#modelCallScope;
 		this.#syncAgentSessionId();
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
@@ -4946,6 +4953,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			leaves: signal => this.#leavesRunRoute(signal),
 		});
 		this.addDisposer(() => this.agent.setRouteHook(undefined));
+		this.addDisposer(
+			installModelCooldownGuard(
+				this.#router,
+				() => this.requestedModel && this.#recovery.routeRequest(this.requestedModel),
+				this.#modelCallScope,
+			),
+		);
 		this.#restoreRecordedCooldowns();
 
 		const handoffHost: SessionHandoffHost = {
@@ -5979,9 +5993,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Run session work outside an agent run (prompt setup, manual maintenance) under the agent's log context. */
+	/**
+	 * Run session work outside an agent run (prompt setup, manual maintenance, a title) under the agent's log context,
+	 * in the session's model-call scope.
+	 */
 	#inLogContext<T>(work: () => T): T {
-		return this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work();
+		return runInModelCallScope(this.#modelCallScope, () =>
+			this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work(),
+		);
 	}
 
 	/**
@@ -18495,21 +18514,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (titleSignal.aborted || costGate.check()) return null;
 		// The title request carries user text, so it follows this session's own credential
 		// redaction policy like its conversation requests (see `settingsAwareStreamFn`).
-		const title = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
-			generateSessionTitle(
-				this.#providerBoundary.obfuscateText(firstMessage) ?? firstMessage,
-				this.#modelRegistry,
-				this.settings,
-				sessionId,
-				this.model,
-				provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
-				customSystemPrompt ?? this.#titleSystemPrompt,
-				titleSignal,
-				parentSessionId,
-				(message, prompt) => {
-					costGate.record(message.usage.cost.total);
-					this.#reportTitleUsage(usageOwner, "title", message, prompt);
-				},
+		const title = await this.#inLogContext(() =>
+			withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
+				generateSessionTitle(
+					this.#providerBoundary.obfuscateText(firstMessage) ?? firstMessage,
+					this.#modelRegistry,
+					this.settings,
+					sessionId,
+					this.model,
+					provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
+					customSystemPrompt ?? this.#titleSystemPrompt,
+					titleSignal,
+					parentSessionId,
+					(message, prompt) => {
+						costGate.record(message.usage.cost.total);
+						this.#reportTitleUsage(usageOwner, "title", message, prompt);
+					},
+				),
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;

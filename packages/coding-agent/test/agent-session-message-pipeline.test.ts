@@ -1307,7 +1307,11 @@ describe("AgentSession message pipeline", () => {
 		);
 		const session = makeSession({
 			model,
-			modelRegistry: { getApiKey: vi.fn(async () => "old-key"), resolver } as never,
+			modelRegistry: {
+				getApiKey: vi.fn(async () => "old-key"),
+				resolver,
+				selectorSuppression: () => undefined,
+			} as never,
 		});
 
 		const result = await session.runEphemeralTurn({ promptText: "Question?" });
