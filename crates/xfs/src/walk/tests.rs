@@ -12,17 +12,12 @@ use futures::StreamExt;
 use omp_vfs::testing::MemFs;
 
 use super::*;
-<<<<<<< HEAD
-||||||| 571236a1085b
-use crate::testing::MemFs;
-=======
-use crate::testing::{MemFs, settle};
+use crate::testing::settle;
 #[cfg(unix)]
 use crate::{
 	fs::seam::Open,
 	testing::{Outside, SwapTree, escaped},
 };
->>>>>>> 899836acd5f0
 
 /// A unique, canonical temporary directory removed on drop.
 struct TempDir(PathBuf);

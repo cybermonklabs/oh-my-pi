@@ -1369,7 +1369,7 @@ async fn provider_file_root_gives_the_matches_of_a_host_file() {
 	let (content, needles) = oversized_with_needles();
 	let dir = TempDir::new();
 	let host = dir.write("big.txt", &content);
-	let (_mem, vfs) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
 	let engine = needle();
 	let opts = GrepOptions { before: 1, after: 1, ..options(&engine) };
 	let native = grep(&Fs::native(), &host, opts.clone())
@@ -1391,11 +1391,11 @@ async fn provider_file_root_gives_the_matches_of_a_host_file() {
 	assert!(across.ends_with("-needle across a read"), "{across}");
 }
 
-/// A provider over a [`crate::testing::MemFs`] whose files record the
+/// A provider over a [`omp_vfs::testing::MemFs`] whose files record the
 /// largest read they are asked for.
 #[derive(Debug)]
 struct LargestRead {
-	mem:     Arc<crate::testing::MemFs>,
+	mem:     Arc<omp_vfs::testing::MemFs>,
 	largest: Arc<AtomicUsize>,
 }
 
@@ -1452,7 +1452,7 @@ impl omp_vfs::FileHandle for LargestReadFile {
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_file_root_reads_at_most_the_stream_buffer() {
 	let (content, needles) = oversized_with_needles();
-	let (mem, _) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let (mem, _) = omp_vfs::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
 	let largest = Arc::new(AtomicUsize::new(0));
 	let vfs = omp_vfs::Fs::new(Arc::new(LargestRead { mem, largest: Arc::clone(&largest) }));
 	let engine = needle();
@@ -1469,7 +1469,7 @@ async fn provider_file_root_reads_at_most_the_stream_buffer() {
 #[tokio::test]
 async fn provider_file_root_streams_on_a_current_thread_runtime() {
 	let (content, needles) = oversized_with_needles();
-	let (_mem, vfs) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
 	let engine = needle();
 	let res = grep(&Fs::Provider(vfs), Path::new(BIG_URL), options(&engine))
 		.await
@@ -1583,7 +1583,7 @@ async fn matches_carry_a_version_only_where_it_tells_reads_apart() {
 	assert!(version.is_distinct());
 	assert_eq!(run(dir.path(), &options(&engine)).await.matches[0].version, Some(version));
 
-	let (_mem, vfs) = crate::testing::MemFs::with_files(&[("mem://v/a.txt", "needle\n")]);
+	let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[("mem://v/a.txt", "needle\n")]);
 	let provided = grep(&Fs::Provider(vfs), Path::new("mem://v/a.txt"), options(&engine))
 		.await
 		.expect("grep a provider file");

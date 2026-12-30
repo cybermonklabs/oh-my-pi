@@ -52,6 +52,8 @@ pub mod grep;
 pub mod ignore;
 mod ovnfs;
 pub mod pattern;
+#[cfg(test)]
+mod testing;
 pub mod walk;
 pub mod watch;
 
