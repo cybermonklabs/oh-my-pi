@@ -22,15 +22,9 @@ import {
 	calculateDepth,
 	createSourceMeta,
 	expandEnvVarsDeep,
-<<<<<<< HEAD
 	getProjectWalkDirs,
 	loadFilesFromDir,
-||||||| 571236a1085b
-import { calculateDepth, createSourceMeta, expandEnvVarsDeep, loadFilesFromDir, scanSkillsFromDir } from "./helpers";
-=======
-	loadFilesFromDir,
 	parseMcpBooleanField,
->>>>>>> 899836acd5f0
 	scanSkillsFromDir,
 } from "./helpers";
 

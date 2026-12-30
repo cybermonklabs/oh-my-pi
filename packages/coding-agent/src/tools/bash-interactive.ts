@@ -191,7 +191,7 @@ export async function runInteractiveBashPty(
 							sheet = { close: () => close(undefined) };
 							return consoleSheet();
 						},
-						{ overlay: true },
+						{ overlay: true, managesStatus: true },
 					);
 				};
 				teardown = () => {
@@ -255,16 +255,11 @@ export async function runInteractiveBashPty(
 			},
 			{
 				overlay: true,
+				managesStatus: true,
 				onHandle: handle => {
 					sheet = handle;
 				},
 			},
-<<<<<<< HEAD
-||||||| 571236a1085b
-			{ overlay: true },
-=======
-			{ overlay: true, managesStatus: true },
->>>>>>> 899836acd5f0
 		);
 	} finally {
 		teardown?.();

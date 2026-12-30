@@ -927,7 +927,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
 			const conventionNote =
 				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-<<<<<<< HEAD
 			const changedOnWrite = batchRequest?.flush !== false && finalContent !== writeContent;
 			const reformatted = changedOnWrite && Boolean(result.formatted);
 			return fileResult(finalContent, finalBytes, madeExecutable, {
@@ -936,14 +935,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				reformatted,
 				changedOnDisk: changedOnWrite && !reformatted,
 			});
-		});
-||||||| 571236a1085b
-			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
-		});
-=======
-			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
 		};
 		return untilAbortedBeforeWrite(signal, () => writeBegan, writeBody);
->>>>>>> 899836acd5f0
 	}
 }

@@ -15,15 +15,9 @@ export const TOOL_DECLARATION_KEYS = Object.keys({
 	customWireName: true,
 	native: true,
 	examples: true,
-<<<<<<< HEAD
 	editPayload: true,
-} satisfies Record<keyof Tool, true>) as (keyof Tool)[];
-||||||| 571236a1085b
-} satisfies Record<keyof Tool, true>) as (keyof Tool)[];
-=======
 	lenientArgValidation: true,
 } satisfies Record<keyof Tool, true>) as readonly (keyof Tool)[];
->>>>>>> 899836acd5f0
 
 /**
  * `tools` as providers declare them: each tool's {@link Tool} fields only. The agent loop spreads live tool objects

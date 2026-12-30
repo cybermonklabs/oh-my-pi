@@ -269,17 +269,13 @@ async function runSharpshooterExtraction(
 					maxTokens: 2048,
 					reasoning: clampThinkingLevelForModel(model, Effort.Low),
 					toolChoice: "required",
-<<<<<<< HEAD
 					oneOff: true,
-||||||| 571236a1085b
-=======
 					// Extraction runs beside the agent loop, so `/pause` holds it
 					// here. It has no signal to end the wait, so a session disposed
 					// while it was held fails the request instead of paying for it.
 					beforeDispatch: agentPauseGate.dispatchHold(undefined, () => {
 						if (session.isDisposed) throw new Error("Session disposed before sharpshooter extraction was sent.");
 					}),
->>>>>>> 899836acd5f0
 				},
 			);
 		},

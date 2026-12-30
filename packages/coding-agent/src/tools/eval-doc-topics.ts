@@ -24,13 +24,7 @@ export interface EvalToolDescriptionOptions {
 	/** Enabled preludes; each becomes a `help://eval/<name>` doc topic. */
 	preludes?: readonly Pick<
 		EvalPreludeDefinition,
-<<<<<<< HEAD
 		"name" | "documentation" | "summary" | "firstCallDocumentation" | "hasFirstCallGuide" | "topics"
-||||||| 571236a1085b
-		"name" | "documentation" | "summary" | "inlineDocumentation" | "firstCallDocumentation"
-=======
-		"name" | "documentation" | "summary" | "inlineDocumentation" | "firstCallDocumentation" | "hasFirstCallGuide"
->>>>>>> 899836acd5f0
 	>[];
 	/** The session can send first-call guides; without it such a prelude is listed as read-first. */
 	firstCallGuides?: boolean;

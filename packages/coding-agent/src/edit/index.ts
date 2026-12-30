@@ -59,20 +59,10 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
-<<<<<<< HEAD
 import { formatPathRelativeToCwd } from "../tools/path-utils";
-import { ToolError } from "../tools/tool-errors";
-import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
-import { type EditMode, getPatchInputMode } from "../tools/details/edit";
-||||||| 571236a1085b
-import { ToolError } from "../tools/tool-errors";
-import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
-import { type EditMode } from "../tools/details/edit";
-=======
 import { cfgGrepMaxColumns } from "../tools/settings";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
-import { type EditMode } from "../tools/details/edit";
->>>>>>> 899836acd5f0
+import { type EditMode, getPatchInputMode } from "../tools/details/edit";
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";

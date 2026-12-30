@@ -983,13 +983,11 @@ export async function presentApproval(
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
 	return approvalAnswerForChoice(
 		prompt,
-<<<<<<< HEAD
-		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
-||||||| 571236a1085b
-	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), dialogOptions));
-=======
-		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, waitKind: "permission" }),
->>>>>>> 899836acd5f0
+		await ui.select(prompt.full, approvalChoiceLabels(prompt), {
+			...dialogOptions,
+			approval: true,
+			waitKind: "permission",
+		}),
 	);
 }
 

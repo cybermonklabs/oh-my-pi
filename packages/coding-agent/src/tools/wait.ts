@@ -67,18 +67,10 @@ const WAIT_SHORT_MS = 5_000;
 const WAIT_TOP_MIN_MS = 4 * 60_000;
 /** How long before its cache entry expires a wait's top window returns. */
 const WAIT_CACHE_MARGIN_MS = 60_000;
-<<<<<<< HEAD
 /** Longest top window of a wait, whatever the cache lifetime: how long a stuck job can go unnoticed. */
 const WAIT_TOP_MAX_MS = 10 * 60_000;
-||||||| 571236a1085b
-/** Longest top window of a wait, whatever the cache lifetime. */
-const WAIT_TOP_MAX_MS = 30 * 60_000;
-=======
-/** Longest top window of a wait, whatever the cache lifetime. */
-const WAIT_TOP_MAX_MS = 30 * 60_000;
 /** Largest `setTimeout` delay; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
->>>>>>> 899836acd5f0
 /** A gap this long since the last idle wait returned means the agent worked in between: the ladder restarts at the floor. */
 const WAIT_LADDER_RESET_MS = 60_000;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */

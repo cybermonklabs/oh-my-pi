@@ -118,19 +118,13 @@ export class SpeechEnhancer {
 							maxTokens: ANSWER_MAX_TOKENS,
 							disableReasoning: true,
 							metadata,
-<<<<<<< HEAD
-							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-							oneOff: true,
-||||||| 571236a1085b
-							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-=======
 							signal: requestSignal,
+							oneOff: true,
 							// Each attempt holds at the provider boundary too. A pause
 							// engaged once its deadline runs can still expire it, and
 							// that block falls back to the mechanical cleanup, as any
 							// slow rewrite does.
 							beforeDispatch: agentPauseGate.dispatchHold(requestSignal),
->>>>>>> 899836acd5f0
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.

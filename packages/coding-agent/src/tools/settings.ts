@@ -1378,41 +1378,7 @@ export const cfgToolsMaxTimeout = register({
 	},
 });
 
-<<<<<<< HEAD
-||||||| 571236a1085b
-// Async jobs. RPC hosts start from the neutral background-job defaults (`protocolDefault`), as do the
-// bash/eval auto-background settings.
-export const cfgAsyncEnabled = register({
-	id: "async.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Async Execution",
-		description: "Enable async bash commands and background task execution",
-	},
-});
-
-=======
-// Async jobs. RPC hosts start from the neutral background-job defaults (`protocolDefault`), as do the
-// bash/eval auto-background settings.
-export const cfgAsyncEnabled = register({
-	id: "async.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Async Execution",
-		description: "Enable async bash commands and background task execution",
-	},
-});
-
 // No UI options: the settings panel hides the number; `omp config` shows the description.
->>>>>>> 899836acd5f0
 export const cfgAsyncMaxJobs = register({
 	id: "async.maxJobs",
 	protocolDefault: ["rpc"],

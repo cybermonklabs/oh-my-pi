@@ -9,16 +9,8 @@ import type {
 	ToolResultMessage,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
-<<<<<<< HEAD
 import { dropReasoningDetailsEnvelopes, isReasoningSourceSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { isRecord } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { isRecord } from "@oh-my-pi/pi-utils";
-=======
-import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";

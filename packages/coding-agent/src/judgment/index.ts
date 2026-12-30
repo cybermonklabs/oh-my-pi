@@ -705,25 +705,6 @@ export class ChainJudge implements Judge {
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 				}
-<<<<<<< HEAD
-				const timedOut =
-					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
-				if (!timedOut && isAbortOrTimeout(error)) throw error;
-				const rejected = rejectionOf(error, candidate.model);
-				if (rejected) {
-					const fresh = !rejections.has(identity);
-					rejections.set(identity, { until: Date.now() + rejected.cooldownMs, reason: rejected.reason });
-					if (fresh) this.#notifyRejection();
-||||||| 571236a1085b
-				const timedOut =
-					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
-				if (!timedOut && isAbortOrTimeout(error)) throw error;
-				const rejected = rejectionOf(error);
-				if (rejected) {
-					const fresh = !rejections.has(identity);
-					rejections.set(identity, { until: Date.now() + rejected.cooldownMs, reason: rejected.reason });
-					if (fresh) this.#notifyRejection();
-=======
 				if (timedOutBefore && !candidate.explicit) continue;
 				const configuredFallbackRemains = index < lastExplicitIndex;
 				const identity = formatModelStringWithRouting(candidate.model);
@@ -734,7 +715,6 @@ export class ChainJudge implements Judge {
 						continue;
 					}
 					rejections.delete(identity);
->>>>>>> 899836acd5f0
 				}
 				const timeoutKey = `${this.#deps.sessionId ?? ""}\0${identity}`;
 				if (configuredFallbackRemains && (timeouts.get(timeoutKey) ?? 0) > Date.now()) {
@@ -774,7 +754,7 @@ export class ChainJudge implements Judge {
 					walk.note(candidate.model, error);
 					// A `cyber_policy` refusal judges the content, not the account: it records no account-rejection
 					// cooldown, so a later judgment may ask the same judge.
-					const rejected = AIError.isCyberPolicyRefusal(error) ? undefined : rejectionOf(error);
+					const rejected = AIError.isCyberPolicyRefusal(error) ? undefined : rejectionOf(error, candidate.model);
 					if (rejected) {
 						const fresh = !rejections.has(identity);
 						rejections.set(identity, { until: Date.now() + rejected.cooldownMs, reason: rejected.reason });

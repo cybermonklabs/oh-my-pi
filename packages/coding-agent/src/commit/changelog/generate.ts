@@ -67,20 +67,15 @@ export async function generateChangelogEntries({
 					messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
 					tools: [changelogTool],
 				},
-<<<<<<< HEAD
-				{ apiKey, sessionId, maxTokens: 1200, reasoning: toReasoningEffort(thinkingLevel), oneOff: true },
-||||||| 571236a1085b
-				{ apiKey, sessionId, maxTokens: 1200, reasoning: toReasoningEffort(thinkingLevel) },
-=======
 				{
 					apiKey,
 					sessionId,
 					maxTokens: 1200,
 					reasoning: toReasoningEffort(thinkingLevel),
+					oneOff: true,
 					// Like the commit message itself: held in a paused session, free otherwise.
 					beforeDispatch: agentPauseGate.dispatchHold(),
 				},
->>>>>>> 899836acd5f0
 			),
 		{ provider: model.provider },
 	);

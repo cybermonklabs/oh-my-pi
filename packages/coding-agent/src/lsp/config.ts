@@ -250,32 +250,8 @@ export function hasRootMarkers(cwd: string, markers: readonly string[]): boolean
 /**
  * Check whether any ancestor directory of a file is an LSP project root.
  */
-<<<<<<< HEAD
-export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
-	return markers.length > 0 && nearestRootMarkerDir(path.resolve(filePath), markers) !== null;
-||||||| 571236a1085b
-export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
-	if (markers.length === 0) return false;
-
-	let dir = path.dirname(path.resolve(filePath));
-	while (true) {
-		if (hasRootMarkers(dir, markers)) return true;
-		const parent = path.dirname(dir);
-		if (parent === dir) return false;
-		dir = parent;
-	}
-=======
 export function hasRootMarkerAncestor(filePath: string, markers: readonly string[]): boolean {
-	if (markers.length === 0) return false;
-
-	let dir = path.dirname(path.resolve(filePath));
-	while (true) {
-		if (hasRootMarkers(dir, markers)) return true;
-		const parent = path.dirname(dir);
-		if (parent === dir) return false;
-		dir = parent;
-	}
->>>>>>> 899836acd5f0
+	return markers.length > 0 && nearestRootMarkerDir(path.resolve(filePath), markers) !== null;
 }
 
 // =============================================================================
@@ -603,7 +579,7 @@ function isInside(filePath: string, cwd: string): boolean {
  * `markers`, or null when none does. The session cwd and its ancestors count: a marker
  * created there after the config loaded, or above a cwd that is a project subdirectory.
  */
-function nearestRootMarkerDir(filePath: string, markers: string[]): string | null {
+function nearestRootMarkerDir(filePath: string, markers: readonly string[]): string | null {
 	let dir = path.dirname(filePath);
 	while (true) {
 		if (hasRootMarkers(dir, markers)) return dir;

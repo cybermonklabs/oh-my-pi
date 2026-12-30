@@ -756,65 +756,15 @@ async function flushWritethroughBatch(
 				{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
 			);
 			finalContents.set(entry.dst, diag.finalContent);
-			if (entry.dst === requestedDst && diag.formatted) requestedFormatted = true;
+			if (diag.formatted) {
+				// The requested entry's caller journals its own final bytes from the returned result.
+				if (entry.dst === requestedDst) requestedFormatted = true;
+				else entry.onFormatted?.(content, diag.finalContent);
+			}
 			results.push(diag.diagnostics);
 		} finally {
 			bundle?.finalize(diag?.diagnosticsDeferred === true);
 		}
-<<<<<<< HEAD
-		const deferredInner =
-			bundle &&
-			({
-				onDeferredDiagnostics: bundle.onDeferredDiagnostics,
-				signal: bundle.signal,
-			} as const);
-		const diag = await runLspWritethrough(
-			entry.dst,
-			content,
-			cwd,
-			options,
-			entry.changeType,
-			signal,
-			entry.file,
-			deferredInner,
-			// Earlier entries ran their own calls' hooks when those calls wrote them.
-			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
-		);
-		finalContents.set(entry.dst, diag.finalContent);
-		if (diag.formatted) {
-			// The requested entry's caller journals its own final bytes from the returned result.
-			if (entry.dst === requestedDst) requestedFormatted = true;
-			else entry.onFormatted?.(content, diag.finalContent);
-		}
-		bundle?.finalize(diag.diagnostics);
-		results.push(diag.diagnostics);
-||||||| 571236a1085b
-		const deferredInner =
-			bundle &&
-			({
-				onDeferredDiagnostics: bundle.onDeferredDiagnostics,
-				signal: bundle.signal,
-			} as const);
-		const diag = await runLspWritethrough(
-			entry.dst,
-			content,
-			cwd,
-			options,
-			entry.changeType,
-			signal,
-			entry.file,
-			deferredInner,
-			// Earlier entries ran their own calls' hooks when those calls wrote them.
-			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
-		);
-		finalContents.set(entry.dst, diag.finalContent);
-		if (entry.dst === requestedDst && diag.formatted) {
-			requestedFormatted = true;
-		}
-		bundle?.finalize(diag.diagnostics);
-		results.push(diag.diagnostics);
-=======
->>>>>>> 899836acd5f0
 	}
 	const finalContent = requestedDst
 		? (finalContents.get(requestedDst) ?? batch.find(entry => entry.dst === requestedDst)?.content ?? "")

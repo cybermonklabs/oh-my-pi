@@ -6,7 +6,6 @@
  * (`google-interactions`); auth uses the selected model's registry resolver.
  */
 import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth } from "@oh-my-pi/pi-ai";
-<<<<<<< HEAD
 import {
 	GOOGLE_INTERACTIONS_BASE_URL,
 	GOOGLE_INTERACTIONS_PATH,
@@ -14,10 +13,7 @@ import {
 	isRetryableInteractionResponse,
 } from "@oh-my-pi/pi-ai/providers/google-interactions";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-||||||| 571236a1085b
-=======
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
->>>>>>> 899836acd5f0
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
@@ -420,6 +416,8 @@ interface InteractionAnnotation {
 
 /** One grounded search on the per-user quota method. */
 interface InteractionsSearchRequest {
+	/** The model whose model-call guards each attempt reads first. */
+	guardModel: Model<Api>;
 	apiKey: string;
 	headers: Record<string, string> | undefined;
 	baseUrl: string;
@@ -543,7 +541,9 @@ async function callGeminiInteractionsSearch(request: InteractionsSearchRequest):
 		},
 		input: [{ type: "user_input", content: [{ type: "text", text: request.query.toWellFormed() }] }],
 	};
-	const response = await fetchWithRetry(`${request.baseUrl}${GOOGLE_INTERACTIONS_PATH}`, {
+	// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
+	const url = guardedRequestUrl(request.guardModel, `${request.baseUrl}${GOOGLE_INTERACTIONS_PATH}`);
+	const response = await fetchWithRetry(url, {
 		method: "POST",
 		headers: {
 			...request.headers,
@@ -641,24 +641,28 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 				if (!apiKey) {
 					throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);
 				}
-				return callGeminiInteractionsSearch({
-					apiKey,
-					headers: await params.modelRegistry.resolveModelHeaders(model, params.signal),
-					baseUrl,
-					model: selectedModel,
-					query: searchQuery,
-					systemPrompt: params.system_prompt,
-					maxOutputTokens: params.max_output_tokens,
-					thinkingLevel: effort,
-					tools: {
-						google_search: params.google_search,
-						code_execution: params.code_execution,
-						url_context: params.url_context,
-					},
-					fetch: params.fetch ?? wrapFetchForExtraCa(fetch),
-					signal: params.signal,
-					timeoutMs: params.timeoutMs,
-				});
+				const headers = await params.modelRegistry.resolveModelHeaders(model, params.signal);
+				return guardModelRequest(model, () =>
+					callGeminiInteractionsSearch({
+						guardModel: model,
+						apiKey,
+						headers,
+						baseUrl,
+						model: selectedModel,
+						query: searchQuery,
+						systemPrompt: params.system_prompt,
+						maxOutputTokens: params.max_output_tokens,
+						thinkingLevel: effort,
+						tools: {
+							google_search: params.google_search,
+							code_execution: params.code_execution,
+							url_context: params.url_context,
+						},
+						fetch: params.fetch ?? wrapFetchForExtraCa(fetch),
+						signal: params.signal,
+						timeoutMs: params.timeoutMs,
+					}),
+				);
 			},
 			{
 				signal: params.signal,

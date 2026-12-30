@@ -34,7 +34,6 @@ export function bashSessionTag(sessionId: string): string {
 	return sessionId ? `${sessionId}@${process.pid}` : "";
 }
 
-<<<<<<< HEAD
 /**
  * `env` without {@link BASH_SESSION_ENV}, for the shared omp daemon and what it starts. A bash call's
  * environment reaches them, but they serve every session: tagged, they would be reported as leftovers
@@ -44,8 +43,8 @@ export function withoutBashSession(env: Record<string, string>): Record<string, 
 	if (!(BASH_SESSION_ENV in env)) return env;
 	const { [BASH_SESSION_ENV]: _tag, ...rest } = env;
 	return rest;
-||||||| 571236a1085b
-=======
+}
+
 /** How many session runs started in this omp process ({@link beginSessionRun}), plus how many ended. */
 let sessionRunEdges = 0;
 /** Session runs started and not finished ({@link beginSessionRun}). */
@@ -109,7 +108,6 @@ export function noteMintedSessionId(sessionId: string): string {
 /** The run-edge count when this process minted `sessionId`; undefined for an id it did not mint. */
 export function sessionMintedAtRun(sessionId: string): number | undefined {
 	return mintedAtRun.get(sessionId);
->>>>>>> 899836acd5f0
 }
 
 /** A leftover root: `nohup` when it ignores SIGHUP, else `&`. */

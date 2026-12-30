@@ -143,14 +143,10 @@ export class OmpCommitInference implements CommitInference {
 						maxTokens: 16_384,
 						reasoning,
 						signal,
-<<<<<<< HEAD
 						oneOff: true,
-||||||| 571236a1085b
-=======
 						// Held at the provider boundary too; an open gate costs nothing,
 						// so the CLI path needs no branch of its own.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
->>>>>>> 899836acd5f0
 					},
 				);
 				// Before the checks below: a provider error or an unparseable reply was billed as well.

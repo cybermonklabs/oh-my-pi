@@ -318,30 +318,12 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 	const scopedRoots = invocationRootScope.getStore();
 	// Explicit lane, in precedence order: caller-provided reload value, then the
 	// construction-time invocation scope, then process-level CLI injection.
-<<<<<<< HEAD
-	const explicitSeed: InjectedRoot[] = ctx.extensionRoots
-		? ctx.extensionRoots.explicit.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
-		: scopedRoots
-			? scopedRoots.paths.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
-			: injectedCliRoots.map(root =>
-					root.relativePath ? { ...root, path: path.resolve(configBaseDir(ctx.cwd), root.relativePath) } : root,
-				);
-||||||| 571236a1085b
-	const explicitSeed: InjectedRoot[] = ctx.extensionRoots
-		? ctx.extensionRoots.explicit.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
-		: scopedRoots
-			? scopedRoots.paths.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
-			: injectedCliRoots.map(root =>
-					root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
-				);
-=======
 	const explicitPaths = ctx.extensionRoots ? ctx.extensionRoots.explicit : scopedRoots?.paths;
 	const explicitSeed: InjectedRoot[] = explicitPaths
 		? explicitPaths.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user", origin: "explicit" }))
 		: injectedCliRoots.map(root =>
-				root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
+				root.relativePath ? { ...root, path: path.resolve(configBaseDir(ctx.cwd), root.relativePath) } : root,
 			);
->>>>>>> 899836acd5f0
 	const rootMode: OmpExtensionRootMode = ctx.extensionRoots?.mode ?? scopedRoots?.mode ?? injectedCliRootMode;
 	let candidates: InjectedRoot[] = explicitSeed;
 	if (rootMode === "merge") {

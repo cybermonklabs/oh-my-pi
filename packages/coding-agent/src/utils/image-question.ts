@@ -312,13 +312,7 @@ export async function completeMediaRequest(
 	}
 
 	if (response.stopReason === "error") {
-<<<<<<< HEAD
-		throw new ToolError(response.errorMessage ?? `${label} request failed.`);
-||||||| 571236a1085b
-		throw new ToolError(response.errorMessage ?? "Image question request failed.");
-=======
-		throw new ToolError(errorDisplayText(response) ?? "Image question request failed.");
->>>>>>> 899836acd5f0
+		throw new ToolError(errorDisplayText(response) ?? `${label} request failed.`);
 	}
 	if (response.stopReason === "aborted") {
 		if (timedOut()) throw new ToolError(formatTimeoutMessage());

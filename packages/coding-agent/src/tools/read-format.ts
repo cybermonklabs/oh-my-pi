@@ -3,14 +3,8 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { countNewlines } from "@oh-my-pi/pi-utils";
-<<<<<<< HEAD
-import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
-||||||| 571236a1085b
-import { getEditStore } from "../edit/store";
-=======
 import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
-import { getEditStore } from "../edit/store";
->>>>>>> 899836acd5f0
+import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
 import { isMarkdownPath } from "../utils/lang-from-path";

@@ -253,14 +253,10 @@ async function consolidateLocked(
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
-<<<<<<< HEAD
 						oneOff: true,
-||||||| 571236a1085b
-=======
 						// The scheduler fires on a timer, outside any agent loop, so
 						// `/pause` holds the request here until the resume.
 						beforeDispatch: agentPauseGate.dispatchHold(),
->>>>>>> 899836acd5f0
 					},
 				);
 			},

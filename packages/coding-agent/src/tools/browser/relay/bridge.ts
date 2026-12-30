@@ -2160,13 +2160,9 @@ export class RelayBridge {
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}
-<<<<<<< HEAD
 		// The appearance as the input was sent: a later run of the client must not recolor it once Chrome acknowledges.
 		const cursor = conn.cursor;
-||||||| 571236a1085b
-=======
 		const admission = { sent: false };
->>>>>>> 899836acd5f0
 		try {
 			const result = await this.#sendAroundOverlay(
 				conn,
