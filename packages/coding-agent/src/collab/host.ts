@@ -29,6 +29,7 @@ import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
+import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
@@ -683,7 +684,7 @@ export class CollabHost {
 			for (const channel of COLLAB_BUS_CHANNELS) {
 				this.#busUnsubscribers.push(
 					observabilityBus.on(channel, data => {
-						if (!this.#broadcastAllowed()) return;
+						if (!this.#broadcastAllowed() || !this.#isOwnBusFrame(data)) return;
 						// A progress frame is the subagent's whole progress so far, so a newer one
 						// supersedes any still queued for the same subagent (as message_update does):
 						// a busy host's subagents can't fill the queue behind a slow welcome.
@@ -1545,10 +1546,43 @@ export class CollabHost {
 		}
 	}
 
+	/**
+	 * Whether `ref` is the shared session, one of its subagents at any depth or one of their advisors. The registry
+	 * holds the agents of every session of the process, and a guest sees and reaches only those of this one.
+	 * Stricter than the Agent Hub's `inSession`: the hub shows its own user what nothing places, a guest must not see it.
+	 */
+	#belongsToSession(ref: AgentRef): boolean {
+		const rootSessionId =
+			ref.history?.rootSessionId ?? (ref.kind === "main" ? ref.session?.sessionManager.getSessionId() : undefined);
+		if (rootSessionId !== undefined) return rootSessionId === this.#sessionId;
+		const sessionFile = this.#ctx.sessionManager.getSessionFile();
+		return !!ref.sessionFile && !!sessionFile?.endsWith(".jsonl") && isSessionTreeRef(ref, sessionFile);
+	}
+
+	/** The agent of the shared session with this id; undefined for another session's as for an unknown id. */
+	#ownAgent(id: string): AgentRef | undefined {
+		const ref = AgentRegistry.global().get(id);
+		return ref && this.#belongsToSession(ref) ? ref : undefined;
+	}
+
+	/**
+	 * Whether a subagent frame is about an agent of the shared session: a subagent of an earlier session still
+	 * publishes on the bus after a `/resume`. A frame before its agent registers is judged by its transcript.
+	 */
+	#isOwnBusFrame(data: unknown): boolean {
+		if (!isRecord(data)) return true;
+		const { id } = isRecord(data.progress) ? data.progress : data;
+		const ref = typeof id === "string" ? AgentRegistry.global().get(id) : undefined;
+		if (ref) return this.#belongsToSession(ref);
+		const sessionFile = typeof data.sessionFile === "string" ? data.sessionFile : null;
+		return isSessionTreeRef({ sessionFile }, this.#ctx.sessionManager.getSessionFile() ?? undefined);
+	}
+
 	#snapshotAgents(): AgentSnapshot[] {
 		return (
 			AgentRegistry.global()
 				.list()
+				.filter(ref => this.#belongsToSession(ref))
 				// Advisor transcripts are local observability only; never mirror them to
 				// guests (the wire AgentSnapshot kind has no `advisor`, and guests must not
 				// be able to chat/kill/revive them).
@@ -1581,9 +1615,10 @@ export class CollabHost {
 			this.#rejectReadOnly("agent control", fromPeer);
 			return;
 		}
+		const ref = this.#ownAgent(agentId);
 		// Advisor refs are excluded from snapshots, but reject control by id defensively:
 		// a stale/malicious client must never chat/kill/revive a read-only advisor transcript.
-		if (AgentRegistry.global().get(agentId)?.kind === "advisor") {
+		if (ref?.kind === "advisor") {
 			this.#send({ t: "error", message: `agent ${agentId}: advisor transcripts are read-only` }, fromPeer);
 			return;
 		}
@@ -1591,6 +1626,8 @@ export class CollabHost {
 			logger.warn("collab agent-cmd failed", { cmd, agentId, error: String(err) });
 			this.#send({ t: "error", message: `agent ${agentId}: ${String(err)}` }, fromPeer);
 		};
+		// Answered here, so that another session's agent and an unknown id cannot differ.
+		const unknown = () => fail(new Error(`Unknown agent "${agentId}"`));
 		switch (cmd) {
 			case "chat": {
 				const trimmed = text?.trim();
@@ -1600,6 +1637,7 @@ export class CollabHost {
 				}
 				// Mirrors the hub's chat: revive if parked, steer if mid-turn, or hand to an extension agent's receiver.
 				if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
+				if (!ref) return unknown();
 				sendOperatorMessage(agentId, trimmed, {
 					lifecycle: AgentLifecycleManager.global(),
 					prompt: async (session, body) => {
@@ -1611,7 +1649,6 @@ export class CollabHost {
 			}
 			case "kill": {
 				const kill = async () => {
-					const ref = AgentRegistry.global().get(agentId);
 					if (!ref || !this.#guestTrafficAllowed()) return;
 					if (ref.status === "running" && ref.session) {
 						await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -1623,6 +1660,7 @@ export class CollabHost {
 				break;
 			}
 			case "revive":
+				if (!ref) return unknown();
 				AgentLifecycleManager.global().ensureLive(agentId).catch(fail);
 				break;
 		}
@@ -1639,7 +1677,7 @@ export class CollabHost {
 	): Promise<void> {
 		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity) =>
 			this.#send({ t: "transcript", reqId, text, newSize, error, file }, fromPeer);
-		const ref = AgentRegistry.global().get(agentId);
+		const ref = this.#ownAgent(agentId);
 		if (!ref?.sessionFile || ref.kind === "advisor") {
 			reply("", fromByte, "no transcript available");
 			return;

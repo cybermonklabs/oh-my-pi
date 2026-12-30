@@ -41,6 +41,7 @@
 - After a `/clear`, a `smolscan` summary no longer brings the cleared conversation back, and an automatic shake no longer counts what it freed there.
 - A thinking level picked between two fallback models is restored on resume.
 - A plan approved in one session is no longer taken as approved in another one that has a file under the same `local://` name.
+- A guest of a shared session sees and reads only that session and its agents, not other sessions of the same process.
 - `omp --mode acp --no-session` no longer offers to list, load, fork or resume stored sessions.
 - A reload that finds another session in its journal leaves that file and keeps its turns in a new one.
 - Two processes no longer lose each other's confirmed writes to one session file through a linked directory, another home directory or an unusable lock directory.

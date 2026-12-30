@@ -4487,6 +4487,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					lifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 					outputManager: toolSession.agentOutputManager,
 					emitFrame: (channel, payload) => emitSubagentFrame(eventBus, subagentEventBus, channel, payload),
+					rootSessionId: () => spawnRootSessionId(toolSession),
 				},
 			},
 			Object.freeze({

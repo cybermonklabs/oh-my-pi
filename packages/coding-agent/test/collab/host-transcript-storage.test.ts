@@ -165,6 +165,7 @@ describe("collab host transcript fetch storage", () => {
 			session: null,
 			sessionFile,
 			sessionStorage: storage,
+			history: { rootSessionId: host.sessionId },
 		});
 		cleanups.push(() => {
 			registry.unregister(id, ref);

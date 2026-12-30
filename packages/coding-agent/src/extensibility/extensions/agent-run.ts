@@ -58,6 +58,8 @@ export interface ExtensionAgentAccess {
 	outputManager: AgentOutputManager;
 	/** Publish a `task:subagent:*` frame on the session's buses. */
 	emitFrame(channel: string, payload: unknown): void;
+	/** The main session whose subagent tree the agent joins, as a `task` spawn records it. */
+	rootSessionId(): string | undefined;
 }
 
 /** Where {@link startExtensionAgent} registers. */
@@ -146,7 +148,7 @@ export async function startExtensionAgent(
 			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
 			status: "running",
 			activity: description,
-			history: { agent, resolvedModel: model },
+			history: { agent, resolvedModel: model, rootSessionId: host.rootSessionId() },
 			runsElsewhere: true,
 		},
 		null,

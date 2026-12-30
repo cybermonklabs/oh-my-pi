@@ -236,6 +236,7 @@ describe("ExtensionContext.startAgent", () => {
 		expect(ref).toMatchObject({ kind: "sub", parentId: "Main", session: null, status: "running" });
 		expect(fs.existsSync(ref.sessionFile!)).toBe(true);
 		expect(path.dirname(ref.sessionFile!)).toBe(session!.sessionManager.getSessionFile()!.slice(0, -6));
+		expect(ref.history?.rootSessionId).toBe(session!.sessionManager.getSessionId());
 		expect(session!.asyncJobManager!.getJob(jobId)).toMatchObject({ type: "task", agentId: id, ownerId: "Main" });
 		expect(lifecycleStatuses(id)).toEqual(["started"]);
 		agent.open("done");

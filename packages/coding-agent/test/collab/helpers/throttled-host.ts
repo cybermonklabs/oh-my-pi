@@ -53,6 +53,7 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 		settings: Settings.isolated(),
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
+			getSessionFile: () => undefined,
 			getCwd: () => snapshot.header.cwd,
 			// SessionManager deep-clones per call, and the host mutates what it gets
 			// (image stripping) and retains it behind a lazy batch. Sharing one object
