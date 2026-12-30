@@ -4750,6 +4750,61 @@ describe("agentLoop with AgentMessage", () => {
 		]);
 	});
 
+	it("discards only the failing aside and its tail after ordinary steering", async () => {
+		const reason = new Error("commit boom");
+		const events: string[] = [];
+		const aside = (text: string, commit?: () => void): AgentMessage => {
+			const message = createUserMessage(text);
+			Object.defineProperties(message, {
+				[ASIDE_MESSAGE_COMMIT]: {
+					value: () => {
+						events.push(`commit ${text}`);
+						commit?.();
+					},
+				},
+				[ASIDE_MESSAGE_DISCARD]: { value: () => events.push(`discard ${text}`) },
+			});
+			return message;
+		};
+		const batch = [
+			aside("first"),
+			aside("failing", () => {
+				throw reason;
+			}),
+			aside("last"),
+		];
+		let atStop = false;
+		let delivered = false;
+		const mock = createMockModel({ responses: [{ content: ["done"] }, { content: ["unused"] }] });
+		const stream = agentLoop(
+			[createUserMessage("hi")],
+			{ systemPrompt: [""], messages: [], tools: [] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				onBeforeYield: () => {
+					atStop = true;
+				},
+				getSteeringMessages: async () => (atStop && !delivered ? [createUserMessage("ordinary steering")] : []),
+				getAsideMessages: async boundary => {
+					if (boundary !== "stop" || delivered) return [];
+					delivered = true;
+					return batch;
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+
+		const drain = async () => {
+			for await (const _event of stream) {
+				// Drain the loop.
+			}
+		};
+		await expect(drain()).rejects.toBe(reason);
+		expect(events).toEqual(["commit first", "commit failing", "discard failing", "discard last"]);
+	});
+
 	it("fails the stream instead of hanging when an initial aside commit hook throws", async () => {
 		// Regression #12545: the aside-commit loop ran before agentLoop's try, so a
 		// throwing host commit hook escaped as an unhandled rejection and left the
