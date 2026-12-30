@@ -24,6 +24,7 @@ import type {
 	SessionStorageFullRead,
 	SessionStorageIndexEntry,
 	SessionStorageReadTitle,
+	SessionStoredCover,
 } from "./indexed-session-storage";
 import type { SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
@@ -111,6 +112,13 @@ export interface SessionStorageStat {
 	 * callers fall back to the transcript's own header timestamp.
 	 */
 	birthtimeMs?: number;
+	/**
+	 * What names the revision of the session the path holds, where a synchronous call can tell: on file storage the
+	 * file's device, inode, size and change time, which a rewrite (published as a new file renamed over the path), an
+	 * append and a write in place all change. {@link SessionStorage.readChunksWithHead} names the revision it read the
+	 * same way. Key-indexed backends omit it.
+	 */
+	revision?: string;
 }
 
 export interface SessionStorageWriter {
@@ -191,9 +199,25 @@ export class SessionWriteConflictError extends Error {
 export class SessionReadConflictError extends Error {
 	readonly path: string;
 
-	constructor(path: string) {
-		super(`Session file ${JSON.stringify(path)} was replaced or removed while it was read; read it again.`);
+	/** @param options `cause`: the store's own failure, where one refused the read and this reports it. */
+	constructor(path: string, options?: ErrorOptions) {
+		super(`Session file ${JSON.stringify(path)} was replaced or removed while it was read; read it again.`, options);
 		this.name = "SessionReadConflictError";
+		this.path = path;
+	}
+}
+
+/**
+ * A read of a session whose stored bytes are not UTF-8, on a store that hands its bytes over as decoded text
+ * (Redis): the text the read would give is not the bytes the store holds, so it gives none. Not a race: a read of
+ * the same bytes again meets the same bytes.
+ */
+export class SessionStoredBytesNotUtf8Error extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file ${JSON.stringify(path)} cannot be read: its stored bytes are not UTF-8.`);
+		this.name = "SessionStoredBytesNotUtf8Error";
 		this.path = path;
 	}
 }
@@ -1297,6 +1321,36 @@ export interface SessionStorage {
 	 * and `maxBytes`.
 	 */
 	readChunks?(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * One revision of the session at `path`, for a resume that reads it from its newest compaction's cut on: a start
+	 * record holding its first `headBytes` stored bytes (`head`, fewer when the session is shorter), the title the
+	 * storage keeps beside them, and, where the storage names revisions, the name of the one read (`revision`, as
+	 * {@link SessionStorageStat.revision} names the path's), then its stored bytes from `fromByte` to its end: every
+	 * byte from that one revision, whatever replaces the session meanwhile. File storage reads them through one open
+	 * descriptor, up to the size its `fstat` gave; SQL storage reads the head in the read's first statement, which
+	 * every later page of the read is checked against as every chunked read's are. A start record without `head` (a
+	 * backend that cannot give one) leaves the caller to read the session whole. Wrappers must forward it.
+	 */
+	readChunksWithHead?(path: string, fromByte: number, headBytes: number): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * What the store holds now of the session at `path` for a read from `fromByte` with its first `headBytes` bytes
+	 * ({@link SessionStoredCover}): its size, its title metadata and the digest of each stored unit such a read covers,
+	 * from one statement, or for a session of many stored units one read snapshot of several (PostgreSQL, MySQL,
+	 * MariaDB, SQLite), or one script (Redis), whose server computes the digests over the stored bytes (SQLite reads
+	 * them on its own machine), so none of the session's bytes cross a wire. The view takes the path's stored size
+	 * and time from the same answer. It equals the `cover` a read of the same `fromByte` and `headBytes` gave
+	 * ({@link SessionStorageChunksStart.cover}, {@link SessionStorageFullRead.cover}) exactly while the store holds
+	 * that read's bytes and title. With `byRevision`, for a read whose cover names the revision its store gave the
+	 * bytes (a `"v"` item: Redis's generation token), a store that still holds a revision answers with it and hashes
+	 * nothing. Undefined when the path holds no session. Optional: a store without it (file, memory storage) gives its
+	 * reads no cover. Wrappers must forward it.
+	 */
+	readStoredCover?(
+		path: string,
+		fromByte: number,
+		headBytes: number,
+		byRevision?: boolean,
+	): Promise<SessionStoredCover | undefined>;
 	/**
 	 * {@link readText} of `path`, read afresh by its key: the store is read whether or not this storage's view holds
 	 * the path, after this storage's own queued writes of it, and the view takes the path's stored size and time, or
@@ -3555,7 +3609,14 @@ export class FileSessionStorage implements SessionStorage {
 
 	statSync(path: string): SessionStorageStat {
 		const stats = fs.statSync(path);
-		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime, birthtimeMs: stats.birthtimeMs };
+		return {
+			size: stats.size,
+			mtimeMs: stats.mtimeMs,
+			mtime: stats.mtime,
+			birthtimeMs: stats.birthtimeMs,
+			// As readChunksWithHead names the revision it read: the two compare.
+			revision: `${stats.dev}:${stats.ino}:${stats.size}:${stats.ctimeMs}`,
+		};
 	}
 
 	trackTranscriptDirectories(): TranscriptDirectorySnapshot | undefined {
@@ -3671,6 +3732,36 @@ export class FileSessionStorage implements SessionStorage {
 		const file = Bun.file(path);
 		// A read from the start streams the file itself, as every whole-file stream here does.
 		return (fromByte ? file.slice(fromByte) : file).stream();
+	}
+
+	/**
+	 * {@link SessionStorage.readChunksWithHead}: one open descriptor, whose `fstat` names the revision (its device,
+	 * inode, size and change time, as {@link statSync} names the path's), then positioned reads of that descriptor
+	 * alone, the head first and then the bytes from `fromByte` up to that size. A file published over the path
+	 * meanwhile (every rewrite renames a new file in) is not read, nor an append past that size; a file cut short under
+	 * the descriptor fails the read with {@link SessionReadConflictError}. A write to the file the descriptor reads,
+	 * in place or appended, moves its change time, and a rename of it too, so the path holds the revision read only
+	 * while nothing wrote to that file since it opened. The descriptor closes when the read ends, fails, or its
+	 * consumer stops early.
+	 */
+	async *readChunksWithHead(path: string, fromByte: number, headBytes: number): AsyncGenerator<SessionStorageChunk> {
+		const handle = await fsp.open(path, "r");
+		try {
+			const { dev, ino, size, ctimeMs } = await handle.stat();
+			const headEnd = Math.min(size, byteLimit(headBytes));
+			const head = await readFileRange(handle, 0, headEnd);
+			if (head.byteLength < headEnd) throw new SessionReadConflictError(path);
+			yield { title: undefined, head, revision: `${dev}:${ino}:${size}:${ctimeMs}` };
+			for (let at = Math.max(0, byteOffset(fromByte)); at < size;) {
+				const next = Math.min(size, at + FILE_WINDOW_READ_BYTES);
+				const bytes = await readFileRange(handle, at, next);
+				if (bytes.byteLength < next - at) throw new SessionReadConflictError(path);
+				yield bytes;
+				at = next;
+			}
+		} finally {
+			await handle.close();
+		}
 	}
 
 	async readTextSlices(

@@ -75,11 +75,9 @@ const READ_RANGE = (query: string) => /^SELECT kind, start_offset, want, bytes, 
 const READ_SLICES = (query: string) => query.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE WHEN");
 const READ_FROM = (query: string) => query.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len, CASE");
 const READ_HEADS = (query: string) => query.startsWith("SELECT 0 AS kind, path, 0 AS start_offset,");
-// A chunked read's start, and its pages: whole (`readParts`) or with a limit (`readPartsTo`).
-const READ_CHUNKS_START = (query: string) =>
-	query.startsWith("SELECT byte_len, ") && query.includes(" AS content_len,");
-const READ_PARTS = (query: string) => /^SELECT start_offset, content(, path)? FROM /.test(query);
-const READ_PARTS_TO = (query: string) => query.startsWith("SELECT start_offset, CASE WHEN ");
+// A chunked read's start, its session row first (`lead_at` 0), and its pages (`readParts`), whole or up to a limit.
+const READ_CHUNKS_START = (query: string) => query.startsWith("SELECT 0 AS lead_at, byte_len, ");
+const READ_PARTS = (query: string) => /^SELECT start_offset, .+? AS len, /.test(query);
 
 const outcome = <T>(run: Promise<T>) =>
 	run.then(
@@ -270,7 +268,7 @@ cases.push(
 	},
 );
 
-/** `file` as a chunked read (`readChunks`) yields it: whole, or up to `limit` bytes, whose pages are `readPartsTo`'s. */
+/** `file` as a chunked read (`readChunks`) with no head yields it: whole, or up to `limit` bytes. */
 const chunks = async (reader: SqlSessionStorage, limit?: number) => {
 	const out: Uint8Array[] = [];
 	for await (const item of reader.readChunks(file, 0, "stored", limit)) if (item instanceof Uint8Array) out.push(item);
@@ -283,30 +281,35 @@ const textIn = (value: unknown) =>
 
 /**
  * The page row of `file`'s part at `sizeOfBase` answered as `otherFile`'s row there: that file's path and its line,
- * as long as `first`, in the column's own type. `undefined` for a page that does not hold the part.
+ * as long as `first`, in the column's own type (PostgreSQL answers a part the page holds whole as its text, in
+ * `content`; the others as bytes, in `bytes`). `undefined` for a page that does not hold the part.
  */
 const pageFromOtherFile = (rows: Row[]): Row[] | undefined => {
-	const moved = rows.filter(row => ofFile(row) && textIn(row.content) === first);
+	const column = (row: Row) => (row.content === null || row.content === undefined ? "bytes" : "content");
+	const moved = rows.filter(row => ofFile(row) && textIn(row[column(row)]) === first);
 	if (moved.length === 0) return undefined;
 	expect(moved).toHaveLength(1);
 	const swap = (value: unknown) => (typeof value === "string" ? otherFirst : Buffer.from(otherFirst));
-	return rows.map(row => (row === moved[0] ? { ...row, path: otherFile, content: swap(row.content) } : row));
+	const at = column(moved[0]);
+	return rows.map(row => (row === moved[0] ? { ...row, path: otherFile, [at]: swap(row[at]) } : row));
 };
 
 /**
- * The chunked read's session row: its `kind` 0 row, or the one row of a store whose start statement reads no kind
- * (it reads the session row alone), so each change below lands on either.
+ * The chunked read's session row, its `lead_at` 0 row, beside the row of the session's first part (`lead_at` 1 plus
+ * its start, here 1): a read with no head reaches no part, so that row says only where the part starts and its path.
  */
 const chunkSessionRow = (rows: Row[]): Row => {
-	const sessions = rows.filter(row => ofFile(row) && (row.kind === undefined || Number(row.kind) === 0));
-	expect(sessions).toHaveLength(1);
-	return sessions[0];
+	expect(rows.map(row => [Number(row.lead_at), row.path])).toEqual([
+		[0, file],
+		[1, file],
+	]);
+	return rows[0];
 };
 
-// The chunked read a session load takes (`readChunks`): its first statement, the session row and, beside it, the row
-// of the session's first part; then its pages of parts. Each row says its path, and the part's row there means an
-// answer that leaves the session row out holds a part of the file, which the read refuses rather than call the file
-// not there.
+// The chunked read a session load takes (`readChunks`, with no head): its first statement, the session row and,
+// beside it, the row of the session's first part; then its pages of parts. Each row says its path, and the part's
+// row there means an answer that leaves the session row out holds a part of the file, which the read refuses rather
+// than call the file not there.
 cases.push(
 	{
 		name: "a chunked read with a part under another file's path",
@@ -318,11 +321,11 @@ cases.push(
 	},
 	{
 		name: "a chunked read with a limit with a part under another file's path",
-		statement: READ_PARTS_TO,
+		statement: READ_PARTS,
 		change: pageFromOtherFile,
 		read: reader => chunks(reader, bodySize),
 		intact: body,
-		refusal: `${FOREIGN}: readPartsTo.path`,
+		refusal: `${FOREIGN}: readParts.path`,
 	},
 	{
 		name: "a chunked read whose session row answers another file's path",
@@ -344,19 +347,31 @@ cases.push(
 		},
 		read: reader => chunks(reader),
 		intact: body,
-		refusal: `${NO_SESSION}: readChunksStart.kind`,
+		refusal: `${NO_SESSION}: readChunksStart.lead_at`,
 	},
 	{
 		name: "a chunked read whose session row is answered as a part",
 		statement: READ_CHUNKS_START,
 		change: rows => {
 			const session = chunkSessionRow(rows);
-			const asPart = (kind: unknown) => (typeof kind === "string" ? "1" : typeof kind === "bigint" ? 1n : 1);
-			return rows.map(row => (row === session ? { ...row, kind: asPart(row.kind) } : row));
+			// A part's `lead_at`, in the type the driver gave the column.
+			const asPart = (at: unknown) => (typeof at === "string" ? "1" : typeof at === "bigint" ? 1n : 1);
+			return rows.map(row => (row === session ? { ...row, lead_at: asPart(row.lead_at) } : row));
 		},
 		read: reader => chunks(reader),
 		intact: body,
-		refusal: `${NO_SESSION}: readChunksStart.kind`,
+		refusal: `${NO_SESSION}: readChunksStart.lead_at`,
+	},
+	{
+		name: "a chunked read whose first statement answers its first part's row twice",
+		statement: READ_CHUNKS_START,
+		change: rows => {
+			chunkSessionRow(rows);
+			return [...rows, rows[1]];
+		},
+		read: reader => chunks(reader),
+		intact: body,
+		refusal: "a client's rows overlap in the window the statement read: readChunksStart.lead_at",
 	},
 );
 

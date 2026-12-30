@@ -310,6 +310,7 @@ describe("PG_OPENING", () => {
 describe("pgOpening", () => {
 	const BEGIN_WRITE = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 	const BEGIN_READ = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
+	const BEGIN_SNAPSHOT = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 	const MARK = "SET LOCAL application_name = 'omp-session-store'";
 	/** The write opening's statements before the work savepoint on a server that has no conditional parameter. */
 	const NONE = [BEGIN_WRITE, ...OPENING_HEAD, ...UNCONDITIONAL_REST].join("; ");
@@ -334,8 +335,9 @@ describe("pgOpening", () => {
 		],
 	];
 
-	it("begins READ ONLY for a read and READ WRITE for a write, then marks the application", () => {
+	it("begins READ ONLY for a read, REPEATABLE READ READ ONLY for a snapshot read and READ WRITE for a write, then marks the application", () => {
 		expect(pgOpening("read", new Set())).toStartWith(`${BEGIN_READ}; ${MARK}; `);
+		expect(pgOpening("snapshot", new Set())).toStartWith(`${BEGIN_SNAPSHOT}; ${MARK}; `);
 		expect(pgOpening("write", new Set())).toStartWith(`${BEGIN_WRITE}; ${MARK}; `);
 	});
 
@@ -352,16 +354,18 @@ describe("pgOpening", () => {
 			`${resets}SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) 2000 THEN CAST(s.max_val AS pg_catalog.int8) ELSE 2000 END AS cap FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d; ${WORK_SAVEPOINT}`,
 		);
 		expect(pgOpening("read", present, 2000)).toBe(pgOpening("read", present));
+		expect(pgOpening("snapshot", present, 2000)).toBe(pgOpening("snapshot", present));
 		for (const cap of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
 			expect(() => pgOpening("write", present, cap)).toThrow("positive");
 		}
 	});
 
 	for (const [label, present, resets] of cases) {
-		it(`the server having ${label}: the write opening, and the read opening with READ ONLY`, () => {
+		it(`the server having ${label}: the write opening, and the read and snapshot read openings with READ ONLY`, () => {
 			const write = `${resets}; ${WORK_SAVEPOINT}`;
 			expect(pgOpening("write", present)).toBe(write);
 			expect(pgOpening("read", present)).toBe(`${BEGIN_READ}${write.slice(BEGIN_WRITE.length)}`);
+			expect(pgOpening("snapshot", present)).toBe(`${BEGIN_SNAPSHOT}${write.slice(BEGIN_WRITE.length)}`);
 		});
 	}
 });

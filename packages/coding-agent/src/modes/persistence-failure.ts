@@ -70,11 +70,19 @@ export function formatPersistenceNotice(notice: SessionPersistenceNotice): strin
 	const to = shortenPath(notice.to);
 	let message: string;
 	switch (notice.reason) {
-		case "open-elsewhere":
-			message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
+		case "open-elsewhere": {
+			const by = notice.holder ? ` (host ${notice.holder.host}, pid ${notice.holder.pid})` : "";
+			message = `Session ${from} is open for writing in another omp process${by}, so this session now saves to ${to} instead of mixing its entries into that file.`;
+			if (notice.notKept) {
+				message += ` The ${notice.notKept.entries} entries before its newest compaction are not in ${to}: that process can still rewrite them, and nothing proves they are the ones this session read, so ${to} starts at that compaction's summary.`;
+			}
 			break;
+		}
 		case "replaced":
 			message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
+			if (notice.notKept) {
+				message += ` The ${notice.notKept.entries} entries before its newest compaction are not in ${to}: the changed file no longer proves they are this session's, so ${to} starts at that compaction's summary.`;
+			}
 			break;
 		case "contested":
 			message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;

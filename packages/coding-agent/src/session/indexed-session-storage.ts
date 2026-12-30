@@ -82,13 +82,64 @@ function reportKeysVisited(n: number): void {
 export type SessionStorageReadTitle = SessionTitleUpdate | undefined;
 
 /**
+ * One item of what a read covered ({@link SessionReadCover}), in the store's own units of a session's bytes: on SQL
+ * storage the session row's own content or one stored part, on Redis storage the session's first bytes or its bytes
+ * from the read's first byte on. `kind` `"h"` is an item of the session's first bytes the read was asked for (the
+ * head), `"r"` one of its bytes from the read's first byte on, `"v"` the revision the store gave all of its bytes
+ * (Redis's generation token: a full write takes a new one, an append keeps it, so with the size it names the bytes);
+ * `at` is the byte the item starts at; `digest` is the digest of its bytes in lower-case hex (the token for `"v"`): on
+ * SQL storage the SHA-256 of `at` in decimal, ":" and the bytes, on Redis storage the SHA-1 of the bytes.
+ */
+export interface SessionCoverItem {
+	readonly kind: "h" | "r" | "v";
+	readonly at: number;
+	readonly digest: string;
+}
+
+/**
+ * What a store holds of a session for a read from one byte with its first bytes, in the store's own units
+ * ({@link SessionStorage.readStoredCover}): the session's size, its title metadata and each item's digest.
+ */
+export interface SessionStoredCover {
+	readonly size: number;
+	readonly title: SessionStorageReadTitle;
+	readonly items: readonly SessionCoverItem[];
+}
+
+/**
+ * What one read covered, as the client that read it computed it from the bytes it read: the
+ * {@link SessionStoredCover} of the snapshot it read, for a read from byte `from` with its first `head` bytes. The
+ * read adds an item as it reads the bytes of one, and sets `complete` once it reached the size its first step read
+ * and its own checks passed; an incomplete one names no snapshot. A store's {@link SessionStorage.readStoredCover}
+ * of the same `from` and `head` equals it exactly while the store still holds those bytes and that title.
+ */
+export interface SessionReadCover extends SessionStoredCover {
+	readonly from: number;
+	head: number;
+	size: number;
+	title: SessionStorageReadTitle;
+	readonly items: SessionCoverItem[];
+	complete: boolean;
+}
+
+/** A read's {@link SessionReadCover} before its first step: from byte `from` with its first `head` bytes, no item yet. */
+export function emptyReadCover(from: number, head: number): SessionReadCover {
+	return { from, head, size: 0, title: undefined, items: [], complete: false };
+}
+
+/**
  * {@link SessionStorageBackend.readFull}: the stored text as it is, and the title metadata stored with it; with
- * {@link SessionStorageBackend.readsStoredRows}, also the session's stored time from the same read.
+ * {@link SessionStorageBackend.readsStoredRows}, also the session's stored time and its stored byte length (`size`)
+ * from the same read. On a backend with {@link SessionStorageBackend.readCover}, what the read covered, from byte 0
+ * with no head (`cover`).
  */
 export interface SessionStorageFullRead {
 	text: string;
 	title: SessionStorageReadTitle;
 	mtimeMs?: number;
+	/** The byte length the store holds, as the read's own server counted it: never the length of the decoded text. */
+	size?: number;
+	cover?: SessionReadCover;
 }
 
 /** {@link SessionStorageBackend.readFrom}: stored bytes as they are, the session's stored size, and its title metadata. */
@@ -106,13 +157,23 @@ export interface SessionStorageStoredWindow {
 
 /**
  * What {@link SessionStorageBackend.readChunks} yields first, before any
- * byte: the title metadata of the snapshot its bytes come from, and, with
- * {@link SessionStorageBackend.readsStoredRows}, that snapshot's stored size
- * and time.
+ * byte: the title metadata of the snapshot its bytes come from, with
+ * {@link SessionStorageBackend.readsStoredRows} that snapshot's stored size
+ * and time, and when the read was asked for a head, that snapshot's first
+ * stored bytes.
  */
 export interface SessionStorageChunksStart {
 	readonly title: SessionStorageReadTitle;
 	readonly stored?: { readonly size: number; readonly mtimeMs: number };
+	/** {@link SessionStorage.readChunksWithHead}: the snapshot's first stored bytes, as many as asked for or fewer. */
+	readonly head?: Uint8Array;
+	/** {@link SessionStorage.readChunksWithHead} on a storage that names revisions: the name of the one read. */
+	readonly revision?: string;
+	/**
+	 * On a backend with {@link SessionStorageBackend.readCover}, a read with no limit: what it covered, which it fills
+	 * as it yields its bytes and completes when it ends ({@link SessionReadCover}).
+	 */
+	readonly cover?: SessionReadCover;
 }
 
 /** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
@@ -147,7 +208,7 @@ export interface SessionStorageBackend {
 	 */
 	readonly scopeReads?: "range" | "scan";
 	/**
-	 * Set when {@link readFull} gives the session's stored time with its bytes, and the start record of
+	 * Set when {@link readFull} gives the session's stored size and time with its bytes, and the start record of
 	 * {@link readChunks} its stored size and time, each from the read that gives the bytes: the row a scoped
 	 * {@link loadIndex} of the path would give. The storage then reads a path afresh with its bytes
 	 * ({@link IndexedSessionStorage.readTextRefreshing}, {@link IndexedSessionStorage.readChunksRefreshing}).
@@ -236,10 +297,38 @@ export interface SessionStorageBackend {
 	 * may fetch and yield bytes past it: the storage's stored view yields none
 	 * of them and closes the read at the first chunk that crosses the limit,
 	 * though the backend may have fetched more by then. Iterating rejects
-	 * with ENOENT when `path` holds no session. Optional: without it the
-	 * storage has no readChunks, and its callers read the whole text.
+	 * with ENOENT when `path` holds no session. With `headBytes`, the start
+	 * record also holds the session's first `headBytes` stored bytes, or
+	 * fewer when it is shorter (`head`), from the snapshot the record
+	 * describes, so every check the read makes of its later bytes holds them
+	 * to that snapshot ({@link SessionStorage.readChunksWithHead}); a backend
+	 * that gives none leaves its caller to read the session whole. Optional:
+	 * without it the storage has no readChunks, and its callers read the whole
+	 * text.
 	 */
-	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	readChunks?(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		headBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * What the store holds now of the session at `path`, for a read from `fromByte` with its first `headBytes` bytes,
+	 * in one statement (SQL) or one script (Redis): the session's size, its stored time, its title metadata and the
+	 * digest of each item a {@link readChunks} from there with no limit would cover ({@link SessionStoredCover}),
+	 * which the server computes over the stored bytes (PostgreSQL `sha256()`, MySQL and MariaDB `SHA2()`, Redis
+	 * `redis.sha1hex`; SQLite reads them on its own machine and the client digests them), so none of the session's
+	 * bytes cross a wire. `null` when `path` holds no session. A backend with it gives each read with no limit, and
+	 * each {@link readFull}, the {@link SessionReadCover} of what it read, which equals this exactly while the store
+	 * holds the bytes and the title that read read. With `byRevision` ({@link SessionStorage.readStoredCover}), a
+	 * store that names its bytes by a revision gives that revision alone (a `"v"` item) while it holds one.
+	 */
+	readCover?(
+		path: string,
+		fromByte: number,
+		headBytes: number,
+		byRevision?: boolean,
+	): Promise<(SessionStoredCover & { readonly mtimeMs: number }) | null>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`. With `spend`, the writer's
@@ -1011,6 +1100,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * past it even from a backend that ignores it ({@link SessionStorage.readChunks}).
 	 */
 	readonly readChunks?: SessionStorage["readChunks"];
+	/**
+	 * {@link SessionStorage.readChunksWithHead}: the backend's read with its start record asked for the head, set as
+	 * {@link readChunks} is; a backend that gives no head leaves its caller to read the session whole.
+	 */
+	readonly readChunksWithHead?: SessionStorage["readChunksWithHead"];
+	/**
+	 * {@link SessionStorage.readStoredCover}: the backend's {@link SessionStorageBackend.readCover}, after a deferred
+	 * open and this storage's own queued writes of the path, whose size and time the view takes from the same
+	 * statement or script, as a refreshing read's view takes them. Set only when the backend has it.
+	 */
+	readonly readStoredCover?: SessionStorage["readStoredCover"];
 	readonly readBytesRange?: SessionStorage["readBytesRange"];
 	/**
 	 * {@link SessionStorage.refreshAndFindPathsById}. Set only when the backend reads a scope and the id table in
@@ -1136,6 +1236,25 @@ export class IndexedSessionStorage implements SessionStorage {
 				(path, fromByte) => this.#readChunks(path, fromByte),
 				(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),
 			);
+			this.readChunksWithHead = (path, fromByte, headBytes) =>
+				this.#readStoredChunks(path, fromByte, undefined, byteLimit(headBytes));
+		}
+		const readCover = backend.readCover;
+		if (readCover) {
+			this.readStoredCover = async (path, fromByte, headBytes, byRevision) => {
+				if (this.#deferredOpen) await this.pendingOpen();
+				await this.#awaitPath(path);
+				// The answer the merge below reads.
+				const fresh: { cover?: SessionStoredCover & { readonly mtimeMs: number } } = {};
+				await this.#refreshFromRead(path, async () => {
+					const cover = await readCover.call(backend, path, fromByte, headBytes, byRevision);
+					if (!cover) return null;
+					fresh.cover = cover;
+					return { path, size: cover.size, mtimeMs: cover.mtimeMs };
+				});
+				const cover = fresh.cover;
+				return cover ? { size: cover.size, title: cover.title, items: cover.items } : undefined;
+			};
 		}
 		if (backend.readRange) {
 			this.readBytesRange = async (path, start, bytes) => {
@@ -2007,8 +2126,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * {@link SessionStorage.readTextRefreshing}, as stored: {@link readText} of `path` with its `"stored"` view, from
 	 * the backend whether or not the view holds it, after this storage's own queued writes of it, whose read also
-	 * gives the session's stored time ({@link SessionStorageBackend.readsStoredRows}); the stored text's byte length
-	 * is its size. With `maxBytes`, `undefined` for a session of that many bytes or more, whose row the view takes.
+	 * gives the session's stored size and time ({@link SessionStorageBackend.readsStoredRows}), which the view takes:
+	 * the stored byte length, never the length of the text decoded from it. With `maxBytes`, `undefined` for a session
+	 * of that many bytes or more, whose row the view takes.
 	 */
 	async #readTextRefreshing(path: string): Promise<SessionStorageFullRead>;
 	async #readTextRefreshing(path: string, maxBytes: number): Promise<SessionStorageFullRead | undefined>;
@@ -2024,16 +2144,19 @@ export class IndexedSessionStorage implements SessionStorage {
 					: await this.#backend.readFullCapped!(path, maxBytes);
 			fresh.read = read;
 			if (!read) return null;
-			const mtimeMs = read.mtimeMs;
+			const { size, mtimeMs } = read;
 			if (mtimeMs === undefined) {
 				throw new Error(`The session store's full read of ${path} returned no stored time`);
 			}
-			return { path, size: "text" in read ? Buffer.byteLength(read.text, "utf-8") : read.size, mtimeMs };
+			if (size === undefined) {
+				throw new Error(`The session store's full read of ${path} returned no stored size`);
+			}
+			return { path, size, mtimeMs };
 		});
 		const read = fresh.read;
 		if (!read) throw enoent(path);
 		if (!("text" in read)) return undefined;
-		return { text: read.text, title: read.title };
+		return { text: read.text, title: read.title, ...(read.cover ? { cover: read.cover } : {}) };
 	}
 
 	/**
@@ -2270,17 +2393,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link readChunks} with the `"stored"` view: the backend's start record, then its stored bytes from
 	 * `fromByte`, at most `maxBytes` of them, made whole here. The backend's read takes the limit and, when it
 	 * keeps to it, fetches no more; {@link storedChunksWithin} cuts the bytes one that ignores it yields past it
-	 * (see {@link SessionStorageBackend.readChunks}). Without a limit, the backend's read as it is.
+	 * (see {@link SessionStorageBackend.readChunks}). Without a limit, the backend's read as it is, its start record
+	 * asked for `headBytes` of the head when given ({@link readChunksWithHead}).
 	 */
 	async *#readStoredChunks(
 		path: string,
 		fromByte: number,
 		maxBytes: number | undefined,
+		headBytes?: number,
 	): AsyncGenerator<SessionStorageChunk> {
 		await this.#prepareChunkRead(path);
 		const start = Math.max(0, fromByte);
 		if (maxBytes === undefined) {
-			yield* this.#backendChunks(path, start);
+			yield* this.#backend.readChunks!(path, start, undefined, headBytes);
 			return;
 		}
 		const limit = byteLimit(maxBytes);

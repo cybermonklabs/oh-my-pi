@@ -8,6 +8,11 @@
  * - A session an older version of this store wrote into its row, longer than that bound, comes in as many statements
  *   as its bound needs: the first holds as much of the row's own content as the bound leaves room for beside its
  *   path, its title and its numbers, and each next one the next piece of it.
+ * - A read that asks for the session's first bytes too (`readChunksWithHead`) counts them in its first statement's
+ *   bound, with each of their parts' path and start: a read of those bytes that cannot fit (thousands of parts under
+ *   a path of kilobytes) is refused by name rather than fetched past the bound.
+ * - A part longer than a page under a path longer than the 4 KiB beside the page's bytes comes in slices that span
+ *   that much less of the session, so the first slice of each page stays within the bound too.
  *
  * Runs on SQLite always, and on PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL`
  * name a throwaway database.
@@ -28,6 +33,13 @@ const TIMEOUT = 300_000;
  */
 const LONG_PATH = `/s/${"😀".repeat(503)}.jsonl`;
 const SHORT_PATH = "/sessions/page/short.jsonl";
+/**
+ * A path of 8 KiB, past what MySQL holds (512 characters): PostgreSQL and SQLite store it, and each row of a part says
+ * it, twice the 4 KiB a statement keeps beside a page of the session's bytes.
+ */
+const HUGE_PATH = `/s/${"p".repeat(8 * KiB)}.jsonl`;
+/** The session's first bytes the reads of a session's start ask for (`SESSION_HEADER_PROBE_BYTES`). */
+const HEAD_BYTES = 4 * KiB;
 
 /**
  * The most bytes one answer among `rows` returns, every column of every row counted: a string's UTF-8 bytes, a
@@ -127,6 +139,55 @@ async function measuredReads(
 	return measured;
 }
 
+/**
+ * The chunked reads of `file` that ask for its first {@link HEAD_BYTES} bytes too (`readChunksWithHead`), through a
+ * store of `db` whose every statement is measured: for each `from`, whether the read gave the stored bytes from there
+ * and the stored first bytes, the most bytes one of its statements returned ({@link answerBytes}) with whether that
+ * stays within {@link READ_PAGE_BYTES}, and the message of a read that failed.
+ */
+async function measuredHeadReads(
+	db: LeaseDb,
+	file: string,
+	stored: Buffer,
+	froms: number[],
+): Promise<Array<{ from: number; same: boolean; head: boolean; answer: number; within: boolean; refused?: string }>> {
+	let answer = 0;
+	const reader: SqlSessionStorage = await db.open({
+		claims: false,
+		wrap: client =>
+			recordClient(client, new Longest(), undefined, (_query, rows) => {
+				answer = Math.max(answer, answerBytes(rows));
+			}),
+	});
+	const read = reader.readChunksWithHead;
+	if (!read) throw new Error("the SQL store reads a session with its first bytes");
+	const measured = [];
+	for (const from of froms) {
+		answer = 0;
+		const chunks: Uint8Array[] = [];
+		let head: Uint8Array | undefined;
+		let refused: string | undefined;
+		try {
+			for await (const item of read(file, from, HEAD_BYTES)) {
+				if (item instanceof Uint8Array) chunks.push(item);
+				else head = item.head;
+			}
+		} catch (err) {
+			refused = err instanceof Error ? err.message : String(err);
+		}
+		const first = stored.subarray(0, Math.min(stored.length, HEAD_BYTES));
+		measured.push({
+			from,
+			same: refused === undefined && Buffer.concat(chunks).equals(stored.subarray(from)),
+			head: head !== undefined && Buffer.from(head).equals(first),
+			answer,
+			within: answer <= READ_PAGE_BYTES,
+			...(refused === undefined ? {} : { refused }),
+		});
+	}
+	return measured;
+}
+
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SQL session chunked read statements, every byte counted (${adapter})`, () => {
 		// A header and 6,000 lines of 6 KiB, each a part of its own, 36 MiB, under a path of 2 KiB: a page that spans
@@ -180,6 +241,87 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const stored = await seed(db, LONG_PATH, rowContent, [line(-2, 300), line(-3, 400)], title);
 				const reads = [{ from: 0 }, { from: 300 }, { from: 5, limit: 12 * MiB + 9 }, { from: 13 * MiB - 11 }];
 				const measured = await measuredReads(db, LONG_PATH, stored, reads);
+				expect(measured).toEqual(
+					reads.map(read => ({ ...read, same: true, answer: expect.any(Number), within: true })),
+				);
+				expect(measured[0]!.answer).toBeGreaterThan(12 * MiB - 64 * KiB);
+			},
+			TIMEOUT,
+		);
+
+		// The row above, read with the session's first 4 KiB too, as a session's start is read: they come in the first
+		// statement beside its head, so that statement holds 4 KiB less of the row's own content, and the next ones the rest.
+		it(
+			"a row's own 13 MiB under a 2 KiB path, read with its first 4 KiB: the first statement counts them in its bound, and each read gives the stored bytes and the first ones",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const rowContent = Array.from({ length: 13 * 16 }, (_, n) => line(n, 64 * KiB)).join("");
+				const title = { title: "Ünïcödé € title 😀", source: "user", updatedAt: "2026-12-30T00:00:00.000Z" };
+				const stored = await seed(db, LONG_PATH, rowContent, [line(-2, 300), line(-3, 400)], title);
+				const froms = [0, 300, 13 * MiB - 11];
+				const measured = await measuredHeadReads(db, LONG_PATH, stored, froms);
+				expect(measured).toEqual(
+					froms.map(from => ({ from, same: true, head: true, answer: expect.any(Number), within: true })),
+				);
+				// The control of the instrument: the first statement came near the bound, so one that passed it would show.
+				expect(measured[0]!.answer).toBeGreaterThan(12 * MiB - 64 * KiB);
+			},
+			TIMEOUT,
+		);
+
+		// The session's first 4 KiB in 2,001 parts (2,000 lines of 2 bytes and the start of the next one) under a path of
+		// 8 KiB: each part's row says the path, 16 MiB in all, which no statement of the read may return. The read is
+		// refused by name, and no statement returned more than the bound. MySQL holds no path that long.
+		it.skipIf(adapter === "mysql")(
+			"the first 4 KiB in 2,001 parts under an 8 KiB path: the read is refused by name, and no statement returns more than 12 MiB and 4 KiB",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const parts = [...Array.from({ length: 2_000 }, () => "x\n"), line(0, 64 * KiB)];
+				const stored = await seed(db, HUGE_PATH, "", parts);
+				const measured = await measuredHeadReads(db, HUGE_PATH, stored, [0]);
+				expect(measured).toEqual([
+					{
+						from: 0,
+						same: false,
+						head: false,
+						answer: expect.any(Number),
+						within: true,
+						refused:
+							`SqlSessionStorage: the session's first ${HEAD_BYTES} bytes, in 2001 parts under a path of ` +
+							`${Buffer.byteLength(HUGE_PATH)} bytes, do not fit in a read's statement of ${READ_PAGE_BYTES} bytes`,
+					},
+				]);
+			},
+			TIMEOUT,
+		);
+
+		// The control of the row above: the same 2,001 parts under a short path fit the first statement's bound, and the
+		// read gives the stored bytes and the first ones.
+		it(
+			"the first 4 KiB in 2,001 parts under a short path: the read gives the stored bytes and the first ones",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const parts = [...Array.from({ length: 2_000 }, () => "x\n"), line(0, 64 * KiB)];
+				const stored = await seed(db, SHORT_PATH, "", parts);
+				const measured = await measuredHeadReads(db, SHORT_PATH, stored, [0, 1_001]);
+				expect(measured).toEqual(
+					[0, 1_001].map(from => ({ from, same: true, head: true, answer: expect.any(Number), within: true })),
+				);
+				expect(measured[0]!.answer).toBeGreaterThan(2_000 * (Buffer.byteLength(SHORT_PATH) + 2));
+			},
+			TIMEOUT,
+		);
+
+		// One appended line of 13 MiB, one part, under a path of 8 KiB: a page's first slice comes whatever its length, so
+		// under that path each page spans 4 KiB and the path's bytes less of the session, and no statement returns more
+		// than the bound. MySQL holds no path that long.
+		it.skipIf(adapter === "mysql")(
+			"one part of 13 MiB under an 8 KiB path: no statement of a read returns more than 12 MiB and 4 KiB, and each read gives the stored bytes",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const stored = await seed(db, HUGE_PATH, "", [line(-1, 200), line(0, 13 * MiB)]);
+				const reads = [{ from: 0 }, { from: 5 * MiB + 3 }, { from: 7, limit: 12 * MiB + 9 }];
+				const measured = await measuredReads(db, HUGE_PATH, stored, reads);
 				expect(measured).toEqual(
 					reads.map(read => ({ ...read, same: true, answer: expect.any(Number), within: true })),
 				);
