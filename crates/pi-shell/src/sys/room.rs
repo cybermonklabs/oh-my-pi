@@ -79,7 +79,7 @@ use std::{
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use crate::sys::{WaitKey, Wakers};
+use crate::sys::{WaitKey, Wakers, thread::HelperError};
 
 /// Most bytes of one write the thread is handed; it makes a larger write in
 /// part, as a write to a pipe may be made.
@@ -224,12 +224,15 @@ impl Room {
 			}
 		}
 		if !st.thread {
-			if spawn(Arc::clone(&self.0)).is_err() {
+			match spawn(Arc::clone(&self.0)) {
+				Ok(()) => st.thread = true,
+				// This thread keeps the helper's mask: the write fails with
+				// the error, and nothing writes it.
+				Err(HelperError::MaskNotRestored(refused)) => return Some(Poll::Ready(Err(refused))),
 				// At the thread limit: the caller waits as it did before the
 				// room, and the next write that waits tries again.
-				return None;
+				Err(HelperError::NotStarted(_)) => return None,
 			}
-			st.thread = true;
 		}
 		// The task waits before the thread can finish, which takes the tasks
 		// only once it holds the state again; the wait gives the key its id.
@@ -264,12 +267,13 @@ impl Room {
 }
 
 /// Make the room's thread. Fails as `pthread_create` does at the thread limit
-/// (`EAGAIN`), and in tests where `no_thread_on_this_thread` says so.
-fn spawn(inner: Arc<Inner>) -> io::Result<()> {
+/// (`EAGAIN`), and in tests where `no_thread_on_this_thread` says so; or as
+/// the return of this thread's mask after it is refused.
+fn spawn(inner: Arc<Inner>) -> Result<(), HelperError> {
 	#[cfg(test)]
 	{
 		if NO_THREAD.with(std::cell::Cell::get) {
-			return Err(io::ErrorKind::WouldBlock.into());
+			return Err(HelperError::NotStarted(io::ErrorKind::WouldBlock.into()));
 		}
 	}
 	crate::sys::thread::spawn_helper(
@@ -278,7 +282,6 @@ fn spawn(inner: Arc<Inner>) -> io::Result<()> {
 			.stack_size(128 << 10),
 		move || run(&inner),
 	)
-	.map(drop)
 }
 
 impl Drop for Room {

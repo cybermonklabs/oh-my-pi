@@ -98,6 +98,7 @@ use crate::{
 		proc::{self, ProcInfo, ProcState},
 		pump::{Feed, Pump, Pumps},
 		rlimit,
+		thread::HelperError,
 	},
 };
 
@@ -135,8 +136,9 @@ static IDLE: Mutex<Vec<Arc<Mailbox>>> = Mutex::new(Vec::new());
 
 /// Wait for the exit of `pid` on a parked waiter, or a new one: it records
 /// the status in `tracker` and reaps the process when nobody holds its
-/// `ExtProc` any more.
-fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()> {
+/// `ExtProc` any more. A new waiter that cannot start, or cannot give this
+/// thread its mask back, waits for nothing.
+fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> Result<(), HelperError> {
 	let parked = IDLE.lock().pop();
 	if let Some(mb) = parked {
 		*mb.job.lock() = Some((pid, tracker, shared));
@@ -151,7 +153,6 @@ fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()>
 			.stack_size(SMALL_STACK),
 		move || waiter(&mb),
 	)
-	.map(drop)
 }
 
 /// A waiter thread: wait for each external handed to `mb`, park in
@@ -628,8 +629,10 @@ fn job_terminal(place: Place, pgroup: PgroupSpec) -> io::Result<Option<RawFd>> {
 /// by now (the shell after its job took the terminal). The mask goes back
 /// through `crate::sys::restore_mask`, which keeps a block of glibc's
 /// signals 32 and 33. Async-signal-safe: the forked child calls it before
-/// it execs.
-fn attach_tty(tty: RawFd, pgid: i32) {
+/// it execs. A failed `tcsetpgrp` is not an error (the child may have
+/// taken the terminal first); a refused block (nothing is done) or a
+/// refused return of the mask (the thread keeps `SIGTTOU` blocked) is.
+fn attach_tty(tty: RawFd, pgid: i32) -> io::Result<()> {
 	// SAFETY: sigset_t is plain data; the calls only read and write the sets
 	// passed, and tcsetpgrp takes no pointers.
 	unsafe {
@@ -637,9 +640,12 @@ fn attach_tty(tty: RawFd, pgid: i32) {
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigemptyset(&raw mut ttou);
 		libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
 		libc::tcsetpgrp(tty, pgid);
-		crate::sys::restore_mask(&old);
+		crate::sys::restore_mask(&old)
 	}
 }
 
@@ -1014,8 +1020,13 @@ fn started(
 		let want = if pgid == 0 { pid } else { pgid };
 		// SAFETY: plain syscall without pointer arguments.
 		unsafe { libc::setpgid(pid, want) };
-		if let Some(tty) = tty {
-			attach_tty(tty, want);
+		if let Some(tty) = tty
+			&& let Err(e) = attach_tty(tty, want)
+		{
+			// A refused block or return of this thread's mask fails the
+			// start: the child goes (unreaped, so the pid is still ours).
+			kill_and_reap(pid);
+			return Err(e);
 		}
 	}
 	let scope = Scope::of(place, pid);
@@ -1038,11 +1049,12 @@ fn started(
 	#[cfg(not(target_os = "linux"))]
 	let parked = false;
 	if !parked && let Err(e) = watch(pid, Arc::clone(&tracker), Arc::clone(shared)) {
-		// Without a waiter nobody would observe the exit: undo the spawn
-		// (the child is unreaped, so its scope is still ours).
+		// Without a waiter nobody would observe the exit, and where this
+		// thread could not get its mask back it keeps the helper's: undo
+		// the spawn (the child is unreaped, so its scope is still ours).
 		let _ = scope.signal(Signal::Kill);
 		shared.state.reap(pid);
-		return Err(e);
+		return Err(e.into());
 	}
 	Ok(Box::new(UnixProc {
 		pid,
@@ -1402,7 +1414,7 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 			// std placed the child in its group already; it takes the
 			// terminal while it still has the shell's dispositions.
 			if let Some(tty) = tty {
-				attach_tty(tty, libc::getpgrp());
+				attach_tty(tty, libc::getpgrp())?;
 			}
 			libc::umask(mask);
 			for &(target, src) in &extra {
@@ -1843,22 +1855,32 @@ fn fork_redirs(
 	// pending until the child's dispositions are the program's.
 	// SAFETY: sigset_t is plain data; the calls only read and write the
 	// sets passed.
-	let old = unsafe {
+	let (old, blocked) = unsafe {
 		let mut all = std::mem::zeroed::<libc::sigset_t>();
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigfillset(&raw mut all);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
-		old
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		(old, blocked)
 	};
+	// Refused: no fork with the signals open.
+	if blocked != 0 {
+		return Err(io::Error::from_raw_os_error(blocked));
+	}
 	// SAFETY: the child calls only async-signal-safe functions on data
 	// prepared above, without allocating, and ends in `execve` or `_exit`.
 	let pid = unsafe { libc::fork() };
 	// Read before the restore, which sets `errno` where it fails.
 	let forked = (pid < 0).then(io::Error::last_os_error);
-	if pid != 0 {
+	if pid != 0
+		&& let Err(refused) = crate::sys::restore_mask(&old)
+	{
 		// Restores the mask saved above, a block of glibc's signals 32 and
-		// 33 included (`restore_mask`).
-		crate::sys::restore_mask(&old);
+		// 33 included. Refused: this thread keeps every signal blocked, so
+		// the spawn fails with that error, and the child goes.
+		if pid > 0 {
+			kill_and_reap(pid);
+		}
+		return Err(refused);
 	}
 	if let Some(err) = forked {
 		return Err(err);
@@ -1879,8 +1901,10 @@ fn fork_redirs(
 					if libc::setpgid(0, pgid) < 0 && pgid != 0 {
 						libc::setpgid(0, 0);
 					}
-					if let Some(tty) = prog.tty {
-						attach_tty(tty, libc::getpgrp());
+					if let Some(tty) = prog.tty
+						&& let Err(e) = attach_tty(tty, libc::getpgrp())
+					{
+						child_fail(&exec_diag, e.raw_os_error().unwrap_or(libc::EPERM), 126, texts);
 					}
 				},
 				Place::Inherit => {},
@@ -1919,8 +1943,11 @@ fn fork_redirs(
 			))]
 			internal::apply(glibc_ignored);
 			// Only now may pending signals arrive: they act as on the program.
+			// Refused, the program would start with every signal blocked.
 			let empty = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0 {
+				child_fail(&exec_diag, errno(), 126, texts);
+			}
 			for (res, lim) in &limits {
 				if libc::setrlimit(*res, lim) != 0 {
 					child_fail(&exec_diag, errno(), 126, texts);
@@ -2670,6 +2697,13 @@ fn reap(pid: i32) {
 	{}
 }
 
+/// KILL `pid`, our unreaped child whose start failed, and reap it.
+fn kill_and_reap(pid: i32) {
+	// SAFETY: plain syscall; `pid` is our unreaped child, so not recycled.
+	unsafe { libc::kill(pid, libc::SIGKILL) };
+	reap(pid);
+}
+
 /// A spawned external. Its process is never reaped while this exists, so
 /// signals to its scope cannot reach a recycled pid or group.
 struct UnixProc {
@@ -2724,12 +2758,18 @@ impl UnixProc {
 	}
 
 	/// Hand the process to a waiter thread (it reaps when abandoned); wait
-	/// here when no thread can be started.
+	/// here when no thread can be started. A poll or a drop has no error to
+	/// return: a refused return of this thread's mask is recorded for the
+	/// engine to report (`crate::sys::mask_not_restored`).
 	fn unpark(&mut self) {
 		crate::sys::park::exits::forget(self.pid);
 		if self.pidfd.take().is_some()
-			&& watch(self.pid, Arc::clone(&self.tracker), Arc::clone(&self.shared)).is_err()
+			&& let Err(unwatched) =
+				watch(self.pid, Arc::clone(&self.tracker), Arc::clone(&self.shared))
 		{
+			if let HelperError::MaskNotRestored(refused) = &unwatched {
+				crate::sys::mask_not_restored(refused);
+			}
 			let status = wait_exit(self.pid, &self.tracker);
 			if self.tracker.exited(status) {
 				self.shared.state.reap(self.pid);
@@ -2848,7 +2888,9 @@ impl Drop for UnixProc {
 }
 
 /// [`escalate`] on a thread of its own; at once when no thread can be
-/// started (KILL now rather than never).
+/// started (KILL now rather than never). A drop has no error to return: a
+/// refused return of this thread's mask is recorded for the engine to
+/// report (`crate::sys::mask_not_restored`).
 fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, journal: Journal) {
 	let waiter = Arc::clone(tracker);
 	let fallback = journal.clone();
@@ -2858,7 +2900,10 @@ fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, journal: 
 			.stack_size(SMALL_STACK),
 		move || escalate(&waiter, scope, kill_at, &journal),
 	);
-	if started.is_err() {
+	if let Err(unstarted) = started {
+		if let HelperError::MaskNotRestored(refused) = &unstarted {
+			crate::sys::mask_not_restored(refused);
+		}
 		let now = Instant::now();
 		tracker.lock().schedule_kill(now);
 		escalate(tracker, scope, now, &fallback);

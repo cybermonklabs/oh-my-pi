@@ -26,7 +26,7 @@ use std::{
 	io::{self, PipeReader, PipeWriter, Read, Write},
 	os::fd::{AsRawFd, RawFd},
 	sync::{
-		LazyLock,
+		Arc, LazyLock,
 		atomic::{AtomicU64, Ordering},
 	},
 	task::Waker,
@@ -147,8 +147,9 @@ struct Poller {
 	/// One-shot timed wakes ([`wake_after`]).
 	timers:  Mutex<Vec<(Instant, Waker)>>,
 	next:    AtomicU64,
-	/// Write end of the wake pipe; `None` when the thread could not start.
-	wake:    Option<PipeWriter>,
+	/// Write end of the wake pipe; the start's error when the thread could
+	/// not start, for every watch to fail with.
+	wake:    Result<PipeWriter, Arc<io::Error>>,
 	/// The watches the readiness thread's current wait includes. Locked after
 	/// `entries` when both are held.
 	polling: Mutex<Polling>,
@@ -183,16 +184,14 @@ impl Poller {
 			entries: Mutex::new(Vec::new()),
 			timers:  Mutex::new(Vec::new()),
 			next:    AtomicU64::new(1),
-			wake:    started.ok(),
+			wake:    started.map_err(Arc::new),
 			polling: Mutex::new(Polling::default()),
 			waited:  Condvar::new(),
 		}
 	}
 
 	fn add(&self, fd: RawFd, events: i16, waker: &Waker) -> io::Result<Watch> {
-		let Some(wake) = &self.wake else {
-			return Err(io::Error::other(PollerDown));
-		};
+		let wake = self.wake.as_ref().map_err(down)?;
 		let id = self.next.fetch_add(1, Ordering::Relaxed);
 		self
 			.entries
@@ -205,9 +204,7 @@ impl Poller {
 
 	#[cfg(target_os = "linux")]
 	fn timer(&self, at: Instant, waker: &Waker) -> io::Result<()> {
-		let Some(wake) = &self.wake else {
-			return Err(io::Error::other(PollerDown));
-		};
+		let wake = self.wake.as_ref().map_err(down)?;
 		self.timers.lock().push((at, waker.clone()));
 		// A full wake pipe already guarantees a rescan.
 		let _ = (&*wake).write(&[1]);
@@ -236,7 +233,7 @@ impl Poller {
 		if !polling.ids.contains(&id) || ON_READINESS_THREAD.get() {
 			return;
 		}
-		if let Some(wake) = &self.wake {
+		if let Ok(wake) = &self.wake {
 			// A full wake pipe already ends the wait.
 			let _ = (&*wake).write(&[1]);
 		}
@@ -260,10 +257,18 @@ thread_local! {
 	static ON_READINESS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The readiness thread could not be started (no threads or no pipes left).
+/// The readiness thread could not be started (no threads or no pipes left,
+/// or its start could not give the starting thread its mask back): the
+/// start's error.
 #[derive(Debug, thiserror::Error)]
-#[error("readiness poller thread is not running")]
-struct PollerDown;
+#[error("readiness poller thread is not running: {0}")]
+struct PollerDown(Arc<io::Error>);
+
+/// The error of a watch while the readiness thread is down: of the kind
+/// the start's error is, which it names.
+fn down(start: &Arc<io::Error>) -> io::Error {
+	io::Error::new(start.kind(), PollerDown(Arc::clone(start)))
+}
 
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 	// SAFETY: fcntl on our own private pipe end.

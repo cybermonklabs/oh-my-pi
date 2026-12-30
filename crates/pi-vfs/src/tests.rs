@@ -2011,3 +2011,233 @@ fn starting_a_fifo_open_keeps_the_callers_block_on_signals_32_and_33() {
 	.unwrap();
 	assert_eq!(after, held, "the calling thread's mask {held:#x} became {after:#x}");
 }
+
+/// Seccomp filters over the return of a FIFO open's caller's mask.
+#[cfg(all(
+	target_os = "linux",
+	target_endian = "little",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod refused_mask {
+	use std::{
+		io,
+		ops::Range,
+		sync::mpsc::{self, RecvTimeoutError},
+		time::Duration,
+	};
+
+	use crate::{BlockingFs, FifoOpen};
+
+	/// How long a row waits for the open's result, or for its helper.
+	const SETTLE: Duration = Duration::from_secs(10);
+
+	/// The signals the row's thread blocks before the start: `SIGUSR1` and
+	/// `SIGTERM`, bit `n - 1` for signal `n`.
+	const THREAD_MASK: u64 = (1 << (libc::SIGUSR1 - 1)) | (1 << (libc::SIGTERM - 1));
+
+	/// The open's own answer, which tells it from the start's.
+	const OPENED: i32 = libc::ENOTSUP;
+
+	/// Install, on the calling thread and the threads it starts after, a
+	/// filter that refuses with `EPERM` a `SIG_SETMASK` through
+	/// `rt_sigprocmask` with a set in `stack`, made from an address in
+	/// `caller`; every other call runs. Classic BPF (`linux/filter.h`) over
+	/// `seccomp_data` (`linux/seccomp.h`), whose 64-bit words are read as a
+	/// low word and the high word after it.
+	fn refuse_restore(stack: &Range<u64>, caller: &Range<u64>) -> io::Result<()> {
+		/// Where an instruction jumps: on, over `n` more, or to the allow.
+		#[derive(Clone, Copy)]
+		enum To {
+			Next,
+			Skip(u8),
+			Allow,
+		}
+		const LOAD: u16 = 0x20;
+		const JEQ: u16 = 0x15;
+		const JGT: u16 = 0x25;
+		const JGE: u16 = 0x35;
+		const RET: u16 = 0x06;
+		#[cfg(target_arch = "x86_64")]
+		const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+		#[cfg(target_arch = "aarch64")]
+		const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+		use To::{Allow, Next, Skip};
+		let mut ops = vec![
+			(LOAD, 4, Next, Next),
+			(JEQ, ARCH, Next, Allow),
+			(LOAD, 0, Next, Next),
+			(JEQ, libc::SYS_rt_sigprocmask as u32, Next, Allow),
+			(LOAD, 16, Next, Next),
+			(JEQ, libc::SIG_SETMASK as u32, Next, Allow),
+		];
+		// The set (argument 1), then the address of the call.
+		for (at, range) in [(24, stack), (8, caller)] {
+			let (start, end) = (range.start, range.end);
+			ops.extend([
+				// At or above the start: the high words decide, or else the low.
+				(LOAD, at + 4, Next, Next),
+				(JGT, (start >> 32) as u32, Skip(3), Next),
+				(JEQ, (start >> 32) as u32, Next, Allow),
+				(LOAD, at, Next, Next),
+				(JGE, start as u32, Next, Allow),
+				// Below the end, likewise.
+				(LOAD, at + 4, Next, Next),
+				(JGT, (end >> 32) as u32, Allow, Next),
+				(JEQ, (end >> 32) as u32, Next, Skip(2)),
+				(LOAD, at, Next, Next),
+				(JGE, end as u32, Allow, Next),
+			]);
+		}
+		ops.push((RET, 0x0005_0000 | libc::EPERM as u32, Next, Next));
+		ops.push((RET, 0x7fff_0000, Next, Next));
+		let allow = ops.len() - 1;
+		let mut program: Vec<libc::sock_filter> = ops
+			.iter()
+			.enumerate()
+			.map(|(i, &(code, k, jt, jf))| {
+				let to = |jump| match jump {
+					Next => 0,
+					Skip(n) => n,
+					Allow => u8::try_from(allow - i - 1).unwrap(),
+				};
+				libc::sock_filter { code, jt: to(jt), jf: to(jf), k }
+			})
+			.collect();
+		let prog = libc::sock_fprog {
+			len:    u16::try_from(program.len()).unwrap(),
+			filter: program.as_mut_ptr(),
+		};
+		// SAFETY: plain prctl calls; `prog` points at `program`, which the
+		// kernel copies during the call.
+		let rc = unsafe {
+			if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 {
+				libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const prog)
+			} else {
+				-1
+			}
+		};
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// The calling thread's stack.
+	fn this_thread_stack() -> Range<u64> {
+		// SAFETY: `attr` is plain data, filled by `pthread_getattr_np` before
+		// it is read and destroyed; the other pointers are writable.
+		unsafe {
+			let mut attr = std::mem::zeroed::<libc::pthread_attr_t>();
+			assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr), 0);
+			let (mut low, mut size) = (std::ptr::null_mut(), 0);
+			assert_eq!(libc::pthread_attr_getstack(&raw const attr, &raw mut low, &raw mut size), 0);
+			libc::pthread_attr_destroy(&raw mut attr);
+			let low = low as u64;
+			low..low + size as u64
+		}
+	}
+
+	/// The first bytes of libc's `syscall`, which `restore_mask` calls
+	/// (glibc's `pthread_sigmask` and `pthread_create` make their mask calls
+	/// themselves).
+	fn libc_syscall() -> Range<u64> {
+		// SAFETY: a lookup of a C string's symbol in the objects this process
+		// loaded.
+		let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"syscall".as_ptr()) } as u64;
+		assert_ne!(at, 0, "UNKNOWN: no libc `syscall` to refuse calls from");
+		at..at + 64
+	}
+
+	/// The calling thread's mask, the kernel's 64-signal set; `how` and
+	/// `set` change it first, where `set` is not null.
+	fn kernel_mask(how: libc::c_int, set: Option<u64>) -> u64 {
+		let mut old = 0u64;
+		let set = set.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+		// SAFETY: `set` is null or a valid set, `old` is writable, and the
+		// size is the kernel's.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, set, &raw mut old, size_of::<u64>())
+		};
+		assert_eq!(rc, 0, "rt_sigprocmask: {}", io::Error::last_os_error());
+		old
+	}
+
+	/// What a FIFO open started under the filter showed.
+	struct Started {
+		/// The errno of the open's result.
+		errno:  Option<Option<i32>>,
+		/// The starting thread's mask after the start.
+		mask:   u64,
+		/// `Ok` where the helper ran the open, `Disconnected` where it
+		/// dropped it unrun.
+		opened: Result<(), RecvTimeoutError>,
+	}
+
+	/// Start, on a thread of its own that blocks [`THREAD_MASK`] under the
+	/// filter of `refuse_restore` for its stack and calls from `caller`, an
+	/// open of a FIFO whose own open answers [`OPENED`] at once.
+	fn start_under(caller: impl FnOnce() -> Range<u64> + Send) -> Started {
+		let dir = super::TempDir::new("fifo-refused-mask");
+		let fifo = dir.0.join("fifo");
+		BlockingFs::native()
+			.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+			.unwrap();
+		let meta = std::fs::metadata(&fifo).unwrap();
+		let (ran, opened) = mpsc::channel::<()>();
+		let (errno, mask) = std::thread::scope(|scope| {
+			scope
+				.spawn(|| {
+					kernel_mask(libc::SIG_SETMASK, Some(THREAD_MASK));
+					refuse_restore(&this_thread_stack(), &caller()).expect("the filter installs");
+					let mut open = FifoOpen::start(&fifo, &meta, false, false, false, move |_, _| {
+						let _ = ran.send(());
+						Err::<std::fs::File, _>(io::Error::from_raw_os_error(OPENED))
+					});
+					let errno = open
+						.wait_for(SETTLE)
+						.map(|r| r.err().and_then(|e| e.raw_os_error()));
+					let mask = kernel_mask(libc::SIG_BLOCK, None);
+					drop(open);
+					(errno, mask)
+				})
+				.join()
+				.unwrap()
+		});
+		Started { errno, mask, opened: opened.recv_timeout(SETTLE) }
+	}
+
+	/// Failure mode: the start of a FIFO open's helper thread cannot give
+	/// the calling thread its mask back (a filter refuses that return: a
+	/// `SIG_SETMASK` with a set on that thread's stack, made through libc's
+	/// `syscall`), and the helper runs the open anyway: the calling thread
+	/// keeps every signal but the fault signals blocked while the open goes
+	/// on. The open fails with the error, and its helper opens nothing.
+	#[test]
+	fn a_fifo_open_whose_start_cannot_return_the_mask_fails_and_opens_nothing() {
+		let started = start_under(libc_syscall);
+		assert_ne!(
+			started.mask & (1 << (libc::SIGINT - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask"
+		);
+		assert_eq!(
+			(started.errno, started.opened),
+			(Some(Some(libc::EPERM)), Err(RecvTimeoutError::Disconnected)),
+			"the open's errno, then whether its helper ran the open"
+		);
+	}
+
+	/// Control for the row above: the same filter with calls only from the
+	/// first page refuses nothing, so the helper runs the open, the open's
+	/// own answer comes back, and the calling thread gets its mask back.
+	#[test]
+	fn a_fifo_open_whose_mask_comes_back_runs_its_open() {
+		let started = start_under(|| 0..4096);
+		assert_eq!(
+			(started.errno, started.opened, started.mask),
+			(Some(Some(OPENED)), Ok(()), THREAD_MASK),
+			"the open's errno, whether its helper ran the open, and the thread's mask"
+		);
+	}
+}

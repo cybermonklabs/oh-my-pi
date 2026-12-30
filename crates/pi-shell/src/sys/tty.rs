@@ -363,6 +363,14 @@ mod unix {
 	///
 	/// The mask goes back through `crate::sys::restore_mask`, which keeps a
 	/// block of glibc's signals 32 and 33.
+	///
+	/// # Errors
+	///
+	/// Where `tcsetpgrp` fails, or the block of `SIGTTOU` is refused (then
+	/// nothing is done). Where the return of the mask is refused, with
+	/// that error: this thread then keeps `SIGTTOU` blocked, and as the job
+	/// control ignores this function's errors, the error is also recorded
+	/// for the engine to report (`crate::sys::mask_not_restored`).
 	pub fn set_foreground(fd: RawFd, pgid: i32) -> io::Result<()> {
 		// SAFETY: the sets are initialized by sigemptyset before use; the
 		// mask is restored before returning.
@@ -371,10 +379,16 @@ mod unix {
 			libc::sigemptyset(block.as_mut_ptr());
 			libc::sigaddset(block.as_mut_ptr(), libc::SIGTTOU);
 			let mut old = MaybeUninit::<libc::sigset_t>::zeroed();
-			libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
+			let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
+			if blocked != 0 {
+				return Err(io::Error::from_raw_os_error(blocked));
+			}
 			let rc = libc::tcsetpgrp(fd, pgid);
 			let err = io::Error::last_os_error();
-			crate::sys::restore_mask(old.assume_init_ref());
+			if let Err(refused) = crate::sys::restore_mask(old.assume_init_ref()) {
+				crate::sys::mask_not_restored(&refused);
+				return Err(refused);
+			}
 			if rc == -1 { Err(err) } else { Ok(()) }
 		}
 	}

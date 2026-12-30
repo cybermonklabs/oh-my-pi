@@ -510,6 +510,15 @@ pub enum Diag {
 		/// OS error.
 		err:  io::Error,
 	},
+	/// The OS refused to give a thread of the shell its signal mask back,
+	/// where nothing could report it then (`crate::sys::mask_not_restored`):
+	/// signals stay blocked there, so a trap of one may never run. The next
+	/// command fails with it (126) instead of running.
+	#[error("signal mask not restored: {}", strerror(.err))]
+	MaskNotRestored {
+		/// OS error.
+		err: io::Error,
+	},
 	/// An executable with a `#!` line whose interpreter the OS could not
 	/// run (126). bash prints it with `sys_error`, without a line number.
 	#[error("{name}: {interp}: bad interpreter: {}", strerror(.err))]
