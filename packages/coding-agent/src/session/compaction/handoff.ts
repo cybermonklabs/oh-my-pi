@@ -8,23 +8,23 @@
  */
 
 import * as path from "node:path";
-import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	resolveTelemetry,
+	type StreamFn,
+	type ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
 import {
 	CompactionCancelledError,
 	generateHandoffFromContext,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-=======
-import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -54,20 +54,14 @@ export class HandoffTimeoutError extends Error {
 	}
 }
 
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
 function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSeconds: number): void {
 	if (deadline?.aborted) throw new HandoffTimeoutError(timeoutSeconds);
 }
 
-/** Request snapshot and cancellation owned by the compaction pass. */
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-/** Request snapshot and cancellation owned by the compaction pass. */
-=======
 /**
  * Request snapshot and cancellation owned by the compaction pass. The document's model is the route
  * {@link SessionHandoffHost.chooseSideRoute} chooses from the requested model.
  */
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
@@ -96,18 +90,10 @@ export interface SessionHandoffHost {
 	 */
 	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
+	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
-=======
-	getPromptCacheKeyForModel(model: Model): string | undefined;
-
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
 	/** See `AgentSession.sideRequestOptions`. */
 	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions;
 	/** See `AgentSession.prepareConversationRequest`. */
@@ -118,14 +104,7 @@ export interface SessionHandoffHost {
 	): { context: Context; options: SimpleStreamOptions };
 	/** See `AgentSession.releaseSideSession`. */
 	releaseSideSession(sessionId: string): void;
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
-	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
-=======
-	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
-	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
 	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -151,13 +130,7 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
-		{ model, signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
-=======
-		{ signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
+		{ signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -170,40 +143,17 @@ export class SessionHandoff {
 
 			const cacheSessionId = this.#host.sessionId();
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
 			const handoffPrompt: AgentMessage = {
 				role: "user",
 				content: [{ type: "text", text: handoffPromptText }],
 				attribution: "agent",
 				timestamp: Date.now(),
 			};
-			markSideRequestStart(handoffPrompt);
-			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
-			// Every handoff document is committed as a compaction entry.
-=======
 			const history = messages ?? this.#host.agent.state.messages;
-			const handoffSnapshot: AgentMessage[] = [
-				...history,
-				...this.#host.missingInstructionSectionNotices(history),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
-			// Every handoff document is committed as a compaction entry.
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
+			// The instruction-section notices the snapshot lacks, then the prompt: the first of them starts the side request.
+			const added = [...this.#host.missingInstructionSectionNotices(history), handoffPrompt];
+			markSideRequestStart(added[0]);
+			const handoffSnapshot: AgentMessage[] = [...history, ...added];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -211,9 +161,8 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
-			// more turn over the same prefix.
+			// more turn over the same prefix, built for the route the handoff goes to.
 			const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
 			// The id main turns send, which a host may set apart from the session's own.
 			const liveSessionId =
@@ -223,46 +172,11 @@ export class SessionHandoff {
 			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
-				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
+				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model }, signal),
 				this.#host.sideRequestOptions(model, requestSessionId, {
 					// Never a main turn, even on the live session: it must not advance the conversation's controls.
 					cursorRole: "fork",
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-			// Base system prompt, not a per-turn `before_agent_start` hook override —
-			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-				signal,
-			);
-			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
-				{
-					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					promptCacheKey: handoffPromptCacheKey,
-=======
-			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model }, signal);
-			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
-				{
-					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					parentSessionId: cacheSessionId,
-					promptCacheKey: handoffPromptCacheKey,
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 					preferWebsockets: false,
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
-=======
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
-					// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
-					// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
-					reasoning: this.#host.agent.state.thinkingLevel,
-					disableReasoning: this.#host.agent.state.disableReasoning,
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 					initiatorOverride: "agent",
 					signal,
 				}),
@@ -288,26 +202,11 @@ export class SessionHandoff {
 						conversationShaped: onActiveModel,
 						liveSession: liveSessionId !== undefined,
 					},
-<<<<<<< HEAD:packages/coding-agent/src/session/compaction/handoff.ts
 				);
 			} finally {
 				// The live session belongs to the conversation: releasing it could delete the host's copy.
 				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
 			}
-||||||| 571236a1085b:packages/coding-agent/src/session/session-handoff.ts
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					// Honor the user's /model thinking selection on the handoff path.
-					// Clamped per-model inside generateHandoffFromContext via
-					// resolveCompactionEffort so unsupported-effort models don't trip
-					// requireSupportedEffort.
-					thinkingLevel: this.#host.thinkingLevel(),
-				},
-			);
-=======
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-				},
-			);
->>>>>>> 899836acd5f0:packages/coding-agent/src/session/session-handoff.ts
 
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
