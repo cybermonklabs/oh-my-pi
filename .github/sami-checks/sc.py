@@ -929,25 +929,28 @@ UNCODED_ERROR = "error"
 
 def cargo_messages(path):
     """The cargo messages of a `--message-format=json` log, and the numbers of its lines not read:
-    ([message], [line number]). None when there is no log. A line that starts with `{` must parse
-    whole as a cargo message (a JSON object that starts with its `"reason"`), so a record cut short,
-    even to `{"reason`, is a line not read, never a line skipped; so is a line that holds
-    `{"reason"` after other text (a status line written into it). cargo's own text lines never
-    start with `{`."""
+    ([message], [line number]). None when there is no log. A line is read as a cargo message only
+    when it is one whole: a JSON object that starts with its `"reason"` and parses to the end of the
+    line. Any other line that holds a `{` or a `}` is a line not read, never a line skipped: a record
+    cut at its end keeps its first byte, `{`, and one that lost its start keeps its last, `}`,
+    whatever text stands in front of it. So a record cut short (even to `{"reason`), one behind
+    other text (a status line written into it, even cut there to `{"rea`) and one that lost its
+    first bytes (`ason":"compiler-message",...}`) are each named. cargo's own text lines hold no
+    brace (none of the 3,702 in the real Windows and Linux logs does)."""
     lines = read_lines(path)
     if lines is None:
         return None
     out, unread = [], []
     for n, line in enumerate(lines, 1):
-        if not line.lstrip().startswith("{") and '{"reason"' not in line:
-            continue
-        try:
-            m = json.loads(line) if line.startswith('{"reason":') else None
-        except ValueError:
-            m = None
+        m = None
+        if line.startswith('{"reason":'):
+            try:
+                m = json.loads(line)
+            except ValueError:
+                m = None
         if isinstance(m, dict) and isinstance(m.get("reason"), str):
             out.append(m)
-        else:
+        elif "{" in line or "}" in line:
             unread.append(n)
     return out, unread
 
@@ -1425,23 +1428,30 @@ def platform_clippy_units():
 PLATFORM_CLIPPY_RANK = ("FAIL", "UNKNOWN", "KNOWN", "PASS")
 
 
-def platform_clippy_results(pc_dir, commit, wanted):
+def platform_clippy_results(pc_dir, commit, wanted, run):
     """One result per platform in PLATFORMS, unit `clippy`, from pc-report/clippy.json (the clippy
     step of the platform's head build, judged by .github/platform-checks/clippy.py against the
     platform's list in the tested tree). The status is the platform's verdict (PASS, KNOWN, FAIL,
     UNKNOWN); each finding beyond the list is a failure, `crate: file:line: code: message`; each stale
     list line is listed as the clippy row lists a fallen baseline line, never a failure; each unit
     clippy did not lint is named, and each feature no platform lints. WANTED: the crates the run
-    asked for (SC_PLATFORM_CLIPPY). No clippy.json beside the report's verdicts.tsv, one that does
-    not parse, one of another commit or of other crates than WANTED, a platform it gives no result
-    for, a crate of WANTED with no result there (or two), a crate result with no verdict, a platform
-    verdict better than its worst crate's, a FAIL with no finding named, or a PASS or KNOWN with one
-    reads UNKNOWN, each crate named."""
+    asked for (SC_PLATFORM_CLIPPY). RUN: this run's (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT). No
+    clippy.json beside the report's verdicts.tsv, one that does not parse, one of another commit or
+    of other crates than WANTED, one that does not name this run and this attempt (a re-run whose
+    report job did not run again keeps the older attempt's report: it is stale), a platform it gives
+    no result for, a crate of WANTED with no result there (or two), a crate result with no verdict,
+    a crate that reads PASS or KNOWN and names a unit not linted, a platform verdict better than its
+    worst crate's, a FAIL with no finding named, or a PASS or KNOWN with one reads UNKNOWN, each
+    crate named."""
     def unknown(note, platforms=PLATFORMS):
         return [result(p, PLATFORM_CLIPPY_UNIT, "runner", "UNKNOWN", "-", 0, note=note) for p in platforms]
 
     if not wanted:
         return unknown("the run asked the platform checks for clippy on no crate")
+    run_id, attempt = (str(x or "") for x in run)
+    if not run_id or not attempt:
+        return unknown("this run's id or attempt (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT) is not known, so no clippy.json can be shown "
+                       "to be this attempt's")
     where = [dirpath for dirpath, _, names in os.walk(pc_dir) if "clippy.json" in names and "verdicts.tsv" in names]
     if len(where) != 1:
         return unknown(f"the platform checks' report has no clippy.json to read ({len(where)} found beside a verdicts.tsv)")
@@ -1453,8 +1463,21 @@ def platform_clippy_results(pc_dir, commit, wanted):
         return unknown(f"the platform checks' clippy.json does not read: {e}")
     if data.get("head") != commit:
         return unknown(f"the platform checks' clippy.json is of head {data.get('head') or '(none named)'}, not {commit}")
+    if (str(data.get("run_id") or ""), str(data.get("attempt") or "")) != (run_id, attempt):
+        return unknown(f"the platform checks' clippy.json is of run {data.get('run_id') or '(none named)'} attempt "
+                       f"{data.get('attempt') or '(none named)'}, not of this run's attempt {attempt} (run {run_id}): a report "
+                       "an older attempt left, that this attempt's report job did not write again, is stale")
     if not isinstance(data.get("crates"), list) or sorted(map(str, data["crates"])) != sorted(wanted):
         return unknown(f"the platform checks linted the crates {data.get('crates')!r}, not {','.join(wanted)}, the run's")
+
+    def not_linted(x):
+        """A crate result's units not linted, [[unit, why]]; None when the field does not read."""
+        units = x.get("not_linted")
+        if units in (None, []):
+            return []
+        ok = isinstance(units, list) and all(isinstance(u, list) and len(u) == 2 for u in units)
+        return units if ok else None
+
     out = []
     for p in PLATFORMS:
         g = platforms.get(p) if isinstance(platforms, dict) else None
@@ -1467,6 +1490,10 @@ def platform_clippy_results(pc_dir, commit, wanted):
         gaps += [f"{names.count(c)} results for {c}" for c in dict.fromkeys(names) if names.count(c) > 1]
         gaps += [f"a result for {c}, which the run did not ask for" for c in dict.fromkeys(names) if c not in wanted]
         gaps += [f"{x.get('crate')} gives no verdict ({x.get('verdict')!r})" for x in crates if x.get("verdict") not in PLATFORM_CLIPPY_RANK]
+        gaps += [f"{x.get('crate')}'s units not linted do not read ({x.get('not_linted')!r:.200})" for x in crates if not_linted(x) is None]
+        gaps += [f"{x.get('crate')} reads {x.get('verdict')} and names {len(not_linted(x))} unit(s) not linted ("
+                 + ", ".join(str(u) for u, _ in not_linted(x)[:6]) + "): a crate with a unit clippy did not lint is no pass"
+                 for x in crates if x.get("verdict") in ("PASS", "KNOWN") and not_linted(x)]
         if len(crates) != len(g["crates"]):
             gaps.append(f"{len(g['crates']) - len(crates)} crate result(s) that are not objects")
         if g.get("verdict") not in PLATFORM_CLIPPY_RANK:
@@ -1488,7 +1515,7 @@ def platform_clippy_results(pc_dir, commit, wanted):
                    sum(float(x.get("seconds") or 0) for x in crates), failed=len(failures), failures=failures, note=note)
         listed = PLATFORM_CLIPPY_LIST.format(p)
         r["baseline_fell"] = [f"{x.get('crate')}: {s} ({listed})" for x in crates for s in x.get("stale") or ()]
-        r["not_linted"] = [[f"{x.get('crate')} {u}", why] for x in crates for u, why in x.get("not_linted") or ()]
+        r["not_linted"] = [[f"{x.get('crate')} {u}", why] for x in crates for u, why in not_linted(x) or ()]
         r["features_not_linted"] = [f"{x.get('crate')} {f}" for x in crates for f in x.get("features_not_linted") or ()]
         out.append(r)
     return out
@@ -1500,7 +1527,8 @@ def write_platform_clippy(pc_dir, out_dir):
     if not os.environ.get("SC_PLATFORM_CLIPPY"):
         return
     wanted = [c for c in os.environ["SC_PLATFORM_CLIPPY"].split(",") if c]
-    for r in platform_clippy_results(pc_dir, os.environ.get("SC_COMMIT", ""), wanted):
+    run = (os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+    for r in platform_clippy_results(pc_dir, os.environ.get("SC_COMMIT", ""), wanted, run):
         with open(os.path.join(out_dir, f"{r['row']}-{PLATFORM_CLIPPY_UNIT}.json"), "w", encoding="utf-8") as f:
             json.dump(r, f)
         print(f"PLATFORM {r['row']} {PLATFORM_CLIPPY_UNIT} {r['status']}: {r['failed']} finding(s) beyond the list {r['note'][:300]}")
@@ -1535,10 +1563,11 @@ def clippy_features_details(title, r):
 
 
 def selftest_platform_clippy(check, d):
-    """The platform rows' clippy units: platform_clippy_results on hand-made clippy.json files, and
-    the gate SC_PLATFORM_CLIPPY puts on the units expected and written. And the readers both clippy
-    rows share: a log line cut short or behind other text, a baseline that names a finding twice,
-    the features no platform lints."""
+    """The platform rows' clippy units: platform_clippy_results on hand-made clippy.json files (a
+    stale one, of an older attempt; a pass that names a unit not linted), and the gate
+    SC_PLATFORM_CLIPPY puts on the units expected and written. And the readers both clippy rows
+    share: a log line that is not one whole record (cut short, behind other text, missing its
+    start), a baseline that names a finding twice, the features no platform lints."""
     import contextlib
     import io
 
@@ -1548,10 +1577,13 @@ def selftest_platform_clippy(check, d):
     with open(os.path.join(rep, "verdicts.tsv"), "w", encoding="utf-8") as f:
         f.write("platform\ttree\tuser\tverdict\n")
 
-    def clippy_json(head, platforms, crates=("pi-shell",), wanted=("pi-shell",)):
+    def clippy_json(head, platforms, crates=("pi-shell",), wanted=("pi-shell",), wrote=("9", "2"), run=("9", "2")):
+        body = {"head": head, "crates": list(crates), "platforms": platforms}
+        if wrote is not None:
+            body.update(run_id=wrote[0], attempt=wrote[1])
         with open(os.path.join(rep, "clippy.json"), "w", encoding="utf-8") as f:
-            json.dump({"head": head, "crates": list(crates), "platforms": platforms}, f)
-        return {r["row"]: r for r in platform_clippy_results(os.path.join(d, "pcc"), commit, list(wanted))}
+            json.dump(body, f)
+        return {r["row"]: r for r in platform_clippy_results(os.path.join(d, "pcc"), commit, list(wanted), run)}
 
     def crate(verdict, failures=(), stale=(), not_linted=(), note="", name="pi-shell", features=()):
         return {"crate": name, "verdict": verdict, "exit": "0", "seconds": 30, "failures": list(failures), "known": 2,
@@ -1614,14 +1646,48 @@ def selftest_platform_clippy(check, d):
           ("KNOWN", ["pi-shell alloc-stats", "pi-shell no-safepoint-check"],
            ["- **Windows** `clippy`: linted on no platform (clippy lints the default features alone): feature `pi-shell alloc-stats`, "
             "feature `pi-shell no-safepoint-check`"]))
-    check("platform clippy: a run that asked for no crate", {x["status"] for x in platform_clippy_results(os.path.join(d, "pcc"), commit, [])},
-          {"UNKNOWN"})
+    # A crate that names a unit clippy did not lint is no pass: a PASS or KNOWN beside one reads
+    # UNKNOWN, the unit named; a FAIL keeps its FAIL (the control).
+    probe = [['example "probe"', "never built"]]
+    r = win("PASS", [crate("PASS", not_linted=probe), crate("PASS", name="pi-vcs")])
+    check("platform clippy: a PASS whose crate names a unit not linted: UNKNOWN, the unit named",
+          (r["status"], 'pi-shell reads PASS and names 1 unit(s) not linted (example "probe")' in r["note"], r["not_linted"]),
+          ("UNKNOWN", True, [['pi-shell example "probe"', "never built"]]))
+    r = win("KNOWN", [crate("KNOWN", not_linted=probe), crate("PASS", name="pi-vcs")])
+    check("platform clippy: a KNOWN whose crate names a unit not linted: UNKNOWN", r["status"], "UNKNOWN")
+    r = win("FAIL", [crate("FAIL", [place], not_linted=probe), crate("PASS", name="pi-vcs")])
+    check("platform clippy: a FAIL beside a unit not linted stays FAIL, its finding named (the control)",
+          (r["status"], r["failures"]), ("FAIL", [f"pi-shell: {place}"]))
+    bad = dict(crate("PASS", name="pi-vcs"), not_linted="example probe")
+    r = win("PASS", [crate("PASS"), bad])
+    check("platform clippy: units not linted that do not read: UNKNOWN",
+          (r["status"], "pi-vcs's units not linted do not read" in r["note"]), ("UNKNOWN", True))
+    # Only this attempt's report counts. A re-run whose report job did not run again keeps the older
+    # attempt's pc-report: it is stale, and reads UNKNOWN, never its PASS or KNOWN.
+    rows = {"windows": {"verdict": "KNOWN", "note": "", "crates": [crate("KNOWN"), crate("PASS", name="pi-vcs")]}}
+    r = clippy_json(commit, rows, two, two, wrote=("9", "2"), run=("9", "2"))["windows"]
+    check("platform clippy: the report of this run's attempt is read (the control)", r["status"], "KNOWN")
+    r = clippy_json(commit, rows, two, two, wrote=("9", "1"), run=("9", "2"))["windows"]
+    check("platform clippy: attempt 1's report in attempt 2 is stale: UNKNOWN, both attempts named",
+          (r["status"], r["note"].startswith("the platform checks' clippy.json is of run 9 attempt 1, not of this run's attempt 2 (run 9)")),
+          ("UNKNOWN", True))
+    r = clippy_json(commit, rows, two, two, wrote=None, run=("9", "1"))["windows"]
+    check("platform clippy: a report that names no run or attempt: UNKNOWN",
+          (r["status"], "is of run (none named) attempt (none named)" in r["note"]), ("UNKNOWN", True))
+    r = clippy_json(commit, rows, two, two, wrote=("8", "2"), run=("9", "2"))["windows"]
+    check("platform clippy: another run's report: UNKNOWN", r["status"], "UNKNOWN")
+    r = clippy_json(commit, rows, two, two, wrote=("9", "2"), run=("", ""))["windows"]
+    check("platform clippy: a run whose own attempt is not known reads no report: UNKNOWN",
+          (r["status"], r["note"].startswith("this run's id or attempt (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT) is not known")), ("UNKNOWN", True))
+    check("platform clippy: a run that asked for no crate",
+          {x["status"] for x in platform_clippy_results(os.path.join(d, "pcc"), commit, [], ("9", "2"))}, {"UNKNOWN"})
     os.remove(os.path.join(rep, "clippy.json"))
-    check("platform clippy: no clippy.json", {r["status"] for r in platform_clippy_results(os.path.join(d, "pcc"), commit, ["pi-shell"])},
-          {"UNKNOWN"})
+    check("platform clippy: no clippy.json",
+          {r["status"] for r in platform_clippy_results(os.path.join(d, "pcc"), commit, ["pi-shell"], ("9", "2"))}, {"UNKNOWN"})
 
-    # The readers both clippy rows share. A line that starts with `{` must be a whole cargo message;
-    # a line holding `{"reason"` after other text is not read either; cargo's text lines are skipped.
+    # The readers both clippy rows share. A line is read only as one whole cargo message; any other
+    # line that holds a `{` or a `}` is not read, and named: a record cut short, one behind other text
+    # (even cut there inside its reason), one that lost its start. cargo's text lines are skipped.
     artifact = json.dumps({"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "x"}})
     finding = json.dumps({"reason": "compiler-message", "message": {"message": "m", "level": "warning", "code": {"code": "c"},
                                                                     "spans": [{"file_name": "a.rs", "line_start": 1, "column_start": 1,
@@ -1629,12 +1695,16 @@ def selftest_platform_clippy(check, d):
     log = os.path.join(d, "pcc-messages.log")
     with open(log, "w", encoding="utf-8") as f:
         f.write("\n".join([artifact, '{"reason', "{", f"    Checking pi-shell v0.1.0 {finding}", "   Compiling x v0.1.0 (/t/x)",
-                           f"  {finding}", '{"reason":1}', "warning: a note {not json}", finding, '[1, 2]']) + "\n")
+                           f"  {finding}", '{"reason":1}', 'warning: a note (not json) "quoted" [1, 2]', finding, '[1, 2]',
+                           '    Checking pi-shell v0.1.0 {"reason', '    Checking pi-shell v0.1.0 {"rea', finding[10:],
+                           "warning: a note {not json}", finding[finding.rindex("{") + 1:]]) + "\n")
     got = cargo_messages(log)
-    check("cargo messages: a record cut short (even to `{\"reason`), one behind other text or indented, and one with no reason "
-          "are lines not read; cargo's text lines are skipped",
-          ([m.get("reason") for m in got[0]], got[1]), (["compiler-artifact", "compiler-message"], [2, 3, 4, 6, 7]))
-    check("clippy findings: the whole message is read, the cut ones named", clippy_diagnostics(log), ({("a.rs", "c", "m"): {(1, 1)}}, [2, 3, 4, 6, 7]))
+    check("cargo messages: a record cut short (even to `{\"reason`), one behind other text (even cut there to `{\"rea`), one "
+          "indented, one with no reason, one that lost its start (even every `{` of it), and a text line holding a brace are "
+          "lines not read; cargo's text lines are skipped",
+          ([m.get("reason") for m in got[0]], got[1]), (["compiler-artifact", "compiler-message"], [2, 3, 4, 6, 7, 11, 12, 13, 14, 15]))
+    check("clippy findings: the whole message is read, the cut ones named", clippy_diagnostics(log),
+          ({("a.rs", "c", "m"): {(1, 1)}}, [2, 3, 4, 6, 7, 11, 12, 13, 14, 15]))
     bl = os.path.join(d, "pcc-baseline.txt")
     with open(bl, "w", encoding="utf-8") as f:
         f.write("pi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::x\t1\tm\n# between\npi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::x\t4\tm\n")
@@ -3367,6 +3437,13 @@ def selftest():
     r = cl(cut, 101)
     check("clippy: a cargo message line that does not parse", (r["status"], r["note"]),
           ("UNKNOWN", "log line(s) 13 look like cargo messages and do not parse, so their findings are unread"))
+    # Any line that is not one whole cargo message and holds a brace is not read: a finding the
+    # baseline lacks behind a status line and cut inside its reason, or one that lost its start, reads
+    # UNKNOWN beside a finding within the baseline, never KNOWN (the same finding whole fails, above).
+    for bad in ('    Checking pi-vfs v0.1.0 {"reason', '    Checking pi-vfs v0.1.0 {"rea', cast[10:-1], cast[cast.rindex("{") + 1:-1]):
+        r = cl(own_a + bad + "\n", 101)
+        check(f"clippy: a line not one whole record ({bad[:30]!r}) beside a finding within the baseline: UNKNOWN, named",
+              (r["status"], r["note"]), ("UNKNOWN", "log line(s) 10 look like cargo messages and do not parse, so their findings are unread"))
     # A fallen count names the line that replaces it.
     r = cl(own_a, 101, base=write("baseline-3.txt", f"pi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::needless_raw_string_hashes\t3\t{hashes}\n"))
     check("clippy: a fallen count names its replacement line", (r["status"], r["baseline_fell"]),
