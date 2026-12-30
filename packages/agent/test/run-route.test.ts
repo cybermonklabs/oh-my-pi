@@ -2,9 +2,9 @@
  * The route of a run: chosen once by the agent's route hook before the run emits anything, fixed until the run ends,
  * and handed on only at a turn boundary, in a new run.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentOptions } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate, type AgentOptions } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type {
 	AgentEvent,
@@ -70,6 +70,28 @@ const COOLING: AgentRouteStop = {
 };
 
 describe("the route hook", () => {
+	it("is asked after the pause its run starts in", async () => {
+		const { agent, mock, routes } = start([{ content: ["done"] }]);
+		const parked = Promise.withResolvers<void>();
+		const wait = agentPauseGate.waitUntilResumed.bind(agentPauseGate);
+		using _spy = spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
+			parked.resolve();
+			return wait(signal);
+		});
+		const other: Model = { ...mock.model, id: "other" };
+		let route: Model = mock.model;
+		agent.setRouteHook({ choose: () => ({ model: route }) });
+
+		agentPauseGate.pause();
+		const run = agent.prompt("go");
+		await parked.promise;
+		route = other;
+		agentPauseGate.resume();
+		await run;
+
+		expect(routes).toEqual(["other"]);
+	});
+
 	it("is asked once per run, and the route it installs serves every request of the run", async () => {
 		const { agent, mock, routes } = start([echoCall("1", "a"), { content: ["done"] }, { content: ["again"] }]);
 		const other: Model = { ...mock.model, id: "other" };

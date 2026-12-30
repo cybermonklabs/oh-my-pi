@@ -2342,8 +2342,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** What the router chose for the route that serves the session: it names the effort the route runs at. */
 	#servingCandidate: RouteCandidate | undefined;
 	/**
-	 * The run (its {@link #runEpoch}) that ended at a turn boundary because its next turn belongs on another route, and
-	 * the prompt generation it served. {@link #endLoop} starts the run that takes the turn.
+	 * The run (its {@link #runEpoch}) that ended at a turn boundary because its next turn belongs on another route, or
+	 * whose request a cooldown held after a pause, and the prompt generation it served. {@link #endLoop} starts the run
+	 * that takes the turn.
 	 */
 	#routeLeft: { run: number; generation: number } | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
@@ -8036,6 +8037,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maintenanceRoute("route-stop", { code: event.stop.code });
 				endLoop();
 				return;
+			}
+			if (this.#recovery.takeBackHeldReply(msg)) {
+				this.#routeLeft = { run: loopEpoch, generation: this.#promptGeneration };
 			}
 			if (this.#routeLeft?.run === loopEpoch) {
 				maintenanceRoute("route-change");

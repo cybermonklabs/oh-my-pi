@@ -407,6 +407,9 @@ export interface FetchWithRetryOptions extends RequestInit {
 const DEFAULT_MAX_DELAY_MS = 60_000;
 const DEFAULT_MAX_ATTEMPTS = 5;
 
+/** Thrown by a `fetch` that refuses to send a request: {@link fetchWithRetry} passes it on and does not try again. */
+export class FetchRefusedError extends Error {}
+
 /**
  * Fetch with bounded retries and sensible defaults. Retries on any
  * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. Server
@@ -454,6 +457,7 @@ export async function fetchWithRetry(
 			response = await fetchImpl(requestUrl, init);
 		} catch (error) {
 			if (signal?.aborted) throw new Error("Request was aborted");
+			if (error instanceof FetchRefusedError) throw error;
 			const wrapped = wrapNetworkError(error);
 			if (attempt + 1 >= maxAttempts) throw wrapped;
 			const delayMs = resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs);

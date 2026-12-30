@@ -954,7 +954,10 @@ export interface StreamOptions {
 	 * send when the tunnel sends nothing. Throwing refuses that attempt.
 	 */
 	beforeHttpAttempt?: () => void;
-	/** The caller's router chose this call's model for it, so no model-call guard is asked (`addModelCallGuard`). */
+	/**
+	 * The caller's router chose this call's model for it, so no model-call guard is asked (`addModelCallGuard`), except
+	 * after a `beforeDispatch` that held the call.
+	 */
 	routeChosen?: boolean;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;

@@ -2,6 +2,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isUnexpectedSocketCloseMessage, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { ConnectionLostBeforeResponseError } from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { piNativeTunnelUrl } from "../providers/pi-native-client";
@@ -117,14 +118,18 @@ export function bindHeldDispatchSlot(
 	};
 }
 
-/** Awaits `hold` for one attempt; a held attempt waits without the provider slot its request holds. */
-async function awaitHold(hold: (() => void | Promise<void>) | undefined): Promise<void> {
+/**
+ * Awaits `hold` for one attempt; a held attempt waits without the provider slot its request holds. It is refused when
+ * a guard holds `model` by then: a model can start to cool while the attempt waits.
+ */
+async function awaitHold(model: Model<Api>, hold: (() => void | Promise<void>) | undefined): Promise<void> {
 	const held = hold?.();
 	if (!held) return;
 	const entry = hold ? heldDispatchSlots.get(hold) : undefined;
 	const takeAgain = entry?.requests === 1 ? entry.slot?.yield() : undefined;
 	await held;
 	await takeAgain?.();
+	assertModelCallAllowed(model);
 }
 
 /**
@@ -216,7 +221,7 @@ export function transportFetch(
 			// when the caller aborts; a fetch that ignores the signal would send anyway.
 			const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 			signal?.throwIfAborted();
-			await awaitHold(hold);
+			await awaitHold(model, hold);
 			signal?.throwIfAborted();
 			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
 			init = withInferenceUserAgent(input, init);

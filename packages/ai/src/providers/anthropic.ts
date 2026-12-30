@@ -2803,6 +2803,7 @@ const streamAnthropicOnce = (
 					if (transport) {
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
 					}
+					if (AIError.isHeldModelCall(streamError)) throw streamError;
 					const streamFailure = localAbortReason ?? streamError;
 					const streamFailureMessage =
 						streamFailure instanceof Error ? streamFailure.message : String(streamFailure);

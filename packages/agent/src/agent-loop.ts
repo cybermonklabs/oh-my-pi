@@ -1526,7 +1526,14 @@ async function runLoopBody(
 		// state, the cache key, the tools and the system prompt under its requests. A blocked choice (`routeStop`) ends
 		// the run where it would send its first request: after the tool calls of a resumed tail, below.
 		let routeStop: AgentRouteStop | undefined;
+		// Whether a pause held the run since its route was chosen or asked about: the model may cool by now.
+		let pausedOnRoute = false;
 		if (config.chooseRoute) {
+			// Chosen after a pause, for the request that then goes out.
+			if (agentPauseGate.paused) {
+				await waitForProcessPause(config, signal);
+				deliveryLaps.lap("pausedMs");
+			}
 			// An answer given at once is read in this step: a run whose route stays takes no asynchronous step for it.
 			const chosen = config.chooseRoute(signal);
 			let route = isPromise(chosen) ? await chosen : chosen;
@@ -1537,6 +1544,7 @@ async function runLoopBody(
 				} catch {
 					break;
 				}
+				if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 				route = await config.chooseRoute(signal);
 			}
 			if ("blocked" in route) {
@@ -1687,6 +1695,7 @@ async function runLoopBody(
 				// cancelled run still unwinds while everything else stays frozen.
 				if (agentPauseGate.paused) {
 					await waitForProcessPause(config, signal);
+					pausedOnRoute = true;
 					deliveryLaps?.lap("pausedMs");
 				}
 				const prep = new RequestPreparation(deliveryLaps);
@@ -1738,16 +1747,17 @@ async function runLoopBody(
 						!turnOpen &&
 						answeredInRun &&
 						!nextContinuesTurn &&
-						lastContextMessage(currentContext.messages)?.role !== "assistant" &&
-						(await config.leavesRoute(signal)) &&
-						!signal?.aborted
+						lastContextMessage(currentContext.messages)?.role !== "assistant"
 					) {
-						prep.end("stopped", turnMessages.length);
-						logger.debug("Agent loop leaves its route at a turn boundary");
-						emitInputs(turnMessages);
-						preserveSoftRequirementState = true;
-						endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-						return;
+						if ((await config.leavesRoute(signal)) && !signal?.aborted) {
+							prep.end("stopped", turnMessages.length);
+							logger.debug("Agent loop leaves its route at a turn boundary");
+							emitInputs(turnMessages);
+							preserveSoftRequirementState = true;
+							endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+							return;
+						}
+						pausedOnRoute = false;
 					}
 					prep.laps.lap("leaveMs");
 					if (config.syncContextBeforeModelCall) {
@@ -1851,7 +1861,11 @@ async function runLoopBody(
 				let message: AssistantMessage;
 				let inputsEmitted = false;
 				try {
-					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
+					if (agentPauseGate.paused) {
+						await waitForProcessPause(config, signal);
+						pausedOnRoute = true;
+					}
+					preparedProviderCall.routeChosen = config.chooseRoute !== undefined && !pausedOnRoute;
 					message = await streamAssistantResponse(
 						currentContext,
 						config,
@@ -1956,6 +1970,7 @@ async function runLoopBody(
 				}
 				newMessages.push(message);
 				answeredInRun = true;
+				pausedOnRoute = false;
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.
@@ -2336,6 +2351,8 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/** The run's route was chosen for this call and no pause held the run since ({@link StreamOptions.routeChosen}). */
+	routeChosen?: boolean;
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
 }
@@ -2727,7 +2744,7 @@ async function streamAssistantResponse(
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
-				routeChosen: config.chooseRoute !== undefined,
+				routeChosen: providerCall.routeChosen ?? false,
 			});
 			if (promptToolWireTools && ownedDialect) {
 				// Re-materialize in-band tool-call text as native toolCall content blocks

@@ -383,7 +383,8 @@ function withProviderInFlightLimit<
 	if (limit === undefined) {
 		const held = options?.beforeDispatch?.();
 		// Asked after the hold: a model can start to cool while the call waits.
-		const start = () => heldModelCall(model, options) ?? healLeakedThinking(model, context, dispatch(false));
+		const start = () =>
+			heldModelCall(model, held ? undefined : options) ?? healLeakedThinking(model, context, dispatch(false));
 		return held ? dispatchAfterHold(held, start) : start();
 	}
 	const sharedScope =
@@ -424,7 +425,8 @@ function withProviderInFlightLimit<
 				},
 			});
 			// Asked after the last wait, for the slot or on the hold: a model can start to cool meanwhile.
-			const inner = heldModelCall(model, options) ?? healLeakedThinking(model, context, dispatch(true));
+			const inner =
+				heldModelCall(model, held ? undefined : options) ?? healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -1321,7 +1323,7 @@ function streamSimpleRoute<TApi extends Api>(
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
 		const held = requestOptions.beforeDispatch?.();
 		const start = () =>
-			heldModelCall(model, requestOptions) ??
+			heldModelCall(model, held ? undefined : requestOptions) ??
 			healLeakedThinking(
 				model,
 				context,

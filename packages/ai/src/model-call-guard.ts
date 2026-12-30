@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { FetchRefusedError } from "@oh-my-pi/pi-utils/fetch-retry";
 import { markHeldModelCall } from "./error/flags";
 import type { Api, AssistantMessage, Model, StreamOptions } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
@@ -7,13 +8,15 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
  * A process-wide check on model calls. `stream` and `streamSimple` (so `complete` and `completeSimple` too), native
  * judgments of a catalog model and pi-agent's remote compaction ask the registered guards before they build a request.
  * They ask again after the last wait of a call: for its key, for its provider slot, or on a `beforeDispatch` that holds
- * it (a process pause). A host can so hold a model for every caller at once, without each caller checking for itself.
+ * it (a process pause), a provider's own repeat of the request included. A host can so hold a model for every caller at
+ * once, without each caller checking for itself.
  *
  * A guard registered with a scope sees only the calls made inside {@link runInModelCallScope} with that scope, and the
  * calls made outside every scope; a guard without one sees every call. So one host's guard does not hold another
  * host's calls in the same process when both enter their scopes.
  *
- * No guard sees a call whose model the caller's router chose for it (`StreamOptions.routeChosen`).
+ * No guard sees a call whose model the caller's router chose for it (`StreamOptions.routeChosen`), unless a
+ * `beforeDispatch` held it: the choice is then as old as the hold.
  */
 export interface ModelCallGuard {
 	/** A reason when no request may go to `model` now; `undefined` lets the call through. */
@@ -24,7 +27,7 @@ export interface ModelCallGuard {
  * A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason; it is never a
  * provider's refusal, whatever that reason says (`isHeldModelCall`).
  */
-export class ModelCallRefusedError extends Error {
+export class ModelCallRefusedError extends FetchRefusedError {
 	readonly provider: string;
 	readonly model: string;
 

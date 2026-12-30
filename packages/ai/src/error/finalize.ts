@@ -7,7 +7,7 @@ import {
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, is, isCyberPolicyRefusal, status } from "./flags";
+import { addFlag, classify, classifyMessage, Flag, is, isCyberPolicyRefusal, isHeldModelCall, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -44,6 +44,8 @@ export interface FinalizeResult {
 	message: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
 	modelScoped: boolean;
+	/** A guard refused the attempt, so no provider judged it ({@link isHeldModelCall}). */
+	held?: true;
 }
 
 /**
@@ -119,6 +121,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		stopReason: aborted ? "aborted" : "error",
 		message,
 		modelScoped: isModelScopedLimit(error),
+		...(isHeldModelCall(error) && { held: true }),
 	};
 }
 

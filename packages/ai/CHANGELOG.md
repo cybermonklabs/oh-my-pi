@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- A request that `beforeDispatch` held is asked about again (`addModelCallGuard`) before it is sent, also when it is a provider's own repeat over HTTP or its route was chosen (`StreamOptions.routeChosen`). A refused repeat ends the call with a reply marked `heldByModelCallGuard`.
 - A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
 - A model that reads its Responses input append-only (`isAppendOnlyModel`) sends an added tool as an `additional_tools` item on any host, not only at the catalog endpoint, and that item declares its tools without `strict` and without schema `pattern`s.
 - A Responses request replays only the tool records of its own provider and model. A session that went to another model and came back no longer has its declared tools rewritten from the other model's record.

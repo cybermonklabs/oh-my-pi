@@ -2563,6 +2563,16 @@ export class TurnRecovery {
 		}
 	}
 
+	/**
+	 * Takes back a reply whose request a guard held (`heldByModelCallGuard`): its model started to cool while a pause
+	 * held the run, and nothing was sent. True when the next run must send that request, on the route it chooses.
+	 */
+	takeBackHeldReply(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error" || !message.heldByModelCallGuard || !isEmptyErrorTurn(message)) return false;
+		this.removeAssistantMessageFromActiveContext(message, "held-by-cooldown");
+		return true;
+	}
+
 	removeAssistantMessageFromActiveContext(
 		assistantMessage: AssistantMessage,
 		reason = "assistant-context-cleanup",

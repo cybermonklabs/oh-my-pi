@@ -2955,9 +2955,11 @@ export class EventController {
 			// session recovery continues, but retain the component so a terminal
 			// retry-cap event can promote its final error into the one banner.
 			if (event.message.stopReason === "error" && event.message.errorMessage && !isSilentAbort(event.message)) {
+				// A request held by a cooldown was not sent, and the session sends it on another route.
 				const recoverableEmptyOutput =
-					!event.message.errorMessage.startsWith("Retry budget exhausted") &&
-					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
+					event.message.heldByModelCallGuard === true ||
+					(!event.message.errorMessage.startsWith("Retry budget exhausted") &&
+						AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse));
 				lastAssistant.errorPinned.set(true);
 				this.#pinnedErrorComponent = lastAssistant;
 				this.#pinnedError = { message: event.message, text: event.message.errorMessage };

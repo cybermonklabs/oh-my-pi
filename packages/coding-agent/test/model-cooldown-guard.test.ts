@@ -248,10 +248,8 @@ function parksOnPause(): Promise<void> {
 }
 
 describe("when a route starts to cool while a process pause holds the request", () => {
-	// The route of a run is its router's, and a pause does not hold the direct call of an extension.
-	const passes = ["a run", "a subagent", "an extension's completeSimple"];
-
-	it.each(callers.filter(({ name }) => !passes.includes(name)))(
+	// A pause does not hold the direct call of an extension.
+	it.each(callers.filter(({ name }) => name !== "an extension's completeSimple"))(
 		"$name sends it nothing after the pause",
 		async ({ setup, call }) => {
 			const session = open(setup);
@@ -263,6 +261,34 @@ describe("when a route starts to cool while a process pause holds the request", 
 			agentPauseGate.resume();
 			await done;
 			expect(sent).not.toContain(SONNET);
+		},
+	);
+
+	it.each(["before its run starts", "once its run has a route"])(
+		"a task paused %s goes to a fallback that can serve, as one prompt",
+		async paused => {
+			const session = open({ chains: [MINI] });
+			const ends: unknown[] = [];
+			session.subscribe(event => {
+				if (event.type === "agent_end") ends.push(event.stop);
+			});
+			const parked = parksOnPause();
+			if (paused === "before its run starts") agentPauseGate.pause();
+			else {
+				const remove = session.agent.addBeforeModelCall(() => {
+					remove();
+					agentPauseGate.pause();
+				});
+			}
+			const done = turn(session, "Go on");
+			await parked;
+			cool(SONNET);
+			agentPauseGate.resume();
+			await done;
+			expect(sent).toEqual([MINI]);
+			expect(ends).toEqual([undefined]);
+			expect(JSON.stringify(session.messages)).not.toContain("is cooling");
+			expect(contexts[0]!.messages.filter(message => JSON.stringify(message).includes("Go on"))).toHaveLength(1);
 		},
 	);
 

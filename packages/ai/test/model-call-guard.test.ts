@@ -288,6 +288,45 @@ describe("model-call guard", () => {
 			expect(requests > 0).toBe(!cools);
 		});
 
+		it.each([
+			{ api: "anthropic-messages", provider: "anthropic", id: "claude-local" },
+			{ api: "openai-completions", provider: "custom", id: "chat-local" },
+			{ api: "openai-responses", provider: "custom", id: "responses-local" },
+		] as const)("as the repeat of an $api provider, on a route its router chose", async ({ api, provider, id }) => {
+			const model = buildModel({
+				id,
+				name: id,
+				api,
+				provider,
+				baseUrl: "https://provider.example.test",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 8_192,
+			});
+			let requests = 0;
+			const { beforeDispatch, release } = park();
+
+			const call = streamSimple(model, context, {
+				apiKey: "test",
+				routeChosen: true,
+				beforeDispatch: () => (requests > 0 ? beforeDispatch() : undefined),
+				fetch: async () => {
+					requests++;
+					return requests === 1
+						? new Response("overloaded", { status: 503, headers: { "retry-after": "0" } })
+						: new Response('{"error":{"message":"bad"}}', { status: 400 });
+				},
+			}).result();
+			await release();
+
+			const reply = await call;
+			expect(requests).toBe(cools ? 1 : 2);
+			expect(AIError.isHeldModelCall(reply)).toBe(cools);
+			if (cools) expect(reply.errorMessage).toBe("held");
+		});
+
 		it("as a native judgment", async () => {
 			let requests = 0;
 			const judge = createNativeJudge(JUDGE, {
