@@ -334,7 +334,8 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 		await runtime.output(
 			`Move failed and rollback failed: ${errorMessage(rollbackError)} (failed to re-align workspace to ${actual}; process remains at source while session is at ${actual})`,
 		);
-		await runtime.session.dispose();
+		// The process goes on (an ACP server serves its other sessions); only its exit tears every agent down.
+		await runtime.session.dispose({ processContinues: true });
 		return commandConsumed();
 	}
 	const result = await usage(
