@@ -15,7 +15,11 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	ExtensionActions,
+	ExtensionAskDialogResult,
+	ExtensionUIContext,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -188,7 +192,10 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
+	customMessageOptions: Array<
+		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: string } | undefined
+	> = [];
+	promptOptions: Array<{ origin?: string } | undefined> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -257,8 +264,9 @@ class FakeAgentSession {
 		return () => this.#listeners.delete(listener);
 	}
 
-	async prompt(text: string): Promise<boolean> {
+	async prompt(text: string, options?: { origin?: string }): Promise<boolean> {
 		this.promptCalls.push(text);
+		this.promptOptions.push(options);
 		this.isStreaming = true;
 		this.sessionManager.appendMessage(userMessage(text));
 		this.finishTurn();
@@ -268,7 +276,7 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
+		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: string },
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -520,6 +528,8 @@ interface HarnessOptions {
 	agentOptions?: AcpAgentOptions;
 	/** The factory's sessions keep no file, as main.ts's ACP factory makes them under `--no-session`. */
 	inMemorySessions?: boolean;
+	/** Runs on each session the agent's factory creates, before the agent configures it. */
+	decorateSession?: (session: FakeAgentSession) => void;
 }
 
 interface AgentHarness {
@@ -646,6 +656,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 				{} as ModelRegistry,
 			);
 		}
+		options.decorateSession?.(session);
 		const setToolUIContext = vi.fn();
 		sessions.push(session);
 		setToolUIContextSpies.push(setToolUIContext);
@@ -2384,7 +2395,15 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		// The client's command is input from outside the session.
+		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
+	});
+
+	it("marks a client prompt as input from outside the session", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await promptText(harness, sessionId, "hello from the client");
+		expect(session.promptCalls).toEqual(["hello from the client"]);
+		expect(session.promptOptions[0]).toMatchObject({ origin: "outside" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
@@ -2401,6 +2420,137 @@ describe("ACP agent", () => {
 		if (!Array.isArray(content)) throw new Error("expected skill message content to carry the image block");
 		expect(content[0]?.type === "text" && content[0].text).toContain("User: notes.ts. What color is the image?");
 		expect(content.slice(1)).toEqual([image]);
+	});
+
+	it("runs a built-in an extension sends through sendUserInput with the hooks ACP gives typed input", async () => {
+		let actions: ExtensionActions | undefined;
+		const bootstrapped = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			sessionUpdateHook: notification => {
+				if (notification.update.sessionUpdate === "session_info_update") bootstrapped.resolve();
+			},
+			decorateSession: session => {
+				Object.assign(session, {
+					titleGenerationSignal: new AbortController().signal,
+					// `/rename` asks the session for the title; a typed one passes through uncarded.
+					renameTitle: async (title?: string) => title || null,
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+		// Once the bootstrap updates have gone out the client has the session id; input sent
+		// before that is the next test's case.
+		await advanceBootstrapGuard();
+		await bootstrapped.promise;
+		vi.useRealTimers();
+
+		const result = await actions.sendUserInput("/rename Bridge title");
+
+		expect(result).toEqual({ handled: "command", output: "Session renamed to Bridge title." });
+		const updates = harness.updates.filter(n => n.sessionId === created.sessionId).map(n => n.update);
+		expect(updates).toContainEqual(
+			expect.objectContaining({ sessionUpdate: "session_info_update", title: "Bridge title" }),
+		);
+		expect(updates).toContainEqual(
+			expect.objectContaining({
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Session renamed to Bridge title." },
+			}),
+		);
+
+		harness.abortController.abort();
+	});
+
+	it("gives /mcp an extension sends through sendUserInput the session's live MCP manager, as typed input gets it", async () => {
+		// A client-declared server lives only in the session's MCP manager, in no config file. Typed
+		// `/mcp reauth broken` resolves it there (and answers with the stdio guidance); without the
+		// manager the same text sent by an extension would answer "not found".
+		let actions: ExtensionActions | undefined;
+		const harness = await createHarness({
+			decorateSession: session => {
+				Object.assign(session, {
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		await harness.agent.newSession({
+			cwd: harness.cwdA,
+			mcpServers: [{ name: "broken", command: "/nonexistent/omp-fixture-binary", args: [], env: [] }],
+		});
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+
+		const result = await actions.sendUserInput("/mcp reauth broken");
+
+		expect(result).toMatchObject({
+			handled: "command",
+			output: expect.stringContaining("stdio servers manage their own credentials"),
+		});
+
+		harness.abortController.abort();
+	}, 15_000);
+
+	it("reports nothing to the client for a built-in a session_start handler sends before the session/new response", async () => {
+		// A client drops notifications for a session id it has not received yet, which is why
+		// `#scheduleBootstrapUpdates` defers the first ones. `session_start` runs inside
+		// `newSession`, so input an extension sends from it must not report around that guard.
+		let actions: ExtensionActions | undefined;
+		let startResult: unknown;
+		let responded = false;
+		const bootstrapTitle = Promise.withResolvers<string | null | undefined>();
+		const harness = await createHarness({
+			sessionUpdateHook: notification => {
+				if (responded && notification.update.sessionUpdate === "session_info_update") {
+					bootstrapTitle.resolve(notification.update.title);
+				}
+			},
+			decorateSession: session => {
+				Object.assign(session, {
+					titleGenerationSignal: new AbortController().signal,
+					// `/rename` asks the session for the title; a typed one passes through uncarded.
+					renameTitle: async (title?: string) => title || null,
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async (event: { type: string }) => {
+							if (event.type === "session_start") {
+								startResult = await actions?.sendUserInput?.("/rename Early title");
+							}
+						},
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		responded = true;
+
+		expect(startResult).toEqual({ handled: "command", output: "Session renamed to Early title." });
+		expect(harness.updates.filter(n => n.sessionId === created.sessionId)).toEqual([]);
+		// The rename still reaches the client, in the first updates after the guard.
+		await advanceBootstrapGuard();
+		expect(await bootstrapTitle.promise).toBe("Early title");
+
+		harness.abortController.abort();
 	});
 
 	it("auto-cancels an in-progress turn and queues a new prompt when called mid-flight", async () => {

@@ -70,6 +70,7 @@ import {
 } from "../../extensibility/extensions";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
+import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { loadAllMCPConfigs } from "../../mcp/config";
@@ -102,7 +103,7 @@ import { loadPinnedSessionIds } from "../../session/session-pins";
 import { defaultSessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
-import type { SlashCommandHostFeature } from "../../slash-commands/types";
+import type { SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
 import { AUTO_THINKING, canTurnThinkingOff, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
@@ -1534,26 +1535,33 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
-		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
-		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
-			return;
-		}
-
-		const builtinResult = await executeAcpBuiltinSlashCommand(text, {
-			session: record.session,
-			sessionManager: record.session.sessionManager,
-			settings: record.session.settings,
-			cwd: record.session.sessionManager.getCwd(),
-			signal: promptTurn.abortController.signal,
-			output: output => this.#emitCommandOutput(record, promptTurn, output),
-			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
+	/**
+	 * What a built-in reports to the ACP client and the MCP manager `/mcp` works on, for a prompted
+	 * command and for an extension's `sendUserInput` alike; the prompt turn adds its own `signal` and
+	 * `keepTurnOpenUntilIdle`.
+	 *
+	 * With a `turn` (a prompted command) every report belongs to that turn: a cancelled turn's command
+	 * says nothing more, and the turn waits for deliveries in flight. Without one (an extension's
+	 * input) reports go out once the client knows the session: `session_start` runs inside
+	 * `newSession`, before the client has the session id, so until the bootstrap guard opens lifetime
+	 * delivery the host reports nothing. The response carries the config `session_start` left,
+	 * `#emitBootstrapUpdates` the title and commands, and the extension still gets the output in its
+	 * result.
+	 */
+	#slashCommandHost(record: ManagedSessionRecord, turn?: PromptTurnState): SlashCommandHost {
+		const deliver = async (send: () => Promise<void>): Promise<void> => {
+			if (turn) await this.#trackCommandDelivery(turn, send);
+			else if (record.lifetimeUpdatesReady) await send();
+		};
+		const refreshCommands = () => deliver(() => this.#emitAvailableCommandsUpdate(record));
+		return {
+			output: async output => {
+				if (!output || (turn && !this.#ownsSettlement(record, turn))) return;
+				await deliver(() => this.#sendCommandOutput(record, output));
+			},
+			refreshCommands,
 			reloadPlugins: restartExtensions =>
-				record.session.reloadSources(restartExtensions && record.extensionsConfigured, {
-					refreshCommands: () =>
-						this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
-				}),
+				record.session.reloadSources(restartExtensions && record.extensionsConfigured, { refreshCommands }),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -1580,18 +1588,8 @@ export class AcpAgent implements Agent {
 					modeId: enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID,
 				});
 			},
-			keepTurnOpenUntilIdle: async () => {
-				await record.session.waitForIdle();
-				// `AgentSession.#emit()` does not await listeners, so the retried
-				// turn's `agent_end` handler — which emits the trailing chunks and
-				// end-of-turn updates — can still be in flight once the session is
-				// idle. Drain the tracked handlers too, or the prompt response can
-				// overtake its own updates. Same pairing as the `!agentInvoked`
-				// path below.
-				await this.#waitForPromptEventHandlers(promptTurn);
-			},
 			notifyTitleChanged: async () => {
-				await this.#trackCommandDelivery(promptTurn, () =>
+				await deliver(() =>
 					this.#connection.sessionUpdate({
 						sessionId: record.protocolSessionId,
 						update: {
@@ -1606,17 +1604,49 @@ export class AcpAgent implements Agent {
 				// Once lifetime delivery is ready, model/thinking events already
 				// push the config update. Keep the pre-bootstrap explicit path.
 				if (options?.handledBySessionEvent && record.lifetimeUpdatesReady) {
-					await this.#waitForPromptEventHandlers(promptTurn);
+					if (turn) await this.#waitForPromptEventHandlers(turn);
 					return;
 				}
-				await this.#trackCommandDelivery(promptTurn, () => this.#pushConfigOptionUpdate(record));
+				await deliver(() => this.#pushConfigOptionUpdate(record));
+			},
+		};
+	}
+
+	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+		const promptTurn = record.promptTurn;
+		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
+			return;
+		}
+
+		const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+			session: record.session,
+			sessionManager: record.session.sessionManager,
+			settings: record.session.settings,
+			cwd: record.session.sessionManager.getCwd(),
+			signal: promptTurn.abortController.signal,
+			...this.#slashCommandHost(record, promptTurn),
+			// The origin belongs to the client's command, not the shared runtime callbacks.
+			origin: "outside",
+			keepTurnOpenUntilIdle: async () => {
+				await record.session.waitForIdle();
+				// `AgentSession.#emit()` does not await listeners, so the retried
+				// turn's `agent_end` handler — which emits the trailing chunks and
+				// end-of-turn updates — can still be in flight once the session is
+				// idle. Drain the tracked handlers too, or the prompt response can
+				// overtake its own updates. Same pairing as the `!agentInvoked`
+				// path below.
+				await this.#waitForPromptEventHandlers(promptTurn);
 			},
 		});
 		if (!this.#ownsSettlement(record, promptTurn)) return;
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
+					images,
+					origin: "outside",
+				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1638,7 +1668,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, { images, origin: "outside" });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1669,7 +1699,10 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), {
+			streamingBehavior: "steer",
+			origin: "outside",
+		});
 		return true;
 	}
 
@@ -2668,18 +2701,15 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #emitCommandOutput(record: ManagedSessionRecord, turn: PromptTurnState, text: string): Promise<void> {
-		if (!text || !this.#ownsSettlement(record, turn)) return;
-		await this.#trackCommandDelivery(turn, () =>
-			this.#connection.sessionUpdate({
-				sessionId: record.protocolSessionId,
-				update: {
-					sessionUpdate: "agent_message_chunk",
-					content: { type: "text", text },
-					messageId: crypto.randomUUID(),
-				},
-			}),
-		);
+	#sendCommandOutput(record: ManagedSessionRecord, text: string): Promise<void> {
+		return this.#connection.sessionUpdate({
+			sessionId: record.protocolSessionId,
+			update: {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text },
+				messageId: crypto.randomUUID(),
+			},
+		});
 	}
 
 	/** Refuses `method` as not available when this run keeps no sessions ({@link AcpAgentOptions.persistSessions}). */
@@ -3642,6 +3672,14 @@ export class AcpAgent implements Agent {
 					this.#trackExtensionUserMessage(record, task);
 					return task;
 				},
+				sendUserInput: (text, options) => {
+					const inputTask = sendSessionUserInput(record.session, text, options, this.#slashCommandHost(record));
+					this.#trackExtensionUserMessage(
+						record,
+						inputTask.then(() => {}),
+					);
+					return inputTask;
+				},
 				appendEntry: (customType, data) => {
 					record.session.sessionManager.appendCustomEntry(customType, data);
 				},
@@ -3676,6 +3714,7 @@ export class AcpAgent implements Agent {
 					void record.session.abort({ reason: USER_INTERRUPT_LABEL });
 				},
 				hasPendingMessages: () => record.session.queuedMessageCount > 0,
+				withdrawQueued: (tags, options) => record.session.withdrawQueued(tags, options),
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,

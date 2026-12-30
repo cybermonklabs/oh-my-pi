@@ -9,6 +9,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -87,6 +88,24 @@ export const PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
 export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
+
+/**
+ * `reached` resolves once the `--max-time` deadline (epoch ms) passes, never without one; `cancel` stops the timer.
+ * `setTimeout` overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h` is valid: wait in
+ * bounded slices and recheck the absolute deadline after each one.
+ */
+function untilDeadline(deadline: number | undefined): { reached: Promise<true>; cancel: () => void } {
+	const reached = Promise.withResolvers<true>();
+	let timer: NodeJS.Timeout | undefined;
+	const arm = (): void => {
+		if (deadline === undefined) return;
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) reached.resolve(true);
+		else timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_MS));
+	};
+	arm();
+	return { reached: reached.promise, cancel: () => clearTimeout(timer) };
+}
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -250,19 +269,19 @@ async function runPrintModeCore(
 			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
 		}
 	}
-	// Set up extensions for print mode (no UI, no command context)
-	await initializeExtensions(session, {
-		mode: mode === "json" ? "json" : "print",
-		reportSendError: (action, err) => {
-			process.stderr.write(
-				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
-			);
-		},
-		reportRuntimeError: err => {
-			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
-		},
-	});
-
+	// The live MCP manager `/mcp` works on, for a dispatched built-in and an extension's `sendUserInput` alike.
+	const mcpManager = options.mcpManager;
+	const reconnectMcpServer: SlashCommandRuntime["reconnectMcpServer"] = mcpManager
+		? async (name, selected) => {
+				const state = await reconnectMcpManagerServer(mcpManager, name, selected);
+				if (state) {
+					// Print mode wires no tools-changed callback; refresh the
+					// session binding so later prompts see the recovered tools.
+					await session.refreshMCPTools(mcpManager.getTools());
+				}
+				return state;
+			}
+		: undefined;
 	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
 	// human can review the plan before it executes. Headless print mode has no
 	// surface to review, approve, or exit a plan from, and the turn carries no
@@ -303,27 +322,18 @@ async function runPrintModeCore(
 	// The runtime is rebuilt per dispatch: an earlier positional message (e.g.
 	// `/move`, `/wt`) may have changed the session cwd, and manager state may
 	// have moved since the last one.
-	const mcpManager = options.mcpManager;
 	const builtinRuntimeFor = (): SlashCommandRuntime => ({
 		session,
 		sessionManager: session.sessionManager,
 		settings: session.settings,
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
+		// The CLI's command: input from outside the session.
+		origin: "outside",
 		refreshCommands: () => {},
 		reloadPlugins: restartExtensions => session.reloadSources(restartExtensions),
 		mcpManager,
-		reconnectMcpServer: mcpManager
-			? async (name, selected) => {
-					const state = await reconnectMcpManagerServer(mcpManager, name, selected);
-					if (state) {
-						// Print mode wires no tools-changed callback; refresh the
-						// session binding so later prompts see the recovered tools.
-						await session.refreshMCPTools(mcpManager.getTools());
-					}
-					return state;
-				}
-			: undefined,
+		reconnectMcpServer,
 		// `/retry` only schedules its continuation (`session.retry()` posts a
 		// post-prompt task) and returns before the retried turn streams: hold
 		// the dispatch open until the session is idle — same pairing as the
@@ -516,6 +526,63 @@ async function runPrintModeCore(
 		}
 	});
 
+	// Extensions start only now: a turn a `session_start` handler's send starts reports through the subscription above.
+	// Its sends are awaited before the first prompt, as subagents do: a send that starts a turn would otherwise race
+	// that prompt, which then fails as busy. `--max-time` bounds extension startup and that wait: past it the run
+	// fails, and a send still pending (held by an `input` handler, say) stops before it dispatches.
+	// The clock decides, not only the timer: a handler that holds the event loop past the deadline goes on
+	// before the timer can fire. Once seen, the stop holds, whatever the clock reads later.
+	const startupDeadline = untilDeadline(options.deadline);
+	const startupStopped = new Error("--max-time reached before the extension input was sent.");
+	let startupStop: Error | undefined;
+	// Closed once startup ends in time: input a command-line turn sends later is not startup input.
+	let startupOpen = true;
+	const stopStartupInput = (): Error | undefined => {
+		if (startupOpen && options.deadline !== undefined && Date.now() >= options.deadline) startupStop = startupStopped;
+		return startupStop;
+	};
+	let startupSends: Promise<unknown>[] | undefined = [];
+	// Set up extensions for print mode (no UI, no command context)
+	const initialized = initializeExtensions(session, {
+		mode: mode === "json" ? "json" : "print",
+		reportSendError: (action, err) => {
+			process.stderr.write(
+				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
+			);
+		},
+		reportRuntimeError: err => {
+			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
+		},
+		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
+		trackExtensionSend: task => {
+			startupSends?.push(task.catch(() => {}));
+		},
+		sendUserInputStop: stopStartupInput,
+	}).then(() => false);
+	// Past the deadline, initialization goes on unobserved until teardown disposes the session.
+	initialized.catch(() => {});
+	let startupExpired = false;
+	try {
+		startupExpired = (await Promise.race([initialized, startupDeadline.reached])) || stopStartupInput() !== undefined;
+		while (startupSends.length > 0 && !startupExpired) {
+			const sends = Promise.all(startupSends.splice(0)).then(() => false);
+			startupExpired = (await Promise.race([sends, startupDeadline.reached])) || stopStartupInput() !== undefined;
+		}
+	} finally {
+		startupDeadline.cancel();
+	}
+	startupSends = undefined;
+	if (startupExpired) {
+		startupStop = startupStopped;
+		writeStderrLine("Error: --max-time reached before the extension sends made at startup ended.");
+	} else {
+		startupOpen = false;
+	}
+	// A yield loop a startup turn ran into stopped that turn only: the command-line inputs still run, each owing
+	// its own result.
+	invalidYieldLoop = undefined;
+	consecutiveYieldErrors = 0;
+
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");
 	let strictMCPFailure = false;
@@ -625,14 +692,15 @@ async function runPrintModeCore(
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
-	// (see dispatchCliMessage): it always prompts the model with its text.
-	if (initialMessage !== undefined) {
+	// (see dispatchCliMessage): it always prompts the model with its text. A run already past
+	// --max-time runs none of them.
+	if (initialMessage !== undefined && !startupExpired) {
 		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
-		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
+		if (startupExpired || strictMCPFailure || invalidYieldLoop !== undefined) break;
 		if (await dispatchCliMessage(message)) {
 			readinessDirty = true;
 			continue;
@@ -643,7 +711,7 @@ async function runPrintModeCore(
 	// reports strict unreadiness: `OMP_MCP_REQUIRE_READY=1 omp -p '/mcp reauth
 	// foo'` that failed to repair its server exits with the strict error, not
 	// only the builtin's own failure.
-	if (strict && !admittedAgentTurn && !strictMCPFailure) {
+	if (strict && !admittedAgentTurn && !strictMCPFailure && !startupExpired) {
 		await ensureReadiness();
 		if (unavailable.length > 0) reportStrictFailure();
 	}
@@ -657,32 +725,22 @@ async function runPrintModeCore(
 	// deadline only aborts running turns, not a paused run or a retry backoff sleep,
 	// so the wait races it; reaching it cancels the jobs and any pending retry
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
-	// ends the wait.
-	let asyncWaitExpired = false;
+	// ends the wait. A startup wait past the deadline fails the run the same way.
+	let asyncWaitExpired = startupExpired;
 	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
-		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for.
-		if (invalidYieldLoop !== undefined) return;
+		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for. So does a
+		// startup past --max-time, in every output mode: dispose stops a startup turn still running.
+		if (invalidYieldLoop !== undefined || startupExpired) return;
 		if (!printWake) {
 			// A loop the session runs after a terminal yield (a steer) is still the run's turn, not background work.
 			if (schemaRun) await session.waitForIdle();
 			return;
 		}
-		const { deadline } = options;
-		const deadlineReached = Promise.withResolvers<true>();
-		// setTimeout overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h`
-		// is valid: wait in bounded slices and recheck the absolute deadline after each one.
-		let deadlineTimer: NodeJS.Timeout | undefined;
-		const armDeadline = (): void => {
-			if (deadline === undefined) return;
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) deadlineReached.resolve(true);
-			else deadlineTimer = setTimeout(armDeadline, Math.min(remaining, MAX_TIMER_MS));
-		};
-		armDeadline();
+		const deadline = untilDeadline(options.deadline);
 		// Dispose cancels the jobs and retry recovery; an abandoned wait then resolves or rejects unobserved.
 		const expires = async (work: Promise<void>): Promise<boolean> => {
-			if (!(await Promise.race([work.then(() => false), deadlineReached.promise]))) return false;
+			if (!(await Promise.race([work.then(() => false), deadline.reached]))) return false;
 			work.catch(() => {});
 			return true;
 		};
@@ -690,7 +748,7 @@ async function runPrintModeCore(
 			// A run that ended just as the deadline fired is complete: its answer stands.
 			asyncWaitExpired = (await expires(session.waitForRunEnd())) && session.isRunActive;
 		} finally {
-			clearTimeout(deadlineTimer);
+			deadline.cancel();
 		}
 		if (asyncWaitExpired) {
 			writeStderrLine("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.");

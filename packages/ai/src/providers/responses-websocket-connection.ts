@@ -555,7 +555,8 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	sendControl(frame: Record<string, unknown>): void {
+	/** Hand `frame` to the socket; `onSent` is called synchronously once the socket has taken it. */
+	sendControl(frame: Record<string, unknown>, onSent?: () => void): void {
 		let payload: string | Uint8Array;
 		if (this.#options.codec) payload = this.#options.codec.encode(frame);
 		else {
@@ -578,6 +579,7 @@ export class ResponsesWebSocketConnection {
 				{ cause: error },
 			);
 		}
+		onSent?.();
 	}
 
 	#retire(error: ResponsesWebSocketTransportError, reason: string): void {

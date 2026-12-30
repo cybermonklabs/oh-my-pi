@@ -115,6 +115,7 @@ import type {
 	RegisteredTool,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	SendUserInputResult,
 	SessionBeforeBranchResult,
 	SessionBeforeCompactResult,
 	SessionBeforeShutdownResult,
@@ -175,6 +176,10 @@ let extensionHandlerTimeoutMs = EXTENSION_HANDLER_TIMEOUT_MS;
 
 function throwUnsupportedServiceTierAction(): never {
 	throw new Error("This extension host does not support service-tier actions");
+}
+
+async function answerSendUserInputUnavailable(): Promise<SendUserInputResult> {
+	return { handled: "unavailable" };
 }
 
 export function testSetExtensionHandlerTimeoutMs(timeoutMs: number): void {
@@ -687,6 +692,7 @@ export class ExtensionRunner {
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
 	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
+	#withdrawQueuedFn?: ExtensionContextActions["withdrawQueued"];
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
@@ -1079,6 +1085,7 @@ export class ExtensionRunner {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		this.runtime.sendUserInput = actions.sendUserInput ?? answerSendUserInputUnavailable;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.getActiveTools = actions.getActiveTools;
 		this.runtime.getAllTools = actions.getAllTools;
@@ -1107,6 +1114,7 @@ export class ExtensionRunner {
 		this.#isIdleFn = contextActions.isIdle;
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
+		this.#withdrawQueuedFn = contextActions.withdrawQueued;
 		this.#shutdownHandler = contextActions.shutdown;
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
 		if (contextActions.getPendingPlanReview) this.#getPendingPlanReviewFn = contextActions.getPendingPlanReview;
@@ -2255,6 +2263,7 @@ export class ExtensionRunner {
 		},
 		agent: ExtensionAgentIdentity = this.agent,
 	): ExtensionContext {
+		const runner = this;
 		const getModel = model ? () => model : this.#getModel;
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
@@ -2295,6 +2304,9 @@ export class ExtensionRunner {
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+			get withdrawQueued() {
+				return runner.#withdrawQueuedFn;
+			},
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
@@ -2429,11 +2441,15 @@ export class ExtensionRunner {
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		const getSkills = () => this.#skillsView();
+		const runner = this;
 		return {
 			...this.createContext(),
-			// The spread copied a snapshot; keep the list live across `reload()`.
+			// The spread copied a snapshot; keep both live across `reload()` and a new host binding.
 			get skills() {
 				return getSkills();
+			},
+			get withdrawQueued() {
+				return runner.#withdrawQueuedFn;
 			},
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
@@ -3054,6 +3070,7 @@ export class ExtensionRunner {
 		text: string,
 		images: ImageContent[] | undefined,
 		source: "interactive" | "rpc" | "extension",
+		isWithdrawn?: () => boolean,
 	): Promise<InputEventResult> {
 		if (!this.hasHandlers("input")) return {};
 		const ctx = this.createContext();
@@ -3062,6 +3079,7 @@ export class ExtensionRunner {
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
+				if (isWithdrawn?.()) return {};
 				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source };
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult

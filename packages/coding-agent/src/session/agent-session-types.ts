@@ -578,6 +578,26 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
+/**
+ * Where a piece of input came from, set only where it crosses the session's outer boundary.
+ * `"outside"`: a person, or a harness on their behalf (an extension relaying a person's turn). Anything
+ * else, unset included, came from inside the session: its extensions, loops, job results, queued drains,
+ * other agents. It is an option passed at that boundary: it changes no behaviour, and nothing stores it to read back.
+ */
+export type InputOrigin = "outside" | "inside";
+
+/** Lifetime of a tagged extension input until it opens a run or enters a queue. */
+export interface QueuedInputAdmission {
+	readonly withdrawn: boolean;
+	readonly signal: AbortSignal;
+	/** Make this input withdrawable once it is preparing for a queue. */
+	track(): void;
+	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
+	trackSkillRead(): () => void;
+	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
+	finish(admitted?: boolean): void;
+}
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
@@ -589,6 +609,8 @@ export interface PromptOptions {
 	 * objective). Queued-message removal and promotion match it (default: `text`).
 	 */
 	typedText?: string;
+	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -618,6 +640,18 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
+	tag?: string;
+	/** Internal admission shared with the extension input handler. */
+	inputAdmission?: QueuedInputAdmission;
+	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
+	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
+	/**
+	 * Internal: throws once the input may no longer run here, as when `/new` replaced the session
+	 * `sendUserInput` sent it to. Checked when the prompt is admitted, after any wait for a plugin reload or a
+	 * project move.
+	 */
+	assertInputCurrent?: () => void;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -698,6 +732,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Options for AgentSession.steer(). */
@@ -710,6 +746,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Options for AgentSession.sendUserMessage(). */
@@ -718,6 +756,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this message came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Result from cycleModel(). */

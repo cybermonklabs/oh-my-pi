@@ -164,8 +164,9 @@ export async function submitCliPrompt(
 		options.images,
 		text.slice(0, commandStart),
 	);
-	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
-	else await ctx.session.prompt(text, promptOptions);
+	// The CLI's prompt: input from outside the session.
+	if (built) await ctx.session.promptCustomMessage(built.message, { ...built.options, origin: "outside" });
+	else await ctx.session.prompt(text, { ...promptOptions, origin: "outside" });
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */

@@ -1,4 +1,9 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	ASIDE_MESSAGE_DISCARD,
+	type CommittableAsideMessage,
+} from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
@@ -7,6 +12,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
+import { takeQueuedGroups } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
@@ -21,11 +27,16 @@ export interface IrcBridgeHost {
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
-interface PendingIrc {
+export interface IrcPendingSnapshot {
 	interrupts: AgentMessage[];
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Discard each record's delivery receipt when the record will never reach the transcript. */
+export function discardRecordReceipts(records: readonly AgentMessage[], error: Error): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -156,7 +167,7 @@ export class IrcBridge {
 	 *  contract clear could wake the new transcript with a peer message belonging to the
 	 *  previous session; idle wakes likewise. Pass the snapshot to `restorePending` to undo
 	 *  the clear if the transition is rolled back. */
-	clearPending(): PendingIrc {
+	clearPending(): IrcPendingSnapshot {
 		const snapshot = {
 			interrupts: this.#interrupts,
 			asides: this.#asides,
@@ -175,7 +186,7 @@ export class IrcBridge {
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
 	 *  those newly arrived records aren't silently discarded — snapshot records precede them since
 	 *  they arrived first. */
-	restorePending(snapshot: PendingIrc): void {
+	restorePending(snapshot: IrcPendingSnapshot): void {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
@@ -212,6 +223,14 @@ export class IrcBridge {
 		const records = this.#idleWakes;
 		this.#idleWakes = [];
 		return records;
+	}
+
+	/** Takes matching records, with their companions, out of every queue a tagged input can wait in. */
+	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		const removed = takeQueuedGroups(this.#asides, matches);
+		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
+		removed.push(...takeQueuedGroups(this.#idleWakes, matches));
+		return removed;
 	}
 
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */

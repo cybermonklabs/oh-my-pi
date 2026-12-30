@@ -1111,6 +1111,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Told that the input was sent, before the server acknowledges it. */
+	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */
@@ -1779,6 +1781,8 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). Never sent to providers. */
+	tag?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds

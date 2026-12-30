@@ -8,6 +8,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -76,6 +77,11 @@ export interface SlashCommandRuntime {
 	warn?: (text: string) => void;
 	/** Show a titled read-only listing; absent where the host has no report surface (callers then use `output`). */
 	report?: (title: string, text: string) => void;
+	/**
+	 * `"outside"` when an extension relays a person's command through `sendUserInput` with that origin;
+	 * commands that send the history to a model (`/compact`, `/handoff`) pass it on. Unset otherwise.
+	 */
+	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
@@ -122,6 +128,25 @@ export interface SlashCommandRuntime {
 export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };
+
+/**
+ * Host hooks shared by typed built-ins and extension `sendUserInput`. Request-scoped
+ * cancellation and turn ownership stay with the request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "warn"
+	| "report"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "setPlanMode"
+	| "notifyTitleChanged"
+	| "notifySessionPinChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+>;
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a

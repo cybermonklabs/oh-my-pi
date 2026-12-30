@@ -690,10 +690,16 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	readonly excludeFromContext?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
+<<<<<<< join frame (infra-8609/s199/session-store 08ef05df)
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
 	/** True only when this custom message was an actual input to a model turn, not a stored note. */
 	startedTurn?: boolean;
+||||||| merge base
+=======
+	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
+>>>>>>> infra-8609/s199/extension-user-input 70f9dacb03da
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */

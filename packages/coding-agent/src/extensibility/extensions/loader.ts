@@ -56,6 +56,8 @@ import type {
 	PreparedExtension,
 	ProviderConfig,
 	RegisteredCommand,
+	SendUserInputOptions,
+	SendUserInputResult,
 	ShortcutConflict,
 	SourceInfo,
 	TodoBackendDefinition,
@@ -148,6 +150,10 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 
 	sendUserMessage(): Promise<void> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	sendUserInput(): Promise<SendUserInputResult> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
@@ -473,6 +479,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
 		return this.#runtime.sendUserMessage(content, options);
+	}
+
+	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult> {
+		return this.#runtime.sendUserInput(text, options);
 	}
 
 	appendEntry(customType: string, data?: unknown): void {
