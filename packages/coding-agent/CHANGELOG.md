@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent no longer skips a rate-limit retry when an earlier reply's `message_end` handlers finish after the retry begins ([#25021](https://github.com/can1357/oh-my-pi/pull/25021) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
