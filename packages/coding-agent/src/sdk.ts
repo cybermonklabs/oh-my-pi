@@ -51,6 +51,7 @@ import {
 	writesToolCallsAsText,
 } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -1595,6 +1596,16 @@ const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
 const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
+
+/**
+ * How long a main request waits for the look-ahead that decides whether a rate limit
+ * on its model has another route (`hasRateLimitFallback`). The look-ahead can run a
+ * fallback's key command, which may take up to its shell bound (10 s) and does not
+ * observe the request's abort signal. Past this bound, or on abort, the request goes
+ * with the provider's own rate-limit retries on, as with no fallback chain; the
+ * command keeps running and caches its key for later requests.
+ */
+const RATE_LIMIT_FALLBACK_LOOKAHEAD_MS = 1_000;
 
 let sshCleanupRegistered = false;
 
@@ -5874,7 +5885,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			...cfgSampling.get(settings),
 			getToolContext: tc => toolContextStore.getContext(tc, true),
 			getApiKey: effectiveGetApiKey,
-			streamFn: (streamModel, context, streamOptions) => {
+			streamFn: async (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
 				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
 				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
@@ -5899,11 +5910,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
 				if (streamOptions?.promptCacheKey === undefined) session.promoteTaskSiblingCandidate(streamModel);
-				const { context: requestContext, options: merged } = session.prepareConversationRequest(
+				const { context: requestContext, options: prepared } = session.prepareConversationRequest(
 					streamModel,
 					context,
 					streamOptions ?? {},
 				);
+				// With another route for this model, a rate limit reaches turn recovery
+				// after one request instead of the provider resending it. A slow or hung
+				// fallback key command holds neither the request nor an abort past the bound.
+				const hasRateLimitFallback = await withTimeout(
+					session.hasRateLimitFallback(streamModel, streamOptions?.signal),
+					RATE_LIMIT_FALLBACK_LOOKAHEAD_MS,
+					"rate-limit fallback look-ahead timed out",
+					streamOptions?.signal,
+				).catch(() => false);
+				const merged: SimpleStreamOptions = hasRateLimitFallback
+					? { ...prepared, retryRateLimits: false }
+					: prepared;
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;

@@ -83,6 +83,8 @@ export interface OpenAIStreamRequestInit {
 	 * model fallback run. `<= 0` disables the cap. Default `60_000`.
 	 */
 	maxRetryDelayMs?: number;
+	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
+	retryRateLimits?: boolean;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -134,6 +136,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// (issue #8854). So does a 429 with a zero `x-ratelimit-limit-*`
 			// allowance: the plan cannot serve this model, so no replay succeeds (#19300).
 			shouldRetryResponse: async (response, bodyText) =>
+				!(init.retryRateLimits === false && response.status === 429) &&
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&

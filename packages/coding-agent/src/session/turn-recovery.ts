@@ -548,6 +548,12 @@ export class TurnRecovery {
 	 * walk. Cleared in `resolveRetry()`, which every end of a saga goes through.
 	 */
 	readonly #fallbackWalkTried = new Set<string>();
+	/**
+	 * Fallback routes (`formatModelStringWithRouting`) whose key a walk of the
+	 * current saga resolved to nothing: {@link hasRateLimitFallback} skips them
+	 * while the saga lasts. Cleared in `resolveRetry()`.
+	 */
+	readonly #retryWalkKeyless = new Set<string>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -1253,6 +1259,7 @@ export class TurnRecovery {
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
 		this.#fallbackWalkTried.clear();
+		this.#retryWalkKeyless.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -3253,7 +3260,11 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
-				if (!apiKey) continue;
+				if (!apiKey) {
+					// `hasRateLimitFallback` skips this route for the rest of the saga.
+					this.#retryWalkKeyless.add(formatModelStringWithRouting(candidate));
+					continue;
+				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
@@ -3387,6 +3398,65 @@ export class TurnRecovery {
 		return this.retryFallbackChainKeys(currentSelector).some(
 			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
 		);
+	}
+
+	/**
+	 * Whether a rate limit on `model` has another route now: retries and model
+	 * fallback are on, `retry.fallbackOn` admits a failure that is no usage limit,
+	 * and the fallback walk ({@link #tryRetryModelFallback}) would move off
+	 * `model` to a chain entry by its checks: not suppressed, not left earlier
+	 * in this saga, not a no-op, fit for the context and the thinking ceiling,
+	 * with a key that resolves now as the walk resolves it, and no key a walk of
+	 * this saga found missing. A same-provider Anthropic entry the walk defers for signed
+	 * thinking counts only under `retry.rateLimitWalksChain`. The session then
+	 * asks the provider not to resend a 429 itself, so the refusal reaches the
+	 * chain walk after one request.
+	 */
+	async hasRateLimitFallback(model: Model, signal?: AbortSignal): Promise<boolean> {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		const route = formatModelStringWithRouting(model);
+		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
+		const latestAssistant = this.#host.agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const signedBySource =
+			!retrySettings.rateLimitWalksChain &&
+			latestAssistant?.api === "anthropic-messages" &&
+			latestAssistant.provider === model.provider &&
+			latestAssistant.model === model.id &&
+			latestAssistant.content.some(
+				block =>
+					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+					block.type === "redactedThinking",
+			);
+		for (const role of this.retryFallbackChainKeys(currentSelector, model)) {
+			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, model)) {
+				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
+				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+				if (!candidate) continue;
+				const candidateRoute = formatModelStringWithRouting(candidate);
+				if (candidateRoute === route || this.#retryWalkKeyless.has(candidateRoute)) continue;
+				if (cfgOffline.get(this.#host.settings) && candidate.provider !== model.provider) continue;
+				if (this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))) continue;
+				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
+				if (signedBySource && candidate.api === "anthropic-messages" && candidate.provider === model.provider) {
+					continue;
+				}
+				const ceiling = this.#host.thinkingLevelCeiling(candidate);
+				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
+				if (!this.#host.contextFitsModel(candidate)) continue;
+				if (!this.#host.modelRegistry.hasConfiguredAuth(candidate)) continue;
+				// The walk skips a candidate whose key lookup finds none, after the primary's retries are off.
+				const apiKey = await this.#host.modelRegistry
+					.getApiKey(candidate, this.#host.sessionId(), { signal })
+					.catch(() => undefined);
+				if (apiKey) return true;
+			}
+		}
+		return false;
 	}
 
 	/**

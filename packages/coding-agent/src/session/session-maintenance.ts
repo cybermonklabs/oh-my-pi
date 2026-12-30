@@ -72,6 +72,7 @@ import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reco
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
@@ -7965,6 +7966,20 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
+				// Whether a candidate after `from` resolves a key now: a later candidate
+				// that can serve makes a provider resend of a rate limit pure latency.
+				const laterCandidateUsable = async (from: number): Promise<boolean> => {
+					for (let index = from; index < candidates.length; index++) {
+						try {
+							if (await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId()))
+								return true;
+						} catch {
+							autoCompactionSignal.throwIfAborted();
+						}
+					}
+					return false;
+				};
+
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
@@ -7972,6 +7987,21 @@ export class SessionMaintenance {
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
+					// A later candidate that can serve makes a provider resend of a rate
+					// limit on a plain summarization request pure latency: fast-fail and
+					// move on. The last usable candidate keeps its retries. Usability is
+					// a key the later candidate resolves now, not a configured-auth flag,
+					// which cannot tell a failing key command from a working one. A
+					// provider-native request (a remote endpoint, or live provider-native
+					// compaction) is left out: it keeps its provider retries, because its
+					// walk can only continue on a same-provider native route — fast-failing
+					// it would strand compaction on a non-native next route.
+					const nextCandidateUsable =
+						hasMoreCandidates &&
+						method !== "remote" &&
+						supportsRateLimitRetryControl(candidate) &&
+						!shouldUseProviderNativeCompaction(candidate, preparation.settings) &&
+						(await laterCandidateUsable(candidateIndex + 1));
 
 					let attempt = 0;
 					while (true) {
@@ -8012,6 +8042,7 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
+									retryRateLimits: nextCandidateUsable ? false : undefined,
 									// The session's side transport, as manual compaction uses: the live turns'
 									// per-request settings (thinking budgets, Kimi format, offline mode, credential
 									// redaction), so a native request re-issuing the turn matches its cached prefix.
@@ -8063,6 +8094,21 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
+								break;
+							}
+							// The next candidate can take this request, so the provider was
+							// told not to resend a rate limit: a retry here would re-hit the
+							// same cap. Move on; fast-failing this model is final (no second
+							// pass), which is the point — the provider's ladder is the latency
+							// this avoids, and the last usable candidate keeps its full retries.
+							// Only plain summarization reaches here (native is left out of the
+							// fast-fail gate), so the error is never a NativeCompactionError.
+							if (nextCandidateUsable && AIError.status(error) === 429) {
+								logger.warn("Auto-compaction rate limited, advancing fallback", {
+									error: message,
+									model: `${candidate.provider}/${candidate.id}`,
+								});
+								lastError = error;
 								break;
 							}
 

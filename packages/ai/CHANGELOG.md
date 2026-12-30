@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `retryRateLimits` stream option: a caller that can send a request to another model sets it to `false`, and the Anthropic Messages, OpenAI chat-completions, OpenAI Responses and Azure OpenAI Responses providers then return an HTTP 429 after one request, with its retry hint in the error, instead of resending it first (up to 10 times on Anthropic Messages)
+- Added `retryRateLimits` to `retryTransientCompletion`'s options (a 429 ends a one-shot after one attempt) and to the auth gateway's route options, which a transport sets per request through `AuthGatewayRouter.route` when it answers a refusal by sending the request to another model
+- Added `supportsRateLimitRetryControl` for callers that need to know whether a model's provider honors the stream option; custom APIs and pi-native gateways are treated as unknown
+- Added `gatewayChatAdmission` and `gatewayCanServe` to the auth gateway: what its chat route would do with a request before sending anything (the same model admission, non-chat refusal and credential session as dispatch), and dispatch's credential decision for a model, so a transport can judge a fallback without sending to it
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
@@ -2231,23 +2238,4 @@
 - Fixed Qianfan API-key login validation for keys that cannot access the validation model.
 - Fixed Z.AI browser sign-in to report an occupied callback port before opening the browser.
 
-## [18.0.9] - 2026-08-28
-
-### Fixed
-
-- Improved OAuth sign-in flows, including a fallback message when the browser cannot automatically close the OAuth success tab.
-- Fixed Cloudflare AI Gateway onboarding and routing so gateway account and endpoint configuration is preserved correctly while gateway credentials are not sent as upstream OpenAI authorization headers.
-- Fixed Codex OAuth quota handling so chat and Spark usage remain independent, legacy shared quota limits continue to work, and incomplete usage reports are not incorrectly treated as unlimited.
-
-## [18.0.8] - 2026-08-27
-
-### Added
-
-- Added Z.AI GLM Coding Plan usage tracking: credit-based `CREDIT_LIMIT` windows (5h + weekly) now surface in `omp usage` and the status line with the plan tier (`plan: lite/pro/max`).
-
-### Fixed
-
-- Fixed Amazon Bedrock requests to OpenAI-schema models (the `gpt-5.x` SKUs) failing with HTTP 400 `unknown_parameter: 'thinking'` when reasoning was enabled, by sending `reasoning.effort` instead of Anthropic's `thinking` budget block for models the catalog marks as effort-controlled.
-- Fixed Cursor replay rejecting sessions with orphaned tool results while preserving their output as assistant context.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@40b3b53e305a](https://github.com/can1357/oh-my-pi/blob/40b3b53e305a102e6cd11916cbabb7744c56c124/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@14574f487fce](https://github.com/can1357/oh-my-pi/blob/14574f487fce5f46add5de6d2fe85ed9df349b70/packages/ai/CHANGELOG.md).
