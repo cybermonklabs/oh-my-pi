@@ -6368,15 +6368,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const run = this.#cutRun;
 		if (!run) return;
 		// A listener can add input while it hears of this one, so the session collects until nothing is left.
-		let tookInput = false;
-		for (let event = run.missed.shift(); event; event = run.missed.shift()) {
-			tookInput ||= event.type === "message_end";
-			void this.#handleAgentEvent(event);
-		}
+		for (let event = run.missed.shift(); event; event = run.missed.shift()) void this.#handleAgentEvent(event);
 		run.unsubscribe();
 		await this.#messageEndPersistenceTail;
-		// A session with no reply yet has no file until one comes. `/new` and a switch leave it now, so it gets one.
-		if (tookInput) await this.sessionManager.ensureOnDisk();
+		// A session with no reply yet has no file until one comes. `/new` and a switch leave it now, so one that holds
+		// input, taken now or before the disconnect, gets one.
+		const branch = this.sessionManager.getBranch();
+		const isMessage = (entry: SessionEntry, role: AgentMessage["role"]) =>
+			entry.type === "message" && entry.message.role === role;
+		const unanswered =
+			!branch.some(entry => isMessage(entry, "assistant")) &&
+			branch.some(entry => entry.type === "custom_message" || isMessage(entry, "user"));
+		if (unanswered) await this.sessionManager.ensureOnDisk();
 	}
 
 	/**

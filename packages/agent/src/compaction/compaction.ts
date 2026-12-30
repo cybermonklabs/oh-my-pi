@@ -1725,11 +1725,17 @@ function prepareCompactionUnlabeled(
 	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
 	const keepFrom =
 		keepFromEntryId === undefined ? -1 : compactionEntries.findIndex(entry => entry.id === keepFromEntryId);
-	if (keepFrom !== -1 && keepFrom < cutPoint.firstKeptEntryIndex) {
-		const turnStartIndex = isTurnStartEntry(compactionEntries[keepFrom])
-			? -1
-			: findTurnStartIndex(compactionEntries, keepFrom, 0);
-		cutPoint = { firstKeptEntryIndex: keepFrom, turnStartIndex, isSplitTurn: turnStartIndex !== -1 };
+	if (keepFrom !== -1) {
+		// A native Anthropic compaction moves the cut forward to a boundary its wire format allows (a tool result and the
+		// input after it are one side): start the tail where that move stops at the entry at the latest.
+		let first = Math.min(cutPoint.firstKeptEntryIndex, keepFrom);
+		while (first > 0 && findAnthropicCompactionCut(compactionMessages, first) > keepFrom) first--;
+		if (first !== cutPoint.firstKeptEntryIndex) {
+			const turnStartIndex = isTurnStartEntry(compactionEntries[first])
+				? -1
+				: findTurnStartIndex(compactionEntries, first, 0);
+			cutPoint = { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn: turnStartIndex !== -1 };
+		}
 	}
 
 	// Get ID of first kept entry

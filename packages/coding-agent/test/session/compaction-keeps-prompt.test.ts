@@ -842,19 +842,28 @@ describe("input that a cut turn leaves to the model", () => {
 		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "BESIDE")])).toEqual([[1, 1]]);
 	});
 
-	it.each(["/new", "a session switch"] as const)(
-		"stays in the session that %s leaves before any turn was answered",
-		async by => {
+	it.each([
+		{ by: "/new", moment: "its credential is awaited" },
+		{ by: "a session switch", moment: "its credential is awaited" },
+		{ by: "/new", moment: "its request is out" },
+		{ by: "a session switch", moment: "its request is out" },
+	] as const)(
+		"stays in the session that $by leaves when $moment, before any turn was answered",
+		async ({ by, moment }) => {
 			await using rig = await Rig.open("succeeds", { opening: false });
 			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
 			const left = rig.manager.getSessionFile()!;
 			const target = by === "a session switch" ? await sessionIn(otherProject) : undefined;
-			await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+			await rig.interrupt(moment, () => rig.session.prompt("SECOND"), {
+				// Once its request is out, the session holds the prompt already, from before the transition.
+				before: async () => {
+					if (moment === "its request is out") expect(rig.entriesWith("SECOND")).toHaveLength(1);
+				},
 				by: () =>
 					target ? rig.session.switchSession(target, { onCwdChange: async () => true }) : rig.session.newSession(),
 			});
 			expect(rig.manager.getSessionFile()).not.toBe(left);
-			expect(rig.requests).toEqual([]);
+			expect(rig.requests.map(body => count(body, "SECOND"))).toEqual(moment === "its request is out" ? [1] : []);
 			expect(count(JSON.stringify(await contextIn(left)), "SECOND")).toBe(1);
 		},
 	);
