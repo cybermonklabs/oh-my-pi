@@ -381,9 +381,13 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 }
 
-/** A continuation that only an accepted opening follow-up batch authorizes. */
+/**
+ * A continuation that only a queued steer or an accepted opening follow-up batch authorizes. A steer
+ * still queued after the dequeue hooks opens the run; otherwise the opening follow-up batch must pass
+ * `accept`, so a withdrawal in the hooks never lets an unaccepted follow-up start the run.
+ */
 type FollowUpWake = {
-	/** The opening batch must still contain an input allowed to wake the run. */
+	/** The opening follow-up batch must still contain an input allowed to wake the run. */
 	accept: (batch: readonly AgentMessage[]) => boolean;
 	onClaimed?: () => void;
 };
@@ -2377,16 +2381,29 @@ export class Agent {
 		try {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const messages = this.#state.messages;
-			if (options?.accept) {
+			// Unanswered tool calls run first, as below, only when a queued steer authorizes this wake.
+			if (options?.accept && !(unpairedToolCallTail(messages) && this.#steeringQueue.length > 0)) {
 				// Only the opening batch authorizes this wake, not earlier history or a batch
 				// that a withdrawal left behind.
 				if (unpairedToolCallTail(messages)) return;
-				const accepted = await this.#dequeueAfterHooks("followUp", dequeueSignal, options.accept);
+				const steering = await this.#dequeueAfterHooks("steering", dequeueSignal);
+				if (this.#abortController !== continuationAbortController) return;
+				const accepted =
+					steering.length > 0
+						? steering
+						: await this.#dequeueAfterHooks("followUp", dequeueSignal, options.accept);
 				if (accepted.length === 0 || this.#abortController !== continuationAbortController) return;
 				options.onClaimed?.();
-				await this.#runLoop(accepted, undefined, signal, true);
+				await this.#runLoop(
+					accepted,
+					steering.length > 0 ? { skipInitialSteeringPoll: true } : undefined,
+					signal,
+					true,
+				);
 				return;
 			}
+			// Reached with `accept` only for that steer: the run is claimed now.
+			if (options?.accept) options.onClaimed?.();
 			const literalTail = messages.at(-1);
 			// Rows kept out of context (`!!` runs, excluded extension rows) may trail the last message the
 			// model sees. A queued steer/follow-up is delivered as if they were absent; with nothing queued,

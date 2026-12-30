@@ -314,6 +314,34 @@ describe("pi.sendUserInput", () => {
 		).toMatchObject([{ customType: SKILL_PROMPT_MESSAGE_TYPE }]);
 	});
 
+	it("a withdrawn tagged /skill leaves no model alias its arguments mention", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-${Snowflake.next()}-`));
+		const skillPath = path.join(tempDir, "SKILL.md");
+		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
+		const { api, session } = await start({
+			skills: [
+				{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: tempDir, source: "project" },
+			],
+			responses: [{ content: ["working"], delayMs: 300 }, { content: ["done"] }],
+		});
+		const mention = "^anthropic/claude-sonnet-4-5";
+		const running = session.prompt("first task");
+		while (!session.isStreaming) await Bun.sleep(1);
+		expect(
+			await api.sendUserInput(`/skill:reviewer +500k ask ${mention}`, { tag: "msg-skill", deliverAs: "followUp" }),
+		).toEqual({ handled: "skill" });
+		expect(session.modelMentions).toEqual([]);
+		expect(session.withdrawQueued(["msg-skill"]).withdrawn.map(entry => entry.tag)).toEqual(["msg-skill"]);
+		await running;
+		await session.waitForIdle();
+		expect(session.modelMentions).toEqual([]);
+		expect(session.sessionManager.getTurnBudget().total).toBeNull();
+		// The withdrawn skill released its alias name: the next mention gets m1.
+		await session.prompt(`ask ${mention}`);
+		await session.waitForIdle();
+		expect(session.modelMentions.map(item => item.agent)).toEqual(["m1"]);
+	});
+
 	it("runs a built-in the headless modes run and returns what it printed", async () => {
 		const { api, session, started } = await start();
 

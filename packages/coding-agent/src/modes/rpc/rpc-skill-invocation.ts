@@ -98,7 +98,7 @@ export async function runRpcSkillCommand(
 		const loaded = await loadSkillPrompt(invocation.skill, session);
 		finishSkillRead?.();
 		if (inputAdmission?.withdrawn) return false;
-		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
 	}
 	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);
 	const message = createSkillPromptMessage(built, images);

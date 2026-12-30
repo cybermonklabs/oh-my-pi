@@ -1166,4 +1166,263 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await targetRunning;
 		}
 	});
+	describe("tagged input effects wait for the transcript", () => {
+		const MENTION = "^anthropic/claude-sonnet-4-5";
+		const EFFECT_TEXT = `budget +500k for ${MENTION}`;
+		const isAgentNoticeIn = (messages: readonly AgentMessage[]) => messages.filter(isAgentNotice);
+		const isAgentNotice = (message: AgentMessage) =>
+			message.role === "custom" && message.customType === "session-agent-notice";
+
+		it("E1: a withdrawn tagged input leaves no turn budget, no model alias and no reserved alias name", async () => {
+			const harness = await createParkedSession();
+			const { session, manager, streamStarted } = harness;
+			const running = session.prompt("first task");
+			try {
+				await streamStarted;
+				await session.prompt(EFFECT_TEXT, { streamingBehavior: "followUp", tag: TAG });
+				// Queued, not yet in the transcript: nothing applied.
+				expect(manager.getTurnBudget().total).toBeNull();
+				expect(session.modelMentions).toEqual([]);
+				expect(withdraw(session, [TAG]).withdrawn.map(entry => entry.tag)).toEqual([TAG]);
+				expect(manager.getTurnBudget().total).toBeNull();
+				expect(session.modelMentions).toEqual([]);
+				expect(
+					manager.getEntries().some(entry => entry.type === "custom" && entry.customType === "model_mention"),
+				).toBe(false);
+			} finally {
+				await session.abort(interrupt);
+				await running;
+			}
+			await session.waitForIdle();
+			// The withdrawn input released its alias name, so the next mention gets m1.
+			await session.prompt(`ask ${MENTION}`);
+			await session.waitForIdle();
+			expect(session.modelMentions.map(mention => mention.agent)).toEqual(["m1"]);
+		});
+
+		it("E2: a delivered tagged follow-up applies its budget and alias when it reaches the transcript", async () => {
+			const started = Promise.withResolvers<void>();
+			const harness = await createSession([
+				() => {
+					started.resolve();
+					return { content: ["working"], delayMs: 200 };
+				},
+				{ content: ["second"] },
+			]);
+			const { session, manager, mock } = harness;
+			const running = session.prompt("first task");
+			await started.promise;
+			await session.prompt(EFFECT_TEXT, { streamingBehavior: "followUp", tag: TAG });
+			expect(manager.getTurnBudget().total).toBeNull();
+			expect(session.modelMentions).toEqual([]);
+			await running;
+			await session.waitForIdle();
+			expect(manager.getTurnBudget().total).toBe(500_000);
+			expect(session.modelMentions.map(mention => mention.agent)).toEqual(["m1"]);
+			// The alias was announced with the input, so the model met it with its notice.
+			const sent = mock.calls.at(-1)!.context.messages;
+			expect(JSON.stringify(sent)).toContain("m1");
+			expect(session.agent.state.messages.filter(isAgentNotice)).toHaveLength(1);
+		});
+
+		it("E3: an earlier tagged budget that reaches the transcript later does not replace a later typed budget", async () => {
+			const started = Promise.withResolvers<void>();
+			const harness = await createSession([
+				() => {
+					started.resolve();
+					return { content: ["working"], delayMs: 200 };
+				},
+				{ content: ["second"] },
+			]);
+			const { session, manager } = harness;
+			const running = session.prompt("first task");
+			await started.promise;
+			await session.prompt("tagged +500k", { streamingBehavior: "followUp", tag: TAG });
+			await session.prompt("typed +200k", { streamingBehavior: "followUp" });
+			expect(manager.getTurnBudget().total).toBe(200_000);
+			await running;
+			await session.waitForIdle();
+			expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(true);
+			expect(manager.getTurnBudget().total).toBe(200_000);
+		});
+
+		it("E4: a tagged follow-up sent while a user interrupt settles still wakes the session", async () => {
+			const harness = await createParkedSession([{ content: ["resumed"] }]);
+			const { session, mock, streamStarted } = harness;
+			const running = session.prompt("first task");
+			await streamStarted;
+			const aborting = session.abort(interrupt);
+			const sent = session.prompt("after the interrupt", { streamingBehavior: "followUp", tag: TAG });
+			await aborting;
+			await running;
+			await sent;
+			await session.waitForIdle();
+			expect(JSON.stringify(mock.calls.at(-1)!.context.messages)).toContain("after the interrupt");
+		});
+
+		it.each([false, true])(
+			"E5: a shared alias still has a notice after withdrawing its first owner = %p",
+			async withdrawFirst => {
+				const started = Promise.withResolvers<void>();
+				const { session, mock } = await createSession([
+					() => {
+						started.resolve();
+						return { content: ["working"], delayMs: 150 };
+					},
+					{ content: ["answered"] },
+				]);
+				const running = session.prompt("first task");
+				await started.promise;
+				if (withdrawFirst)
+					await session.prompt(`ask first ${MENTION}`, { streamingBehavior: "followUp", tag: TAG });
+				await session.prompt(`ask second ${MENTION}`, { streamingBehavior: "followUp", tag: OTHER_TAG });
+				if (withdrawFirst) expect(withdraw(session, [TAG]).withdrawn.map(entry => entry.tag)).toEqual([TAG]);
+				await running;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+				expect(session.modelMentions.map(item => item.agent)).toEqual(["m1"]);
+				expect(session.agent.state.messages.some(message => tagOf(message) === OTHER_TAG)).toBe(true);
+				expect(isAgentNoticeIn(session.agent.state.messages)).toHaveLength(1);
+			},
+		);
+
+		it.each(["all", "one-at-a-time"] as const)(
+			"E6: a new post-interrupt follow-up can wake behind an older one in %s mode",
+			async mode => {
+				const { session, mock, streamStarted } = await createParkedSession([{ content: ["resumed"] }]);
+				session.agent.setFollowUpMode(mode);
+				const running = session.prompt("first task");
+				await streamStarted;
+				await session.prompt("before interrupt", { streamingBehavior: "followUp", tag: OTHER_TAG });
+				const aborting = session.abort(interrupt);
+				const sent = session.prompt("new after interrupt", { streamingBehavior: "followUp", tag: TAG });
+				await Promise.all([aborting, running, sent]);
+				await session.waitForIdle();
+				expect(session.agent.peekFollowUpQueue().map(contentText)).toEqual([]);
+				expect(mock.calls.length).toBeGreaterThan(1);
+			},
+		);
+
+		it.each(["followUp", "steer"] as const)(
+			"E7: withdrawing the only wake from a before-dequeue hook keeps held follow-up suppressed: %s",
+			async mode => {
+				const { session, mock, streamStarted } = await createParkedSession([{ content: ["resumed"] }]);
+				const running = session.prompt("first task");
+				await streamStarted;
+				await session.prompt("before interrupt", { streamingBehavior: "followUp", tag: OTHER_TAG });
+				const aborting = session.abort(interrupt);
+				const sent = session.prompt("new after interrupt", { streamingBehavior: mode, tag: TAG });
+				const hook = Promise.withResolvers<string[]>();
+				const detach = session.agent.addBeforeQueuedMessageDequeueHook(() => {
+					detach();
+					hook.resolve(withdraw(session, [TAG]).withdrawn.map(entry => entry.tag));
+				});
+				await Promise.all([aborting, running, sent]);
+				expect(await withTimeout(hook.promise, 5000, "the dequeue hook did not run")).toEqual([TAG]);
+				await session.waitForIdle();
+				expect(session.agent.peekFollowUpQueue().map(contentText)).toEqual(["before interrupt"]);
+				expect(mock.calls).toHaveLength(1);
+			},
+			7000,
+		);
+
+		it("E8: a model preflight failure does not apply a tagged opener's effects", async () => {
+			const { session, manager, mock } = await createSession([]);
+			const clearModel = session.agent.setModel as (model: undefined) => void;
+			clearModel.call(session.agent, undefined);
+			await expect(session.prompt(`idle tagged +500k for ${MENTION}`, { tag: TAG })).rejects.toThrow(
+				"No model selected",
+			);
+			expect(mock.calls).toHaveLength(0);
+			expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(false);
+			expect(manager.getTurnBudget().total).toBeNull();
+			expect(session.modelMentions).toEqual([]);
+		});
+
+		it("E10: a new session releases the alias a queued tagged input reserved", async () => {
+			const { session, streamStarted } = await createParkedSession();
+			const running = session.prompt("first task");
+			await streamStarted;
+			await session.prompt(`discarded ${MENTION}`, { streamingBehavior: "followUp", tag: TAG });
+			expect(session.agent.peekFollowUpQueue().some(message => tagOf(message) === TAG)).toBe(true);
+			expect(await session.newSession()).toBe(true);
+			await running;
+			expect(session.agent.peekFollowUpQueue()).toEqual([]);
+			expect(session.modelMentions).toEqual([]);
+			// A different model: the discarded input's reserved name m1 must be free again.
+			await session.prompt("ask ^anthropic/claude-opus-4-5");
+			await session.waitForIdle();
+			expect(session.modelMentions.map(item => item.agent)).toEqual(["m1"]);
+		});
+
+		it.each([false, true])(
+			"E11: a refused plan waits for actual feedback when a queued tag is withdrawn = %p",
+			async sendThenWithdraw => {
+				const tool = (name: string): AgentTool => ({
+					name,
+					label: name,
+					description: name,
+					parameters: { type: "object", properties: {} },
+					async execute() {
+						return { content: [] };
+					},
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const { session, mock } = await createSession(
+					[{ content: ["I will wait"] }, { content: ["unexpected reminder continuation"] }],
+					undefined,
+					false,
+					{ tools: [tool("ask"), tool("propose")] },
+				);
+				session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+				const detach = session.agent.addBeforeModelCallHook(async () => {
+					detach();
+					started.resolve();
+					await release.promise;
+				});
+				const running = session.prompt("first task");
+				await started.promise;
+				session.awaitUserBeforePlanDecision();
+				if (sendThenWithdraw) {
+					await session.prompt("tentative feedback", { streamingBehavior: "followUp", tag: TAG });
+					expect(withdraw(session, [TAG]).withdrawn.map(entry => entry.tag)).toEqual([TAG]);
+				}
+				release.resolve();
+				await running;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1);
+			},
+		);
+
+		it.each([false, true])(
+			"E12: a delivered aside applies its model alias with idle drain paused = %p",
+			async pause => {
+				const { session, streamStarted } = await createParkedSession();
+				const running = session.prompt("first task");
+				await streamStarted;
+				const settleWithAside = async () => {
+					await session.prompt(`aside for ${MENTION}`, { streamingBehavior: "aside", tag: TAG });
+					expect(session.modelMentions).toEqual([]);
+					await session.abort(interrupt);
+					await running;
+					await session.prompt("next ordinary prompt");
+				};
+				if (pause) await session.withQueueDrainPaused(settleWithAside);
+				else await settleWithAside();
+				await session.waitForIdle();
+				expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(true);
+				expect(session.modelMentions.map(item => item.agent)).toEqual(["m1"]);
+			},
+		);
+
+		it("E9: an idle tagged prompt applies its budget and alias when its run emits it", async () => {
+			const { session, manager } = await createSession([{ content: ["done"] }]);
+			await session.prompt(`idle tagged +500k for ${MENTION}`, { tag: TAG });
+			await session.waitForIdle();
+			expect(manager.getTurnBudget().total).toBe(500_000);
+			expect(session.modelMentions.map(item => item.agent)).toEqual(["m1"]);
+			expect(session.agent.state.messages.filter(isAgentNotice)).toHaveLength(1);
+		});
+	});
 });

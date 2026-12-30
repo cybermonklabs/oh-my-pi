@@ -2799,11 +2799,13 @@ export class SessionTools {
 	 * in context, then every notice in `ahead` (messages queued to reach the model
 	 * before this one), applied in order — mirroring {@link takeEvalPreludeNotice}.
 	 * `only` limits the notice to announcing those agents, leaving every other
-	 * change to the message that carries it.
+	 * change to the message that carries it. `staged` adds agents that a queued
+	 * input will publish when it reaches the transcript.
 	 */
 	takeSessionAgentNotice(
 		ahead: Iterable<AgentMessage> = [],
 		only?: ReadonlySet<string>,
+		staged: readonly AgentDefinition[] = [],
 	): CustomMessage<SessionAgentNoticeDetails> | undefined {
 		const known = new Set(this.#promptSurface.sessionAgents.map(agent => agent.name));
 		for (const messages of [this.#host.agent.state.messages, ahead]) {
@@ -2815,7 +2817,7 @@ export class SessionTools {
 				for (const name of details.removed) if (typeof name === "string") known.delete(name);
 			}
 		}
-		const live = this.#host.sessionAgents();
+		const live = [...this.#host.sessionAgents(), ...staged];
 		const liveNames = new Set(live.map(agent => agent.name));
 		const added = live.filter(agent => !known.has(agent.name) && (!only || only.has(agent.name)));
 		const removed = only ? [] : [...known].filter(name => !liveNames.has(name));
