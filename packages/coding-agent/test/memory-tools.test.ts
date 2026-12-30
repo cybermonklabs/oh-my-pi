@@ -1516,11 +1516,11 @@ describe("Mnemopi backend lifecycle", () => {
 			const retainMemory = state.getScopedRetainTarget().memory;
 			const sharedMemory = state.globalMemory!;
 			expect(sharedMemory).not.toBe(retainMemory);
-			// A lock wait blocks the JS thread for up to its connection's busy timeout, so
-			// that timeout is the bound: read it back from each owned bank before final
-			// retention first touches SQLite, and again as each flush starts. Timing dispose
-			// instead would also time retention's CPU work, which a loaded runner stretches
-			// past any fixed limit.
+			// A lock wait blocks the JS thread, and the connection's busy timeout bounds how long
+			// SQLite's busy handler sleeps on each lock attempt. Read that timeout back from each
+			// owned bank before final retention first touches SQLite, and again as each flush
+			// starts. Timing dispose instead would also time retention's CPU work, which a loaded
+			// runner stretches past any fixed limit.
 			const busyTimeoutMs = new Map<string, number | undefined>();
 			const sample = (memory: typeof retainMemory, point: string): void => {
 				const bank = memory === retainMemory ? "retain" : "shared";
@@ -1577,10 +1577,9 @@ describe("Mnemopi backend lifecycle", () => {
 
 			await state.dispose({ timeoutMs: BUDGET_MS });
 			registeredMnemopiState = undefined;
-			// When the budget expires mid-consolidate, dispose detaches the pass (#3641)
-			// and closes the banks once it settles, so on a slow runner the shared flush
-			// runs after dispose returns. Hold the lock until the banks close, so that
-			// write meets it on every runner.
+			// If dispose stops waiting for consolidation (#3641), it defers the close calls until
+			// consolidation settles, so the shared flush can run after dispose returns. Hold the lock
+			// until both close attempts settle, so that write meets it on every runner.
 			await Promise.all(closed);
 
 			expect(sharedFlushSpy).toHaveBeenCalledTimes(1);
