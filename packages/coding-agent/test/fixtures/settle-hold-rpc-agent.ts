@@ -24,7 +24,8 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 //   its signal aborts, so a resumed continuation waits there, before agent_start,
 //   until the next abort; every other call reports unknown usage health at once;
 // - input containing "hold-preflight" arms the same hold immediately, so an idle
-//   queued-message drain can be aborted before agent_start;
+//   queued-message drain can be held there before agent_start until an abort or the
+//   removal of its input;
 // - a prompt containing "agent-followup" queues an agent-attributed follow-up on
 //   turn_start and notifies the client once it is queued;
 // - a model call whose last user message contains "long turn" stays open until the

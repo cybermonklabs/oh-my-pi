@@ -588,6 +588,71 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
+	// A follow-up sent to an idle session starts the queued-message drain: a continuation that streams before
+	// agent_start while its usage preflight runs. When the host takes the follow-up back, the
+	// preflight is cancelled with its only queued input: the continuation ends with no run, and
+	// no agent_end follows.
+	test("waitForSettled resolves after remove_queued_message ends a queued-message drain held in the usage preflight", async () => {
+		await client.start();
+		const followUp = "hold-preflight: take me back";
+		let followUpSent = false;
+		let removalSent = false;
+		let agentStartedAfterFollowUp = false;
+		let settledBeforeRemoval = false;
+		let settledAfterRemoval = false;
+		const firstRunSettled = Promise.withResolvers<void>();
+		const preflightHeld = Promise.withResolvers<void>();
+
+		const unsubEvent = client.onEvent(event => {
+			if (event.type === "agent_start" && followUpSent) agentStartedAfterFollowUp = true;
+		});
+		const unsubSession = client.onSessionEvent(event => {
+			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (removalSent) settledAfterRemoval = true;
+			else if (followUpSent) settledBeforeRemoval = true;
+			else firstRunSettled.resolve();
+		});
+
+		try {
+			// A finished turn leaves an assistant tail, which the idle drain continues from.
+			await client.prompt("say hello");
+			// That run's own stretch closes first, so a later session_settled belongs to the drain.
+			await withTimeout(firstRunSettled.promise, 10_000, "the first run never settled");
+
+			followUpSent = true;
+			await client.followUp(followUp);
+			await withTimeout(preflightHeld.promise, 10_000, "the drain never reached the usage preflight");
+			// The follow-up is still queued and no background work is pending: its drain streams before agent_start.
+			expect(await client.getState()).toMatchObject({
+				isSettled: false,
+				isStreaming: true,
+				queuedMessageCount: 1,
+				hasPendingAsyncWork: false,
+			});
+			expect(agentStartedAfterFollowUp).toBe(false);
+
+			const settled = client.waitForSettled(3000);
+			// Ensure waitForSettled's own get_state has already been answered before taking the follow-up back.
+			expect((await client.getState()).isSettled).toBe(false);
+			void settled.catch(() => {});
+
+			// Set before sending: the client can read the response and the session_settled behind it in one chunk.
+			removalSent = true;
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
+			await settled;
+			expect(settledBeforeRemoval).toBe(false);
+			expect(settledAfterRemoval).toBe(true);
+			expect(agentStartedAfterFollowUp).toBe(false);
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+		} finally {
+			unsubEvent();
+			unsubSession();
+			unsubSettled();
+		}
+	}, 30_000);
+
 	// `resume` on an idle session schedules a continuation that streams before agent_start while
 	// its usage preflight runs; an RPC abort there skips the continuation and no agent_end follows.
 	test("waitForSettled resolves after abort skips a resume held in the usage preflight", async () => {
