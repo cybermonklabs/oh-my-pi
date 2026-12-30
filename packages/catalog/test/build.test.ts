@@ -1004,8 +1004,8 @@ describe("openai-completions wire-quirk compat detection", () => {
 		).toBe(false);
 		// The provider's own default endpoint still opts out: an empty baseUrl means api.openai.com.
 		expect(
-			resolveModelPolicy(responsesSpec({ id: "gpt-5", provider: "openai", name: "GPT 5", baseUrl: "" }))
-				.compat.supportsObfuscationOptOut,
+			resolveModelPolicy(responsesSpec({ id: "gpt-5", provider: "openai", name: "GPT 5", baseUrl: "" })).compat
+				.supportsObfuscationOptOut,
 		).toBe(true);
 		expect(openrouterResponses.wireModelIdMode).toBe("openrouter");
 	});
