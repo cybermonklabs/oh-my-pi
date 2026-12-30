@@ -8,7 +8,11 @@ Writes one line: "reaches <path>: sha256 <digest> (run by <route>), <n> features
 What runs must be what was hashed. The file is opened once, without following a link (O_NOFOLLOW)
 and without waiting for a writer (O_NONBLOCK), and fstat must call it a regular file with an
 execute permission for this user, as the kernel answers it for the path: access(X_OK), on a mount
-without noexec.
+without noexec. Then the kernel must exec the path itself, as this user: access(X_OK) and the
+mount flag answer only part of what an exec asks, and a file another process holds open for
+writing passes both while its exec fails (ETXTBSY). That child is killed as soon as the kernel
+starts it, and nothing it prints is read: the exec only asks the kernel whether the tests' own
+exec of the path can start.
 Its bytes are copied into a memfd that is then sealed against writes, growth,
 shrinking and further seals (F_SEAL_WRITE, F_SEAL_GROW, F_SEAL_SHRINK, F_SEAL_SEAL). The digest is
 taken from the sealed bytes, and the program run is that memfd, by execveat(AT_EMPTY_PATH), else
@@ -21,8 +25,9 @@ must hash the same both times. One edit stays unseen on this route: one whose wr
 both fall inside the tick of ctime that the first sample read. The line names the route, and the
 fallback route also says why the sealed copy did not run.
 
-No route runs the path: a run by the path can run another file than the one hashed (a directory
-above it swapped while it runs), so a kernel that runs neither descriptor gives no reading. The
+No reading comes from a run of the path: a run by the path can run another file than the one
+hashed (a directory above it swapped while it runs), so a kernel that runs neither descriptor
+gives no reading. The
 run has a bound (BOUND seconds) that holds until the child is reaped: a child that closes its
 output and stays alive is killed at the bound and gives no answer.
 
@@ -35,6 +40,7 @@ for the binary it built.
 This file is the same text in .github/platform-checks (the platform-checks leg) and
 .github/sami-checks (the gVisor rows); the two must not drift.
 """
+import errno
 import fcntl
 import hashlib
 import json
@@ -121,6 +127,26 @@ def run_fd(fd):
         raise OSError(code - 200, "the kernel refused execveat on the descriptor")
     return Answer(code, chunks[out_r] and b"".join(chunks[out_r]).decode("utf-8", "replace") or "",
                   chunks[err_r] and b"".join(chunks[err_r]).decode("utf-8", "replace") or "")
+
+
+def exec_refusal(path):
+    """The kernel's own answer to an exec of the path by this process: the OSError it refuses with,
+    or None when it starts the program. subprocess reports the child's exec error itself. A program
+    the kernel started is killed at once and reaped, and nothing it printed is read: no reading comes
+    from this run. The REACH_SELFTEST_ variables are not passed on, so a stand-in does not act on
+    them before it is killed."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REACH_SELFTEST_")}
+    try:
+        child = subprocess.Popen([path, "--supported"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=env)
+    except OSError as e:
+        return e
+    child.kill()
+    try:
+        child.wait(timeout=BOUND)
+    except subprocess.TimeoutExpired:
+        return OSError(errno.ETIME, f"the program it started was killed and did not end within {BOUND} s")
+    return None
 
 
 def run_by_descriptor(fd):
@@ -256,24 +282,33 @@ def reading_fd(fd, want, path):
         # giving a reading, so the kind is read from the descriptor itself first.
         return f"it is no regular file (mode {oct(first.st_mode)})"
     # Both routes: neither the sealed copy nor the file's descriptor is a reading of a path this user
-    # may not exec. The kernel answers that: access(X_OK) as this user (its class rule, capabilities
-    # and namespace mapping; may_run is the model of it the selftest checks), and the mount of the
-    # opened file must not be noexec. The path must still name the opened file after the question.
+    # may not exec. access(X_OK) as this user (its class rule, capabilities and namespace mapping;
+    # may_run is the model of it the selftest checks) and the mount's noexec name the common reasons.
+    # The kernel's own exec of the path (exec_refusal) answers the rest: a file another process holds
+    # open for writing passes both and is refused (ETXTBSY), and so are a missing interpreter and a
+    # format the kernel cannot run. The path must still name the opened file after the questions.
     uid, gid = os.geteuid(), os.getegid()
     try:
         allowed = os.access(path, os.X_OK, effective_ids=os.access in os.supports_effective_ids)
-        now = os.stat(path, follow_symlinks=False)
         noexec = bool(os.fstatvfs(fd).f_flag & os.ST_NOEXEC)
     except OSError as e:
         return f"this user's exec of the path could not be checked: {e}"
-    if (now.st_dev, now.st_ino) != (first.st_dev, first.st_ino):
-        return (f"the path no longer holds the file that was opened: device {now.st_dev} inode {now.st_ino}, "
-                f"the opened file is device {first.st_dev} inode {first.st_ino}")
     if noexec:
         return "it is on a noexec mount: the kernel refuses an exec of the path, so no copy of it is a reading"
     if not allowed:
         return (f"this user may not run it: mode {oct(first.st_mode & 0o7777)}, owner {first.st_uid}:{first.st_gid}, "
                 f"and this process is {uid}:{gid}; access(X_OK) refuses the path, so no copy of it is a reading")
+    refused = exec_refusal(path)
+    try:
+        now = os.stat(path, follow_symlinks=False)
+    except OSError as e:
+        return f"this user's exec of the path could not be checked: {e}"
+    if (now.st_dev, now.st_ino) != (first.st_dev, first.st_ino):
+        return (f"the path no longer holds the file that was opened: device {now.st_dev} inode {now.st_ino}, "
+                f"the opened file is device {first.st_dev} inode {first.st_ino}")
+    if refused is not None:
+        return (f"the kernel refuses an exec of the path as this user ({refused}), so no copy of it is a reading "
+                f"of what the tests run")
     if not want:
         # An empty expected digest used to skip the comparison, so a leg whose sha256sum failed
         # read "reaches" for any file at that path and pc.py credited a PASS.
@@ -427,6 +462,16 @@ def selftest():
                 f_flag = os.ST_NOEXEC
             return V()
 
+        real_popen = subprocess.Popen
+
+        class BusyPopen(real_popen):
+            """subprocess.Popen as a kernel that refuses an exec of prog (ETXTBSY) would give it, for a
+            kernel that runs a file held open for writing (Linux 6.11.0-6.11.10 and 6.12.0-6.12.1)."""
+            def __init__(self, args, *a, **kw):
+                if list(args)[:1] == [prog]:
+                    raise OSError(errno.ETXTBSY, "Text file busy (injected: this kernel runs a file held open for writing)", prog)
+                super().__init__(args, *a, **kw)
+
         cases = (
             ("the sealed copy reaches the stand-in (the control)", {}, {}, "reaches (run by sealed copy by execveat) real"),
             ("with neither descriptor route the name route gives no reading, and the line names it",
@@ -462,6 +507,9 @@ def selftest():
              "reaches (run by descriptor by /proc; no sealed copy: [Errno 22] no seals for this row) real"),
             ("a Python with no memfd_create takes the file's descriptor, and says why",
              {"no_memfd": True}, {}, "reaches (run by descriptor by /proc; no sealed copy: [Errno 38] this Python has no memfd_create"),
+            ("a file held open for writing: access(X_OK) allows it, the kernel refuses its exec (ETXTBSY), so the sealed copy "
+             "is no reading", {"writer": True}, {}, "the kernel refuses an exec of the path as this user ([Errno 26] Text file busy"),
+            ("  its control: the writer closed, the same file reaches", {}, {}, "reaches (run by sealed copy by execveat) real"),
         )
         for name, patch, env, want in cases:
             put(good)
@@ -483,12 +531,27 @@ def selftest():
             if patch.get("fstat"):
                 os.fstat = fstat_edit
             os.environ.update(env)
+            writer, kernel = None, ""
             started = time.monotonic()
             try:
+                if patch.get("writer"):
+                    # The file held open for writing (no byte written), and the kernel's own answer to an
+                    # exec of it read first: where it runs the file, its refusal is injected, and the
+                    # row says so.
+                    writer = open(prog, "r+b")
+                    try:
+                        subprocess.run([prog, "--supported"], capture_output=True, timeout=5)
+                        kernel = " [this kernel runs a file held open for writing; its ETXTBSY is injected]"
+                        subprocess.Popen = BusyPopen
+                    except OSError as e:
+                        kernel = f" [a direct exec here: {e.strerror}]"
                 got = reading(prog, digest)
             except Exception as e:  # noqa: BLE001 - a probe that raises is a red row, never a stopped selftest
                 got = f"raised {type(e).__name__}: {e}"
             finally:
+                subprocess.Popen = real_popen
+                if writer is not None:
+                    writer.close()
                 os.fstat, os.fstatvfs = real_fstat, real_fstatvfs
                 if real_memfd is not None:
                     os.memfd_create = real_memfd
@@ -499,7 +562,7 @@ def selftest():
             took = time.monotonic() - started
             text = got if isinstance(got, str) else f"reaches (run by {got[3]}) {got[2][-1]}"
             ok = (isinstance(got, str) if want == "refused" else text.startswith(want)) and took < 8  # the stalled child sleeps 10 s
-            print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: {name}: {text[:300]} ({took:.1f} s)")
+            print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: {name}: {text[:300]}{kernel} ({took:.1f} s)")
             rows.append(ok)
     # The kernel's class rule for callers this directory cannot make: the group and other classes,
     # each refused where only another class may execute,

@@ -741,11 +741,15 @@ def unattested(res, why):
     no failure and no test another reading could use, whatever path parse_libtest took, and what
     it would have said kept under `unattested`. The runner used to print the refusal and send the
     log on as if the binary were attested."""
+    kept = list(res.get("failures", []))
+    # What it would have said is named in the note too, so a summary shows the failures beside the
+    # refusal rather than an UNKNOWN alone.
+    said = f"; unattested, it read {res['status']}" + (f": {len(kept)} failed ({', '.join(kept[:3])})" if kept else "")
     return dict(res, status="UNKNOWN", passed=0, failed=0, tests=[], failures=[],
                 self_skipped=[], skip_only=False,
                 unattested={"why": why, "status": res["status"], "passed": res.get("passed", 0),
-                            "failed": res.get("failed", 0), "failures": list(res.get("failures", []))},
-                note=f"the REACH probe did not reach the binary it ran: {why}"[:400])
+                            "failed": res.get("failed", 0), "failures": kept},
+                note=(f"the REACH probe did not reach the binary it ran: {why}"[:300] + said)[:500])
 
 
 def gv_control(log, exit_code, secs, row, unit, who):
@@ -4459,6 +4463,13 @@ def selftest():
            "the kernel refused it: EACCES" in unreached_res["note"],
            unreached_res["unattested"]["failures"]),
           ("FAIL", ["b"], "UNKNOWN", [], [], 0, True, ["b"]))
+    # Its note names the failure beside the refusal, so the summary shows both; a unit that passed
+    # under the refusal names only what it read (the control).
+    passed_res = unattested(dict(reached, status="PASS", failed=0, failures=[]), "the kernel refused it: EACCES")
+    check("  its note names the failures it kept beside the refusal; a pass names no failure (the control)",
+          (unreached_res["note"].endswith("the kernel refused it: EACCES; unattested, it read FAIL: 1 failed (b)"),
+           passed_res["note"].endswith("the kernel refused it: EACCES; unattested, it read PASS")),
+          (True, True))
     # The command lines the runner calls read the refusal themselves: `sc.py libtest` (a log with a
     # failure and a log that passes) and `sc.py gv-control`, with and without --unreached, as
     # gvisor-run.sh passes it. The row above calls unattested() itself, so an arm that dropped the
@@ -4524,9 +4535,9 @@ def selftest():
     # with its control.
     probe_rows = subprocess.run([sys.executable, os.path.join(os.path.dirname(sc_self), "reach-probe.py"), "--selftest"],
                                 capture_output=True, text=True, timeout=300)
-    check("reach-probe.py --selftest: nineteen rows, none red",
+    check("reach-probe.py --selftest: twenty-one rows, none red",
           (probe_rows.returncode, probe_rows.stdout.count(" reach-probe: "), "MISMATCH" in probe_rows.stdout),
-          (0, 19, False))
+          (0, 21, False))
     # gvisor-run.sh's digest, end to end: the set part of one gVisor job as root, from the REACH
     # probe to the unit records, run here outside a sandbox (SC_GV_ROOT holds its /sc and
     # /scratch). Four runs: no build.env in /sc/meta, an empty obash_sha256, another file's digest,
@@ -4591,6 +4602,8 @@ def selftest():
                                  env=dict(gv_env, SC_GV_ROOT=gv_top), capture_output=True, text=True, timeout=600)
         gv_reach = next((ln for ln in gv_proc.stdout.splitlines() if ln.startswith("REACH root: ")),
                         f"no REACH line, exit {gv_proc.returncode}: {(gv_proc.stdout + gv_proc.stderr)[-300:]}")
+        gv_open_writer = next((ln for ln in gv_proc.stdout.splitlines() if ln.startswith("OPENWRITER root ")),
+                              f"no OPENWRITER line, exit {gv_proc.returncode}")
         gv_said = ("does not reach: " + gv_says if " does not reach " in gv_reach and gv_says in gv_reach
                    else "reaches" if " root of a user namespace reaches " in gv_reach else gv_reach[:200])
         gv_units = {}
@@ -4607,6 +4620,17 @@ def selftest():
               (gv_said, f"the build recorded [{gv_recorded or 'none'}]" in gv_reach, gv_proc.returncode, gv_units),
               ("does not reach: " + gv_says if gv_says else "reaches", True, 0,
                {f"{PI_SHELL}.json": gv_want, "gv-lib4.json": gv_want, "gv-orphan.json": gv_want}))
+    # The open-writer measurement of the last run (the control's): a stand-in held open for writing,
+    # a direct exec and the probe's line, then both with the writer closed. The probe must agree with
+    # the kernel's exec both times, and the closed control must reach; where this host refuses the
+    # exec (ETXTBSY, as Linux does), the probe gives no reading while the writer holds it.
+    gv_ow_exec = re.search(r"held open for writing, a direct exec: (runs|refused \[Errno (\d+)\])", gv_open_writer)
+    check(f"gvisor-run.sh's OPENWRITER line: the probe agrees with the kernel's exec under a writer and without one "
+          f"[{gv_open_writer[:400]}]",
+          (gv_open_writer.endswith("the probe agrees with the exec both times: True"),
+           "closed, a direct exec: runs; the probe: reaches " in gv_open_writer,
+           gv_ow_exec is not None and (gv_ow_exec.group(1) == "runs" or "; the probe: does not reach " in gv_open_writer)),
+          (True, True, True))
     # A unit two jobs reported is UNKNOWN.
     json.dump(result("checkts", "check:ts", "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "dup.json"), "w"))
     rc, out = summary()

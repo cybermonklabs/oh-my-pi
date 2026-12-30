@@ -47,11 +47,12 @@ mkdir -p "$home" "$tmp"
 # could not search /home/runner, and its exec of a test binary failed with "Permission denied"
 # (run 52430404607). The REACH line names each directory above obash, its mode and its owner.
 # It then reads whether WHO, as root of a user namespace of its own, may exec obash there (the
-# kernel's access(X_OK) for the path, on a mount without noexec), and what obash answers. What runs
-# is not the path: it is a sealed copy of the bytes the probe hashed (below), or, where the kernel
-# or Python has no seals, the file's own descriptor between two hashes. It runs under a bound of
-# its own (20 s, held until the child is reaped: one that stays alive is killed at the bound). The
-# probe reads
+# kernel's access(X_OK) for the path, on a mount without noexec, and then the kernel's own exec of
+# the path, killed as soon as it starts: a file held open for writing passes the first two and its
+# exec still fails), and what obash answers. What answers is not the path: it is a sealed copy of
+# the bytes the probe hashed (below), or, where the kernel or Python has no seals, the file's own
+# descriptor between two hashes. It runs under a bound of its own (20 s, held until the child is
+# reaped: one that stays alive is killed at the bound). The probe reads
 # "reaches" only when it exits 0 and prints the feature list obash answers `--supported` with
 # (its own flag, which no other shell has; a JSON array holding "job-control"). A version line
 # proved too little: a GNU bash placed at this path answers `--version` with one, so the reading
@@ -68,7 +69,8 @@ bin=$CARGO_TARGET_DIR/debug/obash d=$CARGO_TARGET_DIR/debug dirs=
 while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 # The probe (reach-probe.py beside this script, the same text as the platform-checks leg's) opens
 # the binary once without following a link, copies it into a sealed memfd and runs that copy
-# (execveat, else /proc/<pid>/fd/N, never the path), so the digest it reports, taken from the
+# (execveat, else /proc/<pid>/fd/N; the path is exec'd only to ask the kernel whether it starts
+# it, and nothing that run prints is read), so the digest it reports, taken from the
 # sealed bytes, is the digest of what ran; where the kernel refuses that, it runs the file's own
 # descriptor between two fstat samples and two hashes, and the line says so. It reads "reaches" only when the file's
 # sha256 is the one the build job recorded (build.env, below) and its answer to obash's own
@@ -135,6 +137,35 @@ _, status = os.waitpid(pid, 0)
 code = os.waitstatus_to_exitcode(status)
 print("execveat on a descriptor: " + ("yes" if code == 0 else "no, exit " + str(code)))
 ' 2>&1)"
+# Does gVisor refuse an exec of a file another process holds open for writing? Linux does (ETXTBSY),
+# and the probe then gives no reading, since it asks the kernel to exec the path. Measured here as WHO
+# in a namespace of its own (the probe's own shape) on a stand-in obash: a direct exec and the probe's
+# line while a writer holds the file open (no byte written), then both again with the writer closed
+# (the control, which must reach). The line says whether the probe agrees with the exec both times.
+echo "OPENWRITER $who (gVisor runsc): $("${as[@]}" unshare --user --map-root-user python3 -c '
+import hashlib, os, subprocess, sys, tempfile
+probe = sys.argv[1]
+p = os.path.join(tempfile.mkdtemp(), "obash")
+text = b"#!/bin/sh\ncat <<E\n[\"trap\", \"kill\", \"job-control\"]\nE\n"
+open(p, "wb").write(text)
+os.chmod(p, 0o755)
+digest = hashlib.sha256(text).hexdigest()
+def direct():
+    try:
+        subprocess.run([p, "--supported"], capture_output=True, timeout=20)
+        return "runs"
+    except OSError as e:
+        return f"refused [Errno {e.errno}] {e.strerror}"
+def probed():
+    r = subprocess.run([sys.executable, probe, p, digest], capture_output=True, text=True, timeout=120)
+    return (r.stdout.strip() or r.stderr.strip()).replace(p, "obash")
+with open(p, "r+b"):
+    held = (direct(), probed())
+closed = (direct(), probed())
+agree = all((d == "runs") == s.startswith("reaches ") for d, s in (held, closed))
+print(f"held open for writing, a direct exec: {held[0]}; the probe: {held[1][:200]}; closed, a direct exec: "
+      f"{closed[0]}; the probe: {closed[1][:40]}; the probe agrees with the exec both times: {agree}")
+' "$probe" 2>&1)"
 # The sticky-directory FIFO (host.sh's): mode 0666, uid 65534, in a 1777 directory of root's. The
 # test that opens it reads fs.protected_fifos first, which gVisor does not have, so it checks nothing
 # here (known-failures.txt lists its skip for the gVisor rows).
