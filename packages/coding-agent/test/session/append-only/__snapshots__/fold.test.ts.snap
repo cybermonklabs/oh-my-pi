@@ -659,9 +659,6 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -744,9 +741,6 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -850,9 +844,6 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -977,9 +968,6 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1660,9 +1648,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1755,9 +1740,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1871,9 +1853,6 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2534,9 +2513,6 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2619,9 +2595,6 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2725,9 +2698,6 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3368,9 +3338,6 @@ exports[`/refresh / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3443,9 +3410,6 @@ exports[`/refresh / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3539,9 +3503,6 @@ exports[`/refresh / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4919,9 +4880,6 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -5203,9 +5161,6 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -5535,9 +5490,6 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6239,9 +6191,6 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -6681,9 +6630,6 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6766,9 +6712,6 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6874,9 +6817,6 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7724,9 +7664,6 @@ exports[`compaction / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7806,9 +7743,6 @@ exports[`compaction / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7923,9 +7857,6 @@ exports[`compaction / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -8594,9 +8525,6 @@ exports[`notice-kinds tool-roster-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -8687,9 +8615,6 @@ exports[`notice-kinds tool-roster-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -9910,9 +9835,6 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -10061,9 +9983,6 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -11420,9 +11339,6 @@ exports[`notice-kinds instruction-section-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -11517,9 +11433,6 @@ exports[`notice-kinds instruction-section-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12161,9 +12074,6 @@ exports[`notice-kinds eval-prelude-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12258,9 +12168,6 @@ exports[`notice-kinds eval-prelude-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12902,9 +12809,6 @@ exports[`notice-kinds session-agent-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12999,9 +12903,6 @@ exports[`notice-kinds session-agent-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -13633,9 +13534,6 @@ exports[`notice-kinds task-agent-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -13720,9 +13618,6 @@ exports[`notice-kinds task-agent-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -14354,9 +14249,6 @@ exports[`notice-kinds per-call-model-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -14441,9 +14333,6 @@ exports[`notice-kinds per-call-model-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -15095,9 +14984,6 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -15202,9 +15088,6 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -15846,9 +15729,6 @@ exports[`notice-kinds settings-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -15943,9 +15823,6 @@ exports[`notice-kinds settings-notice / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",

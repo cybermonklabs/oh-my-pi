@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Responses models of provider `openai` at a base URL other than api.openai.com (a proxy or gateway) no longer send `stream_options.include_obfuscation`. A proxy that translates the call to chat completions kept `stream_options`, dropped `stream`, and the upstream answered 400 to every request.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

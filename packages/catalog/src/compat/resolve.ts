@@ -820,7 +820,10 @@ function resolveOpenAIResponsesPolicy(
 		clampOutputToModelMax:
 			PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
 			(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || endpoint.loopback),
-		supportsObfuscationOptOut: isOpenAIUrl || provider === "openai",
+		// Only OpenAI's own Responses endpoint accepts `stream_options.include_obfuscation`. A proxy declared
+		// under the `openai` provider may translate the call to chat completions, keep `stream_options` and
+		// drop `stream`, and the upstream then rejects the request.
+		supportsObfuscationOptOut: endpoint.official,
 		storeResponses: false,
 		connectionBoundNativeHistory: false,
 		// The Codex backend is official at the URL its requests default to when `baseUrl` is unset, and at paths
