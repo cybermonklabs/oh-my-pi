@@ -1074,7 +1074,7 @@ const streamOpenAIResponsesOnce = (
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
-					options?.onSend?.(model);
+					const transportFetch = options?.fetch ?? fetch;
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,
@@ -1084,7 +1084,11 @@ const streamOpenAIResponsesOnce = (
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							// Each attempt reports its send as it goes out, after the compression that it can wait on.
+							wrapFetchForRequestCompression((input, init) => {
+								if (!init?.signal?.aborted) options?.onSend?.(model);
+								return transportFetch(input, init);
+							}, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,

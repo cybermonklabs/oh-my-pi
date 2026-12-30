@@ -298,6 +298,42 @@ class Rig {
 	}
 }
 
+/** Records a tool call and its result as the session's last turn: the model has not seen the result yet. */
+function appendToolTurn(manager: SessionManager, result: string): void {
+	const toolCall = { type: "toolCall" as const, id: "call_target", name: "read", arguments: { path: "probe" } };
+	manager.appendMessage({
+		...createAssistantMessage(""),
+		api: MODEL.api,
+		provider: MODEL.provider,
+		model: MODEL.id,
+		content: [toolCall],
+		stopReason: "toolUse",
+	});
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: toolCall.id,
+		toolName: toolCall.name,
+		content: [{ type: "text", text: result }],
+		isError: false,
+		timestamp: Date.now(),
+	});
+}
+
+/**
+ * Gives the transcript turns of its own and a tool result the model has not seen, then has a compaction cut the run that
+ * takes the result before its request goes out. Answers how the compaction ended.
+ */
+async function compactRunOnNewHistory(rig: Rig): Promise<string> {
+	for (const text of ["NEW_A", "NEW_B", "NEW_C"]) {
+		rig.manager.appendMessage({ role: "user", content: `${text} ${FILLER}`, timestamp: Date.now() });
+		rig.manager.appendMessage(createAssistantMessage("ok"));
+	}
+	appendToolTurn(rig.manager, "NEW_TOOL_RESULT");
+	rig.session.agent.replaceMessages(rig.manager.buildSessionContext().messages);
+	const { compaction } = await rig.interrupt("its credential is awaited", () => rig.session.agent.continue());
+	return compaction;
+}
+
 /** The file of a new session in another project: a switch to it asks `onCwdChange`. */
 async function sessionIn(project: TempDir): Promise<string> {
 	const manager = SessionManager.create(project.path(), project.path());
@@ -1052,15 +1088,16 @@ describe("input that a cut turn leaves to the model", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"is not sent when a running tool's detach listener swaps in the run that an explicit abort stops (compacts: %p)",
-		async compact => {
+	it.each(["no compaction", "a compaction after the abort", "a compaction that the listener starts"] as const)(
+		"is not sent when a running tool's detach listener swaps in the run that an explicit abort stops (%s)",
+		async compaction => {
 			await using rig = await Rig.open("fails");
 			const { session } = rig;
 			const { agent } = session;
 			const entered = Promise.withResolvers<void>();
 			const released = Promise.withResolvers<void>();
 			let replacement: Promise<void> | undefined;
+			let compacting: Promise<string> | undefined;
 			agent.setTools([
 				{
 					name: "detach_probe",
@@ -1077,6 +1114,11 @@ describe("input that a cut turn leaves to the model", () => {
 								agent.abort(USER_INTERRUPT_LABEL);
 								agent.reset();
 								replacement = agent.prompt("SECOND");
+								if (compaction === "a compaction that the listener starts")
+									compacting = session.compact().then(
+										() => "done",
+										(error: Error) => error.name,
+									);
 								released.resolve();
 							},
 							{ once: true },
@@ -1107,16 +1149,87 @@ describe("input that a cut turn leaves to the model", () => {
 			const stopping = session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: true });
 			expect(replacement).toBeDefined();
 			expect(agent.isAborting).toBe(true);
-			const compacting = compact
-				? session.compact().then(
-						() => "done",
-						(error: Error) => error.name,
-					)
-				: undefined;
+			if (compaction === "a compaction after the abort")
+				compacting = session.compact().then(
+					() => "done",
+					(error: Error) => error.name,
+				);
 			await Promise.all([starting, replacement, stopping]);
-			expect(await compacting).toBe(compact ? ENDS.fails : undefined);
+			expect(await compacting).toBe(compaction === "no compaction" ? undefined : ENDS.fails);
 			await session.waitForIdle();
 			expect(rig.requests).toEqual([]);
+		},
+	);
+
+	it.each([false, true])(
+		"is answered when a listener of the agent's abort starts another run (the listener compacts: %p)",
+		async compact => {
+			await using rig = await Rig.open("has nothing to compact");
+			const { session, manager } = rig;
+			const { agent } = session;
+			const tail = { role: "user" as const, content: "RESUME_TAIL", timestamp: Date.now() };
+			manager.appendMessage(tail);
+			const messages = agent.state.messages.concat(tail);
+			agent.replaceMessages(messages);
+			const entered = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			let replacement: Promise<void> | undefined;
+			let compacting: Promise<string> | undefined;
+			let replacementState: boolean[] = [];
+			const unsubscribe = agent.addBeforeModelCallHook(async signal => {
+				unsubscribe();
+				// The agent's abort fires this as it stops the run; the run started here is not one that it stops.
+				signal?.addEventListener(
+					"abort",
+					() => {
+						agent.reset();
+						agent.replaceMessages(messages);
+						replacement = agent.continue();
+						replacementState = [agent.state.isStreaming, agent.isAborting];
+						if (compact)
+							compacting = session.compact().then(
+								() => "done",
+								(error: Error) => error.name,
+							);
+						released.resolve();
+					},
+					{ once: true },
+				);
+				entered.resolve();
+				await released.promise;
+			});
+			const stopped = agent.continue();
+			await entered.promise;
+			expect(rig.requests).toEqual([]);
+			const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+			expect(replacementState).toEqual([true, false]);
+			await Promise.all([stopped, replacement, stopping]);
+			expect(await compacting).toBe(compact ? ENDS["has nothing to compact"] : undefined);
+			await session.waitForIdle();
+			expect(rig.requests.map(body => count(body, "RESUME_TAIL"))).toEqual([1]);
+		},
+	);
+
+	it.each(["none", "reason", "deliverQueuedMessages"] as const)(
+		"is answered after an abort that cannot read an option (unreadable: %s)",
+		async unreadable => {
+			await using rig = await Rig.open("has nothing to compact");
+			const { session, manager } = rig;
+			const options = { reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true };
+			if (unreadable !== "none") {
+				Object.defineProperty(options, unreadable, {
+					get: () => {
+						throw new Error("unreadable option");
+					},
+				});
+				await expect(session.abort(options)).rejects.toThrow("unreadable option");
+			} else await session.abort(options);
+			const tail = { role: "user" as const, content: "RESUME_TAIL", timestamp: Date.now() };
+			manager.appendMessage(tail);
+			session.agent.replaceMessages(session.agent.state.messages.concat(tail));
+			const { compaction } = await rig.interrupt("its credential is awaited", () => session.agent.continue());
+			expect(compaction).toBe(ENDS["has nothing to compact"]);
+			expect(rig.requests.map(body => count(body, "RESUME_TAIL"))).toEqual([1]);
 		},
 	);
 
@@ -1125,23 +1238,7 @@ describe("input that a cut turn leaves to the model", () => {
 		async cut => {
 			await using rig = await Rig.open("fails");
 			const { session, manager } = rig;
-			const toolCall = { type: "toolCall" as const, id: "call_target", name: "read", arguments: { path: "probe" } };
-			manager.appendMessage({
-				...createAssistantMessage(""),
-				api: MODEL.api,
-				provider: MODEL.provider,
-				model: MODEL.id,
-				content: [toolCall],
-				stopReason: "toolUse",
-			});
-			manager.appendMessage({
-				role: "toolResult",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				content: [{ type: "text", text: "TARGET_TOOL_RESULT" }],
-				isError: false,
-				timestamp: Date.now(),
-			});
+			appendToolTurn(manager, "TARGET_TOOL_RESULT");
 			const target = manager.getSessionFile();
 			if (!target) throw new Error("the session has no file");
 			const switching = () => session.switchSession(target, { onCwdChange: async () => true });
@@ -1154,6 +1251,48 @@ describe("input that a cut turn leaves to the model", () => {
 			const { compaction } = await rig.interrupt("its credential is awaited", () => session.agent.continue());
 			expect(compaction).toBe(ENDS.fails);
 			expect(rig.requests).toEqual([]);
+		},
+	);
+
+	it.each([false, true])("leaves no input owed to the session /new opens (/new cuts a prompt: %p)", async cut => {
+		await using rig = await Rig.open("fails");
+		const { session, manager } = rig;
+		const left = manager.getSessionFile();
+		if (cut) {
+			await rig.interrupt("its credential is awaited", () => session.prompt("SECOND"), {
+				by: () => session.newSession(),
+			});
+		} else await session.newSession();
+		expect(manager.getSessionFile()).not.toBe(left);
+		expect(rig.requests).toEqual([]);
+		expect(await compactRunOnNewHistory(rig)).toBe(ENDS.fails);
+		expect(rig.requests).toEqual([]);
+	});
+
+	it.each(["nothing", "/clear", "a branch back to it", "a move up the tree"] as const)(
+		"stays owed only while the transcript holds it (%s takes it out)",
+		async transition => {
+			await using rig = await Rig.open("fails");
+			const { session, manager } = rig;
+			// A compaction cuts the prompt before its request went out, and an explicit abort stops it: the prompt stays
+			// stored, owed to the model, and the next prompt carries it.
+			await rig.interrupt("its credential is awaited", () => session.prompt("SECOND"), {
+				during: () => session.abort(),
+			});
+			const branch = manager.getBranch();
+			const [position] = rig.entriesWith("SECOND");
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			if (transition === "/clear") expect(await session.resetSessionContext()).toBeDefined();
+			else if (transition === "a branch back to it")
+				expect((await session.branch(branch[position].id)).cancelled).toBe(false);
+			else if (transition === "a move up the tree")
+				expect((await session.navigateTree(branch[position - 1].id)).cancelled).toBe(false);
+			const owed = transition === "nothing";
+			expect(count(JSON.stringify(session.agent.state.messages), "SECOND")).toBe(owed ? 1 : 0);
+			expect(rig.requests).toEqual([]);
+			expect(await compactRunOnNewHistory(rig)).toBe(ENDS.fails);
+			// A cut run that sent nothing new goes on after the failed compaction only for input the model never had.
+			expect(rig.requests.map(body => count(body, "SECOND"))).toEqual(owed ? [1] : []);
 		},
 	);
 
