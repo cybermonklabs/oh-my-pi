@@ -900,12 +900,28 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
 # and 4, NO_TESTS_RUN, when the filterset matched no test. nextest.sh writes each pass's filterset
 # to the unit's log first, on a line that starts NEXTEST_FILTERSET. An attempt whose report paths were
 # still there after their removal did not run nextest at all (NOT_CLEARED, from the script's lines that
-# start NOT_CLEARED_LINE): no report there is that attempt's own.
+# start NOT_CLEARED_LINE): no report there is that attempt's own. gvisor-run.sh writes every attempt to one
+# log, and starts each attempt there with ATTEMPT_LINE and the report it writes (attempt_part).
 NEXTEST_RAN_NOTHING = {94: "INVALID_FILTERSET", 4: "NO_TESTS_RUN"}
 NEXTEST_FILTERSET = "nextest filterset: "
 NO_PACKAGE = "didn't match any packages"
 NOT_CLEARED = "not-cleared"
 NOT_CLEARED_LINE = "sami-checks: not cleared: "
+ATTEMPT_LINE = "sami-checks attempt: "
+
+
+def attempt_part(text, reports):
+    """The part of the log TEXT that the attempt writing REPORTS wrote: from the last line ATTEMPT_LINE that
+    names one of REPORTS to the next ATTEMPT_LINE, so each attempt reads only its own diagnostics and each
+    one is in the note once. A log without such a line (nextest.sh writes a log per attempt) is all its own."""
+    lines = text.splitlines(keepends=True)
+    want = {os.path.normpath(p) for p in reports if p}
+    starts = [i for i, ln in enumerate(lines)
+              if ln.startswith(ATTEMPT_LINE) and os.path.normpath(ln[len(ATTEMPT_LINE):].strip()) in want]
+    if not starts:
+        return text
+    end = next((j for j in range(starts[-1] + 1, len(lines)) if lines[j].startswith(ATTEMPT_LINE)), len(lines))
+    return "".join(lines[starts[-1] + 1:end])
 
 
 def nextest_unmatched(text):
@@ -957,7 +973,7 @@ def nextest_ran_nothing(res, log, exit_code=None, attempt=0, reports=(), base=No
     given = res["exit"] if exit_code is None else exit_code
     attempt = int(attempt)
     try:
-        text = open(log, encoding="utf-8", errors="replace").read() if log else ""
+        text = attempt_part(open(log, encoding="utf-8", errors="replace").read(), reports) if log else ""
         unread_log = ""
     except OSError as e:
         text, unread_log = "", f"its log cannot be read: {e}"
@@ -3146,6 +3162,34 @@ def selftest():
         check(f"nextest ran nothing: a retry that exited {retry_exit} after a run that failed",
               (said, x["failures"], x["passed"], [n for n, _ in x["tests"]], x["note"].startswith("retry 1: nextest exit 94 "),
                "`omp-shell`, `omp-builtins`" in x["note"]), want)
+    # gvisor-run.sh writes the run and each retry to one log, each after its line `sami-checks attempt: REPORT`,
+    # and reads the run after its retries. Each attempt's entry names only the diagnostics its own passes wrote:
+    # one written by every attempt is in each entry once, and one written by retry 1 alone is only in its entry.
+    glog = os.path.join(d, "gv-shared.log")
+    gj = [os.path.join(d, f"gv-shared{s}.xml") for s in ("", ".retry1", ".retry2")]
+    for p in gj:
+        with open(p, "w") as f:
+            f.write('<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="a_test" time="1">'
+                    '<failure message="boom"/></testcase></testsuite></testsuites>')
+    shared = "`package(pi-builtins) & (test(folded_case))` matched no test"
+    alone = "`package(pi-builtins) - (test(folded_case))` matched no test"
+    with open(glog, "w") as f:
+        for i, p in enumerate(gj):
+            f.write(f"sami-checks attempt: {p}\n{NEXTEST_FILTERSET}package(pi-builtins) - (test(folded_case))\n"
+                    + ("     Summary [ 0.0s] 0 tests run\nerror: no tests to run\n" if i == 1 else
+                       "     Summary [ 1.0s] 1 test run: 0 passed, 1 failed\n")
+                    + f"{NEXTEST_FILTERSET}package(pi-builtins) & (test(folded_case))\n     Summary [ 0.0s] 0 tests run\n"
+                    "error: no tests to run\n(hint: use `--no-tests` to customize)\n")
+    gr = os.path.join(d, "gv-shared.json")
+    json.dump(nextest_unit(gj[0], "4", 1, "gv-builtins-runner", "pi-builtins", "runner", then=False), open(gr, "w"))
+    for attempt in (1, 2, 0):
+        sc_main("ran-nothing", gr, attempt, 4, glog, gj[attempt])
+    x = json.load(open(gr))
+    entries = x.get("ran_nothing", [])
+    check("nextest ran nothing: attempts that share one log each name only their own diagnostics, each once",
+          ([a for a, _ in entries], [s.count(shared) for _, s in entries], [s.count(alone) for _, s in entries],
+           x.get("note", "").count(alone), x["status"]),
+          ([0, 1, 2], [1, 1, 1], [0, 1, 0], 1, "UNKNOWN"))
     # An archive of a tree whose crates have other names: the set rows expect no unit, so each names why.
     bd = os.path.join(d, "build-omp")
     os.makedirs(bd, exist_ok=True)

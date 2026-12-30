@@ -176,6 +176,8 @@ echo "FOLD $who: names fold in $fold under gVisor: $folds (SC_FOLDED: ${SC_FOLDE
 unit() {
 	local out=$1 rc rc1 rc2 c
 	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
+	# Every attempt writes to one log: sc.py ran-nothing reads only this attempt's part (attempt_part).
+	echo "sami-checks attempt: $out" >> "$log"
 	if [ "$folds" = no ]; then
 		pass "$tmp" 'package(pi-builtins)' "$out"
 		return
