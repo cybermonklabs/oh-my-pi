@@ -40,6 +40,7 @@ import {
 	cfgHindsightRetainOverlapTurns,
 	cfgHindsightRetainTimeoutMs,
 	cfgHindsightScoping,
+	cfgOperatorHindsightRetainMetadata,
 } from "./settings";
 
 export type HindsightScoping = "global" | "per-project" | "per-project-tagged";
@@ -66,7 +67,7 @@ export interface HindsightConfig {
 	conversationTags: string[];
 	// The append-mode and reference fields are optional so that a config built field by field
 	// (an embedder, a test) need not name them; `loadHindsightConfig` always sets them.
-	/** Append mode: metadata key to source (`env:<NAME>`, `repository` or `commit`). */
+	/** Append mode: metadata key to source (`env:<NAME>` only from operator layers, `repository` or `commit`). */
 	retainMetadata?: Readonly<Record<string, string>>;
 	/** Append mode: metadata keys whose values are also sent as entities. */
 	retainEntityKeys?: string[];
@@ -134,7 +135,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		retainOverlapTurns: cfgHindsightRetainOverlapTurns.get(settings),
 		retainContext: cfgHindsightRetainContext.get(settings),
 		conversationTags,
-		retainMetadata: stringValues(cfgHindsightRetainMetadata.get(settings)),
+		retainMetadata: retainMetadataSources(settings),
 		retainEntityKeys: strings(cfgHindsightRetainEntityKeys.get(settings)),
 		retainExcludePatterns: strings(cfgHindsightRetainExcludePatterns.get(settings)),
 
@@ -174,6 +175,22 @@ function stringValues(record: Readonly<Record<string, unknown>>): Readonly<Recor
 		if (typeof value === "string") out[key] = value;
 	}
 	return out;
+}
+
+/**
+ * `hindsight.retainMetadata` from every layer, except that an `env:<NAME>` source counts only as
+ * the operator set it: a project layer's `env:` source for a key gives way to the operator's
+ * source for that key, or to none.
+ */
+function retainMetadataSources(settings: Settings): Readonly<Record<string, string>> {
+	const operator = stringValues(cfgOperatorHindsightRetainMetadata.get(settings));
+	const sources: Record<string, string> = {};
+	for (const [key, source] of Object.entries(stringValues(cfgHindsightRetainMetadata.get(settings)))) {
+		const operatorSource = Object.hasOwn(operator, key) ? operator[key] : undefined;
+		const chosen = source.startsWith("env:") && source !== operatorSource ? operatorSource : source;
+		if (chosen !== undefined) sources[key] = chosen;
+	}
+	return sources;
 }
 
 /** Whether the caller has enough config to talk to a Hindsight server. */

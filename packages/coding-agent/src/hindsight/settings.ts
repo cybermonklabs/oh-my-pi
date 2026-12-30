@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { register } from "../config/registry";
+import { operatorValue, register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
 const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
@@ -202,13 +202,21 @@ export const cfgHindsightConversationTags = register({
 
 /**
  * Append mode: metadata key to source, where a source is `env:<NAME>`, `repository` (the
- * `origin` remote's `owner/name`) or `commit` (the working directory's head commit).
+ * `origin` remote's `owner/name`) or `commit` (the working directory's head commit). An `env:`
+ * source counts only as the operator set it ({@link cfgOperatorHindsightRetainMetadata}).
  */
 export const cfgHindsightRetainMetadata = register({
 	id: "hindsight.retainMetadata",
 	type: "record",
 	default: EMPTY_STRING_RECORD,
 });
+
+/**
+ * `hindsight.retainMetadata` from operator layers only. An environment variable can hold a
+ * secret, and the agent can write a repository's settings files, so a project layer never
+ * chooses one to send.
+ */
+export const cfgOperatorHindsightRetainMetadata = operatorValue(cfgHindsightRetainMetadata);
 
 /** Append mode: metadata keys whose values are also sent as entities (`{ text: value, type: key }`). */
 export const cfgHindsightRetainEntityKeys = register({

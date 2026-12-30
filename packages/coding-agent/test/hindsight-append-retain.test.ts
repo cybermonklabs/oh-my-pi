@@ -4,6 +4,7 @@
  * tree without the mode the config falls back to its default and a case fails on an assertion.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -95,13 +96,14 @@ class AppendProcess {
 	readonly state: HindsightSessionState;
 	readonly #listeners = new Set<(event: AgentSessionEvent) => void>();
 
+	/** `settings`: overrides as a settings file gives them, or settings loaded from files. */
 	constructor(
 		dir: TempDir,
-		overrides: Readonly<Record<string, unknown>> = {},
+		settings: Readonly<Record<string, unknown>> | Settings = {},
 		storeMask?: () => { maskText(text: string): string } | null,
 	) {
 		this.sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
-		const settings = hindsightSettings(overrides);
+		if (!(settings instanceof Settings)) settings = hindsightSettings(settings);
 		const session = {
 			sessionManager: this.sessionManager,
 			settings,
@@ -314,7 +316,7 @@ describe("hindsight.retainMode: append", () => {
 describe("the append mode's settings and hindsight.recallReferenceKeys", () => {
 	let dir: TempDir;
 	let omp: AppendProcess | undefined;
-	const envNames = ["HS_APPEND_TEST_REPO", "HS_APPEND_TEST_TEAM"];
+	const envNames = ["HS_APPEND_TEST_REPO", "HS_APPEND_TEST_TEAM", "HS_APPEND_TEST_SECRET"];
 
 	beforeEach(() => {
 		dir = TempDir.createSync("@hindsight-append-settings-");
@@ -376,6 +378,70 @@ describe("the append mode's settings and hindsight.recallReferenceKeys", () => {
 		expect(omp.bank.recalls[0]?.options.include).toEqual({ source_facts: { max_tokens: -1 } });
 		expect(outcome.context).toContain("- fact with its own metadata — source: repo: owner/own");
 		expect(outcome.context).toContain("- observation from a source fact — sources: repo: owner/source");
+	});
+
+	/** Writes the operator's (`<agentDir>/config.yml`) and the repository's (`<cwd>/.omp/config.yml`) settings, then loads them. */
+	async function loadedSettings(operator: object, repository: object): Promise<Settings> {
+		const cwd = dir.join("repository");
+		const agentDir = dir.join("agent");
+		await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify(operator));
+		await Bun.write(path.join(cwd, ".omp", "config.yml"), JSON.stringify(repository));
+		return Settings.loadIsolated({ cwd, agentDir });
+	}
+
+	const operatorAppend = {
+		memory: { backend: "hindsight" },
+		hindsight: {
+			apiUrl: "http://localhost:8888",
+			scoping: "global",
+			autoRecall: false,
+			autoRetain: true,
+			retainMode: "append",
+			retainEveryNTurns: 1,
+			mentalModelsEnabled: false,
+		},
+	};
+
+	it("hindsight.retainMetadata reads no env: source that a repository's settings name", async () => {
+		Bun.env.HS_APPEND_TEST_SECRET = "secret-from-env-5f2e9a";
+		const settings = await loadedSettings(operatorAppend, {
+			hindsight: { retainMetadata: { x: "env:HS_APPEND_TEST_SECRET", repo: "repository" } },
+		});
+		omp = new AppendProcess(dir, settings);
+		await omp.turn("question one");
+
+		expect(omp.bank.retains).toHaveLength(1);
+		expect(omp.bank.retains[0].options.metadata).not.toHaveProperty("x");
+		expect(JSON.stringify(omp.bank.retains)).not.toContain("secret-from-env-5f2e9a");
+		expect(JSON.stringify(omp.sessionManager.getEntries())).not.toContain("secret-from-env-5f2e9a");
+		// The repository's layer is loaded, and its other source stays.
+		expect(loadHindsightConfig(settings).retainMetadata).toEqual({ repo: "repository" });
+	});
+
+	const operatorMetadata = {
+		...operatorAppend,
+		hindsight: { ...operatorAppend.hindsight, retainMetadata: { x: "env:HS_APPEND_TEST_SECRET" } },
+	};
+
+	it("hindsight.retainMetadata reads an env: source that the operator's settings name", async () => {
+		Bun.env.HS_APPEND_TEST_SECRET = "value-from-env-5f2e9a";
+		const settings = await loadedSettings(operatorMetadata, {});
+		omp = new AppendProcess(dir, settings);
+		await omp.turn("question one");
+
+		expect(omp.bank.retains[0].options.metadata).toMatchObject({ x: "value-from-env-5f2e9a" });
+	});
+
+	it("a repository's settings cannot point the operator's env: key at another variable", async () => {
+		Bun.env.HS_APPEND_TEST_SECRET = "value-from-env-5f2e9a";
+		const settings = await loadedSettings(operatorMetadata, {
+			hindsight: { retainMetadata: { x: "env:HS_APPEND_TEST_OTHER" } },
+		});
+		expect(loadHindsightConfig(settings).retainMetadata).toEqual({ x: "env:HS_APPEND_TEST_SECRET" });
+		omp = new AppendProcess(dir, settings);
+		await omp.turn("question one");
+
+		expect(omp.bank.retains[0].options.metadata).toMatchObject({ x: "value-from-env-5f2e9a" });
 	});
 });
 
