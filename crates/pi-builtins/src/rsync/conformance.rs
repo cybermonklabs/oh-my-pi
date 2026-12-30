@@ -71,6 +71,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// One rustfmt run held upstream's `use self::daemon::Daemon;`,
+// `use self::normalize::normalize;`, `use self::snapshot::Snapshot;` and the
+// two `use crate::` lines the fork changed, so the run is the fork's. Only all
+// of it formatted ends it, which merges upstream's three lines as rustfmt does.
 use self::{daemon::Daemon, normalize::normalize, snapshot::Snapshot};
 use crate::{
 	host::run_util_env,
