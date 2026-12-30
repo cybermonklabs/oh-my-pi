@@ -6158,6 +6158,16 @@ def selftest_body(d):
               {f"{n}, exit {code}": run_loop(block, rel, code) for n, rel, block in loops for code in (139, 0)},
               dict({f"{n}, exit 139": (["unread", "unread"], "UNKNOWN") for n, _, _ in loops},
                    **{f"{n}, exit 0": (["pass"], "FAIL") for n, _, _ in loops}))
+        # Each gvisor-run.sh retry loop, as cut above, makes the retry its own directory of absence
+        # records (new_absent) and passes it to `sc.py retried` (--absent "$absent"). The stubs above do
+        # not read it, and a gVisor retry read with no directory is a failure (its records are not
+        # named), never its pass.
+        check("row retries: each gvisor-run.sh retry loop passes the retry's own absence records to sc.py retried",
+              {n: ([ln.split()[0] for ln in block.splitlines() if ln.strip().startswith("new_absent ")],
+                   [ln.rstrip().endswith(' --absent "$absent")') for ln in block.splitlines() if '"$tool/sc.py" retried ' in ln])
+               for n, _, block in loops if n.startswith("gvisor-run.sh:")},
+              {"gvisor-run.sh:guest/fixture.json": (["new_absent"], [True]),
+               "gvisor-run.sh:guest/gv-builtins.json": (["new_absent"], [True])})
 
         # The clippy row's step (clippy.sh) judges each crate against the tested commit's
         # clippy-baseline.txt. A baseline that is not there, or one reached through a link, leaves the
@@ -7343,6 +7353,21 @@ def selftest_body(d):
     check("a retry's own absence records decide its outcome", retry_got,
           {"records hold the test": ("skip", False), "records cannot be read": ("fail", True),
            "no record (the control)": ("pass", False)})
+    # A retry that is `unread` (here its exit, 139, says the binary did not finish) stays `unread` when
+    # its absence records cannot be read: that rule makes a readable retry a failure, and does not
+    # turn an unread one into one. The unit reads UNKNOWN by the retry's own reason. The control: the
+    # same records with the retry that exited 0 read `fail`, with the reason.
+    unread_got = {}
+    for label, unread_exit in (("exit 139", 139), ("exit 0 (the control)", 0)):
+        rpath = os.path.join(rt, f"unread-{unread_exit}.json")
+        json.dump(result("gv-set-root", "pi-shell::x", "root", "FAIL", 101, 1, failed=1,
+                         tests=[("ro", 1.0)], failures=["ro"]), open(rpath, "w"))
+        out = record_retry(rpath, "ro", rlog, "the binary again, as root", unread_exit, "libtest",
+                           absent_dir=os.path.join(rt, "missing"))
+        unread_res = json.load(open(rpath))
+        unread_got[label] = (out, bool(unread_res["retries"]["ro"][-1].get("absent_unread")), unread_res["status"])
+    check("an unread retry stays unread when its absence records cannot be read", unread_got,
+          {"exit 139": ("unread", False, "UNKNOWN"), "exit 0 (the control)": ("fail", True, "FAIL")})
     # A gVisor unit whose log cannot be read has no readable absence records either, so it says so
     # (absent_unread) and lends nothing; a host row's unread log does not (the control).
     no_log = os.path.join(rt, "no-such.log")
@@ -7404,10 +7429,12 @@ def selftest_body(d):
                                                       "the binary again, as root", 0, "libtest", **kw)
     check("the libtest, gv-control, nextest and retried command lines pass --absent on", arms_got, arms_want)
     check("  the control: the flag decides it (no record PASS and pass, records skip, no flag UNKNOWN and fail)",
-          {k: (v[0] if isinstance(v, tuple) else v) for k, v in arms_want.items() if k.startswith(("libtest", "retried"))},
+          {k: (v[0] if isinstance(v, tuple) else v) for k, v in arms_want.items()
+           if k.startswith(("libtest", "nextest", "retried"))},
           {"libtest, no record": "PASS", "retried, no record": "pass", "libtest, records hold the test": "UNKNOWN",
            "retried, records hold the test": "skip", "libtest, no --absent (the control)": "UNKNOWN",
-           "retried, no --absent (the control)": "fail"})
+           "retried, no --absent (the control)": "fail", "nextest, no record": "PASS",
+           "nextest, records hold the test": "UNKNOWN", "nextest, no --absent (the control)": "UNKNOWN"})
     shutil.rmtree(rt, ignore_errors=True)
     # A unit two jobs reported is rejected, and neither of its records lends a pass: with a
     # uid 1000 pass beside a uid 1000 self-skip of the same test, the pass used to cover root's
