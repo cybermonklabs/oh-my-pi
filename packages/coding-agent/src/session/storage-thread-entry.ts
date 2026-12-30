@@ -18,8 +18,9 @@
 import "../thread/worker-log-install";
 import { sessionOpenFailure } from "./session-open-failure";
 import { describeThreadError } from "./storage-thread-errors";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { parentPort } from "node:worker_threads";
-import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { SQL } from "bun";
 import { type RpcFrame, RpcLink, rpcSync } from "../thread/rpc";
@@ -31,6 +32,14 @@ import {
 	SessionWriteConflictError,
 	type TranscriptDirectorySnapshot,
 } from "./session-storage";
+import {
+	annotateSessionStoreWaits,
+	inSessionStorePhase,
+	type SessionStoreWaitAnnotation,
+	type SessionStoreWaitPending,
+	type SessionStoreWaitStep,
+	timeSessionStoreWait,
+} from "./session-store-wait";
 import { sessionScanFailures } from "./indexed-session-storage";
 import {
 	carryRefusalPath,
@@ -47,6 +56,7 @@ import {
 	type StorageCapabilities,
 	type StorageClientApi,
 	type StorageClientClosed,
+	type StorageExitOutcome,
 	type StorageGuardWord,
 	type StorageIteratorProtocol,
 	type StorageScanSkip,
@@ -55,6 +65,7 @@ import {
 	type StorageSnapshotProtocol,
 	type StorageThreadInit,
 	type StorageThreadReady,
+	type StorageWaitPhase,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
 import { SqlSessionStorage } from "./sql-session-storage";
@@ -113,6 +124,8 @@ interface Peer {
 	closed: boolean;
 	/** Its takeover, once the close began: it writes the spooled entries, then gives the claims and holds back. */
 	takeover: Promise<void> | undefined;
+	/** The calls it sent in a wait of its own that this thread still serves, by key ({@link ClientWait}). */
+	readonly waits: Map<number, ClientWait>;
 }
 
 let death: Int32Array | undefined;
@@ -160,88 +173,177 @@ process.on("unhandledRejection", reason => {
 /** A copy of `data`'s bytes alone: a view would clone its whole backing buffer across the port. */
 const toBytes = (data: Uint8Array): Uint8Array => new Uint8Array(data);
 
-/**
- * How long a drain on this thread waits for the store before it says what it waits for, and how often it says it
- * again ({@link drainSaying}). On 2026-12-29 the flushes of thirteen sessions waited about 96 minutes behind one
- * store-wide wait, and no line of the log named a path, a duration or a session. Five seconds is short enough that
- * an operator sees the wait while the sessions are still in it, and long enough that a busy store says nothing.
- */
-export const DRAIN_WAIT_SAYS_AFTER_MS = 5_000;
-let drainWaitSaysAfterMs = DRAIN_WAIT_SAYS_AFTER_MS;
-
-/** Say a waiting drain after `ms` instead; `undefined` restores {@link DRAIN_WAIT_SAYS_AFTER_MS}. For tests. */
-export function setDrainWaitSaysAfterMs(ms: number | undefined): void {
-	drainWaitSaysAfterMs = ms ?? DRAIN_WAIT_SAYS_AFTER_MS;
-}
-
 /** What a drain waits for: one path's writes, the whole store's (`undefined`), or a session scan's sessions. */
 type DrainTarget = string | undefined | { readonly sessions: readonly string[] };
 
-/** The drains this thread runs now: each says the others while it waits. */
-const drainsInFlight = new Set<{ client: string; target: DrainTarget; started: number }>();
-
-/** How a line names `target`. */
+/** How a wait line names `target`. */
 function drainWait(target: DrainTarget): string {
 	if (target === undefined) return "the drain of the whole store";
 	if (typeof target === "string") return `the drain of ${target}`;
 	return `the session scan of ${target.sessions.join(", ")}`;
 }
 
-/** The path of `target` as the others of a line name it: the path, "the whole store", or the scan. */
-function drainPath(target: DrainTarget): string {
-	if (typeof target === "string") return target;
-	return target === undefined ? "the whole store" : drainWait(target);
+/** Run `run` outside every wait: the context this module was loaded in, which holds none. */
+const outsideWaits: <R>(run: () => R) => R = AsyncLocalStorage.snapshot();
+
+/** What `step` reads pending now; `undefined` when it cannot say (never 0 for unknown). */
+function readPending(step: SessionStoreWaitStep): SessionStoreWaitPending | undefined {
+	try {
+		const pending = step.pending?.();
+		return pending && { count: pending.count, sample: [...pending.sample] };
+	} catch {
+		return undefined;
+	}
+}
+
+/** A phase as it crosses to the client ({@link StorageWaitPhase}). */
+function crossing(step: SessionStoreWaitStep): StorageWaitPhase {
+	const reads = step.pending !== undefined;
+	return {
+		wait: step.wait,
+		session: step.session,
+		path: step.path,
+		reads,
+		pending: reads ? readPending(step) : undefined,
+	};
+}
+
+/** One open phase of a {@link ClientWait}; `here` ends it on this thread's own wait, once it moved there. */
+interface ClientPhase {
+	readonly step: SessionStoreWaitStep;
+	here?: () => void;
 }
 
 /**
- * Run a drain of `target` for `client`, and while it runs say, from {@link drainWaitSaysAfterMs} on and again at
- * each such interval, what it waits for: the path (or the sessions of a scan), how long it has waited, and the
- * other drains still running on this thread. A drain of one path waits for that path's writes alone
- * (`IndexedSessionStorage.drain`), so a drain that says it waits names the path whose write holds it.
- *
- * One sayer per wait: a store that says the waits of this operation itself (`saysOwnWaits`; a store may, for its
- * drain and for the SQL claim release after it) is left to say them, and a line here beside it said the same wait
- * twice. Either way the wait is said on this thread, so a client tells its callers it
- * needs no line of theirs (`RemoteSessionStorage.saysOwnWaits`).
+ * A wait of a client, which the client times from before it sent the call this thread serves in it (the `wait` of
+ * `op`, of a writer's `flush`, of `drainAndRelease`). Each phase this thread runs for the call goes to the client by
+ * the call's key (`waitPhase`, `waitPhaseEnd`), with what it reads pending, and none starts a timer here: one line
+ * per interval, the client's. The client's wait ends when the call settles, and it waits for nothing after that.
+ * So the work of the call that no client wait covers is this thread's alone, and gets a wait of this thread's own,
+ * with a timer ({@link #takeOver}), that the phases still open move to:
+ * - when the client goes before the call settled ({@link adopt});
+ * - when the call settles while phases it started still run ({@link settle}): a store wait the call began that
+ *   outlives it, such as a store-timed drain past the bound of main's exit.
+ * That wait ends once the call settled and its last phase ended. So no wait is left without a timer, and no timer
+ * outlives the work it says.
  */
-function drainSaying(client: string, target: DrainTarget, run: () => unknown): unknown {
-	if (store?.saysOwnWaits?.[typeof target === "object" ? "drainSessions" : "drain"]) return run();
-	const drain = { client, target, started: Date.now() };
-	drainsInFlight.add(drain);
-	const timer = setInterval(() => {
-		const now = Date.now();
-		const others = [...drainsInFlight].filter(other => other !== drain);
-		logger.warn("Session storage thread: a drain is still waiting for the session store", {
-			wait: drainWait(target),
-			client,
-			path: typeof target === "string" ? target : undefined,
-			sessions: typeof target === "object" ? target.sessions : undefined,
-			waitedMs: now - drain.started,
-			otherDrains: others.length,
-			others: others.slice(0, 5).map(other => ({
-				client: other.client,
-				path: drainPath(other.target),
-				waitedMs: now - other.started,
-			})),
+class ClientWait implements SessionStoreWaitAnnotation {
+	readonly #peer: Peer;
+	readonly #key: number;
+	readonly #what: SessionStoreWaitStep;
+	readonly #phases = new Map<number, ClientPhase>();
+	/** Resolved once the call settled and no phase is open: this thread's own wait of the call, if any, ends then. */
+	readonly #done = Promise.withResolvers<void>();
+	#next = 1;
+	#settled = false;
+	/** Set once this thread owns the rest of the call: phases go to this thread's own wait of it. */
+	#own: (<R>(run: () => R) => R) | undefined;
+
+	constructor(peer: Peer, key: number, what: SessionStoreWaitStep) {
+		this.#peer = peer;
+		this.#key = key;
+		this.#what = what;
+	}
+
+	enter(step: SessionStoreWaitStep): () => void {
+		const phase = this.#next++;
+		const record: ClientPhase = { step };
+		this.#phases.set(phase, record);
+		if (this.#own) record.here = this.#phaseHere(step);
+		else this.#send(() => this.#peer.link.notify("waitPhase", this.#key, phase, crossing(step)));
+		let ended = false;
+		return () => {
+			if (ended) return;
+			ended = true;
+			this.#phases.delete(phase);
+			if (record.here) record.here();
+			else this.#send(() => this.#peer.link.notify("waitPhaseEnd", this.#key, phase));
+			this.#endIfDone();
+		};
+	}
+
+	/** The client said a line: send what each open phase reads pending now, for its next one. */
+	refresh(): void {
+		if (this.#own) return;
+		for (const [phase, { step }] of this.#phases) {
+			if (!step.pending) continue;
+			this.#send(() => this.#peer.link.notify("waitPhasePending", this.#key, phase, readPending(step)));
+		}
+	}
+
+	/**
+	 * The call settled, and the client's wait of it ended with it. A phase still open is work the call started that
+	 * runs on: this thread owns it, and times it until the last such phase ends.
+	 */
+	settle(): void {
+		this.#settled = true;
+		if (this.#phases.size > 0) this.#takeOver(`${this.#what.wait}: work still running after its call settled`);
+		this.#endIfDone();
+	}
+
+	/** The client went before the call settled: this thread owns the rest of the call, and times it. */
+	adopt(): void {
+		this.#takeOver(`${this.#what.wait}, for client ${this.#peer.client}, which closed`);
+	}
+
+	/** Start this thread's own wait of the call, as `wait`, and move the open phases to it; once only. */
+	#takeOver(wait: string): void {
+		if (this.#own) return;
+		const what = { ...this.#what, wait };
+		outsideWaits(() => {
+			void timeSessionStoreWait(what, () => {
+				// The wait's own context: a phase entered in it later is a phase of this wait.
+				this.#own = AsyncLocalStorage.snapshot();
+				for (const record of this.#phases.values()) record.here ??= this.#phaseHere(record.step);
+				return this.#done.promise;
+			});
 		});
-	}, drainWaitSaysAfterMs);
-	timer.unref?.();
-	const end = (): void => {
-		clearInterval(timer);
-		drainsInFlight.delete(drain);
-	};
-	let result: unknown;
-	try {
-		result = run();
-	} catch (err) {
-		end();
-		throw err;
 	}
-	if (!(result instanceof Promise)) {
-		end();
-		return result;
+
+	/** This thread's own wait of the call, if it has one, ends once the call settled and its last phase ended. */
+	#endIfDone(): void {
+		if (this.#settled && this.#phases.size === 0) this.#done.resolve();
 	}
-	return result.finally(end);
+
+	/** `step` as a phase of this thread's own wait of the call; the returned function ends it. */
+	#phaseHere(step: SessionStoreWaitStep): () => void {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#own?.(() => void timeSessionStoreWait(step, () => promise));
+		return resolve;
+	}
+
+	/** A phase that cannot reach the client costs its line there, and is said here; never the call. */
+	#send(note: () => void): void {
+		try {
+			note();
+		} catch (err) {
+			logger.warn("Session storage thread: a wait's phase did not reach its client", {
+				client: this.#peer.client,
+				err,
+			});
+		}
+	}
+}
+
+/**
+ * Serve `serve` for `peer`. A call the client sent in a wait of its own (`key`) is served for that wait: each wait
+ * inside it is a phase of the client's ({@link ClientWait}), and no timer starts here, since the client's runs from
+ * before it sent the call. A call sent in no wait is served as it is: its caller waits for nothing it timed, and a
+ * timer here would say a wait no caller is in.
+ */
+function servedInWait<T>(
+	peer: Peer,
+	key: number | undefined,
+	what: SessionStoreWaitStep,
+	serve: () => Promise<T> | T,
+): Promise<T> | T {
+	if (key === undefined) return serve();
+	const wait = new ClientWait(peer, key, what);
+	peer.waits.set(key, wait);
+	return annotateSessionStoreWaits(wait, serve).finally(() => {
+		wait.settle();
+		if (peer.waits.get(key) === wait) peer.waits.delete(key);
+	});
 }
 
 /** Run `method` of the store for `peer` with `args`, adapting the members whose values cannot cross as they are. */
@@ -321,9 +423,32 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 		case "deleteSessionWithArtifacts":
 		case "unlink": {
 			// Fix 5: the drop wins over every write of this path a client still has spooled: an adoption that
-			// wrote them after the drop would bring the session back.
-			notePathDropped(String(args[0]));
-			return fn.apply(s, args);
+			// wrote them after the drop would bring the session back. So an adoption of the path waits for the
+			// store's answer, and only a drop that leaves no session there forgets them (the store dropped it, or
+			// held none: ENOENT). One it refused leaves the session there, and its spooled entries, and the entries
+			// made on it later, as they were.
+			const answered = beginPathDrop(String(args[0]));
+			let result: unknown;
+			try {
+				result = fn.apply(s, args);
+			} catch (error) {
+				answered(isEnoent(error));
+				throw error;
+			}
+			if (!(result instanceof Promise)) {
+				answered(true);
+				return result;
+			}
+			return result.then(
+				value => {
+					answered(true);
+					return value;
+				},
+				(error: unknown) => {
+					answered(isEnoent(error));
+					throw error;
+				},
+			);
 		}
 		case "openWriter": {
 			const writer = fn.apply(s, args) as SessionStorageWriter;
@@ -365,14 +490,17 @@ function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
 				{ boundMs?: number; giveUp?: StorageGuardWord; skip?: StorageScanSkip } | undefined,
 			];
 			const word = options?.giveUp;
-			const scan = fn.call(s, () => files, {
-				boundMs: options?.boundMs,
-				giveUp: word ? () => Atomics.load(word.word, 0) === 1 : undefined,
-				skip: options?.skip ? scanSkip(options.skip) : undefined,
-			}) as Promise<readonly string[]>;
-			// The mark of a scan that finished is a symbol, which no copy of an error carries: it crosses as a field.
-			return drainSaying(peer.client, { sessions: files }, () =>
-				scan.catch((error: unknown) => {
+			// A phase of the wait the client timed this scan in, from before it sent it; this thread times nothing.
+			return inSessionStorePhase({ wait: drainWait({ sessions: files }) }, () =>
+				(
+					fn.call(s, () => files, {
+						boundMs: options?.boundMs,
+						giveUp: word ? () => Atomics.load(word.word, 0) === 1 : undefined,
+						skip: options?.skip ? scanSkip(options.skip) : undefined,
+					}) as Promise<readonly string[]>
+				).catch((error: unknown) => {
+					// The mark of a scan that finished is a symbol, which no copy of an error carries: it crosses
+					// as a field.
 					throw carryScanReported(error);
 				}),
 			);
@@ -388,7 +516,10 @@ const DROPPED_PATHS_KEPT = 256;
 /** Fix 5: paths a session was dropped from: every spooled write of one is forgotten, and a later one is refused. */
 const droppedPaths = new Set<string>();
 
-/** Record that `path`'s session was dropped, and forget what every client spooled for it. */
+/**
+ * Record that `path`'s session was dropped, and forget what every client spooled for it. Each entry a client had
+ * spooled there gets its outcome said, by id: no write of it will follow.
+ */
 function notePathDropped(path: string): void {
 	droppedPaths.delete(path);
 	droppedPaths.add(path);
@@ -396,7 +527,42 @@ function notePathDropped(path: string): void {
 		if (droppedPaths.size <= DROPPED_PATHS_KEPT) break;
 		droppedPaths.delete(oldest);
 	}
-	for (const peer of peers.values()) peer.spool.forget(path);
+	for (const peer of peers.values()) {
+		if (!peer.spool.has(path)) continue;
+		const entries = peer.spool.pendingIds(path);
+		peer.spool.forget(path);
+		if (entries.length === 0) continue;
+		logger.info(
+			"Session storage thread: a session was dropped; the entries its client spooled there are not written",
+			{ client: peer.client, path, entries, outcome: "dropped" },
+		);
+	}
+}
+
+/** Drops of a path the store has not answered yet, with how many: an adoption of the path waits for the answers. */
+const pathDrops = new Map<string, { pending: number; answered: PromiseWithResolvers<void> }>();
+
+/**
+ * A drop of `path` was sent to the store. The result takes the store's answer, once: `true` when no session is left
+ * there (then {@link notePathDropped}), `false` when the store refused (the session is still there: nothing changes).
+ */
+function beginPathDrop(path: string): (made: boolean) => void {
+	let drop = pathDrops.get(path);
+	if (!drop) {
+		drop = { pending: 0, answered: Promise.withResolvers<void>() };
+		pathDrops.set(path, drop);
+	}
+	drop.pending++;
+	const current = drop;
+	let answered = false;
+	return made => {
+		if (answered) return;
+		answered = true;
+		if (made) notePathDropped(path);
+		if (--current.pending > 0) return;
+		if (pathDrops.get(path) === current) pathDrops.delete(path);
+		current.answered.resolve();
+	};
 }
 
 /** A claim's release as the client receives it: synchronous for the client, idempotent, dropped from the peer's table. */
@@ -459,6 +625,59 @@ function sayExitDrainFailures(s: SessionStorage, error: unknown): void {
 	}
 }
 
+/** A write failure that a closed client's call took and that no answer carried to it ({@link noteUnreceivedFailure}). */
+interface UnreceivedFailure {
+	client: string;
+	method: string;
+	path: string | undefined;
+	error: string;
+}
+
+/** The write failures closed clients' calls took, which the exit says ({@link sayUnreceivedFailures}). */
+const unreceivedFailures: UnreceivedFailure[] = [];
+
+/**
+ * A call of `client`, which closed while the call ran, failed: its link is closed, so no answer carries the failure.
+ * Say it now. A write failure (any failure of a drain, or one the store names the refused path of) is one the store
+ * gave up its own record of when the call took it, so it is kept too, and the exit says it again and does not
+ * report the store drained.
+ */
+function noteUnreceivedFailure(
+	s: SessionStorage | undefined,
+	client: string,
+	method: string,
+	named: string | undefined,
+	error: unknown,
+): void {
+	const drained = method === "drain" ? named : undefined;
+	const failures = sessionScanFailures(error) ?? [{ path: s?.refusalPath?.(error, drained), error }];
+	for (const failure of failures) {
+		const write = method === "drain" || failure.path !== undefined;
+		const said: UnreceivedFailure = {
+			client,
+			method,
+			path: failure.path ?? named,
+			error: toError(failure.error).message,
+		};
+		if (write) unreceivedFailures.push(said);
+		logger.error("Session storage thread: a closed client's call failed, and no answer reached it", {
+			...said,
+			write,
+		});
+	}
+}
+
+/** At exit: say each write failure a closed client's call took ({@link noteUnreceivedFailure}); how many there were. */
+function sayUnreceivedFailures(): number {
+	for (const failure of unreceivedFailures) {
+		logger.warn("Session storage thread: the exit found a write failure a closed client's call took", {
+			...failure,
+			failures: unreceivedFailures.length,
+		});
+	}
+	return unreceivedFailures.length;
+}
+
 function addPeer(ends: StorageServerEnds): void {
 	let frames: ((frame: RpcFrame) => void) | undefined;
 	ends.framePort.on("message", (data: unknown) => frames?.(data as RpcFrame));
@@ -489,6 +708,7 @@ function addPeer(ends: StorageServerEnds): void {
 		writerPaths: new WeakMap(),
 		closed: false,
 		takeover: undefined,
+		waits: new Map(),
 	};
 	link.exportClass<SessionStorageWriter, StorageWriterProtocol>(
 		STORAGE_WRITER_KIND,
@@ -496,10 +716,14 @@ function addPeer(ends: StorageServerEnds): void {
 		{
 			appendSync: (w, line, spend) => w.appendSync?.(line, spend as never),
 			append: (w, line, spend) => w.append(line, spend as never),
-			flush: w => {
-				const flushed = w.flush();
-				// A confirmed flush past the spool's size bound reads the path back and drops what it shows.
+			flush: (w, wait) => {
 				const path = peer.writerPaths.get(w);
+				const what = { wait: `the writer flush of ${path ?? "a session"}`, path };
+				// Served for the wait the client timed this flush in, if any: a phase of it, with no timer here.
+				const flushed = Promise.resolve(
+					servedInWait(peer, wait, what, () => inSessionStorePhase(what, () => w.flush())),
+				);
+				// A confirmed flush past the spool's size bound reads the path back and drops what it shows.
 				const s = store;
 				if (path !== undefined && s && peer.spool.has(path)) {
 					void flushed.then(() => peer.spool.prune(s, path)).catch(() => {});
@@ -567,69 +791,110 @@ function addPeer(ends: StorageServerEnds): void {
 			},
 		},
 	);
-	link.handle("op", (method, args) => {
+	link.handle("op", (method, args, wait) => {
 		const serve = (): unknown => {
 			// A same-path call (a revive of the session) waits for the adoption of a dead client's spooled entries there.
 			if (adoptions.size > 0 && STORAGE_ASYNC_METHODS.has(method)) {
 				for (const arg of args) {
-					const adoption = typeof arg === "string" ? adoptions.get(arg) : undefined;
-					if (adoption) return adoption.then(() => dispatch(peer, method, args));
+					if (typeof arg !== "string") continue;
+					const adoption = adoptions.get(arg);
+					if (!adoption) continue;
+					const what = { wait: `the adoption of a closed client's spooled entries on ${arg}`, path: arg };
+					return inSessionStorePhase(what, () => adoption).then(() => dispatch(peer, method, args));
 				}
 			}
 			return dispatch(peer, method, args);
 		};
 		const drained = method === "drain" && typeof args[0] === "string" ? args[0] : undefined;
-		const run = (): unknown => (method === "drain" ? drainSaying(peer.client, drained, serve) : serve());
+		const path = args.find((arg): arg is string => typeof arg === "string");
+		// A drain is a phase of the wait the client timed it in, from before it sent it; this thread times nothing.
+		const what =
+			method === "drain"
+				? { wait: drainWait(drained), path }
+				: { wait: `the ${method}${path === undefined ? "" : ` of ${path}`}`, path };
+		const run = (): unknown =>
+			servedInWait(peer, wait, what, method === "drain" ? () => inSessionStorePhase(what, serve) : serve);
 		// The store keys its `refusalPath` answer by the error object, which never reaches the client: the answer
 		// goes with the error ({@link carryRefusalPath}), asked for the path of a drain call.
 		const s = store;
-		if (!s?.refusalPath) return run();
+		const answer = (error: unknown): unknown => (s?.refusalPath ? carryRefusalPath(s, error, drained) : error);
 		let result: unknown;
 		try {
 			result = run();
 		} catch (error) {
-			throw carryRefusalPath(s, error, drained);
+			throw answer(error);
 		}
-		return result instanceof Promise
-			? result.catch((error: unknown) => {
-					throw carryRefusalPath(s, error, drained);
-				})
-			: result;
+		if (!(result instanceof Promise)) return result;
+		return result.catch((error: unknown) => {
+			// The client closed while this ran: its link is closed, so no answer carries this failure to it.
+			if (peer.closed) noteUnreceivedFailure(s, peer.client, method, drained ?? path, error);
+			throw answer(error);
+		});
 	});
+	link.onNotify("waitRefresh", key => peer.waits.get(key)?.refresh());
 	link.handle("spoolAccept", (path, entries, prefix, materialize) => {
-		// Fix 5: an entry a manager made while its session was being dropped belongs to no stored session.
-		if (droppedPaths.has(path)) return;
+		const ids = entries.map(entry => entry.id);
+		// Fix 5: an entry a manager made on a session the store dropped belongs to no stored session: it is not
+		// spooled, so no takeover writes it. Each such entry is said by id, in this line and in the receipt. The
+		// manager does not read the receipt (`SessionManager.#spoolEntry`): this line is where the refusal is said.
+		// Only a drop the store made counts (`beginPathDrop`), and only the last DROPPED_PATHS_KEPT paths: an entry
+		// made while a drop is still in flight is spooled, and said by id if the store then drops the session.
+		if (droppedPaths.has(path)) {
+			logger.info("Session storage thread: entries made on a dropped session were not spooled", {
+				client: peer.client,
+				path,
+				entries: ids,
+			});
+			return { path, accepted: [], canceled: ids, reason: "dropped" as const };
+		}
 		peer.spool.accept(path, entries, prefix, materialize);
+		return { path, accepted: ids, canceled: [] };
 	});
 	link.handle("admissionPending", () => {
 		const pending = store?.waitForAppendAdmission?.();
 		pending?.catch(() => {});
 		return pending !== undefined;
 	});
-	link.handle("drainAndRelease", async boundMs => {
+	link.handle("drainAndRelease", (boundMs, wait) => {
 		const s = store;
 		if (!s) return { drained: true, released: true, spool: { ...adoptionOutcomes, heldPaths: [] } };
-		// R-exit: every other client is gone or going (the pool ended its workers): close each here, in this order,
-		// so its spooled entries are adopted before the drain, whatever order main's messages arrive in.
-		for (const other of [...peers.keys()]) if (other !== peer.client) void closePeer(other);
-		adoptionDeadline = performance.now() + boundMs;
-		const wake = setTimeout(() => wakeAdoptions.resolve(), boundMs);
-		const adopted = await within(Promise.all(takeovers), boundMs);
-		clearTimeout(wake);
-		wakeAdoptions.resolve();
-		const drained = await within(
-			(drainSaying(peer.client, undefined, () => s.drain()) as Promise<void>).catch((error: unknown) => {
-				sayExitDrainFailures(s, error);
-				throw error;
-			}),
-			boundMs,
-		);
-		const released = s.releaseHeldClaims ? await within(s.releaseHeldClaims(), boundMs) : true;
-		// Read now, with the outcomes: a path still adopting when the takeovers were waited for may have been
-		// written during the drain, and counting the snapshot before it would report it both held and confirmed.
-		const heldPaths = [...adoptions.keys()];
-		const spool = { ...adoptionOutcomes, held: adoptionOutcomes.held + heldPaths.length, heldPaths };
-		return { drained: drained && adopted, released, spool };
+		// Each step is a phase of the wait main timed this call in, from before it sent it, and each ends at its bound.
+		const exit = async (): Promise<StorageExitOutcome> => {
+			// R-exit: every other client is gone or going (the pool ended its workers): close each here, in this
+			// order, so its spooled entries are adopted before the drain, whatever order main's messages arrive in.
+			for (const other of [...peers.keys()]) if (other !== peer.client) void closePeer(other);
+			adoptionDeadline = performance.now() + boundMs;
+			const wake = setTimeout(() => wakeAdoptions.resolve(), boundMs);
+			const adopted = await inSessionStorePhase({ wait: "the adoption of closed clients' spooled entries" }, () =>
+				within(Promise.all(takeovers), boundMs),
+			);
+			clearTimeout(wake);
+			wakeAdoptions.resolve();
+			const drained = await inSessionStorePhase({ wait: "the drain of the whole store at exit" }, () =>
+				within(
+					s.drain().catch((error: unknown) => {
+						sayExitDrainFailures(s, error);
+						throw error;
+					}),
+					boundMs,
+				),
+			);
+			// A write failure a closed client's call took reached nobody but this thread's log: the exit says each
+			// again, and the store is not reported drained while one stands.
+			const unreceived = sayUnreceivedFailures();
+			const releaseHeld = s.releaseHeldClaims?.bind(s);
+			const released = releaseHeld
+				? await inSessionStorePhase({ wait: "the release of the store's held claims at exit" }, () =>
+						within(releaseHeld(), boundMs),
+					)
+				: true;
+			// Read now, with the outcomes: a path still adopting when the takeovers were waited for may have been
+			// written during the drain, and counting the snapshot before it would report it both held and confirmed.
+			const heldPaths = [...adoptions.keys()];
+			const spool = { ...adoptionOutcomes, held: adoptionOutcomes.held + heldPaths.length, heldPaths };
+			return { drained: drained && adopted && unreceived === 0, released, spool };
+		};
+		return servedInWait(peer, wait, { wait: "the exit's adoption, drain and claim release" }, exit);
 	});
 	link.handle("blobTier", () => store?.blobTier);
 	link.onNotify("coordPut", (table, key, value) => {
@@ -689,6 +954,8 @@ function bodyText(body: unknown): string {
 async function adopt(client: string, spool: ClientSpool, path: string): Promise<SpoolOutcome> {
 	let delayMs = ADOPT_RETRY_FIRST_MS;
 	for (let attempt = 1; ; attempt++) {
+		// A drop of the path the store has not answered yet decides whether these entries are written.
+		await pathDrops.get(path)?.answered.promise;
 		const entries = spool.pendingCount(path);
 		// Fix 5: the session was dropped; writing these entries would make the store hold it again.
 		if (droppedPaths.has(path)) {
@@ -754,7 +1021,8 @@ async function adopt(client: string, spool: ClientSpool, path: string): Promise<
 /**
  * The client is gone: admit nothing more from it, then give back everything it took. A client with spooled entries
  * hands its claims and path holds to a takeover in one step, before anything awaits; the takeover writes the entries
- * once the client's writers closed, and only then gives the claims and holds back.
+ * once the client's writers closed, and only then gives the claims and holds back. A call it sent in a wait of its
+ * own that this thread still serves lost its timer with the client: it is this thread's own wait from now on.
  */
 function closePeer(client: string): Promise<void> {
 	const peer = peers.get(client);
@@ -762,6 +1030,7 @@ function closePeer(client: string): Promise<void> {
 	peer.closed = true;
 	peers.delete(client);
 	peer.link.close(`client ${client} closed`);
+	for (const wait of peer.waits.values()) wait.adopt();
 	// What it set in the shared coordination ends with it (an append or a copy it ran will not finish).
 	for (const [slot, entry] of [...coordination]) if (entry.client === client) clearCoordination(slot);
 	const pending = peer.spool.pendingPaths();

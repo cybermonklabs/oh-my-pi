@@ -27,7 +27,8 @@
  * The client mirrors the opened store's optional members exactly (the storage thread reports them at open).
  */
 import "./storage-thread-errors";
-import { ConcatSink } from "@oh-my-pi/pi-utils";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { ConcatSink, logger } from "@oh-my-pi/pi-utils";
 import { type RemoteObject, type RpcFrame, RpcLink } from "../thread/rpc";
 import type { SessionBlobSweep, SessionBlobTier } from "./blob-store";
 import type { SessionStorageFullRead, SessionStorageIndexEntry } from "./indexed-session-storage";
@@ -43,12 +44,20 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
-	type SessionStoreWaitsSaid,
+	type SessionSpoolReceipt,
 	type SessionWriteRefusal,
 	type TranscriptDirectorySnapshot,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
+import {
+	holdSessionStoreWait,
+	insideSessionStoreWait,
+	type SessionStoreWaitPending,
+	type SessionStoreWaitStep,
+	sessionWaitSaysAfterMs,
+	timeSessionStoreWait,
+} from "./session-store-wait";
 import {
 	carriedRefusalPath,
 	reviveScanReported,
@@ -70,6 +79,7 @@ import {
 	type StorageScanSkip,
 	type StorageServerApi,
 	type StorageSnapshotProtocol,
+	type StorageWaitPhase,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
 import type { SpoolEntry } from "./storage-thread-spool";
@@ -108,6 +118,11 @@ interface GuardEntry {
 class RemoteWriter implements SessionStorageWriter {
 	readonly #remote: RemoteObject<StorageWriterProtocol>;
 	readonly #client: RemoteSessionStorage;
+	/** The path the writer appends to, set by {@link RemoteSessionStorage.openWriter}: what its waits name. */
+	path: string | undefined;
+	/** The newest flush a caller with no wait of its own waits for, and the one timed wait over them. */
+	#standaloneTarget: Promise<void> = Promise.resolve();
+	#standaloneWait: { readonly enter: <R>(run: () => R) => R } | undefined;
 
 	constructor(remote: RemoteObject<StorageWriterProtocol>, client: RemoteSessionStorage) {
 		this.#remote = remote;
@@ -121,16 +136,49 @@ class RemoteWriter implements SessionStorageWriter {
 
 	appendSync(line: string, spend?: unknown): void {
 		this.#client.beforeCall();
-		this.#remote.callSync("appendSync", line, spend);
+		this.#client.syncAbout(this.path, () => this.#remote.callSync("appendSync", line, spend));
 		this.#client.afterSyncCall();
 	}
 
+	/**
+	 * A wait on the session store, which this thread times while the storage thread names its phases. Inside a wait
+	 * of the caller it is a phase of that wait. Otherwise it shares one timed wait per writer with the other callers
+	 * that have none: the manager confirms each append with a flush of its own, so a held store says one line per
+	 * interval for the writer, not one per append (as `IndexedSessionStorage`'s writer does on the store's own thread).
+	 */
 	flush(): Promise<void> {
-		return this.#remote.call("flush");
+		const what = { wait: `the writer flush of ${this.path ?? "a session"} on the storage thread`, path: this.path };
+		const send = (wait: number | undefined): Promise<void> => this.#remote.call("flush", wait);
+		if (insideSessionStoreWait()) return this.#client.timedCall(what, send);
+		if (!this.#standaloneWait) {
+			const started: { enter?: <R>(run: () => R) => R } = {};
+			void timeSessionStoreWait(what, async () => {
+				started.enter = AsyncLocalStorage.snapshot();
+				// Flushes settle in order, so the newest covers every earlier one.
+				for (let target = this.#standaloneTarget; ; target = this.#standaloneTarget) {
+					await target.catch(() => {});
+					if (target !== this.#standaloneTarget) continue;
+					// Cleared in the same turn as the last check: a caller arriving after it starts a new wait.
+					this.#standaloneWait = undefined;
+					return;
+				}
+			});
+			// The step runs up to its first await inside the call above, so `enter` is set. Were it not, the wait is
+			// still timed here, without the thread's phases, and says so, rather than failing the caller's write.
+			if (!started.enter) {
+				logger.warn("A writer flush on the storage thread could not take its phases", { path: this.path });
+			}
+			this.#standaloneWait = { enter: started.enter ?? (run => run()) };
+		}
+		const flushed = this.#standaloneWait.enter(() => this.#client.sentInWait(send));
+		this.#standaloneTarget = flushed;
+		// The wait above handles `flushed` to see it settle. The caller gets a promise of its own, which nothing here
+		// handles: a caller that drops a rejected flush still gets its unhandled rejection.
+		return flushed.then(() => {});
 	}
 
 	flushSync(): void {
-		this.#remote.callSync("flushSync");
+		this.#client.syncAbout(this.path, () => this.#remote.callSync("flushSync"));
 	}
 
 	isOpen(): boolean {
@@ -144,6 +192,63 @@ class RemoteWriter implements SessionStorageWriter {
 
 	getError(): Error | undefined {
 		return this.#remote.callSync("getError");
+	}
+}
+
+/**
+ * A call this client sent inside one of its waits (`RemoteSessionStorage.sentInWait`): the storage thread names the
+ * phases it runs for the call by the call's key, and each becomes a phase of the wait the call was sent in, until it
+ * ends or the call settles. A phase or a figure that arrives after the call settled is dropped: that wait may be
+ * over, and a phase of a wait that is over would start a timer of its own with no wait to end it.
+ */
+class RemoteWait {
+	readonly #enter: <R>(run: () => R) => R;
+	readonly #refresh: () => void;
+	readonly #phases = new Map<number, { readonly end: () => void; pending: SessionStoreWaitPending | undefined }>();
+	#ended = false;
+
+	constructor(enter: <R>(run: () => R) => R, refresh: () => void) {
+		this.#enter = enter;
+		this.#refresh = refresh;
+	}
+
+	phase(phase: number, step: StorageWaitPhase): void {
+		if (this.#ended || this.#phases.has(phase)) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const record = { end: resolve, pending: step.pending };
+		this.#phases.set(phase, record);
+		const what: SessionStoreWaitStep = {
+			wait: step.wait,
+			session: step.session,
+			path: step.path,
+			// The figure the thread sent last; asking for a fresh one for the next line never waits for it.
+			pending: step.reads
+				? () => {
+						this.#refresh();
+						return record.pending;
+					}
+				: undefined,
+		};
+		void this.#enter(() => timeSessionStoreWait(what, () => promise));
+	}
+
+	pending(phase: number, pending: SessionStoreWaitPending | undefined): void {
+		const record = this.#phases.get(phase);
+		if (record) record.pending = pending;
+	}
+
+	phaseEnd(phase: number): void {
+		const record = this.#phases.get(phase);
+		if (!record) return;
+		this.#phases.delete(phase);
+		record.end();
+	}
+
+	/** The call settled: every phase still open ends with it, and nothing later is taken. */
+	end(): void {
+		this.#ended = true;
+		for (const record of this.#phases.values()) record.end();
+		this.#phases.clear();
 	}
 }
 
@@ -266,12 +371,6 @@ function holdPorts(ends: StorageClientEnds, hold: boolean): void {
 export class RemoteSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 	readonly defersSyncPublish: boolean;
-	/**
-	 * Every drain and session scan this client sends is said on the storage thread while it waits: by the store,
-	 * where it says that operation's waits itself (`saysOwnWaits`), else by the thread (`drainSaying` in
-	 * `./storage-thread-entry`). A caller adds no line of its own, which would say the same wait a second time.
-	 */
-	readonly saysOwnWaits: SessionStoreWaitsSaid = { drain: true, drainSessions: true };
 	readonly blobTier?: SessionBlobTier;
 	/** Which thread this client serves, e.g. `main` or `w2`. */
 	readonly client: string;
@@ -281,8 +380,17 @@ export class RemoteSessionStorage implements SessionStorage {
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
 	/**
+	 * The calls this client sent inside one of its waits and that have not settled, by key: the storage thread names
+	 * the phases it runs for each by that key ({@link sentInWait}).
+	 */
+	readonly #waits = new Map<number, RemoteWait>();
+	#nextWait = 1;
+	/** What a synchronous call of an object of the thread (a writer's) is about, while it runs ({@link syncAbout}). */
+	#syncSubject: string | undefined;
+	/**
 	 * Hand entries a manager made on `path` to the storage thread's spool (`./storage-thread-spool`); the call waits
-	 * for the thread's acceptance, so an entry counts as made only once the thread owns it. Present only on a
+	 * for the thread's acceptance, so an entry counts as made only once the thread owns it, and returns the thread's
+	 * receipt: the entries it spooled, and those it canceled because the session was dropped. Present only on a
 	 * subagent worker's client: main's death is the process's.
 	 */
 	readonly spoolAccept?: (
@@ -290,7 +398,7 @@ export class RemoteSessionStorage implements SessionStorage {
 		entries: readonly SpoolEntry[],
 		prefix: string | undefined,
 		materialize: boolean,
-	) => void;
+	) => SessionSpoolReceipt;
 
 	constructor(ends: StorageClientEnds, capabilities: StorageCapabilities, options: RemoteSessionStorageOptions) {
 		this.client = ends.client;
@@ -316,11 +424,21 @@ export class RemoteSessionStorage implements SessionStorage {
 				syncProbe: { method: "ping", boundMs: options.syncProbeMs ?? STORAGE_SYNC_PROBE_MS },
 				onSyncFailure: options.onSyncFailure,
 				onBusy: options.unreferenced ? busy => holdPorts(ends, busy) : undefined,
+				// This thread is blocked while a synchronous call waits, so no timer of its own can say the wait: the
+				// call's wait loop says it, as a phase of the wait it runs in, if any (`./session-store-wait`).
+				syncWaits: {
+					everyMs: sessionWaitSaysAfterMs,
+					begin: (method, args) => holdSessionStoreWait(this.#syncStep(method, args)),
+				},
 			},
 		);
 		if (options.unreferenced) holdPorts(ends, false);
 		// Review fix 5: what the managers of other realms publish reaches this realm's managers.
 		this.#link.onNotify("coordEvent", (topic, payload) => deliverSessionCoordination(topic, payload, this));
+		// The phases the thread runs for a call sent in a wait of this client: each is a phase of that wait.
+		this.#link.onNotify("waitPhase", (wait, phase, step) => this.#waits.get(wait)?.phase(phase, step));
+		this.#link.onNotify("waitPhaseEnd", (wait, phase) => this.#waits.get(wait)?.phaseEnd(phase));
+		this.#link.onNotify("waitPhasePending", (wait, phase, pending) => this.#waits.get(wait)?.pending(phase, pending));
 		this.coordination = {
 			put: (table, key, value) => this.#link.notify("coordPut", table, key, value),
 			get: (table, key) => this.#link.call("coordGet", table, key),
@@ -353,9 +471,8 @@ export class RemoteSessionStorage implements SessionStorage {
 		for (const name of STORAGE_ABSENT_METHODS) Object.defineProperty(this, name, { value: undefined });
 		if (capabilities.blobTier) this.blobTier = this.#link.callSync("blobTier") as SessionBlobTier;
 		if (options.spool) {
-			this.spoolAccept = (path, entries, prefix, materialize) => {
+			this.spoolAccept = (path, entries, prefix, materialize) =>
 				this.#link.callSync("spoolAccept", path, entries, prefix, materialize);
-			};
 		}
 	}
 
@@ -376,10 +493,78 @@ export class RemoteSessionStorage implements SessionStorage {
 
 	/**
 	 * Main's exit coordinator: adopt every other client's spooled entries, drain the store and release its claims,
-	 * within `boundMs` each.
+	 * within `boundMs` each. A wait of main's: its timer runs here, from before the request is sent, and the thread
+	 * names each step as a phase of it.
 	 */
 	drainAndRelease(boundMs: number): Promise<StorageExitOutcome> {
-		return this.#link.call("drainAndRelease", boundMs);
+		return this.timedCall({ wait: "the exit's adoption, drain and claim release on the storage thread" }, wait =>
+			this.#link.call("drainAndRelease", boundMs, wait),
+		);
+	}
+
+	/**
+	 * A wait on the session store that this thread owns: its timer starts here, before the request is sent, and the
+	 * thread names the phases it runs for it ({@link sentInWait}). Inside a wait of the caller it is a phase of that
+	 * wait, with no timer of its own. `send` sends the request with the key the thread names those phases by.
+	 */
+	timedCall<T>(what: SessionStoreWaitStep, send: (wait: number | undefined) => Promise<T>): Promise<T> {
+		return timeSessionStoreWait(what, () => this.sentInWait(send));
+	}
+
+	/**
+	 * Send a call in the caller's wait, if it runs in one: `send` gets a key, and each phase the thread names under
+	 * that key is a phase of that wait until it ends or the call settles. A phase that arrives later is dropped.
+	 * Outside any wait `send` gets no key, and the thread names nothing.
+	 */
+	sentInWait<T>(send: (wait: number | undefined) => Promise<T>): Promise<T> {
+		if (!insideSessionStoreWait()) return send(undefined);
+		const key = this.#nextWait++;
+		const wait = new RemoteWait(AsyncLocalStorage.snapshot(), () => this.#link.notify("waitRefresh", key));
+		this.#waits.set(key, wait);
+		const settle = (): void => {
+			wait.end();
+			this.#waits.delete(key);
+		};
+		let sent: Promise<T>;
+		try {
+			sent = send(key);
+		} catch (error) {
+			settle();
+			throw error;
+		}
+		return sent.finally(settle);
+	}
+
+	/** Run `call`, a synchronous call of an object of the thread about `subject` (a writer's path), naming it so. */
+	syncAbout<T>(subject: string | undefined, call: () => T): T {
+		const prior = this.#syncSubject;
+		this.#syncSubject = subject;
+		try {
+			return call();
+		} finally {
+			this.#syncSubject = prior;
+		}
+	}
+
+	/** What a synchronous call that waits long says it waits for: the store member and the path it names. */
+	#syncStep(method: string, args: readonly unknown[]): SessionStoreWaitStep {
+		let member = method;
+		let path: string | undefined;
+		if (method === "op") {
+			member = String(args[0]);
+			const opArgs = args[1];
+			path = Array.isArray(opArgs) ? opArgs.find((arg): arg is string => typeof arg === "string") : undefined;
+		} else if (typeof args[1] === "string" && typeof args[0] === "number") {
+			// A call of an object the thread exported (a writer): its id, then its method.
+			member = args[1];
+			path = this.#syncSubject;
+		} else {
+			path = args.find((arg): arg is string => typeof arg === "string");
+		}
+		return {
+			wait: `the synchronous ${member}${path === undefined ? "" : ` of ${path}`} on the storage thread`,
+			path,
+		};
 	}
 
 	/**
@@ -413,7 +598,13 @@ export class RemoteSessionStorage implements SessionStorage {
 
 	#async<T>(method: string, ...args: unknown[]): Promise<T> {
 		this.beforeCall();
-		return this.#link.call("op", method, args) as Promise<T>;
+		return this.sentInWait(wait => this.#link.call("op", method, args, wait) as Promise<T>);
+	}
+
+	/** {@link #async} for a store wait: timed here from before it is sent (see {@link timedCall}). */
+	#timedAsync<T>(what: SessionStoreWaitStep, method: string, ...args: unknown[]): Promise<T> {
+		this.beforeCall();
+		return this.timedCall(what, wait => this.#link.call("op", method, args, wait) as Promise<T>);
 	}
 
 	async #guarded(
@@ -498,8 +689,9 @@ export class RemoteSessionStorage implements SessionStorage {
 	trackTranscriptIndex?(dir: string): ((registeredPaths: ReadonlySet<string>) => boolean) | undefined {
 		return this.#sync("trackTranscriptIndex", dir);
 	}
+	/** A wait on the store (the drain before the index refresh): timed here, from before it is sent. */
 	refresh?(scope?: SessionStorageScope): Promise<void> {
-		return this.#async("refresh", scope);
+		return this.#timedAsync({ wait: "the index refresh on the storage thread" }, "refresh", scope);
 	}
 	load?(scope: SessionStorageScope): Promise<void> {
 		return this.#async("load", scope);
@@ -645,14 +837,23 @@ export class RemoteSessionStorage implements SessionStorage {
 	retargetWriterClaim?(sessionId: string, sessionPath: string): void {
 		this.#sync("retargetWriterClaim", sessionId, sessionPath);
 	}
+	/** A wait on the store: timed here, from before it is sent. */
 	releaseHeldClaims?(): Promise<void> {
-		return this.#async("releaseHeldClaims");
+		const wait = "the release of the store's held claims on the storage thread";
+		return this.#timedAsync({ wait }, "releaseHeldClaims");
 	}
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
-		return this.#sync("openWriter", path, options);
+		const writer = this.#sync<SessionStorageWriter>("openWriter", path, options);
+		if (writer instanceof RemoteWriter) writer.path = path;
+		return writer;
 	}
+	/**
+	 * A wait on the store: this thread owns its timer, from before the request is sent, and the storage thread names
+	 * the phases it runs for it (`./session-store-wait`). With `path`, the store waits for that path's writes alone.
+	 */
 	drain(path?: string): Promise<void> {
-		return this.#async("drain", path);
+		const wait = `the drain of ${path ?? "the whole store"} on the storage thread`;
+		return this.#timedAsync({ wait, path }, "drain", path);
 	}
 	/**
 	 * The store's session scan, where the opened store has one (a close waits on it for its own sessions, not for
@@ -679,11 +880,17 @@ export class RemoteSessionStorage implements SessionStorage {
 		const poll = word ? setInterval(look, DRAIN_SESSIONS_GIVE_UP_POLL_MS) : undefined;
 		poll?.unref?.();
 		const sent = [...files()];
+		// A wait on the store, timed here from before anything is sent (the skip answers read the thread's queue).
+		const what = { wait: `the session scan of ${sent.join(", ")} on the storage thread` };
 		try {
-			return await this.#async<readonly string[]>("drainSessions", sent, {
-				boundMs: options?.boundMs,
-				giveUp: word ? { word } : undefined,
-				skip: options?.skip ? this.#skipAnswers(options.skip, sent) : undefined,
+			return await this.timedCall(what, wait => {
+				this.beforeCall();
+				const scan = {
+					boundMs: options?.boundMs,
+					giveUp: word ? { word } : undefined,
+					skip: options?.skip ? this.#skipAnswers(options.skip, sent) : undefined,
+				};
+				return this.#link.call("op", "drainSessions", [sent, scan], wait) as Promise<readonly string[]>;
 			});
 		} catch (error) {
 			throw reviveScanReported(error);

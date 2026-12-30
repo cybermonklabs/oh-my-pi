@@ -63,11 +63,18 @@ export interface SessionWriteRefusal {
 	readonly error: Error;
 }
 
-/** A store operation long enough to be worth saying while it waits: see {@link SessionStorage.saysOwnWaits}. */
-export type SessionStoreWait = "drain" | "drainSessions";
-
-/** Which {@link SessionStoreWait}s a store says itself; an operation it leaves out is said by its caller. */
-export type SessionStoreWaitsSaid = Partial<Record<SessionStoreWait, true>>;
+/**
+ * The session storage thread's answer to {@link SessionStorage.spoolAccept}, by entry id: the entries it spooled, and
+ * the ones it canceled, with the reason. An entry made on a session the store dropped is canceled, never spooled and
+ * never written. A drop the store refused leaves the session, so it cancels nothing; the thread remembers the last
+ * 256 dropped paths.
+ */
+export interface SessionSpoolReceipt {
+	readonly path: string;
+	readonly accepted: readonly string[];
+	readonly canceled: readonly string[];
+	readonly reason?: "dropped";
+}
 
 /**
  * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
@@ -643,15 +650,16 @@ export interface SessionStorage {
 	/**
 	 * A subagent worker's client of the session storage thread (`./remote-session-storage`): hand entries a manager
 	 * made on `path` to the thread, which owns them until its own read of the store shows them; returns once the
-	 * thread accepted them. `prefix` is the title slot and header for a file the store does not hold yet;
-	 * `materialize` says whether the manager would write the file. Absent on every other store.
+	 * thread accepted them, with its receipt: the entries it spooled, and the ones it canceled because the session
+	 * was dropped. `prefix` is the title slot and header for a file the store does not hold yet; `materialize` says
+	 * whether the manager would write the file. Absent on every other store.
 	 */
 	readonly spoolAccept?: (
 		path: string,
 		entries: readonly { readonly id: string; readonly parentId: string | null; readonly line: string }[],
 		prefix: string | undefined,
 		materialize: boolean,
-	) => void;
+	) => SessionSpoolReceipt | void;
 	/** Coordination shared with the managers of the process's other realms (review fix 5); absent on a one-realm store. */
 	readonly coordination?: SessionCoordination;
 	/**
@@ -1112,16 +1120,6 @@ export interface SessionStorage {
 	 * `undefined` for an error this store never recorded. A store that keeps no such record omits it.
 	 */
 	refusalPath?(error: unknown, drained?: string): string | undefined;
-	/**
-	 * The store operations whose waits this store says itself, so a caller does not say them a second time. A
-	 * store that leaves one out gets its caller's line instead: a close that waits in a store nobody speaks for
-	 * is the fault this record exists to stop, and silence is the one failure that cannot be noticed.
-	 *
-	 * Per OPERATION, not per store: a subclass can override one drain and add a wait of its own inside it (the
-	 * SQL store waits for a claim release after the indexed drain), so a store that says one and not the other
-	 * names only the one it says. Omitted entirely by a store that says nothing, which is the safe default.
-	 */
-	readonly saysOwnWaits?: SessionStoreWaitsSaid;
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start

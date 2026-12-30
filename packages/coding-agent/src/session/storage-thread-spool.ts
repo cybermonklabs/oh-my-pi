@@ -226,6 +226,14 @@ export class ClientSpool {
 		return spool ? spool.entries.length + (spool.body === undefined ? 0 : 1) : 0;
 	}
 
+	/** The ids of the entries still spooled on `path`: those it took one by one, and those a whole body holds. */
+	pendingIds(path: string): string[] {
+		const spool = this.#paths.get(path);
+		if (!spool) return [];
+		const fromBody = spool.body === undefined ? [] : entryIds(splitLines(spool.body).lines);
+		return [...new Set([...fromBody, ...spool.entries.map(entry => entry.id)])];
+	}
+
 	/**
 	 * Read `path` back and drop what the store shows, when its spool is past `minBytes` (0: always). A path whose
 	 * spool empties is forgotten. Errors are logged; the spool stays.

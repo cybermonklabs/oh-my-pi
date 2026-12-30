@@ -16,9 +16,16 @@ export interface FaultThread {
 	readonly errors: string[];
 	/** Resolves when the drain `hold-drain` holds starts waiting. */
 	readonly drainHeld: Promise<void>;
-	/** What each waiting drain said under the `say-drains` fault, oldest first. */
+	/** Resolves when the scan `hold-scan` holds starts waiting. */
+	readonly scanHeld: Promise<void>;
+	/** What each wait this thread timed said under the `say-drains` fault, oldest first. */
 	readonly drainsSaid: Array<Record<string, unknown>>;
-	/** Each write failure the exit drain said it took, under the `say-drains` fault, oldest first. */
+	/** Each line the thread logged about itself or a wait, under the `forward-lines` fault, oldest first. */
+	readonly lines: Array<{ level: string; message: string; details?: Record<string, unknown> }>;
+	/**
+	 * Each write failure the exit said, under the `say-drains` fault, oldest first: one its drain took, and one a
+	 * closed client's call took (`line` tells which).
+	 */
 	readonly exitSaid: Array<Record<string, unknown>>;
 	/** One more client's ends, as `StorageThreadHost.clientEnds`. */
 	clientEnds(client: string): { ends: StorageClientEnds; transfer: MessagePort[] };
@@ -39,22 +46,29 @@ export async function startFaultThread(dsn: string): Promise<FaultThread> {
 	const death = new SharedArrayBuffer(4);
 	const ready = Promise.withResolvers<StorageCapabilities>();
 	const drainHeld = Promise.withResolvers<void>();
+	const scanHeld = Promise.withResolvers<void>();
 	const armed = new Map<StorageThreadFault, (() => void)[]>();
 	const errors: string[] = [];
 	const drainsSaid: Array<Record<string, unknown>> = [];
 	const exitSaid: Array<Record<string, unknown>> = [];
+	const lines: Array<{ level: string; message: string; details?: Record<string, unknown> }> = [];
 	worker.addEventListener("message", (event: MessageEvent) => {
 		const data = event.data as {
 			type?: string;
 			capabilities?: StorageCapabilities;
 			fault?: StorageThreadFault;
 			details?: Record<string, unknown>;
+			level?: string;
+			message?: string;
 		} | null;
 		if (!data || typeof data !== "object") return;
 		if (data.type === "session-storage-ready" && data.capabilities) ready.resolve(data.capabilities);
 		else if (data.type === "test-storage-thread-drain-held") drainHeld.resolve();
+		else if (data.type === "test-storage-thread-scan-held") scanHeld.resolve();
 		else if (data.type === "test-storage-thread-drain-said" && data.details) drainsSaid.push(data.details);
 		else if (data.type === "test-storage-thread-exit-said" && data.details) exitSaid.push(data.details);
+		else if (data.type === "test-storage-thread-line" && data.level && data.message)
+			lines.push({ level: data.level, message: data.message, details: data.details });
 		else if (data.type === "test-storage-thread-fault-armed" && data.fault) armed.get(data.fault)?.shift()?.();
 	});
 	worker.addEventListener("error", event => {
@@ -99,8 +113,10 @@ export async function startFaultThread(dsn: string): Promise<FaultThread> {
 		capabilities,
 		errors,
 		drainHeld: drainHeld.promise,
+		scanHeld: scanHeld.promise,
 		drainsSaid,
 		exitSaid,
+		lines,
 		clientEnds,
 		clientClosed: (name: string) => worker.postMessage({ type: "session-storage-client-closed", client: name }),
 		dead: () => Atomics.load(deathWord, 0) === 1,

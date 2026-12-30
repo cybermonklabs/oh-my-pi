@@ -1,6 +1,7 @@
 /**
  * A drain on the session storage thread waits for its own session's writes, not for the store's
- * (`IndexedSessionStorage.drain`), and a drain that waits says so (`session/storage-thread-entry.ts`).
+ * (`IndexedSessionStorage.drain`), and a drain that waits is said by the client that waits, naming the phase the
+ * thread runs (`session/remote-session-storage.ts`, `session/session-store-wait.ts`).
  *
  * On 2026-12-29 the flushes of thirteen sessions in one pod waited about 96 minutes behind one store-wide wait and
  * were let go together, and no log line named a path, a duration or a session. These rows make that shape on the
@@ -13,14 +14,14 @@
  * control of the lock. The last row needs no database: the mark a session scan's reported failure carries crosses
  * the thread's port.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
 import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { carryScanReported, reviveScanReported } from "@oh-my-pi/pi-coding-agent/session/storage-thread-protocol";
 import { type RpcEndpoint, type RpcFrame, RpcLink, type RpcMethod } from "@oh-my-pi/pi-coding-agent/thread/rpc";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { type FaultThread, startFaultThread } from "./fixtures/storage-thread-fault-host";
@@ -28,6 +29,17 @@ import { cliDatabase, openLeaseDb, STILL } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
+
+/** The line every timed wait on the session store logs (`session/session-store-wait.ts`). */
+const WAIT_SAID = "Still waiting for the session store";
+
+/** The registry of waits, where this tree has one; on a tree without it no wait of this thread is said. */
+const registry = import("@oh-my-pi/pi-coding-agent/session/session-store-wait").catch(() => undefined);
+
+/** The `wait` a wait line names, read off its details. */
+function waitOf(details: unknown): unknown {
+	return details && typeof details === "object" && "wait" in details ? details.wait : undefined;
+}
 
 /**
  * The bound a session's close holds its drain to (`SESSION_CLOSE_DRAIN_BOUND_MS`, 30 s): B's flush and close each
@@ -190,50 +202,63 @@ describe.skipIf(!POSTGRES_URL)("a drain on the session storage thread waits for 
 		});
 	}, 120_000);
 
-	it("a drain that waits on the thread says what it waits for, and stops saying it when it ends", async () => {
+	it("a drain that waits on the thread is said by its client, with the path, and stops being said when it ends", async () => {
 		await using db = await cliDatabase("postgres", POSTGRES_URL ?? "");
 		using tmp = TempDir.createSync("@storage-thread-drain-");
 		const thread = await startFaultThread(db.dsn);
 		cleanups.push(() => thread.terminate());
 		await thread.fault("say-drains");
+		const waits = await registry;
+		waits?.setSessionWaitSaysAfterMs(200);
+		cleanups.push(() => waits?.setSessionWaitSaysAfterMs());
+		const warn = vi.spyOn(logger, "warn");
+		cleanups.push(() => warn.mockRestore());
 		const { storageA, fileA, hold, held, flushA } = await heldSessionA(db, tmp.path(), thread);
+		const rootA = `the drain of ${fileA} on the storage thread`;
+		const rootAll = "the drain of the whole store on the storage thread";
+		const said = (root: string) =>
+			warn.mock.calls
+				.filter(([message, details]) => message === WAIT_SAID && waitOf(details) === root)
+				.map(([, details]) => details as Record<string, unknown>);
 		// The manager's flush waits in its writer for the held append; a drain of A's path, as a close or a
 		// background publish sends one, waits on the thread. Beside it, a drain of the whole store from another
 		// client, which waits for A's write too.
 		const drainA = within(storageA.drain(fileA), BOUND_MS * 3);
 		const drainAll = within(client(thread, "b").drain(), BOUND_MS * 3);
 
-		const ofA = () => thread.drainsSaid.filter(said => said.client === "a");
-		const ofAll = () => thread.drainsSaid.filter(said => said.client === "b");
-		const said = await waitFor(() => ofA().length >= 2 && ofAll().length >= 1, 10_000);
-		const linesA = ofA();
-		const linesAll = ofAll();
+		const saidOnTime = await waitFor(() => said(rootA).length >= 3 && said(rootAll).length >= 2, 10_000);
+		// The first line can come before the thread's phase note lands; the later ones name the phase.
+		const linesA = said(rootA).slice(1);
+		const linesAll = said(rootAll).slice(1);
 		await hold.release();
 		const ended = [await drainA, await drainAll, await flushA].map(end => end.outcome);
-		const afterEnd = thread.drainsSaid.length;
+		const afterEnd = said(rootA).length + said(rootAll).length;
 		await Bun.sleep(1_000);
 		const waited = linesA.map(line => Number(line.waitedMs));
-		const othersOfA = linesA.at(-1)?.others as Array<Record<string, unknown>> | undefined;
 		expect({
 			held,
-			said,
-			wait: linesA[0]?.wait,
-			path: linesA[0]?.path,
+			saidOnTime,
+			waitIdsA: new Set(linesA.map(line => line.waitId)).size,
+			pathA: linesA[0]?.path,
+			phasesA: [...new Set(linesA.map(line => line.phase))],
+			phasePathA: linesA[0]?.phasePath,
 			waitedGrows: waited.length >= 2 && waited[1] > waited[0],
-			otherDrainsOfA: linesA.at(-1)?.otherDrains,
-			othersOfA: othersOfA?.map(other => ({ client: other.client, path: other.path })),
-			waitAll: linesAll[0]?.wait,
+			phasesAll: [...new Set(linesAll.map(line => line.phase))],
+			sameWait: linesA[0]?.waitId !== undefined && linesA[0]?.waitId === linesAll[0]?.waitId,
+			byThread: thread.drainsSaid.length,
 			ended,
-			saidAfterEnd: thread.drainsSaid.length - afterEnd,
+			saidAfterEnd: said(rootA).length + said(rootAll).length - afterEnd,
 		}).toEqual({
 			held: true,
-			said: true,
-			wait: `the drain of ${fileA}`,
-			path: fileA,
+			saidOnTime: true,
+			waitIdsA: 1,
+			pathA: fileA,
+			phasesA: [`the drain of ${fileA}`],
+			phasePathA: fileA,
 			waitedGrows: true,
-			otherDrainsOfA: 1,
-			othersOfA: [{ client: "b", path: "the whole store" }],
-			waitAll: "the drain of the whole store",
+			phasesAll: ["the drain of the whole store"],
+			sameWait: false,
+			byThread: 0,
 			ended: ["done", "done", "done"],
 			saidAfterEnd: 0,
 		});

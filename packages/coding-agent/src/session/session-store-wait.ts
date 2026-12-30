@@ -13,6 +13,11 @@
  * A context outlives its wait: a callback registered inside a wait can run after the wait settled and its timer
  * stopped. A step there starts a timer of its own; joining the settled wait would leave it unsaid. A wait of
  * another session (a manager step whose `session` differs) also starts its own timer, so its lines name it.
+ *
+ * A wait that crosses to the session storage thread is timed by the thread that waits, from before it sends the
+ * request: the storage thread names the phases it runs for that request to the caller's wait
+ * ({@link annotateSessionStoreWaits}) and times none of them. A thread blocked in a synchronous call cannot run its
+ * timers, so that call's own wait loop says the wait ({@link holdSessionStoreWait}).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -78,17 +83,41 @@ class Invocation {
 	}
 }
 
-const current = new AsyncLocalStorage<Invocation>();
+/**
+ * Where the phases of a wait go while another thread owns its timer: the session storage thread serving a client's
+ * call names each phase it runs to that client's wait, by the call's invocation ({@link annotateSessionStoreWaits}).
+ */
+export interface SessionStoreWaitAnnotation {
+	/** `step` began as a phase; the returned function ends it, and only its first call counts. */
+	enter(step: SessionStoreWaitStep): () => void;
+}
 
-/** The wait whose timer still runs in the caller's context, if any. */
-function liveWait(): Invocation | undefined {
-	const invocation = current.getStore();
-	return invocation && !invocation.settled ? invocation : undefined;
+/** A call this thread serves for a wait another thread owns and times. */
+class Annotated {
+	live = true;
+	constructor(readonly annotation: SessionStoreWaitAnnotation) {}
+}
+
+const current = new AsyncLocalStorage<Invocation | Annotated>();
+
+/**
+ * The wait whose timer still runs in the caller's context, if any: an invocation of this thread that has not settled,
+ * or a call this thread still serves for a wait another thread times.
+ */
+function liveWait(): Invocation | Annotated | undefined {
+	const outer = current.getStore();
+	if (outer instanceof Annotated) return outer.live ? outer : undefined;
+	return outer && !outer.settled ? outer : undefined;
 }
 
 /** Whether the caller runs inside a wait that already has a timer: a step there is a phase, not a wait of its own. */
 export function insideSessionStoreWait(): boolean {
 	return liveWait() !== undefined;
+}
+
+/** The interval at which a wait started now is said ({@link setSessionWaitSaysAfterMs}). */
+export function sessionWaitSaysAfterMs(): number {
+	return saysAfterMs;
 }
 
 /**
@@ -106,6 +135,15 @@ export async function inSessionStorePhase<T>(what: SessionStoreWaitStep, step: (
  */
 export async function timeSessionStoreWait<T>(what: SessionStoreWaitStep, step: () => Promise<T> | T): Promise<T> {
 	const outer = liveWait();
+	if (outer instanceof Annotated) {
+		// The owner of the wait runs on another thread, and its timer says it: name the phase there, time nothing here.
+		const end = outer.annotation.enter(what);
+		try {
+			return await step();
+		} finally {
+			end();
+		}
+	}
 	if (outer && (what.session === undefined || what.session === outer.root.session)) {
 		outer.phases.push(what);
 		try {
@@ -124,4 +162,69 @@ export async function timeSessionStoreWait<T>(what: SessionStoreWaitStep, step: 
 		invocation.settled = true;
 		clearInterval(timer);
 	}
+}
+
+/**
+ * Run `step` for a wait another thread owns and times. Every wait inside it is a phase given to `annotation`, and no
+ * timer starts here: the owner says one line per interval, with these phases. Once `step` settled, a wait that starts
+ * in its context (work it queued) belongs to this thread alone and is a wait of its own, with its own timer. A phase
+ * still open when `step` settled stays with `annotation`, whose owner must time it from then on, since the other
+ * thread's wait ended with the call (the session storage thread's `ClientWait.settle`).
+ */
+export async function annotateSessionStoreWaits<T>(
+	annotation: SessionStoreWaitAnnotation,
+	step: () => Promise<T> | T,
+): Promise<T> {
+	const context = new Annotated(annotation);
+	try {
+		return await current.run(context, step);
+	} finally {
+		context.live = false;
+	}
+}
+
+/** A synchronous wait its own wait loop says ({@link holdSessionStoreWait}). */
+export interface SessionStoreSyncWait {
+	/** Say the wait's line now. */
+	say(): void;
+	/** The wait ended; only the first call counts. */
+	end(): void;
+}
+
+/**
+ * A wait whose caller blocks synchronously (a synchronous call to another thread), so no timer of its thread can run
+ * until it returns: its wait loop says it, at {@link sessionWaitSaysAfterMs}. Inside a live wait it may join (as
+ * {@link timeSessionStoreWait} joins one), `step` is a phase of it and `say` says that wait's line, with its id;
+ * otherwise it is a wait of its own, with an id of its own.
+ */
+export function holdSessionStoreWait(step: SessionStoreWaitStep): SessionStoreSyncWait {
+	const outer = liveWait();
+	let ended = false;
+	if (outer instanceof Annotated) {
+		// The owner of that wait runs on another thread, and its timer says it: name the phase, say nothing here.
+		const end = outer.annotation.enter(step);
+		return { say: () => {}, end };
+	}
+	if (outer && (step.session === undefined || step.session === outer.root.session)) {
+		outer.phases.push(step);
+		return {
+			say: () => outer.say(),
+			end: () => {
+				if (ended) return;
+				ended = true;
+				const at = outer.phases.lastIndexOf(step);
+				if (at !== -1) outer.phases.splice(at, 1);
+			},
+		};
+	}
+	const invocation = new Invocation(step);
+	return {
+		say: () => {
+			if (!ended) invocation.say();
+		},
+		end: () => {
+			ended = true;
+			invocation.settled = true;
+		},
+	};
 }

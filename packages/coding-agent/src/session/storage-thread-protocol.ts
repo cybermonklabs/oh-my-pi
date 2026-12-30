@@ -10,7 +10,8 @@
  * deadlock.
  */
 import type { RpcMethod } from "../thread/rpc";
-import type { SessionStorage } from "./session-storage";
+import type { SessionSpoolReceipt, SessionStorage } from "./session-storage";
+import type { SessionStoreWaitPending } from "./session-store-wait";
 import type { ThreadErrorCopy } from "./storage-thread-errors";
 import type { SpoolEntry, SpoolOutcome } from "./storage-thread-spool";
 
@@ -89,20 +90,33 @@ export interface StorageGuardWord {
 
 /** What the storage thread serves to each client. */
 export type StorageServerApi = {
-	/** Run `method` of the store with `args` (sync or async, as the client called it). */
-	op: RpcMethod<[method: string, args: unknown[]], unknown>;
+	/**
+	 * Run `method` of the store with `args` (sync or async, as the client called it). `wait` is the key of the client's
+	 * wait the call was sent in, which owns the timer: the thread names each phase it runs for the call to that wait
+	 * ({@link StorageClientApi.waitPhase}) and starts no timer of its own for it.
+	 */
+	op: RpcMethod<[method: string, args: unknown[], wait?: number], unknown>;
 	/** `waitForAppendAdmission`'s synchronous half: whether a wait is pending now. */
 	admissionPending: RpcMethod<[], boolean>;
 	/**
 	 * Main's exit coordinator (R-exit): adopt every other client's spooled entries, drain the store and release every
-	 * claim it holds, within `boundMs` each.
+	 * claim it holds, within `boundMs` each. `wait` as for {@link op}: main's exit wait owns the timer.
 	 */
-	drainAndRelease: RpcMethod<[boundMs: number], StorageExitOutcome>;
-	/** A worker client's manager made `entries` on `path`: the thread spools them before the call returns. */
+	drainAndRelease: RpcMethod<[boundMs: number, wait?: number], StorageExitOutcome>;
+	/**
+	 * A worker client's manager made `entries` on `path`: the thread spools them before the call returns, or, for a
+	 * session that was dropped, spools none and names each one it canceled.
+	 */
 	spoolAccept: RpcMethod<
 		[path: string, entries: readonly SpoolEntry[], prefix: string | undefined, materialize: boolean],
-		void
+		SessionSpoolReceipt
 	>;
+	/**
+	 * The client said the line of its wait `wait` and read the work pending from what the thread sent before: send
+	 * what each open phase of the call reads now ({@link StorageClientApi.waitPhasePending}), for its next line. A
+	 * notification: the client never waits for it.
+	 */
+	waitRefresh: RpcMethod<[wait: number], void>;
 	/** Liveness probe. */
 	ping: RpcMethod<[nonce: number], number>;
 	/** The store's blob tier, as an exported object ({@link STORAGE_BLOB_TIER_KIND}), or `undefined`. */
@@ -131,9 +145,27 @@ export interface StorageExitOutcome {
 	readonly spool: Readonly<Record<SpoolOutcome, number>> & { readonly heldPaths: readonly string[] };
 }
 
+/**
+ * A phase the storage thread runs for a client's wait, as it crosses: what the phase's step says, whether it reads
+ * the work pending (`reads`), and what it read when the phase began (`undefined`: it could not be read).
+ */
+export interface StorageWaitPhase {
+	readonly wait: string;
+	readonly session?: string;
+	readonly path?: string;
+	readonly reads: boolean;
+	readonly pending?: SessionStoreWaitPending;
+}
+
 /** What clients serve: the coordination events other clients publish (review fix 5); callbacks cross as remote functions. */
 export type StorageClientApi = {
 	coordEvent: RpcMethod<[topic: string, payload: unknown], void>;
+	/** Phase `phase` of the call sent in wait `wait` began on the thread (a notification, in order with the reply). */
+	waitPhase: RpcMethod<[wait: number, phase: number, step: StorageWaitPhase], void>;
+	/** That phase ended. */
+	waitPhaseEnd: RpcMethod<[wait: number, phase: number], void>;
+	/** What that phase reads pending now (`undefined`: it could not be read), for the wait's next line. */
+	waitPhasePending: RpcMethod<[wait: number, phase: number, pending: SessionStoreWaitPending | undefined], void>;
 };
 
 /** Exported object kinds on a storage link. */
@@ -145,7 +177,8 @@ export const STORAGE_BLOB_TIER_KIND = "session-storage.blob-tier";
 export type StorageWriterProtocol = {
 	appendSync: RpcMethod<[line: string, spend: unknown], void>;
 	append: RpcMethod<[line: string, spend: unknown], void>;
-	flush: RpcMethod<[], void>;
+	/** `wait` as for {@link StorageServerApi.op}: the flush's phases go to the client's wait. */
+	flush: RpcMethod<[wait?: number], void>;
 	flushSync: RpcMethod<[], void>;
 	isOpen: RpcMethod<[], boolean>;
 	close: RpcMethod<[], void>;

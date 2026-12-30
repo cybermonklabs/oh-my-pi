@@ -167,6 +167,92 @@ export interface RpcLinkOptions {
 	 * failure); whatever it returns or throws is what the call throws or rejects with.
 	 */
 	readonly onSyncFailure?: (error: Error) => Error;
+	/**
+	 * Say a synchronous call that waits long ({@link RpcSyncWaits}): its caller's thread is blocked, so no timer of
+	 * that thread can say it. Each slice of the wait ends by the next time the call is due to be said, including the
+	 * liveness probe after a missed deadline, and the wait loop says it then.
+	 */
+	readonly syncWaits?: RpcSyncWaits;
+}
+
+/** How a link says a synchronous call that waits long ({@link RpcLinkOptions.syncWaits}). */
+export interface RpcSyncWaits {
+	/**
+	 * How long a call waits before it is said, and how often it is said again while it waits. One that throws, or
+	 * answers no positive finite time, is logged and read as {@link SYNC_WAIT_FALLBACK_MS}: it never costs the call.
+	 */
+	everyMs(): number;
+	/**
+	 * The call of `method` with `args` (as {@link RpcLink.callSync} sent them) is due to be said: begin its wait. The
+	 * result's `say` says it now, and its `end` ends it once the call returned or threw.
+	 */
+	begin(method: string, args: readonly unknown[]): { say(): void; end(): void };
+}
+
+/** The interval a sync wait is said at when its link's {@link RpcSyncWaits.everyMs} gives none. */
+const SYNC_WAIT_FALLBACK_MS = 5_000;
+
+/**
+ * The saying of one synchronous call: nothing until it is due, then one line at each interval it still waits. Its
+ * reader and sayer are the link's caller's code, run inside the call's wait loop: whatever they throw is logged
+ * beside the call's outcome and never replaces it.
+ */
+class SyncWaitSaying {
+	readonly #link: string;
+	readonly #waits: RpcSyncWaits;
+	readonly #method: string;
+	readonly #args: readonly unknown[];
+	#due: number;
+	#wait: { say(): void; end(): void } | undefined;
+
+	constructor(link: string, waits: RpcSyncWaits, method: string, args: readonly unknown[], started: number) {
+		this.#link = link;
+		this.#waits = waits;
+		this.#method = method;
+		this.#args = args;
+		this.#due = started + this.#everyMs();
+	}
+
+	/** The link's interval; a reader that throws or answers no positive finite time costs its reading, and says so. */
+	#everyMs(): number {
+		let ms: number;
+		try {
+			ms = this.#waits.everyMs();
+		} catch (error) {
+			logger.warn("RPC sync wait could not read its interval", { link: this.#link, method: this.#method, error });
+			return SYNC_WAIT_FALLBACK_MS;
+		}
+		if (Number.isFinite(ms) && ms > 0) return ms;
+		logger.warn("RPC sync wait could not read its interval", { link: this.#link, method: this.#method, ms });
+		return SYNC_WAIT_FALLBACK_MS;
+	}
+
+	/** How long the wait may block before this call is due to be said. */
+	untilDue(now: number): number {
+		return Math.max(0, this.#due - now);
+	}
+
+	/** Say the call when it is due. A sayer that throws costs this line, and says so; never the call. */
+	sayIfDue(now: number): void {
+		if (now < this.#due) return;
+		this.#due = now + this.#everyMs();
+		try {
+			this.#wait ??= this.#waits.begin(this.#method, this.#args);
+			this.#wait.say();
+		} catch (error) {
+			logger.warn("RPC sync wait could not say itself", { link: this.#link, method: this.#method, error });
+		}
+	}
+
+	end(): void {
+		const wait = this.#wait;
+		this.#wait = undefined;
+		try {
+			wait?.end();
+		} catch (error) {
+			logger.warn("RPC sync wait could not end its saying", { link: this.#link, method: this.#method, error });
+		}
+	}
 }
 
 /** A value could not be encoded for the wire. */
@@ -401,6 +487,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	readonly #death: Int32Array | undefined;
 	readonly #syncProbe: { readonly method: string; readonly boundMs: number } | undefined;
 	readonly #onSyncFailure: ((error: Error) => Error) | undefined;
+	readonly #syncWaits: RpcSyncWaits | undefined;
 	readonly #handlers = new Map<string, Handler>();
 	readonly #notes = new Map<string, Handler>();
 	readonly #pending = new Map<number, Settler>();
@@ -437,6 +524,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		this.#death = options.death;
 		this.#syncProbe = options.syncProbe;
 		this.#onSyncFailure = options.onSyncFailure;
+		this.#syncWaits = options.syncWaits;
 		this.#exportKey = Symbol(`rpc.export.${options.name}`);
 		this.#importKey = Symbol(`rpc.import.${options.name}`);
 		this.#detach = endpoint.listen(frame => this.#receive(frame));
@@ -636,36 +724,50 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		const id = this.#nextId++;
 		const encoded = this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "sync", id, m: method, a: encoded, raw: encoded === args });
-		const deadline = performance.now() + timeoutMs;
-		for (;;) {
-			// Load before draining: a reply posted after the drain bumps the counter and voids the wait.
-			const seen = Atomics.load(sync.counter, 0);
-			const received = receiveMessageOnPort(sync.port);
-			if (received) {
-				const reply: SyncReply = received.message;
-				// A late reply to an earlier call that timed out; its caller already gave up.
-				if (reply.id !== id) continue;
-				if (!reply.ok) throw this.#decode(reply.e);
-				return reply.raw ? reply.v : this.#decode(reply.v);
+		const started = performance.now();
+		const deadline = started + timeoutMs;
+		// The caller's thread is blocked until this returns, so no timer of its own can say this wait: the loop does.
+		const saying = this.#syncWaits && new SyncWaitSaying(this.name, this.#syncWaits, method, args, started);
+		try {
+			for (;;) {
+				// Load before draining: a reply posted after the drain bumps the counter and voids the wait.
+				const seen = Atomics.load(sync.counter, 0);
+				const received = receiveMessageOnPort(sync.port);
+				if (received) {
+					const reply: SyncReply = received.message;
+					// A late reply to an earlier call that timed out; its caller already gave up.
+					if (reply.id !== id) continue;
+					if (!reply.ok) throw this.#decode(reply.e);
+					return reply.raw ? reply.v : this.#decode(reply.v);
+				}
+				// The death word is set before the counter is bumped, so a wake for it reads it here.
+				if (this.#death && Atomics.load(this.#death, 0) !== 0) {
+					throw this.#syncFailure(
+						RpcClosedError.forLink(this.name, `the other end died during sync RPC ${method}`),
+					);
+				}
+				const now = performance.now();
+				saying?.sayIfDue(now);
+				const remaining = deadline - now;
+				if (remaining <= 0) {
+					const timeout = new RpcTimeoutError(
+						`Sync RPC ${method} on ${this.name} got no reply within ${timeoutMs}ms`,
+					);
+					// A missed deadline is this call's latency, not the other end's death. Ask the other end for a sign
+					// of life first: when it answers, this caller alone fails and every other client goes on untouched.
+					// Only an unanswered probe says so through the shared word, which stops every other client's wait.
+					if (this.#death && !this.#probeAlive(saying)) Atomics.store(this.#death, 0, 1);
+					else if (this.#death) throw timeout;
+					throw this.#syncFailure(timeout);
+				}
+				// With a death word, wait in slices and read it after each: the death wake comes outside the reply
+				// channel. A slice also ends when the call is due to be said.
+				let slice = this.#death ? Math.min(remaining, DEATH_POLL_MS) : remaining;
+				if (saying) slice = Math.min(slice, Math.max(1, saying.untilDue(now)));
+				Atomics.wait(sync.counter, 0, seen, slice);
 			}
-			// The death word is set before the counter is bumped, so a wake for it reads it here.
-			if (this.#death && Atomics.load(this.#death, 0) !== 0) {
-				throw this.#syncFailure(RpcClosedError.forLink(this.name, `the other end died during sync RPC ${method}`));
-			}
-			const remaining = deadline - performance.now();
-			if (remaining <= 0) {
-				const timeout = new RpcTimeoutError(
-					`Sync RPC ${method} on ${this.name} got no reply within ${timeoutMs}ms`,
-				);
-				// A missed deadline is this call's latency, not the other end's death. Ask the other end for a sign of
-				// life first: when it answers, this caller alone fails and every other client goes on untouched. Only
-				// an unanswered probe says so through the shared word, which stops every other client's wait.
-				if (this.#death && !this.#probeAlive()) Atomics.store(this.#death, 0, 1);
-				else if (this.#death) throw timeout;
-				throw this.#syncFailure(timeout);
-			}
-			// With a death word, wait in slices and read it after each: the death wake comes outside the reply channel.
-			Atomics.wait(sync.counter, 0, seen, this.#death ? Math.min(remaining, DEATH_POLL_MS) : remaining);
+		} finally {
+			saying?.end();
 		}
 	}
 
@@ -673,9 +775,9 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	 * After a sync call missed its deadline: ask the other end whether it lives, within the probe's own bound. A
 	 * reply of any kind to the probe says it serves frames, so the missed deadline was latency. `false` when the
 	 * link has no probe ({@link RpcLinkOptions.syncProbe}), when it is closed or already known dead, or when the
-	 * probe itself got no reply.
+	 * probe itself got no reply. The call that missed its deadline still waits here, so `saying` goes on saying it.
 	 */
-	#probeAlive(): boolean {
+	#probeAlive(saying?: SyncWaitSaying): boolean {
 		const probe = this.#syncProbe;
 		const sync = this.#sync;
 		if (!probe || !sync || this.#closed !== undefined) return false;
@@ -698,9 +800,13 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 				continue;
 			}
 			if (this.#death && Atomics.load(this.#death, 0) !== 0) return false;
-			const left = deadline - performance.now();
+			const now = performance.now();
+			saying?.sayIfDue(now);
+			const left = deadline - now;
 			if (left <= 0) return false;
-			Atomics.wait(sync.counter, 0, seen, this.#death ? Math.min(left, DEATH_POLL_MS) : left);
+			let slice = this.#death ? Math.min(left, DEATH_POLL_MS) : left;
+			if (saying) slice = Math.min(slice, Math.max(1, saying.untilDue(now)));
+			Atomics.wait(sync.counter, 0, seen, slice);
 		}
 	}
 
