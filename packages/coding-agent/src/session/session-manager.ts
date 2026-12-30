@@ -5729,7 +5729,15 @@ export class SessionManager {
 				}
 				if (this.#diskEpoch !== epoch) {
 					try {
-						if (await this.#bodyMatchesStorage(sessionFile, body)) {
+						// Superseded while the body was in the store. After a restore to another session that body
+						// landed in the session left, and recording its publish here would make this session's next
+						// write fail against bytes it never wrote: only a body in the file this manager still writes
+						// says anything about its journal (checked again after the read, which a restore can overtake).
+						if (
+							sessionFile === this.#sessionFile &&
+							(await this.#bodyMatchesStorage(sessionFile, body)) &&
+							sessionFile === this.#sessionFile
+						) {
 							this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, body.identity);
 							if (
 								this.#released &&
@@ -6786,6 +6794,11 @@ export class SessionManager {
 		if (this.#heldBasis !== undefined) return;
 		const previousSessionFile = this.#sessionFile;
 		this.#closeWriterEventually();
+		// The restore resets the disk chain, so it moves the epoch as every chain reset does. Work queued for the
+		// view it replaces then skips, a rewrite not yet in the store fails its commit guard, and one already in
+		// the store settles on its superseded path (#runFencedAtomicRewrite) instead of marking the restored view
+		// current and recording that write's publish as the restored file's.
+		this.#diskEpoch++;
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 
