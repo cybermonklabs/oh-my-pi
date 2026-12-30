@@ -35,18 +35,10 @@ import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/open
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-<<<<<<< HEAD
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
-import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
-||||||| 571236a1085b
-import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
-=======
 import { calculateOpenAIUsageAccounting, filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
->>>>>>> 899836acd5f0
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
@@ -710,22 +702,14 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 	// The provider's text, not `errorDisplayText`: callers classify this error (auth,
 	// overflow, retry) from its message, and the display text holds local paths.
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-<<<<<<< HEAD
-	const error =
-		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
-	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
-||||||| 571236a1085b
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
-=======
 	if (AIError.is(AIError.classifyMessage(response), AIError.Flag.EmptyResponse)) {
 		return new AIError.ProviderResponseError(text, { kind: "empty-output" });
 	}
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
->>>>>>> 899836acd5f0
+	const error =
+		response.errorStatus === undefined
+			? new Error(text)
+			: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
+	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -1160,12 +1144,8 @@ export async function generateSummary(
 			rejected = { error, promptTokens, maxTokens, ceiling };
 			continue;
 		}
-<<<<<<< HEAD
 		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
-||||||| 571236a1085b
-=======
 		rejected = undefined;
->>>>>>> 899836acd5f0
 		start = end;
 		if (start >= llmMessages.length) return carriedSummary ?? "";
 	}
@@ -1345,17 +1325,9 @@ export interface HandoffFromContextOptions {
 	 * the session's payload/response hooks. Sending the same routing + payload
 	 * shape the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-<<<<<<< HEAD
-	 * prefix. `maxTokens` and `toolChoice` are set internally; `reasoning` too,
-	 * unless {@link conversationShaped}.
-||||||| 571236a1085b
-	 * prefix. `maxTokens`, `reasoning` and `toolChoice` are set internally and
-	 * override anything provided here.
-=======
 	 * prefix: providers key the cached conversation on the thinking settings too.
 	 * `maxTokens`, `toolChoice` and `toolFreeTurn` are set internally and override
-	 * anything provided here.
->>>>>>> 899836acd5f0
+	 * anything provided here; `reasoning` too, unless {@link conversationShaped}.
 	 */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
@@ -1366,7 +1338,6 @@ export interface HandoffFromContextOptions {
 	) => Promise<AssistantMessage>;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
-<<<<<<< HEAD
 	/** See {@link HandoffOptions.thinkingLevel}. Unused when {@link conversationShaped}. */
 	thinkingLevel?: ThinkingLevel;
 	/**
@@ -1381,11 +1352,6 @@ export interface HandoffFromContextOptions {
 	 * cold, and the auto-`tool_choice` retry could call tools inside the live conversation.
 	 */
 	liveSession?: boolean;
-||||||| 571236a1085b
-	/** See {@link HandoffOptions.thinkingLevel}. */
-	thinkingLevel?: ThinkingLevel;
-=======
->>>>>>> 899836acd5f0
 }
 
 /**
@@ -1416,35 +1382,22 @@ export async function generateHandoffFromContext(
 				`leave no room for output in its ${model.contextWindow}-token window`,
 		);
 	}
-<<<<<<< HEAD
-	const requestOptions: SimpleStreamOptions = {
-||||||| 571236a1085b
-	const requestOptions = {
-=======
 	// Anthropic Messages keys its messages cache on `tool_choice`, and a live turn sends none, so a `none` there
 	// would write the whole conversation to the cache again: the request goes out as `none` with `toolFreeTurn`, and
 	// the adapter sends no `tool_choice` (the live tools stay only for the cache) unless the request as sent, after
 	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
 	// `none` keeps the model from calling them.
 	const toolFreeTurn = isAnthropicMessagesModel(model);
-	const requestOptions = {
->>>>>>> 899836acd5f0
+	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document like a summary: without an explicit cap a local
 		// server falls back to its own (possibly unlimited) output limit, so a
 		// runaway stream never ends and maintenance never reaches its next method.
 		// Hitting the cap ends with `stopReason: "length"`, rejected below.
 		maxTokens: MAX_SUMMARY_TOKENS,
-<<<<<<< HEAD
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
 		toolChoice: "none",
-||||||| 571236a1085b
-		reasoning: resolveCompactionEffort(model, options.thinkingLevel),
-		toolChoice: "none" as const,
-=======
-		toolChoice: "none" as const,
 		toolFreeTurn,
->>>>>>> 899836acd5f0
 	};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
@@ -1452,16 +1405,12 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: options.liveSession ? undefined : {},
 	});
-<<<<<<< HEAD
-	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
-||||||| 571236a1085b
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
-=======
 	// An endpoint that accepts only `auto` refuses `none` with a 400: ask again with `auto` and take that reply's
-	// text, dropping any tool call it makes, since a further `none` request would be refused the same way.
-	const refusedNone = response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response);
+	// text, dropping any tool call it makes, since a further `none` request would be refused the same way. Not on
+	// the live session, which sends the request once.
+	const refusedNone =
+		response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response);
 	if (refusedNone) {
->>>>>>> 899836acd5f0
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
@@ -1476,6 +1425,7 @@ export async function generateHandoffFromContext(
 	if (
 		toolFreeTurn &&
 		!refusedNone &&
+		!options.liveSession &&
 		(response.stopReason === "toolUse" || response.stopReason === "stop") &&
 		response.content.at(-1)?.type === "toolCall"
 	) {
@@ -1529,9 +1479,9 @@ export async function generateHandoff(
 				signal,
 				initiatorOverride: options.initiatorOverride,
 				metadata: options.metadata,
-				reasoning: resolveCompactionEffort(model, options.thinkingLevel),
 			},
 			telemetry: options.telemetry,
+			thinkingLevel: options.thinkingLevel,
 		},
 	);
 }
@@ -2152,77 +2102,12 @@ export async function compact(
 		loadExtraContext: undefined,
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
 		summaryMaxTokens: options?.summaryMaxTokens ?? settings.summaryMaxTokens,
-<<<<<<< HEAD
-||||||| 571236a1085b
-		remoteSystemPrompt: options?.remoteSystemPrompt,
-		initiatorOverride: options?.initiatorOverride,
-		metadata: options?.metadata,
-		convertToLlm: options?.convertToLlm,
-		buildProviderContext: options?.buildProviderContext,
-		isUserAuthored: options?.isUserAuthored,
-		telemetry: options?.telemetry,
-		// Honor /model thinking selection on every fan-out summarizer.
-		// Without this propagation, generateSummary / generateTurnPrefixSummary
-		// see options?.thinkingLevel === undefined and resolveCompactionEffort
-		// silently falls back to Effort.High — the same defect e07b47ee4 fixed
-		// at the call sites, leaked back in here. See resolveCompactionEffort.
-		thinkingLevel: options?.thinkingLevel,
-		sessionId: options?.sessionId,
-		promptCacheKey: options?.promptCacheKey,
-=======
-		remoteSystemPrompt: options?.remoteSystemPrompt,
-		initiatorOverride: options?.initiatorOverride,
-		metadata: options?.metadata,
+		// Requests to `model` drop records only another model may read (919ebef72288).
 		convertToLlm: messages => filterAppendOnlyMessages(convert(messages), model),
-		materializeRequestImages: options?.materializeRequestImages,
-		buildProviderContext: options?.buildProviderContext,
-		isUserAuthored: options?.isUserAuthored,
-		telemetry: options?.telemetry,
-		// Honor /model thinking selection on every fan-out summarizer.
-		// Without this propagation, generateSummary / generateTurnPrefixSummary
-		// see options?.thinkingLevel === undefined and resolveCompactionEffort
-		// silently falls back to Effort.High — the same defect e07b47ee4 fixed
-		// at the call sites, leaked back in here. See resolveCompactionEffort.
-		thinkingLevel: options?.thinkingLevel,
-		sessionId: options?.sessionId,
-		promptCacheKey: options?.promptCacheKey,
->>>>>>> 899836acd5f0
 		remotePromptCacheKey:
 			options && Object.hasOwn(options, "remotePromptCacheKey")
 				? options.remotePromptCacheKey
 				: options?.promptCacheKey,
-<<<<<<< HEAD
-||||||| 571236a1085b
-		providerSessionState: options?.providerSessionState,
-		preferWebsockets: options?.preferWebsockets,
-		textVerbosity: options?.textVerbosity,
-		codexAccessPrograms: options?.codexAccessPrograms,
-		codexCompaction: options?.codexCompaction,
-		tools: options?.tools,
-		fetch: options?.fetch,
-		onPayload: options?.onPayload,
-		completeImpl: options?.completeImpl,
-		onRemoteUsage: options?.onRemoteUsage,
-		// The caller's opt-out must reach every summarization oneshot, otherwise
-		// an outer retry loop multiplies with the inner one (see SummaryOptions).
-		oneshotRetry: options?.oneshotRetry,
-=======
-		providerSessionState: options?.providerSessionState,
-		preferWebsockets: options?.preferWebsockets,
-		textVerbosity: options?.textVerbosity,
-		codexAccessPrograms: options?.codexAccessPrograms,
-		codexCompaction: options?.codexCompaction,
-		tools: options?.tools,
-		fetch: options?.fetch,
-		onPayload: options?.onPayload,
-		completeImpl: options?.completeImpl,
-		onRemoteUsage: options?.onRemoteUsage,
-		beforeDispatch: options?.beforeDispatch,
-		// The caller's opt-out must reach every summarization oneshot, otherwise
-		// an outer retry loop multiplies with the inner one (see SummaryOptions).
-		oneshotRetry: options?.oneshotRetry,
-		retryRateLimits: options?.retryRateLimits,
->>>>>>> 899836acd5f0
 	};
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
@@ -2389,7 +2274,7 @@ export async function compact(
 		// then serialize each one exactly as the request does.
 		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
 		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
-<<<<<<< HEAD
+		const materializeRequestImages = summaryOptions.materializeRequestImages;
 		const buildV2Request = async (
 			includeTail: boolean,
 		): Promise<{ request: CompactionV2Request; hasHistory: boolean }> => {
@@ -2399,11 +2284,6 @@ export async function compact(
 				cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
 			};
-||||||| 571236a1085b
-		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
-=======
-		const materializeRequestImages = summaryOptions.materializeRequestImages;
-		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
 			const sourceMessages = includeTail ? remoteMessages : remotePrefixMessages;
 			const firstOriginalIndex =
 				remotePrefixMessages.length - messagesToSummarize.length - turnPrefixMessages.length;
@@ -2411,7 +2291,6 @@ export async function compact(
 			for (let index = firstOriginalIndex; index < sourceMessages.length; index++) {
 				if (isUserAuthored(sourceMessages[index])) authoredIndices.push(index);
 			}
->>>>>>> 899836acd5f0
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
 			let outboundMessages = sourceMessages;
 			if (!live && materializeRequestImages) {
@@ -2438,30 +2317,12 @@ export async function compact(
 							},
 						)
 					: undefined;
-<<<<<<< HEAD
-||||||| 571236a1085b
-			const messages =
-				live?.messages ??
-				convertToLlm([
-					...(historySummary ? [historySummary] : []),
-					...(includeTail ? remoteMessages : remotePrefixMessages),
-				]);
-			const systemPrompt = live?.systemPrompt ?? remoteSystemPrompt;
-=======
-			const messages =
-				live?.messages ?? convertToLlm([...(historySummary ? [historySummary] : []), ...outboundMessages]);
-			const systemPrompt = live?.systemPrompt ?? remoteSystemPrompt;
->>>>>>> 899836acd5f0
 			const requestTools = live ? live.tools : summaryOptions.tools;
 			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
 			const { systemPrompt, messages } = defuseToolMarkup(model, {
 				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
 				messages:
-					live?.messages ??
-					convertToLlm([
-						...(historySummary ? [historySummary] : []),
-						...(includeTail ? remoteMessages : remotePrefixMessages),
-					]),
+					live?.messages ?? convertToLlm([...(historySummary ? [historySummary] : []), ...outboundMessages]),
 				tools: requestTools,
 			});
 			const hasHistory = messages.length > 0 || (historyBase?.length ?? 0) > 0;
@@ -2655,12 +2516,8 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
-<<<<<<< HEAD
 						isolateCompactionTransport: summaryOptions.isolateCompactionTransport,
-||||||| 571236a1085b
-=======
 						beforeDispatch: summaryOptions.beforeDispatch,
->>>>>>> 899836acd5f0
 					}),
 				{ signal },
 			);
@@ -2902,14 +2759,8 @@ export async function compact(
 						formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
-<<<<<<< HEAD
 					reasoning: nativeCompactionEffort(model, summaryOptions),
-||||||| 571236a1085b
-					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
-=======
-					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
 					disableReasoning: summaryOptions.thinkingLevel === ThinkingLevel.Off,
->>>>>>> 899836acd5f0
 				},
 				signal,
 				{
@@ -2919,13 +2770,9 @@ export async function compact(
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
-<<<<<<< HEAD
 					forceReasoningOff: summaryOptions.forceReasoningOff,
 					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
-||||||| 571236a1085b
-=======
 					retryRateLimits: summaryOptions.retryRateLimits,
->>>>>>> 899836acd5f0
 					completeImpl: summaryOptions.completeImpl,
 					beforeDispatch: summaryOptions.beforeDispatch,
 					telemetry: summaryOptions.telemetry,
