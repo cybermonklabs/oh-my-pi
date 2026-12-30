@@ -11,16 +11,44 @@
  *   else from `<NAME>` itself when the preload keeps it (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
  *   `MISTRAL_API_KEY` and the other names the product source does not read);
  * - OAuth logins and stored keys from the auth file `OMP_TEST_AUTH_DB` names, for example
- *   `OMP_TEST_AUTH_DB=$HOME/.omp/agent/testauth.db`. OAuth tokens are refreshed if expired and saved
- *   back to that file.
+ *   `OMP_TEST_AUTH_DB=$HOME/.omp/agent/testauth.db`. An expired OAuth login is refreshed here, as the
+ *   product's AuthStorage refreshes one (`getOAuthApiKey` refuses an expired login), and saved back to
+ *   that file.
+ * A setting that is not a secret (a region, a profile, a project) comes from `e2eSetting`, by the same
+ * names.
  *
- * A key given out here never shows in a provider error the process reads (./helpers/key-mask.ts).
+ * A secret given out here never shows in a response the process reads (./helpers/key-mask.ts). The token exchange of
+ * a refresh and the write that follows it are the exception: they run unmasked, so the auth file holds the
+ * credentials the endpoint sent and never a mask; an exchange the endpoint refuses is reported with every secret in
+ * it masked.
+ *
+ * An OAuth login is read, refreshed and saved under one kernel lock on `<file>.lock` (`tryAcquireFileLock` of
+ * pi-utils: an open-file-description lock on Linux, `flock(2)` on macOS, a named kernel object on Windows), so a second
+ * writer, in this process or another, waits until the first has saved and then reads what it saved. The system frees
+ * the lock when its holder ends, killed or not: there is nothing to take back and no process id to trust. A writer
+ * that cannot take the lock within `LOCK_WAIT_MS` reads, refreshes and saves nothing.
+ *
+ * The file is replaced whole: a new file, flushed to the disk, is swapped in by one call that leaves the file it
+ * replaced at a private name (./helpers/swap-file.ts), and the next writer removes the new files a killed writer left.
+ * A writer that takes no lock (a person, another tool) can still change the file. A refresh saves its login as a compare
+ * and swap: only while the file still holds the login this process read, byte for byte; a login that writer saved
+ * during the exchange is kept and used, and the refresh says on stderr that its own is not saved. When that writer
+ * changes the file after the last read and before the swap, the replaced file is kept beside it
+ * (`<file>.replaced-<uuid>`). Where the filesystem cannot swap, the helper hard-links the file to that private name and
+ * then renames the new file over it: a change that lands between the link and the rename is replaced unseen.
+ *
+ * Every loss is told on stderr and, while `bun test` still loads the file that asked for the login, as a failing test
+ * of that file named for it, so a run's summary names it: a save that replaced a login another writer saved, a save
+ * that failed, a login another writer removed while it refreshed, a lock not taken. A refresh that finds a newer
+ * login and uses it loses nothing, and says so on stderr alone.
  */
 import * as fs from "node:fs/promises";
-import { getOAuthApiKey } from "@oh-my-pi/pi-ai/oauth";
+import * as path from "node:path";
+import { getOAuthApiKey, normalizeOAuthCredentialExpiry, refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
-import { $flag, isEnoent } from "@oh-my-pi/pi-utils";
-import { maskKey } from "./helpers/key-mask";
+import { $flag, type FileLockHandle, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import { maskedError, maskKey, withoutMasking } from "./helpers/key-mask";
+import { fileSwap } from "./helpers/swap-file";
 
 /**
  * The API key for `envVar` (for example `OPENAI_API_KEY`) when E2E is 1: from `OMP_TEST_<envVar>`,
@@ -29,16 +57,23 @@ import { maskKey } from "./helpers/key-mask";
  * conditions: `describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))(...)`
  */
 export function e2eApiKey(envVar: string): string | undefined {
-	if (!$flag("E2E")) return undefined;
-	const key = Bun.env[`OMP_TEST_${envVar}`] || Bun.env[envVar];
-	if (!key) return undefined;
-	Bun.env[envVar] = key;
-	maskKey(key, envVar);
+	const key = e2eSetting(envVar);
+	if (key) maskKey(key, envVar);
 	return key;
 }
 
-/** The auth file of the OAuth logins and stored keys, from `OMP_TEST_AUTH_DB`; none when unset. */
-const AUTH_PATH = Bun.env.OMP_TEST_AUTH_DB || undefined;
+/**
+ * The value of a setting that is not a secret, `envVar` (for example `AWS_REGION`), when E2E is 1: read and set as
+ * `e2eApiKey` reads and sets a key, and not masked, so a response that repeats it (a model naming its region) arrives
+ * as it came.
+ */
+export function e2eSetting(envVar: string): string | undefined {
+	if (!$flag("E2E")) return undefined;
+	const value = Bun.env[`OMP_TEST_${envVar}`] || Bun.env[envVar];
+	if (!value) return undefined;
+	Bun.env[envVar] = value;
+	return value;
+}
 
 type ApiKeyCredential = {
 	type: "api_key";
@@ -53,65 +88,318 @@ type AuthCredential = ApiKeyCredential | OAuthCredentialEntry;
 
 type AuthStorage = Record<string, AuthCredential>;
 
-async function loadAuthStorage(): Promise<AuthStorage> {
-	if (!AUTH_PATH) return {};
+/** The text of the auth file at `file`; undefined when there is none. */
+async function readAuthText(file: string): Promise<string | undefined> {
 	try {
-		const content = await Bun.file(AUTH_PATH).text();
-		return JSON.parse(content);
+		return await Bun.file(file).text();
 	} catch (err) {
-		if (isEnoent(err)) return {};
+		if (isEnoent(err)) return undefined;
 		throw err;
 	}
 }
 
-async function saveAuthStorage(path: string, storage: AuthStorage): Promise<void> {
-	await Bun.write(path, JSON.stringify(storage, null, 2));
-	await fs.chmod(path, 0o600);
+/** What the auth file text `text` holds (nothing when there is no file). */
+function parseAuthStorage(text: string | undefined): AuthStorage {
+	return text === undefined ? {} : JSON.parse(text);
+}
+
+/** Each loss this process told (tellLoss), in order. */
+const lossesTold: string[] = [];
+
+/** The losses this process told so far: a row reads them. */
+export function authFileLosses(): readonly string[] {
+	return lossesTold;
+}
+
+/**
+ * Tell a loss: a login another writer saved was replaced, a save failed, or the lock was not taken. It goes to stderr
+ * and, while `bun test` still loads the file that asked for the login (the live legs resolve theirs as they load), it
+ * becomes a failing test of that file named for it: a run's summary shows failing tests, never what a passing file
+ * printed. In a plain process, or once the file's tests run, stderr and `authFileLosses` carry it.
+ */
+async function tellLoss(message: string): Promise<void> {
+	const line = `oauth.ts: ${message}`;
+	console.warn(line);
+	lossesTold.push(line);
+	try {
+		const { test } = await import("bun:test");
+		test(line, () => {
+			throw new Error(line);
+		});
+	} catch {
+		// Not a file `bun test` is loading: stderr and authFileLosses carry it.
+	}
+}
+
+/** The same JSON value written with its object keys in order, so two records compare by what they hold. */
+function canonical(value: unknown): string {
+	return JSON.stringify(value, (_key, inner: unknown) =>
+		inner && typeof inner === "object" && !Array.isArray(inner)
+			? Object.fromEntries(
+					Object.entries(inner).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
+				)
+			: inner,
+	);
+}
+
+/**
+ * The new files a writer of `file` left beside it when it was killed: `<file>.<pid>.<uuid>.tmp`, the name
+ * `saveAuthStorage` writes first. Runs under the auth file's lock, so no writer that takes it is writing one now. The
+ * file a killed writer had swapped out (`<file>.<pid>.<uuid>.old`) stays: it can hold a login a writer that takes no
+ * lock saved, and nothing here can tell.
+ */
+async function removeLeftoverWrites(file: string): Promise<void> {
+	const directory = path.dirname(file);
+	const prefix = `${path.basename(file)}.`;
+	for (const entry of await fs.readdir(directory)) {
+		if (!entry.startsWith(prefix) || !/^\d+\.[0-9a-f-]{36}\.tmp$/.test(entry.slice(prefix.length))) continue;
+		await fs.rm(path.join(directory, entry), { force: true });
+	}
+}
+
+/**
+ * Where the filesystem cannot swap: a hard link of `file` to `old`, then the rename of `temporary` over `file`. A file
+ * a writer that takes no lock puts at `file` between the link and the rename is replaced unseen: that window stays
+ * open here, and only here.
+ */
+async function linkThenRename(temporary: string, file: string, old: string): Promise<"swapped" | "missing"> {
+	try {
+		await fs.link(file, old);
+	} catch (error) {
+		if (isEnoent(error)) return "missing";
+		throw error;
+	}
+	await fs.rename(temporary, file);
+	return "swapped";
+}
+
+/**
+ * Write `storage` to `file`, under the auth file's lock, whole or not at all, over the text `expected`: into a new file
+ * beside it (mode 0600 from the start), flushed to the disk, then swapped in by one call that leaves the file it
+ * replaced at a private name (fileSwap; linkThenRename where the filesystem cannot swap). When the replaced file is not
+ * `expected`, a writer that takes no lock changed it after it was read: it is kept beside the auth file, and the loss
+ * is told with its name and `provider`'s. Gives back false, and changes nothing, when the file is gone: the caller
+ * reads it again. A reader never sees part of a file, and a writer killed on the way leaves `file` as it was; the next
+ * write removes the new file it left.
+ */
+async function saveAuthStorage(
+	file: string,
+	storage: AuthStorage,
+	expected: string,
+	provider: string,
+): Promise<boolean> {
+	await removeLeftoverWrites(file);
+	const writer = `${process.pid}.${crypto.randomUUID()}`;
+	const temporary = `${file}.${writer}.tmp`;
+	const old = `${file}.${writer}.old`;
+	await fs.writeFile(temporary, "", { flag: "wx", mode: 0o600 });
+	const ours = (await fs.stat(temporary)).ino;
+	try {
+		await Bun.write(temporary, JSON.stringify(storage, null, 2));
+		const written = await fs.open(temporary, "r+");
+		try {
+			await written.sync();
+		} finally {
+			await written.close();
+		}
+		let swapped = await fileSwap.swapInto(temporary, file, old);
+		if (swapped === "unsupported") swapped = await linkThenRename(temporary, file, old);
+		if (swapped === "missing") return false;
+		if ((await readAuthText(old)) === expected) {
+			await fs.rm(old, { force: true });
+			return true;
+		}
+		const kept = `${file}.replaced-${crypto.randomUUID()}`;
+		await fs.rename(old, kept);
+		await tellLoss(
+			`a writer that takes no lock changed ${file} after this process read it: this save of the ${provider} login replaced what that writer saved, which is kept at ${kept}`,
+		);
+		return true;
+	} finally {
+		// Only the new file this writer made: after a swap that stopped half way, the name can hold the replaced file.
+		const left = await fs.stat(temporary).catch(() => undefined);
+		if (left?.ino === ours) await fs.rm(temporary, { force: true });
+	}
+}
+
+/**
+ * Save `login` as `provider`'s login in the auth file at `file`, under its lock, as a compare and swap: only while the
+ * file holds, for `provider`, the same record, byte for byte as JSON, as `before`, the one this process read before it
+ * refreshed. Otherwise a writer that takes no lock saved a login meanwhile: that one is kept. Other logins in the file
+ * are kept as the file holds them. Gives back undefined when `login` was saved, else the record the file holds (null
+ * when it holds none).
+ */
+async function saveLogin(
+	file: string,
+	provider: string,
+	before: AuthCredential,
+	login: AuthCredential,
+): Promise<AuthCredential | null | undefined> {
+	for (;;) {
+		const text = await readAuthText(file);
+		if (text === undefined) return null;
+		const current = parseAuthStorage(text);
+		const saved = current[provider];
+		if (JSON.stringify(saved) !== JSON.stringify(before)) return saved ?? null;
+		current[provider] = login;
+		if (await saveAuthStorage(file, current, text, provider)) return undefined;
+	}
+}
+
+/** How long a writer waits for the auth file's lock before it reads, refreshes and saves nothing. */
+const LOCK_WAIT_MS = 30_000;
+
+/**
+ * Take the auth file's kernel lock (`<file>.lock`, tryAcquireFileLock), waiting up to `LOCK_WAIT_MS` while another
+ * writer, in this process or another, holds it. Gives back the lock, or why it was not taken.
+ */
+async function takeAuthFileLock(file: string): Promise<FileLockHandle | string> {
+	const until = performance.now() + LOCK_WAIT_MS;
+	for (;;) {
+		try {
+			const lock = tryAcquireFileLock(file);
+			if (lock) return lock;
+		} catch (error) {
+			return `could not lock ${path.resolve(file)}.lock (${error instanceof Error ? error.message : String(error)})`;
+		}
+		if (performance.now() >= until) {
+			return `${path.resolve(file)}.lock is still held by another writer after ${LOCK_WAIT_MS} ms`;
+		}
+		await Bun.sleep(10);
+	}
+}
+
+/**
+ * Run `operation`, an OAuth exchange or the key it gives, with the endpoint's bytes as they came, and report its
+ * failure with every secret in it masked: an endpoint that refuses a refresh can repeat the refresh token it was sent.
+ */
+async function unmaskedExchange<T>(operation: () => Promise<T>): Promise<T> {
+	try {
+		return await withoutMasking(operation);
+	} catch (error) {
+		throw maskedError(error);
+	}
+}
+
+/** The key `credentials`, a stored OAuth login, gives for `provider`, with the other logins of `storage` beside it. */
+async function keyOfStored(
+	provider: string,
+	storage: AuthStorage,
+	credentials: OAuthCredentials,
+): Promise<string | undefined> {
+	const fromStored = await unmaskedExchange(() =>
+		getOAuthApiKey(provider as OAuthProvider, { ...oauthLogins(storage), [provider]: credentials }),
+	);
+	if (!fromStored) return undefined;
+	maskKey(fromStored.apiKey, `${provider} key`);
+	maskKey(fromStored.newCredentials.access, `${provider} token`);
+	maskKey(fromStored.newCredentials.refresh, `${provider} refresh token`);
+	return fromStored.apiKey;
+}
+
+/** The OAuth logins of `storage`, as getOAuthApiKey takes them. */
+function oauthLogins(storage: AuthStorage): Record<string, OAuthCredentials> {
+	const logins: Record<string, OAuthCredentials> = {};
+	for (const [key, value] of Object.entries(storage)) {
+		if (value.type === "oauth") {
+			const { type: _, ...credentials } = value;
+			logins[key] = credentials;
+		}
+	}
+	return logins;
+}
+
+/** resolveApiKey's OAuth part, under the auth file's lock: read, refresh when expired, save. */
+async function resolveLockedLogin(file: string, provider: string): Promise<string | undefined> {
+	const storage = parseAuthStorage(await readAuthText(file));
+	const entry = storage[provider];
+	if (!entry) return undefined;
+	if (entry.type === "api_key") {
+		maskKey(entry.key, `${provider} key`);
+		return entry.key;
+	}
+	const oauthCredentials = oauthLogins(storage);
+	// getOAuthApiKey refuses an expired login: the product's AuthStorage refreshes one before it asks, and so does
+	// this helper.
+	const stored = oauthCredentials[provider];
+	const expired = Date.now() >= normalizeOAuthCredentialExpiry(provider, stored).expires;
+	// The exchange and the key it returns read the endpoint's own bytes: a credential the mask changed would be
+	// stored in place of the one the endpoint sent, and the login would be lost.
+	const result = await unmaskedExchange(async () => {
+		if (expired) {
+			maskKey(stored.refresh, `${provider} refresh token`);
+			oauthCredentials[provider] = await refreshOAuthToken(provider as OAuthProvider, stored);
+		}
+		return await getOAuthApiKey(provider as OAuthProvider, oauthCredentials);
+	});
+	if (!result) return undefined;
+	maskKey(result.apiKey, `${provider} key`);
+	maskKey(result.newCredentials.access, `${provider} token`);
+	maskKey(result.newCredentials.refresh, `${provider} refresh token`);
+	const login: AuthCredential = { type: "oauth", ...result.newCredentials };
+	// A login that did not change is not written again.
+	if (canonical(login) === canonical(entry)) return result.apiKey;
+
+	let kept: AuthCredential | null | undefined;
+	try {
+		kept = await saveLogin(file, provider, entry, login);
+	} catch (error) {
+		const shown = maskedError(error);
+		await tellLoss(
+			`saving the ${provider} login this refresh got in ${file} failed, so the file may still hold the login it replaced: ${shown instanceof Error ? shown.message : String(shown)}`,
+		);
+		return result.apiKey;
+	}
+	if (kept === undefined) return result.apiKey;
+	if (kept === null) {
+		await tellLoss(
+			`another writer removed the ${provider} login from ${file} while this refresh ran: the login this refresh got is not saved`,
+		);
+		return undefined;
+	}
+	// A writer that takes no lock saved a login during the exchange: it is kept and used, and nothing is lost.
+	console.warn(
+		`oauth.ts: another process changed the ${provider} login in the auth file while this refresh ran: this refresh is not saved, and what the file holds is used`,
+	);
+	if (kept.type === "api_key") {
+		maskKey(kept.key, `${provider} key`);
+		return kept.key;
+	}
+	const { type: _, ...credentials } = kept;
+	return await keyOfStored(provider, parseAuthStorage(await readAuthText(file)), credentials);
 }
 
 /**
  * Resolve API key for a provider from the auth file `OMP_TEST_AUTH_DB` names
  *
  * For API key credentials, returns the key directly.
- * For OAuth credentials, returns the access token (refreshing if expired and saving back).
+ * For OAuth credentials, returns the access token: an expired login is refreshed first and saved back, all under the
+ * auth file's lock. Undefined when the lock is not taken within `LOCK_WAIT_MS` (a loss, told).
  *
  * For google-gemini-cli and google-antigravity, returns JSON-encoded { token, projectId }
  */
 export async function resolveApiKey(provider: string): Promise<string | undefined> {
 	if (!$flag("E2E")) return undefined;
 
-	const storage = await loadAuthStorage();
-	const entry = storage[provider];
-
+	// The auth file of the OAuth logins and stored keys, from `OMP_TEST_AUTH_DB`; none when unset.
+	const authPath = Bun.env.OMP_TEST_AUTH_DB || undefined;
+	if (!authPath) return undefined;
+	const entry = parseAuthStorage(await readAuthText(authPath))[provider];
 	if (!entry) return undefined;
-
 	if (entry.type === "api_key") {
 		maskKey(entry.key, `${provider} key`);
 		return entry.key;
 	}
+	if (entry.type !== "oauth") return undefined;
 
-	if (entry.type === "oauth") {
-		// Build OAuthCredentials record for getOAuthApiKey
-		const oauthCredentials: Record<string, OAuthCredentials> = {};
-		for (const [key, value] of Object.entries(storage)) {
-			if (value.type === "oauth") {
-				const { type: _, ...creds } = value;
-				oauthCredentials[key] = creds;
-			}
-		}
-
-		const result = await getOAuthApiKey(provider as OAuthProvider, oauthCredentials);
-		if (!result) return undefined;
-
-		// Save refreshed credentials back to the auth file
-		storage[provider] = { type: "oauth", ...result.newCredentials };
-		if (AUTH_PATH) await saveAuthStorage(AUTH_PATH, storage);
-
-		maskKey(result.apiKey, `${provider} key`);
-		maskKey(result.newCredentials.access, `${provider} token`);
-		maskKey(result.newCredentials.refresh, `${provider} refresh token`);
-		return result.apiKey;
+	const lock = await takeAuthFileLock(authPath);
+	if (typeof lock === "string") {
+		await tellLoss(`${lock}: the ${provider} login is not read, refreshed or saved`);
+		return undefined;
 	}
-
-	return undefined;
+	try {
+		return await resolveLockedLogin(authPath, provider);
+	} finally {
+		lock.release();
+	}
 }
