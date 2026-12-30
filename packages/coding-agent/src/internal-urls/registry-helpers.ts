@@ -4,11 +4,11 @@
  */
 
 import * as path from "node:path";
+import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 <<<<<<< HEAD
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
-import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { ResolveContext } from "./types";
@@ -71,15 +71,13 @@ export function artifactsDirsFromRegistry(options?: {
 	preferredDir?: string;
 	diskTranscriptsOnly?: boolean;
 }): string[] {
-	const dirs: string[] = [];
 ||||||| 571236a1085b
 export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
-	const dirs: string[] = [];
 =======
 export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
+>>>>>>> 0937feb22ad2
 	// A set keeps first-insertion order and dedupes each dir in constant time.
 	const dirs = new Set<string>();
->>>>>>> 0937feb22ad2
 	const addDir = (dir: string | null | undefined) => {
 		if (dir) dirs.add(dir);
 	};
@@ -160,24 +158,11 @@ export async function sessionFilesFromDisk(
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
 	const seenDirs = new Set<string>();
-<<<<<<< HEAD
-	const recordFile = (dir: string, entry: Dirent): void => {
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
-		if (entry.name === CHANGE_JOURNAL_FILE || entry.name.startsWith("__advisor")) return;
-		const id = entry.name.slice(0, -".jsonl".length);
-		const file = path.join(dir, entry.name);
-||||||| 571236a1085b
-	const recordFile = (dir: string, entry: Dirent): void => {
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
-		if (entry.name.startsWith("__advisor")) return;
-		const id = entry.name.slice(0, -".jsonl".length);
-		const file = path.join(dir, entry.name);
-=======
 	const recordFile = (file: string): void => {
 		const name = path.basename(file);
-		if (!name.endsWith(".jsonl") || name.startsWith("__advisor")) return;
+		if (!name.endsWith(".jsonl")) return;
+		if (name === CHANGE_JOURNAL_FILE || name.startsWith("__advisor")) return;
 		const id = name.slice(0, -".jsonl".length);
->>>>>>> 0937feb22ad2
 		if (options?.preserveDuplicates) {
 			const files = found as Map<string, string[]>;
 			const candidates = files.get(id);
