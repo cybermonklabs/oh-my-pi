@@ -6020,7 +6020,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveToolCommandTool,
+			// A tool a held change disabled stays declared until the prompt is rebuilt: its calls get the reason.
+			resolveFallbackTool: (name, advertised) =>
+				resolveToolCommandTool(name, advertised) ?? (hasSession ? session.heldToolRefusalTool(name) : undefined),
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
