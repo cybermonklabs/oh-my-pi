@@ -23,7 +23,7 @@ use std::{
 use crate::obash_support::{command, finish, obash};
 
 /// Whether the real zsh is zsh 5.9, the oracle (it reports the test
-/// uncompared when not).
+/// uncompared when not; a missing zsh also fails it, [`zsh_oracle::exists`]).
 fn have_zsh() -> bool {
 	zsh_oracle::is_zsh_5_9()
 }
