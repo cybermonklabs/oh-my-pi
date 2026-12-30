@@ -4872,8 +4872,11 @@ export interface PredictedWord {
 }
 
 /**
- * The record of each of `pids` that is alive (zombies and unknown pids
- * skipped), from one process-table scan. Empty on Windows.
+ * The record of each of `pids` that is alive, reading those processes alone.
+ *
+ * Zombies and unknown pids are skipped, and so is a Linux thread id that
+ * leads no process. The records keep the caller's order, each pid once.
+ * Empty on Windows.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
 

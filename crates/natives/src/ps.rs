@@ -354,8 +354,11 @@ pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Ve
 	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
-/// The record of each of `pids` that is alive (zombies and unknown pids
-/// skipped), from one process-table scan. Empty on Windows.
+/// The record of each of `pids` that is alive, reading those processes alone.
+///
+/// Zombies and unknown pids are skipped, and so is a Linux thread id that
+/// leads no process. The records keep the caller's order, each pid once.
+/// Empty on Windows.
 #[napi]
 pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 	scan::info(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
@@ -383,38 +386,109 @@ pub fn kill_process_family(pids: Vec<i32>) -> Result<u32> {
 /// process table.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod scan {
-	use std::io;
+	use std::{collections::HashSet, io};
 
 	use omp_builtins::proc_sys;
 	use omp_shell::sys::proc::{self, ProcInfo, ProcState};
+	use rayon::prelude::*;
 
 	use super::TaggedProcess;
 
+	/// Each process's environment is read before its record: another user's
+	/// process refuses that read at once, and a record costs the kernel more
+	/// than an environment ([`proc::pids`]), so only the processes that carry
+	/// the variable have their records read ([`tagged_record`]). On a busy
+	/// Linux host one record can take seconds: on a host with 33,000
+	/// processes about 40 records, all of workqueue kernel threads, took
+	/// 1 to 2.4 s each, 51 of the 53 s that reading every record took. The
+	/// scan runs on the JavaScript thread (a project move's freeze waits on
+	/// it), so it must not read a record it does not need. The reads are
+	/// independent, so they run on the rayon pool: a host with tens of
+	/// thousands of processes still takes one read per process.
 	pub fn with_env_prefix(name: &str, prefix: &str) -> io::Result<Vec<TaggedProcess>> {
 		let me = std::process::id() as i32;
-		live(|p| {
-			if p.pid == me {
-				return None;
-			}
-			let value = proc_sys::env_value(p.pid, name.as_bytes())?;
-			let value = String::from_utf8(value).ok()?;
-			value.starts_with(prefix).then_some(Some(value))
-		})
+		let tag = |pid: i32| {
+			let value = String::from_utf8(proc_sys::env_value(pid, name.as_bytes())?).ok()?;
+			value.starts_with(prefix).then_some(value)
+		};
+		records(tagged(proc::pids()?, me, tag, proc::info))
 	}
 
+	/// The processes of `pids` (but `me`) whose `tag` reads a value, each
+	/// with that value. `record` is read only for those ([`tagged_record`]).
+	pub(super) fn tagged(
+		pids: Vec<i32>,
+		me: i32,
+		tag: impl Fn(i32) -> Option<String> + Sync,
+		record: impl Fn(i32) -> Option<ProcInfo> + Sync,
+	) -> Vec<(ProcInfo, Option<String>)> {
+		pids
+			.into_par_iter()
+			.filter(|&pid| pid != me)
+			.filter_map(|pid| tagged_record(pid, &tag, &record))
+			.map(|(p, value)| (p, Some(value)))
+			.collect()
+	}
+
+	/// `pid`'s record and the tag `tag` reads from it, both of one process.
+	///
+	/// The process can exit and another take its pid between two reads, so
+	/// the tag that counts is read between two records, and the pair is
+	/// rejected when their recorded starts differ. A process that takes the
+	/// pid and starts in the same clock tick (10 ms on Linux) is not told
+	/// apart: the recorded start is the only identity a record holds. The
+	/// first tag read only spares the records of untagged processes.
+	pub(super) fn tagged_record(
+		pid: i32,
+		tag: impl Fn(i32) -> Option<String>,
+		record: impl Fn(i32) -> Option<ProcInfo>,
+	) -> Option<(ProcInfo, String)> {
+		tag(pid)?;
+		let before = record(pid)?;
+		let value = tag(pid)?;
+		let after = record(pid)?;
+		(after.start == before.start).then_some((after, value))
+	}
+
+	/// Reads the records of `pids` alone, never the rest of the table.
 	pub fn info(pids: &[i32]) -> io::Result<Vec<TaggedProcess>> {
-		live(|p| pids.contains(&p.pid).then_some(None))
+		let mut seen = HashSet::with_capacity(pids.len());
+		records(
+			pids
+				.iter()
+				.copied()
+				.filter(|&pid| pid > 0 && seen.insert(pid) && leads_thread_group(pid))
+				.filter_map(|pid| Some((proc::info(pid)?, None))),
+		)
 	}
 
-	/// The records of the live (not zombie) processes `select` picks, from
-	/// one process-table scan; `select` also gives the record's `env_value`.
-	fn live(select: impl Fn(&ProcInfo) -> Option<Option<String>>) -> io::Result<Vec<TaggedProcess>> {
+	/// Whether `pid` is a process and not another thread of one: Linux opens
+	/// `/proc/<tid>` for any thread, though its listing names only the thread
+	/// group leaders, which are the processes. `Tgid:` is read from the bytes
+	/// of the status file ([`proc_sys::status_value`]): a process whose name
+	/// is not UTF-8 is still a process, and a live omp dropped here would
+	/// pass its tagged processes to another omp as orphans.
+	#[cfg(target_os = "linux")]
+	fn leads_thread_group(pid: i32) -> bool {
+		proc_sys::status_value(pid, "Tgid:").and_then(|tgid| tgid.parse::<i32>().ok()) == Some(pid)
+	}
+
+	/// macOS thread ids are not pids, so a pid with a record is a process.
+	#[cfg(target_os = "macos")]
+	const fn leads_thread_group(_pid: i32) -> bool {
+		true
+	}
+
+	/// The record of each live (not zombie) process of `found`, with its
+	/// `env_value`.
+	fn records(
+		found: impl IntoIterator<Item = (ProcInfo, Option<String>)>,
+	) -> io::Result<Vec<TaggedProcess>> {
 		let epoch_ms = super::start_to_epoch_ms()
 			.ok_or_else(|| io::Error::other("the kernel boot time is unavailable"))?;
-		Ok(proc::list()?
+		Ok(found
 			.into_iter()
-			.filter(|p| p.state != ProcState::Zombie)
-			.filter_map(|p| select(&p).map(|env_value| (p, env_value)))
+			.filter(|(p, _)| p.state != ProcState::Zombie)
 			.map(|(p, env_value)| TaggedProcess {
 				pid: p.pid,
 				ppid: p.ppid,
@@ -448,8 +522,15 @@ mod scan {
 			.ok()
 	}
 
+	/// The family needs every process's parent, group and session, so the
+	/// whole table is read; the records are independent reads, taken on the
+	/// rayon pool so the kill does not wait for tens of thousands of them in
+	/// a row.
 	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
-		let table = proc::list()?;
+		let table: Vec<ProcInfo> = proc::pids()?
+			.into_par_iter()
+			.filter_map(proc::info)
+			.collect();
 		let roots: Vec<ProcInfo> = table
 			.iter()
 			.filter(|p| pids.contains(&p.pid))
@@ -506,7 +587,7 @@ mod tests {
 		time::{Duration, Instant},
 	};
 
-	use omp_shell::sys::proc::{self, ProcState};
+	use omp_shell::sys::proc::{self, ProcInfo, ProcState};
 
 	use super::{
 		TaggedProcess, kill_process_family, list_processes_with_env_prefix, process_info,
@@ -730,6 +811,179 @@ mod tests {
 		let now = now_ms();
 		assert!((now - 60_000.0..=now + 60_000.0).contains(&p.started_at));
 		assert!(process_info(Vec::new()).unwrap().is_empty());
+	}
+
+	#[test]
+	fn process_info_keeps_the_callers_order_and_each_pid_once() {
+		let me = std::process::id() as i32;
+		let parent = std::os::unix::process::parent_id() as i32;
+		let pids = |asked: Vec<i32>| {
+			let found = process_info(asked).unwrap();
+			found.iter().map(|p| p.pid).collect::<Vec<_>>()
+		};
+		assert_eq!(pids(vec![me, -1, parent, me, 0]), [me, parent]);
+		assert_eq!(pids(vec![parent, me, parent]), [parent, me]);
+	}
+
+	/// If this regresses, a thread id is taken for a live process: Linux opens
+	/// `/proc/<tid>` for any thread, though only processes are listed.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_info_skips_a_thread_that_is_no_process() {
+		let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+		let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+		let thread = std::thread::spawn(move || {
+			// SAFETY: gettid has no preconditions.
+			tid_tx.send(unsafe { libc::gettid() }).unwrap();
+			stop_rx.recv().ok();
+		});
+		let tid = tid_rx.recv().unwrap();
+		let me = std::process::id() as i32;
+		assert_ne!(tid, me);
+		assert!(proc::info(tid).is_some(), "the thread's own record is readable");
+		let found = process_info(vec![tid, me]).unwrap();
+		assert_eq!(found.iter().map(|p| p.pid).collect::<Vec<_>>(), [me]);
+		drop(stop_tx);
+		thread.join().unwrap();
+	}
+
+	/// If this regresses, a live omp whose name is not UTF-8 looks gone, and
+	/// session cleanup takes its tagged processes for orphans: the kernel
+	/// takes any bytes as a name, and `/proc/<pid>/status` shows them raw.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn records_a_process_whose_name_is_not_utf8() {
+		use std::io::BufRead;
+
+		let mut tagged = Tagged::new();
+		let mut command = Command::new("/bin/sh");
+		// Not ending with `sleep`: the shell would exec it and lose the name.
+		let script = r"printf 'omp\377name' > /proc/$$/comm && echo named && sleep 60; exit 0";
+		command.args(["-c", script]);
+		let pid = tagged.spawn(command, libc::SIG_IGN, Stdio::piped());
+		let stdout = tagged.children.last_mut().unwrap().stdout.take().unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(stdout)
+			.read_line(&mut line)
+			.unwrap();
+		assert_eq!(line, "named\n");
+		let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap();
+		assert_eq!(comm, b"omp\xffname\n");
+		let found = process_info(vec![pid]).unwrap();
+		let found: Vec<_> = found.iter().map(|p| (p.pid, p.ignores_hangup)).collect();
+		assert_eq!(found, [(pid, true)]);
+		let scanned = tagged.list();
+		let scanned = scanned
+			.iter()
+			.find(|p| p.pid == pid)
+			.map(|p| p.ignores_hangup);
+		assert_eq!(scanned, Some(true));
+	}
+
+	/// If this regresses, the env scan reads the record of every process on
+	/// the host. On a busy host with 33,000 processes that took 16 to 54 s,
+	/// with the JavaScript thread of a runtime blocked and the project move
+	/// that froze it waiting.
+	#[test]
+	fn env_scan_reads_records_of_tagged_processes_only() {
+		let read = std::sync::Mutex::new(Vec::new());
+		let record = |pid| {
+			read.lock().unwrap().push(pid);
+			Some(ProcInfo {
+				pid,
+				ppid: 1,
+				pgid: pid,
+				sid: pid,
+				state: ProcState::Sleeping,
+				name: Default::default(),
+				start: 100,
+			})
+		};
+		let me = 500;
+		let tag = |pid| [7, me].contains(&pid).then(|| format!("tag of {pid}"));
+		let found = super::scan::tagged((1..=1000).collect(), me, tag, record);
+		let found: Vec<_> = found.into_iter().map(|(p, tag)| (p.pid, tag)).collect();
+		assert_eq!(
+			found,
+			[(7, Some("tag of 7".to_owned()))],
+			"only the tagged process, never the caller"
+		);
+		assert_eq!(
+			*read.lock().unwrap(),
+			[7, 7],
+			"one record before the tag is read again, one after"
+		);
+	}
+
+	/// One pid read four times, held by `first` until read `reuse_at` and by
+	/// `second` from then on; a holder is its start time and its tag.
+	struct Reused {
+		reads:    AtomicU32,
+		reuse_at: u32,
+		first:    (u64, Option<&'static str>),
+		second:   (u64, Option<&'static str>),
+	}
+
+	impl Reused {
+		fn holder(&self) -> (u64, Option<&'static str>) {
+			if self.reads.fetch_add(1, Ordering::Relaxed) < self.reuse_at {
+				self.first
+			} else {
+				self.second
+			}
+		}
+
+		fn scan(&self) -> Option<(ProcInfo, String)> {
+			let record = |pid| {
+				let start = self.holder().0;
+				let state = ProcState::Sleeping;
+				Some(ProcInfo {
+					pid,
+					ppid: 1,
+					pgid: pid,
+					sid: pid,
+					state,
+					name: Default::default(),
+					start,
+				})
+			};
+			super::scan::tagged_record(7, |_| self.holder().1.map(str::to_owned), record)
+		}
+	}
+
+	/// If this regresses, session cleanup kills an untagged process that took
+	/// the pid of a tagged one between the scan's reads.
+	#[test]
+	fn env_scan_never_pairs_a_tag_with_the_record_of_a_reused_pid() {
+		let tags = [(100, Some("tag of 100")), (200, None), (300, Some("tag of 300"))];
+		for first in tags {
+			for second in tags.into_iter().filter(|holder| holder.0 != first.0) {
+				for reuse_at in 1..=4 {
+					let reused = Reused { reads: AtomicU32::new(0), reuse_at, first, second };
+					if let Some((p, tag)) = reused.scan() {
+						assert_eq!(
+							tag,
+							format!("tag of {}", p.start),
+							"{first:?} then {second:?} at {reuse_at}"
+						);
+					}
+				}
+			}
+			let alone = Reused { reads: AtomicU32::new(0), reuse_at: u32::MAX, first, second: first };
+			let found = alone.scan().map(|(p, tag)| (p.start, tag));
+			assert_eq!(found, first.1.map(|tag| (first.0, tag.to_owned())), "{first:?} alone");
+		}
+	}
+
+	/// The bracket's limit, by design: a process that takes the pid in the
+	/// same clock tick has the same recorded start, so the scan cannot tell
+	/// it from the process whose tag it read.
+	#[test]
+	fn env_scan_tells_reused_pids_apart_only_by_recorded_start() {
+		let first = (100, Some("tag of 100"));
+		let reused = Reused { reads: AtomicU32::new(0), reuse_at: 3, first, second: (100, None) };
+		let found = reused.scan().map(|(p, tag)| (p.start, tag));
+		assert_eq!(found, Some((100, "tag of 100".to_owned())));
 	}
 
 	#[test]
