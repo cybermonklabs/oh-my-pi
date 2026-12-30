@@ -1191,6 +1191,10 @@ fn stop_counting<T>(s: &mut Slot<T>) {
 /// process then goes to a thread of the caller's that takes it, never to
 /// this one, which would record it late (a shell's handler only records a
 /// signal, and its main thread may act on later input first).
+///
+/// Fails, with nothing opened, where the signals cannot be blocked, the
+/// thread cannot be made, or the calling thread cannot get its mask back:
+/// that thread then keeps the signals blocked, so the open does not go on.
 fn spawn_helper<T, F>(
 	shared: Arc<Shared<T>>,
 	node: Arc<Node>,
@@ -1200,10 +1204,15 @@ where
 	T: TruncateRegular + Send + 'static,
 	F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 {
+	let ours = Arc::clone(&shared);
 	// The new thread inherits the calling thread's mask, so it never runs
-	// with the signals open; the guard restores the caller's mask.
-	let _blocked = SignalsBlocked::new();
-	thread::Builder::new()
+	// with the signals open.
+	let blocked = SignalsBlocked::new()?;
+	// Held across the start and the return of the mask: the thread's first
+	// look at the slot, its check of `cancelled`, comes once this thread
+	// knows whether it has its mask back.
+	let mut slot = ours.slot.lock();
+	let spawned = thread::Builder::new()
 		.name("fifo-open".to_owned())
 		.stack_size(64 << 10)
 		.spawn(move || {
@@ -1333,7 +1342,18 @@ where
 			if let Some(w) = waker {
 				w.wake();
 			}
-		})
+		});
+	if let Err(refused) = blocked.restore() {
+		// The thread, if made, opens nothing: it ends at its check of
+		// `cancelled`, which waits for the slot.
+		slot.cancelled = true;
+		drop(slot);
+		if let Ok(helper) = spawned {
+			let _ = helper.join();
+		}
+		return Err(refused);
+	}
+	spawned
 }
 
 /// How long a drop waits for a helper that opens the name while the name
@@ -1343,8 +1363,9 @@ where
 pub(crate) const LEAVE_AFTER: Duration = Duration::from_secs(1);
 
 /// Blocks every signal but [`SignalsBlocked::FAULTS`] in the calling thread
-/// until dropped, which restores the mask it found, a block of glibc's
-/// signals 32 and 33 included ([`restore_mask`]).
+/// until [`SignalsBlocked::restore`] puts back the mask it found, a block of
+/// glibc's signals 32 and 33 included ([`restore_mask`]).
+#[must_use = "the calling thread keeps the signals blocked until `restore`"]
 struct SignalsBlocked(libc::sigset_t);
 
 impl SignalsBlocked {
@@ -1354,29 +1375,33 @@ impl SignalsBlocked {
 	const FAULTS: [libc::c_int; 6] =
 		[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS];
 
-	fn new() -> Self {
+	/// Fails, with the mask unchanged, where the block is refused.
+	fn new() -> io::Result<Self> {
 		// SAFETY: plain data, filled by sigfillset / pthread_sigmask.
 		let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
 		// SAFETY: as above.
 		let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
 		// SAFETY: both sets are valid for the calls, and each signal number
 		// is a valid one.
-		unsafe {
+		let rc = unsafe {
 			libc::sigfillset(&raw mut blocked);
 			for sig in Self::FAULTS {
 				libc::sigdelset(&raw mut blocked, sig);
 			}
-			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old)
+		};
+		if rc != 0 {
+			return Err(io::Error::from_raw_os_error(rc));
 		}
 		// `old` is the kernel's answer, glibc's signals 32 and 33 included:
 		// glibc leaves them out only of a set it sets.
-		Self(old)
+		Ok(Self(old))
 	}
-}
 
-impl Drop for SignalsBlocked {
-	fn drop(&mut self) {
-		restore_mask(&self.0);
+	/// Put back the mask [`SignalsBlocked::new`] found. Where that is
+	/// refused, the error: the calling thread keeps the signals blocked.
+	fn restore(self) -> io::Result<()> {
+		restore_mask(&self.0)
 	}
 }
 
@@ -1387,13 +1412,13 @@ impl Drop for SignalsBlocked {
 /// had (one made with the system call). The twin of
 /// `pi_shell::sys::restore_mask`, which this crate cannot call: pi-shell
 /// depends on it.
-fn restore_mask(old: &libc::sigset_t) {
+fn restore_mask(old: &libc::sigset_t) -> io::Result<()> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
 		const _: () = assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
 		// SAFETY: `old` is an initialized set at least as large as the
 		// kernel's, which the kernel only reads; no old set is wanted.
-		unsafe {
+		let rc = unsafe {
 			libc::syscall(
 				libc::SYS_rt_sigprocmask,
 				libc::SIG_SETMASK,
@@ -1402,11 +1427,21 @@ fn restore_mask(old: &libc::sigset_t) {
 				size_of::<u64>(),
 			)
 		};
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	{
 		// SAFETY: `old` is the mask pthread_sigmask gave this thread.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+		let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::from_raw_os_error(rc))
+		}
 	}
 }
 
