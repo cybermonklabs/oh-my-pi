@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	type SessionStorage,
+	sessionLeaseId,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { holdAsAnOlderLinuxBuild } from "../helpers/older-build-lock";
@@ -117,6 +122,61 @@ describe("session lease probe", () => {
 		release?.();
 		expect(isSessionLeaseHeld(sessionId)).toBe(false);
 	});
+
+	// A history read is this session's only where no other process held the claim its own write takes. File storage
+	// claims a session under its own id whatever the path, a subagent transcript too, where SQL storage claims under the
+	// parent session's lease. If this regresses to the parent's lease, a transcript read while another process held
+	// only the parent counts as held elsewhere, and one read while another process wrote the transcript does not.
+	it.skipIf(process.platform === "win32")(
+		"tells whether another process holds the claim a session's own id takes, a subagent transcript's too",
+		async () => {
+			using tempDir = TempDir.createSync("@omp-lease-elsewhere-");
+			const fileStorage = new FileSessionStorage();
+			// Asked as the session manager asks, through the storage interface with the session's file.
+			const storage: SessionStorage = fileStorage;
+			const parentId = uniqueId("parent");
+			const transcriptId = uniqueId("transcript");
+			const parentStem = tempDir.join(`2026-11-17T00-00-00-000Z_${parentId}`);
+			const parentFile = `${parentStem}.jsonl`;
+			const transcriptFile = path.join(parentStem, "task-agent.jsonl");
+			// The control that a lease derived from the path is the parent's: the key this row must not use.
+			expect(sessionLeaseId(transcriptFile)).toBe(parentId);
+			const answers: Record<string, boolean | undefined> = {
+				nobody: await storage.sessionClaimHeldElsewhere?.(transcriptId, transcriptFile),
+			};
+			const parentOwner = await spawnOwner(tempDir, parentId);
+			try {
+				answers.parentHeldElsewhere = await storage.sessionClaimHeldElsewhere?.(transcriptId, transcriptFile);
+				answers.parentItself = await storage.sessionClaimHeldElsewhere?.(parentId, parentFile);
+			} finally {
+				parentOwner.stdin.end();
+				await parentOwner.exited;
+			}
+			const transcriptOwner = await spawnOwner(tempDir, transcriptId);
+			try {
+				answers.transcriptHeldElsewhere = await storage.sessionClaimHeldElsewhere?.(transcriptId, transcriptFile);
+			} finally {
+				transcriptOwner.stdin.end();
+				await transcriptOwner.exited;
+			}
+			const release = fileStorage.claimSession(transcriptId, transcriptFile);
+			try {
+				// The control that this process's own claim is a held lease, which the answer must not count.
+				expect([release === null, isSessionLeaseHeld(transcriptId)]).toEqual([false, true]);
+				answers.heldHere = await storage.sessionClaimHeldElsewhere?.(transcriptId, transcriptFile);
+			} finally {
+				release?.();
+			}
+			expect(answers).toEqual({
+				nobody: false,
+				parentHeldElsewhere: false,
+				parentItself: true,
+				transcriptHeldElsewhere: true,
+				heldHere: false,
+			});
+		},
+		30_000,
+	);
 
 	it("never makes a concurrent claim fail", async () => {
 		using tempDir = TempDir.createSync("@omp-lease-race-");

@@ -197,6 +197,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	acquireSessionClaim: true,
 	sessionClaimLost: true,
 	sessionClaimHolder: true,
+	sessionClaimHeldElsewhere: true,
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
 	deleteSessionWithArtifactsIf: true,

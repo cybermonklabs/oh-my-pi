@@ -37,6 +37,7 @@ import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
 	isCanonicalSessionIdPrefix,
+	isSessionLeaseHeld,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	type SessionAcquireOptions,
@@ -4257,6 +4258,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly sessionClaimLost: SessionStorage["sessionClaimLost"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
+	/** {@link SessionStorage.sessionClaimHeldElsewhere}, set as {@link claimSession} is. */
+	readonly sessionClaimHeldElsewhere: SessionStorage["sessionClaimHeldElsewhere"];
 	/** {@link SessionStorage.retargetWriterClaim}, set as {@link claimSession} is. */
 	readonly retargetWriterClaim: SessionStorage["retargetWriterClaim"];
 	/** {@link SessionStorage.releaseHeldClaims}, set as {@link claimSession} is: within the release's bound. */
@@ -4320,6 +4323,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
+		// The lease a claim of `sessionId` at `file` takes: a subagent transcript's is its parent session's.
+		this.sessionClaimHeldElsewhere = (sessionId, file) =>
+			backend.claimHeldElsewhere(sessionLeaseId(file) ?? sessionId);
 		this.retargetWriterClaim = (sessionId, file) => {
 			const slot = writers.get(sessionId);
 			if (slot && slot.count > 0) slot.path = file;
@@ -5569,6 +5575,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
 		} catch (err) {
 			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, ...storeErrorFields(err) });
+			return undefined;
+		}
+	}
+
+	/**
+	 * Whether a process other than this one holds the lease `leaseId` (see {@link sessionLeaseId}) now, observed
+	 * without taking it: a lease row whose heartbeat has not expired and that another process wrote (PostgreSQL,
+	 * MySQL), or the OS lock another process holds (a SQLite file). `undefined` when it cannot be read.
+	 */
+	async claimHeldElsewhere(leaseId: string): Promise<boolean | undefined> {
+		if (this.#gate === "lock") {
+			const key = `${sqliteFileIdentity(this.#sqliteFile ?? "", false)}\n${leaseId}`;
+			// This process holds the lock: no other process can.
+			if (sqliteLocks.has(key)) return false;
+			return isSessionLeaseHeld(key) ?? undefined;
+		}
+		if (this.#gate !== "row") return undefined;
+		try {
+			const opening = this.#pendingOpen();
+			if (opening) await opening;
+			const [row] = await this.#probeLease(leaseId);
+			if (!row || rowNumber(row.stale) === 1) return false;
+			return !(rowNumber(row.pid) === process.pid && row.host === os.hostname());
+		} catch (err) {
+			logger.debug("SqlSessionStorage could not read a session lease", {
+				sessionId: leaseId,
+				...storeErrorFields(err),
+			});
 			return undefined;
 		}
 	}

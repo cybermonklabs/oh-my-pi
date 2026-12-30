@@ -1095,6 +1095,14 @@ export interface SessionStorage {
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**
+	 * Whether a process other than this one holds the claim that {@link claimSession} (or `acquireSessionClaim`) of
+	 * `sessionId` at `sessionPath` takes, observed without taking it (taking it would refuse that process's own claim
+	 * meanwhile), or `undefined` when it cannot be read. Each storage looks at the lease its own claim takes. A read of
+	 * a session this process does not hold is proven this session's only where no other process held it (see
+	 * `SessionManager.loadHistory`).
+	 */
+	sessionClaimHeldElsewhere?(sessionId: string, sessionPath: string): Promise<boolean | undefined>;
+	/**
 	 * Point this process's writer claim for `sessionId` at the file it appends
 	 * to now, after a move carried the journal to a new path. The claim is kept
 	 * (a move must not give the lease up for an instant), only its path
@@ -3795,6 +3803,17 @@ export class FileSessionStorage implements SessionStorage {
 			if (writer) notifyWriterClaimChange(writerPath);
 		};
 		return release;
+	}
+
+	/**
+	 * {@link SessionStorage.sessionClaimHeldElsewhere}: the lease {@link claimSession} takes, which is the session
+	 * id's whatever the path (a subagent transcript's own, not its parent's): false while this process holds it, else
+	 * whether another process holds its OS lock. A Windows named mutex cannot be probed without taking it: `undefined`.
+	 */
+	async sessionClaimHeldElsewhere(sessionId: string): Promise<boolean | undefined> {
+		if (sessionLeases.has(sessionId)) return false;
+		if (process.platform === "win32") return undefined;
+		return isSessionLeaseHeld(sessionId) ?? undefined;
 	}
 
 	/** A fail-open journal claim is not an ownership fence for remote capture writes. */

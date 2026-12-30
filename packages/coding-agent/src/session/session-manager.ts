@@ -1784,6 +1784,16 @@ export interface SessionManagerStateSnapshot {
 	coldCutModel: Model | undefined;
 	/** What the entries before the cut give a session read from its newest compaction on (see `#history`). */
 	history: SessionHistory | undefined;
+	/** The entries before the cut read while another process held the session (see `#unprovenHistory`). */
+	unprovenHistory?: UnprovenHistory;
+}
+
+/** See `SessionManager.#unprovenHistory`. */
+interface UnprovenHistory {
+	file: string;
+	sessionId: string;
+	ids: ReadonlySet<string>;
+	holder?: SessionClaimHolder;
 }
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
@@ -3456,6 +3466,15 @@ export class SessionManager {
 	 * notice counts them (`notKept`) and names it. Cleared by the move.
 	 */
 	#droppedHistory: { file: string; sessionId: string; entries: number; holder?: SessionClaimHolder } | undefined;
+	/**
+	 * The entries before the newest compaction's cut that {@link loadHistory} read from `file` (session `sessionId`)
+	 * while another process held the session's lease and nothing proved the read ({@link #unprovenHistoryRead}): `ids`,
+	 * and that process (`holder`), where the storage names it. The holder could have rewritten them before the read,
+	 * keeping the size, the entry count and the cut's parent the read checks, so they are not this session's to publish
+	 * elsewhere: a move to a sibling leaves them out, and its notice counts them (`notKept`) and names the holder
+	 * ({@link #leaveUnprovenHistory}). Cleared by that move, a load and a switch.
+	 */
+	#unprovenHistory: UnprovenHistory | undefined;
 	/** How many times {@link close} has begun: a file-lease wait that began before a close ends without the claim. */
 	#closes = 0;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
@@ -4410,6 +4429,35 @@ export class SessionManager {
 	}
 
 	/**
+	 * For a move off `from` to a sibling it publishes whole: stop holding the entries before the cut that
+	 * {@link loadHistory} read there while another process held the session ({@link #unprovenHistory}), as for entries
+	 * never read ({@link #dropUnreadHistory}): the session is the entries from the cut on, each whose parent lies before
+	 * the cut made a root. How many it left, and the process that held the session where the storage named it, for the
+	 * move's notice (`notKept`, `holder`); undefined where it left none. Clears the mark either way.
+	 */
+	#leaveUnprovenHistory(from: string): { entries: number; holder?: SessionClaimHolder } | undefined {
+		const unproven = this.#unprovenHistory;
+		this.#unprovenHistory = undefined;
+		if (!unproven || unproven.file !== from || unproven.sessionId !== this.#sessionId) return undefined;
+		const kept = this.#entries.filter(entry => !unproven.ids.has(entry.id));
+		const left = this.#entries.length - kept.length;
+		if (left === 0) return undefined;
+		const leaf = this.#index.leafId();
+		const ids = new Set(kept.map(entry => entry.id));
+		for (const entry of kept) {
+			if (entry.parentId !== null && !ids.has(entry.parentId)) entry.parentId = null;
+		}
+		this.#entries = kept;
+		// The frontier counted the entries left: the sibling is published whole.
+		this.#durable = undefined;
+		this.#index.clear();
+		this.#reindexEntries();
+		if (leaf !== null && this.#index.has(leaf)) this.#index.setLeaf(leaf);
+		this.#loadRevision++;
+		return { entries: left, ...(unproven.holder ? { holder: unproven.holder } : {}) };
+	}
+
+	/**
 	 * The check every claim runs once it holds the session, before a write states a size
 	 * ({@link #reloadIfWrittenElsewhere}): the explicit claims ({@link claimOpenedSession},
 	 * {@link #waitForOpenFileClaim}) run it at once, and a write's claim on a read adopted with no claim held runs it
@@ -4666,8 +4714,12 @@ export class SessionManager {
 	 * move keeps the parent's id), and publishes its whole transcript there:
 	 * no entry is lost, and no id is stranded. A follow from before a switch set its new file (`generation`, see
 	 * {@link #switchedSince}) moves and publishes nothing; one that moves while a switch loads is recorded by it
-	 * ({@link #activeSwitch}). A transcript read from its newest compaction's cut on reads the entries before the cut
-	 * before it moves either way; a read that fails moves nothing and is latched for flush and close to report.
+	 * ({@link #activeSwitch}). A transcript read from its newest compaction's cut on settles the entries before the cut
+	 * before it moves either way, as a move off a file another holder has: the parent's holder, another process, can
+	 * rewrite the transcript at any time, so they are read only where the file still proves them and dropped elsewhere
+	 * ({@link #dropsUnprovenHistory}), and entries read while another process held it are left out too
+	 * ({@link #leaveUnprovenHistory}); the notice counts them and names that process. A read that fails moves nothing
+	 * and is latched for flush and close to report.
 	 */
 	async #runParentMoveFollow(
 		childFile: string,
@@ -4694,15 +4746,21 @@ export class SessionManager {
 			sibling = moveOff.to;
 		}
 		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
-		// The transcript is published whole where it goes: the entries before the newest compaction's cut of one read
-		// from it on are read before it moves, so a read that fails moves and writes nothing. The failure is latched for
-		// flush and close to report, the entries stay, and the next write follows again.
+		// The transcript is published whole where it goes, while the parent's holder, another process, can rewrite it:
+		// the follow owes a move off it (#moveOffOwed), so the read of the entries before the newest compaction's cut of
+		// one read from it on keeps only what the file still proves (#dropsUnprovenHistory). A read that fails moves and
+		// writes nothing. The failure is latched for flush and close to report, the entries stay, and the next write
+		// follows again.
 		if (this.#history) {
+			const owed = { file: childFile, sessionId: this.#sessionId };
+			this.#moveOffOwed = owed;
 			try {
 				await this.loadHistory();
 			} catch (error) {
 				this.#noteDiskFailure(error);
 				return;
+			} finally {
+				if (this.#moveOffOwed === owed) this.#moveOffOwed = undefined;
 			}
 			if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
 		}
@@ -4750,6 +4808,14 @@ export class SessionManager {
 			this.#noteDiskFailure(new Error(`Cannot follow the parent: ${next} does not hold this child journal.`));
 			return;
 		}
+		// What the transcript leaves out of the copy it goes on in: the entries before the cut the read dropped, and
+		// those read while another process held it.
+		const dropped = this.#droppedHistory;
+		this.#droppedHistory = undefined;
+		const ownDrop = dropped?.file === childFile && dropped.sessionId === this.#sessionId ? dropped : undefined;
+		const unproven = this.#leaveUnprovenHistory(childFile);
+		const notKept = ownDrop ? { entries: ownDrop.entries } : unproven ? { entries: unproven.entries } : undefined;
+		const holder = ownDrop?.holder ?? unproven?.holder;
 		this.#closeWriterEventually();
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
@@ -4765,7 +4831,11 @@ export class SessionManager {
 		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, next);
 		this.#claimSession();
-		this.#notifyPersistenceNotice({ reason: "open-elsewhere", from: childFile, to: next });
+		this.#notifyPersistenceNotice(
+			notKept
+				? { reason: "open-elsewhere", from: childFile, to: next, notKept, ...(holder ? { holder } : {}) }
+				: { reason: "open-elsewhere", from: childFile, to: next },
+		);
 		// The follow is over: the transcript is at its new path, and its publish is an ordinary one.
 		this.#parentMoveFollow = undefined;
 		if (this.#released) this.#closeOwesPublish = true;
@@ -5722,8 +5792,9 @@ export class SessionManager {
 	 * A session read from its newest compaction's cut on is moved only once the entries before the cut are read:
 	 * the caller publishes the sibling whole, so a move before that read would change the id and the file and then
 	 * fail. Each caller reads them first, or owes the move until its rewrite has read them ({@link #moveOffOwed}).
-	 * Entries the file another holder has cannot prove are dropped instead ({@link #dropsUnprovenHistory}), and the
-	 * notice counts them (`notKept`).
+	 * Entries the file another holder has cannot prove are dropped instead ({@link #dropsUnprovenHistory}), and so
+	 * are those read while another process held the session ({@link #leaveUnprovenHistory}): the notice counts them
+	 * (`notKept`).
 	 */
 	#moveOffSessionFile(
 		reason: SessionPersistenceNotice["reason"],
@@ -5735,8 +5806,6 @@ export class SessionManager {
 		const dropped = this.#droppedHistory;
 		this.#droppedHistory = undefined;
 		const ownDrop = dropped?.file === from && dropped.sessionId === this.#sessionId ? dropped : undefined;
-		const notKept = detail.notKept ?? (ownDrop ? { entries: ownDrop.entries } : undefined);
-		const holder = detail.holder ?? ownDrop?.holder;
 		this.#dropStartedSessionFile();
 		if (isSessionExclusive() && !place) {
 			this.#stopExclusive(reason, detail);
@@ -5744,6 +5813,12 @@ export class SessionManager {
 		}
 		const previousSessionId = this.#sessionId;
 		if (recordLeft) this.#recordLeftSession(previousSessionId, from);
+		// Entries read while another process held the session are not this session's to publish (#unprovenHistory).
+		const unproven = this.#leaveUnprovenHistory(from);
+		const notKept =
+			detail.notKept ??
+			(ownDrop ? { entries: ownDrop.entries } : unproven ? { entries: unproven.entries } : undefined);
+		const holder = detail.holder ?? ownDrop?.holder ?? unproven?.holder;
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
 		// These entries keep the reconcile they owed: the move gives them a new id, not a new transcript (see
@@ -8080,6 +8155,7 @@ export class SessionManager {
 		this.#forkProtectedIds = new Set();
 		this.#localEntryChanges = new Map();
 		this.#history = undefined;
+		this.#unprovenHistory = undefined;
 		this.#historyLoad = undefined;
 		this.#resetJournalProvenance();
 		this.#journal = {};
@@ -8552,6 +8628,7 @@ export class SessionManager {
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
 			history: this.#history,
+			unprovenHistory: this.#unprovenHistory,
 		};
 	}
 
@@ -8658,6 +8735,7 @@ export class SessionManager {
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		// A snapshot of a session read from its newest compaction on holds the entries from the cut on.
 		this.#history = snapshot.history;
+		this.#unprovenHistory = snapshot.unprovenHistory;
 		this.#historyLoad = undefined;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
@@ -9433,6 +9511,7 @@ export class SessionManager {
 		this.#adoptHeader(header);
 		this.#history = loaded.history;
 		this.#historyLoad = undefined;
+		this.#unprovenHistory = undefined;
 		this.#entries = loaded.entries;
 		this.#loadRevision++;
 		this.#readRevision++;
@@ -9732,8 +9811,55 @@ export class SessionManager {
 		}
 	}
 
-	/** {@link loadHistory}'s read of `history`, then the splice into this manager's entries. */
+	/**
+	 * Whether nothing proves that {@link #readHistory}'s read of the entries before `history`'s cut, begun while
+	 * this manager held `claimAtRead`, is this session's: `undefined` where something does, else the process that held
+	 * the session, where the storage names it. A read is proven where the path still names the revision the read was
+	 * adopted at (file storage), where this manager held its claim on the session through the read with the claim's
+	 * check run (no writer that respects the lease wrote it meanwhile), or where the storage tells that no other
+	 * process held the session's lease once the read ended. Else that process could have rewritten the entries before
+	 * the cut, with the size, the entry count and the cut's parent the read checks all kept ({@link #unprovenHistory}).
+	 */
+	async #unprovenHistoryRead(
+		history: SessionHistory,
+		claimAtRead: { sessionId: string; release: (() => void) | undefined } | undefined,
+	): Promise<{ holder?: SessionClaimHolder } | undefined> {
+		const adopted = this.#adoptedRead;
+		if (
+			adopted?.file === history.file &&
+			adopted.revision !== undefined &&
+			statRevision(this.#storage, history.file) === adopted.revision
+		) {
+			return undefined;
+		}
+		const claim = this.#sessionClaim;
+		const owed = this.#claimRecheck;
+		if (
+			claim !== undefined &&
+			claim === claimAtRead &&
+			claim.sessionId === this.#sessionId &&
+			claim.release !== undefined &&
+			!this.#storage.sessionClaimLost?.(this.#leaseId()) &&
+			!(owed !== undefined && this.#isJournal(owed, history.file))
+		) {
+			return undefined;
+		}
+		// The storage looks at the lease its own claim of this session at that file takes.
+		const elsewhere = await this.#storage
+			.sessionClaimHeldElsewhere?.(this.#sessionId, history.file)
+			.catch(() => undefined);
+		if (elsewhere === false) return undefined;
+		const holder = elsewhere ? await this.#lookUpHolder() : undefined;
+		return holder ? { holder } : {};
+	}
+
+	/**
+	 * {@link loadHistory}'s read of `history`, then the splice into this manager's entries. A read nothing proves
+	 * ({@link #unprovenHistoryRead}) is spliced all the same, since it is what this session shows, and marked: no move
+	 * publishes it in a sibling ({@link #unprovenHistory}).
+	 */
 	async #readHistory(history: SessionHistory): Promise<void> {
+		const claimAtRead = this.#sessionClaim;
 		const older = await retryRacedRead(async () => {
 			const bounded = await this.#readEntriesBeforeCut(history);
 			if (bounded) return bounded;
@@ -9753,7 +9879,20 @@ export class SessionManager {
 		// So does a move off the file owed since the read began, unless the file still proves them.
 		const dropped = this.#dropsUnprovenHistory(history);
 		if (dropped) return dropped;
+		const unproven = await this.#unprovenHistoryRead(history, claimAtRead);
+		// Both again: the switch or the move may come while the read is checked.
+		if (this.#history !== history) return;
+		const droppedSince = this.#dropsUnprovenHistory(history);
+		if (droppedSince) return droppedSince;
 		this.#spliceHistory(older);
+		if (unproven) {
+			this.#unprovenHistory = {
+				file: history.file,
+				sessionId: this.#sessionId,
+				ids: new Set(older.entries.map(entry => entry.id)),
+				...unproven,
+			};
+		}
 		SessionManager.transcriptLoads.history++;
 	}
 
@@ -12382,6 +12521,7 @@ export class SessionManager {
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
 		this.#history = undefined;
+		this.#unprovenHistory = undefined;
 		this.#historyLoad = undefined;
 		this.#index.clear();
 		// A clone or a snapshot taken for a rollback can still read the store; it closes once collected. The

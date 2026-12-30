@@ -5,9 +5,10 @@
  * that proves them unchanged: the sibling must not join the holder's entries before the cut to this session's own
  * from it on. It starts at the cut instead, and the notice counts the entries it does not keep and names the holder
  * where the store names one. A session whose history was read before the holder wrote keeps all of it. The same holds
- * for an append that lands while the holder is looked up. The holder is a child process (LeaseProcess), so a SQLite
- * claim, an OS lock, can refuse the resume's. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
- * `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * where the resume read its history after the holder rewrote it, for a subagent transcript that follows its parent
+ * held by another process, and for an append that lands while the holder is looked up. The holder is a child process
+ * (LeaseProcess), so a SQLite claim, an OS lock, can refuse the resume's. SQLite always; PostgreSQL and MySQL when
+ * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -155,6 +156,171 @@ describe("a resume from the cut beside a process that holds the session", () => 
 					}
 				},
 				120_000,
+			);
+		}
+	}
+});
+
+describe("a resume that read its history after the holder rewrote it", () => {
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		// The resume read the entries before the cut while another process held the session and had rewritten them,
+		// then claimed it or wrote. The control is `read first` above: a history read before the holder wrote is kept.
+		for (const then of ["explicit claim", "first write"] as const) {
+			// If this regresses, the sibling holds the holder's entries before the cut and this session's after it, and
+			// the notice says nothing of it.
+			it.skipIf(!url)(
+				`${adapter}: read after the holder wrote, then the ${then}: the sibling leaves the holder's entries out`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const writer = await db.open({ claims: true, lease: STILL });
+					const reader = await db.open({ claims: true, lease: STILL });
+					const { file: source, id, tailId, b, preCut, beforeCut } = await seedCompacted(db, writer);
+					const manager = await SessionManager.open(source, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					await using holder = await LeaseProcess.start(
+						{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable },
+						db.dir.join("holder"),
+					);
+					try {
+						// The control that the open read from the cut on.
+						expect([manager.isHistoryLoaded(), manager.getLeafId()]).toEqual([false, tailId]);
+						const claimed = await holder.run({ op: "claim", sessionId: id, path: source });
+						if (!claimed.held) throw new Error("UNKNOWN: the holder did not take the session's claim");
+						await holder.run({ op: "write", path: source, content: b });
+						// The control that the holder's write landed.
+						expect((await db.row(source))?.content === b).toBe(true);
+						await manager.loadHistory();
+						const shown = manager.getEntries();
+						const read = {
+							shownBeforeCut: shown.filter(entry => preCut.has(entry.id)).length,
+							holderPrefixShown: JSON.stringify(shown).includes("external prefix plan"),
+						};
+						// The control that the read put the holder's entries before the cut into what the session shows.
+						expect(read).toEqual({ shownBeforeCut: beforeCut, holderPrefixShown: true });
+						if (then === "explicit claim") await manager.claimOpenedSession();
+						manager.appendMessage(userTurn("a distinct continuation"));
+						await manager.flush();
+						await reader.drain();
+						const seen = await savedAs(db, source, manager.getSessionFile()!, b, notices, holder.pid);
+						// SQLite's claim is an OS lock, which names no holder.
+						const named = adapter !== "sqlite";
+						expect(seen, JSON.stringify({ ...seen, beforeCut })).toEqual({
+							moved: true,
+							notices: ["open-elsewhere"],
+							keptOriginalPrefix: false,
+							holderPrefix: false,
+							keptOriginalTail: true,
+							holderTail: false,
+							continuation: true,
+							holderJournal: "untouched",
+							notKept: beforeCut,
+							namesNotKept: true,
+							holderPid: named ? holder.pid : undefined,
+							namesHolder: named,
+						});
+					} finally {
+						await holder.run({ op: "release", sessionId: id });
+						await manager.close().catch(() => undefined);
+					}
+				},
+				120_000,
+			);
+		}
+	}
+});
+
+describe("a subagent transcript read from its cut follows a parent another process holds", () => {
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		// `holder rewrote`: the parent's holder rewrote the transcript's first entry and its last at the same size before
+		// the transcript's next write follows the parent. `holder rewrote, then read`: the transcript read its history
+		// after that, while the parent's holder, whose lease the transcript is written under on SQL storage, held it.
+		// `read first`, the control: the transcript read its history before the holder wrote, and keeps all of it.
+		for (const order of ["holder rewrote", "holder rewrote, then read", "read first"] as const) {
+			// If this regresses, the copy beside the parent joins the holder's entries before the cut to the transcript's
+			// own from it on, and the notice says nothing of it.
+			it.skipIf(!url)(
+				`${adapter}: ${order}: the copy beside the parent keeps only what the transcript read`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const writer = await db.open({ claims: true, lease: STILL });
+					// The parent session.
+					const parent = SessionManager.create(db.dir.path(), db.dir.join("sessions"), writer, {
+						suppressBreadcrumb: true,
+					});
+					await parent.ensureOnDisk();
+					parent.appendMessage(userTurn("the parent's turn"));
+					const parentFile = parent.getSessionFile()!;
+					const parentId = parent.getSessionId();
+					await parent.close();
+					// The transcript's body, made as a session elsewhere, then put under the parent's stem.
+					const { tailId, a, b, preCut, beforeCut } = await seedCompacted(db, writer, "scratch");
+					const childFile = `${parentFile.slice(0, -".jsonl".length)}/task-agent.jsonl`;
+					await writer.writeText(childFile, a);
+					await writer.drain();
+					expect((await db.row(childFile))?.content === a).toBe(true);
+					const reader = await db.open({ claims: true, lease: STILL });
+					const manager = await SessionManager.open(childFile, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					await using holder = await LeaseProcess.start(
+						{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable },
+						db.dir.join("holder"),
+					);
+					try {
+						// The control that the open read the transcript from the cut on.
+						expect([manager.isHistoryLoaded(), manager.getLeafId()]).toEqual([false, tailId]);
+						const keepsHistory = order === "read first";
+						if (keepsHistory) await manager.loadHistory();
+						const claimed = await holder.run({ op: "claim", sessionId: parentId, path: parentFile });
+						if (!claimed.held) throw new Error("UNKNOWN: the holder did not take the parent's claim");
+						const wrote = await holder.run({ op: "write", path: childFile, content: b });
+						if (wrote.error) throw new Error(`UNKNOWN: the holder's write failed: ${wrote.error}`);
+						// The control that the holder's write landed.
+						expect((await db.row(childFile))?.content === b).toBe(true);
+						if (order === "holder rewrote, then read") {
+							await manager.loadHistory();
+							const shown = manager.getEntries();
+							// The control that the read put the holder's entries before the cut into what the transcript shows,
+							// read while the parent's holder held it.
+							expect({
+								shownBeforeCut: shown.filter(entry => preCut.has(entry.id)).length,
+								holderPrefixShown: JSON.stringify(shown).includes("external prefix plan"),
+							}).toEqual({ shownBeforeCut: beforeCut, holderPrefixShown: true });
+						}
+						manager.appendMessage(userTurn("a distinct continuation"));
+						const flushed = await manager.flush().then(
+							() => "resolved",
+							(error: unknown) => (error instanceof Error ? `${error.name}: ${error.message}` : String(error)),
+						);
+						await reader.drain();
+						const seen = {
+							flushed,
+							...(await savedAs(db, childFile, manager.getSessionFile()!, b, notices, holder.pid)),
+						};
+						// SQLite's claim is an OS lock, which names no holder.
+						const named = adapter !== "sqlite" && !keepsHistory;
+						expect(seen, JSON.stringify({ ...seen, beforeCut })).toEqual({
+							flushed: "resolved",
+							moved: true,
+							notices: ["open-elsewhere"],
+							keptOriginalPrefix: keepsHistory,
+							holderPrefix: false,
+							keptOriginalTail: true,
+							holderTail: false,
+							continuation: true,
+							holderJournal: "untouched",
+							notKept: keepsHistory ? 0 : beforeCut,
+							namesNotKept: !keepsHistory,
+							holderPid: named ? holder.pid : undefined,
+							namesHolder: named,
+						});
+					} finally {
+						await holder.run({ op: "release", sessionId: parentId });
+						await manager.close().catch(() => undefined);
+					}
+				},
+				150_000,
 			);
 		}
 	}
