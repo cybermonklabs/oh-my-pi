@@ -54,6 +54,11 @@ export class HeldValue<T> {
 		return this.value !== before;
 	}
 
+	/** Whether a hold that remains, a direct write's included, holds `value`. */
+	holds(value: T): boolean {
+		return this.#holds.some(entry => entry.value === value);
+	}
+
 	/** Drops every hold and makes `initial` the value. Test-only. */
 	resetForTests(initial: T): void {
 		this.#holds = [{ holder: undefined, value: initial }];

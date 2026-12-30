@@ -11,6 +11,7 @@ import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } fro
 import type { Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
+import { HeldValue } from "../utils/held-value";
 import {
 	buildServerSpec,
 	connectToServer,
@@ -407,15 +408,10 @@ export interface MCPManagerGlobal {
  * Manages connections to MCP servers and provides tools to the agent.
  */
 export class MCPManager implements MCPManagerApi {
-	static #instance: MCPManager | undefined;
-	/** Who installed the instance: a session's token, or undefined when the installer named none. */
-	static #instanceInstaller: object | undefined;
-	/**
-	 * Rises by one at each installer change of the instance, and falls only when a session's hand-back restores the
-	 * generation its install displaced ({@link restoreInstance}). A hand-back runs only while this still equals the
-	 * generation the session's own {@link setInstance} returned, so only the latest install is ever undone.
-	 */
-	static #instanceGeneration = 0;
+	/** The process-global instance, held by each session that installed it (see {@link HeldValue}). */
+	static #instance = new HeldValue<MCPManager | undefined>(undefined);
+	/** Managers whose owner ended while a hold still installed them; each disconnects once no hold remains. */
+	static #pendingDisconnects = new Set<MCPManager>();
 	static #deferred: (() => Promise<MCPManager>) | undefined;
 	static #deferredLoad: Promise<MCPManager> | undefined;
 	static #global: MCPManagerGlobal | undefined;
@@ -431,40 +427,49 @@ export class MCPManager implements MCPManagerApi {
 	/** Process-global instance shared by internal URL protocol handlers and tools. */
 	static instance(): MCPManagerApi | undefined {
 		if (MCPManager.#global) return MCPManager.#global.instance();
-		return MCPManager.#instance;
+		return MCPManager.#instance.value;
 	}
 
 	/**
-	 * Install or clear the process-global instance. `installer` identifies the session that installs it, if any; a
-	 * change of installer advances the generation. Returns the generation this install was assigned.
+	 * Install or clear the process-global instance. A session names itself as `holder` and holds the instance until it
+	 * calls {@link releaseInstance}; an install without a holder is the process's own.
 	 */
-	static setInstance(value: MCPManager | undefined, installer?: object): number {
-		if (installer !== MCPManager.#instanceInstaller) MCPManager.#instanceGeneration++;
-		MCPManager.#instance = value;
-		MCPManager.#instanceInstaller = installer;
-		return MCPManager.#instanceGeneration;
+	static setInstance(value: MCPManager | undefined, holder?: object): void {
+		MCPManager.#instance.publish(value, holder);
+		void MCPManager.#disconnectUnheld();
 	}
 
-	/** The instance {@link setInstance} installed, never another thread's ({@link installGlobal}). */
-	static getInstalledInstance(): MCPManager | undefined {
-		return MCPManager.#instance;
+	/**
+	 * End `holder`'s hold on the instance, handing it back if `holder`'s install is the one in effect. Resolves once
+	 * each manager whose last hold this was ({@link disconnectWhenUnheld}) has disconnected.
+	 */
+	static releaseInstance(holder: object): Promise<void> {
+		MCPManager.#instance.release(holder);
+		return MCPManager.#disconnectUnheld();
 	}
 
-	/** Who installed the instance ({@link setInstance}); undefined when the installer named none. */
-	static getInstanceInstaller(): object | undefined {
-		return MCPManager.#instanceInstaller;
+	/**
+	 * Disconnect a manager for the session that owns it: now, or, while another session's hold still installs it as
+	 * the process-global instance, once the last such hold ends. So the instance is never a disconnected manager.
+	 */
+	static disconnectWhenUnheld(manager: MCPManager): Promise<void> {
+		if (!MCPManager.#instance.holds(manager)) return manager.disconnectAll();
+		MCPManager.#pendingDisconnects.add(manager);
+		return Promise.resolve();
 	}
 
-	/** The generation of the instance ({@link setInstance}). */
-	static getInstanceGeneration(): number {
-		return MCPManager.#instanceGeneration;
-	}
-
-	/** Restore an instance a session's hand-back displaced: value, installer and generation together. */
-	static restoreInstance(value: MCPManager | undefined, installer: object | undefined, generation: number): void {
-		MCPManager.#instance = value;
-		MCPManager.#instanceInstaller = installer;
-		MCPManager.#instanceGeneration = generation;
+	static async #disconnectUnheld(): Promise<void> {
+		const unheld = [...MCPManager.#pendingDisconnects].filter(manager => !MCPManager.#instance.holds(manager));
+		for (const manager of unheld) MCPManager.#pendingDisconnects.delete(manager);
+		await Promise.all(
+			unheld.map(manager =>
+				manager.disconnectAll().catch(error => {
+					logger.warn("MCP manager disconnect failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}),
+			),
+		);
 	}
 
 	/**
@@ -479,13 +484,14 @@ export class MCPManager implements MCPManagerApi {
 	/** Whether {@link load} can yield an instance: one is installed or a deferred loader is set. */
 	static available(): boolean {
 		if (MCPManager.#global) return MCPManager.#global.available();
-		return MCPManager.#instance !== undefined || MCPManager.#deferred !== undefined;
+		return MCPManager.#instance.value !== undefined || MCPManager.#deferred !== undefined;
 	}
 
 	/** The process-global instance, running the deferred loader once if none is installed yet. */
 	static async load(): Promise<MCPManagerApi | undefined> {
 		if (MCPManager.#global) return MCPManager.#global.load();
-		if (MCPManager.#instance) return MCPManager.#instance;
+		const installed = MCPManager.#instance.value;
+		if (installed) return installed;
 		if (!MCPManager.#deferred) return undefined;
 		if (!MCPManager.#deferredLoad) {
 			const pending = MCPManager.#deferred().then(manager => {
@@ -498,14 +504,10 @@ export class MCPManager implements MCPManagerApi {
 		return MCPManager.#deferredLoad;
 	}
 
-	/**
-	 * Reset the process-global instance and any deferred loader. Test-only. Advances the generation, so no earlier
-	 * install is handed back.
-	 */
+	/** Reset the process-global instance, any manager waiting to disconnect, and any deferred loader. Test-only. */
 	static resetForTests(): void {
-		MCPManager.#instance = undefined;
-		MCPManager.#instanceInstaller = undefined;
-		MCPManager.#instanceGeneration++;
+		MCPManager.#instance.resetForTests(undefined);
+		MCPManager.#pendingDisconnects.clear();
 		MCPManager.setDeferredInstance(undefined);
 	}
 

@@ -1110,11 +1110,13 @@ export interface CreateAgentSessionOptions {
 	requireYieldTool?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
-	 * follows one settings instance (setting effects and capability provider toggles), and publishes
+	 * follows one settings instance (setting effects and capability provider toggles), publishes
 	 * its skills and rules as the lists `skill://` and `rule://` read for a caller that names no
-	 * session. Disposing it also ends every subagent in the process. Helper sessions a host session
-	 * spawns on its behalf (security scan, agent-spec generation) pass `false`, and end only the
-	 * subagents in their own spawn tree. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
+	 * session, and installs its `localProtocolOptions` and MCP manager as the `local://` mapping and
+	 * `MCPManager.instance()` such a caller reaches. Disposing it also ends every subagent in the
+	 * process. Helper sessions a host session spawns on its behalf (security scan, agent-spec
+	 * generation) pass `false`, and end only the subagents in their own spawn tree. Subagents
+	 * (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
@@ -2926,8 +2928,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	/**
-	 * This session's hold on the process-wide skill and rule lists it publishes, and its identity as the installer of
-	 * the `local://` override and the MCP manager.
+	 * This session's hold on the process-wide state it publishes: the skill and rule lists, the `local://` override and
+	 * the MCP manager.
 	 */
 	const listsPublisher = {};
 	/**
@@ -2939,48 +2941,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		releaseActiveSkills(listsPublisher);
 		releaseActiveRules(listsPublisher);
 	};
-	/** The `local://` override this session replaced when it installed its own; undefined once handed back. */
-	let replacedLocalProtocolOverride:
-		| {
-				value: LocalProtocolOptions | undefined;
-				installer: object | undefined;
-				generationBefore: number;
-				generationAfter: number;
-		  }
-		| undefined;
-	/** The MCP manager this session replaced when it installed its own; undefined once handed back. */
-	let replacedMcpManager:
-		| {
-				value: MCPManager | undefined;
-				installer: object | undefined;
-				generationBefore: number;
-				generationAfter: number;
-		  }
-		| undefined;
-	/** Puts back the `local://` override this session replaced, on the terms of {@link handBackLists}. Runs once. */
+	/** Ends this session's hold on the `local://` override, on the terms of {@link handBackLists}. */
 	const handBackLocalProtocolOverride = (): void => {
-		if (!replacedLocalProtocolOverride) return;
-		const { value, installer, generationBefore, generationAfter } = replacedLocalProtocolOverride;
-		replacedLocalProtocolOverride = undefined;
-		if (LocalProtocolHandler.getOverrideGeneration() === generationAfter) {
-			LocalProtocolHandler.restoreOverride(value, installer, generationBefore);
-		}
+		LocalProtocolHandler.releaseOverride(listsPublisher);
 	};
 	/**
-	 * Puts back the MCP manager this session replaced, on the terms of {@link handBackLists}. Runs once: just before
-	 * the session disconnects the manager it owns, or else when it ends or its startup fails.
+	 * Ends this session's hold on the MCP manager, on the terms of {@link handBackLists}. Resolves once each manager whose
+	 * owner left it to this hold has disconnected ({@link MCPManager.disconnectWhenUnheld}).
 	 */
-	const handBackMcpManager = (): void => {
-		if (!replacedMcpManager) return;
-		const { value, installer, generationBefore, generationAfter } = replacedMcpManager;
-		replacedMcpManager = undefined;
-		if (MCPManager.getInstanceGeneration() === generationAfter) {
-			MCPManager.restoreInstance(value, installer, generationBefore);
-		}
-	};
+	const handBackMcpManager = (): Promise<void> => MCPManager.releaseInstance(listsPublisher);
 	// Startup cleanup shares this count with the dispose wrapper: it must not hand lists back while another call is
 	// still running the session's shutdown hooks.
 	let disposeCallsInFlight = 0;
+	/**
+	 * The teardown of a top-level session's adopted subagents that a dispose call runs before the session's own. The
+	 * overlapping dispose calls share it, and nothing hands back or disconnects an MCP manager this session owns while
+	 * it runs: an adopted subagent still uses the session's `local://` mapping and MCP manager while it ends.
+	 */
+	let subagentTeardown: Promise<void> | undefined;
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
@@ -3171,10 +3149,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	};
 	// A top-level startup that names the ref it expects (`expectedAgentRef`: null for a fresh spawn, or the parked ref
 	// it revives) can be refused its id. It takes the id after its builtin tools and MCP setup, before any custom tool
-	// or extension code runs, and publishes its skill and rule lists in that step: a startup refused its id at
-	// registration publishes neither list, and one that gets its id publishes before its custom tools and extensions
-	// load. A startup that names none replaces whatever holds the id and is never refused: it publishes before its
-	// tools are built and registers before its system prompt is built.
+	// or extension code runs, and publishes its skill and rule lists, its `local://` override and its MCP manager in that
+	// step: a startup refused its id at registration publishes none of them, and one that gets its id publishes before
+	// its custom tools and extensions load. A startup that names none replaces whatever holds the id and is never
+	// refused: it publishes before its tools are built and registers before its system prompt is built.
 	const registersEarly = bindsProcessState && options.expectedAgentRef !== undefined;
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
@@ -3551,16 +3529,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getArtifactsDir,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 		};
-		if (options.localProtocolOptions && !options.parentTaskPrefix) {
-			// Put back when the session ends or its startup fails (`handBackLocalProtocolOverride`), only as an exact undo.
-			const replaced = {
-				value: LocalProtocolHandler.getOverride(),
-				installer: LocalProtocolHandler.getOverrideInstaller(),
-				generationBefore: LocalProtocolHandler.getOverrideGeneration(),
-			};
-			const generationAfter = LocalProtocolHandler.setOverride(options.localProtocolOptions, listsPublisher);
-			replacedLocalProtocolOverride = { ...replaced, generationAfter };
-		}
+		/** Install this session's `local://` override for callers that name no session; see `registersEarly`. */
+		const publishLocalProtocolOverride = (): void => {
+			if (options.localProtocolOptions && bindsProcessState) {
+				LocalProtocolHandler.setOverride(options.localProtocolOptions, listsPublisher);
+			}
+		};
+		if (!registersEarly) publishLocalProtocolOverride();
 		toolSession.getArtifactsDir = getArtifactsDir;
 		toolSession.localProtocolOptions = localProtocolOptions;
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
@@ -3622,10 +3597,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (mcpManager) mcpManager = scopeMCPManager(mcpManager, mcpServers);
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
-		/** Hands the owned manager back, then disconnects it: callers that name no session never reach it disconnected. */
-		const disconnectOwnedMcp = (manager: MCPManager): Promise<void> => {
-			handBackMcpManager();
-			return manager.disconnectAll();
+		/**
+		 * Ends this session's hold on the manager, then disconnects it, or leaves that to the last other session still
+		 * installing it: callers that name no session never reach it disconnected.
+		 */
+		const disconnectOwnedMcp = async (manager: MCPManager): Promise<void> => {
+			await subagentTeardown?.catch(() => {});
+			await handBackMcpManager();
+			await MCPManager.disconnectWhenUnheld(manager);
 		};
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
@@ -3744,28 +3723,30 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				initialMcpManagerTools.push(...loadedMcpTools);
 			}
 		}
-		// Only top-level sessions own the global MCPManager. Subagents already
-		// receive the parent's manager via `options.mcpManager` and must not
-		// install it: an install by another installer, even of the same manager,
-		// stops the parent's hand-back. This mirrors the AsyncJobManager rule.
-		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) {
-			// Put back when the session ends or its startup fails (`handBackMcpManager`), only as an exact undo.
-			const replaced = {
-				value: MCPManager.getInstalledInstance(),
-				installer: MCPManager.getInstanceInstaller(),
-				generationBefore: MCPManager.getInstanceGeneration(),
-			};
-			const generationAfter = MCPManager.setInstance(mcpManager, listsPublisher);
-			replacedMcpManager = { ...replaced, generationAfter };
-		}
+		// Only a session that binds process state installs the global MCPManager, as it publishes the lists: subagents
+		// already receive the parent's manager via `options.mcpManager`, and a helper (`bindProcessState: false`) leaves
+		// the host's in place.
+		/** Install this session's MCP manager for callers that name no session; see `registersEarly`. */
+		const publishMcpManager = (): void => {
+			if (mcpManager instanceof MCPManager && bindsProcessState) {
+				MCPManager.setInstance(mcpManager, listsPublisher);
+			}
+		};
+		if (!registersEarly) publishMcpManager();
 
-		// A startup that registers early (see `registersEarly`) takes its agent id here and publishes its lists in the
-		// same step: after its builtin tools and MCP setup, and before any of its custom tool or extension code runs,
-		// so that code reads this session's lists.
+		// A startup that registers early (see `registersEarly`) takes its agent id here and publishes its lists, its
+		// `local://` override and its MCP manager in the same step: after its builtin tools and MCP setup, and before any
+		// of its custom tool or extension code runs, so that code reads this session's values. The lists go last: the
+		// rules publication notifies observers synchronously, so they see the whole publication, and a startup whose id
+		// one of them takes back fails there and hands all of it back.
 		if (registersEarly) {
 			const registerFreed = registerAgentId();
 			if (registerFreed && (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) registerFreed();
-			confirmRegistration(publishLists);
+			confirmRegistration(() => {
+				publishLocalProtocolOverride();
+				publishMcpManager();
+				publishLists();
+			});
 		}
 
 		const builtInToolNames = [...toolRegistry.keys()];
@@ -7336,32 +7317,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// Top-level teardown owns the global agent lifecycle: park timers,
 						// adopted subagent sessions, revivers. Tear it down while shared
 						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
-						const vibeRegistry = VibeSessionRegistry.global();
-						const vibeParentSession = {
-							getAgentId: () => resolvedAgentId,
-							getSessionId: () => sessionManager.getSessionId(),
-							getSessionFile: () => sessionManager.getSessionFile() ?? null,
-							sessionManager,
-							asyncJobManager: scopedAsyncJobManager,
-							settings,
-							getActiveModelString,
-						};
-						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						// A helper session ends before its host, whose subagents must stay.
-						const lifecycle = AgentLifecycleManager.global();
-						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseOwned(session.instanceKey));
+						// must NOT touch the global lifecycle. Overlapping calls share one
+						// such teardown, so none of them starts the session's own teardown
+						// while another still ends an adopted subagent.
+						subagentTeardown ??= (async () => {
+							const vibeRegistry = VibeSessionRegistry.global();
+							const vibeParentSession = {
+								getAgentId: () => resolvedAgentId,
+								getSessionId: () => sessionManager.getSessionId(),
+								getSessionFile: () => sessionManager.getSessionFile() ?? null,
+								sessionManager,
+								asyncJobManager: scopedAsyncJobManager,
+								settings,
+								getActiveModelString,
+							};
+							await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
+							// A helper session ends before its host, whose subagents must stay.
+							const lifecycle = AgentLifecycleManager.global();
+							await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseOwned(session.instanceKey));
+						})().finally(() => {
+							subagentTeardown = undefined;
+						});
+						await subagentTeardown;
 					}
 					teardownStarted = true;
 					await originalDispose(disposeOptions);
 				} finally {
 					disposeCallsInFlight--;
 					if (disposeCallsInFlight === 0 && (teardownStarted || session.isDisposed)) handBackLists();
-					// Only after a teardown, so the session's `session_shutdown` hooks, a retried dispose's included, still
-					// read its `local://` mapping. A manager the session owns went back just before it disconnected it.
+					// The `local://` override and MCP manager go back only once a teardown ran, which disconnects a manager
+					// the session owns (it went back just before): the `session_shutdown` hooks of a dispose retried after
+					// a disposer threw still read them.
 					if (disposeCallsInFlight === 0 && teardownStarted) {
 						handBackLocalProtocolOverride();
-						handBackMcpManager();
+						await handBackMcpManager();
 					}
 					// The tiny-model client is a process singleton shared by every session.
 					// Only the session that owns process state drops its connections, once:
@@ -7863,8 +7852,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (disposeCallsInFlight === 0) {
 				handBackLists();
 				handBackLocalProtocolOverride();
-				// Before `startupCleanup` disconnects a manager this startup discovered.
-				handBackMcpManager();
+				await handBackMcpManager();
 			}
 			releaseReviveClaim();
 		}

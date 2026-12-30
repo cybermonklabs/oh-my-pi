@@ -841,13 +841,15 @@ export default function (api) {
 
 		const firstCall = root.dispose();
 		await childDisposing.promise;
-		// The second call finds no subagent left to tear down and finishes the session's own teardown first.
-		await root.dispose();
-		const afterSecondCall = await resolveRule("root-rule");
+		// A second call finds no subagent left to tear down, and waits for the first call's teardown of it. Nothing marks
+		// the end of what it does meanwhile, so it gets a real delay; a build where it waits passes whatever its length.
+		const secondCall = root.dispose();
+		await Promise.race([secondCall, Bun.sleep(100)]);
+		const duringSecondCall = await resolveRule("root-rule");
 		releaseChild.resolve();
-		await firstCall;
+		await Promise.all([firstCall, secondCall]);
 
-		expect(afterSecondCall).toBe("# root-rule");
+		expect(duringSecondCall).toBe("# root-rule");
 		expect(seen.rule).toBe("# root-rule");
 		expect(await unscoped()).toEqual({ skills: ["first-skill"], rules: ["first-rule"] });
 	});
