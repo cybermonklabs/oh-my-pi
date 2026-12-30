@@ -56,6 +56,7 @@ import {
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
+import { MEMORY_RECALL_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
@@ -322,6 +323,11 @@ interface SystemPromptPreparation {
 	systemPrompt: string[];
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
+	/**
+	 * A recall the committed head cannot take without a fold, to deliver after the turn's newest content as a hidden
+	 * message ({@link MEMORY_RECALL_MESSAGE_TYPE}), so the cached prompt keeps its bytes.
+	 */
+	memoryRecall?: CustomMessage;
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
 	/** Give back what {@link commit} published when its turn is cancelled before it is sent. */
@@ -702,6 +708,18 @@ interface PendingNoticePreview<T> {
 interface ToolCommandMountNoticeProjection {
 	notice: CustomMessage<ToolCommandMountNoticeDetails> | undefined;
 	announcedMounts: Set<string>;
+}
+
+/** The hidden message that delivers `recall` after the turn's newest content ({@link MEMORY_RECALL_MESSAGE_TYPE}). */
+function memoryRecallMessage(recall: string): CustomMessage {
+	return {
+		role: "custom",
+		customType: MEMORY_RECALL_MESSAGE_TYPE,
+		content: recall,
+		attribution: "agent",
+		display: false,
+		timestamp: Date.now(),
+	};
 }
 
 /**
@@ -3899,12 +3917,14 @@ export class SessionTools {
 			if (!isCurrent() || !memory) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory.context;
 			// Promotion appends to the head, so it only lands where a fold is free (a transcript's
-			// first turn); a warm resumed transcript keeps its head and gets the notice alone.
+			// first turn). Elsewhere a recall the conversation has not seen goes after the turn's newest
+			// content as a hidden message, so the cached prompt keeps its bytes.
 			if (!injected || !this.#headFoldAllowed(false)) {
 				let headAtCommit: CommittedHead | undefined;
 				return {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
+					memoryRecall: injected && !this.#recallDelivered(injected) ? memoryRecallMessage(injected) : undefined,
 					commit: () => {
 						if (!isCurrent() || !memory.commit()) return false;
 						headAtCommit = this.#currentHead();
@@ -3953,6 +3973,20 @@ export class SessionTools {
 			});
 			return { systemPrompt: this.#baseSystemPrompt };
 		}
+	}
+
+	/**
+	 * Whether the conversation already carries `recall`: in the committed head's system prompt, or as a hidden recall
+	 * message in its context (a turn or an earlier process delivered it there).
+	 */
+	#recallDelivered(recall: string): boolean {
+		if (this.#baseSystemPrompt.some(block => block.includes(recall))) return true;
+		return this.#host.agent.state.messages.some(
+			message =>
+				message.role === "custom" &&
+				message.customType === MEMORY_RECALL_MESSAGE_TYPE &&
+				message.content === recall,
+		);
 	}
 
 	/**

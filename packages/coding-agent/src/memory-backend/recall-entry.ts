@@ -9,6 +9,7 @@
  * the block holds, so a resume can report what changed since as a new message
  * rather than rewriting the block.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
@@ -23,6 +24,13 @@ export const MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE = "memory_recall_withdrawn";
  * report and its bookkeeping reach the transcript together, only once delivered.
  */
 export const MEMORY_RECALL_CHANGES_MESSAGE_TYPE = "memory-recall-changes";
+
+/**
+ * Hidden message carrying a recall that arrived when the conversation's prompt had been sent without it and the cached
+ * prompt could not take a new block: it goes after the turn's newest content, so the cached prompt keeps its bytes. A
+ * resumed or later turn whose history holds it does not deliver the same recall again.
+ */
+export const MEMORY_RECALL_MESSAGE_TYPE = "memory-recall";
 
 /** One memory in a recall block, as last reported to the model. */
 export interface RecalledMemory {
@@ -186,4 +194,26 @@ export function withdrawRecall(sessionManager: Pick<SessionManager, "appendCusto
 		version: 1,
 		entryId,
 	} satisfies MemoryRecallWithdrawnEntryData);
+}
+
+/**
+ * A memory backend's `instructions` without the recalls `messages` already carry as hidden recall messages
+ * ({@link MEMORY_RECALL_MESSAGE_TYPE}), so a rebuilt system prompt does not repeat them. Only a recall the
+ * instructions hold verbatim is left out; a backend that renders its recall differently keeps it.
+ */
+export function withoutDeliveredRecalls(
+	instructions: string | undefined,
+	messages: readonly AgentMessage[],
+): string | undefined {
+	if (!instructions) return instructions;
+	let rest = instructions;
+	for (const message of messages) {
+		if (message.role !== "custom" || message.customType !== MEMORY_RECALL_MESSAGE_TYPE) continue;
+		const recall = message.content;
+		if (typeof recall !== "string" || !recall) continue;
+		const index = rest.lastIndexOf(recall);
+		if (index >= 0) rest = `${rest.slice(0, index).trimEnd()}${rest.slice(index + recall.length)}`;
+	}
+	if (rest === instructions) return instructions;
+	return rest.trim() || undefined;
 }

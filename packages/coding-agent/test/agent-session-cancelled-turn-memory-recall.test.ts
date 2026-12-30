@@ -238,7 +238,9 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 
 		expect(copiesIn(third.system, "alpha-7")).toBe(0);
 		expect(copiesIn(third.messages, NOTICE)).toBe(0);
-		expect(copiesIn(fourth.system, "alpha-7") + copiesIn(fourth.messages, "alpha-7")).toBe(0);
+		// The head cannot fold for free, so the fourth turn's recall goes after its prompt as a hidden message.
+		expect(copiesIn(fourth.system, "alpha-7")).toBe(0);
+		expect(copiesIn(fourth.messages, "alpha-7")).toBe(1);
 		expect(copiesIn(fourth.messages, NOTICE)).toBe(1);
 		expect(log).toEqual({ commits: 2, rollbacks: 1 });
 	}, 30_000);
