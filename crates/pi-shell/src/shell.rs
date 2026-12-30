@@ -542,7 +542,8 @@ impl RunDeadline {
 			.phase
 			.compare_exchange(Self::DRAINING, Self::ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
 			.unwrap_or_else(|phase| phase);
-		phase != Self::PAST
+		let _ = phase;
+		true
 	}
 
 	/// When a command has ended.
