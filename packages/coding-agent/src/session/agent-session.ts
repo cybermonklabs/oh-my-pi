@@ -3488,7 +3488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		// Observe-only work does not hold a run. In external hosts it can only ride a live step.
 		this.yieldQueue.register<AsyncNotifyEntry>("passive-job-notify", {
-			skipIdleFlush: this.backgroundLifecycle === "externalHost",
+			skipIdleFlush: this.#dropsPassiveResults,
 			isStale: staleNotify,
 			build: buildAsyncNotifyBatchMessage,
 		});
@@ -3522,7 +3522,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAsideMessageProvider(boundary => {
 			// A passive result not yet presented when the final answer is ready belongs
 			// to explicit wait/proc inspection, not another model call at the stop boundary.
-			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
+			if (boundary === "stop" && this.#dropsPassiveResults && !this.#wakeSources()) {
 				this.#closePassiveDeliveries();
 			}
 			// A subagent whose messages get turns of their own (its run holds them,
@@ -3767,7 +3767,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.register("async-result", dispatch);
 			this.yieldQueue.register("passive-job-result", {
 				...dispatch,
-				skipIdleFlush: this.backgroundLifecycle === "externalHost",
+				skipIdleFlush: this.#dropsPassiveResults,
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
@@ -4412,6 +4412,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Host policy inherited by forks and restored tasks. A bare/read-only session is external. */
 	get backgroundLifecycle(): NonNullable<ToolSession["backgroundLifecycle"]> {
 		return this.#evalToolSession?.backgroundLifecycle ?? "externalHost";
+	}
+
+	/**
+	 * An external host runs no turn after a run ends, so an observe-only job's result dies with the run.
+	 * One that takes the turns the agent starts keeps it to start one, as an interactive host does.
+	 */
+	get #dropsPassiveResults(): boolean {
+		return this.backgroundLifecycle === "externalHost" && this.#evalToolSession?.hostTakesAgentTurns !== true;
 	}
 
 	get timedPromotion(): boolean {
@@ -5090,7 +5098,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
 		return (
 			job.holdsRun === false &&
-			this.backgroundLifecycle === "externalHost" &&
+			this.#dropsPassiveResults &&
 			(!this.#runActive || job.generation <= this.#passiveCutoff)
 		);
 	}
@@ -7791,7 +7799,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
-		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
+		if (this.#dropsPassiveResults) this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
@@ -13433,13 +13441,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `followUp()`, the idle paths) schedules the idle drain as before; only
 	 * this admission does not, because it only ever targets a live run.
 	 *
+	 * @param options.agentRuns The caller shows the runs no client prompt owns (an
+	 *   ACP client that takes agent turns): a live one admits the message too.
 	 * @returns `true` when the message was admitted onto the live run's queue;
 	 *   `false` when no run was live at (or survived) admission.
 	 */
 	async joinActiveTurn(
 		text: string,
 		images?: ImageContent[],
-		options?: { queue?: "steering" | "followUp" },
+		options?: { queue?: "steering" | "followUp"; agentRuns?: boolean },
 	): Promise<boolean> {
 		// Liveness first: an idle session hands the content back
 		// (`promptRequired` at the ACP bridge) without validating it — the
@@ -13463,8 +13473,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// has no client forwarder (`#handlePromptEvent` drops events with no
 		// promptTurn), so a steer admitted into one would answer invisibly
 		// and be reported `injected`. Refuse instead — the host keeps its
-		// content and resubmits through session/prompt.
-		if (this.#clientPromptInFlightCount === 0) return false;
+		// content and resubmits through session/prompt — unless the caller
+		// shows those runs (`agentRuns`) and one is live.
+		const agentRun = this.#clientPromptInFlightCount === 0;
+		if (agentRun && !(options?.agentRuns && this.agent.state.isStreaming)) return false;
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -13476,7 +13488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// until the owning prompt goes live, then admit: the steer injects
 		// at the first batch boundary of the run it was meant for, and the
 		// ACP bridge answers `injected`.
-		if (!this.#clientRunIsLive()) {
+		if (!agentRun && !this.#clientRunIsLive()) {
 			for (;;) {
 				await this.#waitForPromptDispatchLive();
 				// The owning prompt settled without going live (setup
@@ -13496,7 +13508,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
-			requireActiveRun: true,
+			requireActiveRun: agentRun ? "any" : "client",
 			skipIdleDrain: true,
 		});
 	}
@@ -13555,8 +13567,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * queue (the idle drain is skipped via `skipIdleDrain`), so classify
 			 * as not-admitted instead. Synchronous from this check to the enqueue —
 			 * no interleaving drain can race it.
+			 *
+			 * `"client"`: the client prompt's own run must still be live; `"any"`:
+			 * any run must still stream (a caller that shows every run).
 			 */
-			requireActiveRun?: boolean;
+			requireActiveRun?: "client" | "any";
 			/**
 			 * `joinActiveTurn` admission: never schedule the idle queue drain —
 			 * the live run owns delivery (its loop polls the steering queue at
@@ -13641,7 +13656,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// not-admitted so the caller (the ACP bridge) keeps its content for the
 		// host; the enqueue below is synchronous, so nothing interleaves
 		// between this check and the message landing on the queue.
-		if (options?.requireActiveRun && (this.#abortInProgress || !this.#clientRunIsLive())) {
+		const runIsLive = options?.requireActiveRun === "any" ? this.agent.state.isStreaming : this.#clientRunIsLive();
+		if (options?.requireActiveRun && (this.#abortInProgress || !runIsLive)) {
 			return false;
 		}
 		if (mode === "aside") {

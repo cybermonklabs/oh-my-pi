@@ -289,6 +289,11 @@ function noReplyText(replies: PendingReplies): string {
 	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
 }
 
+/** Whether a job's result starts the agent's next turn when the run is over, as in an interactive host. */
+function jobsStartTurns(session: ToolSession): boolean {
+	return session.backgroundLifecycle === "interactive" || session.hostTakesAgentTurns === true;
+}
+
 function elapsedReport(
 	what: string,
 	span: IdleSpan,
@@ -463,7 +468,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (idleTimeout !== this.#descriptionFor) {
 			this.#description = prompt.render(waitDescription, {
 				endTurn: this.#endTurn,
-				externalHost: this.session.backgroundLifecycle !== "interactive",
+				externalHost: !jobsStartTurns(this.session),
 				subagent: (this.session.taskDepth ?? 0) > 0,
 				ladder: idleTimeout === "ladder",
 				untilNews: idleTimeout === "none",
@@ -889,8 +894,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
 					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
-					const watchedOnly =
-						this.session.backgroundLifecycle !== "interactive" && liveJobs.every(job => job.holdsRun === false);
+					const watchedOnly = !jobsStartTurns(this.session) && liveJobs.every(job => job.holdsRun === false);
 					const text = `${report}\n\n${elapsedReport("No job finished", span, this.#endTurn, blocking, watchedOnly)}`;
 					const picks = elapsedTails?.picks.filter(pick =>
 						liveJobs.some(job => job.id === pick.key.jobId && job.generation === pick.key.generation),

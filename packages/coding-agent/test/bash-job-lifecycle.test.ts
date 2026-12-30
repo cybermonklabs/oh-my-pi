@@ -182,6 +182,29 @@ it("in an external host, a finite-timeout `&` child holds the run only when the 
 	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
 });
 
+it("in an external host that waits or takes agent turns, a finite-timeout `&` child holds the run, and the note says whether it does", async () => {
+	// A held run pauses for the child, whose result starts the agent's next turn. Told that such a child
+	// will not hold its answer, the model plans for a result that is never coming.
+	const run = async (call: string, options: Partial<ToolSession>, timeout?: number) => {
+		// A generous timeout: the first call also starts the shell.
+		const result = await new BashTool({ ...session(), timedPromotion: false, ...options }).execute(call, {
+			command: "sleep 30 & sleep 0.3",
+			...(timeout === undefined ? {} : { timeout }),
+		});
+		const child = result.details?.backgroundJobs?.[0];
+		if (!child) throw new Error(`${call}: expected a published child`);
+		const text = result.content[0];
+		return { holdsRun: manager.getJob(child.id)?.holdsRun, note: text?.type === "text" ? text.text : "" };
+	};
+	const held = expect.stringContaining("Holds the run open until it ends; its result arrives as a follow-up.");
+	const notHeld = expect.stringContaining("Won't hold your final answer open.");
+
+	expect(await run("plain", {}, 10)).toEqual({ holdsRun: false, note: notHeld });
+	expect(await run("waiting-host", { waitShellJobs: true }, 10)).toEqual({ holdsRun: true, note: held });
+	expect(await run("turn-taking-host", { hostTakesAgentTurns: true }, 10)).toEqual({ holdsRun: true, note: held });
+	expect(await run("no-timeout", { hostTakesAgentTurns: true })).toEqual({ holdsRun: false, note: notHeld });
+}, 30_000);
+
 it("in an external host, a strict-scope `&` child holds the run only when the host waits", async () => {
 	const command = "sleep 5 & echo started";
 	const observed = await new BashTool({ ...session(), timedPromotion: false, strictJobScope: true }).execute(

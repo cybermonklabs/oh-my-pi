@@ -32,7 +32,7 @@ export interface ShellJobLaunch {
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
 	lifecycle: "interactive" | "externalHost";
-	/** An external host that opted in to waiting for finite-deadline jobs. */
+	/** An external host that holds the run for finite-deadline jobs: one that waits for them, or takes the turns they start. */
 	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
@@ -81,7 +81,7 @@ export function shellJobLaunch(
 		strictScope: !!session.strictJobScope,
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
-		waitShellJobs: session.waitShellJobs,
+		waitShellJobs: session.waitShellJobs === true || session.hostTakesAgentTurns === true,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
 		saveArtifact: session.allocateOutputArtifact ? text => saveOutputArtifact(session, text) : undefined,
 	};
@@ -117,6 +117,8 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 						: `deadline in ${formatDuration(Math.max(0, deadlineAt - now))}`,
 			})),
 			interactive,
+			// The children of one call share its timeout, so they all hold the run or none does.
+			holds: jobs.some(job => !job.observeOnly),
 		})
 		.trim();
 }
@@ -260,8 +262,9 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
-		// holds a run for a strict-scope or finite-deadline job. Otherwise the job is observe-only.
+		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422) or
+		// takes the turns jobs start, holds a run for a strict-scope or finite-deadline job. Otherwise the
+		// job is observe-only.
 		const holdsRun =
 			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&
 			(launch.strictScope || launch.timeout.kind === "finite");

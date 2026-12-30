@@ -969,6 +969,18 @@ describe("wait", () => {
 		});
 	});
 
+	test("tells an external host that takes agent turns that results start the next turn, and any other that they do not", () => {
+		// Told that a result will not come, the model of such a host keeps waiting instead of ending its turn.
+		const external = new WaitTool(session(undefined, "Main", false, { backgroundLifecycle: "externalHost" }));
+		expect(external.description).toContain("it will not keep the run open");
+		expect(external.description).not.toContain("auto-deliver");
+		const takesTurns = new WaitTool(
+			session(undefined, "Main", false, { backgroundLifecycle: "externalHost", hostTakesAgentTurns: true }),
+		);
+		expect(takesTurns.description).toContain("Results and messages auto-deliver");
+		expect(takesTurns.description).not.toContain("it will not keep the run open");
+	});
+
 	test.each([
 		["an abort", undefined],
 		["a message interrupt", TOOL_INTERRUPT_ABORT_REASON],
