@@ -117,15 +117,25 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser click timeouts", () => {
 		const page = await browserHandle.browser.newPage();
 		try {
 			await page.setContent('<button id="abort-candidate">Abort candidate</button>');
+			// The page reports the lookup's call into the candidate's `closest` as it happens, so nothing here polls:
+			// waitForFunction polls on animation frames, and a tab another tab has moved to the front draws none.
+			// A CDP binding reaches the isolated world the patched puppeteer evaluates the lookup and this override
+			// in; exposeFunction's wrapper lives in the main world only.
+			const cdp = await page.createCDPSession();
+			const entered = Promise.withResolvers<void>();
+			cdp.on("Runtime.bindingCalled", event => {
+				if (event.name === "closestEntered") entered.resolve();
+			});
+			await cdp.send("Runtime.enable");
+			await cdp.send("Runtime.addBinding", { name: "closestEntered" });
 			const [candidate] = await page.$$("text/Abort candidate");
 			if (!candidate) throw new Error("Expected a text-query candidate");
 			await candidate.evaluate(element => {
 				Object.defineProperty(element, "closest", {
 					configurable: true,
 					value: () => {
-						// Puppeteer's page callback type cannot name DOM globals in this test environment.
-						const target = element as unknown as { dataset: { closestEntered?: string } };
-						target.dataset.closestEntered = "1";
+						const report: unknown = Reflect.get(globalThis, "closestEntered");
+						if (typeof report === "function") report("");
 						return Promise.withResolvers<never>().promise;
 					},
 				});
@@ -143,15 +153,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser click timeouts", () => {
 				() => ({ status: "resolved" as const }),
 				error => ({ status: "rejected" as const, error }),
 			);
-			await page.waitForFunction(
-				() => {
-					const page = globalThis as unknown as {
-						document: { querySelector(selector: string): { dataset: { closestEntered?: string } } | null };
-					};
-					return page.document.querySelector("#abort-candidate")?.dataset.closestEntered === "1";
-				},
-				{ timeout: 1_000 },
-			);
+			// The abort lands while the lookup waits on the candidate's evaluation, however long the lookup takes to
+			// get there. A lookup that settles first never got there.
+			const first = await Promise.race([entered.promise.then(() => undefined), settled]);
+			if (first)
+				throw new Error(`Text-click candidate lookup settled before it evaluated the candidate: ${first.status}`);
 
 			controller.abort(reason);
 			// The abort, not the lookup's 5 s deadline, ends it: only the abort carries `reason` as its cause.
