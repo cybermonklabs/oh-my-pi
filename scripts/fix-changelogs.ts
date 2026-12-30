@@ -486,9 +486,17 @@ function sortReleaseSections(document: ChangelogDocument): void {
 	document.sections = [...unreleasedSections, ...releasedSections];
 }
 
+/**
+ * `content` with each release section taken from history (`historicalSectionsByTitle`, the
+ * release sections of the tags {@link recoveryTags} names) and each release history holds that
+ * `content` lacks added back. When `content` had an archive footer (`collapsed`), the releases
+ * that sort below its oldest release are behind that footer, collapsed by an earlier run: they stay
+ * there, and only a release that sorts above it, missing from the kept part, is added back.
+ */
 function rebuildReleasedSectionsFromHistory(
 	content: string,
 	historicalSectionsByTitle: ReadonlyMap<string, ReleaseSection>,
+	collapsed = false,
 ): string {
 	if (historicalSectionsByTitle.size === 0) return content;
 
@@ -521,8 +529,15 @@ function rebuildReleasedSectionsFromHistory(
 		releasedSections.push(section);
 	}
 
+	const keptReleases = document.sections.filter(section => isReleaseHeading(section.heading));
+	const oldestKept = keptReleases.reduce<ReleaseSection | undefined>(
+		(oldest, section) =>
+			oldest === undefined || compareVersionTitlesDesc(section.title, oldest.title) > 0 ? section : oldest,
+		undefined,
+	);
 	for (const [title, section] of historicalSectionsByTitle) {
 		if (seenTitles.has(title)) continue;
+		if (collapsed && (oldestKept === undefined || compareVersionTitlesDesc(title, oldestKept.title) > 0)) continue;
 		releasedSections.push(cloneReleaseSection(section));
 	}
 
@@ -756,9 +771,9 @@ function gitQuotedPath(name: string): string {
 }
 
 /**
- * The `diff --git` line that opens the changelog's own part of {@link changelogDiff}'s patch: the
- * changelog at `oldPath` when `since` was cut, now at `newPath` (the same path unless Git sees it
- * as renamed), as Git prints them under the prefixes and quoting that diff pins.
+ * The `diff --git` line that opens the changelog's own part of {@link changelogOwnDiff}'s patch:
+ * the changelog at `oldPath` when `since` was cut, now at `newPath` (the same path unless Git sees
+ * it as renamed), as Git prints them under the prefixes and quoting that diff pins.
  */
 function changelogDiffHeader(oldPath: string, newPath: string): string {
 	return `diff --git ${gitQuotedPath(`a/${oldPath}`)} ${gitQuotedPath(`b/${newPath}`)}`;
@@ -767,24 +782,35 @@ function changelogDiffHeader(oldPath: string, newPath: string): string {
 /**
  * The new-file line numbers of the list items one changelog's diff adds that are neither moves
  * (paired with the same item's removal) nor edits (paired with an unpaired removal in the same
- * hunk). Only the hunks of the file whose `diff --git` header names this changelog, at `oldPath`
- * when `since` was cut and at `newPath` now, count; every other file in `diffText` is skipped, also
- * a file below a directory that took the changelog's former path. Within that file, everything
- * before its first hunk is skipped unread, so the `---`/`+++` lines (quoted, or followed by a tab)
- * decide nothing. Whether such an item is promoted depends on the section it sits under in the new
- * file ({@link fixChangelogContent}), not on what else its hunk adds.
+ * hunk). `diffText` is that changelog's own diff ({@link changelogOwnDiff}): the changelog at
+ * `oldPath` when `since` was cut, at `newPath` now. Only the part that opens with the changelog's
+ * own `diff --git` line ({@link changelogDiffHeader}) counts, and every other part is skipped, also
+ * one for a file below a directory at either path: the pathspecs keep such files out, and this
+ * line is the second guard. A diff in which that line opens no part, or more than one (two renames
+ * can print the same line), is refused with an error that names both paths, as the changelog's own
+ * hunks are then not certain. Within its part, everything before the first hunk is skipped unread,
+ * so the `---`/`+++` lines decide nothing. Whether such an item is promoted depends on the section
+ * it sits under in the new file ({@link fixChangelogContent}), not on what else its hunk adds.
  */
 export function collectPromotableAddedItemLines(diffText: string, oldPath: string, newPath: string): Set<number> {
-	const ownHeader = changelogDiffHeader(oldPath, newPath);
 	const candidates: AddedItemCandidate[] = [];
+	const ownHeader = changelogDiffHeader(oldPath, newPath);
 	const removals: RemovedItemOccurrence[] = [];
+	let ownParts = 0;
 	let inOwnFile = false;
 	let newLine = 0;
 	let hunk = -1;
 	for (const rawLine of diffText.replace(/\r\n/g, "\n").split("\n")) {
 		// A hunk line starts with its marker (`+`, `-`, ` `, `\`), so this is always a file header.
 		if (rawLine.startsWith("diff --git ")) {
-			inOwnFile = rawLine === ownHeader;
+			const own = rawLine === ownHeader;
+			if (own) ownParts++;
+			if (ownParts > 1) {
+				throw new Error(
+					`Two parts of the diff of the changelog at ${oldPath} (at the tag) and ${newPath} (now) open with its line \`${ownHeader}\`, so its own hunks are not certain.`,
+				);
+			}
+			inOwnFile = own;
 			continue;
 		}
 		if (!inOwnFile) continue;
@@ -818,6 +844,11 @@ export function collectPromotableAddedItemLines(diffText: string, oldPath: strin
 		if (marker === " ") {
 			newLine++;
 		}
+	}
+	if (ownParts === 0) {
+		throw new Error(
+			`No part of the diff of the changelog at ${oldPath} (at the tag) and ${newPath} (now) opens with its line \`${ownHeader}\`, so its own hunks are not certain.`,
+		);
 	}
 
 	const removalsByItem = new Map<string, RemovedItemOccurrence[]>();
@@ -905,18 +936,52 @@ async function resolveSince(repoRoot: string, since: string | undefined): Promis
 }
 
 /**
- * Tags whose released bullets `--recover` treats as authoritative. Bounded to
- * the commits at or after the `clog` baseline so a recovery never resurrects a
- * bullet that was intentionally dropped before the last authoritative rewrite;
- * without a baseline it falls back to every tag (legacy behavior).
+ * Negative when tag `left` sorts before `right`, with each run of digits compared as a number, so
+ * `v1.9.0` comes before `v1.10.0` and `v1.0.0` before `v1.0.0-rc`. No git config changes this
+ * order, as `versionsort.suffix` changes the order of `git tag --sort=v:refname`.
+ */
+function compareTagNames(left: string, right: string): number {
+	const leftParts = left.match(/\d+|\D+/g) ?? [];
+	const rightParts = right.match(/\d+|\D+/g) ?? [];
+	for (let index = 0; index < Math.min(leftParts.length, rightParts.length); index++) {
+		const leftPart = leftParts[index] ?? "";
+		const rightPart = rightParts[index] ?? "";
+		if (/^\d/.test(leftPart) && /^\d/.test(rightPart)) {
+			const leftNumber = leftPart.replace(/^0+(?=\d)/, "");
+			const rightNumber = rightPart.replace(/^0+(?=\d)/, "");
+			if (leftNumber.length !== rightNumber.length) return leftNumber.length - rightNumber.length;
+			if (leftNumber !== rightNumber) return leftNumber < rightNumber ? -1 : 1;
+		} else if (leftPart !== rightPart) {
+			return leftPart < rightPart ? -1 : 1;
+		}
+	}
+	if (leftParts.length !== rightParts.length) return leftParts.length - rightParts.length;
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Tags whose released bullets `--recover` treats as authoritative, oldest version first
+ * ({@link compareTagNames}): only tags in HEAD's history (`--merged=HEAD`), so a release from
+ * another line of history (another branch's tag, an `evidence/*` tag) never enters these
+ * changelogs. Bounded to the commits at or after the `clog` baseline so a recovery never
+ * resurrects a bullet that was intentionally dropped before the last authoritative rewrite; without
+ * a baseline it reads every tag HEAD holds. Listed by `for-each-ref` with a fixed format, which no
+ * git config changes (`column.ui` can put `git tag`'s list in columns).
  */
 async function recoveryTags(repoRoot: string): Promise<string[]> {
 	const baseline = await changelogBaselineCommit(repoRoot);
-	const listArgs = baseline ? ["tag", "--contains", baseline, "--sort=v:refname"] : ["tag", "--sort=v:refname"];
+	const listArgs = [
+		"for-each-ref",
+		"--merged=HEAD",
+		...(baseline ? [`--contains=${baseline}`] : []),
+		"--format=%(refname:strip=2)",
+		"refs/tags/",
+	];
 	return (await git(listArgs, repoRoot))
 		.split("\n")
 		.map(tag => tag.trim())
-		.filter(tag => tag.length > 0);
+		.filter(tag => tag.length > 0)
+		.sort(compareTagNames);
 }
 
 async function pinChangelogBaseline(repoRoot: string): Promise<string> {
@@ -943,7 +1008,7 @@ async function collectHistoricalReleaseRecovery(
 
 	for (const tag of tags) {
 		for (const changelogPath of paths) {
-			const content = await gitMaybe(["show", `${tag}:${changelogPath}`], repoRoot);
+			const content = await gitMaybe(["cat-file", "blob", `${tag}:${changelogPath}`], repoRoot);
 			if (content === undefined) continue;
 
 			const document = parseChangelog(content);
@@ -987,51 +1052,85 @@ export async function changelogPaths(repoRoot: string): Promise<string[]> {
 }
 
 /**
- * The changelogs Git sees as renamed since `since`, each current path with the path it had there.
- * Read from `-z` output, whose paths Git never quotes, so a path with a space or a non-ASCII byte is
- * the path on disk.
+ * Rename detection for the changelog diffs, set on the command line whatever `diff.renames` and
+ * `diff.renameLimit` say: renames at Git's default 50% similarity, with Git's default limit of 1000.
  */
-async function changelogRenames(repoRoot: string, since: string): Promise<Map<string, string>> {
-	const renamedFrom = new Map<string, string>();
-	const output = await git(["diff", "--name-status", "-M", "-z", "--no-color", since, "--", CHANGELOG_GLOB], repoRoot);
+const RENAME_FLAGS = ["-M", "-l1000"];
+
+/**
+ * Each `git diff` option that decides the hunks {@link collectPromotableAddedItemLines} reads, set
+ * on the command line so that no git config changes them: no context and no fused hunks
+ * (`diff.context`, `diff.interHunkContext`); one algorithm and one slider rule (`diff.algorithm`,
+ * `diff.indentHeuristic`, a diff driver's algorithm); the text of the file itself (a binary
+ * attribute from `core.attributesFile`, `diff.<driver>.binary`, a textconv or external driver,
+ * `diff.external`); no colour (`color.diff`, `color.ui`); and paths from the top (`diff.relative`).
+ */
+const CHANGELOG_HUNK_FLAGS = [
+	"--unified=0",
+	"--inter-hunk-context=0",
+	"--diff-algorithm=myers",
+	"--indent-heuristic",
+	"--text",
+	"--no-textconv",
+	"--no-ext-diff",
+	"--no-color",
+	"--no-relative",
+];
+
+/**
+ * The changelogs Git sees as changed since `since`, each current path with the path it had there:
+ * the path it was renamed from, else its own. A changelog that is not listed has no diff. Read from
+ * `-z` output, whose paths Git never quotes, so a path with a space or a non-ASCII byte is the path
+ * on disk.
+ */
+async function changedChangelogs(repoRoot: string, since: string): Promise<Map<string, string>> {
+	const formerPaths = new Map<string, string>();
+	const output = await git(
+		["diff", "--name-status", "-z", ...RENAME_FLAGS, "--no-color", "--no-relative", since, "--", CHANGELOG_GLOB],
+		repoRoot,
+	);
 	const fields = output.split("\0");
 	for (let index = 0; index < fields.length; index++) {
 		const status = fields[index] ?? "";
 		if (status.startsWith("R")) {
-			renamedFrom.set(fields[index + 2] ?? "", fields[index + 1] ?? "");
+			formerPaths.set(fields[index + 2] ?? "", fields[index + 1] ?? "");
 			index += 2;
 		} else if (status.startsWith("C")) {
 			index += 2;
 		} else if (status) {
+			formerPaths.set(fields[index + 1] ?? "", fields[index + 1] ?? "");
 			index += 1;
 		}
 	}
-	return renamedFrom;
+	return formerPaths;
 }
 
 /**
- * The diff since `since` of every changelog, with the renames Git sees, the pairs
- * {@link changelogRenames} reads from the same pathspec. The prefixes, the path quoting and the
- * root the paths are relative to are set on the command line, whatever `diff.noprefix`,
- * `diff.mnemonicPrefix`, `core.quotePath` or `diff.relative` say, so each changelog's part opens
- * with the header {@link changelogDiffHeader} builds for it.
+ * The diff since `since` of one changelog only: the changelog at `oldPath` when `since` was cut, now
+ * at `newPath` (the same path unless Git sees it as renamed). The pathspecs name those two paths
+ * literally, from the top of the repository, and leave out the files below a directory at either
+ * path, so no other file has a part in this diff. Its hunks are those {@link CHANGELOG_HUNK_FLAGS}
+ * decide, and its prefixes and path quoting are set on the command line, whatever `diff.noprefix`,
+ * `diff.mnemonicPrefix`, `diff.srcPrefix`, `diff.dstPrefix` or `core.quotePath` say, so the
+ * changelog's part opens with the line {@link changelogDiffHeader} builds for it.
  */
-async function changelogDiff(repoRoot: string, since: string): Promise<string> {
+async function changelogOwnDiff(repoRoot: string, since: string, oldPath: string, newPath: string): Promise<string> {
+	const pathspecs = [...new Set([oldPath, newPath])].flatMap(changelogPath => [
+		`:(top,literal)${changelogPath}`,
+		`:(top,literal,exclude)${changelogPath}/`,
+	]);
 	return git(
 		[
 			"-c",
 			"core.quotePath=true",
 			"diff",
-			"-M",
-			"--unified=0",
-			"--no-color",
-			"--no-ext-diff",
-			"--no-relative",
+			...RENAME_FLAGS,
+			...CHANGELOG_HUNK_FLAGS,
 			"--src-prefix=a/",
 			"--dst-prefix=b/",
 			since,
 			"--",
-			CHANGELOG_GLOB,
+			...pathspecs,
 		],
 		repoRoot,
 	);
@@ -1044,7 +1143,7 @@ async function changelogDiff(repoRoot: string, since: string): Promise<string> {
  */
 async function baselineReleaseIdentities(repoRoot: string, since: string, baselinePath: string): Promise<Set<string>> {
 	const identities = new Set<string>();
-	const content = await gitMaybe(["show", `${since}:${baselinePath}`], repoRoot);
+	const content = await gitMaybe(["cat-file", "blob", `${since}:${baselinePath}`], repoRoot);
 	if (content === undefined) return identities;
 	for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
 		if (isReleaseHeading(section.heading)) identities.add(releaseIdentity(section.heading));
@@ -1056,8 +1155,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const since = await resolveSince(repoRoot, options.since);
 	const paths = await changelogPaths(repoRoot);
-	const renamedFrom = options.recover ? new Map<string, string>() : await changelogRenames(repoRoot, since);
-	const diff = options.recover ? "" : await changelogDiff(repoRoot, since);
+	const formerPaths = options.recover ? new Map<string, string>() : await changedChangelogs(repoRoot, since);
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
@@ -1071,17 +1169,26 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		const recoveredContent =
 			historicalRecovery === undefined
 				? currentContent
-				: rebuildReleasedSectionsFromHistory(currentContent, historicalRecovery.sectionsByTitle);
-		const renamedFromPath = renamedFrom.get(changelogPath);
-		const promotable = options.recover
-			? new Set<number>()
-			: collectPromotableAddedItemLines(diff, renamedFromPath ?? changelogPath, changelogPath);
+				: rebuildReleasedSectionsFromHistory(
+						currentContent,
+						historicalRecovery.sectionsByTitle,
+						existingArchiveLink !== undefined,
+					);
+		const formerPath = formerPaths.get(changelogPath);
+		const promotable =
+			formerPath === undefined
+				? new Set<number>()
+				: collectPromotableAddedItemLines(
+						await changelogOwnDiff(repoRoot, since, formerPath, changelogPath),
+						formerPath,
+						changelogPath,
+					);
 		const result = fixChangelogContent(
 			recoveredContent,
 			promotable,
 			historicalRecovery?.itemKeys ?? new Set<string>(),
 			promotable.size > 0
-				? await baselineReleaseIdentities(repoRoot, since, renamedFromPath ?? changelogPath)
+				? await baselineReleaseIdentities(repoRoot, since, formerPath ?? changelogPath)
 				: undefined,
 		);
 
@@ -1134,7 +1241,8 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
 	const paths = await changelogPaths(repoRoot);
 	if (paths.length === 0) return [];
-	return (await git(["status", "--porcelain", "--", ...paths], repoRoot))
+	// One line per changed changelog, untracked ones too, whatever `status.showUntrackedFiles` or `status.renames` say.
+	return (await git(["status", "--porcelain", "--untracked-files=all", "--no-renames", "--", ...paths], repoRoot))
 		.split("\n")
 		.map(line => line.trim())
 		.filter(line => line.length > 0);
@@ -1199,10 +1307,12 @@ function usage(): string {
 		"when it is newer than the latest version tag, otherwise the latest version tag — so a",
 		"--recover is not undone by a later plain run.",
 		"",
-		"With --recover, the fixer scans every tagged changelog snapshot from the baseline forward",
-		"and treats every historically released bullet as authoritative, so stale [Unreleased]",
-		"items copied forward by past bad releases are pruned even if the current file no longer",
-		"contains a matching released copy. After committing a recovery, run --pin to mark it.",
+		"With --recover, the fixer scans every tagged changelog snapshot in HEAD's history from the",
+		"baseline forward and treats every historically released bullet as authoritative, so stale",
+		"[Unreleased] items copied forward by past bad releases are pruned even if the current file no",
+		"longer contains a matching released copy. A release missing from the file comes back, except",
+		"one behind its archive footer, which stays collapsed. After committing a recovery, run --pin",
+		"to mark it.",
 		"",
 		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing.`,
 		"",

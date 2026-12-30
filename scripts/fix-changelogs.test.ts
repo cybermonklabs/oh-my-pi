@@ -87,7 +87,7 @@ describe("collectPromotableAddedItemLines", () => {
 		}
 	});
 
-	it("reads only the file whose `diff --git` header names the changelog's own paths", () => {
+	it("reads only the part whose `diff --git` line is the changelog's own", () => {
 		const oldPath = "packages/z-old/CHANGELOG.md";
 		const newPath = "packages/a-current/CHANGELOG.md";
 		// Git's patch for a byte-identical rename after a directory took the former path.
@@ -124,9 +124,46 @@ describe("collectPromotableAddedItemLines", () => {
 			"+- A note of another changelog.",
 		].join("\n");
 		expect(collectPromotableAddedItemLines(ownNoteAfterForeignFile, oldPath, newPath)).toEqual(new Set([34]));
-		// The same changelog under a pair other than its own (here: as if new, not renamed) counts nothing.
-		expect(collectPromotableAddedItemLines(ownNoteAfterForeignFile, newPath, newPath)).toEqual(new Set());
-		expect(collectPromotableAddedItemLines(ownNoteAfterForeignFile, oldPath, oldPath)).toEqual(new Set());
+	});
+
+	it("refuses a diff in which the changelog's own `diff --git` line opens two parts, or none, naming its paths", () => {
+		// Two renames whose `diff --git` lines read the same, as Git prints them for paths with spaces.
+		const header =
+			"diff --git a/packages/original/CHANGELOG.md b/packages/segment/CHANGELOG.md b/packages/final/CHANGELOG.md";
+		const sameHeaderTwice = [
+			header,
+			"similarity index 100%",
+			header,
+			"similarity index 98%",
+			"@@ -8,0 +9 @@",
+			"+- A note of the other changelog.",
+		].join("\n");
+		const from = "packages/original/CHANGELOG.md b/packages/segment/CHANGELOG.md";
+		const to = "packages/final/CHANGELOG.md";
+		expect(() => collectPromotableAddedItemLines(sameHeaderTwice, from, to)).toThrow(
+			`Two parts of the diff of the changelog at ${from} (at the tag) and ${to} (now) open with its line \`${header}\``,
+		);
+		// Control: the same line once is the changelog's own part.
+		expect(collectPromotableAddedItemLines(sameHeaderTwice.split("\n").slice(2).join("\n"), from, to)).toEqual(
+			new Set([9]),
+		);
+
+		const ownPath = "packages/example/CHANGELOG.md";
+		const otherOnly = [
+			"diff --git a/packages/other/CHANGELOG.md b/packages/other/CHANGELOG.md",
+			"@@ -3,0 +4 @@",
+			"+- A note of another changelog.",
+		].join("\n");
+		// Also the changelog's own paths under a pair other than its own (here: renamed, not edited in place).
+		for (const [diff, oldPath] of [
+			[otherOnly, ownPath],
+			["", ownPath],
+			[otherOnly.replaceAll("packages/other/", "packages/example/"), "packages/old/CHANGELOG.md"],
+		]) {
+			expect(() => collectPromotableAddedItemLines(diff, oldPath, ownPath)).toThrow(
+				`No part of the diff of the changelog at ${oldPath} (at the tag) and ${ownPath} (now) opens with its line \`diff --git a/${oldPath} b/${ownPath}\``,
+			);
+		}
 	});
 
 	it("matches a header whose paths Git quotes", () => {
@@ -1222,7 +1259,7 @@ describe("runChangelogFixer release headings", () => {
 	}
 
 	for (const change of ["mode", "binary"] as const) {
-		it(`promotes nothing from a changelog whose diff is ${change === "mode" ? "a mode change" : "binary"}`, async () => {
+		it(`promotes ${change === "mode" ? "nothing from a changelog whose diff is a mode change" : "the note of a changelog marked binary, read as text"}`, async () => {
 			const repoRoot = await changelogRepo(SHIPPED_OLD_PATH, SHIPPED);
 			const git = gitIn(repoRoot);
 			const file = path.join(repoRoot, SHIPPED_OLD_PATH);
@@ -1242,8 +1279,12 @@ describe("runChangelogFixer release headings", () => {
 
 				const result = await runChangelogFixer({ repoRoot });
 
-				expect(result.changedFiles.reduce((sum, changed) => sum + changed.promotedItems, 0)).toBe(0);
-				expect((await Bun.file(file).text()).split("## [1.0.0]")[1]).toContain("- Already-shipped first note.");
+				const [unreleased, released] = (await Bun.file(file).text()).split("## [1.0.0]");
+				expect(result.changedFiles.reduce((sum, changed) => sum + changed.promotedItems, 0)).toBe(
+					change === "mode" ? 0 : 1,
+				);
+				expect(unreleased.includes(LATE_NOTE)).toBe(change === "binary");
+				expect(released).toContain("- Already-shipped first note.");
 			} finally {
 				await fs.rm(repoRoot, { recursive: true, force: true });
 			}
@@ -1390,6 +1431,79 @@ describe("runChangelogFixer --recover", () => {
 			expect(result.changedFiles.map(file => file.droppedReleasedDuplicates)).toEqual([]);
 			const written = await Bun.file(path.join(repoRoot, changelogPath)).text();
 			expect(written.split("## Upgrade notes")[1]?.split("## [1.0.0]")[0]).toContain(later);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	/** A changelog holding `versions` as releases, newest first, each with one note; `archiveLink` is its footer. */
+	const releases = (versions: readonly string[], archiveLink?: string) => {
+		const body = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			...versions.flatMap(version => [`## [${version}]`, "", "### Fixed", "", `- Fix in ${version}.`, ""]),
+		].join("\n");
+		return archiveLink === undefined ? body : `${body}\n${archiveLink}\n`;
+	};
+	const footer = `Older entries are archived in [${changelogPath}@0123456789ab](https://github.com/cybermonklabs/oh-my-pi/blob/0123456789abcdef0123456789abcdef01234567/${changelogPath}).`;
+
+	it("takes no release from a tag on another line of history", async () => {
+		const repoRoot = await changelogRepo(changelogPath, releases(["1.0.0"]));
+		try {
+			const git = gitIn(repoRoot);
+			await git("checkout", "-b", "side");
+			await Bun.write(path.join(repoRoot, changelogPath), releases(["9.9.9", "1.0.0"]));
+			await git("commit", "-am", "a release on another line of history");
+			await git("tag", "evidence/side");
+			await git("checkout", "main");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles).toEqual([]);
+			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(releases(["1.0.0"]));
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the releases behind an archive footer collapsed and restores one missing above them", async () => {
+		const repoRoot = await changelogRepo(changelogPath, releases(["1.0.0", "0.9.0"]));
+		try {
+			const git = gitIn(repoRoot);
+			await Bun.write(path.join(repoRoot, changelogPath), releases(["1.1.0", "1.0.0", "0.9.0"]));
+			await git("commit", "-am", "release 1.1.0");
+			await git("tag", "v1.1.0");
+			await Bun.write(path.join(repoRoot, changelogPath), releases(["1.2.0", "1.0.0"], footer));
+			await git("commit", "-am", "release 1.2.0, 1.1.0 lost and 0.9.0 collapsed");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles.map(file => file.collapsedReleases)).toEqual([0]);
+			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(
+				releases(["1.2.0", "1.1.0", "1.0.0"], footer),
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("changes no changelog with an archive footer that misses no release", async () => {
+		const current = releases(["1.2.0", "1.1.0", "1.0.0"], footer);
+		const repoRoot = await changelogRepo(changelogPath, releases(["1.0.0", "0.9.0", "0.8.0"]));
+		try {
+			const git = gitIn(repoRoot);
+			await Bun.write(path.join(repoRoot, changelogPath), releases(["1.1.0", "1.0.0", "0.9.0", "0.8.0"]));
+			await git("commit", "-am", "release 1.1.0");
+			await git("tag", "v1.1.0");
+			await Bun.write(path.join(repoRoot, changelogPath), current);
+			await git("commit", "-am", "release 1.2.0");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles).toEqual([]);
+			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(current);
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
