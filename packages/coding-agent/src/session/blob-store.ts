@@ -210,11 +210,15 @@ export interface SessionBlobTier {
 	 */
 	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
 	/**
-	 * `omp gc`'s sweep: delete the blobs created before `beforeMs` that no
-	 * session's references name and `referenced` (the hashes named in any
-	 * transcript gc read) lacks. Without `apply`, only counts.
+	 * `omp gc`'s sweep: delete the blobs that no session's references name
+	 * and `referenced` (the hashes named in any transcript gc read) lacks,
+	 * once they have stayed so for `graceMs`: a sweep records such a blob, and
+	 * a later sweep on the same machine deletes it when `graceMs` has passed
+	 * since by every clock it reads, the machine's boot clock included, and no
+	 * write has claimed it since. A blob whose age the clocks do not establish
+	 * stays, and is counted. Without `apply`, only counts.
 	 */
-	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep>;
 	/**
 	 * Whether the tier's references are complete: a full backfill (`omp gc --blobs --backfill-refs`) wrote
 	 * the references of every stored session's blobs and then this mark, so `gc` takes the blobs stored
@@ -233,11 +237,37 @@ export interface SessionBlobTier {
 	referenced?(hashes: readonly string[]): Promise<Set<string>>;
 }
 
-/** What {@link SessionBlobTier.sweep} found and deleted. */
+/**
+ * What {@link SessionBlobTier.sweep} found and deleted, and what it kept that it would have judged. Each row the
+ * sweep judged (a candidate, or a part of one that it found unused and past the grace) is in one count of
+ * `deleted`, `marked`, `claimed`, `unaged` and `gone`; a part that goes with its parent is in the parent's
+ * `deleted`. A part a transcript names, that another blob or session references, or that is inside the grace and
+ * unchanged since the sweep chose it is not judged, stays, and is in none.
+ */
 export interface SessionBlobSweep {
 	candidates: number;
+	/** Candidates deleted, each with its parts. */
 	deleted: number;
 	bytes: number;
+	/**
+	 * Rows kept for a later sweep to delete, candidates and parts alike (a part kept while its parent went
+	 * included): this sweep recorded them unused, or an earlier one did and the write grace has not passed since
+	 * by every clock. Set only when there are some.
+	 */
+	marked?: number;
+	/**
+	 * Rows kept because the clocks the sweep read disagreed on their age (a clock moved, or two readings came
+	 * from different clocks): old by one reading and new by another. Set only when there are some.
+	 */
+	unaged?: number;
+	/**
+	 * Rows kept because a write took them after the sweep chose them, candidates and parts alike: a claim changed
+	 * the row's claim generation, another collector deleted it and a write landed it again, a write began to
+	 * reference it, or a write stamped it since an earlier sweep recorded it. Set only when there are some.
+	 */
+	claimed?: number;
+	/** Candidates whose rows another collector deleted before this sweep locked them. Set only when there are some. */
+	gone?: number;
 }
 
 export class BlobStore {
@@ -403,6 +433,56 @@ export function parseBlobRef(data: string): string | null {
 		return null;
 	}
 	return hash;
+}
+
+const JSON_SHORT_ESCAPES: Record<string, string> = {
+	'"': '"',
+	"\\": "\\",
+	"/": "/",
+	b: "\b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+};
+
+/**
+ * `text` with its JSON string escapes decoded, read left to right as `JSON.parse` reads a string's
+ * contents: `\uXXXX` and the short escapes become their characters, `\\` one backslash, and an escape
+ * JSON does not have stays as it is. Decoding a whole line decodes every string in it the way a reader
+ * of the line does, since valid JSON has no backslash outside its strings, so a blob reference a reader
+ * finds by parsing the line is found in the decoded text, however it is spelled (`\u0062lob:sha256:…`
+ * names the same blob as `blob:sha256:…`). For text that arrives in pieces, `carry` is what the
+ * previous piece left: an escape its end cut, which this piece completes; answers the decoded text
+ * and the escape this piece's end cut, if any, for the next call.
+ */
+export function decodeJsonEscapes(text: string, carry = ""): { text: string; carry: string } {
+	const input = carry + text;
+	let out = "";
+	let copied = 0;
+	let at = input.indexOf("\\");
+	while (at >= 0) {
+		out += input.slice(copied, at);
+		const kind = input[at + 1];
+		if (kind === undefined) return { text: out, carry: input.slice(at) };
+		if (kind === "u") {
+			const digits = input.slice(at + 2, at + 6);
+			if (/^[0-9a-fA-F]{4}$/.test(digits)) {
+				out += String.fromCharCode(Number.parseInt(digits, 16));
+				copied = at + 6;
+			} else if (digits.length < 4 && /^[0-9a-fA-F]*$/.test(digits)) {
+				return { text: out, carry: input.slice(at) };
+			} else {
+				out += "\\u";
+				copied = at + 2;
+			}
+		} else {
+			out += JSON_SHORT_ESCAPES[kind] ?? `\\${kind}`;
+			copied = at + 2;
+		}
+		at = input.indexOf("\\", copied);
+	}
+	return { text: out + input.slice(copied), carry: "" };
 }
 
 /** Identify provider transport image data URLs so persistence can externalize and restore them losslessly. */

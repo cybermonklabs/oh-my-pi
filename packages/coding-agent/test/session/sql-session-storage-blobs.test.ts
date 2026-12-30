@@ -32,6 +32,7 @@ import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-p
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
 import {
+	DB_NOW,
 	type GatedClient,
 	gatedClient,
 	LEASE_BACKENDS,
@@ -40,6 +41,7 @@ import {
 	ROW_LEASE_BACKENDS,
 	rejection,
 	reserveWrapped,
+	ripenBlobs,
 	STILL,
 	transcript,
 	until,
@@ -71,6 +73,8 @@ const BLOB_EXCLUSIVE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* FOR UPDATE$/
 const FORCED = "(?: FORCE INDEX \\(PRIMARY\\))?";
 /** The move of a path's parts to another path (on MySQL and MariaDB with the primary key forced). */
 const PARTS_RENAME = /^UPDATE \S*_parts(?: FORCE INDEX \(PRIMARY\))? SET path\b/;
+/** A sweep grace under which no blob row is old (a century), so the sweep only drops dangling references. */
+const NO_BLOB_IS_OLD = 100 * 365 * 86_400_000;
 
 function sha256(data: Buffer): string {
 	return new Bun.SHA256().update(data).digest("hex");
@@ -327,10 +331,21 @@ async function referencesTo(db: LeaseDb, hash: string): Promise<string[]> {
 		.sort();
 }
 
-/** The image's blob row's `created_ms`: a row deleted and landed again gets a new one. */
+/**
+ * The image's blob row's `created_ms`: a row deleted and landed again gets a new one, and so does a row a write
+ * lands while it is there, which the land claims for gc's write grace (see `insertBlob`).
+ */
 async function blobCreatedMs(db: LeaseDb): Promise<number> {
 	const [row] = await db.sql(`SELECT created_ms FROM ${db.table}_blobs WHERE sha256 = @1`, [IMAGE_HASH]);
 	return Number(row?.created_ms);
+}
+
+/** The database's clock, which the store stamps blob rows by: a row stamped after a reading was landed after it. */
+async function databaseClockMs(db: LeaseDb): Promise<number> {
+	const [row] = await db.sql(`SELECT ${DB_NOW[db.adapter]} AS now_ms`);
+	const now = Number(row?.now_ms);
+	if (!Number.isFinite(now)) throw new Error(`The ${db.server} database answered no clock: ${JSON.stringify(row)}`);
+	return now;
 }
 
 /**
@@ -653,7 +668,7 @@ describe("session blobs in the SQL session storage", () => {
 						const table = `${db.table}_${suffix}`;
 						const columns =
 							suffix === "blobs"
-								? "sha256 text NOT NULL, content bytea NOT NULL, byte_len bigint NOT NULL, mime_type text, created_ms bigint NOT NULL"
+								? "sha256 text NOT NULL, content bytea NOT NULL, byte_len bigint NOT NULL, mime_type text, created_ms bigint NOT NULL, claim_gen bigint, census text"
 								: "path text NOT NULL, sha256 text NOT NULL";
 						const key = suffix === "blobs" ? "sha256" : "path, sha256";
 						// The reference table's index goes with it, so each case's only problem is its parent.
@@ -941,10 +956,9 @@ describe("session blobs in the SQL session storage", () => {
 			});
 
 			// A lock timeout rolls the whole transaction back on MySQL and MariaDB with
-			// `innodb_rollback_on_timeout`, so the delete's own statements may be gone with it: swallowing one
-			// would report a delete that did not happen. Thrown instead, the store runs the delete again, and the
-			// session row and the delete's answer agree whichever way it ends.
-			it("runs a delete again, never swallowing, when its record met a lock timeout", async () => {
+			// `innodb_rollback_on_timeout`. The record runs in a transaction of its own once the delete has
+			// committed, so the timeout takes the record alone: the delete says it happened, as it did.
+			it("reports a delete that committed, and keeps its blobs, when its record met a lock timeout", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
 				const queries: string[] = [];
@@ -959,13 +973,9 @@ describe("session blobs in the SQL session storage", () => {
 					() => true,
 					() => false,
 				);
-				// Thrown, not swallowed: the delete says it did not happen, and the session row is still there.
-				expect(deleted).toBe(false);
-				expect((await db.paths()).includes(file)).toBe(!deleted);
-				// The record was tried once and is paused now, so the delete that follows carries none and commits.
-				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
-				if (!deleted) await storage.unlink(file);
+				expect(deleted).toBe(true);
 				expect(await db.paths()).not.toContain(file);
+				// The record was tried once, and is paused now.
 				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				expect(await keptHashes(db)).toEqual([]);
@@ -1388,7 +1398,7 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.unlink(await writeImageSession(db, storage, [IMAGE_BYTES]));
 				expect(await keptHashes(db)).toEqual([IMAGE_HASH]);
 
-				expect(await storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)).toEqual({
+				expect(await storage.blobTier.sweep(new Set(), -60_000, true)).toEqual({
 					candidates: 1,
 					deleted: 1,
 					bytes: IMAGE_BYTES.byteLength,
@@ -1422,14 +1432,17 @@ describe("session blobs in the SQL session storage", () => {
 					sha256(dangling),
 				]);
 				const named = new Set([sha256(transcriptOnly)]);
-				const before = Date.now() - 60_000;
+				const graceMs = 60_000;
+				// An earlier sweep on this machine recorded the old rows unused past the grace; the fresh row has no census.
+				const old4 = [referenced, transcriptOnly, dangling, orphan].map(data => sha256(data));
+				expect(await ripenBlobs(db, graceMs, old4)).toBe(4);
 
-				expect(await storage.blobTier.sweep(named, before, false)).toEqual({
+				expect(await storage.blobTier.sweep(named, graceMs, false)).toEqual({
 					candidates: 1,
 					deleted: 0,
 					bytes: orphan.byteLength,
 				});
-				expect(await storage.blobTier.sweep(named, before, true)).toEqual({
+				expect(await storage.blobTier.sweep(named, graceMs, true)).toEqual({
 					candidates: 2,
 					deleted: 2,
 					bytes: orphan.byteLength + dangling.byteLength,
@@ -1577,7 +1590,7 @@ describe("session blobs in the SQL session storage", () => {
 					await db.sql(`DROP TABLE ${db.table}_blobs`);
 					await db.sql(
 						`CREATE TABLE ${db.table}_blobs (sha256 TEXT, content BLOB NOT NULL, byte_len INTEGER NOT NULL, ` +
-							"mime_type TEXT, created_ms INTEGER NOT NULL)",
+							"mime_type TEXT, created_ms INTEGER NOT NULL, claim_gen INTEGER, census TEXT)",
 					);
 					expect(String(await rejection(db.open({ createTable: false })))).toContain(
 						`table ${db.table}_blobs has no primary key`,
@@ -1614,9 +1627,10 @@ describe("session blobs in the SQL session storage", () => {
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(named)]);
 
-				// Both rows are older than the sweep's grace: only the reference keeps one.
-				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1`, [Date.now() - 3 * 86_400_000]);
-				expect(await storage.blobTier.sweep(new Set(), Date.now() - 60_000, true)).toEqual({
+				// Both rows are older than the sweep's grace, and an earlier sweep on this machine recorded them unused
+				// past it: only the reference keeps one.
+				expect(await ripenBlobs(db, 60_000)).toBe(2);
+				expect(await storage.blobTier.sweep(new Set(), 60_000, true)).toEqual({
 					candidates: 1,
 					deleted: 1,
 					bytes: dropped.byteLength,
@@ -1972,7 +1986,7 @@ describe("session blobs in the SQL session storage", () => {
 						});
 						const named = await writeImageSession(db, storage, [IMAGE_BYTES]);
 						const other = remover === "delete" ? undefined : await writeImageSession(db, storage, []);
-						const created = await blobCreatedMs(db);
+						let removedFrom = Number.NaN;
 						let gate: GatedClient | undefined;
 						const queries: string[] = [];
 						const writer = await db.open({
@@ -2002,6 +2016,9 @@ describe("session blobs in the SQL session storage", () => {
 						try {
 							// The write holds the blob's row shared, its reference not inserted (or not committed).
 							await Promise.race([gate?.paused(), flushing]);
+							// The write landed its image before this, claiming the row: a stamp later than this reading is
+							// a land after the remover started, the row deleted and landed again.
+							removedFrom = await databaseClockMs(db);
 							removing = other ? storage.rename(other, named) : storage.unlink(named);
 							// A real wait: the remover must not finish while the write's transaction is open on the server.
 							first = await Promise.race([
@@ -2020,7 +2037,7 @@ describe("session blobs in the SQL session storage", () => {
 						expect({
 							first,
 							blobs: await blobHashes(db),
-							landedAgain: (await blobCreatedMs(db)) !== created,
+							landedAgain: !((await blobCreatedMs(db)) <= removedFrom),
 							referenceInserts: queries.filter(query => REF_INSERT.test(query)).length,
 							removerReferenceDeletes: removerQueries.filter(query => REF_DELETE.test(query)).length,
 						}).toEqual({
@@ -2284,7 +2301,7 @@ describe("session blobs in the SQL session storage", () => {
 					let sweeping: Promise<unknown> | undefined;
 					try {
 						await Promise.race([gate?.paused(), writing]);
-						sweeping = storage.blobTier.sweep(new Set(), 0, true);
+						sweeping = storage.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 						// A real wait: what is measured is whether the sweep meets a lock of the write's on the server.
 						first = await Promise.race([
 							sweeping.then(() => "swept"),
@@ -2382,7 +2399,7 @@ describe("session blobs in the SQL session storage", () => {
 							await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [path]);
 						}
 						gate?.close();
-						sweeping = sweeper.blobTier.sweep(new Set(), 0, true);
+						sweeping = sweeper.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 						await Promise.race([gate?.paused(), sweeping]);
 						let settled = false;
 						writing = Promise.all(
@@ -2445,7 +2462,7 @@ describe("session blobs in the SQL session storage", () => {
 				await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [p]);
 
 				gate?.close();
-				const sweeping = sweeper.blobTier.sweep(new Set(), 0, true);
+				const sweeping = sweeper.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 				let writing: Promise<unknown> | undefined;
 				let first: string | undefined;
 				try {
@@ -2512,7 +2529,7 @@ describe("session blobs in the SQL session storage", () => {
 						}
 						await storage.refresh();
 						gate?.close();
-						sweeping = sweeper.blobTier.sweep(new Set(), 0, true);
+						sweeping = sweeper.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 						await Promise.race([gate?.paused(), sweeping]);
 						await storage.writeText(s, content);
 						renaming = storage.rename(s, d);
@@ -3254,7 +3271,7 @@ describe("session blobs in the SQL session storage", () => {
 				await writer.blobTier.sizes([IMAGE_HASH]);
 
 				gate?.close();
-				const deleting = storage.blobTier.sweep(new Set(), Date.now() + 60_000, true);
+				const deleting = storage.blobTier.sweep(new Set(), -60_000, true);
 				let flushing: Promise<void> | undefined;
 				try {
 					// The sweep took the row and has not committed.
@@ -3430,4 +3447,84 @@ function mysqlStub(
 	};
 	const executor: SqlSessionStorageTransaction = { unsafe: async (sql, values) => answer(sql, values) };
 	return { options: { adapter: "mysql" }, unsafe: executor.unsafe, transaction: callback => callback(executor) };
+}
+
+// The references the store writes for a session (its reference index, which a sweep trusts once the references are
+// marked complete) name a blob a transcript spells through a JSON escape (`\u0062lob:sha256:…`), as a reader that
+// parses the line finds it: through a whole write (`writeText`), and through a streamed write (`writeLinesSync`)
+// whose escape the 1 MiB part boundary cuts, at each of 13 offsets around it, the boundary read back from the stored
+// row and parts. Control: the plain spelling through the streamed write.
+for (const { adapter, url } of LEASE_BACKENDS) {
+	for (const spelling of [
+		"escaped, whole write",
+		"escaped, streamed across the part boundary",
+		"plain, streamed",
+	] as const) {
+		it.skipIf(!url)(
+			`the store's references name a blob a transcript spells ${spelling}, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const bytes = Buffer.from(`escaped reference, ${spelling}`);
+				const hash = new Bun.SHA256().update(bytes).digest("hex");
+				const writer = await db.open({ claims: false });
+				writer.blobTier.store(hash, bytes, "image/png");
+				await writer.drain();
+				const id = "01a1f400-0000-7000-8000-0000000007c3";
+				const head = JSON.stringify({
+					type: "session",
+					version: 3,
+					id,
+					timestamp: "2026-11-17T00:00:00.000Z",
+					cwd: "/project",
+				});
+				const plain = `blob:sha256:${hash}`;
+				const spelled = spelling === "plain, streamed" ? plain : `\\u0062lob:sha256:${hash}`;
+				const messageStart =
+					'{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-11-17T00:00:01.000Z","message":{"role":"user","content":"';
+				const message = `${messageStart}${spelled}","timestamp":2}}`;
+				// The premise: a reader that parses the line finds the plain reference.
+				expect(JSON.parse(message).message.content).toBe(plain);
+				const references = async (file: string) =>
+					(await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file])).map(row =>
+						String(row.sha256),
+					);
+				if (spelling === "escaped, whole write") {
+					const file = "/escaped/whole.jsonl";
+					await writer.writeText(file, `${head}\n${message}\n`);
+					await writer.drain();
+					expect(await references(file)).toEqual([hash]);
+					return;
+				}
+				const padStart =
+					'{"type":"message","id":"m1","parentId":null,"timestamp":"2026-11-17T00:00:00.500Z","message":{"role":"user","content":"';
+				const padEnd = '","timestamp":1}}';
+				const fixed = head.length + 1 + padStart.length + padEnd.length + 1 + messageStart.length;
+				const writes: Array<{ k: number; boundary: number; at: number; refs: string[] }> = [];
+				for (let k = -6; k <= 6; k++) {
+					const file = `/escaped/streamed-${k + 6}.jsonl`;
+					const pad = "p".repeat(1024 * 1024 - 3 - fixed + k);
+					writer.writeLinesSync(file, [head, `${padStart}${pad}${padEnd}`, message]);
+					await writer.drain();
+					const [row] = await db.sql(`SELECT content FROM ${db.table} WHERE path = @1`, [file]);
+					const parts = await db.sql(
+						`SELECT content FROM ${db.table}_parts WHERE path = @1 ORDER BY start_offset`,
+						[file],
+					);
+					const rowText = row?.content === null || row?.content === undefined ? "" : String(row.content);
+					const text = rowText + parts.map(part => String(part.content)).join("");
+					const boundary = rowText.length + String(parts[0]?.content ?? "").length;
+					writes.push({ k, boundary, at: text.indexOf(spelled), refs: await references(file) });
+				}
+				const cut = writes.filter(one => one.at < one.boundary && one.boundary < one.at + 6).map(one => one.k);
+				console.log(
+					"ESCAPED_REFERENCE",
+					JSON.stringify({ adapter, server: db.server, spelling, hash, writes, cut }),
+				);
+				// The premise: some write cuts the reference's first characters (`\u0062` or `blob:s`) at the boundary.
+				expect(cut.length).toBeGreaterThan(0);
+				expect(writes.filter(one => one.refs.length !== 1 || one.refs[0] !== hash).map(one => one.k)).toEqual([]);
+			},
+			150_000,
+		);
+	}
 }

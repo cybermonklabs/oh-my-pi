@@ -29,7 +29,7 @@ import {
 import { agedBlob as writeAgedBlob, hashFor } from "./helpers/gc-blob-fixture";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { paddedTranscript, raceAfterFirstChunk } from "./session/chunked-read-race";
-import { cliDatabase, LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
+import { cliDatabase, LEASE_BACKENDS, openLeaseDb, ripenBlobs, STILL } from "./session/sql-session-lease-fixture";
 
 const CLI_ENTRY = path.join(import.meta.dir, "..", "src", "cli.ts");
 
@@ -172,12 +172,25 @@ describe("omp gc --blobs under session.storage: sql", () => {
 		await row("named", old);
 		await row("orphan", old);
 		await row("fresh", Date.now());
+		// As a run of gc 5 minutes or more ago found the two old rows unused, so that this run deletes the unused one.
+		await ripenBlobs(
+			{
+				adapter: "sqlite",
+				table: "omp_session_files",
+				sql: async (query, values = []) =>
+					((await client?.unsafe(query.replace(/@(\d+)/g, "?"), values)) ?? []) as Array<Record<string, unknown>>,
+			},
+			5 * 60_000,
+			[hashFor("named"), hashFor("orphan")],
+		);
 		// A machine that stored an image has a blob directory; a blob phase that cannot identify one deletes nothing.
 		await fs.mkdir(getBlobsDir(root), { recursive: true });
 
 		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
-		const left = ((await client?.unsafe("SELECT sha256 FROM omp_session_files_blobs")) as Array<{ sha256: string }>)
+		const left = (
+			((await client?.unsafe("SELECT sha256 FROM omp_session_files_blobs")) ?? []) as Array<{ sha256: string }>
+		)
 			.map(found => found.sha256)
 			.sort();
 		expect(left).toEqual([hashFor("named"), hashFor("fresh")].sort());

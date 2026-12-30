@@ -15,6 +15,7 @@
  */
 import * as path from "node:path";
 import {
+	readCensusClock,
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
 	type SqlSessionStorageClient,
@@ -304,6 +305,140 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			}
 		},
 	};
+}
+
+/** A blob table and the client its rows are read and written through (`@1`, `@2` … are the dialect's placeholders). */
+export interface BlobTableDb {
+	readonly adapter: SqlSessionStorageAdapter;
+	readonly table: string;
+	sql(query: string, values?: unknown[]): Promise<Array<Record<string, unknown>>>;
+}
+
+/**
+ * Give the blob rows of `hashes` (every row when omitted) the census an earlier sweep on this machine took
+ * `censusAgeMs` ago by each clock a sweep reads (the database's, the wall clock and the boot clock, see
+ * `readCensusClock`), and a stamp that was past `graceMs` already at that census, which the census records as
+ * the stamp it left (`c`): a sweep with `graceMs` then deletes each of them that is still unused at once, as a
+ * second sweep that long after the first does. Answers how many rows it gave one, so a case sees the rows it meant
+ * were there.
+ */
+export async function ripenBlobs(
+	db: BlobTableDb,
+	graceMs: number,
+	hashes?: readonly string[],
+	censusAgeMs = graceMs + 60_000,
+): Promise<number> {
+	const [clock] = await db.sql(`SELECT ${DB_NOW[db.adapter]} AS now_ms`);
+	const nowMs = Number(clock?.now_ms);
+	if (!Number.isFinite(nowMs)) throw new Error(`UNKNOWN: the database answered no clock: ${JSON.stringify(clock)}`);
+	const machine = readCensusClock();
+	const stamp = nowMs - censusAgeMs - graceMs - 60_000;
+	const census = JSON.stringify([
+		{
+			m: machine.machine,
+			s: "an earlier sweep",
+			d: nowMs - censusAgeMs,
+			w: machine.wallMs - censusAgeMs,
+			u: machine.bootMs - censusAgeMs,
+			c: stamp,
+		},
+	]);
+	const rows = hashes ?? (await db.sql(`SELECT sha256 FROM ${db.table}_blobs`)).map(row => String(row.sha256));
+	for (const hash of rows) {
+		await db.sql(`UPDATE ${db.table}_blobs SET census = @1, created_ms = @2 WHERE sha256 = @3`, [
+			census,
+			stamp,
+			hash,
+		]);
+	}
+	return rows.length;
+}
+
+/**
+ * Move each blob row's census, and the stamp of each row that has one, back by `ms` on every clock, as `ms` passing
+ * would; each entry's record of the stamp (`c`) moves with the stamp. Answers how many rows had a census to move.
+ */
+export async function ageBlobCensus(db: BlobTableDb, ms: number): Promise<number> {
+	const rows = await db.sql(`SELECT sha256, census, created_ms FROM ${db.table}_blobs WHERE census IS NOT NULL`);
+	for (const row of rows) {
+		const entries = JSON.parse(String(row.census)) as Array<{ d: number; w: number; u: number; c?: number }>;
+		const aged = entries.map(entry => ({
+			...entry,
+			d: entry.d - ms,
+			w: entry.w - ms,
+			u: entry.u - ms,
+			...(entry.c === undefined ? {} : { c: entry.c - ms }),
+		}));
+		await db.sql(`UPDATE ${db.table}_blobs SET census = @1, created_ms = @2 WHERE sha256 = @3`, [
+			JSON.stringify(aged),
+			Number(row.created_ms) - ms,
+			row.sha256,
+		]);
+	}
+	return rows.length;
+}
+
+/** The database's clock in milliseconds since the epoch: the clock the store stamps blob rows by and the sweep reads. */
+export async function databaseNowMs(db: LeaseDb): Promise<number> {
+	const [row] = await db.sql(`SELECT ${DB_NOW[db.adapter]} AS now_ms`);
+	const now = Number(row?.now_ms);
+	if (!Number.isFinite(now)) throw new Error(`The ${db.server} database answered no clock: ${JSON.stringify(row)}`);
+	return now;
+}
+
+/** `client`, which runs `action` once, right after the first statement `match` finds and before its caller sees it. */
+export function afterFirst(
+	client: SqlSessionStorageClient,
+	match: RegExp,
+	action: () => Promise<void>,
+): SqlSessionStorageClient {
+	let done = false;
+	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			const result = await executor.unsafe(query, values);
+			if (!done && match.test(query)) {
+				done = true;
+				await action();
+			}
+			return result;
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client).unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(exec(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, exec),
+	};
+}
+
+/** Hashed bytes of a parted blob of two parts of `limit` bytes whose own hash sorts below both parts' hashes. */
+export function partedBlobFirst(limit: number): { content: Buffer; parent: string; parts: [string, string] } {
+	const digest = (bytes: Uint8Array) => new Bun.SHA256().update(bytes).digest("hex");
+	for (let fill = 1; fill < 100; fill++) {
+		const first = Buffer.alloc(limit, fill);
+		const second = Buffer.alloc(limit, fill + 100);
+		const content = Buffer.concat([first, second]);
+		const [a, b, parent] = [first, second, content].map(digest) as [string, string, string];
+		if (parent < a && parent < b) return { content, parent, parts: [a, b] };
+	}
+	throw new Error("UNKNOWN: no fill gave a parent that sorts below its parts");
+}
+
+/** Whether a statement of another connection on `table`'s blob rows waits for a row lock now, by the server. */
+export async function blobLockWaiting(db: LeaseDb): Promise<boolean> {
+	const like = `%${db.table}_blobs%`;
+	const rows =
+		db.adapter === "postgres"
+			? await db.sql(
+					"SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1 AND pid <> pg_backend_pid()",
+					[like],
+				)
+			: await db.sql(
+					"SELECT trx_mysql_thread_id FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE @1",
+					[like],
+				);
+	return rows.length > 0;
 }
 
 /** A current-version transcript of session `id`: its header and one user turn. */

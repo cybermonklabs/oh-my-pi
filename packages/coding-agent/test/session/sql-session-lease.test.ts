@@ -1387,144 +1387,201 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 30_000);
 
-		it.skipIf(adapter !== "postgres")(
-			"opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
-			async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
-				const role = `lease_agent_${process.pid}`;
-				const parts = `${db.table}_parts`;
-				const blobs = `${db.table}_blobs`;
-				const refs = `${db.table}_refs`;
-				// The owner makes the tables and the indexes from docs/session.md; the agent login
-				// gets CREATE on the schema and row DML on the five tables, nothing more.
-				for (const statement of [
-					`CREATE TABLE ${db.table} (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, ` +
-						"title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
-					`CREATE TABLE ${parts} (path TEXT NOT NULL, start_offset BIGINT NOT NULL, content TEXT NOT NULL, ` +
-						"PRIMARY KEY (path, start_offset))",
-					`CREATE TABLE ${blobs} (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, ` +
-						"mime_type TEXT, created_ms BIGINT NOT NULL)",
-					`CREATE TABLE ${refs} (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
-					`CREATE INDEX ${db.table}_rhash ON ${refs} (sha256)`,
-					`CREATE TABLE ${db.leaseTable} (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, ` +
-						"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)",
-					`CREATE INDEX ${db.leaseTable}_holder ON ${db.leaseTable} (holder)`,
-					`CREATE ROLE ${role} LOGIN`,
-					`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
-					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${parts}, ${blobs}, ${refs}, ${db.leaseTable} TO ${role}`,
-				]) {
-					await db.sql(statement);
-				}
-				const agentUrl = new URL(db.dsn);
-				agentUrl.username = role;
-				const client = new SQL(agentUrl.toString());
-				try {
-					const storage = await SqlSessionStorage.create({
-						client,
-						table: db.table,
-						leaseTable: db.leaseTable,
-						claims: true,
-						lease: SHORT,
-					});
-					const file = sessionFile(db);
-					const release = await storage.acquireSessionClaim?.(ID, file);
-					expect(release).toBeFunction();
-					await storage.writeText(file, transcript(ID, "written by the agent login"));
-					await storage.drain();
-					expect((await db.row(file))?.content).toContain("written by the agent login");
-					await db.ageLease(ID, SHORT.expiryMs);
-					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
-					release?.();
-					await storage.drain();
-					expect(await db.leases(ID)).toEqual([]);
-				} finally {
-					await client.end();
-					await dropSessionStoreTables({ unsafe: query => db.sql(query) }, db.table, db.leaseTable);
-					await db.sql(`REVOKE ALL ON SCHEMA public FROM ${role}`);
-					await db.sql(`DROP ROLE IF EXISTS ${role}`);
-				}
-			},
-			30_000,
-		);
+		// The owner made the blob table either from this release's docs/session.md or from an earlier release's, without
+		// `claim_gen` and `census`. Only the owner may add them, so the login's start refuses, adds nothing, and names
+		// the columns and the statement; the owner runs that statement, and the login then opens as on this release's.
+		for (const blobsFrom of ["this release", "an earlier release"] as const) {
+			const earlier = blobsFrom === "an earlier release";
+			it.skipIf(adapter !== "postgres")(
+				earlier
+					? "refuses, as a login that owns none of the tables, a blob table an earlier release made, adding nothing and naming its missing columns and the owner's statement, and opens once the owner runs it"
+					: "opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const role = `lease_agent_${process.pid}`;
+					const parts = `${db.table}_parts`;
+					const blobs = `${db.table}_blobs`;
+					const refs = `${db.table}_refs`;
+					// The owner makes the tables and the indexes from docs/session.md; the agent login
+					// gets CREATE on the schema and row DML on the five tables, nothing more.
+					for (const statement of [
+						`CREATE TABLE ${db.table} (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, ` +
+							"title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)",
+						`CREATE TABLE ${parts} (path TEXT NOT NULL, start_offset BIGINT NOT NULL, content TEXT NOT NULL, ` +
+							"PRIMARY KEY (path, start_offset))",
+						`CREATE TABLE ${blobs} (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, ` +
+							`mime_type TEXT, created_ms BIGINT NOT NULL${earlier ? "" : ", claim_gen BIGINT, census TEXT"})`,
+						`CREATE TABLE ${refs} (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
+						`CREATE INDEX ${db.table}_rhash ON ${refs} (sha256)`,
+						`CREATE TABLE ${db.leaseTable} (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, ` +
+							"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)",
+						`CREATE INDEX ${db.leaseTable}_holder ON ${db.leaseTable} (holder)`,
+						`CREATE ROLE ${role} LOGIN`,
+						`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
+						`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${parts}, ${blobs}, ${refs}, ${db.leaseTable} TO ${role}`,
+					]) {
+						await db.sql(statement);
+					}
+					const agentUrl = new URL(db.dsn);
+					agentUrl.username = role;
+					const client = new SQL(agentUrl.toString());
+					const options = { client, table: db.table, leaseTable: db.leaseTable, claims: true, lease: SHORT };
+					try {
+						if (earlier) await expectOwnerMigration(db, blobs, SqlSessionStorage.create(options));
+						const storage = await SqlSessionStorage.create(options);
+						const file = sessionFile(db);
+						const release = await storage.acquireSessionClaim?.(ID, file);
+						expect(release).toBeFunction();
+						await storage.writeText(file, transcript(ID, "written by the agent login"));
+						await storage.drain();
+						expect((await db.row(file))?.content).toContain("written by the agent login");
+						await db.ageLease(ID, SHORT.expiryMs);
+						await until(
+							async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+						);
+						release?.();
+						await storage.drain();
+						expect(await db.leases(ID)).toEqual([]);
+					} finally {
+						await client.end();
+						await dropSessionStoreTables({ unsafe: query => db.sql(query) }, db.table, db.leaseTable);
+						await db.sql(`REVOKE ALL ON SCHEMA public FROM ${role}`);
+						await db.sql(`DROP ROLE IF EXISTS ${role}`);
+					}
+				},
+				30_000,
+			);
 
-		it.skipIf(adapter !== "mysql")(
-			"opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX",
-			async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
-				const user = `lease_agent_${process.pid}`;
-				// The user is made for the host the server sees for this client (USER()'s host part), not '%': an
-				// account at a more specific host, such as MariaDB's anonymous ''@'localhost' that mariadb-install-db
-				// makes, outranks 'user'@'%' (MySQL manual, "Access Control, Stage 1: Connection Verification").
-				const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
-				const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
-				// A fresh secret per run, so no fixed credential sits in the test.
-				const secret = Bun.randomUUIDv7();
-				const parts = `${db.table}_parts`;
-				const blobs = `${db.table}_blobs`;
-				const refs = `${db.table}_refs`;
-				const ids = `${db.table}_ids`;
-				const options = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
-				// Another user makes the six tables and their indexes from docs/session.md, the id table with its
-				// session_id index among them; this user gets row access and CREATE on each, which
-				// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
-				// server refuses any statement that needs one.
-				for (const statement of [
-					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
-						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
-						`title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL)${options}`,
-					`CREATE TABLE ${parts} (path VARCHAR(512) NOT NULL, start_offset BIGINT NOT NULL, ` +
-						`content LONGTEXT NOT NULL, PRIMARY KEY (path, start_offset))${options}`,
-					`CREATE TABLE ${blobs} (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
-						`byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL)${options}`,
-					`CREATE TABLE ${refs} (path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, ` +
-						`PRIMARY KEY (path, sha256), INDEX ${db.table}_rhash (sha256))${options}`,
-					`CREATE TABLE ${ids} (path VARCHAR(512) NOT NULL PRIMARY KEY, session_id VARCHAR(255) NOT NULL, ` +
-						`INDEX ${db.table}_sid (session_id))${options}`,
-					`CREATE TABLE ${db.leaseTable} (session_id VARCHAR(512) NOT NULL PRIMARY KEY, holder VARCHAR(64) NOT NULL, ` +
-						"host VARCHAR(255) NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, " +
-						`heartbeat_at BIGINT NOT NULL, INDEX ${db.leaseTable}_holder (holder))${options}`,
-					`CREATE USER ${account} IDENTIFIED BY '${secret}'`,
-					...[db.table, parts, blobs, refs, ids, db.leaseTable].map(
-						table => `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON ${table} TO ${account}`,
-					),
-				]) {
-					await db.sql(statement);
-				}
-				const agentUrl = new URL(db.dsn);
-				agentUrl.username = user;
-				agentUrl.password = secret;
-				const client = new SQL(agentUrl.toString());
-				try {
-					const storage = await SqlSessionStorage.create({
-						client,
-						table: db.table,
-						leaseTable: db.leaseTable,
-						claims: true,
-						lease: SHORT,
-					});
-					const file = sessionFile(db);
-					const release = await storage.acquireSessionClaim?.(ID, file);
-					expect(release).toBeFunction();
-					await storage.writeText(file, transcript(ID, "written by the agent user"));
-					await storage.drain();
-					expect((await db.row(file))?.content).toContain("written by the agent user");
-					// The id read finds the written session: a store that fell back to no-ids mode at start-up answers
-					// undefined here.
-					expect((await storage.findPathsById(ID))?.map(entry => entry.path)).toEqual([file]);
-					await db.ageLease(ID, SHORT.expiryMs);
-					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
-					release?.();
-					await storage.drain();
-					expect(await db.leases(ID)).toEqual([]);
-				} finally {
-					await client.end();
-					await dropSessionStoreTables({ unsafe: query => db.sql(query) }, db.table, db.leaseTable);
-					await db.sql(`DROP USER IF EXISTS ${account}`);
-				}
-			},
-			30_000,
-		);
+			it.skipIf(adapter !== "mysql")(
+				earlier
+					? "refuses, as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX, a blob table an earlier release made, adding nothing and naming its missing columns and the owner's statement, and opens once the owner runs it"
+					: "opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const user = `lease_agent_${process.pid}`;
+					// The user is made for the host the server sees for this client (USER()'s host part), not '%': an
+					// account at a more specific host, such as MariaDB's anonymous ''@'localhost' that mariadb-install-db
+					// makes, outranks 'user'@'%' (MySQL manual, "Access Control, Stage 1: Connection Verification").
+					const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{
+						host: string;
+					}>;
+					const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
+					// A fresh secret per run, so no fixed credential sits in the test.
+					const secret = Bun.randomUUIDv7();
+					const parts = `${db.table}_parts`;
+					const blobs = `${db.table}_blobs`;
+					const refs = `${db.table}_refs`;
+					const ids = `${db.table}_ids`;
+					const tableOptions = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
+					// Another user makes the six tables and their indexes from docs/session.md, the id table with its
+					// session_id index among them; this user gets row access and CREATE on each, which
+					// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
+					// server refuses any statement that needs one.
+					for (const statement of [
+						`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
+							"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
+							`title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL)${tableOptions}`,
+						`CREATE TABLE ${parts} (path VARCHAR(512) NOT NULL, start_offset BIGINT NOT NULL, ` +
+							`content LONGTEXT NOT NULL, PRIMARY KEY (path, start_offset))${tableOptions}`,
+						`CREATE TABLE ${blobs} (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
+							"byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL" +
+							`${earlier ? "" : ", claim_gen BIGINT NULL, census TEXT NULL"})${tableOptions}`,
+						`CREATE TABLE ${refs} (path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, ` +
+							`PRIMARY KEY (path, sha256), INDEX ${db.table}_rhash (sha256))${tableOptions}`,
+						`CREATE TABLE ${ids} (path VARCHAR(512) NOT NULL PRIMARY KEY, session_id VARCHAR(255) NOT NULL, ` +
+							`INDEX ${db.table}_sid (session_id))${tableOptions}`,
+						`CREATE TABLE ${db.leaseTable} (session_id VARCHAR(512) NOT NULL PRIMARY KEY, holder VARCHAR(64) NOT NULL, ` +
+							"host VARCHAR(255) NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, " +
+							`heartbeat_at BIGINT NOT NULL, INDEX ${db.leaseTable}_holder (holder))${tableOptions}`,
+						`CREATE USER ${account} IDENTIFIED BY '${secret}'`,
+						...[db.table, parts, blobs, refs, ids, db.leaseTable].map(
+							table => `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON ${table} TO ${account}`,
+						),
+					]) {
+						await db.sql(statement);
+					}
+					const agentUrl = new URL(db.dsn);
+					agentUrl.username = user;
+					agentUrl.password = secret;
+					const client = new SQL(agentUrl.toString());
+					const options = { client, table: db.table, leaseTable: db.leaseTable, claims: true, lease: SHORT };
+					try {
+						if (earlier) await expectOwnerMigration(db, blobs, SqlSessionStorage.create(options));
+						const storage = await SqlSessionStorage.create(options);
+						const file = sessionFile(db);
+						const release = await storage.acquireSessionClaim?.(ID, file);
+						expect(release).toBeFunction();
+						await storage.writeText(file, transcript(ID, "written by the agent user"));
+						await storage.drain();
+						expect((await db.row(file))?.content).toContain("written by the agent user");
+						// The id read finds the written session: a store that fell back to no-ids mode at start-up answers
+						// undefined here.
+						expect((await storage.findPathsById(ID))?.map(entry => entry.path)).toEqual([file]);
+						await db.ageLease(ID, SHORT.expiryMs);
+						await until(
+							async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+						);
+						release?.();
+						await storage.drain();
+						expect(await db.leases(ID)).toEqual([]);
+					} finally {
+						await client.end();
+						await dropSessionStoreTables({ unsafe: query => db.sql(query) }, db.table, db.leaseTable);
+						await db.sql(`DROP USER IF EXISTS ${account}`);
+					}
+				},
+				30_000,
+			);
+		}
 	});
+}
+
+/** The columns of `table`, in order, as the fixture's own (owner's) client reads them. */
+async function tableColumns(db: LeaseDb, table: string): Promise<string[]> {
+	const rows = await db.sql(
+		db.adapter === "mysql"
+			? `SELECT COLUMN_NAME AS name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '${table}' ORDER BY ORDINAL_POSITION`
+			: `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${table}' ORDER BY ordinal_position`,
+	);
+	return rows.map(row => String(row.name));
+}
+
+/**
+ * `opening` is the start of a store whose login may not alter the blob table `blobs`, which an earlier release
+ * made without `claim_gen` and `census`: it refuses, naming both columns, why, and the one statement the owner
+ * runs, and the blob table is left as it was. The owner then runs the statement the refusal names.
+ */
+async function expectOwnerMigration(db: LeaseDb, blobs: string, opening: Promise<unknown>): Promise<void> {
+	const before = await tableColumns(db, blobs);
+	expect(before).toEqual(["sha256", "content", "byte_len", "mime_type", "created_ms"]);
+	const refused = await rejection(opening);
+	expect(refused).toBeInstanceOf(Error);
+	const message = (refused as Error).message;
+	const relation = `(?:"public"\\.)?${blobs}`;
+	expect(message).toMatch(
+		new RegExp(
+			`no column ${relation}\\.claim_gen and no column ${relation}\\.census, and this login may not add them: ` +
+				(db.adapter === "mysql"
+					? `its account holds no ALTER on table ${relation} by any grant the server lists \\(on every database, on this one, or on the table; no role is active\\), and ALTER TABLE needs ALTER, CREATE and INSERT on the table`
+					: `it does not own table ${relation}, and PostgreSQL lets only a table's owner alter it`) +
+				"\\. The store added none of them\\. Have the tables' owner run ",
+		),
+	);
+	// Both refused before they sent the ALTER, from what a read of the catalog found, so there is no server refusal.
+	expect((refused as Error).cause).toBeUndefined();
+	const statements = [...message.matchAll(/`([^`]+);`/g)].map(match => match[1] ?? "");
+	const nullable = db.adapter === "mysql" ? " NULL" : "";
+	expect(statements).toEqual([
+		expect.stringMatching(
+			new RegExp(
+				`^ALTER TABLE ${relation} ADD COLUMN claim_gen BIGINT${nullable}, ADD COLUMN census TEXT${nullable}$`,
+			),
+		),
+	]);
+	// Nothing half-done: the blob table has neither column.
+	expect(await tableColumns(db, blobs)).toEqual(before);
+	for (const statement of statements) await db.sql(statement);
+	expect(await tableColumns(db, blobs)).toEqual([...before, "claim_gen", "census"]);
 }
 
 /**
@@ -1537,9 +1594,16 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
 		column_name => ({ column_name }),
 	);
+	const blobColumns = ["sha256", "content", "byte_len", "mime_type", "created_ms", "claim_gen", "census"].map(
+		column_name => ({ column_name }),
+	);
 	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
-		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
+		if (sql.includes(" AS column_name FROM ")) {
+			const table = String(values?.[0]);
+			if (table.endsWith("_ids")) return idColumns;
+			return table.endsWith("_blobs") ? blobColumns : columns;
+		}
 		// Every table is there, so PostgreSQL's start-up makes none.
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
 			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
@@ -1623,7 +1687,8 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
 	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,
 	/^DELETE FROM \S+ WHERE 1 = 0$/,
-	/^UPDATE \S+ SET (path = path|sha256 = sha256) WHERE 1 = 0$/,
+	// The blob table's probe names the columns a claim and the sweep's census update.
+	/^UPDATE \S+ SET (path = path|sha256 = sha256|created_ms = created_ms, claim_gen = claim_gen, census = census) WHERE 1 = 0$/,
 	// MySQL: whether the server has NOWAIT locking reads.
 	/^SELECT VERSION\(\) AS version$/,
 	// MySQL and MariaDB: the lock form the version picked, once, matching no row (a read a row grant allows).
@@ -1892,3 +1957,111 @@ describe.skipIf(!MYSQL_URL)(
 		}, 60_000);
 	},
 );
+
+// An upgrade on MySQL and MariaDB, where each ALTER TABLE commits by itself, by a login that may alter one of the
+// two tables that lack a column and not the other (the blob table lacks claim_gen and census, the session table
+// byte_len). Where a read of the account's grants tells, the start refuses before any statement and changes neither
+// table; where it cannot (a role gives the ALTER), the server answers, and the refusal names the columns the start
+// added before it. Legs:
+// - ALTER on the blob table only, granted to the account: refused, naming the session table and the privilege it
+//   lacks, with both tables as they were (round 13 added the blob table's columns, then refused naming none of them).
+// - ALTER on both tables (control): opens, and adds every column.
+// - ALTER on the blob table only, by a role active at login: refused, naming the blob table's columns it added.
+for (const grant of ["alter on the blob table", "alter on both tables", "alter on the blob table by a role"] as const) {
+	it.skipIf(!MYSQL_URL)(
+		`an upgrade by a login with ${grant}, on MySQL and MariaDB, ${grant === "alter on both tables" ? "adds every column" : "refuses naming what it changed"}`,
+		async () => {
+			await using db = await openLeaseDb("mysql", MYSQL_URL ?? "");
+			await db.open({ claims: false });
+			const blobs = `${db.table}_blobs`;
+			await db.sql(`ALTER TABLE ${blobs} DROP COLUMN claim_gen, DROP COLUMN census`);
+			await db.sql(`ALTER TABLE ${db.table} DROP COLUMN byte_len`);
+			const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
+			const user = `split_${process.pid}_${Bun.randomUUIDv7().slice(-6)}`;
+			const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
+			const role = `${user}_r`;
+			const secret = Bun.randomUUIDv7();
+			await db.sql(`CREATE USER ${account} IDENTIFIED BY '${secret}'`);
+			const tables = [
+				db.table,
+				blobs,
+				`${db.table}_parts`,
+				`${db.table}_refs`,
+				`${db.table}_ids`,
+				`${db.table}_kept`,
+				db.leaseTable,
+			];
+			const agentUrl = new URL(db.dsn);
+			agentUrl.username = user;
+			agentUrl.password = secret;
+			const client = new SQL(agentUrl.toString(), { max: 2 });
+			try {
+				for (const table of tables) {
+					const alter =
+						(table === blobs && grant === "alter on the blob table") ||
+						((table === blobs || table === db.table) && grant === "alter on both tables")
+							? ", ALTER"
+							: "";
+					await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE, CREATE${alter} ON ${table} TO ${account}`);
+				}
+				if (grant === "alter on the blob table by a role") {
+					await db.sql(`CREATE ROLE ${role}`);
+					await db.sql(`GRANT ALTER ON ${blobs} TO ${role}`);
+					await db.sql(`GRANT ${role} TO ${account}`);
+					await db.sql(
+						db.server === "mariadb"
+							? `SET DEFAULT ROLE ${role} FOR ${account}`
+							: `SET DEFAULT ROLE ALL TO ${account}`,
+					);
+				}
+				const before = { blobs: await tableColumns(db, blobs), session: await tableColumns(db, db.table) };
+				let refusal: Error | undefined;
+				try {
+					const store = await SqlSessionStorage.create({
+						client,
+						table: db.table,
+						leaseTable: db.leaseTable,
+						claims: false,
+					});
+					await store.refresh();
+				} catch (error) {
+					refusal = error instanceof Error ? error : new Error(String(error));
+				}
+				const after = { blobs: await tableColumns(db, blobs), session: await tableColumns(db, db.table) };
+				console.log(
+					"SPLIT_GRANT_UPGRADE",
+					JSON.stringify({ server: db.server, grant, before, after, refusal: refusal?.message }),
+				);
+				expect(before.blobs).not.toContain("claim_gen");
+				expect(before.session).not.toContain("byte_len");
+				if (grant === "alter on both tables") {
+					expect(refusal).toBeUndefined();
+					expect(after).toEqual({
+						blobs: [...before.blobs, "claim_gen", "census"],
+						session: [...before.session, "byte_len"],
+					});
+					return;
+				}
+				const message = refusal?.message ?? "";
+				if (grant === "alter on the blob table") {
+					expect(message).toContain(
+						`and no column ${db.table}.byte_len, and this login may not add them: its account holds no ALTER on table ${db.table} by any grant the server lists (on every database, on this one, or on the table; no role is active), and ALTER TABLE needs ALTER, CREATE and INSERT on the table. The store added none of them. Have the tables' owner run `,
+					);
+					expect(refusal?.cause).toBeUndefined();
+					expect(after).toEqual(before);
+					return;
+				}
+				// The role's ALTER is not in the account's own grants: the server answered, after the blob table's columns.
+				expect(message).toContain(
+					`the database has no column ${db.table}.byte_len, and this login may not add it: the server refused the ALTER TABLE for want of a privilege (ALTER, CREATE and INSERT on the table). The store did not add it. Before the refusal it added column ${blobs}.claim_gen and column ${blobs}.census, by an ALTER TABLE of a table this login may alter; they stay. Have the tables' owner run \`ALTER TABLE ${db.table} ADD COLUMN byte_len`,
+				);
+				expect(after).toEqual({ blobs: [...before.blobs, "claim_gen", "census"], session: before.session });
+			} finally {
+				await client.end();
+				await db.sql(`DROP USER IF EXISTS ${account}`);
+				if (grant === "alter on the blob table by a role") await db.sql(`DROP ROLE IF EXISTS ${role}`);
+			}
+		},
+		60_000,
+	);
+}

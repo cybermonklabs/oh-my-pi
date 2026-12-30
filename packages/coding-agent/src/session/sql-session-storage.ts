@@ -13,7 +13,7 @@ import {
 	toError,
 } from "@oh-my-pi/pi-utils";
 import { digestStream } from "../utils/file-hash";
-import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
+import { BLOB_PREFIX, decodeJsonEscapes, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
@@ -273,11 +273,19 @@ type StatementValues = Readonly<
 	Record<string, string | number | bigint | boolean | Uint8Array | readonly string[] | null>
 >;
 
+/** Columns a start-up adds to one table that lacks them (see {@link alterStatements}). */
+interface ColumnAdditions {
+	/** The table as the store's statements spell it. */
+	table: string;
+	/** Each column and its `ADD COLUMN` clause. */
+	columns: ReadonlyArray<{ column: string; clause: string }>;
+}
+
 interface DialectQueries {
 	createTable: string;
 	createPartsTable: string;
-	/** Columns added to session tables created before they existed, each run only when the column is missing. */
-	addColumns: ReadonlyArray<{ column: string; ddl: string }>;
+	/** Columns added to session tables created before they existed, added only when the column is missing. */
+	addColumns: ColumnAdditions;
 	/** Measure rows written before `byte_len` existed: run only by the start that adds the column. */
 	backfillByteLen: string;
 	/** Column names of the table named `@table`; none when it does not exist. */
@@ -624,8 +632,34 @@ interface DialectQueries {
 	partRowids: { next: Statement; insert: Statement } | undefined;
 	/** The blob table, `<table>_blobs`: one row per SHA-256 of a blob a session references and cannot draw again. */
 	createBlobsTable: string;
-	/** Add a blob row unless its hash has one; answers a row only when it added one (MySQL: `affectedRows`). */
+	/**
+	 * Columns added to a blob table created before they existed (`claim_gen` and `census`, see
+	 * {@link claimBlob} and `sweepBlobs`), added only when the column is missing. Both are nullable and have no
+	 * default, so an older build's insert, which names its columns, still writes the table.
+	 */
+	addBlobColumns: ColumnAdditions;
+	/**
+	 * Add a blob row unless its hash has one; answers a row only when it added one (MySQL: `affectedRows` 1). Its
+	 * `created_ms` is the database's clock when the statement runs, never the writer's (see {@link clockMs}), and its
+	 * `claim_gen` is `@gen`, a random generation of its own ({@link freshClaimGeneration}): a row a sweep deleted and
+	 * a write added again is never the row the sweep chose, whatever either holds of the other's stamp. On
+	 * MySQL and MariaDB a row there is the write's claim at once (as {@link claimBlob} is elsewhere): the
+	 * duplicate's update waits for the row's lock, adds one to its `claim_gen`, clears its `census` and stamps it
+	 * with the clock again where that is later (`affectedRows` 2), and a row a sweep deleted meanwhile is added.
+	 */
 	insertBlob: Statement;
+	/**
+	 * PostgreSQL and SQLite, after {@link insertBlob} found the row there: the write's claim of it, bound as
+	 * `@sha256`. An update of the row that waits for any lock of it, adds one to its `claim_gen` (null reads as
+	 * 0), clears its `census`, and stamps it with the database's clock again where that is later. Every claim
+	 * changes the generation, whatever either clock reads, so a sweep that chose the row before the claim finds
+	 * a generation other than the one it chose and keeps the row; a sweep that holds the row ends first. It
+	 * answers the row it claimed, or none where the row is gone, a sweep having deleted it while the claim waited
+	 * included: the update then affects nothing, and the write lands its own bytes again. It copies no bytes:
+	 * a copy read before the wait would put back the part list of a parted blob whose parts the sweep deleted.
+	 * PostgreSQL's `ON CONFLICT DO NOTHING` takes no lock of the row it finds. Unset on MySQL and MariaDB.
+	 */
+	claimBlob: Statement | undefined;
 	/** The hash, bytes and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`. */
 	selectBlobs(count: number): Statement;
 	/** The hash and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`; reads no content. */
@@ -641,12 +675,46 @@ interface DialectQueries {
 	/** Delete `count` hashes' rows. */
 	deleteBlobs(count: number): Statement;
 	/**
+	 * PostgreSQL: delete `count` hashes' rows, bound as `@h0` to `@h<count - 1>`, each only while its row version
+	 * (`xmin`, which every insert and update of the row changes) is the one bound beside it as `@v0` to
+	 * `@v<count - 1>`; answers the hashes it deleted. The sweep's delete: it takes only the rows it chose, as it
+	 * chose them. Unset elsewhere, where a row has no version a statement can read.
+	 */
+	deleteBlobVersions: ((count: number) => Statement) | undefined;
+	/**
 	 * Lock `count` hashes' rows in key order: shared for a write that adds a
 	 * reference to them, exclusive for a delete that may remove them.
 	 */
 	lockBlobs(count: number, exclusive: boolean): Statement;
-	/** Blob rows created before `@before` that no reference row names, with their sizes. */
+	/**
+	 * Blob rows created before `@before` that no reference row names, with their sizes, their claim generations
+	 * (`claim_gen`) and stamps (`created_ms`) as the sweep chose them, and on PostgreSQL their row versions
+	 * (`xmin`, as `row_version`).
+	 */
 	sweepCandidates: Statement;
+	/**
+	 * Of `count` hashes, bound as `@h0` to `@h<count - 1>`, each row's claim generation and stamp, and on PostgreSQL
+	 * its row version, read without a lock.
+	 */
+	blobGens(count: number): Statement;
+	/**
+	 * Of `count` hashes, bound as `@h0` to `@h<count - 1>`, each row's `created_ms`, `claim_gen` and `census`,
+	 * the database's clock as the statement runs (`now_ms`), and on PostgreSQL the row's version, read without a
+	 * lock: the sweep's read of its locked rows' ages (see `#agesUnderLock`).
+	 */
+	blobAges(count: number): Statement;
+	/**
+	 * Set the `census` of the row of `@sha256` to `@census` and its stamp to `@stamp`: the sweep's record, under its
+	 * lock, that it found the row unused. The first census since a write takes one millisecond off the stamp, so
+	 * that a later write that stamps the row with the time it had (an older build's) changes it (see `sweepBlobs`).
+	 * On PostgreSQL it answers the row's new version.
+	 */
+	markBlob: Statement;
+	/**
+	 * Milliseconds since the epoch on the database's own clock, as `now_ms`, read when the statement runs: the clock
+	 * {@link insertBlob} stamps a row's `created_ms` by, and the one the sweep measures gc's write grace from.
+	 */
+	clockMs: Statement;
 	/** MySQL and MariaDB: the server's `max_allowed_packet`, which bounds the blob an insert can carry. */
 	maxPacket: Statement | undefined;
 	/**
@@ -662,15 +730,10 @@ interface DialectQueries {
 	/** The references of `count` paths (path and hash), bound as `@p0` to `@p<count - 1>`. */
 	refsOf(count: number): Statement;
 	/**
-	 * Of `count` hashes, the ones a reference row names, read without a lock: a delete's on PostgreSQL and SQLite
-	 * (MySQL's is {@link referencedOne}), and a marked `gc`'s check of its local blob files on every dialect.
+	 * Of `count` hashes, the ones a reference row names, read without a lock: the sweep's and a delete's record's
+	 * check (see `#unreferenced`), and a marked `gc`'s check of its local blob files on every dialect.
 	 */
 	referenced(count: number): Statement;
-	/**
-	 * MySQL: whether a reference row names `@h`, read with a shared lock through the `sha256` index, so it sees
-	 * the latest commits, and locks only the first entry of `@h` (or, with none, the gap where it would be).
-	 */
-	referencedOne: Statement | undefined;
 	/** Drop the reference of `@path` to `@sha256`. */
 	deleteRef: Statement;
 	/**
@@ -1207,6 +1270,30 @@ interface ColumnRow {
 	column_name: string;
 }
 
+/** The session and blob tables' columns as a start-up that makes tables reads them (see `#readColumns`). */
+interface FoundColumns {
+	columns: Set<string>;
+	blobColumns: Set<string>;
+	/**
+	 * For each of the two tables that lacks a column the store adds, by its unqualified name, whether this login
+	 * may alter it, where a read can tell: on PostgreSQL its ownership ({@link PG_TABLE_OWNED}); on MySQL and
+	 * MariaDB the grants of its own account ({@link MYSQL_TABLE_GRANTS}). A table the read cannot tell of has no
+	 * entry (MySQL and MariaDB: a role is active, or the read found nothing of this account), and the server
+	 * answers the statement itself. Undefined on SQLite.
+	 */
+	alterable: ReadonlyMap<string, boolean> | undefined;
+	/** MySQL and MariaDB: for each table `alterable` says this login may not alter, the privileges it lacks. */
+	lacking?: ReadonlyMap<string, readonly string[]>;
+}
+
+/** What one table lacks of the columns the store adds, and the statements that add them. */
+interface MissingColumns {
+	/** The table's unqualified name. */
+	name: string;
+	columns: string[];
+	statements: string[];
+}
+
 interface SizeRow {
 	byte_len: number | bigint | string | null;
 }
@@ -1458,6 +1545,256 @@ interface BlobSizeRow {
 	byte_len: number | bigint | string;
 }
 
+/** `blobGens` row: a row's claim generation and stamp, and on PostgreSQL its version, as the sweep read them. */
+interface BlobGenRow {
+	sha256: string;
+	claim_gen: number | bigint | string | null;
+	created_ms: number | bigint | string;
+	row_version?: string | null;
+}
+
+/** `sweepCandidates` row: a candidate's size, and its claim generation, stamp and version as the sweep chose it. */
+interface BlobCandidateRow extends BlobSizeRow, BlobGenRow {}
+
+/** `clockMs` row: the database's clock in milliseconds since the epoch. */
+interface ClockRow {
+	now_ms: number | bigint | string;
+}
+
+/**
+ * `blobAges` row: a row's stamp, claim generation and census, the database's clock as the statement read it, and on
+ * PostgreSQL the row's version.
+ */
+interface BlobAgeRow {
+	sha256: string;
+	created_ms: number | bigint | string;
+	claim_gen: number | bigint | string | null;
+	census: string | null;
+	now_ms: number | bigint | string;
+	row_version?: string | null;
+}
+
+/** A row's claim generation: `claim_gen`, which a row no write has claimed since the column came holds as null. */
+function claimGeneration(value: number | bigint | string | null | undefined): number {
+	return value === null || value === undefined ? 0 : rowNumber(value);
+}
+
+/** A blob row as the sweep reads it under its lock (`blobAges`): what {@link ChosenRow} holds, its census, and the clock. */
+interface LockedBlobRow {
+	createdMs: number;
+	generation: number;
+	version: string | undefined;
+	census: string | null;
+	nowMs: number;
+}
+
+/**
+ * A blob row as the sweep chose it: its claim generation, its stamp, and on PostgreSQL its version (`xmin`). Under
+ * its lock the sweep judges a row only while all of them are still the ones it chose: any write that claimed the
+ * row changed the generation, and a row another collector deleted and a write added again has a generation of
+ * its own ({@link freshClaimGeneration}), or, an older build's, none and a stamp of its own, and on PostgreSQL
+ * always another version.
+ */
+interface ChosenRow {
+	generation: number;
+	stamp: number;
+	version: string | undefined;
+}
+
+function chosenRow(row: BlobGenRow): ChosenRow {
+	return {
+		generation: claimGeneration(row.claim_gen),
+		stamp: rowNumber(row.created_ms),
+		version: row.row_version ?? undefined,
+	};
+}
+
+/** Below 2^52: a claim adds one to a generation, and every generation stays a whole number a double holds. */
+const CLAIM_GENERATION_SPAN = 2n ** 52n - 1n;
+
+/**
+ * The claim generation a new blob row starts at: random, from 1 to 2^52 - 1, never 0 (what a row an older build
+ * added, with no generation, reads as). Two inserts of one hash then start at one generation once in 2^52.
+ */
+function freshClaimGeneration(): number {
+	return Number((randomBytes(8).readBigUInt64BE() % CLAIM_GENERATION_SPAN) + 1n);
+}
+
+/**
+ * The reading of the database's clock a blob sweep chose its candidates by: the clock, the grace, and this
+ * process's monotonic time as it sent the reading and as the answer came (see {@link SqlSessionStorageBackend.sweepBlobs}).
+ */
+interface SweepClock {
+	nowMs: number;
+	graceMs: number;
+	sentAt: number;
+	readAt: number;
+}
+
+/**
+ * How far two readings of the database's clock in one sweep may differ from the time this process measured
+ * between them before the sweep takes them for a clock that moved, or for two clocks: rounding (MySQL reads
+ * whole milliseconds, SQLite's `julianday` a double) and the drift of two clocks over a sweep are far less.
+ */
+const SWEEP_CLOCK_SLACK_MS = 1000;
+
+/**
+ * One sweep's record in a blob row's `census` that it found the row unused (see
+ * {@link SqlSessionStorageBackend.sweepBlobs}): the machine that swept (`m`), the sweep (`s`), three clocks
+ * read then, each in milliseconds: the database's (`d`), the collector's wall clock (`w`), and the machine's
+ * boot clock (`u`), which no setting of the time moves; and the row's stamp as the census left it (`c`). An
+ * entry without `c` (written before it was recorded) reads as no census.
+ */
+interface CensusEntry {
+	m: string;
+	s: string;
+	d: number;
+	w: number;
+	u: number;
+	c: number;
+}
+
+/** The machine a sweep runs on and its boot clock, read for a census (see {@link readCensusClock}). */
+export interface CensusClock {
+	machine: string;
+	bootMs: number;
+	wallMs: number;
+}
+
+/** Census entries one blob row keeps, one per machine: past this many the entry read longest ago by the database's clock goes. */
+const CENSUS_MACHINES = 8;
+/**
+ * How far a census's clocks may disagree on the time since it, beyond {@link SWEEP_CLOCK_SLACK_MS}, as a share
+ * of that time, before a sweep takes the disagreement for a clock that was set: unsynchronized clocks drift
+ * less than a tenth of this.
+ */
+const CENSUS_CLOCK_DRIFT = 0.001;
+
+let censusMachine: { machine: string; uptime: boolean } | undefined;
+
+/**
+ * This machine and its boot clock, for a blob census. On Linux the machine is the kernel's boot id (with the
+ * process's time namespace), which a reboot changes, and the boot clock is `/proc/uptime`, the time since boot
+ * suspends included (`CLOCK_BOOTTIME`), which setting the time does not move. Two processes of one boot and one
+ * time namespace read one clock there, except under LXCFS: it serves each container its own `/proc/uptime` (the
+ * time since that container started), while the boot id and the time namespace stay the host's, so two containers
+ * on one host share one census machine and read different boot clocks. The boot clock then witnesses nothing
+ * between them, and only the other two clocks hold a delete back: the database's and the wall clock must both
+ * show the grace passed since the census, as they must everywhere. Elsewhere the machine is the host name and
+ * the boot clock the system's monotonic clock (`process.hrtime`, from boot on macOS and Windows); a sleep stops
+ * it, which can only make a sweep wait longer.
+ *
+ * @internal Exported for the tests, which write a census of this machine into a row.
+ */
+export function readCensusClock(): CensusClock {
+	if (!censusMachine) {
+		try {
+			const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+			let namespace = "";
+			try {
+				namespace = fs.readlinkSync("/proc/self/ns/time");
+			} catch {
+				// A kernel without time namespaces: every process of the boot reads the one boot clock.
+			}
+			censusMachine = { machine: `boot:${boot}${namespace ? `:${namespace}` : ""}`, uptime: boot.length > 0 };
+		} catch {
+			censusMachine = { machine: `host:${os.hostname()}`, uptime: false };
+		}
+	}
+	const wallMs = Date.now();
+	if (censusMachine.uptime) {
+		const seconds = Number.parseFloat(fs.readFileSync("/proc/uptime", "utf8").split(" ")[0] ?? "");
+		if (Number.isFinite(seconds))
+			return { machine: censusMachine.machine, bootMs: Math.round(seconds * 1000), wallMs };
+	}
+	return { machine: censusMachine.machine, bootMs: Number(process.hrtime.bigint() / 1_000_000n), wallMs };
+}
+
+/** The entries of a `census` value; a value that is not a list of entries reads as none, as does an entry with no stamp. */
+function parseCensus(value: string | null | undefined): CensusEntry[] {
+	if (!value) return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(value);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(parsed)) return [];
+	return parsed.filter(
+		(entry): entry is CensusEntry =>
+			typeof entry === "object" &&
+			entry !== null &&
+			typeof entry.m === "string" &&
+			typeof entry.s === "string" &&
+			[entry.d, entry.w, entry.u, entry.c].every(value => typeof value === "number" && Number.isFinite(value)),
+	);
+}
+
+/**
+ * What a sweep makes of a blob row's census (see {@link SqlSessionStorageBackend.sweepBlobs}):
+ * - `moved`: the row's stamp is not the one a census, of any machine, left (`c`): a write stamped it since, with
+ *   any time at or after the stamp the row had before that census, since the first census after a write takes
+ *   1 ms off it;
+ * - `ripe`: an earlier sweep on this machine found the row unused, and the grace has passed since by every clock;
+ * - `pending`: not yet (no census of this machine, one of this sweep, or the grace not passed by every clock);
+ * - `split`: pending, and the clocks disagree on the time since by more than drift explains: some clock was set;
+ * - `back`: a clock reads less than at this machine's census: some clock was set back, and the census is taken
+ *   again.
+ */
+type CensusVerdict = "ripe" | "pending" | "split" | "back" | "moved";
+
+function judgeCensus(
+	entries: readonly CensusEntry[],
+	row: { createdMs: number; nowMs: number },
+	clock: CensusClock,
+	sweep: string,
+	graceMs: number,
+): CensusVerdict {
+	if (entries.some(entry => entry.c !== row.createdMs)) return "moved";
+	const entry = entries.find(entry => entry.m === clock.machine);
+	if (!entry || entry.s === sweep) return "pending";
+	const passed = [row.nowMs - entry.d, clock.wallMs - entry.w, clock.bootMs - entry.u];
+	const least = Math.min(...passed);
+	const most = Math.max(...passed);
+	if (!Number.isFinite(least) || least < 0) return "back";
+	if (least >= graceMs) return "ripe";
+	if (most >= graceMs && most - least > SWEEP_CLOCK_SLACK_MS + most * CENSUS_CLOCK_DRIFT) return "split";
+	return "pending";
+}
+
+/** `entries` with this machine's entry `next` in place of its last, at most {@link CENSUS_MACHINES} of them. */
+function withCensusEntry(entries: readonly CensusEntry[], next: CensusEntry): string {
+	const kept = entries.filter(entry => entry.m !== next.m).sort((a, b) => b.d - a.d);
+	return JSON.stringify([next, ...kept.slice(0, CENSUS_MACHINES - 1)]);
+}
+
+/**
+ * What {@link SqlSessionStorageBackend.#deleteOrphans} did with the rows of one pass: the hashes it deleted, the
+ * parents it left whole for another pass, the unused rows it left for a later sweep (their census not ripe), and
+ * the rows it was asked to judge that a reference names under its lock (`inUse`).
+ */
+interface OrphanRows {
+	deleted: string[];
+	deferred: string[];
+	marked: string[];
+	inUse: string[];
+}
+
+/**
+ * What one pass of the blob sweep did with each row it judged, each in one list: the hashes it deleted and the
+ * parents it left whole for another pass ({@link OrphanRows}); the rows a write claimed after the sweep chose them
+ * (`claimed`), whose age the clocks disagreed on (`unaged`), and that it left recorded unused for a later sweep
+ * (`marked`); and the candidates whose rows were gone at its lock (`gone`).
+ */
+interface SweptRows {
+	deleted: string[];
+	deferred: string[];
+	marked: string[];
+	claimed: string[];
+	unaged: string[];
+	gone: string[];
+}
+
 const DEFAULT_TABLE = "omp_session_files";
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,56}$/;
 const DEFAULT_LEASE_TABLE = "omp_session_leases";
@@ -1646,6 +1983,19 @@ class FenceLockRefused extends StoreError {
 }
 
 /**
+ * MySQL and MariaDB: a lock of a blob row taken with no read before found
+ * no row, so at REPEATABLE READ it locked the gap where the row was (see
+ * `#lockBlobRows`). Thrown at once, so the transaction ends and its locks
+ * with it; the caller runs again without `hashes` (`#withBlobRows`). Never
+ * leaves the store.
+ */
+class BlobRowGone extends StoreError {
+	constructor(readonly hashes: readonly string[]) {
+		super(`${hashes.length} blob row(s) went before their lock`);
+	}
+}
+
+/**
  * `work`'s outcome, or `"timeout"` once `ms` passed without one: the caller
  * stops waiting and `work` runs on. The timer never keeps the process alive.
  */
@@ -1784,6 +2134,15 @@ const MYSQL_PLAIN_STAGING_CHARS = MYSQL_PATH_CHARS - STAGING_MARK.length - STAGI
 const HASHED_STAGING = "#omp-staging/";
 /** Hashes one blob size read asks for. */
 const BLOB_READ_BATCH = 100;
+/**
+ * Passes the blob sweep adds for the parents a pass left whole (N = 1). A
+ * parent is left only when a part it lists came after the pass locked; the
+ * next pass reads the list again before it locks, so it takes the parent and
+ * every part in one pass in `sha256` order. One such pass ends every
+ * deferral: the follow-up pass leaves no parent (see
+ * {@link SqlSessionStorageBackend.sweepBlobs}).
+ */
+const SWEEP_FOLLOW_UPS = 1;
 /** Paths one {@link SqlSessionStorageBackend.readHeads} statement reads the heads of. */
 const HEAD_READ_BATCH = 100;
 /** Paths one {@link SqlSessionStorageBackend.readSpend} statement reads: callers pass at most this many a call. */
@@ -1794,10 +2153,17 @@ const BLOB_READ_BYTES = 16 * 1024 * 1024;
  * The reference row that marks the references table complete: a full backfill (`omp gc --blobs
  * --backfill-refs`) wrote the references of every stored session's blobs, so `gc` takes the blobs stored
  * sessions name from the table. Its reserved path is not a session's and the
- * dangling sweep skips it; its hash is no blob's.
+ * dangling sweep skips it; its hash is no blob's (no SHA-256 in hex has a `v`).
+ *
+ * The hash carries the version of the references the mark vouches for: 2, written by a backfill whose
+ * reference index decodes the JSON escapes a transcript may spell a reference with (see `namedBlobHashes`).
+ * The mark an older backfill wrote ({@link REFS_COMPLETE_HASH_V1}) vouches for references that miss a
+ * reference spelled `\u0062lob:…`, so it reads as no mark, and the next backfill writes the references again.
  */
 const REFS_COMPLETE_PATH = "#omp-refs-complete";
-const REFS_COMPLETE_HASH = "0".repeat(64);
+const REFS_COMPLETE_HASH = `${"0".repeat(62)}v2`;
+/** The mark of a backfill older than {@link REFS_COMPLETE_HASH}'s version: read as no mark, and deleted by the next. */
+const REFS_COMPLETE_HASH_V1 = "0".repeat(64);
 /**
  * Tries of one blob write before the transcript write waiting for it fails; the blob stays queued for the next.
  * An error whose repairs are spent ends them at once (see {@link SqlSessionStorageBackend.repairsSpent}).
@@ -1805,6 +2171,11 @@ const REFS_COMPLETE_HASH = "0".repeat(64);
 const BLOB_WRITE_ATTEMPTS = 3;
 /** Wait before the second try of a blob write, doubled before each later one. */
 const BLOB_RETRY_MS = 250;
+/**
+ * Rounds of insert and claim one blob row gets in one write (see `insertBlob`): a round ends without the row only
+ * where a delete took it between the insert and the claim, so more than this is a delete taking it again each time.
+ */
+const BLOB_CLAIM_TRIES = 4;
 /** Largest blob the table takes on PostgreSQL and SQLite (both bound one value near 1 GB). */
 const MAX_BLOB_BYTES = 512 * 1024 * 1024;
 /** Room in a MySQL packet for the insert's statement and its other values, beside the blob. */
@@ -2587,6 +2958,58 @@ interface IdTableRightsRow {
 	indexed: boolean;
 }
 /**
+ * Whether this login may act as the owner of the table `@table`, which
+ * PostgreSQL asks of `ALTER TABLE` (false when the table does not exist).
+ * Read before a start-up adds a missing column, so that a login that may not
+ * is never sent the statement: PostgreSQL's refusal, 42501, closes the
+ * connection it meets (see `#postgres`).
+ */
+const PG_TABLE_OWNED = statement(
+	"postgres",
+	"SELECT coalesce((SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE') FROM pg_catalog.pg_class c " +
+		"WHERE c.oid = pg_catalog.to_regclass(@table)), false) AS owns",
+);
+
+/** MySQL and MariaDB: this login's account as the privilege tables of `information_schema` name it (`'user'@'host'`). */
+const MYSQL_GRANTEE =
+	"CONCAT('''', SUBSTRING(CURRENT_USER(), 1, CHAR_LENGTH(CURRENT_USER()) - " +
+	"CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''')";
+
+/**
+ * MySQL and MariaDB: the privileges this login's own account holds that bear on altering the table `@table`, each
+ * with where the grant is: on every database (`global`, the level that also lists `USAGE`, which every account
+ * has), on a database whose name or pattern matches this one (`database`), or on the table (`table`). Names are
+ * matched without case, so that a doubt reads as a grant and the server is asked. Privileges a role gives are not
+ * listed: see {@link MYSQL_CURRENT_ROLE}.
+ */
+const MYSQL_TABLE_GRANTS = statement(
+	"mysql",
+	`SELECT PRIVILEGE_TYPE AS privilege, 'global' AS level FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = ${MYSQL_GRANTEE} ` +
+		`UNION ALL SELECT PRIVILEGE_TYPE, 'database' FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = ${MYSQL_GRANTEE} ` +
+		"AND LOWER(DATABASE()) LIKE LOWER(TABLE_SCHEMA) " +
+		`UNION ALL SELECT PRIVILEGE_TYPE, 'table' FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = ${MYSQL_GRANTEE} ` +
+		"AND LOWER(TABLE_SCHEMA) = LOWER(DATABASE()) AND LOWER(TABLE_NAME) = LOWER(@table)",
+);
+
+/** MySQL and MariaDB: the roles active in this session: `NONE` (MySQL) or null (MariaDB) when there are none. */
+const MYSQL_CURRENT_ROLE = statement("mysql", "SELECT CURRENT_ROLE() AS role_now");
+
+/** What MySQL and MariaDB check before an `ALTER TABLE ... ADD COLUMN`: all three on the table. */
+const MYSQL_ALTER_PRIVILEGES = ["ALTER", "CREATE", "INSERT"] as const;
+
+/**
+ * The statements that add the `clauses` to `table`: on PostgreSQL, MySQL and
+ * MariaDB one `ALTER TABLE` with every clause, which the server applies whole
+ * or not at all; on SQLite, which takes one `ADD COLUMN` a statement, one per
+ * clause (the store runs those in one transaction).
+ */
+function alterStatements(adapter: SqlSessionStorageAdapter, table: string, clauses: readonly string[]): string[] {
+	if (clauses.length === 0) return [];
+	if (adapter === "sqlite") return clauses.map(clause => `ALTER TABLE ${table} ${clause}`);
+	return [`ALTER TABLE ${table} ${clauses.join(", ")}`];
+}
+
+/**
  * Whether each of the store's PostgreSQL tables exists, by name, as
  * `CREATE TABLE IF NOT EXISTS` finds it (any relation of that name counts;
  * the table check refuses one that is not an ordinary table),
@@ -2776,7 +3199,15 @@ const PG_DECLARED_COLUMNS = {
 		byte_len: "bigint",
 	},
 	parts: { path: "text", start_offset: "bigint", content: "text" },
-	blobs: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
+	blobs: {
+		sha256: "text",
+		content: "bytea",
+		byte_len: "bigint",
+		mime_type: "text",
+		created_ms: "bigint",
+		claim_gen: "bigint",
+		census: "text",
+	},
 	refs: { path: "text", sha256: "text" },
 	ids: { path: "text", session_id: "text" },
 	spend: { path: "text", summary: "text", mtime: "bigint" },
@@ -2839,6 +3270,13 @@ function buildQueries(
 	const mysql = adapter === "mysql";
 	const integer = adapter === "sqlite" ? "INTEGER" : "BIGINT";
 	const mysqlTable = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
+	// Milliseconds since the epoch on the database's own clock when the statement runs (PostgreSQL's now() would be
+	// its transaction's start), as the lease rows' times are: a blob row's `created_ms` and the sweep's reference.
+	const databaseNowMs = mysql
+		? "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)"
+		: adapter === "sqlite"
+			? "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+			: "(extract(epoch from clock_timestamp()) * 1000)::bigint";
 	const contentBytes = {
 		postgres: "convert_to(content, 'UTF8')",
 		mysql: "cast(content AS binary)",
@@ -3111,18 +3549,18 @@ function buildQueries(
 				`content TEXT NOT NULL, ` +
 				`PRIMARY KEY (path, start_offset)` +
 				`)`,
-		addColumns: [
-			{ column: "title", ddl: `ALTER TABLE ${table} ADD COLUMN title TEXT${mysql ? " NULL" : ""}` },
-			{
-				column: "title_source",
-				ddl: `ALTER TABLE ${table} ADD COLUMN title_source ${mysql ? "VARCHAR(16) NULL" : "TEXT"}`,
-			},
-			{
-				column: "title_updated_at",
-				ddl: `ALTER TABLE ${table} ADD COLUMN title_updated_at ${mysql ? "VARCHAR(64) NULL" : "TEXT"}`,
-			},
-			{ column: "byte_len", ddl: `ALTER TABLE ${table} ADD COLUMN byte_len ${integer}${mysql ? " NULL" : ""}` },
-		],
+		addColumns: {
+			table,
+			columns: [
+				{ column: "title", clause: `ADD COLUMN title TEXT${mysql ? " NULL" : ""}` },
+				{ column: "title_source", clause: `ADD COLUMN title_source ${mysql ? "VARCHAR(16) NULL" : "TEXT"}` },
+				{
+					column: "title_updated_at",
+					clause: `ADD COLUMN title_updated_at ${mysql ? "VARCHAR(64) NULL" : "TEXT"}`,
+				},
+				{ column: "byte_len", clause: `ADD COLUMN byte_len ${integer}${mysql ? " NULL" : ""}` },
+			],
+		},
 		backfillByteLen: `UPDATE ${table} SET byte_len = ${contentByteLength} WHERE byte_len IS NULL`,
 		columns: sql(
 			{
@@ -3338,20 +3776,41 @@ function buildQueries(
 				`content LONGBLOB NOT NULL, ` +
 				`byte_len BIGINT NOT NULL, ` +
 				`mime_type VARCHAR(127) NULL, ` +
-				`created_ms BIGINT NOT NULL` +
+				`created_ms BIGINT NOT NULL, ` +
+				`claim_gen BIGINT NULL, ` +
+				`census TEXT NULL` +
 				mysqlTable
 			: `CREATE TABLE IF NOT EXISTS ${blobs} (` +
 				`sha256 TEXT PRIMARY KEY, ` +
 				`content ${adapter === "sqlite" ? "BLOB" : "BYTEA"} NOT NULL, ` +
 				`byte_len ${integer} NOT NULL, ` +
 				`mime_type TEXT, ` +
-				`created_ms ${integer} NOT NULL` +
+				`created_ms ${integer} NOT NULL, ` +
+				`claim_gen ${integer}, ` +
+				`census TEXT` +
 				`)`,
+		addBlobColumns: {
+			table: blobs,
+			columns: [
+				{ column: "claim_gen", clause: `ADD COLUMN claim_gen ${integer}${mysql ? " NULL" : ""}` },
+				{ column: "census", clause: `ADD COLUMN census TEXT${mysql ? " NULL" : ""}` },
+			],
+		},
 		insertBlob: sql(
-			`INSERT INTO ${blobs} (sha256, content, byte_len, mime_type, created_ms) ` +
-				`VALUES (@sha256, @content, @len, @mime, @created) ` +
-				(mysql ? "ON DUPLICATE KEY UPDATE sha256 = sha256" : "ON CONFLICT (sha256) DO NOTHING RETURNING sha256"),
+			`INSERT INTO ${blobs} (sha256, content, byte_len, mime_type, created_ms, claim_gen) ` +
+				`VALUES (@sha256, @content, @len, @mime, ${databaseNowMs}, @gen) ` +
+				(mysql
+					? "ON DUPLICATE KEY UPDATE claim_gen = coalesce(claim_gen, 0) + 1, census = NULL, " +
+						`created_ms = GREATEST(created_ms, ${databaseNowMs})`
+					: "ON CONFLICT (sha256) DO NOTHING RETURNING sha256"),
 		),
+		claimBlob: mysql
+			? undefined
+			: sql(
+					`UPDATE ${blobs} SET claim_gen = coalesce(claim_gen, 0) + 1, census = NULL, ` +
+						`created_ms = ${adapter === "sqlite" ? "max" : "GREATEST"}(created_ms, ${databaseNowMs}) ` +
+						"WHERE sha256 = @sha256 RETURNING sha256",
+				),
 		selectBlobs: count =>
 			sql(`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		selectBlobSizes: count => sql(`SELECT sha256, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
@@ -3365,15 +3824,40 @@ function buildQueries(
 						),
 		repairBlob: sql(`UPDATE ${blobs} SET content = @content, byte_len = @len WHERE sha256 = @sha256`),
 		deleteBlobs: count => sql(`DELETE FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
+		deleteBlobVersions:
+			adapter === "postgres"
+				? count =>
+						sql(
+							`DELETE FROM ${blobs} WHERE (sha256, xmin::text) IN (` +
+								`${Array.from({ length: count }, (_, at) => `(@h${at}, @v${at})`).join(", ")}) RETURNING sha256`,
+						)
+				: undefined,
 		lockBlobs: (count, exclusive) =>
 			sql(
 				`SELECT sha256 FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) ORDER BY sha256` +
 					(adapter === "sqlite" ? "" : exclusive ? " FOR UPDATE" : mysql ? " LOCK IN SHARE MODE" : " FOR SHARE"),
 			),
 		sweepCandidates: sql(
-			`SELECT b.sha256 AS sha256, b.byte_len AS byte_len FROM ${blobs} AS b WHERE b.created_ms < @before ` +
-				`AND NOT EXISTS (SELECT 1 FROM ${refs} AS r WHERE r.sha256 = b.sha256)`,
+			`SELECT b.sha256 AS sha256, b.byte_len AS byte_len, b.claim_gen AS claim_gen, b.created_ms AS created_ms` +
+				`${adapter === "postgres" ? ", b.xmin::text AS row_version" : ""} FROM ${blobs} AS b ` +
+				`WHERE b.created_ms < @before AND NOT EXISTS (SELECT 1 FROM ${refs} AS r WHERE r.sha256 = b.sha256)`,
 		),
+		blobGens: count =>
+			sql(
+				`SELECT sha256, claim_gen, created_ms${adapter === "postgres" ? ", xmin::text AS row_version" : ""} ` +
+					`FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`,
+			),
+		blobAges: count =>
+			sql(
+				`SELECT sha256, created_ms, claim_gen, census, ${databaseNowMs} AS now_ms` +
+					`${adapter === "postgres" ? ", xmin::text AS row_version" : ""} FROM ${blobs} ` +
+					`WHERE sha256 IN (${inList("h", count)})`,
+			),
+		markBlob: sql(
+			`UPDATE ${blobs} SET census = @census, created_ms = @stamp WHERE sha256 = @sha256` +
+				(adapter === "postgres" ? " RETURNING xmin::text AS row_version" : ""),
+		),
+		clockMs: sql(`SELECT ${databaseNowMs} AS now_ms`),
 		// Not through `sql`, which reads `@name` as a bound value.
 		maxPacket: mysql ? { sql: "SELECT @@max_allowed_packet AS max_packet", params: [] } : undefined,
 		createRefsTable: mysql
@@ -3389,7 +3873,6 @@ function buildQueries(
 		),
 		refsOf: count => sql(`SELECT sha256, path FROM ${refs} WHERE path IN (${inList("p", count)})`),
 		referenced: count => sql(`SELECT DISTINCT sha256 FROM ${refs} WHERE sha256 IN (${inList("h", count)})`),
-		referencedOne: mysql ? sql(`SELECT sha256 FROM ${refs} WHERE sha256 = @h LIMIT 1 LOCK IN SHARE MODE`) : undefined,
 		deleteRef: sql(`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256`),
 		danglingRefs: sql(
 			`SELECT r.path AS path, r.sha256 AS sha256 FROM ${refs} AS r ` +
@@ -3510,7 +3993,10 @@ function buildQueries(
 					{
 						table: `${name}_blobs`,
 						privilege: "UPDATE",
-						probe: sql(`UPDATE ${blobs} SET sha256 = sha256 WHERE 1 = 0`),
+						// The columns a claim and a sweep's census write, as a column-level grant could withhold them.
+						probe: sql(
+							`UPDATE ${blobs} SET created_ms = created_ms, claim_gen = claim_gen, census = census WHERE 1 = 0`,
+						),
 					},
 					{ table: `${name}_blobs`, privilege: "DELETE", probe: sql(`DELETE FROM ${blobs} WHERE 1 = 0`) },
 					{
@@ -4526,8 +5012,8 @@ class SqlBlobTier implements SessionBlobTier {
 		await this.#backend.addReferences(sessionPath, hashes);
 	}
 
-	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
-		return this.#backend.sweepBlobs(referenced, beforeMs, apply);
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep> {
+		return this.#backend.sweepBlobs(referenced, graceMs, apply);
 	}
 
 	referencesComplete(): Promise<boolean> {
@@ -4581,11 +5067,25 @@ function listValues(prefix: string, items: readonly string[]): StatementValues {
 
 const BLOB_REF_IN_TEXT = new RegExp(`${BLOB_PREFIX}([0-9a-f]{64})`, "g");
 
-/** The blob hashes `text` (a transcript, or one line of it) names. */
+/** The blob references `text` spells as they are, with no escape decoded. */
+function spelledBlobHashes(text: string, into: Set<string>): void {
+	if (!text.includes(BLOB_PREFIX)) return;
+	for (const match of text.matchAll(BLOB_REF_IN_TEXT)) into.add(match[1] ?? "");
+}
+
+/**
+ * The blob hashes `text` (a transcript, or one line of it) names: as a reader that parses its JSON finds them, with
+ * the strings' escapes decoded (`\u0062lob:sha256:…` names the blob `blob:sha256:…` does; see
+ * {@link decodeJsonEscapes}), and as they are spelled in the text. The references this store writes for a session,
+ * which a sweep after a full backfill takes for the whole record, come from here.
+ */
 function namedBlobHashes(text: string): Set<string> {
 	const hashes = new Set<string>();
-	if (!text.includes(BLOB_PREFIX)) return hashes;
-	for (const match of text.matchAll(BLOB_REF_IN_TEXT)) hashes.add(match[1] ?? "");
+	spelledBlobHashes(text, hashes);
+	if (text.includes("\\")) {
+		const decoded = decodeJsonEscapes(text);
+		spelledBlobHashes(decoded.text + decoded.carry, hashes);
+	}
 	return hashes;
 }
 
@@ -4594,18 +5094,28 @@ const BLOB_REF_CHARS = BLOB_PREFIX.length + 64;
 
 /**
  * The blob hashes a text that arrives in pieces names, as {@link namedBlobHashes} finds them in the whole text: a
- * reference that straddles two pieces too, found where the end of the text so far meets the next piece.
+ * reference that straddles two pieces too, found where the end of the text so far meets the next piece, in the
+ * text as it is and as decoded, where an escape one piece's end cuts is completed by the next.
  */
 class StreamedBlobHashes {
 	readonly hashes = new Set<string>();
 	/** The last characters of the text so far, where a reference that ends in a later piece can start. */
 	#tail = "";
+	/** The same, of the decoded text. */
+	#decodedTail = "";
+	/** An escape the last piece's end cut, which the next piece completes. */
+	#carry = "";
 
 	add(piece: string): void {
-		for (const hash of namedBlobHashes(this.#tail + piece.slice(0, BLOB_REF_CHARS))) this.hashes.add(hash);
-		for (const hash of namedBlobHashes(piece)) this.hashes.add(hash);
+		spelledBlobHashes(this.#tail + piece.slice(0, BLOB_REF_CHARS), this.hashes);
+		spelledBlobHashes(piece, this.hashes);
 		this.#tail =
 			piece.length >= BLOB_REF_CHARS ? piece.slice(-BLOB_REF_CHARS) : (this.#tail + piece).slice(-BLOB_REF_CHARS);
+		const decoded = decodeJsonEscapes(piece, this.#carry);
+		this.#carry = decoded.carry;
+		const text = this.#decodedTail + decoded.text;
+		spelledBlobHashes(text, this.hashes);
+		this.#decodedTail = text.slice(-BLOB_REF_CHARS);
 	}
 }
 
@@ -5017,28 +5527,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// table, under it would leave the lease table without one. #checkTables
 			// then refuses whatever holds the name.
 			const createIndex = indexMade ? undefined : lease?.createIndex;
-			const { columns, holder } = await this.#read("open", async executor => ({
-				columns: new Set(
-					((await run(executor, this.#q.columns, { table: this.#relation(this.#table) })) as ColumnRow[]).map(
-						row => row.column_name.toLowerCase(),
-					),
-				),
+			const { found, holder } = await this.#read("open", async executor => ({
+				found: await this.#readColumns(executor),
 				holder: createIndex ? await this.#holderIndex(executor) : undefined,
 			}));
-			for (const { column, ddl } of this.#q.addColumns) {
-				if (columns.has(column)) continue;
-				try {
-					await this.#setup(ddl);
-				} catch (err) {
-					// Another process starting at the same moment added it first.
-					if (!isDuplicateColumnError(err)) throw err;
-				}
-			}
+			await this.#addColumns(found);
 			// Only the start that found `byte_len` missing measures the rows written
 			// before it: every build since writes it, and a row given none since
 			// is refused when a read takes its length (see #unmeasured), so no
 			// start scans the table for one.
-			if (!columns.has("byte_len")) await this.#setup(this.#q.backfillByteLen);
+			if (!found.columns.has("byte_len")) await this.#setup(this.#q.backfillByteLen);
 			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
 			await this.#checkTables();
 			await this.#checkLockSyntax();
@@ -6724,11 +7222,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * fails (SQLSTATE 23505, 42P07 or 42710). So there every start-up
 	 * statement runs in its own start-up transaction of {@link #postgres},
 	 * which takes one transaction-scoped advisory lock; they run
-	 * one after another, and the lock ends with the transaction. Each
-	 * statement keeps its own transaction, so a duplicate-column error still
-	 * fails only its own ALTER. The tables themselves are made together, by
-	 * {@link #createTables}. On MySQL and SQLite the statement runs straight
-	 * on the client, outside any store transaction. On SQLite that skips the
+	 * one after another, and the lock ends with the transaction. The tables
+	 * themselves are made together, by {@link #createTables}, and the missing
+	 * columns are added together, by {@link #addColumns}. On MySQL and SQLite
+	 * the statement runs straight on the client, outside any store
+	 * transaction. On SQLite that skips the
 	 * call queue, so the caller must already hold `#exclusive` (`init` does),
 	 * or the statement can join another call's `BEGIN IMMEDIATE` on SQLite's
 	 * one connection.
@@ -6739,6 +7237,211 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return;
 		}
 		await this.#postgres("open", "start-up", transaction => transaction.unsafe(query));
+	}
+
+	/**
+	 * The session and blob tables' columns, read in `executor`, and for each
+	 * of the two that lacks a column the store adds, whether this login may
+	 * alter it where a read can tell (see {@link FoundColumns.alterable}).
+	 */
+	async #readColumns(executor: SqlSessionStorageTransaction): Promise<FoundColumns> {
+		const columnsOf = async (table: string): Promise<Set<string>> =>
+			new Set(
+				((await run(executor, this.#q.columns, { table: this.#relation(table) })) as ColumnRow[]).map(row =>
+					row.column_name.toLowerCase(),
+				),
+			);
+		const columns = await columnsOf(this.#table);
+		const blobColumns = await columnsOf(`${this.#table}_blobs`);
+		if (this.#adapter === "sqlite") return { columns, blobColumns, alterable: undefined };
+		const alterable = new Map<string, boolean>();
+		const lacking = new Map<string, readonly string[]>();
+		const missing = this.#missingColumns({ columns, blobColumns, alterable: undefined });
+		if (this.#adapter === "mysql") {
+			if (missing.length > 0) await this.#readMysqlAlterRights(executor, missing, alterable, lacking);
+			return { columns, blobColumns, alterable, lacking };
+		}
+		for (const { name } of missing) {
+			const [row] = (await run(executor, PG_TABLE_OWNED, { table: this.#relation(name) })) as Array<{
+				owns: boolean;
+			}>;
+			alterable.set(name, row?.owns === true);
+		}
+		return { columns, blobColumns, alterable };
+	}
+
+	/**
+	 * MySQL and MariaDB: for each table of `missing`, whether this login may run its `ALTER TABLE`, into
+	 * `alterable`, and the privileges it lacks for one it may not, into `lacking`. The server checks ALTER, CREATE
+	 * and INSERT on the table ({@link MYSQL_ALTER_PRIVILEGES}); a table this login's own account holds all three
+	 * on, by a grant at any level ({@link MYSQL_TABLE_GRANTS}), may be altered. One it lacks one of may not, but
+	 * only where no role is active (a role's grants are not listed) and the read found this account (its global
+	 * `USAGE` at least): otherwise, or where a read fails, the table gets no entry, and the server answers the
+	 * statement itself.
+	 */
+	async #readMysqlAlterRights(
+		executor: SqlSessionStorageTransaction,
+		missing: readonly MissingColumns[],
+		alterable: Map<string, boolean>,
+		lacking: Map<string, readonly string[]>,
+	): Promise<void> {
+		let roles = true;
+		try {
+			const [row] = (await run(executor, MYSQL_CURRENT_ROLE, {})) as Array<{ role_now: string | null }>;
+			const role = row?.role_now ?? null;
+			roles = role !== null && role !== "NONE";
+		} catch {
+			// A server with no roles to read (MySQL 5.7): what it does not list cannot be ruled out.
+		}
+		for (const { name } of missing) {
+			let grants: Array<{ privilege: string; level: string }>;
+			try {
+				grants = (await run(executor, MYSQL_TABLE_GRANTS, { table: name })) as typeof grants;
+			} catch {
+				continue;
+			}
+			const held = new Set(grants.map(grant => String(grant.privilege).toUpperCase()));
+			const lacks = MYSQL_ALTER_PRIVILEGES.filter(privilege => !held.has(privilege));
+			if (lacks.length === 0) {
+				alterable.set(name, true);
+				continue;
+			}
+			if (roles || !grants.some(grant => grant.level === "global")) continue;
+			alterable.set(name, false);
+			lacking.set(name, lacks);
+		}
+	}
+
+	/** What the blob table and then the session table lack of the columns the store adds (see {@link #addColumns}). */
+	#missingColumns(found: FoundColumns): MissingColumns[] {
+		return [
+			{ name: `${this.#table}_blobs`, additions: this.#q.addBlobColumns, present: found.blobColumns },
+			{ name: this.#table, additions: this.#q.addColumns, present: found.columns },
+		].flatMap(({ name, additions, present }) => {
+			const missing = additions.columns.filter(({ column }) => !present.has(column));
+			if (missing.length === 0) return [];
+			return [
+				{
+					name,
+					columns: missing.map(({ column }) => column),
+					statements: alterStatements(
+						this.#adapter,
+						additions.table,
+						missing.map(({ clause }) => clause),
+					),
+				},
+			];
+		});
+	}
+
+	/**
+	 * Add every column the blob and session tables lack ({@link #missingColumns}), or refuse to start with a
+	 * {@link #columnsRefusal} that names what it changed, which is nothing except where a read could not tell:
+	 * - A login that a read finds may not alter a table that lacks a column ({@link FoundColumns.alterable}) is
+	 *   refused before any statement, on every table: on PostgreSQL, which lets only a table's owner alter it and
+	 *   whose refusal closes the connection, by ownership; on MySQL and MariaDB by the grants of the login's own
+	 *   account.
+	 * - PostgreSQL runs every statement in one start-up transaction, which it commits whole or not at all.
+	 * - SQLite runs its statements in one `BEGIN IMMEDIATE` transaction. A refused write, such as a read-only
+	 *   database file, rolls it back and refuses.
+	 * - MySQL and MariaDB commit each `ALTER TABLE` by itself, the blob table's first, then the session table's;
+	 *   each adds all its table's columns or none. Where the read could not tell for a table (a role is active,
+	 *   or the read found nothing of the account), the server answers: a refusal for want of a privilege refuses
+	 *   to start, naming what the tables still lack as a fresh read finds it and every column this start added
+	 *   before it.
+	 * A duplicate column means another store starting at the same moment added it first: the columns are read
+	 * again and what is still missing is added, at most three times in all.
+	 */
+	async #addColumns(found: FoundColumns): Promise<void> {
+		let current = found;
+		for (let attempt = 1; ; attempt++) {
+			const missing = this.#missingColumns(current);
+			if (missing.length === 0) return;
+			const unowned = missing.filter(({ name }) => current.alterable?.get(name) === false);
+			if (unowned.length > 0) {
+				throw this.#columnsRefusal(
+					missing,
+					this.#adapter === "postgres"
+						? `it does not own ${unowned.map(({ name }) => `table ${name}`).join(" or ")}, and PostgreSQL lets only a table's owner alter it`
+						: `${unowned.map(({ name }) => `its account holds no ${(current.lacking?.get(name) ?? MYSQL_ALTER_PRIVILEGES).join(" or ")} on table ${name}`).join(", and ")} by any grant the server lists (on every database, on this one, or on the table; no role is active), and ALTER TABLE needs ALTER, CREATE and INSERT on the table`,
+				);
+			}
+			const statements = missing.flatMap(({ statements }) => statements);
+			try {
+				if (this.#adapter === "postgres") {
+					await this.#postgres("open", "start-up", async transaction => {
+						for (const statement of statements) await transaction.unsafe(statement);
+					});
+				} else if (this.#adapter === "sqlite") {
+					await this.#sqliteTransaction(async transaction => {
+						for (const statement of statements) await transaction.unsafe(statement);
+					});
+				} else {
+					for (const statement of statements) await this.#client.unsafe(statement);
+				}
+				return;
+			} catch (err) {
+				const cause = err instanceof Error ? err.cause : undefined;
+				if (isPrivilegeRefusal(err) || isPrivilegeRefusal(cause)) {
+					const after = await this.#read("open", executor => this.#readColumns(executor)).catch(() => undefined);
+					const still = this.#missingColumns(after ?? current);
+					if (still.length === 0) return;
+					// What this attempt meant to add that a fresh read finds there: added before the refusal.
+					const added =
+						after === undefined
+							? "unread"
+							: missing.flatMap(({ name, columns }) =>
+									columns
+										.filter(
+											column => !still.some(left => left.name === name && left.columns.includes(column)),
+										)
+										.map(column => `column ${name}.${column}`),
+								);
+					throw this.#columnsRefusal(
+						still,
+						this.#adapter === "sqlite"
+							? "SQLite refused the ALTER TABLE, as on a database file this connection may not write"
+							: "the server refused the ALTER TABLE for want of a privilege (ALTER, CREATE and INSERT on the table)",
+						err,
+						added,
+					);
+				}
+				if (!isDuplicateColumnError(err) || attempt === 3) throw err;
+				current = await this.#read("open", executor => this.#readColumns(executor));
+			}
+		}
+	}
+
+	/**
+	 * The start-up refusal of a login that may not add the columns in `missing`: names each column and the
+	 * statements, in order, that the tables' owner runs before the store starts again, and, when the session table
+	 * lacks `byte_len`, the measuring update after them ({@link DialectQueries.backfillByteLen}). `added` names the
+	 * columns this start added before the refusal (none when omitted), or is `unread` after a refusal whose
+	 * columns could not be read again, which the message says. The server's own words, if any, go in the cause.
+	 */
+	#columnsRefusal(
+		missing: MissingColumns[],
+		reason: string,
+		cause?: unknown,
+		added: readonly string[] | "unread" = [],
+	): StoreError {
+		const columns = missing.flatMap(({ name, columns }) => columns.map(column => `column ${name}.${column}`));
+		const statements = missing.flatMap(({ statements }) => statements);
+		if (missing.some(({ name, columns }) => name === this.#table && columns.includes("byte_len"))) {
+			statements.push(this.#q.backfillByteLen);
+		}
+		const them = columns.length === 1 ? "it" : "them";
+		const before =
+			added === "unread"
+				? " The store could not read the tables again after the refusal: whether it added a column before it is unknown."
+				: added.length > 0
+					? ` Before the refusal it added ${added.join(" and ")}, by an ALTER TABLE of a table this login may alter; ${added.length === 1 ? "it stays" : "they stay"}.`
+					: "";
+		return new StoreError(
+			`SqlSessionStorage: the database has no ${columns.join(" and no ")}, and this login may not add ${them}: ${reason}. ${columns.length === 1 ? "The store did not add it" : "The store added none of them"}.${before} Have the tables' owner run ${statements.map(statement => `\`${statement};\``).join(" then ")}, then start the store again; see ${SCHEMA_DOCS}.`,
+			undefined,
+			cause === undefined ? undefined : { cause: toError(cause) },
+		);
 	}
 
 	/**
@@ -7088,33 +7791,40 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		if (this.#adapter === "postgres") return this.#retryConflicts(() => this.#postgres(operation, "write", work));
 		if (this.#adapter === "mysql") return this.#retryConflicts(() => this.#client.transaction(work));
-		return this.#exclusive(async () => {
-			await this.#client.unsafe("BEGIN IMMEDIATE");
+		return this.#exclusive(() => this.#sqliteTransaction(work));
+	}
+
+	/**
+	 * Run `work` in one SQLite transaction opened with `BEGIN IMMEDIATE`, on
+	 * the client straight: the caller holds `#exclusive` ({@link #transaction}
+	 * takes it; `init` holds it throughout).
+	 */
+	async #sqliteTransaction(work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> {
+		await this.#client.unsafe("BEGIN IMMEDIATE");
+		try {
+			await work(this.#client);
+			await this.#client.unsafe("COMMIT");
+		} catch (err) {
+			// A failed COMMIT (a reader in another process held the file past
+			// the busy timeout) leaves the transaction open, so roll back here.
+			// A failed ROLLBACK may mean either that the error already rolled
+			// the transaction back (SQLITE_FULL, SQLITE_IOERR, ...), where
+			// `err` is the whole story and the connection is clean, or that
+			// the transaction is still open on it. Which one, the connection
+			// says ({@link #sqliteTransactionOver}), never the failure's text:
+			// a driver or a wrapper may put any words in a message, and
+			// reading "no transaction is active" out of one that lies would
+			// return a connection inside its transaction and report a write
+			// that no database holds.
 			try {
-				await work(this.#client);
-				await this.#client.unsafe("COMMIT");
-			} catch (err) {
-				// A failed COMMIT (a reader in another process held the file past
-				// the busy timeout) leaves the transaction open, so roll back here.
-				// A failed ROLLBACK may mean either that the error already rolled
-				// the transaction back (SQLITE_FULL, SQLITE_IOERR, ...), where
-				// `err` is the whole story and the connection is clean, or that
-				// the transaction is still open on it. Which one, the connection
-				// says ({@link #sqliteTransactionOver}), never the failure's text:
-				// a driver or a wrapper may put any words in a message, and
-				// reading "no transaction is active" out of one that lies would
-				// return a connection inside its transaction and report a write
-				// that no database holds.
-				try {
-					await this.#client.unsafe("ROLLBACK");
-				} catch (rollbackErr) {
-					if (!(await this.#sqliteTransactionOver())) {
-						throw await this.#sqliteRollbackFailure(err, rollbackErr);
-					}
+				await this.#client.unsafe("ROLLBACK");
+			} catch (rollbackErr) {
+				if (!(await this.#sqliteTransactionOver())) {
+					throw await this.#sqliteRollbackFailure(err, rollbackErr);
 				}
-				throw err;
 			}
-		});
+			throw err;
+		}
 	}
 
 	/**
@@ -7265,16 +7975,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (sessionColumns.size === 0) missing.push(`table ${this.#table}`);
 		else if (!sessionColumns.has("byte_len")) missing.push(`column ${this.#table}.byte_len`);
 		if ((await this.#columns(partsTable)).size === 0) missing.push(`table ${partsTable}`);
-		if ((await this.#columns(blobsTable)).size === 0) missing.push(`table ${blobsTable}`);
+		const blobColumns = await this.#columns(blobsTable);
+		// The statements that add the blob table's missing columns, named in the refusal.
+		let addBlob: string[] = [];
+		if (blobColumns.size === 0) missing.push(`table ${blobsTable}`);
+		else {
+			// A write's claim and the sweep's census (see claimBlob and sweepBlobs).
+			const absent = this.#q.addBlobColumns.columns.filter(({ column }) => !blobColumns.has(column));
+			for (const { column } of absent) missing.push(`column ${blobsTable}.${column}`);
+			addBlob = alterStatements(
+				this.#adapter,
+				this.#q.addBlobColumns.table,
+				absent.map(({ clause }) => clause),
+			);
+		}
 		if ((await this.#columns(refsTable)).size === 0) missing.push(`table ${refsTable}`);
 		// Only a store that claims reads the lease table; one that does not, as before, needs none.
 		if (this.#gate === "row" && (await this.#columns(this.#leaseTable)).size === 0) {
 			missing.push(`table ${this.#leaseTable}`);
 		}
 		if (missing.length === 0) return;
+		const columnsBy =
+			addBlob.length === 0
+				? ""
+				: ` The blob table's columns are added by ${addBlob.map(statement => `\`${statement};\``).join(" then ")}.`;
 		throw new StoreError(
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
-				`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.`,
+				`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.${columnsBy}`,
 		);
 	}
 
@@ -9110,12 +9837,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * store's lock order (see {@link #lockBlobRows}): the row of `hash` is
 	 * inserted in its place, and each part is locked shared where the table
 	 * holds it (a part can be another blob's too), else inserted. Then the
-	 * parts' references. Answers whether this call added the row of `hash`.
+	 * parts' references. Each row it adds is stamped with the database's
+	 * clock in its own insert, never this process's (see
+	 * {@link sweepBlobs}), and starts at a random claim generation of its own
+	 * ({@link freshClaimGeneration}), so that a sweep that chose an earlier
+	 * row of the hash, deleted since, never takes this one for it. Answers
+	 * whether this call's insert added the row of `hash`.
+	 *
+	 * A row it inserts and finds there is the write's claim, taken in the
+	 * row's place before the part list is written (see
+	 * {@link DialectQueries.claimBlob}): the claim waits for any transaction
+	 * that holds the row, so a sweep that holds it ends first, and it adds one
+	 * to the row's claim generation and clears its census, so a sweep that
+	 * chose the row before the claim finds another generation under its lock
+	 * and keeps it, and no sweep deletes it on a census taken before the
+	 * claim, whatever any clock reads (see {@link sweepBlobs}). A row a sweep
+	 * deleted while the claim waited is not there for the claim to change: the
+	 * claim affects no row, and this write inserts its own bytes, in its own
+	 * layout, again. Without the claim, PostgreSQL's `ON CONFLICT DO NOTHING`
+	 * returned at once on a row a sweep held: the write attached its parts and
+	 * reported success, and the sweep then deleted the parent and left the two
+	 * part references naming nothing.
 	 */
 	async insertBlob(hash: string, data: Uint8Array, mimeType: string | undefined, limit: number): Promise<boolean> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
-		const created = Date.now();
 		let added = false;
 		await this.#fencedTransaction("blob.insert", [], async transaction => {
 			const parts = new Map<string, Uint8Array>();
@@ -9129,9 +9875,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			const content = keys.length > 0 ? Buffer.from(keys.join(""), "latin1") : data;
+			const values = (sha256: string, bytes: Uint8Array, len: number, mime: string | null) => ({
+				sha256,
+				content: bytes,
+				len,
+				mime,
+				gen: freshClaimGeneration(),
+			});
 			const insert = async (sha256: string, bytes: Uint8Array, len: number, mime: string | null) => {
-				const result = await run(transaction, this.#q.insertBlob, { sha256, content: bytes, len, mime, created });
-				return this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+				for (let tries = 1; ; tries++) {
+					const result = await run(transaction, this.#q.insertBlob, values(sha256, bytes, len, mime));
+					if (this.#adapter === "mysql") return result.affectedRows === 1;
+					if (result.length === 1) return true;
+					// There already: claim it (see DialectQueries.claimBlob). Gone, the claim waiting or not: land it again.
+					const claim = this.#q.claimBlob;
+					if (!claim || (await run(transaction, claim, { sha256 })).length === 1) return false;
+					if (tries >= BLOB_CLAIM_TRIES) {
+						throw new StoreError(
+							`SqlSessionStorage: session image ${sha256} was deleted ${tries} times while this write landed it`,
+						);
+					}
+				}
 			};
 			// Which parts the table holds, read without a lock, so a part there is not sent again.
 			const there = new Set<string>();
@@ -9152,8 +9916,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// A part there is locked shared, so no delete takes it; one that went meanwhile is inserted.
 				if (there.has(key) && (await this.#lockBlobRows(transaction, [key])).has(key)) continue;
 				const part = parts.get(key) ?? new Uint8Array();
-				// Inserted by another blob meanwhile: the insert took no lock on PostgreSQL, so lock it shared.
-				if (!(await insert(key, part, part.byteLength, null))) await this.#lockBlobRows(transaction, [key]);
+				// Inserted by another blob meanwhile: the insert's claim holds it (see above).
+				await insert(key, part, part.byteLength, null);
 			}
 			for (const key of parts.keys()) {
 				await run(transaction, this.#q.insertRef, { path: `${BLOB_PARTS_PATH}${hash}`, sha256: key });
@@ -9294,7 +10058,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return true;
 	}
 
-	/** Whether the references table holds the mark {@link REFS_COMPLETE_PATH}: one read by its key. */
+	/**
+	 * Whether the references table holds the mark {@link REFS_COMPLETE_PATH} of this version
+	 * ({@link REFS_COMPLETE_HASH}): one read by its key. An older backfill's mark reads as none.
+	 */
 	async referencesComplete(): Promise<boolean> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
@@ -9304,11 +10071,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return rows.some(row => row.sha256 === REFS_COMPLETE_HASH);
 	}
 
-	/** Write the mark {@link REFS_COMPLETE_PATH}, in a transaction of its own (a reference row, the last of the lock order). */
+	/**
+	 * Write the mark {@link REFS_COMPLETE_PATH} of this version, in a transaction of its own (reference rows, the
+	 * last of the lock order), in place of an older backfill's mark ({@link REFS_COMPLETE_HASH_V1}), which this
+	 * backfill's references supersede.
+	 */
 	async markReferencesComplete(): Promise<void> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		await this.#fencedTransaction("blob.mark", [], async transaction => {
+			await run(transaction, this.#q.deleteRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH_V1 });
 			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
 		});
 	}
@@ -9330,12 +10102,125 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * `omp gc`'s sweep of the blob table: drop the references of session paths
-	 * that have no session row, then delete each blob row created before
-	 * `beforeMs` that no reference names and `referenced` (the hashes gc found
-	 * named in any session's transcript) lacks, as a session delete does (see
-	 * {@link #deleteOrphans}). Without `apply`, only counts.
+	 * that have no session row, then delete each blob row that no reference
+	 * names and `referenced` (the hashes gc found named in any session's
+	 * transcript) lacks, once it has stayed so for `graceMs` (see below and
+	 * {@link #deleteOrphans}). Without `apply`, only counts the candidates.
+	 *
+	 * A row goes only at the second of two sweeps. The first finds it unused
+	 * under its lock and records that in the row (its census, `census`); a
+	 * later sweep on the same machine deletes it when it is still unused, no
+	 * write has claimed it since, and `graceMs` has passed since the census by
+	 * every clock the sweep reads: the database's, the collector's wall
+	 * clock, and the machine's boot clock, which no setting of the time moves
+	 * (see {@link readCensusClock}). The row was in the table at the census,
+	 * so it was written before it, and the boot clock measures the time since
+	 * whatever setting of the time: no clock set forward or back, at either
+	 * sweep, deletes a blob written less than `graceMs` before. (Where LXCFS
+	 * serves each container its own boot clock, two containers of one host
+	 * read different boot clocks under one machine, and the database's clock
+	 * and the wall clock must still both agree; see {@link readCensusClock}.)
+	 * A write that claims the row clears
+	 * its census (see {@link insertBlob}), so a census is always of the row as
+	 * the last claim left it. Each machine keeps its own census in the row (at
+	 * most {@link CENSUS_MACHINES}): a sweep on another machine, or after a
+	 * reboot, cannot read the first machine's boot clock, so it records its
+	 * own census and deletes nothing until a later sweep of its own.
+	 *
+	 * A census also records the row's stamp as it leaves it (`c`), and the
+	 * first census since the row's last write takes 1 ms off that stamp. A
+	 * later sweep reads any other stamp as a write since the census: the row
+	 * stays, its census is taken again, and it is counted as claimed. A write
+	 * of an older build that claims nothing but stamps the row with the later
+	 * of its stamp and its own clock (`GREATEST`) is seen so whenever its
+	 * clock reads at least the stamp the row had before the census, the same
+	 * time included. Two writes it cannot see: one whose clock reads earlier
+	 * than that, and one of a build that never stamps a row it finds there
+	 * (`ON CONFLICT DO NOTHING`, `ON DUPLICATE KEY UPDATE sha256 = sha256`);
+	 * the reference such a write then adds finds the row gone and lands the
+	 * bytes again (see {@link insertBlob}). A census stands only beside the
+	 * censuses taken since the same write: one taken before a write that a
+	 * later census saw is dropped by it.
+	 *
+	 * When the clocks disagree on the time since a census by more than drift
+	 * explains (a clock was set), so that one puts it past the grace and
+	 * another does not, the row stays and is counted (`unaged`); where a clock
+	 * reads less than at the census, the census is taken again, and the row
+	 * is counted too.
+	 *
+	 * A grace of zero or less waives the census: no write is younger than no
+	 * time, and the sweep deletes each unused row it holds at once.
+	 *
+	 * A sweep deletes only the rows it chose, as it chose them. It reads each
+	 * candidate's claim generation, stamp and (PostgreSQL) row version as it
+	 * chooses it, and each part's as it reads the part lists of its
+	 * candidates, and judges a row under its lock only while all three are
+	 * still the ones it read. Every write that claims a row adds one to its
+	 * claim generation (`claim_gen`, see {@link DialectQueries.claimBlob}),
+	 * whatever either clock reads, and a row a write adds starts at a random
+	 * generation of its own ({@link freshClaimGeneration}), so a row another
+	 * collector deleted and a write landed again is not the row chosen either.
+	 * PostgreSQL's delete names each row's version (`xmin`) beside its hash,
+	 * which any insert or update changes, so there it takes no other row
+	 * whoever wrote it. On MySQL, MariaDB and SQLite, which have no row
+	 * version, one replacement still reads as the row chosen: an older
+	 * build's insert (no generation) whose stamp is the very stamp the sweep
+	 * chose, in place of a row with no generation either (an older build's
+	 * that no write of this build claimed), between the sweep's choice and its
+	 * lock, at a grace of zero. gc never sweeps at zero: at its grace the
+	 * census, which an inserted row lacks, keeps the row.
+	 *
+	 * The parts' rows are read after the candidates', so a write between the
+	 * two leaves a part as the sweep then reads it. A row stamped at or after
+	 * the sweep's first reading of the database's clock was written since the
+	 * sweep began, and counts as claimed too. A part claimed by a write whose
+	 * stamp reads before that reading (the database's clock set back since)
+	 * stays when it is inside the grace, in no count; past it, the claim
+	 * cleared its census, so it stays recorded (`marked`).
+	 *
+	 * Each row the sweep judges lands in one count: `deleted` (the candidates
+	 * deleted, with their parts), `claimed` (rows a write claimed, landed again
+	 * or began to reference after the sweep chose them, or stamped since a
+	 * census or since the sweep began), `unaged` (rows the clocks disagree
+	 * on), `marked` (rows left recorded unused for a later sweep, parts
+	 * included, by this sweep or by another that took its census after this
+	 * one chose them; a census is no claim), or `gone` (candidates whose rows
+	 * another collector deleted first). A part that a transcript names, that
+	 * another blob or session still references, or that is inside the grace
+	 * and unchanged since the sweep began is not judged: it stays as the blob
+	 * it is and is in no count.
+	 *
+	 * The age is also the database's at both ends: a row's `created_ms` is
+	 * the database's clock at its insert, or at the last write that claimed
+	 * it, and the cutoff is the database's clock less `graceMs`. It is read
+	 * twice for each row the sweep judges: as the sweep starts, to choose the
+	 * candidates, and in the statement that reads the row's stamp under the
+	 * sweep's lock. A row is old only when both readings put it past the
+	 * grace. When the two readings differ by more than the time this process
+	 * measured between them (the clock moved, or the readings came from two
+	 * clocks), a row the readings disagree on stays, and is counted
+	 * (`unaged`); see {@link #agesUnderLock}.
+	 *
+	 * gc's census of the transcripts is applied to the rows each pass holds,
+	 * after its locks, at every depth: a part of a collected parent that a
+	 * transcript names stays, though no reference row names it (before the
+	 * references are backfilled, that census is the only record of it).
+	 *
+	 * A parent a pass leaves whole, because a part it names came after the
+	 * pass took its rows (see {@link #deleteOrphans}), is judged again by
+	 * {@link SWEEP_FOLLOW_UPS} more pass of this sweep, which reads its part
+	 * list again before it locks and so takes the parent and every part it
+	 * lists in one pass in `sha256` order. That pass is the last and leaves
+	 * no parent: a part that came again during it keeps its row, and the
+	 * parent goes with the parts the pass holds. So a deferral ends in the
+	 * sweep that made it.
 	 */
-	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
+	async sweepBlobs(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep> {
+		if (!Number.isFinite(graceMs)) {
+			throw new StoreError(
+				`SqlSessionStorage: the blob sweep's grace must be a finite number of milliseconds, not ${graceMs}`,
+			);
+		}
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		if (apply) {
@@ -9346,16 +10231,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const byHash = new Map<string, string[]>();
 			for (const row of dangling) byHash.set(row.sha256, [...(byHash.get(row.sha256) ?? []), row.path]);
 			for (const batch of batches([...byHash.keys()].sort(), BLOB_READ_BATCH)) {
-				await this.#fencedTransaction("blob.sweep", [], async transaction => {
+				await this.#withBlobRows("blob.sweep", batch, async (transaction, live) => {
 					const look = this.#q.sessionRowsOf;
 					if (look) {
-						await this.#dropDanglingRefs(transaction, look, batch, byHash);
+						await this.#dropDanglingRefs(transaction, look, live, byHash);
 						return;
 					}
 					// PostgreSQL's delete looks for the session row itself (see deleteDanglingRef); SQLite runs one
 					// writer at a time.
-					await this.#lockBlobRows(transaction, [], batch);
-					for (const sha256 of batch) {
+					await this.#lockBlobRows(transaction, [], live);
+					for (const sha256 of live) {
 						for (const path of byHash.get(sha256) ?? []) {
 							await run(transaction, this.#q.deleteDanglingRef, { path, sha256 });
 						}
@@ -9363,39 +10248,259 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			}
 		}
+		// The cutoff the candidates are chosen by, from the database's clock (see above).
+		const sentAt = performance.now();
+		const [clock] = (await this.#exclusive(() => this.#readOne("blob.sweep", this.#q.clockMs, {}))) as ClockRow[];
+		const readAt = performance.now();
+		const nowMs = clock ? rowNumber(clock.now_ms) : Number.NaN;
+		if (!Number.isFinite(nowMs))
+			throw new StoreError("SqlSessionStorage: could not read the database's clock to sweep blobs");
+		const sweepClock: SweepClock = { nowMs, graceMs, sentAt, readAt };
 		const rows = (await this.#exclusive(() =>
-			this.#readOne("blob.sweep", this.#q.sweepCandidates, { before: beforeMs }),
-		)) as BlobSizeRow[];
-		const sizes = new Map(
-			rows.filter(row => !referenced.has(row.sha256)).map(row => [row.sha256, rowNumber(row.byte_len)]),
-		);
+			this.#readOne("blob.sweep", this.#q.sweepCandidates, { before: nowMs - graceMs }),
+		)) as BlobCandidateRow[];
+		const candidates = rows.filter(row => !referenced.has(row.sha256));
+		const sizes = new Map(candidates.map(row => [row.sha256, rowNumber(row.byte_len)]));
 		const sweep: SessionBlobSweep = { candidates: sizes.size, deleted: 0, bytes: 0 };
 		if (!apply) {
 			for (const size of sizes.values()) sweep.bytes += size;
 			return sweep;
 		}
-		for (const batch of batches([...sizes.keys()], BLOB_READ_BATCH)) {
-			let deleted: string[] = [];
-			await this.#fencedTransaction("blob.sweep", [], async transaction => {
-				// The candidates' rows and their parts' rows, in one pass, before any reference goes.
-				const locked = await this.#lockBlobRows(
-					transaction,
-					[],
-					[...batch, ...(await this.#partsOf(transaction, batch))],
-				);
-				deleted = await this.#deleteOrphans(
-					transaction,
-					batch.filter(hash => locked.has(hash)),
-				);
-			});
-			for (const hash of deleted) {
-				const size = sizes.get(hash);
-				if (size === undefined) continue;
-				sweep.deleted++;
-				sweep.bytes += size;
+		// Each row as the sweep chose it (see ChosenRow): the candidates', then the parts' they list.
+		const chosen = new Map(candidates.map(row => [row.sha256, chosenRow(row)]));
+		const listed = await this.#listedParts([...sizes.keys()]);
+		await this.#readGenerations(listed, chosen);
+		const census = { sweep: randomBytes(8).toString("hex"), chosen };
+		// The one count each row lands in: a claim outranks a clock disagreement, which outranks a record for later;
+		// a row this sweep deleted is in none of them, and a candidate is gone only where no pass judged it otherwise.
+		const rank = { claimed: 3, unaged: 2, marked: 1, gone: 0 } as const;
+		const kept = new Map<string, keyof typeof rank>();
+		const keep = (hashes: readonly string[], count: keyof typeof rank) => {
+			for (const hash of hashes) {
+				const before = kept.get(hash);
+				if (before === undefined || rank[before] < rank[count]) kept.set(hash, count);
 			}
+		};
+		const deleted = new Set<string>();
+		let pending = [...sizes.keys()];
+		for (let pass = 0; pending.length > 0 && pass <= SWEEP_FOLLOW_UPS; pass++) {
+			const deferred = new Set<string>();
+			for (const batch of batches(pending, BLOB_READ_BATCH)) {
+				const swept = await this.#sweepPass(batch, referenced, sweepClock, pass === SWEEP_FOLLOW_UPS, census);
+				keep(swept.claimed, "claimed");
+				keep(swept.unaged, "unaged");
+				keep(swept.marked, "marked");
+				keep(swept.gone, "gone");
+				for (const hash of swept.deferred) deferred.add(hash);
+				for (const hash of swept.deleted) deleted.add(hash);
+			}
+			pending = [...deferred];
+		}
+		for (const hash of deleted) {
+			kept.delete(hash);
+			const size = sizes.get(hash);
+			if (size === undefined) continue;
+			sweep.deleted++;
+			sweep.bytes += size;
+		}
+		const tally = { claimed: 0, unaged: 0, marked: 0, gone: 0 };
+		for (const count of kept.values()) tally[count]++;
+		if (tally.marked > 0) {
+			sweep.marked = tally.marked;
+			logger.info("Recorded session blobs no session names, for a sweep once the write grace has passed to delete", {
+				rows: tally.marked,
+				graceMs,
+			});
+		}
+		if (tally.claimed > 0) {
+			sweep.claimed = tally.claimed;
+			logger.info("Kept session blobs a write claimed after the sweep chose them", { rows: tally.claimed });
+		}
+		if (tally.unaged > 0) {
+			sweep.unaged = tally.unaged;
+			logger.warn("Kept session blobs whose age the clocks this sweep read disagree on", { rows: tally.unaged });
+		}
+		if (tally.gone > 0) {
+			sweep.gone = tally.gone;
+			logger.info("Session blobs this sweep chose were deleted before it locked them", { blobs: tally.gone });
 		}
 		return sweep;
+	}
+
+	/** The parts the part lists of `parents` name, read without a lock, 100 lists a read. */
+	async #listedParts(parents: readonly string[]): Promise<string[]> {
+		const parts: string[] = [];
+		for (const group of batches(
+			parents.map(hash => `${BLOB_PARTS_PATH}${hash}`),
+			BLOB_READ_BATCH,
+		)) {
+			const query = this.#q.refsOf(group.length);
+			const rows = (await this.#exclusive(() =>
+				this.#readOne("blob.sweep", query, listValues("p", group)),
+			)) as RefRow[];
+			parts.push(...rows.map(row => row.sha256));
+		}
+		return parts;
+	}
+
+	/** Into `chosen`, each of `hashes` it lacks whose row the table has, as {@link ChosenRow}, read without a lock. */
+	async #readGenerations(hashes: readonly string[], chosen: Map<string, ChosenRow>): Promise<void> {
+		for (const batch of batches(
+			[...new Set(hashes)].filter(hash => !chosen.has(hash)),
+			BLOB_READ_BATCH,
+		)) {
+			const query = this.#q.blobGens(batch.length);
+			const rows = (await this.#exclusive(() =>
+				this.#readOne("blob.sweep", query, listValues("h", batch)),
+			)) as BlobGenRow[];
+			for (const row of rows) chosen.set(row.sha256, chosenRow(row));
+		}
+	}
+
+	/**
+	 * One pass of {@link sweepBlobs} over `batch`, in a transaction of its
+	 * own: the candidates' rows and their parts' rows, locked in one pass in
+	 * `sha256` order with no read before, then the rows of those it holds that
+	 * are past the grace at both of `clock`'s readings, that are still as the
+	 * sweep chose them (`census.chosen`: claim generation, stamp and version),
+	 * and that `referenced` lacks are judged (see {@link #agesUnderLock} and
+	 * {@link #deleteOrphans}): deleted where their census is ripe (see
+	 * {@link judgeCensus}), else recorded for a later sweep. Answers each row
+	 * it judged in one list (see {@link SweptRows}); the parents it left whole
+	 * for another pass are none on the `last` pass.
+	 */
+	async #sweepPass(
+		batch: readonly string[],
+		referenced: ReadonlySet<string>,
+		clock: SweepClock,
+		last: boolean,
+		census: { sweep: string; chosen: Map<string, ChosenRow> },
+	): Promise<SweptRows> {
+		// The candidates' parts, read before the transaction, so that inside it the blob rows are locked before its
+		// first read without a lock (see #agesUnderLock), all in one pass. Only a parent's own insert writes its part
+		// list; a part of a list written since the sweep chose is read as chosen now.
+		const parts = await this.#listedParts(batch);
+		await this.#readGenerations(parts, census.chosen);
+		let swept: SweptRows = { deleted: [], deferred: [], marked: [], claimed: [], unaged: [], gone: [] };
+		// The rows this pass's census rewrote, as it left them, taken as chosen once the pass commits.
+		let rewritten = new Map<string, ChosenRow>();
+		await this.#withBlobRows("blob.sweep", [...batch, ...parts], async (transaction, live) => {
+			rewritten = new Map();
+			// No reference goes before every row is locked, and only rows this pass holds are judged.
+			const held = await this.#lockBlobRows(transaction, [], live, false);
+			const ages = await this.#agesUnderLock(transaction, [...held], clock);
+			const machine = readCensusClock();
+			// A row no longer as the sweep chose it was claimed, or deleted and landed again, since (a row the sweep
+			// read nothing of was landed since). So was a row stamped at or after the sweep's first reading of the
+			// database's clock: the sweep reads its parts' rows after its candidates', so a write between the two
+			// leaves a part as chosen, and only its stamp tells. One that only another sweep's census changed since
+			// (its generation the same, its stamp the same or 1 ms less, as that census left it) was claimed by no
+			// write: it stays recorded for a later sweep, and this pass does not judge it.
+			const recordedElsewhere = new Set<string>();
+			const claimed = new Set(
+				[...held].filter(hash => {
+					const was = census.chosen.get(hash);
+					const now = ages.rows.get(hash);
+					if (!was || !now || was.generation !== now.generation) return true;
+					if (now.createdMs >= clock.nowMs) return true;
+					if (was.stamp === now.createdMs && was.version === now.version) return false;
+					if (
+						(now.createdMs === was.stamp || now.createdMs === was.stamp - 1) &&
+						parseCensus(now.census).some(entry => entry.c === now.createdMs && entry.s !== census.sweep)
+					) {
+						recordedElsewhere.add(hash);
+						return false;
+					}
+					return true;
+				}),
+			);
+			// A candidate as chosen that is not old by the reading under the lock: the two readings disagree on it.
+			const unaged = new Set(
+				[...ages.unaged, ...batch.filter(hash => held.has(hash) && !ages.old.has(hash))].filter(
+					hash => !claimed.has(hash) && !recordedElsewhere.has(hash),
+				),
+			);
+			// gc's census of the transcripts, applied to the rows this pass holds: a hash a transcript names stays,
+			// whichever depth of the collection reaches it.
+			const eligible = new Set(
+				[...ages.old].filter(hash => !referenced.has(hash) && !claimed.has(hash) && !recordedElsewhere.has(hash)),
+			);
+			const ripe = new Set<string>();
+			const retake = new Set<string>();
+			const moved = new Set<string>();
+			let disagreed = 0;
+			for (const hash of eligible) {
+				const row = ages.rows.get(hash);
+				if (!row) continue;
+				if (clock.graceMs <= 0) {
+					ripe.add(hash);
+					continue;
+				}
+				const verdict = judgeCensus(parseCensus(row.census), row, machine, census.sweep, clock.graceMs);
+				if (verdict === "ripe") ripe.add(hash);
+				if (verdict === "back" || verdict === "moved") retake.add(hash);
+				if (verdict === "back" || verdict === "split") {
+					unaged.add(hash);
+					disagreed++;
+				}
+				if (verdict === "moved") moved.add(hash);
+			}
+			if (disagreed > 0) {
+				logger.warn("The clocks a blob sweep read disagree on the time since an earlier sweep found rows unused", {
+					rows: disagreed,
+				});
+			}
+			const judged = await this.#deleteOrphans(
+				transaction,
+				batch.filter(hash => eligible.has(hash)),
+				held,
+				eligible,
+				ripe,
+				last,
+				census.chosen,
+			);
+			// The census of each row left for a later sweep, where this machine has none of its own, or must take it
+			// again: an earlier census of this machine that is not ripe yet stands, so the time since it keeps counting.
+			// A census stands beside the ones taken since the row's last write (their `c` its stamp), and the first
+			// since a write takes 1 ms off the stamp, so a write that stamps it again, with the time it had, is seen.
+			for (const hash of new Set(judged.marked)) {
+				const row = ages.rows.get(hash);
+				if (!row || clock.graceMs <= 0) continue;
+				const entries = parseCensus(row.census);
+				const sinceWrite = entries.filter(entry => entry.c === row.createdMs);
+				if (sinceWrite.some(entry => entry.m === machine.machine) && !retake.has(hash)) continue;
+				const stamp = sinceWrite.length > 0 ? row.createdMs : row.createdMs - 1;
+				const entry = {
+					m: machine.machine,
+					s: census.sweep,
+					d: row.nowMs,
+					w: machine.wallMs,
+					u: machine.bootMs,
+					c: stamp,
+				};
+				const [answer] = (await run(transaction, this.#q.markBlob, {
+					sha256: hash,
+					census: withCensusEntry(sinceWrite, entry),
+					stamp,
+				})) as Array<{ row_version?: string | null }>;
+				rewritten.set(hash, { generation: row.generation, stamp, version: answer?.row_version ?? undefined });
+			}
+			// Each row in one list: what went, what was claimed (a moved census, or a candidate a reference names
+			// under the lock, included), what the clocks disagree on, and what stays recorded for a later sweep (by
+			// this sweep, or by another since this one chose it).
+			for (const hash of [...moved, ...judged.inUse]) claimed.add(hash);
+			for (const hash of claimed) unaged.delete(hash);
+			swept = {
+				deleted: judged.deleted,
+				deferred: judged.deferred,
+				claimed: [...claimed],
+				unaged: [...unaged],
+				marked: [...judged.marked, ...recordedElsewhere].filter(hash => !claimed.has(hash) && !unaged.has(hash)),
+				gone: batch.filter(hash => !held.has(hash)),
+			};
+		});
+		for (const [hash, row] of rewritten) census.chosen.set(hash, row);
+		return swept;
 	}
 
 	/**
@@ -9536,6 +10641,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf(paths);
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
+		let taken: string[] = [];
 		await this.#fencedTransaction("remove", fences, async transaction => {
 			// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
 			// all their locks are then held before the first parts look (see #deleteParts).
@@ -9587,12 +10693,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
 			// The spend rows of the paths whose session rows this delete took, by their keys.
 			if (this.#spend) await this.#deleteSpendRows(transaction, [...owned, ...lockedUnder]);
-			// Then the blobs the deleted sessions left with no reference: their rows are locked before their
-			// references go. The references read are those of the paths whose rows this delete took, and no other
-			// path's. They are kept and recorded, never deleted here: this transaction can read the index, not the
-			// transcripts a hash may still be named in (see #keepOrphans).
-			await this.#keepOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
+			// Then the references of the paths whose rows this delete took, and no other path's, the rows of the
+			// blobs they name locked exclusive first (see #takeRefs). Those blobs are kept, never deleted here: this
+			// transaction can read the index, not the transcripts a hash may still be named in (see #keepOrphans).
+			taken = await this.#takeRefs(transaction, [...owned, ...lockedUnder]);
 		});
+		await this.#keepAfter("remove", taken);
 	}
 
 	/**
@@ -9763,6 +10869,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		fences: readonly LeaseFence[],
 	): Promise<void> {
 		const there = await this.#sessionRowsThere("move", [src, dst]);
+		let replaced: string[] = [];
 		await this.#fencedTransaction("move", fences, async transaction => {
 			this.#wrote(src);
 			this.#wrote(dst);
@@ -9809,15 +10916,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// transaction's first read, and every write that adds a path's references takes its row first (the
 			// open-time write-back aside, which adds what the transcript names already), so the read misses none.
 			const moving = (await this.#refsOf(transaction, [src])).map(row => row.sha256);
-			const replaced = await this.#takeRefs(transaction, [dst], moving);
+			replaced = await this.#takeRefs(transaction, [dst], moving);
 			for (const sha256 of moving) {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
 			}
-			// A rename over a destination takes that session's references, and the blobs they named are kept and
-			// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
-			await this.#keepOrphans(transaction, replaced);
 		});
+		// A rename over a destination takes that session's references, and the blobs they named are kept and
+		// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
+		await this.#keepAfter("move", replaced);
 	}
 
 	/**
@@ -9947,8 +11054,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * MySQL and MariaDB: drop the references of `batch`'s blobs from the
 	 * paths `byHash` lists for each, paths that had no session row when the
 	 * sweep read them. The blobs' rows are locked exclusive first, with no
-	 * read before the locks (see {@link #lockBlobRows}); only then are the
-	 * paths' session rows (by `look`) and references read, without a lock.
+	 * read before the locks (see {@link #lockBlobRows}; a row that went since
+	 * runs the transaction again without it, see {@link #withBlobRows}: a
+	 * blob loses its row only once no reference names it, so it has none to
+	 * drop); only then are the paths' session rows (by `look`) and references
+	 * read, without a lock.
 	 * Those reads are the transaction's first consistent read, so its
 	 * REPEATABLE READ snapshot is taken after the locks. Every write that
 	 * adds, moves or deletes a reference to one of these blobs takes the
@@ -10023,9 +11133,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * SQLite runs one write at a time, and only reads which rows there are.
 	 * Without `look`, every key is locked with no read before, for a caller
 	 * whose first consistent read must come after the locks (see
-	 * {@link #dropDanglingRefs}); its keys are rows a reference named when it
-	 * read them, and a key whose row went since locks only the gap where the
-	 * row was, keeping out an insert of a blob there until this commits.
+	 * {@link #dropDanglingRefs}, {@link sweepBlobs} and {@link #keepAfter});
+	 * its keys are rows that were there when it read them, but a sweep may
+	 * have taken one since. On MySQL and MariaDB at REPEATABLE READ the lock
+	 * of a key whose row went finds no row and, once purge has removed the
+	 * entry the sweep marked deleted, locks the gap where the row was, from
+	 * the row before it to the row after it: an insert of any blob whose hash
+	 * sorts into that gap, one no transaction here names, would wait for this
+	 * transaction to end (a sweep between a delete and its record made an
+	 * unrelated blob insert run out its lock wait in the record). So on MySQL
+	 * and MariaDB the lock that finds no row throws {@link BlobRowGone} before
+	 * any other statement: the transaction rolls back, which ends that gap
+	 * lock one round trip after it was taken, and the caller runs it again
+	 * without the key ({@link #withBlobRows}). It throws at READ COMMITTED
+	 * too, where the lock of a missing key takes no gap and the transaction
+	 * could go on without the key: the store does not read the session's
+	 * isolation level (the server's default or the client's setting decides
+	 * it), and the throw costs one more transaction, only in the race above.
+	 * PostgreSQL locks nothing for a missing row, and such a key is left out.
 	 */
 	async #lockBlobRows(
 		transaction: SqlSessionStorageTransaction,
@@ -10055,6 +11180,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					listValues("h", group),
 				)) as HashRow[];
 				for (const row of rows) locked.add(row.sha256);
+				// One key per statement here: a key this did not lock has no row, and at REPEATABLE READ its gap is
+				// locked; at READ COMMITTED too the transaction runs again without it (see above).
+				const gone = look || this.#adapter !== "mysql" ? [] : group.filter(hash => !locked.has(hash));
+				if (gone.length > 0) throw new BlobRowGone(gone);
 				group = [];
 			};
 			for (const hash of batch) {
@@ -10069,30 +11198,167 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Delete each blob row of `locked` (rows {@link #lockBlobRows} locked in
-	 * this transaction, with their parts) that no reference names any more,
-	 * with the parts of a parted one; answers the hashes deleted. Every write
-	 * that adds a reference to one of them has committed before the lock was
-	 * granted, or locks it after this commits, so the read of the references
-	 * sees each one that committed (PostgreSQL reads at each statement's
-	 * start; MySQL reads the references with a shared lock, so it sees the
-	 * latest); a write that locks after this commits finds the row gone and
-	 * lands it again. The parts' rows were locked in the same pass as their
-	 * parents, so taking their references locks nothing new. MySQL reads one
-	 * hash per statement, its first entry in the `sha256` index: a read of
-	 * several hashes, or of all of one hash's entries, locks next-key ranges
-	 * (or, on a small table, scans the primary key) into other blobs'
-	 * entries, which other transactions change under their own blob locks.
-	 * This one's row lock alone keeps every reference to it from changing.
+	 * Run `work` in a write transaction of its own, as `operation` and under
+	 * no session's fence, over `keys`: blob rows it locks with no read before
+	 * (see {@link #lockBlobRows}). When a key's row has gone, which on MySQL
+	 * and MariaDB ends the transaction at its lock ({@link BlobRowGone}),
+	 * `work` runs again in a new one with the keys whose rows are left, and so
+	 * at most once more per key.
 	 */
-	async #deleteOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
-		if (locked.length === 0) return [];
-		const orphans = await this.#unreferenced(transaction, locked);
-		if (orphans.length === 0) return [];
-		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
-		const parts = await this.#takeRefs(transaction, partPaths);
+	async #withBlobRows(
+		operation: PgOperation,
+		keys: readonly string[],
+		work: (transaction: SqlSessionStorageTransaction, live: readonly string[]) => Promise<void>,
+	): Promise<void> {
+		const gone = new Set<string>();
+		for (;;) {
+			const live = keys.filter(hash => !gone.has(hash));
+			try {
+				await this.#fencedTransaction(operation, [], transaction => work(transaction, live));
+				return;
+			} catch (err) {
+				if (!(err instanceof BlobRowGone) || err.hashes.every(hash => gone.has(hash))) throw err;
+				for (const hash of err.hashes) gone.add(hash);
+			}
+		}
+	}
+
+	/**
+	 * Delete each blob row of `locked` (rows {@link #lockBlobRows} locked
+	 * exclusive in this transaction, with their parts) that no reference names
+	 * any more and whose census is `ripe`, with the parts of a parted one;
+	 * answers the hashes deleted, the parents left whole for the sweep's next
+	 * pass, and the unused rows left for a later sweep. Only the sweep
+	 * deletes, and it locks those rows before its first read without a lock,
+	 * so {@link #unreferenced} sees every reference committed before the
+	 * locks; a write that locks after this commits finds the row gone and
+	 * lands it again.
+	 *
+	 * `held` is every row that lock pass took, the parts the sweep read for
+	 * its candidates with them, and `eligible` the ones of those that may go:
+	 * older than the cutoff by the row's own `created_ms`, read after the
+	 * locks (see {@link #agesUnderLock}), unclaimed since the sweep chose
+	 * them, and named by no transcript gc read. A row is judged, and deleted,
+	 * only when it is eligible, at every depth: a row a store landed again
+	 * inside the write grace is new whatever directory that store writes
+	 * from, and a part a transcript names stays when its parent goes, as the
+	 * blob it is. `ripe` are the eligible rows an earlier sweep found unused
+	 * at least the grace before by every clock (see {@link sweepBlobs}). An
+	 * unused row that is not ripe stays, and is answered for its census to be
+	 * taken, with the eligible parts it lists that the pass holds, so a later
+	 * sweep finds the parent and its parts ripe together.
+	 *
+	 * A part a parent's list names that the pass does not hold is one of two.
+	 * - The table has no row for it: the parent lost that part. The parent
+	 *   goes with the parts it has left and its whole part list; for the lost
+	 *   part only its reference goes, by its key, and no row (a store that
+	 *   lands that hash meanwhile, for itself or another parent, keeps it with
+	 *   a reference of its own). Left whole, such a parent stayed on every
+	 *   sweep with the parts it had left.
+	 * - The table has its row: the part came after this pass took its rows
+	 *   (its row had gone at an earlier attempt's lock and a store landed it
+	 *   again, see {@link #withBlobRows}, or the list is one a store wrote
+	 *   after the sweep read it). To judge that part the sweep would have to
+	 *   lock it now, after the parent, and a part can sort below its parent: a
+	 *   write that holds the part and waits for the parent is then a deadlock
+	 *   (MySQL and MariaDB answer 1213 and roll one of the two back, the write
+	 *   as readily as the sweep). So the sweep asks for no lock after the pass
+	 *   that took its rows, and nothing it holds is released early. The parent
+	 *   keeps its row and its part references for the sweep's next pass, which
+	 *   reads that list before it locks and so takes the whole set in one pass
+	 *   in `sha256` order (see {@link sweepBlobs}). On the sweep's `last`
+	 *   pass it is not left again: the parent goes, as one that lost the part
+	 *   does, and the part keeps its row.
+	 *
+	 * A part reference goes by its key with no lock on the part. Only a holder
+	 * of the parent's row writes or deletes the parent's part list, and
+	 * deleting a reference can only make a collector whose read precedes this
+	 * commit keep a part it could have taken, never take one still named.
+	 *
+	 * On PostgreSQL each row goes only at the version the sweep chose it at
+	 * (`chosen`, see {@link DialectQueries.deleteBlobVersions}). The sweep
+	 * judged only rows still at that version, under locks it still holds, so
+	 * a row the delete does not find so fails the pass, which rolls back
+	 * whole: no parent goes without its parts or keeps a part list it lost.
+	 *
+	 * The rows of `locked` a reference names under the lock are answered
+	 * (`inUse`); the parts judged below them are not.
+	 */
+	async #deleteOrphans(
+		transaction: SqlSessionStorageTransaction,
+		locked: readonly string[],
+		held: ReadonlySet<string>,
+		eligible: ReadonlySet<string>,
+		ripe: ReadonlySet<string>,
+		last: boolean,
+		chosen: ReadonlyMap<string, ChosenRow>,
+	): Promise<OrphanRows> {
+		const swept: OrphanRows = { deleted: [], deferred: [], marked: [], inUse: [] };
+		if (locked.length === 0) return swept;
+		const unreferenced = await this.#unreferenced(transaction, locked);
+		const unused = new Set(unreferenced);
+		swept.inUse.push(...locked.filter(hash => !unused.has(hash)));
+		if (unreferenced.length === 0) return swept;
+		const parentOf = (row: RefRow): string => row.path.slice(BLOB_PARTS_PATH.length);
+		const allLists = await this.#refsOf(
+			transaction,
+			unreferenced.map(hash => `${BLOB_PARTS_PATH}${hash}`),
+		);
+		// An unused row whose census is not ripe stays for a later sweep, with the eligible parts it lists.
+		const unripe = new Set(unreferenced.filter(hash => !ripe.has(hash)));
+		swept.marked.push(...unripe);
+		for (const row of allLists) {
+			if (unripe.has(parentOf(row)) && held.has(row.sha256) && eligible.has(row.sha256))
+				swept.marked.push(row.sha256);
+		}
+		const lists = allLists.filter(row => !unripe.has(parentOf(row)));
+		// Of the listed parts this pass does not hold, the ones whose rows the table has came after its locks; the
+		// sweep's last pass defers none.
+		const unheld = [...new Set(lists.map(row => row.sha256).filter(hash => !held.has(hash)))];
+		const back = last ? new Set<string>() : await this.#blobRowsThere(transaction, unheld);
+		const deferred = new Set(lists.filter(row => back.has(row.sha256)).map(parentOf));
+		swept.deferred.push(...deferred);
+		const orphans = unreferenced.filter(hash => !unripe.has(hash) && !deferred.has(hash));
+		if (deferred.size > 0) {
+			logger.info("Left session blobs to the sweep's next pass: a part of each came after this pass locked", {
+				blobs: deferred.size,
+			});
+		}
+		if (orphans.length === 0) return swept;
+		const parts = new Set<string>();
+		let unlocked = 0;
+		for (const row of lists) {
+			if (deferred.has(parentOf(row))) continue;
+			// The parent's row is held, and only a holder of it writes or deletes its part list, so this takes the
+			// reference by its key with no lock on the part (a part this pass does not hold keeps its row).
+			await run(transaction, this.#q.deleteRef, { path: row.path, sha256: row.sha256 });
+			if (held.has(row.sha256)) parts.add(row.sha256);
+			else unlocked++;
+		}
+		if (unlocked > 0) {
+			logger.warn("Deleting session blobs with the parts this sweep holds: the others are lost or came back", {
+				parts: unlocked,
+			});
+		}
+		const versioned = this.#q.deleteBlobVersions;
 		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
-			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
+			if (!versioned) {
+				await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
+				continue;
+			}
+			const versions = listValues(
+				"v",
+				batch.map(hash => chosen.get(hash)?.version ?? ""),
+			);
+			const went = (await run(transaction, versioned(batch.length), {
+				...listValues("h", batch),
+				...versions,
+			})) as HashRow[];
+			if (went.length !== batch.length) {
+				throw new StoreError(
+					`SqlSessionStorage: ${batch.length - went.length} of the blob rows a sweep chose were not at the version it chose them at, under its lock; the sweep deleted nothing in that pass`,
+				);
+			}
 		}
 		if (this.#kept) {
 			// The records of the rows this collected: a kept hash whose row goes keeps no record of it.
@@ -10102,21 +11368,143 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		this.blobs.forget(orphans);
 		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
-		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+		swept.deleted.push(...orphans);
+		// The parts of what went, judged as the parents were: a part a transcript names, or one younger than the
+		// cutoff, is not eligible and stays as the blob it is; one whose census is not ripe stays for a later sweep.
+		const below = await this.#deleteOrphans(
+			transaction,
+			[...parts].filter(hash => eligible.has(hash)),
+			held,
+			eligible,
+			ripe,
+			last,
+			chosen,
+		);
+		swept.deleted.push(...below.deleted);
+		swept.deferred.push(...below.deferred);
+		swept.marked.push(...below.marked);
+		return swept;
 	}
 
 	/**
-	 * Of `locked` (blob rows {@link #lockBlobRows} locked in this
-	 * transaction), the hashes no reference row names. Every write that adds
-	 * a reference to one of them has committed before the lock was granted,
-	 * or locks it after this commits, so this read sees each one that
-	 * committed (PostgreSQL reads at each statement's start; MySQL reads the
-	 * references with a shared lock, so it sees the latest). MySQL reads one
-	 * hash per statement, its first entry in the `sha256` index: a read of
-	 * several hashes, or of all of one hash's entries, locks next-key ranges
-	 * (or, on a small table, scans the primary key) into other blobs' entries,
-	 * which other transactions change under their own blob locks. This one's
-	 * row lock alone keeps every reference to it from changing.
+	 * Of `hashes`, the ones the blob table holds a row for, read without a
+	 * lock. The sweep asks this of the parts a parent lists that its lock
+	 * pass did not take, to tell a part that came after those locks from one
+	 * the parent has lost (see {@link #deleteOrphans}).
+	 */
+	async #blobRowsThere(transaction: SqlSessionStorageTransaction, hashes: readonly string[]): Promise<Set<string>> {
+		const there = new Set<string>();
+		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
+			const rows = (await run(
+				transaction,
+				this.#q.selectBlobSizes(batch.length),
+				listValues("h", batch),
+			)) as HashRow[];
+			for (const row of rows) there.add(row.sha256);
+		}
+		return there;
+	}
+
+	/**
+	 * The ages of `locked` (blob rows {@link #lockBlobRows} locked exclusive
+	 * in this transaction), read without a lock with the database's clock in
+	 * the same statement. The sweep chose its candidates from a read of its
+	 * own, before the transaction; between that read and these locks a write
+	 * can claim a row (see {@link insertBlob}), and another collector can
+	 * delete a hash's row and a store of any directory land the same hash
+	 * again, with a `created_ms` and a claim generation of its own. The sweep
+	 * compares what this reads of each row with what it chose (see
+	 * {@link sweepBlobs}), and reads each locked row's age here: a row is
+	 * `old` only when both `clock`'s reading, the one the candidates were
+	 * chosen by, and this statement's put its stamp more than the grace back.
+	 * When the two readings differ by more than the time this process
+	 * measured between them, give or take {@link SWEEP_CLOCK_SLACK_MS}, they
+	 * are not one clock read twice, and the rows they disagree on, old by one
+	 * and new by the other, are `unaged`: the sweep cannot establish their age
+	 * and keeps them.
+	 *
+	 * `rows` holds what the same statement read of each row: its stamp, its
+	 * claim generation, its census and on PostgreSQL its version, and the
+	 * database's clock beside them, for the sweep to compare with the row as
+	 * it chose it and to judge the row's census by (see {@link sweepBlobs}).
+	 *
+	 * It is the transaction's first read without a lock, which on MySQL and
+	 * MariaDB at REPEATABLE READ fixes the snapshot after the locks (see
+	 * {@link #unreferenced}); PostgreSQL's READ COMMITTED gives the statement
+	 * every commit before it.
+	 */
+	async #agesUnderLock(
+		transaction: SqlSessionStorageTransaction,
+		locked: readonly string[],
+		clock: SweepClock,
+	): Promise<{
+		old: Set<string>;
+		unaged: Set<string>;
+		rows: Map<string, LockedBlobRow>;
+	}> {
+		const ages = {
+			old: new Set<string>(),
+			unaged: new Set<string>(),
+			rows: new Map<string, LockedBlobRow>(),
+		};
+		for (const batch of batches(locked, BLOB_READ_BATCH)) {
+			const sentAt = performance.now();
+			const rows = (await run(transaction, this.#q.blobAges(batch.length), listValues("h", batch))) as BlobAgeRow[];
+			const readAt = performance.now();
+			if (rows.length === 0) continue;
+			const nowMs = rowNumber(rows[0]?.now_ms ?? Number.NaN);
+			// The second reading is one clock with the first when it is as far past it as this process's time says.
+			const oneClock =
+				Number.isFinite(nowMs) &&
+				nowMs >= clock.nowMs + (sentAt - clock.readAt) - SWEEP_CLOCK_SLACK_MS &&
+				nowMs <= clock.nowMs + (readAt - clock.sentAt) + SWEEP_CLOCK_SLACK_MS;
+			if (!oneClock) {
+				logger.warn("The database's clock read differently beside the blob rows than when the sweep started", {
+					startMs: clock.nowMs,
+					underLockMs: nowMs,
+					elapsedMs: Math.round(readAt - clock.sentAt),
+				});
+			}
+			for (const row of rows) {
+				const createdMs = rowNumber(row.created_ms);
+				const byStart = createdMs < clock.nowMs - clock.graceMs;
+				// A reading that is not a number puts no row past the grace.
+				const byLock = Number.isFinite(nowMs) && createdMs < nowMs - clock.graceMs;
+				if (byStart && byLock) ages.old.add(row.sha256);
+				if (!oneClock && byStart !== byLock) ages.unaged.add(row.sha256);
+				ages.rows.set(row.sha256, {
+					createdMs,
+					generation: claimGeneration(row.claim_gen),
+					version: row.row_version ?? undefined,
+					census: row.census,
+					nowMs,
+				});
+			}
+		}
+		return ages;
+	}
+
+	/**
+	 * Of `locked` (blob rows {@link #lockBlobRows} locked exclusive in this
+	 * transaction), the hashes no reference row names, read without a lock.
+	 * A blob's row orders this read against every write that changes its
+	 * references: a write that adds one holds the row shared (or inserted
+	 * it) until it commits, and a write that moves or deletes one holds the
+	 * row too, so once this transaction holds the row, each such write has
+	 * committed or waits for this one to end. Each caller locks the rows
+	 * before its first read without a lock (the sweep, see
+	 * {@link sweepBlobs}; a delete's record, see {@link #keepAfter}): on MySQL
+	 * and MariaDB at REPEATABLE READ that read fixes the snapshot after the
+	 * locks, so it holds every reference those writes left, and PostgreSQL's
+	 * level for the store's writes, READ COMMITTED, gives each statement every
+	 * commit before it.
+	 *
+	 * A locking read of the `sha256` index, as the delete's check was (`…
+	 * WHERE sha256 = ? LIMIT 1 LOCK IN SHARE MODE`, inside its transaction),
+	 * took at REPEATABLE READ on MySQL 8.4 and MariaDB 11.8 a next-key lock
+	 * whose gap ran past the blob's own entries: inserts of references to the
+	 * blob at a path before its first, and to the blobs whose hashes sort next
+	 * to it, waited for the delete's COMMIT.
 	 *
 	 * The answer is about the reference index alone, and the index is not
 	 * known to be complete: a transcript that names a hash in its bytes with
@@ -10126,30 +11514,58 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #unreferenced(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		const referenced = new Set<string>();
-		const one = this.#q.referencedOne;
-		if (one) {
-			for (const hash of [...locked].sort()) {
-				if ((await run(transaction, one, { h: hash })).length > 0) referenced.add(hash);
-			}
-		} else {
-			for (const batch of batches(locked, BLOB_READ_BATCH)) {
-				const rows = (await run(
-					transaction,
-					this.#q.referenced(batch.length),
-					listValues("h", batch),
-				)) as HashRow[];
-				for (const row of rows) referenced.add(row.sha256);
-			}
+		for (const batch of batches(locked, BLOB_READ_BATCH)) {
+			const rows = (await run(transaction, this.#q.referenced(batch.length), listValues("h", batch))) as HashRow[];
+			for (const row of rows) referenced.add(row.sha256);
 		}
 		return locked.filter(hash => !referenced.has(hash));
+	}
+
+	/**
+	 * After a delete or a replacing rename commits, keep and record
+	 * ({@link #keepOrphans}), in a transaction of its own, the blobs of
+	 * `taken` (the rows its transaction locked exclusive and took references
+	 * of) that no reference names now. It locks their rows exclusive with no
+	 * read before, so it waits for every write that holds one, and then its
+	 * first read without a lock sees each reference those writes left (see
+	 * {@link #unreferenced}). The delete's own transaction reads earlier (the
+	 * parts, ids and references of its rows), so on MySQL and MariaDB at
+	 * REPEATABLE READ its snapshot can hold a reference that a write deleted
+	 * before the delete took the blob's row; a locking read of that
+	 * reference, to see past the snapshot, made MariaDB 11.8 roll the delete
+	 * back and run it again (error 1020, under `innodb_snapshot_isolation`).
+	 * A row a sweep took between the two is skipped: on MySQL and MariaDB its
+	 * lock ends the transaction, which runs again without it (see
+	 * {@link #withBlobRows}), so the record holds no lock of the gap where the
+	 * row was. A process that ends
+	 * between the two leaves the rows kept and unrecorded: the record is a
+	 * candidate list, and the sweep finds a row no reference names by itself.
+	 */
+	async #keepAfter(operation: PgOperation, taken: readonly string[]): Promise<void> {
+		if (taken.length === 0) return;
+		try {
+			await this.#withBlobRows(operation, taken, async (transaction, live) => {
+				const locked = await this.#lockBlobRows(transaction, [], live, false);
+				await this.#keepOrphans(
+					transaction,
+					live.filter(hash => locked.has(hash)),
+				);
+			});
+		} catch (err) {
+			// The delete has committed and its blobs are kept: a record that fails costs a candidate, not the delete.
+			logger.warn("SqlSessionStorage could not record the blobs a delete kept; the delete stands", {
+				blobs: taken.length,
+				reason: toError(err).message,
+			});
+		}
 	}
 
 	/**
 	 * What a session delete does with the blobs it leaves with no reference
 	 * ({@link remove}, and the destination a rename overwrites, see
 	 * {@link #moveOnce}): keep every one of them, and record it in
-	 * `<table>_kept` in this same transaction, for a collection that runs
-	 * later and outside it.
+	 * `<table>_kept`, in a transaction right after the delete's (see
+	 * {@link #keepAfter}), for a collection that runs later and outside both.
 	 *
 	 * The decision a delete can make here is about the reference index alone
 	 * (see {@link #unreferenced}), and that index is not known to be
@@ -10219,11 +11635,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Record `kept` in `<table>_kept` inside the delete's transaction, behind
-	 * a savepoint, and answer whether the records went in. The record is a
-	 * candidate list for a later collection, never the guard: the blobs are
-	 * kept whatever happens here, and a row of bookkeeping that could fail an
-	 * unlink would be worse than no bookkeeping at all.
+	 * Record `kept` in `<table>_kept` inside {@link #keepAfter}'s transaction,
+	 * behind a savepoint, and answer whether the records went in. The record
+	 * is a candidate list for a later collection, never the guard: the blobs
+	 * are kept whatever happens here, and the delete has committed before
+	 * this starts, so no failure here undoes or fails a delete.
 	 *
 	 * What a failure does, in the shapes it comes in. Any of them pauses the
 	 * record for the next {@link KEPT_PAUSE_DELETES} keep attempts, so a fault
@@ -10235,28 +11651,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * never towards recording a row that is not there.
 	 * - A lock timeout or a conflict the store runs a write again for
 	 *   ({@link isLockTimeoutError}, {@link isRetryableConflict}) is thrown as
-	 *   it is. MySQL and MariaDB with `innodb_rollback_on_timeout` roll the
-	 *   whole transaction back on a timeout, so the delete's own statements
-	 *   may be gone with it: committing then would report a delete that did
-	 *   not happen. A retryable conflict the store runs again itself
-	 *   ({@link #retryConflicts}); a lock timeout it does not, so that delete
-	 *   fails and its CALLER must call again, which then runs without a
-	 *   record.
-	 * - Any other failure rolls back to the savepoint, which leaves the
-	 *   delete's own statements as they were (PostgreSQL would otherwise
-	 *   refuse every later statement of the transaction), and the delete
-	 *   commits as it would have.
+	 *   it is: MySQL and MariaDB with `innodb_rollback_on_timeout` roll the
+	 *   whole transaction back on a timeout. A retryable conflict the store
+	 *   runs again itself ({@link #retryConflicts}); a lock timeout ends the
+	 *   record's transaction, and {@link #keepAfter} logs it.
+	 * - Any other failure rolls back to the savepoint (PostgreSQL would
+	 *   otherwise refuse every later statement of the transaction), and the
+	 *   transaction commits without the record.
 	 * - A rollback to the savepoint that itself fails leaves a transaction
 	 *   whose state cannot be reasoned about, so the original error is thrown
-	 *   with both failures logged: the delete fails loudly rather than
-	 *   committing something unknown, and the attempt after it, with the
-	 *   record off, is an ordinary delete.
+	 *   with both failures logged, and the record's transaction rolls back.
 	 *
-	 * So the guarantee is bounded, and {@link #openKeptTable} exists to keep
-	 * the common cases out of here: a table that is hostile or misconfigured
-	 * in ways no start-up check can see (a trigger that rolls back, a
-	 * deferred constraint that fails at COMMIT after the savepoint was
-	 * released) can still fail a delete.
+	 * {@link #openKeptTable} keeps the common cases out of here.
 	 */
 	async #recordKept(transaction: SqlSessionStorageTransaction, kept: readonly string[]): Promise<boolean> {
 		const table = `${this.#table}_kept`;
@@ -10283,7 +11689,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#keptPause = KEPT_PAUSE_DELETES;
 			const reason = toError(err).message;
 			if (isLockTimeoutError(err) || isRetryableConflict(err)) {
-				logger.warn("SqlSessionStorage stops recording the blobs a delete keeps; this delete did not happen", {
+				logger.warn("SqlSessionStorage stops recording the blobs a delete keeps; the delete stands", {
 					table,
 					blobs: kept.length,
 					reason,
@@ -10293,12 +11699,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_kept");
 			} catch (rollbackErr) {
-				logger.warn("SqlSessionStorage could not undo its record of the blobs a delete kept; the delete fails", {
-					table,
-					blobs: kept.length,
-					reason,
-					rollback: toError(rollbackErr).message,
-				});
+				logger.warn(
+					"SqlSessionStorage could not undo its record of the blobs a delete kept; the record rolls back",
+					{
+						table,
+						blobs: kept.length,
+						reason,
+						rollback: toError(rollbackErr).message,
+					},
+				);
 				throw err;
 			}
 			logger.warn("SqlSessionStorage could not record the blobs a delete kept; the blobs are kept all the same", {

@@ -20,7 +20,7 @@ import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-se
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { agedBlob, hashFor } from "./helpers/gc-blob-fixture";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, ripenBlobs, STILL } from "./session/sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./session/sql-statement-recorder";
 
 let root: string;
@@ -81,6 +81,9 @@ async function directSession(db: LeaseDb, file: string, text: string): Promise<v
 		Buffer.byteLength(text),
 	]);
 }
+
+/** gc's write grace: a blob-table row goes at a run this long after the run that found it unused. */
+const GC_GRACE_MS = 5 * 60_000;
 
 async function tableHashes(db: LeaseDb): Promise<string[]> {
 	return (await db.sql(`SELECT sha256 FROM ${db.table}_blobs`)).map(row => String(row.sha256)).sort();
@@ -169,6 +172,8 @@ describe("omp gc --blobs with the references marked complete", () => {
 				await tableBlob(db, "orphan");
 				const orphan = await localBlob("orphan");
 
+				// As a run of gc found every row unused long enough ago, so that this run deletes the unused ones.
+				await ripenBlobs(db, GC_GRACE_MS);
 				sent.length = 0;
 				const readChunks = spyOn(store, "readChunks");
 				const readText = spyOn(store, "readText");
@@ -207,6 +212,7 @@ describe("omp gc --blobs with the references marked complete", () => {
 			await tableBlob(db, "orphan");
 			const orphan = await localBlob("orphan");
 
+			await ripenBlobs(db, GC_GRACE_MS);
 			const readChunks = spyOn(store, "readChunks");
 			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
@@ -223,6 +229,63 @@ describe("omp gc --blobs with the references marked complete", () => {
 			}).toEqual({ diskOnly: true, loose: false, orphan: false });
 			expect(await tableHashes(db)).toEqual([]);
 		});
+
+		// Before the backfill, a stored transcript's text is the only record of the blobs it names, and gc's census
+		// reads the references from each line as JSON: JSON may spell any character of a string as a `\u` escape, so a
+		// census of the raw text alone missed a reference spelled `\u0062lob:sha256:…`, and the sweep deleted a blob a
+		// valid transcript names. A line that is not JSON keeps every blob its text names, spelled or escaped, and is
+		// reported (`unparsed`), not counted as naming nothing. Controls: a plain spelling is kept, and a blob nothing
+		// names goes, from the table and from this disk.
+		test.skipIf(!url)(
+			`an unmarked sweep keeps a blob a transcript names through a JSON escape, and reports a line that is not JSON, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await gcStore(db, []);
+				const labels = ["escaped", "plain", "broken", "orphan"] as const;
+				const local: Record<string, string> = {};
+				for (const label of labels) {
+					await tableBlob(db, label);
+					local[label] = await localBlob(label);
+				}
+				const escape = (text: string) => text.replace("blob:sha256:", "\\u0062lob:sha256:");
+				const escaped = escape(transcript("escaped", `blob:sha256:${hashFor("escaped")}`));
+				const plain = transcript("plain", `blob:sha256:${hashFor("plain")}`);
+				const header = transcript("broken", "").split("\n")[0];
+				const broken = `${header}\n${escape(`{"type":"message","id":"m1","data":"blob:sha256:${hashFor("broken")}"`)}\n`;
+				const files = {
+					escaped: sessionFile("escaped"),
+					plain: sessionFile("plain"),
+					broken: sessionFile("broken"),
+				};
+				await directSession(db, files.escaped, escaped);
+				await directSession(db, files.plain, plain);
+				await directSession(db, files.broken, broken);
+				// The premise: the escaped line is JSON whose string names the blob, its text does not spell the name,
+				// and no reference row records any of the three.
+				expect(escaped).not.toContain(`blob:sha256:${hashFor("escaped")}`);
+				expect(JSON.parse(escaped.split("\n")[1] ?? "").message.content).toBe(`blob:sha256:${hashFor("escaped")}`);
+				expect(await db.sql(`SELECT sha256 FROM ${db.table}_refs`)).toEqual([]);
+
+				await ripenBlobs(db, GC_GRACE_MS);
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.fromReferences).toBeUndefined();
+				expect(result.blobs?.errors).toEqual([]);
+				expect(result.blobs?.unparsed).toEqual([
+					`${files.broken}: 1 line is not JSON; the blobs their text names are kept`,
+				]);
+				expect(result.blobs?.table?.deleted).toBe(1);
+				expect(await tableHashes(db)).toEqual([hashFor("escaped"), hashFor("plain"), hashFor("broken")].sort());
+				const kept: Record<string, boolean> = {};
+				for (const label of labels) kept[label] = await present(local[label] ?? "");
+				expect(kept).toEqual({ escaped: true, plain: true, broken: true, orphan: false });
+				expect({
+					escaped: (await db.row(files.escaped))?.content,
+					plain: (await db.row(files.plain))?.content,
+					broken: (await db.row(files.broken))?.content,
+				}).toEqual({ escaped, plain, broken });
+			},
+		);
 
 		for (const marked of [true, false]) {
 			test.skipIf(!url)(
@@ -253,6 +316,7 @@ describe("omp gc --blobs with the references marked complete", () => {
 					const store = await gcStore(db, sent, { loaded: aDir });
 					// The premise: the store gc receives has loaded directory A and nothing of B.
 					expect({ a: store.isLoaded(aFile), b: store.isLoaded(bFile) }).toEqual({ a: true, b: false });
+					await ripenBlobs(db, GC_GRACE_MS);
 					sent.length = 0;
 					const readChunks = spyOn(store, "readChunks");
 					const readText = spyOn(store, "readText");

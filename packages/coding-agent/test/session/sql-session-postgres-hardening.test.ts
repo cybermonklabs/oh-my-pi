@@ -61,7 +61,15 @@ const DECLARED: Record<string, Record<string, string>> = {
 		byte_len: "bigint",
 	},
 	[PARTS_TABLE]: { path: "text", start_offset: "bigint", content: "text" },
-	[BLOBS_TABLE]: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
+	[BLOBS_TABLE]: {
+		sha256: "text",
+		content: "bytea",
+		byte_len: "bigint",
+		mime_type: "text",
+		created_ms: "bigint",
+		claim_gen: "bigint",
+		census: "text",
+	},
 	[LEASE_TABLE]: {
 		session_id: "text",
 		holder: "text",
@@ -176,6 +184,9 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		// The blob table's primary key, and the INSERT grant the store's login holds on it.
 		if (sql.startsWith("SELECT a.attname::text AS name FROM pg_catalog.pg_index i")) return [{ name: "sha256" }];
 		if (sql.startsWith("SELECT pg_catalog.has_table_privilege(")) return [{ can: true }];
+		// The store's login owns the tables, so it may add the columns they lack.
+		if (sql.startsWith("SELECT coalesce((SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE') "))
+			return [{ owns: true }];
 		if (sql.startsWith("SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i")) {
 			return holderIndex() ? [{ oid: "1" }] : [];
 		}
@@ -351,6 +362,8 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		const kinds = [
 			/^CREATE TABLE IF NOT EXISTS /,
 			/^ALTER TABLE /,
+			// Before it adds a column, whether its login owns the table (see SqlSessionStorage's #addColumns).
+			/^SELECT coalesce\(\(SELECT pg_catalog\.pg_has_role\(c\.relowner, 'USAGE'\) /,
 			// Made in the one step that makes the tables, after them.
 			/(^|; )CREATE INDEX IF NOT EXISTS /,
 			/^UPDATE \S+ SET byte_len = /,

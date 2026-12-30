@@ -81,6 +81,23 @@ function blobsSchema(adapter: SqlSessionStorageAdapter, table: string): string {
 	if (adapter === "mysql") {
 		return (
 			`CREATE TABLE ${table}_blobs (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
+			`byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL, ` +
+			`claim_gen BIGINT NULL, census TEXT NULL` +
+			`) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+		);
+	}
+	const integer = adapter === "postgres" ? "BIGINT" : "INTEGER";
+	return (
+		`CREATE TABLE ${table}_blobs (sha256 TEXT PRIMARY KEY, content ${adapter === "postgres" ? "BYTEA" : "BLOB"} NOT NULL, ` +
+		`byte_len ${integer} NOT NULL, mime_type TEXT, created_ms ${integer} NOT NULL, claim_gen ${integer}, census TEXT)`
+	);
+}
+
+/** The blob table as releases before the sweep's census made it: no `claim_gen`, no `census`. */
+function blobsSchemaBeforeCensus(adapter: SqlSessionStorageAdapter, table: string): string {
+	if (adapter === "mysql") {
+		return (
+			`CREATE TABLE ${table}_blobs (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
 			`byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL` +
 			`) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
 		);
@@ -90,6 +107,21 @@ function blobsSchema(adapter: SqlSessionStorageAdapter, table: string): string {
 		`CREATE TABLE ${table}_blobs (sha256 TEXT PRIMARY KEY, content ${adapter === "postgres" ? "BYTEA" : "BLOB"} NOT NULL, ` +
 		`byte_len ${integer} NOT NULL, mime_type TEXT, created_ms ${integer} NOT NULL)`
 	);
+}
+
+/**
+ * The statements docs/session.md gives `createTable: false` consumers to bring such a blob table up to date: one
+ * `ALTER TABLE` with both columns, or on SQLite, which adds one column a statement, two.
+ */
+function blobsCensusMigration(adapter: SqlSessionStorageAdapter, table: string): string[] {
+	if (adapter === "sqlite") {
+		return [
+			`ALTER TABLE ${table}_blobs ADD COLUMN claim_gen INTEGER`,
+			`ALTER TABLE ${table}_blobs ADD COLUMN census TEXT`,
+		];
+	}
+	const nullable = adapter === "mysql" ? " NULL" : "";
+	return [`ALTER TABLE ${table}_blobs ADD COLUMN claim_gen BIGINT${nullable}, ADD COLUMN census TEXT${nullable}`];
 }
 
 /** The reference table DDL that docs/session.md gives `createTable: false` consumers: the table, then its index. */
@@ -724,6 +756,32 @@ for (const { adapter, url } of BACKENDS) {
 			await db.sql(`UPDATE ${db.table} SET byte_len = ${backfill[adapter]} WHERE byte_len IS NULL`);
 			const storage = await db.open({ createTable: false });
 			expect(await storage.readText(legacy)).toBe("legacy\n");
+		});
+
+		// A blob table an earlier release made lacks the columns of the sweep's census and of the claim generation
+		// (`claim_gen`, `census`). A store that makes no tables refuses it and names both; the statements docs/session.md
+		// gives add them, and it opens. A store that makes its tables adds them itself, and one that makes none then opens.
+		it("refuses a blob table without the census columns under createTable: false, and adds them when it makes tables", async () => {
+			await using db = connect();
+			await db.open();
+			for (const migrate of ["by the documented statements", "by a store that makes its tables"] as const) {
+				await db.sql(`DROP TABLE ${db.table}_blobs`);
+				await db.sql(blobsSchemaBeforeCensus(adapter, db.table));
+				const refused: unknown = await db.open({ createTable: false }).catch((error: unknown) => error);
+				expect(refused).toBeInstanceOf(Error);
+				expect((refused as Error).message).toContain(`column ${db.table}_blobs.claim_gen`);
+				expect((refused as Error).message).toContain(`column ${db.table}_blobs.census`);
+				// The refusal names the statements docs/session.md gives, the table as the store spells it.
+				expect(
+					[...(refused as Error).message.matchAll(/`([^`]+);`/g)].map(match =>
+						(match[1] ?? "").replace(/^ALTER TABLE "public"\./, "ALTER TABLE "),
+					),
+				).toEqual(blobsCensusMigration(adapter, db.table));
+				if (migrate === "by the documented statements") {
+					for (const statement of blobsCensusMigration(adapter, db.table)) await db.sql(statement);
+				} else await db.open();
+				expect(await db.open({ createTable: false })).toBeInstanceOf(SqlSessionStorage);
+			}
 		});
 	});
 }

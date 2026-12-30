@@ -28,7 +28,7 @@ const MiB = 1024 * 1024;
 const SQLITE_SCHEMA = [
 	`CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len INTEGER)`,
 	`CREATE TABLE omp_session_files_parts (path TEXT NOT NULL, start_offset INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))`,
-	`CREATE TABLE omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, byte_len INTEGER NOT NULL, mime_type TEXT, created_ms INTEGER NOT NULL)`,
+	`CREATE TABLE omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, byte_len INTEGER NOT NULL, mime_type TEXT, created_ms INTEGER NOT NULL, claim_gen INTEGER, census TEXT)`,
 	`CREATE TABLE omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
 	`CREATE INDEX omp_session_files_rhash ON omp_session_files_refs (sha256)`,
 ];
@@ -1049,6 +1049,12 @@ const READ_ONLY_CHECK =
 /** An append's first round trip on a store that claims nothing: its opening and its read-only check, in one query. */
 const APPEND_OPENING = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
 
+/**
+ * PostgreSQL's start-up read of whether its login owns a table that lacks a column, before it adds the column (see
+ * docs/session.md, "Upgrading tables another login owns"). The fakes here own their tables.
+ */
+const OWNERSHIP_READ = "SELECT coalesce((SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE') ";
+
 function capturingClient(
 	adapter: "postgres" | "mysql",
 	server: FakeServer = {},
@@ -1099,6 +1105,7 @@ function capturingClient(
 				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
 					return [{ path: values?.at(-1) }];
 				}
+				if (sql.startsWith(OWNERSHIP_READ)) return [{ owns: true }];
 				return [];
 			},
 		};
@@ -1363,7 +1370,11 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			},
 			// The store runs every PostgreSQL statement on a reserved connection.
 			async reserve() {
-				return { unsafe: async () => [], release() {}, async close() {} };
+				return {
+					unsafe: async sql => (sql.startsWith(OWNERSHIP_READ) ? [{ owns: true }] : []),
+					release() {},
+					async close() {},
+				};
 			},
 		};
 		const storage = await createLoaded({ client, adapter: "postgres" });

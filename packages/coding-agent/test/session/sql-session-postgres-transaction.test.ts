@@ -183,7 +183,7 @@ const SCHEMA = [
 	'CREATE INDEX IF NOT EXISTS omp_session_files_cpath ON "public".omp_session_files (path COLLATE "C")',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_parts (path TEXT NOT NULL, start_offset BIGINT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_ppath ON "public".omp_session_files_parts (path COLLATE "C")',
-	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, mime_type TEXT, created_ms BIGINT NOT NULL)',
+	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, mime_type TEXT, created_ms BIGINT NOT NULL, claim_gen BIGINT, census TEXT)',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_rhash ON "public".omp_session_files_refs (sha256)',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)',
@@ -208,6 +208,8 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 		byte_len: "bigint",
 		mime_type: "text",
 		created_ms: "bigint",
+		claim_gen: "bigint",
+		census: "text",
 	},
 	omp_session_files_refs: { path: "text", sha256: "text" },
 	omp_session_files_ids: { path: "text", session_id: "text" },
@@ -421,7 +423,17 @@ function answer(
 			(table === "omp_session_files_spend" && !server.spend)
 				? {}
 				: (DECLARED[table] ?? {});
-		return reply(Object.keys(columns).map(column_name => ({ column_name })));
+		// A blob table from before the claim generation and the census lacks those two columns.
+		const legacyBlobs = server.legacy && table === "omp_session_files_blobs";
+		return reply(
+			Object.keys(columns)
+				.filter(column => !legacyBlobs || (column !== "claim_gen" && column !== "census"))
+				.map(column_name => ({ column_name })),
+		);
+	}
+	// The login owns every table, so it may add their missing columns.
+	if (sql.startsWith("SELECT coalesce((SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE') ")) {
+		return reply([{ owns: true }]);
 	}
 	if (sql.startsWith("SELECT i.indexrelid::text AS oid ")) {
 		if (!sql.endsWith("a.attname = 'holder'")) return reply([{ oid: "2" }]);
@@ -657,12 +669,37 @@ function answer(
 		return reply([...server.claimed].filter(id => named.includes(id)).map(session_id => ({ session_id })));
 	}
 
+	// A write's claim of a row its insert found there: the row it claimed, or none where the row is gone.
+	if (sql.startsWith(`UPDATE ${BLOBS} SET claim_gen = `))
+		return reply(server.blobs.has(first) ? [{ sha256: first }] : []);
 	if (sql.startsWith(`INSERT INTO ${BLOBS} `)) {
-		// Values hash, bytes, byte_len, MIME type, creation time.
+		// Values hash, bytes, byte_len, MIME type, claim generation.
 		if (server.blobs.has(first)) return reply([]);
 		const content = bound[1] instanceof Uint8Array ? bound[1] : new Uint8Array();
 		server.blobs.set(first, { content, byteLen: Number(bound[2]) });
 		return reply([{ sha256: first }]);
+	}
+	// The sweep's read of its locked rows' ages beside the database's clock. This fake keeps no stamps, claim
+	// generations, censuses or row versions, so every row is as old as the epoch, never claimed, never recorded, and
+	// at one version.
+	if (
+		sql.startsWith(
+			`SELECT sha256, created_ms, claim_gen, census, (extract(epoch from clock_timestamp()) * 1000)::bigint AS now_ms`,
+		)
+	) {
+		return reply(
+			stored.map(({ sha256 }) => ({
+				sha256,
+				created_ms: 0,
+				claim_gen: null,
+				census: null,
+				now_ms: Date.now(),
+				row_version: "1",
+			})),
+		);
+	}
+	if (sql.startsWith(`SELECT sha256, claim_gen, created_ms`)) {
+		return reply(stored.map(({ sha256 }) => ({ sha256, claim_gen: null, created_ms: 0, row_version: "1" })));
 	}
 	if (sql.startsWith(`SELECT sha256, byte_len FROM ${BLOBS} `)) {
 		return reply(stored.map(({ sha256, blob }) => ({ sha256, byte_len: blob.byteLen })));
@@ -685,15 +722,27 @@ function answer(
 		return reply([]);
 	}
 	if (sql.startsWith(`DELETE FROM ${BLOBS} `)) {
+		// The sweep's delete at the row versions it chose answers the rows it deleted.
+		const went = strings.filter(hash => server.blobs.has(hash));
 		for (const hash of strings) server.blobs.delete(hash);
-		return reply([]);
+		return reply(sql.includes(" RETURNING sha256") ? went.map(sha256 => ({ sha256 })) : []);
 	}
-	if (sql.startsWith("SELECT b.sha256 AS sha256, b.byte_len AS byte_len ")) {
+	if (sql.startsWith("SELECT b.sha256 AS sha256, b.byte_len AS byte_len, b.claim_gen AS claim_gen")) {
 		return reply(
 			[...server.blobs]
 				.filter(([hash]) => !server.refs.some(ref => ref.sha256 === hash))
-				.map(([sha256, blob]) => ({ sha256, byte_len: blob.byteLen })),
+				.map(([sha256, blob]) => ({
+					sha256,
+					byte_len: blob.byteLen,
+					claim_gen: null,
+					created_ms: 0,
+					row_version: "1",
+				})),
 		);
+	}
+	// The database's clock, which the sweep measures gc's write grace from.
+	if (sql === "SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint AS now_ms") {
+		return reply([{ now_ms: Date.now() }]);
 	}
 
 	if (sql.startsWith(`INSERT INTO ${REFS} `)) {
@@ -1996,6 +2045,11 @@ const OPERATIONS = {
 			[/^SELECT attname AS column_name FROM pg_attribute /, "read"],
 			[/^SELECT i\.indexrelid::text AS oid FROM .* a\.attname = 'holder'$/, "read"],
 			[/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /, "read"],
+			[/^SELECT coalesce\(\(SELECT pg_catalog\.pg_has_role\(c\.relowner, 'USAGE'\) /, "read"],
+			[
+				/^ALTER TABLE "public"\.omp_session_files_blobs ADD COLUMN claim_gen BIGINT, ADD COLUMN census TEXT$/,
+				"write",
+			],
 			[/^ALTER TABLE "public"\.omp_session_files ADD COLUMN /, "write"],
 			[/^UPDATE "public"\.omp_session_files SET byte_len = /, "write"],
 			[/^CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON /, "write"],
@@ -2224,11 +2278,21 @@ const OPERATIONS = {
 			const storage = await claiming(fake, { maxBlobBytes: 16 });
 			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 			await storage.drain();
+			// A row the table holds already: a store that lands it again finds it, and its claim takes it.
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			const again = await claiming(fake);
+			again.blobTier.store(ICON_HASH, ICON, "image/png");
+			await again.drain();
+			expect(fake.server.blobs.get(ICON_HASH)?.content).toEqual(ICON);
 		},
 		sites: [
 			[/^INSERT INTO "public"\.omp_session_files_blobs \(sha256, content, /, "write"],
 			[SELECT_SIZES, "write"],
 			[INSERT_REF, "write"],
+			[
+				/^UPDATE "public"\.omp_session_files_blobs SET claim_gen = coalesce\(claim_gen, 0\) \+ 1, census = NULL, /,
+				"write",
+			],
 		],
 	},
 	sizes: {
@@ -2291,7 +2355,7 @@ const OPERATIONS = {
 			// A reference a session deleted without its references left, and an image nothing references.
 			fake.server.refs.push({ path: GONE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
-			expect(await storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)).toEqual({
+			expect(await storage.blobTier.sweep(new Set(), -60_000, true)).toEqual({
 				candidates: 2,
 				deleted: 2,
 				bytes: ICON.byteLength + IMAGE.byteLength,
@@ -2301,8 +2365,16 @@ const OPERATIONS = {
 			[/^SELECT r\.path AS path, r\.sha256 AS sha256 FROM /, "read"],
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2 AND NOT EXISTS /, "write"],
-			[/^SELECT b\.sha256 AS sha256, b\.byte_len AS byte_len FROM /, "read"],
-			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
+			[/^SELECT \(extract\(epoch from clock_timestamp\(\)\) \* 1000\)::bigint AS now_ms$/, "read"],
+			[
+				/^SELECT b\.sha256 AS sha256, b\.byte_len AS byte_len, b\.claim_gen AS claim_gen, b\.created_ms AS created_ms, b\.xmin::text AS row_version FROM /,
+				"read",
+			],
+			[
+				/^SELECT sha256, created_ms, claim_gen, census, \(extract\(epoch from clock_timestamp\(\)\) \* 1000\)::bigint AS now_ms, xmin::text AS row_version FROM /,
+				"write",
+			],
+			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE \(sha256, xmin::text\) IN /, "write"],
 		],
 	},
 	referencesComplete: {
