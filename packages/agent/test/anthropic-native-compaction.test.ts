@@ -596,10 +596,13 @@ describe("compact() Anthropic native lane", () => {
 		expect(completeSimple).not.toHaveBeenCalled();
 	});
 
-	test("rejects an unsigned compaction block rather than storing an unusable summary", async () => {
-		const { run } = signedLane(makeModel(), { content: "unsigned", signature: undefined });
-		await expect(run()).rejects.toBeInstanceOf(NativeCompactionError);
-	});
+	test.each<Partial<AnthropicCompactionPayload>>([{ content: "unsigned", signature: undefined }, { content: " \n" }])(
+		"rejects the compaction block %j rather than storing an unusable summary",
+		async payload => {
+			const { run } = signedLane(makeModel(), payload);
+			await expect(run()).rejects.toBeInstanceOf(NativeCompactionError);
+		},
+	);
 
 	test.each([
 		["a thrown abort", () => Promise.reject(new AIError.AbortError())],

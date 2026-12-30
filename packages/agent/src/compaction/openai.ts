@@ -15,7 +15,7 @@
  *   with `{ summary, shortSummary? }`.
  */
 
-import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { attach, create, Flag, ProviderHttpError, ProviderResponseError } from "@oh-my-pi/pi-ai/error";
 import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
@@ -1416,24 +1416,38 @@ export async function requestRemoteCompaction(
 	if (isChatCompletions) {
 		type ChatCompletionsResponse = {
 			choices?: Array<{
+				finish_reason?: string | null;
 				message?: {
 					content?: string | Array<{ type?: string; text?: string }> | null;
-				};
+				} | null;
 			}>;
 		};
 		const data = (await response.json()) as ChatCompletionsResponse | undefined;
 		opts?.onAnswer?.("content");
-		const choice = data?.choices?.[0]?.message?.content;
+		const first = data?.choices?.[0];
+		// A safety filter stopped the reply: asking again gets the same refusal, so it is no answer without text.
+		const finishReason = first?.finish_reason;
+		if (typeof finishReason === "string" && finishReason.toLowerCase() === "content_filter") {
+			throw new ProviderResponseError("Remote compaction was blocked by the provider's content filter", {
+				provider: opts?.model?.provider,
+				kind: "content-blocked",
+			});
+		}
+		const message = first?.message;
+		const reply = isRecord(message) ? message : undefined;
+		const choice = reply?.content;
 		let summary: string | undefined;
-		if (typeof choice === "string") {
-			summary = choice;
+		// A completed reply whose message has no text (absent or null content, as a reasoning-only answer sends) is
+		// an answer without text, which the summary refuses as such; a reply without a message object is malformed.
+		if (typeof choice === "string" || (reply && choice == null)) {
+			summary = choice ?? "";
 		} else if (Array.isArray(choice)) {
 			summary = choice
 				.filter((part): part is { type?: string; text: string } => typeof part?.text === "string")
 				.map(part => part.text)
 				.join("");
 		}
-		if (typeof summary !== "string" || summary.length === 0) {
+		if (typeof summary !== "string") {
 			throw new Error("Remote compaction response missing choices[0].message.content");
 		}
 		return { summary };

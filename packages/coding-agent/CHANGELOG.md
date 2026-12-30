@@ -480,6 +480,7 @@
 - A subagent thinks at its own configured level by default, also above its parent's (`task.capEffortAtParent` is off), so an effort chosen for a subagent on purpose applies.
 - An open tab keeps the project's shared Chromium running after the connection omp used to open it drops, also when another tab opens and closes afterward. Before, that other tab's close gave back the last hold on Chromium, which then stopped under the open tab.
 - A subagent that a peer or its parent messages while every model it can use cools past `retry.maxDelayMs` answers the message once the cooldown ends, also when a prompt typed into the subagent took the message in. Before, the turn the message started ended on the cooldown before any request, the subagent parked, and nothing woke it again, so no one answered. The messages come again in the order they were sent. If the subagent is gone when the cooldown ends, or another subagent took its name, the sender is told that nobody answered the message.
+- A compaction or branch summary that the model answers with nothing is tried again like any other failure. A compaction, also `/compact`, then asks the next model, and fails when no answer has text; a branch summary for `/tree` asks no other model and fails. A next model that the session's accounts cannot serve is passed over, and a cancel while a compaction waits for the next model's key ends it at once. The conversation stays as it was; before, omp stored the empty summary, reported "Compaction complete" and the model lost the older messages.
 
 ## [19.9.0] - 2026-12-29
 

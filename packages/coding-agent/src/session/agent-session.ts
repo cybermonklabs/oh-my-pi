@@ -26487,7 +26487,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { cancelled: true, aborted: true };
 			}
 			if (result.error) {
-				throw new Error(result.error);
+				// The failed answer's flags (transient, empty response) stay on the error the move fails with.
+				const error = new Error(result.error);
+				if (result.errorId !== undefined) AIError.attach(error, result.errorId);
+				throw error;
 			}
 			summaryText = result.summary;
 			summaryDetails = {
