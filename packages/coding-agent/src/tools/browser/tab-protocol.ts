@@ -174,21 +174,6 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 
 export type WorkerInbound =
 	| { type: "init"; payload: WorkerInitPayload }
-<<<<<<< HEAD
-	| {
-			type: "run";
-			id: string;
-			name: string;
-			code: string;
-			timeoutMs: number;
-			/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
-			replyBy?: number;
-			session: SessionSnapshot;
-			/** Let the actions before the run land first, as `tab.observe()` does. */
-			settle?: boolean;
-||||||| 571236a1085b
-	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
-=======
 	/**
 	 * `timeoutMs` is the run's budget; `reportedTimeoutMs` is the timeout the caller asked for, which a timed-out run
 	 * reports when the supervisor spent part of it before dispatch (default `timeoutMs`).
@@ -200,8 +185,11 @@ export type WorkerInbound =
 			code: string;
 			timeoutMs: number;
 			reportedTimeoutMs?: number;
+			/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
+			replyBy?: number;
 			session: SessionSnapshot;
->>>>>>> 899836acd5f0
+			/** Let the actions before the run land first, as `tab.observe()` does. */
+			settle?: boolean;
 	  }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }

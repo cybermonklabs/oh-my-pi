@@ -1270,16 +1270,10 @@ export function toActionableHandle(
 					originals,
 					"handle.fill()",
 					signal,
-<<<<<<< HEAD
-					() => fillViaHandle(handle, value, "handle.fill()", signal, notice),
-||||||| 571236a1085b
-					() => fillViaHandle(handle, value, "handle.fill()", signal),
-=======
 					async () => {
 						await endLooks?.();
-						return await fillViaHandle(handle, value, "handle.fill()", signal);
+						return await fillViaHandle(handle, value, "handle.fill()", signal, notice);
 					},
->>>>>>> 899836acd5f0
 					invalidate,
 				),
 			),
@@ -2792,18 +2786,12 @@ export class WorkerCore {
 			);
 	}
 
-<<<<<<< HEAD
-	async #postReadyInfo(replyBy: number): Promise<void> {
-||||||| 571236a1085b
-	async #postReadyInfo(): Promise<void> {
-=======
 	/**
 	 * Report the tab's URL, title and viewport. The title read waits for an execution context from puppeteer's world
-	 * acquisition, whose Page.createIsolatedWorld Chromium holds on a page whose navigation it never finished; an
-	 * open's default 30 s deadline fires first (docs/tools/browser.md, "Known limits").
+	 * acquisition, whose Page.createIsolatedWorld Chromium holds on a page whose navigation it never finished; such a
+	 * page is reported without its title by `replyBy` at the latest (docs/tools/browser.md, "Known limits").
 	 */
-	async #postReadyInfo(): Promise<void> {
->>>>>>> 899836acd5f0
+	async #postReadyInfo(replyBy: number): Promise<void> {
 		try {
 			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo(replyBy) });
 		} catch (error) {
@@ -3297,21 +3285,17 @@ export class WorkerCore {
 					arming.catch(() => undefined),
 				);
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
-<<<<<<< HEAD
-			if (!watchdog && !dialogs) {
-				return opts?.handlesAbort ? await fn(opSignal) : await untilAborted(opSignal, () => fn(opSignal));
-			}
-||||||| 571236a1085b
-			if (!watchdog && !dialogs) return await fn(opSignal);
-=======
->>>>>>> 899836acd5f0
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
 			const watchdogAc = new AbortController();
 			const endLooks = async (): Promise<void> => {
 				watchdogAc.abort();
 				await untilAborted(racedSignal, async () => await Promise.allSettled(this.#looks));
 			};
-			if (!watchdog && !dialogs) return await fn(opSignal, endLooks);
+			if (!watchdog && !dialogs) {
+				return opts?.handlesAbort
+					? await fn(opSignal, endLooks)
+					: await untilAborted(opSignal, () => fn(opSignal, endLooks));
+			}
 			const racers = [fn(racedSignal, endLooks)];
 			if (watchdog) {
 				const watched = AbortSignal.any([racedSignal, watchdogAc.signal]);
@@ -3712,20 +3696,10 @@ export class WorkerCore {
 					async (sig, endLooks) => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-<<<<<<< HEAD
-							const label = `tab.fill(${JSON.stringify(selector)})`;
-							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
-||||||| 571236a1085b
-							return reportFill(
-								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
-							);
-=======
 							// A look requests user activation, which the page may spend on the fill's input.
 							await endLooks();
-							return reportFill(
-								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
-							);
->>>>>>> 899836acd5f0
+							const label = `tab.fill(${JSON.stringify(selector)})`;
+							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}

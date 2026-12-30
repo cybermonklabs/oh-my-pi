@@ -12,15 +12,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
-<<<<<<< HEAD
-import type { CDPSession, Target, Viewport } from "puppeteer-core";
-||||||| 571236a1085b
-import type { CDPSession, Target, Viewport } from "puppeteer-core";
-import { callSessionTool } from "../../eval/js/tool-bridge";
-=======
 import type { Browser, CDPSession, Target, Viewport } from "puppeteer-core";
-import { callSessionTool } from "../../eval/js/tool-bridge";
->>>>>>> 899836acd5f0
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
@@ -36,15 +28,7 @@ import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
-<<<<<<< HEAD
-import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
-||||||| 571236a1085b
-import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
-import { cfgComputerEnabled } from "../settings";
-=======
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage } from "./launch";
-import { cfgComputerEnabled } from "../settings";
->>>>>>> 899836acd5f0
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -1511,14 +1495,10 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 
 type RunTabOptions = {
 	timeoutMs: number;
-<<<<<<< HEAD
 	/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
 	replyBy?: number;
-||||||| 571236a1085b
-=======
 	/** The timeout the caller asked for; `timeoutMs` is what a worker reattach or a retry left of it. */
 	requestedTimeoutMs?: number;
->>>>>>> 899836acd5f0
 	signal?: AbortSignal;
 	session?: ToolSession;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
@@ -1803,15 +1783,9 @@ async function dispatchRun(
 				id,
 				name,
 				code,
-<<<<<<< HEAD
-				timeoutMs: opts.timeoutMs,
-				replyBy: opts.replyBy,
-||||||| 571236a1085b
-				timeoutMs: opts.timeoutMs,
-=======
 				timeoutMs: runTimeoutMs,
 				reportedTimeoutMs: requestedMs,
->>>>>>> 899836acd5f0
+				replyBy: opts.replyBy,
 				session: snapshot,
 				settle: opts.settle,
 			});
