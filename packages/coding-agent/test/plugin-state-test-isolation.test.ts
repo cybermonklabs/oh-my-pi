@@ -3,11 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
+import { pathIsWithin, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
 const managerUrl = pathToFileURL(path.join(import.meta.dir, "../src/extensibility/plugins/manager.ts")).href;
 const utilsUrl = pathToFileURL(Bun.resolveSync("@oh-my-pi/pi-utils", import.meta.dir)).href;
+const helpersUrl = pathToFileURL(path.join(import.meta.dir, "../src/discovery/helpers.ts")).href;
 
 let root = "";
 
@@ -79,6 +80,8 @@ test("writes a plugin setting", async () => {
 				XDG_DATA_HOME: undefined,
 				PI_CONFIG_DIR: undefined,
 				PI_CODING_AGENT_DIR: undefined,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
 				PI_TEST_RUNTIME: undefined,
 				...runnerEnv,
 			})
@@ -96,3 +99,59 @@ test("writes a plugin setting", async () => {
 	},
 	30_000,
 );
+
+// A bun test process puts a directory of its own in place of the developer's plugins directory.
+// The check that keeps the user's own data root from counting as a project root must still see
+// that root: a project whose `.omp` links to it would otherwise take the user's plugin registry
+// as its project registry, and a project-scoped change would write the developer's file.
+test("does not take the developer's data root for a project root in a bun test process", async () => {
+	const home = path.join(root, "home");
+	const xdgDataHome = path.join(home, "xdg-data");
+	const dataRoot = path.join(xdgDataHome, "omp");
+	const project = path.join(root, "project");
+	const tmp = path.join(root, "tmp");
+	fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+	fs.mkdirSync(path.join(dataRoot, "plugins"), { recursive: true });
+	fs.mkdirSync(project);
+	fs.mkdirSync(tmp);
+	fs.symlinkSync(dataRoot, path.join(project, ".omp"), "junction");
+	fs.writeFileSync(
+		path.join(root, "user-root.test.ts"),
+		`import { test } from "bun:test";
+import { isUserConfigRoot, resolveOrDefaultProjectRegistryPath } from ${JSON.stringify(helpersUrl)};
+
+test("checks the project root", async () => {
+	const registry = await resolveOrDefaultProjectRegistryPath(${JSON.stringify(project)});
+	console.log("ROOT " + JSON.stringify({ userRoot: isUserConfigRoot(${JSON.stringify(project)}), registry: registry ?? null }));
+});
+`,
+	);
+
+	const result = await $`${process.execPath} test ./user-root.test.ts`
+		.cwd(root)
+		.env({
+			...process.env,
+			HOME: home,
+			USERPROFILE: home,
+			TMPDIR: tmp,
+			TMP: tmp,
+			TEMP: tmp,
+			XDG_DATA_HOME: xdgDataHome,
+			PI_CONFIG_DIR: undefined,
+			PI_CODING_AGENT_DIR: undefined,
+			OMP_PROFILE: undefined,
+			PI_PROFILE: undefined,
+			PI_TEST_RUNTIME: undefined,
+		})
+		.quiet()
+		.nothrow();
+	const output = result.stdout.toString() + result.stderr.toString();
+	const line = output.split("\n").find(entry => entry.startsWith("ROOT "));
+	if (result.exitCode !== 0 || !line) throw new Error(output);
+	const checked: { userRoot: boolean; registry: string | null } = JSON.parse(line.slice("ROOT ".length));
+
+	expect(checked.userRoot).toBe(true);
+	// The registry path is spelled through the project's link, so only a resolved comparison can see
+	// that it is the data root's. The file does not exist yet.
+	expect(checked.registry !== null && pathIsWithin(dataRoot, checked.registry, { throughMissing: true })).toBe(false);
+}, 30_000);
