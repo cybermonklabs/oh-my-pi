@@ -874,12 +874,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
 		if (this.config.retainMode === "append") {
 			const everyNTurns = kind === "remaining" ? 1 : this.config.retainEveryNTurns;
+			const generation = this.#retentionGeneration;
 			const through = await this.#appendRetainer.retain(
 				kind,
 				{ lastUserTurn: retainedThrough, everyNTurns },
 				signal,
 			);
-			if (through !== undefined) this.lastRetainedTurn = through;
+			// A session id set or conversation reset while it ran keeps the retain position it set.
+			if (through !== undefined && generation === this.#retentionGeneration) this.lastRetainedTurn = through;
 			return;
 		}
 		const messages = extractMessages(entries, start);
@@ -939,8 +941,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	async #forceRetain(): Promise<void> {
 		if (this.config.retainMode === "append") {
+			const generation = this.#retentionGeneration;
 			const through = await this.#appendRetainer.retain("forced", undefined);
-			if (through !== undefined) this.lastRetainedTurn = through;
+			// A session id set or conversation reset while it ran keeps the retain position it set.
+			if (through !== undefined && generation === this.#retentionGeneration) this.lastRetainedTurn = through;
 			return;
 		}
 		const manager = this.session.sessionManager;
