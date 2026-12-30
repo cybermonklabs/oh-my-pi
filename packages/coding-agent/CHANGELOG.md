@@ -257,6 +257,9 @@
 ### Fixed
 
 - A remote tool call that may already have run now reports an unknown outcome instead of sending the call again. This includes a call refused with 401 or 403 (refreshed credentials serve the next call), a call refused for want of scope (the consented scope serves the next call), and a call sent on a session that a redeployed server no longer knows (a new session serves the next call). Tool calls no longer follow redirects; they go straight to the same-origin endpoint another request was redirected to. A server whose endpoint redirects to another origin is refused at its opening request, `initialize` for a handshake-era server and `server/discover` for a server on the 2026-07-28 revision, and a tool call that meets such a redirect reports where it points; configure the final URL. A session hosts its MCP servers in-process while the omp daemon runs an older build whose host still follows such redirects.
+### Fixed
+
+- `omp auth import` keeps a login it can refresh when the export also holds a login of the same account that this omp cannot refresh, such as an Anthropic Console sign-in from a newer omp, and warns about each login it skipped.
 
 ## [19.9.0] - 2026-12-29
 
