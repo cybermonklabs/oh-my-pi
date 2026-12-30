@@ -3566,17 +3566,16 @@ export class SessionManager {
 	/**
 	 * Keep the entries another writer added to `#sessionFile`, whose bytes now
 	 * measure `diskSize`. They join this session's tree as a side branch (their
-	 * parents are entries both writers loaded) at their place in the file, and
-	 * the active leaf stays this session's. When the file is exactly this
-	 * manager's first entries, at least the durable frontier's, followed by
-	 * them, the frontier extends over all of them, so this manager's next
-	 * entries follow as an append; otherwise the retried rewrite republishes
-	 * them with the rest. A `tool_result_prune` record among them blanks the
+	 * parents are entries both writers loaded). On an append they keep their place in storage.
+	 * A rewrite puts them after their last shared parent so a side branch does not take over on replay.
+	 * When the file is exactly this manager's first entries, at least the durable frontier's, followed
+	 * only by them in append order, the frontier extends over them and a later local entry can append.
+	 * A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
 	 * inline and the patch record empty.
 	 */
-	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
+	#adoptForeignEntries(found: ForeignEntries, diskSize: number, republish = false): void {
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
 		const kept: SessionEntry[] = [];
@@ -3590,8 +3589,16 @@ export class SessionManager {
 			this.#index.insert(entry);
 			kept.push(entry);
 		}
+		// An append must match storage order. A rewrite can put a side branch after its parents
+		// so it does not supersede the live branch on replay.
+		let at = found.at;
+		if (republish && kept.length > 0) {
+			const parents = new Set(kept.map(entry => entry.parentId));
+			at = this.#entries.findLastIndex(entry => parents.has(entry.id)) + 1;
+		}
+		this.#entries = [...this.#entries.slice(0, at), ...kept, ...this.#entries.slice(at)];
+		if (at !== found.at) this.#reindexEntries();
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		this.#expectedDiskSize = diskSize;
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
@@ -3605,7 +3612,7 @@ export class SessionManager {
 		}
 		if (pruned || patched) this.#bodyRevision++;
 		this.#durable =
-			found.extendsFrontier && durable && kept.length === found.foreign.length
+			at === found.at && found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
 				: undefined;
 		if (kept.length > 0)
@@ -3749,7 +3756,7 @@ export class SessionManager {
 			const found = scan.found();
 			if (!found) return this.#moveOffSessionFile("replaced");
 			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
-			this.#adoptForeignEntries(found, scan.bytes());
+			this.#adoptForeignEntries(found, scan.bytes(), true);
 			return contested;
 		}
 	}
@@ -3838,7 +3845,7 @@ export class SessionManager {
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
-		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
+		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), true);
 		return contested;
 	}
 
