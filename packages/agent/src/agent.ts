@@ -2099,10 +2099,17 @@ export class Agent {
 	 * A run that resumes a tail of unpaired tool calls runs them on the new route too: when the rebuilt history no
 	 * longer ends in that tail (a compaction for the route folded it in), the tail goes back at its end, in the
 	 * agent's copy and so in the loop's.
+	 *
+	 * `pending` is the run's input no history holds yet: its prompts and the queued batch it took.
 	 */
-	async #chooseRunRoute(hook: AgentRouteHook, run: AgentRunState, signal: AbortSignal): Promise<AgentRunRoute> {
+	async #chooseRunRoute(
+		hook: AgentRouteHook,
+		run: AgentRunState,
+		signal: AbortSignal,
+		pending: readonly AgentMessage[],
+	): Promise<AgentRunRoute> {
 		const from = run.model;
-		const choice = await hook({ model: from, signal });
+		const choice = await hook({ model: from, signal, pending });
 		if (!("model" in choice)) return choice;
 		if (signal.aborted) return {};
 		if ("thinkingLevel" in choice) {
@@ -3348,7 +3355,10 @@ export class Agent {
 					: undefined,
 			chooseRoute: routeHook
 				? async signal => {
-						const route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal);
+						// Asked before the loop dequeues or records anything: the opening batch, and the parked deliveries
+						// the run adopted, are still the run's.
+						const pending = [...(messages ?? []), ...(openingBatch?.messages ?? []), ...(handedOff ?? [])];
+						const route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal, pending);
 						if ("history" in route && route.history) {
 							// The run started with the old route's request options: every option that follows the
 							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).

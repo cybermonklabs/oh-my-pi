@@ -663,6 +663,7 @@ import {
 	turnPersistenceReducer,
 } from "./turn-persistence";
 import {
+	FAILED_CALL_CONTINUE_SOURCES,
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
@@ -4482,7 +4483,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
+			chooseSideRoute: (models, signal, tried, walk, afterFailure) =>
+				this.#chooseSideRoute(models, signal, tried, walk, undefined, afterFailure),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
@@ -4635,7 +4637,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// No cached conversation carries the level `auto` resolved any more.
 				this.#models.releaseAutoThinkingLevel();
 			},
-			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
+			recordAnchoredHistoryRewrite: tokensRemoved => {
+				this.#recovery.noteHistoryRewrite();
+				this.#stats.recordAnchoredHistoryRewrite(tokensRemoved);
+			},
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			observedPromptCacheEntry: () => this.observedPromptCacheEntry(),
@@ -4747,7 +4752,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: async signal => (await this.#chooseConversationSideRoute(signal)).route,
+			chooseSideRoute: async (signal, pending, afterFailure) =>
+				(await this.#chooseConversationSideRoute(signal, pending, afterFailure)).route,
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			sessionId: () => this.sessionId,
@@ -5497,9 +5503,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal?: AbortSignal,
 		tried: ReadonlySet<string> = new Set(),
 		walk: RefusalWalk = new RefusalWalk(),
+		pending?: readonly AgentMessage[],
+		afterFailure?: boolean,
 	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal });
+			const answer = await this.#router.choose({
+				...this.#sideRouteRequest(models, tried, walk, pending, afterFailure),
+				signal,
+			});
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
@@ -5519,14 +5530,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * What the router is asked for a side request meant for `models`: the candidates of each model's run request
 	 * (`TurnRecovery.routeRequest`) after those of the models before it, a route once, each candidate judged by
 	 * the request of the model that listed it; a route of `tried` is passed over, and so is a route the side
-	 * request's own walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`).
+	 * request's own walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). `pending` is the side request's
+	 * own input (a handoff's instructions), which the hold's early return counts. A walk past a route it tried (a
+	 * failed or keyless attempt), and a request after an earlier request of the same maintenance failed
+	 * (`afterFailure`: the next compaction method), ask without the hold (`retry.fallbackReturn`), so the setting does
+	 * not change where a failed side request is retried.
 	 */
 	#sideRouteRequest(
 		models: readonly Model[],
 		tried: ReadonlySet<string>,
 		walk: RefusalWalk = new RefusalWalk(),
+		pending?: readonly AgentMessage[],
+		afterFailure?: boolean,
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
-		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, walk));
+		const hold = tried.size > 0 || afterFailure === true ? false : undefined;
+		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, walk, { pending, hold }));
 		const listedBy = new Map<RouteCandidate, (typeof requests)[number]>();
 		const routes = new Set<string>();
 		for (const request of requests) {
@@ -5559,11 +5577,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * model, else a model of its chain, that the router passed over for its key alone (its own key resolution then
 	 * fails); else it throws and no request goes out.
 	 */
-	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<{ route: Model; requested: Model }> {
+	async #chooseConversationSideRoute(
+		signal?: AbortSignal,
+		pending?: readonly AgentMessage[],
+		afterFailure?: boolean,
+	): Promise<{ route: Model; requested: Model }> {
 		for (;;) {
 			const requested = this.#requestedModel ?? this.model;
 			if (!requested) throw new Error("No active model on session");
-			const route = await this.#chooseSideRoute([requested], signal);
+			const route = await this.#chooseSideRoute([requested], signal, undefined, undefined, pending, afterFailure);
 			if ((this.#requestedModel ?? this.model) !== requested) continue;
 			if (route) return { route, requested };
 			throw new Error(
@@ -5590,15 +5612,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A requested model written while the router answered (a person's choice during a key read) is chosen for again
 	 * before anything is installed, so no choice made for an earlier requested model serves the run.
 	 */
-	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
+	async #chooseRoute({ model: serving, signal, pending }: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const usageRefusal = this.#usageRefusal;
 		if (usageRefusal) {
 			this.#usageRefusal = undefined;
 			return this.#blockRun(usageRefusal);
 		}
+		// A run that continues a failed call is routed as without the hold (`retry.fallbackReturn`), so the setting does
+		// not change where the call is retried.
+		const retriesFailedCall = [...(this.#activeAgentContinue?.coalescedSources.keys() ?? [])].some(source =>
+			FAILED_CALL_CONTINUE_SOURCES.has(source),
+		);
 		for (;;) {
 			const requested = this.#requestedModel ?? serving;
-			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
+			// The run's input counts toward the early return of a session held on its fallback (`retry.fallbackReturn`).
+			const request = this.#recovery.routeRequest(requested, undefined, undefined, {
+				pending,
+				hold: retriesFailedCall ? false : undefined,
+			});
+			const answer = await this.#router.choose({ ...request, signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
 			if (answer.kind !== "wait" && answer.kind !== "aborted") {
 				this.#requestedRoutePending = false;
@@ -7815,6 +7847,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Like the error tail it skips: a dead end that took the stored turn out of the live context
 					// records the drop, so a rebuild drops the turn too.
 					await this.#recovery.recordDroppedTurn(msg);
+					// The error tail it skips also ends the hold of a fallback that failed for good (`retry.fallbackReturn`).
+					this.#recovery.endHoldOnSettledFailure(msg, compactionResult);
 					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,

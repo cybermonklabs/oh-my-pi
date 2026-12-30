@@ -30,6 +30,13 @@ import { type SessionTransferDetails, sessionTransferDetails } from "./session-t
 /** A cooldown the session's router recorded, kept in its transcript so a resume in a new process keeps it. */
 export const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
 
+/**
+ * Written when a turn of a session held on its fallback (`retry.fallbackReturn: compaction`) ended with an error no
+ * retry or wait clears: the hold is over until a fallback serves again. Kept in the transcript, so a resume and a
+ * revived subagent do not go back to the failing fallback.
+ */
+export const FALLBACK_HOLD_ENDED_ENTRY_TYPE = "fallback-hold-ended";
+
 export interface ModelCooldownEntryData {
 	/** The cooling route (`provider/id` with its `@upstream`), if present. */
 	route?: string;

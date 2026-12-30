@@ -742,6 +742,11 @@ export interface HandoffResult {
 export interface SessionHandoffOptions {
 	autoTriggered?: boolean;
 	signal?: AbortSignal;
+	/**
+	 * An automatic compaction method before this handoff failed its request: the handoff's route is asked as without
+	 * the hold of `retry.fallbackReturn`.
+	 */
+	afterFailedRequest?: boolean;
 	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
 	origin?: InputOrigin;
 }

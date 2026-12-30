@@ -526,12 +526,15 @@ export interface SessionMaintenanceHost {
 	 * every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that names the soonest.
 	 * With none that can serve and none cooling, the first model the router passed over for its key alone;
 	 * undefined when there is none (a model the turn's own tests pass over is no permission to send).
+	 * `afterFailure`: an earlier request of the same maintenance failed, so the choice is asked as without the hold of
+	 * `retry.fallbackReturn`.
 	 */
 	chooseSideRoute(
 		models: readonly Model[],
 		signal: AbortSignal,
 		tried: ReadonlySet<string>,
 		walk: RefusalWalk,
+		afterFailure?: boolean,
 	): Promise<Model | undefined>;
 	/**
 	 * Whether a route of `models` and their chains, passing over the routes of `tried` and those `walk` skips, can
@@ -1601,6 +1604,8 @@ export class SessionMaintenance {
 	 * the owning frame the moment the entry lands, so a late rejection (a
 	 * `session_compact` hook or `onComplete` throwing after the append) still
 	 * resumes the interrupted turn exactly as the direct path does.
+	 * @param afterFailedRequest Internal: an earlier method of this pass failed, so this method's summary is routed
+	 * without `retry.fallbackReturn`'s hold, as a failed call's retry is.
 	 */
 	async compact(
 		customInstructions?: string,
@@ -1609,6 +1614,7 @@ export class SessionMaintenance {
 		retryController?: AbortController,
 		onCommitted?: () => void,
 		visibleOnly = this.#requiresVisibleCompaction(),
+		afterFailedRequest = false,
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		if (
@@ -1797,6 +1803,7 @@ export class SessionMaintenance {
 						compactionAbortController,
 						markCommitted,
 						visibleOnly,
+						afterFailedRequest,
 					),
 				);
 			}
@@ -2007,6 +2014,7 @@ export class SessionMaintenance {
 							codexCompaction,
 						},
 						compactionCandidates,
+						afterFailedRequest,
 					);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
@@ -2089,6 +2097,7 @@ export class SessionMaintenance {
 							compactionAbortController,
 							markCommitted,
 							visibleOnly,
+							true,
 						),
 					);
 				} catch (fallbackError) {
@@ -2849,11 +2858,19 @@ export class SessionMaintenance {
 		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
 		if (!preparation) return clear();
 		const signal = run.controller.signal;
+		// `remote` was passed over because its native attempt failed for good this cycle: route as after a failed call.
+		// With `remote` out of the method order (a route of the session cannot read its result), it was not passed over
+		// for that failure, which an earlier requested model's cycle may have left behind.
+		const afterFailedRequest =
+			method !== "remote" &&
+			resolveCompactionMethodOrder(settings.methodOrder).includes("remote") &&
+			this.#nativeSpeculationFailed(model);
 		let armed: ArmedSpeculation;
 		if (method === "handoff") {
 			const generated = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 				autoTriggered: true,
 				signal,
+				afterFailedRequest,
 			});
 			if (!generated) return clear();
 			const { summary, details } = handoffSummaryFromDocument(generated.document, preparation);
@@ -2904,6 +2921,7 @@ export class SessionMaintenance {
 					preferWebsockets: false,
 				},
 				candidates,
+				afterFailedRequest,
 			);
 			armed = {
 				result: {
@@ -4222,6 +4240,7 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		options?: SummaryOptions,
 		precomputedCandidates?: Model[],
+		afterFailedRequest = false,
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
@@ -4240,7 +4259,7 @@ export class SessionMaintenance {
 			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
 			let candidate: Model | undefined;
 			try {
-				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk);
+				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk, afterFailedRequest);
 			} catch (error) {
 				if (signal.aborted) throw error;
 				cooling = error;
@@ -5889,6 +5908,11 @@ export class SessionMaintenance {
 			/** A preceding shake already rewrote history before this fallback attempt. */
 			fallbackFromShake?: boolean;
 			/**
+			 * A preferred method before this one failed its request: each route request of this and each later method
+			 * asks as without the hold of `retry.fallbackReturn`, as the summary walk after a failed attempt does.
+			 */
+			afterFailedRequest?: boolean;
+			/**
 			 * This call services an explicit model-requested rollover
 			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
 			 * falls through to ordinary summary compaction when the experimental
@@ -5949,6 +5973,7 @@ export class SessionMaintenance {
 		const startIndex = options.methodIndex ?? 0;
 		let methodIndex = -1;
 		let method: CompactionMethod | undefined;
+		let skippedFailedNative = false;
 		for (let index = startIndex; index < methods.length; index++) {
 			const candidate = methods[index];
 			if (
@@ -5983,6 +6008,7 @@ export class SessionMaintenance {
 				logger.debug("Skipping native compaction after a failed speculative attempt", {
 					model: `${liveModel.provider}/${liveModel.id}`,
 				});
+				skippedFailedNative = true;
 				continue;
 			}
 			method = candidate;
@@ -5995,6 +6021,12 @@ export class SessionMaintenance {
 				? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
 				: COMPACTION_CHECK_NONE;
 		}
+		// The method after a failed request (an earlier method of this pass, or the native attempt skipped above)
+		// is routed without `retry.fallbackReturn`'s hold, as a failed call's retry is. The skipped attempt joins
+		// `options`, so a later method (after a shake, a blocked snapcompact or a summary that did not reduce the
+		// context) inherits it as it inherits an earlier method's failure.
+		if (skippedFailedNative) options = { ...options, afterFailedRequest: true };
+		const afterFailedRequest = options.afterFailedRequest === true;
 
 		// A speculative pass may have already produced this compaction's summary
 		// in the background. Claiming consumes the slot either way: an in-flight
@@ -6331,6 +6363,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					autoTriggered: true,
 					signal: autoCompactionSignal,
+					afterFailedRequest,
 				});
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
@@ -6363,7 +6396,7 @@ export class SessionMaintenance {
 					return await this.runAutoCompaction(
 						reason,
 						willRetry,
-						{ ...options, methodIndex: methodIndex + 1 },
+						{ ...options, methodIndex: methodIndex + 1, afterFailedRequest: true },
 						visibleOnly,
 					);
 				}
@@ -6634,7 +6667,13 @@ export class SessionMaintenance {
 					// the soonest cooldown of them all.
 					let candidate: Model | undefined;
 					try {
-						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes, walk);
+						candidate = await this.#host.chooseSideRoute(
+							candidates,
+							autoCompactionSignal,
+							triedRoutes,
+							walk,
+							afterFailedRequest,
+						);
 					} catch (error) {
 						if (autoCompactionSignal.aborted) throw error;
 						lastError ??= error;
@@ -7030,7 +7069,7 @@ export class SessionMaintenance {
 				return await this.runAutoCompaction(
 					reason,
 					willRetry,
-					{ ...options, methodIndex: methodIndex + 1 },
+					{ ...options, methodIndex: methodIndex + 1, afterFailedRequest: true },
 					visibleOnly,
 				);
 			}

@@ -233,3 +233,26 @@ it("a snapshot replace while a continuation owns formerly parked input leaves it
 	expect(f.releases.flat()).toEqual([]);
 	expect(f.agent.hasQueuedMessages()).toBe(false);
 });
+
+it("passes a parked follow-up the next run adopts to the route hook as that run's pending input", async () => {
+	const mock = createMockModel({ handler: { content: ["done"] } });
+	const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+	const pending: Array<readonly AgentMessage[] | undefined> = [];
+	agent.setRouteHook(async ({ model, pending: input }) => {
+		pending.push(input);
+		return { model };
+	});
+	let gateCalls = 0;
+	agent.addBeforeModelCall(() => (++gateCalls === 1 ? { stop: true, requeueUndelivered: true } : undefined));
+	const input = createUserMessage("parked follow-up");
+	agent.followUp(input);
+	await agent.continue();
+	expect(mock.calls).toHaveLength(0);
+	expect(agent.hasHandedOffQueuedMessages()).toBe(true);
+	expect(agent.state.messages).not.toContain(input);
+	await agent.continue();
+	expect(mock.calls).toHaveLength(1);
+	expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("parked follow-up");
+	// The run that adopts the parked delivery chose its route with that delivery counted.
+	expect(pending).toEqual([[input], [input]]);
+});
