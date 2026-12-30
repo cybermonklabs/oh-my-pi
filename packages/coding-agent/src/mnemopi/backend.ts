@@ -184,6 +184,9 @@ export const mnemopiBackend: MemoryBackend = {
 			context: preparation.context,
 			notice: preparation.notice,
 			commit: () => getMnemopiSessionState(session) === state && preparation.commit(),
+			rollback: () => {
+				if (getMnemopiSessionState(session) === state) preparation.rollback?.();
+			},
 		};
 	},
 

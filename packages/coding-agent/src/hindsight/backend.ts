@@ -110,6 +110,9 @@ export const hindsightBackend: MemoryBackend = {
 		return {
 			context: preparation.context,
 			commit: () => session.getHindsightSessionState() === state && preparation.commit(),
+			rollback: () => {
+				if (session.getHindsightSessionState() === state) preparation.rollback?.();
+			},
 		};
 	},
 

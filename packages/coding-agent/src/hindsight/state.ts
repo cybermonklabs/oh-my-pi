@@ -880,7 +880,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (persisted !== undefined) {
 			return {
 				context: persisted.text || undefined,
-				commit: () => this.#commitRecall(generation, persisted.text, false),
+				...this.#stageRecall(generation, persisted.text, false),
 			};
 		}
 
@@ -897,11 +897,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted) return undefined;
 		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).
-		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
+		if (!ok) return { context: undefined, ...this.#stageRecall(generation, "", false) };
 
 		return {
 			context: context ?? undefined,
-			commit: () => this.#commitRecall(generation, context ?? "", true),
+			...this.#stageRecall(generation, context ?? "", true),
 		};
 	}
 
@@ -929,6 +929,33 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			message = `${fresh.length} mental models may be outdated: their last refresh failed, and they stay as is until you refresh them: ${ids}. ${how}. /memory mm list marks them all`;
 		}
 		this.session.emitNotice("warning", message, HINDSIGHT_NOTICE_SOURCE);
+	}
+
+	/**
+	 * Commits a first-turn recall at delivery and gives it back if that turn is cancelled before it
+	 * is sent. A recall it wrote to the transcript stays, but no message follows it, so it is not
+	 * reused: the next turn recalls afresh.
+	 */
+	#stageRecall(
+		generation: number,
+		context: string,
+		persist: boolean,
+	): Pick<MemoryPromptPreparation, "commit" | "rollback"> {
+		let previousSnippet: string | undefined;
+		let committed = false;
+		return {
+			commit: () => {
+				previousSnippet = this.lastRecallSnippet;
+				committed = this.#commitRecall(generation, context, persist);
+				return committed;
+			},
+			rollback: () => {
+				if (!committed || this.#recallGeneration !== generation) return;
+				committed = false;
+				this.hasRecalledForFirstTurn = false;
+				this.lastRecallSnippet = previousSnippet;
+			},
+		};
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */

@@ -324,6 +324,8 @@ interface SystemPromptPreparation {
 	memoryNotice?: MemoryPromptPreparation["notice"];
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
+	/** Give back what {@link commit} published when its turn is cancelled before it is sent. */
+	rollback?(): void;
 }
 
 export interface MountedMCPToolRouteSource {
@@ -3883,6 +3885,7 @@ export class SessionTools {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
 					commit: () => isCurrent() && memory.commit(),
+					rollback: () => memory.rollback?.(),
 				};
 			}
 
@@ -3899,6 +3902,7 @@ export class SessionTools {
 
 			const preparedBase = refreshed?.systemPrompt ?? this.#baseSystemPrompt;
 			const stablePrompt = [...preparedBase, injected];
+			// A promoted recall is not given back: the head keeps it for the next turn's request.
 			return {
 				systemPrompt: stablePrompt,
 				memoryNotice: memory.notice,

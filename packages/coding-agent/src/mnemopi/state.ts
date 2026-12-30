@@ -808,7 +808,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					content: changes.content,
 					details: { scope, memories: changes.memories } satisfies MemoryRecallChangesDetails,
 				},
-				commit: () => this.#commitRecall(generation, persisted.text, undefined),
+				...this.#stageRecall(generation, persisted.text, undefined),
 			};
 		}
 		const truncated = withLoopPhase("mnemopi.recall", () => {
@@ -826,7 +826,34 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// full one, which every later prompt render cuts to the current budget.
 		return {
 			context: record?.text || undefined,
-			commit: () => this.#commitRecall(generation, recall?.text ?? "", record),
+			...this.#stageRecall(generation, recall?.text ?? "", record),
+		};
+	}
+
+	/**
+	 * Commits a first-turn recall at delivery and gives it back if that turn is cancelled before it
+	 * is sent. A recall it wrote to the transcript stays, but no message follows it, so it is not
+	 * reused: the next turn recalls afresh.
+	 */
+	#stageRecall(
+		generation: number,
+		text: string,
+		record: PersistedRecall | undefined,
+	): Pick<MemoryPromptPreparation, "commit" | "rollback"> {
+		let previousSnippet: string | undefined;
+		let committed = false;
+		return {
+			commit: () => {
+				previousSnippet = this.lastRecallSnippet;
+				committed = this.#commitRecall(generation, text, record);
+				return committed;
+			},
+			rollback: () => {
+				if (!committed || this.#recallGeneration !== generation) return;
+				committed = false;
+				this.hasRecalledForFirstTurn = false;
+				this.lastRecallSnippet = previousSnippet;
+			},
 		};
 	}
 
