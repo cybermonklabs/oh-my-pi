@@ -2,33 +2,9 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { createDaemonBrokerClient, DaemonBrokerRejectedError } from "../../src/launch/client";
-import {
-	DAEMON_IDLE_GRACE_ENV,
-	DAEMON_PROJECT_DIR_ENV,
-	DAEMON_RUNTIME_DIR_ENV,
-	type DaemonOperation,
-} from "../../src/launch/protocol";
-
-function restoreEnv(name: string, value: string | undefined): void {
-	if (value === undefined) delete process.env[name];
-	else process.env[name] = value;
-}
-
-function startBroker(projectDir: string, runtimeDir: string): Promise<void> {
-	const previousProjectDir = process.env[DAEMON_PROJECT_DIR_ENV];
-	const previousRuntimeDir = process.env[DAEMON_RUNTIME_DIR_ENV];
-	const previousGrace = process.env[DAEMON_IDLE_GRACE_ENV];
-	process.env[DAEMON_PROJECT_DIR_ENV] = projectDir;
-	process.env[DAEMON_RUNTIME_DIR_ENV] = runtimeDir;
-	process.env[DAEMON_IDLE_GRACE_ENV] = "5000";
-	const broker = startDaemonBrokerFromEnvironment();
-	restoreEnv(DAEMON_PROJECT_DIR_ENV, previousProjectDir);
-	restoreEnv(DAEMON_RUNTIME_DIR_ENV, previousRuntimeDir);
-	restoreEnv(DAEMON_IDLE_GRACE_ENV, previousGrace);
-	return broker;
-}
+import type { DaemonOperation } from "../../src/launch/protocol";
+import { expectOwnBroker, startBroker } from "./helpers";
 
 describe("broker unknown operations", () => {
 	it("rejects an operation it cannot parse on the caller's request instead of stranding it until the client timeout", async () => {
@@ -39,7 +15,9 @@ describe("broker unknown operations", () => {
 
 		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const previousTitle = process.title;
-		const broker = startBroker(projectDir, runtimeDir);
+		// Listening before the first request: a client that finds no endpoint starts a detached broker process of its
+		// own, which takes the scope and outlives the test.
+		const broker = await startBroker(client, projectDir, runtimeDir);
 		try {
 			// After `omp update`, a newer client can reach a broker that predates one of its operations.
 			// A rejection without the request id leaves the call pending until the connection closes
@@ -54,10 +32,11 @@ describe("broker unknown operations", () => {
 
 			// The rejection is scoped to that request; the connection keeps serving known operations.
 			expect((await client.request({ op: "ping" })).op).toBe("ping");
+			await expectOwnBroker(runtimeDir);
 		} finally {
 			await client.request({ op: "shutdown" }).catch(() => undefined);
 			client.close();
-			await broker;
+			await broker.finished;
 			process.title = previousTitle;
 		}
 	}, 10_000);
