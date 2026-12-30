@@ -112,7 +112,8 @@ export interface ParkedAnchors {
 	readonly todo: PendingTool | undefined;
 	/** The turn's clock and partial totals. */
 	readonly turnUsage: TurnUsageTally;
-	readonly backgroundCallIds: readonly string[];
+	/** The parked background calls, each with the details that name its job. */
+	readonly backgroundCallIds: ReadonlyMap<string, unknown>;
 	/** Omit these blocks (and their pending handles): the focus restore redraws the request or live reply. */
 	readonly transientBlocks: ReadonlySet<TranscriptBlock>;
 	/** Read calls retained in the prefix, including reads whose group is deferred until the result. */
@@ -2483,7 +2484,7 @@ export class EventController {
 		return {
 			todo,
 			turnUsage,
-			backgroundCallIds: [...this.#backgroundCallIds],
+			backgroundCallIds: new Map(this.#backgroundCallIds),
 			transientBlocks,
 			readArgs,
 			readAssistants,

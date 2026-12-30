@@ -163,13 +163,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-<<<<<<< HEAD
-||||||| 571236a1085b
-import type { ShakeMode } from "../session/shake-types";
-=======
-import type { ShakeMode } from "../session/shake-types";
 import { attachStorageUserWarnings } from "../session/storage-user-warnings";
->>>>>>> 0937feb22ad2
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -354,12 +348,8 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
-<<<<<<< HEAD
-	cfgDisplayRequestStatusDelaySeconds,
-||||||| 571236a1085b
-=======
 	cfgDisplayReduceMotion,
->>>>>>> 0937feb22ad2
+	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
 	cfgDisplayStepSummaries,
 	cfgDisplayUsageEnabled,
@@ -589,12 +579,8 @@ const cfgLiveUiSettings = combine({
 	"tui.vimStartMode": cfgTuiVimStartMode,
 	"display.pinnedAgents": cfgDisplayPinnedAgents,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
-<<<<<<< HEAD
 	"task.showResolvedModelBadge": cfgTaskShowResolvedModelBadge,
-||||||| 571236a1085b
-=======
 	"display.reduceMotion": cfgDisplayReduceMotion,
->>>>>>> 0937feb22ad2
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleMethodOrder": cfgCompactionIdleMethodOrder,
@@ -4009,14 +3995,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
-<<<<<<< HEAD
 		else if (any("display.subagentLivePreview", "task.showResolvedModelBadge")) this.#renderSubagentList();
-||||||| 571236a1085b
-		if (any("display.subagentLivePreview")) this.#renderSubagentList();
-=======
-		if (any("display.subagentLivePreview")) this.#renderSubagentList();
 		if (any("display.reduceMotion")) this.#eventController.applyAssistantTextRenderers();
->>>>>>> 0937feb22ad2
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||
@@ -4473,18 +4453,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		return title ? [{ t: title, s: "em" }] : undefined;
 	}
 
-<<<<<<< HEAD
 	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
-		this.#uiHelpers.discardParkedView();
-||||||| 571236a1085b
-	rebuildChatFromMessages(): void {
-=======
-	rebuildChatFromMessages(): void {
-		this.#rebuildChatFromMessages();
+		this.#rebuildChatFromMessages(undefined, options);
 	}
 
-	#rebuildChatFromMessages(resetLive?: Set<TranscriptBlock>): void {
->>>>>>> 0937feb22ad2
+	#rebuildChatFromMessages(resetLive?: Set<TranscriptBlock>, options?: { readonly reuseRows?: boolean }): void {
+		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
@@ -4498,28 +4472,20 @@ export class InteractiveMode implements InteractiveModeContext {
 				live.add(tool.block);
 			}
 		}
-<<<<<<< HEAD
 		for (const tool of this.#eventController.takeDisplaceableComponents()) {
 			tool.seal();
 		}
 		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory,
-			includeLiveTranscript: true,
-		});
-||||||| 571236a1085b
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-		});
-=======
 		const { context, from } =
 			resetLive === undefined
 				? this.#uiHelpers.buildTranscriptContext()
 				: {
-						context: this.viewSession.buildTranscriptSessionContext({ collapseCompactedHistory: true }),
+						context: this.viewSession.buildTranscriptSessionContext({
+							collapseCompactedHistory: true,
+							includeLiveTranscript: true,
+						}),
 						from: undefined,
 					};
->>>>>>> 0937feb22ad2
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
@@ -4541,11 +4507,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			live.delete(resolved.block);
 		}
-<<<<<<< HEAD
-		this.transcriptBlocks = new WeakMap();
+		// Every call still in `livePendingTools` keeps its live card across the rebuild, also one the replay does
+		// not draw (still executing, or behind the cap or the cut), so the strip after the transcript mounts no
+		// second card for it.
+		for (const toolCallId of livePendingTools.keys()) preservedLiveToolCallIds.add(toolCallId);
+		this.transcriptBlocks = new BlockIndex();
 		const replayHistory = () => {
 			try {
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				this.renderSessionContext(context, { preservedLiveToolCallIds, transcriptFromEntryId: from });
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
@@ -4570,15 +4539,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#eventController.reconcileReadGroupAfterRebuild(live);
 			return;
 		}
-||||||| 571236a1085b
-		this.transcriptBlocks = new WeakMap();
-=======
-		// Every call still in `livePendingTools` keeps its live card across the rebuild, also one the replay does
-		// not draw (still executing, or behind the cap or the cut), so the strip after the transcript mounts no
-		// second card for it.
-		for (const toolCallId of livePendingTools.keys()) preservedLiveToolCallIds.add(toolCallId);
-		this.transcriptBlocks = new BlockIndex();
->>>>>>> 0937feb22ad2
 		this.#frame.welcomeBlock = undefined;
 		// One update for the whole replay: in Tern each update walks the whole transcript.
 		batch(() => {
@@ -4588,13 +4548,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-<<<<<<< HEAD
 				replayHistory();
-||||||| 571236a1085b
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
-=======
-				this.renderSessionContext(context, { preservedLiveToolCallIds, transcriptFromEntryId: from });
->>>>>>> 0937feb22ad2
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
@@ -5824,30 +5778,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.setPlanReferencePath(options.planFilePath);
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
-<<<<<<< HEAD
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
+					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.#requestedModel;
 				compactOutcome = await this.handleCompactCommand(undefined, undefined, transitionModel, {
 					internalGuidance: compactionPrompt,
 					readerModel,
-				});
-||||||| 571236a1085b
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
-				compactOutcome = await this.handleCompactCommand(
-					undefined,
-					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
-					{ internalGuidance: compactionPrompt, readerModel },
-				);
-=======
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.#requestedModel;
-				compactOutcome = await this.handleCompactCommand(
-					undefined,
-					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
 					// The pick's origin: a person's plan approval is input from outside the session.
-					{ internalGuidance: compactionPrompt, readerModel, origin: options.origin },
-				);
->>>>>>> 0937feb22ad2
+					origin: options.origin,
+				});
 			}
 		} finally {
 			this.session.clearPlanInternalAbortPending();
@@ -7320,20 +7257,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A user quit removes the record. `/restart` re-reports first: dispose may have just persisted
 		// the session, so the record gains its `--restore`.
 		if (options?.clearResume) clearProgramResume();
-<<<<<<< HEAD
 		else {
 			reportProgramResume();
 			disposeProgramResume();
 		}
-||||||| 571236a1085b
-		else disposeProgramResume();
-		popTerminalTitle();
-=======
-		else disposeProgramResume();
-		// Settle before the application-owned title pop: stop's backlog drop cannot replay that stack.
+		// Settle before the application-owned title pop in stop(): stop's backlog drop cannot replay that stack.
 		await this.shell.host?.driver.settleOutput();
-		popTerminalTitle();
->>>>>>> 0937feb22ad2
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
 		try {
@@ -7732,33 +7661,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#sessionInfoOverlayHandle?.close();
 	}
 
-<<<<<<< HEAD
-	resetTranscript(): void {
-		this.#uiHelpers.discardParkedView();
-		this.transcriptBlocks = new WeakMap();
-		this.#frame.welcomeBlock = undefined;
-		this.#headerBlocks = [];
-		this.shell.transcript.clear();
-		this.#frame.showWelcome();
-		this.#syncHeaderExtras();
-||||||| 571236a1085b
-	resetTranscript(): void {
-		this.transcriptBlocks = new WeakMap();
-		this.#frame.welcomeBlock = undefined;
-		this.#headerBlocks = [];
-		this.shell.transcript.clear();
-		this.#frame.showWelcome();
-		this.#syncHeaderExtras();
-=======
-	replaceResetDisplay(): void {
+	replaceResetDisplay(options?: { sessionReplaced?: boolean }): void {
 		// Both the off-screen blocks and their maps belong to the superseded replay.
 		this.#uiHelpers.supersedeReplays();
 		this.shell.transcript.abort();
 		this.#presenter.withResetExecRuns(live => {
-			this.clearTransientSessionUi();
+			this.clearTransientSessionUi(options);
 			this.#rebuildChatFromMessages(live);
 		});
->>>>>>> 0937feb22ad2
 		this.#commandController.clearCommandReport();
 	}
 
