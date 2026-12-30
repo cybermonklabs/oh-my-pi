@@ -193,6 +193,18 @@ impl PlatformFileLock {
 		drop(self.handle.take());
 		Ok(())
 	}
+
+	/// A named mutex has no file, so a Windows lock has nothing to remove as it
+	/// is let go.
+	#[allow(
+		clippy::unused_self,
+		clippy::missing_const_for_fn,
+		clippy::unnecessary_wraps,
+		reason = "uniform cross-platform interface"
+	)]
+	pub fn remove_file(&self, _path: &str) -> io::Result<()> {
+		Ok(())
+	}
 }
 
 #[cfg(test)]

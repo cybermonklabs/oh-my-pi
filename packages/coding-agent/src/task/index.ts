@@ -2303,7 +2303,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 				signal,
-				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
+				...(tools
+					? {
+							onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result),
+							// A parked subagent has no live widget, and its text is the parent's to hold until the
+							// adoption ends. Let go of it at every park (`registry/agent-lifecycle.ts`).
+							onPark: () => tools.forget(),
+						}
+					: {}),
 				onProgress: progress => {
 					latestProgress = { ...progress, ...taskFileMetadata, recentTools: progress.recentTools.slice() };
 					onUpdate?.({

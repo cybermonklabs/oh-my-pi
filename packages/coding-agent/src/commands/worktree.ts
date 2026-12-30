@@ -63,7 +63,8 @@ export default class Worktree extends Command {
 			description: "Reason recorded for --lock (add)",
 		}),
 		all: Flags.boolean({
-			description: "Clear every entry, including live PR-checkout worktrees (clear)",
+			description:
+				"Clear every entry, including live PR-checkout worktrees; a task-isolation slot a run holds the lease of stays, whatever it holds (clear)",
 			default: false,
 		}),
 		"dry-run": Flags.boolean({
