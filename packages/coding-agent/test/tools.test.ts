@@ -1463,6 +1463,60 @@ describe("Coding Agent Tools", () => {
 			},
 		);
 
+		it("does not move a command to the background on a steer once main cancelled its job", async () => {
+			const { tool, asyncJobManager, deliveries } = managedBash();
+			const register = vi.spyOn(asyncJobManager, "register");
+			const updates: string[] = [];
+			const steering = new AbortController();
+			const release = path.join(testDir, "cancelled-release");
+			const running = tool
+				.execute(
+					"steer",
+					{
+						command: `printf 'start\\n'; while [ ! -e '${release.replaceAll("\\", "/")}' ]; do sleep 0.01; done; printf 'done\\n'`,
+						timeout: 30,
+					},
+					undefined,
+					update => {
+						updates.push(update.content?.find(block => block.type === "text")?.text ?? "");
+					},
+					{
+						...createTestToolContext([]),
+						toolCall: {
+							batchId: "batch-1",
+							index: 0,
+							total: 1,
+							toolCalls: [{ id: "steer", name: "bash" }],
+							steeringSignal: steering.signal,
+						},
+					},
+				)
+				.then(
+					result => ({ jobId: result.details?.async?.jobId, error: undefined as unknown }),
+					(error: unknown) => ({ jobId: undefined, error }),
+				);
+			try {
+				await until(() => updates.some(text => text.includes("start")), "the command's first output");
+				const jobId = register.mock.results[0]?.value as string;
+				expect(asyncJobManager.getJob(jobId)).toMatchObject({ status: "running", foreground: true });
+				// Main cancels the hidden row in the tick before a message steers the call.
+				expect(asyncJobManager.cancel(jobId)).toBeTrue();
+				steering.abort();
+				const outcome = await running;
+				expect(outcome.jobId).toBeUndefined();
+				// The call ends as an abort with the output so far (the test's tool wrapper rethrows it as an Error).
+				expect(outcome.error).toBeInstanceOf(Error);
+				expect((outcome.error as Error).message).toContain("start");
+				expect(asyncJobManager.getAllJobs()).toEqual([]);
+				await asyncJobManager.waitForAll();
+				await asyncJobManager.drainDeliveries({ timeoutMs: 1 });
+				expect(deliveries).toEqual([]);
+			} finally {
+				fs.writeFileSync(release, "");
+				await running;
+			}
+		});
+
 		it("should background instead of timing out when auto-background wait exceeds the effective timeout", async () => {
 			const { tool, asyncJobManager, deliveries } = managedBash();
 			// Undercut the effective timeout through the production clamp seam so the backgrounded

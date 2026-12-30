@@ -531,6 +531,33 @@ describe("AsyncJobManager", () => {
 		await manager.dispose();
 	});
 
+	test("promotes under onlyIfRunningInForeground only a row that still runs in the foreground", async () => {
+		const { manager, completions } = recordingManager();
+		const gate = Promise.withResolvers<string>();
+		const cancelled = manager.register("bash", "cancelled", () => gate.promise, { foreground: true });
+		const settled = manager.register("bash", "settled", async () => "done", { foreground: true });
+		const live = manager.register("bash", "live", () => gate.promise, { foreground: true });
+		// Main cancels the hidden row while its caller still decides from what it saw of it.
+		expect(manager.cancel(cancelled)).toBeTrue();
+		await manager.getJob(settled)?.promise;
+		const onlyLive = { onlyIfRunningInForeground: true };
+
+		expect(manager.backgroundJob(cancelled, onlyLive)).toBeFalse();
+		expect(manager.backgroundJob(settled, onlyLive)).toBeFalse();
+		expect(manager.backgroundJob("unknown", onlyLive)).toBeFalse();
+		expect(manager.backgroundJob(live, onlyLive)).toBeTrue();
+		// Already visible: the condition refuses it again, where a plain promotion reports success.
+		expect(manager.backgroundJob(live, onlyLive)).toBeFalse();
+		expect(manager.backgroundJob(live)).toBeTrue();
+		expect(manager.getAllJobs().map(job => job.id)).toEqual([live]);
+
+		gate.resolve("released");
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(completions.map(c => c.jobId)).toEqual([live]);
+		await manager.dispose();
+	});
+
 	test("evicts a consumed settled row on the short grace instead of full retention", async () => {
 		const manager = new AsyncJobManager({ consumedResultEvictionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "delivered", async () => "done");

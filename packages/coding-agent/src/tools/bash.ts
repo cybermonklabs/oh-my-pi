@@ -43,6 +43,7 @@ import {
 	formatAsyncJobLabel,
 	type NotifyPattern,
 	OutputNotifier,
+	promoteRunningForegroundJob,
 	raceJobSettlement,
 	resolveAutoBackgroundWaitMs,
 } from "../async";
@@ -2334,10 +2335,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}
-			job.background();
-			autoBgManager.backgroundJob(job.jobId, {
+			// Main may have cancelled the row, or the command may have settled, while the wait reported:
+			// promote only a row that still runs in the foreground.
+			const promotion = promoteRunningForegroundJob(autoBgManager, job.jobId, {
 				foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
 			});
+			if (promotion === "settled") {
+				const settled = await job.completion;
+				if (settled.kind === "completed") return settled.result;
+				throw settled.error;
+			}
+			if (promotion === "ended") throw new ToolAbortError(job.getLatestText() || "[aborted]");
+			job.background();
 			// "steer": a queued user/peer message arrived mid-wait — background
 			// the command (it keeps running) so the message injects promptly.
 			// "approval": a tool command is asking the user; the prompt stays open while the job runs on.

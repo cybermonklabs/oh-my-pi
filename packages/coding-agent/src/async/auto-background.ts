@@ -5,6 +5,8 @@
  * settlement race against abort/steering signals.
  */
 
+import type { AsyncJobManagerApi } from "./job-manager";
+
 /** Foreground window shared by bash commands and eval cells. */
 export const FOREGROUND_WINDOW_MS = 60_000;
 
@@ -74,4 +76,35 @@ export async function raceJobSettlement<C>(
 		signal?.removeEventListener("abort", onAbort);
 		steeringSignal?.removeEventListener("abort", onSteer);
 	}
+}
+
+/** How {@link promoteRunningForegroundJob} left a foreground-backed job. */
+export type ForegroundJobPromotion = "promoted" | "settled" | "ended";
+
+/**
+ * Promote a foreground-backed job whose wait ended before it settled, only while
+ * its row still runs in the foreground. While the wait reported, main may have
+ * cancelled the row, or the job settled; `stopped` refuses a job its caller knows
+ * is being stopped. A refused row is released, and cancelled when it still runs,
+ * so it never shows as a background job: "settled" = it completed or failed and
+ * its outcome answers the call; "ended" = it was cancelled or stopped, or is gone.
+ */
+export function promoteRunningForegroundJob(
+	manager: Pick<AsyncJobManagerApi, "backgroundJob" | "cancel" | "getJob" | "releaseForegroundJob">,
+	jobId: string,
+	options: { foregroundWindowSpent: boolean; stopped?: boolean },
+): ForegroundJobPromotion {
+	if (
+		!options.stopped &&
+		manager.backgroundJob(jobId, {
+			foregroundWindowSpent: options.foregroundWindowSpent,
+			onlyIfRunningInForeground: true,
+		})
+	) {
+		return "promoted";
+	}
+	const status = manager.getJob(jobId)?.status;
+	if (status === "running") manager.cancel(jobId);
+	manager.releaseForegroundJob(jobId);
+	return status === "completed" || status === "failed" ? "settled" : "ended";
 }

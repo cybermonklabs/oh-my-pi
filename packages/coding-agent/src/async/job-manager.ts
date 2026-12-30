@@ -480,6 +480,12 @@ export interface AsyncJobRunContext {
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
 
+/** Options of {@link AsyncJobManagerApi.backgroundJob}; the manager that owns the row checks its condition. */
+export interface AsyncJobBackgroundOptions extends Pick<AsyncJob, "foregroundWindowSpent"> {
+	/** Refuse promotion once the job has settled, was cancelled, or is already visible. */
+	onlyIfRunningInForeground?: boolean;
+}
+
 /**
  * The job surface sessions, tools and subagents use on their root's manager.
  * {@link AsyncJobManager} implements it on the root's thread; a subagent worker
@@ -541,8 +547,8 @@ export interface AsyncJobManagerApi {
 	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[];
 	/** Every background job row. */
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
-	/** Promote a foreground-backed job to a background job; false for unknown ids. */
-	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean;
+	/** Promote a foreground-backed job to a background job; false for unknown ids or a condition its row fails. */
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
 	releaseForegroundJob(jobId: string): void;
 	/**
@@ -1081,11 +1087,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Promote a foreground-backed job to a real background job: it becomes
 	 * visible to listings and its completion is delivered (re-enqueued when it
-	 * already settled during the foreground wait). Returns false for unknown ids.
+	 * already settled during the foreground wait). Returns false for unknown ids,
+	 * and for a row that fails `options`: a caller decided from what it saw of the
+	 * row before, and main may have cancelled it since (a worker asks over a bridge).
 	 */
-	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean {
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
 		const job = this.#jobs.get(jobId);
 		if (!job) return false;
+		if (options?.onlyIfRunningInForeground && (job.status !== "running" || !job.foreground)) return false;
 		if (!job.foreground) return true;
 		if (options?.foregroundWindowSpent) job.foregroundWindowSpent = true;
 		job.foreground = undefined;

@@ -20,6 +20,7 @@ import type { JobWidgetView } from "../../tools/details/job-widget";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
+	type AsyncJobBackgroundOptions,
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
@@ -206,7 +207,8 @@ export type AsyncJobManagerProtocol = {
 	getAllJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	/** `computeOwnerWake` on main; `registry` arrives as main's own registry. */
 	ownerWake: RpcMethod<[registry: AgentRegistryApi | undefined, agentId: string | undefined], OwnerWake>;
-	backgroundJob: RpcMethod<[jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">], boolean>;
+	/** Main checks the options' condition against its live row, not the worker's snapshot of it. */
+	backgroundJob: RpcMethod<[jobId: string, options?: AsyncJobBackgroundOptions], boolean>;
 	releaseForegroundJob: RpcMethod<[jobId: string], void>;
 	setForegroundWindowSpent: RpcMethod<[jobId: string, generation: number, spent: boolean | undefined], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined, holdingOnly?: boolean], AsyncJobDeliveryState>;
