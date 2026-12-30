@@ -521,18 +521,22 @@ interface DialectQueries {
 	 * one. On MySQL also the session's last part, the last one starting before
 	 * the size: its start (`tail_part`) and the SHA-256 in hex of its start in
 	 * decimal, ":" and its bytes (`tail_digest`), both null when there is none.
+	 * Its row is `kind` 0; beside it, and only beside it, one row of kind 1,
+	 * all its other columns null, for the session's first part when it has
+	 * any, so an answer that holds a part of the file without its session row
+	 * is the client's (see {@link ChunksStartRow}). Every row says its `path`.
 	 */
 	readChunksStart: Statement;
 	/**
 	 * The parts that start from `@next` up to, not including, `@end`, in
-	 * `start_offset` order: one page. On PostgreSQL and SQLite the page is
-	 * empty unless the part at `@anchor` still has the row identity
-	 * `@anchor_id`, checked in the same statement. On SQLite it is also empty
-	 * unless the part at `@last` (the last one the read has fetched, -1 before
-	 * the first page) still holds `@last_content`. MySQL checks neither; its
-	 * read checks the session's last part against `tail_digest` when it
-	 * fetches it, and what it yielded, when it ends or is closed, with
-	 * {@link readChunksDigest}.
+	 * `start_offset` order, each with its `path`: one page. On PostgreSQL and
+	 * SQLite the page is empty unless the part at `@anchor` still has the row
+	 * identity `@anchor_id`, checked in the same statement. On SQLite it is
+	 * also empty unless the part at `@last` (the last one the read has
+	 * fetched, -1 before the first page) still holds `@last_content`. MySQL
+	 * checks neither; its read checks the session's last part against
+	 * `tail_digest` when it fetches it, and what it yielded, when it ends or
+	 * is closed, with {@link readChunksDigest}.
 	 */
 	readParts: Statement;
 	/**
@@ -1271,9 +1275,12 @@ interface RangeRow extends PathRow {
  * and `first_id` that part's row identity (a rowid on SQLite, as text past
  * 2^53, which a JavaScript number does not hold exactly; `xmin` as text on
  * PostgreSQL), null on MySQL or when there is no such part; the title
- * columns are the row's.
+ * columns are the row's. `kind` is 0 on the session's row and 1 on the row
+ * of its first part, which says only its path.
  */
-interface ChunksStartRow extends TitleColumns {
+interface ChunksStartRow extends TitleColumns, PathRow {
+	/** 0 on the session row, 1 on its first part's (see `DialectQueries.readChunksStart`). */
+	kind: number | bigint | string;
 	byte_len: number | bigint | string | null;
 	content_len: number | bigint | string;
 	head: ArrayBufferView | null;
@@ -1290,7 +1297,7 @@ interface ChunksStartRow extends TitleColumns {
  * only `readPartsTo` has, the bytes before the limit of the part a read with
  * one stops in, whose `content` is then null (see `DialectQueries.readPartsTo`).
  */
-interface PartRow {
+interface PartRow extends PathRow {
 	start_offset: number | bigint | string;
 	content: string | null;
 	cut?: ArrayBufferView | null;
@@ -1377,9 +1384,10 @@ interface HashRow {
 
 /**
  * A row's path: alone, as a lookup or a lock answers it; or on every row of a one-file read, the path the row is
- * stored under, which `readFull`, `readSlices`, `readFrom` and `readRange` project: each reads one file by its path,
- * so a row a client moved in from another file — a part with the very offset and length this file's has — answers
- * under that file's path and is refused ({@link rowOfPath}).
+ * stored under, which `readFull`, `readSlices`, `readFrom`, `readRange` and the chunked read's statements
+ * (`readChunksStart`, `readParts`, `readPartsTo`) project: each reads one file by its path, so a row a client moved
+ * in from another file — a part with the very offset and length this file's has — answers under that file's path
+ * and is refused ({@link rowOfPath}).
  */
 interface PathRow {
 	path: string;
@@ -1739,8 +1747,9 @@ const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
  * start within its span of where the read is, so at most this much plus the
  * part that starts last. The parts of a full write and of a batch of appends
  * are at most {@link PART_BYTES}; a line appended alone is one part of its own
- * length, so a page stays within 16 MiB while no line appended alone is
- * longer than 4 MiB.
+ * length, so a page's parts stay within 16 MiB while no line appended alone
+ * is longer than 4 MiB. Each part's row also says its path ({@link PathRow}):
+ * a page returns the path once per part beside those bytes.
  */
 const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
 /**
@@ -3420,13 +3429,21 @@ function buildQueries(
 					? `, (SELECT t.start_offset ${tailPart}) AS tail_part, ` +
 						`(SELECT ${partDigestOf("t.start_offset", "cast(t.content AS binary)")} ${tailPart}) AS tail_digest`
 					: "") +
-				` FROM ${table} AS r WHERE r.path = @path`,
+				`, 0 AS kind, r.path FROM ${table} AS r WHERE r.path = @path` +
+				// The session's first part, beside its row and only there (`ownSession`): an answer that leaves the
+				// row out still holds a part of the file, which the read refuses rather than read as a file that is
+				// not there; a file whose row a delete removed and whose parts are left reads as not there. No byte
+				// of the part comes back, only its path.
+				` UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL` +
+				(mysql ? ", NULL, NULL" : "") +
+				`, 1, q.path FROM ${parts} AS q WHERE q.path = @path AND ${ownSession} AND q.start_offset = ` +
+				`(SELECT min(m.start_offset) FROM ${parts} AS m WHERE m.path = @path) ORDER BY kind`,
 		),
-		readParts: sql(`SELECT start_offset, content ${pageOfParts}`),
+		readParts: sql(`SELECT start_offset, content, path ${pageOfParts}`),
 		readPartsTo: sql(
 			`SELECT start_offset, CASE WHEN ${pastCut} THEN NULL ELSE content END AS content, ` +
 				`CASE WHEN ${pastCut} THEN substr(${contentBytes}, 1, ${position(`${bigint("@cut")} - start_offset`)}) ` +
-				`END AS cut ${pageOfParts}`,
+				`END AS cut, path ${pageOfParts}`,
 		),
 		// The halves of each item's SHA-256 in hex, read as unsigned 64-bit integers, XORed and printed in hex
 		// again. `CAST(content AS binary)` keeps the bytes (utf8mb4_bin's PAD SPACE only affects comparisons).
@@ -9495,12 +9512,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		maxBytes?: number,
 	): Promise<{ row: ChunksStartRow; size: number }> {
 		const { row_from, take } = readFromBounds(fromByte, maxBytes);
-		const [row] = (await this.#exclusive(async () => {
+		const rows = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
 			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take });
 		})) as ChunksStartRow[];
-		if (!row) throw enoent(path);
+		// Every row is this file's own ({@link rowOfPath}), and one is its session row (`kind` 0). The statement reads
+		// the session's first part only beside that row, so an answer that holds the part without the row is the
+		// client's, and is refused rather than read as a file that is not there ({@link refuseOrphanParts}).
+		let row: ChunksStartRow | undefined;
+		let parts = 0;
+		for (const each of rows) {
+			rowOfPath(each.path, path, "readChunksStart.path");
+			if (rowKind(each.kind, "readChunksStart.kind", 1) === 1) parts++;
+			else if (row === undefined) row = each;
+			else columnRefused(CLIENT_ROWS_OVERLAP, "readChunksStart.kind");
+		}
+		if (row === undefined) {
+			refuseOrphanParts(parts, path, "readChunksStart.kind");
+			throw enoent(path);
+		}
 		const size = this.#measured(path, row.byte_len, "readChunksStart.byte_len");
 		pass.title = rowTitle(row);
 		return { row, size };
@@ -9536,6 +9567,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// With `length`, the byte no page fetches a part from or a byte past (`DialectQueries.readPartsTo`).
 		const cut = length === undefined ? null : stop;
 		const page = cut === null ? this.#q.readParts : this.#q.readPartsTo;
+		const pagePath = cut === null ? "readParts.path" : "readPartsTo.path";
 		if (toEnd && row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
 			const start = rowCount(row.tail_part, "readChunksStart.tail_part");
 			pass.tail = { start, digest: Buffer.from(row.tail_digest, "hex"), fetched: false };
@@ -9585,6 +9617,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// first part follows bytes another query fetched, so only there is another start a read conflict.
 			let paged = false;
 			for (const part of parts) {
+				// A part of another file, even at this file's very offset and length, is the client's ({@link rowOfPath}).
+				rowOfPath(part.path, path, pagePath);
 				const start = rowCount(part.start_offset, "readParts.start_offset");
 				if (paged && start < pass.next) columnRefused(CLIENT_ROWS_OVERLAP, "readParts.start_offset");
 				if (paged && start > pass.next) columnRefused(CLIENT_ROWS_SHORT_OF_WINDOW, "readParts.start_offset");

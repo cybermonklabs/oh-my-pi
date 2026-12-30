@@ -172,7 +172,7 @@ const STAGED_BYTES =
 const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
 const CHUNKS_PAGE =
-	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+	/^SELECT start_offset, content, path FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 /** An exact range read: each row's own count of the range's bytes it holds, and those bytes, cut in the query. */
 const RANGE_READ = /^SELECT kind, start_offset, want, bytes, size, path FROM \(SELECT 0 AS kind, 0 AS start_offset, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
@@ -551,7 +551,8 @@ function answer(
 		return reply(size === undefined ? [] : [{ byte_len: size }]);
 	}
 	if (CHUNKS_START.test(sql)) {
-		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row.
+		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row. Its row, and
+		// beside it its first part's, each with its kind and its path, as the statement projects them.
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
@@ -562,13 +563,18 @@ function answer(
 				head: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
+				kind: 0,
+				path: session,
 			},
+			...(size > 0 ? [{ kind: 1, path: session }] : []),
 		]);
 	}
 	if (CHUNKS_PAGE.test(sql)) {
 		// A page from `next` (the second value): the session's one part when the page starts at it.
 		const size = server.sessions.get(first) ?? 0;
-		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
+		return reply(
+			size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size), path: first }] : [],
+		);
 	}
 	if (RANGE_READ.test(sql)) {
 		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole. Each

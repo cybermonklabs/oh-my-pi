@@ -464,7 +464,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let paged = 0;
 		let pages = 0;
 		const { client } = recordQueries(raw, (query, rows) => {
-			if (!query.startsWith("SELECT start_offset, content FROM")) return;
+			if (!query.startsWith("SELECT start_offset, content, path FROM")) return;
 			pages++;
 			for (const row of rows as Array<{ content: string }>) paged += Buffer.byteLength(row.content);
 		});
@@ -590,7 +590,9 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let fetched = 0;
 		const { client } = recordQueries(raw, (_query, rows) => {
 			for (const row of rows as Array<Record<string, unknown>>) {
-				for (const value of Object.values(row)) {
+				for (const [column, value] of Object.entries(row)) {
+					// The path a row says it is stored under is no byte of the session.
+					if (column === "path") continue;
 					if (typeof value === "string") fetched += Buffer.byteLength(value);
 					else if (value instanceof Uint8Array) fetched += value.byteLength;
 				}
