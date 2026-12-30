@@ -472,57 +472,20 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-<<<<<<< HEAD
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start. An
-		// agent run elsewhere never gets one; its bus receiver takes the message.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
-			return {
-				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
-				details: { message: { op: "send", from: senderId, to } },
-			};
-		}
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
-			{ to, message: content, progress, remote },
-		);
-||||||| 571236a1085b
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
-			return {
-				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
-				details: { message: { op: "send", from: senderId, to } },
-			};
-		}
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
-			{ to, message: content, progress, remote },
-		);
-=======
 		const deps = {
 			registry,
 			senderId,
 			sessionFileHint: session.getSessionFile?.(),
+<<<<<<< HEAD
+||||||| 571236a1085b
+=======
 			storage: sessionTreeStorage(session),
+>>>>>>> 0937feb22ad2
 			resolveLocalNames: !remote,
 		};
 		const params = { to, message: content, progress, remote };
 		const manager = session.asyncJobManager;
 		const result = manager ? enqueueSend(manager, deps, params) : await executeSend(deps, params);
->>>>>>> 0937feb22ad2
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;
 		return {
