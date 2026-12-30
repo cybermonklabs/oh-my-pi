@@ -5,6 +5,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import taskLabelSystemPrompt from "../prompts/system/task-label.md" with { type: "text" };
+import { noConversation } from "../session/provider-send";
 import { generateSessionTitle } from "../utils/title-generator";
 
 const TASK_LABEL_SYSTEM_PROMPT = prompt.render(taskLabelSystemPrompt);
@@ -31,8 +32,10 @@ export async function generateTaskLabel(
 	const text = assignment.trim();
 	if (!text) return null;
 	try {
+		// The label carries the assignment the parent hands the subagent, not a conversation.
 		const label = await generateSessionTitle(
 			text,
+			noConversation("task-label"),
 			registry,
 			settings,
 			sessionId,

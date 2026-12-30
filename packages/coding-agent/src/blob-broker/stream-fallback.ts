@@ -54,12 +54,14 @@ export function wrapStreamFnWithBlobUrlFallback(
 						continue;
 					}
 					// OpenAI's `cyber_policy` refusal judges the content, not the image source: it ends the request,
-					// which is not sent again with another source.
+					// which is not sent again with another source. Nor is a held refusal (a model-call guard's: the
+					// cost cap, a cooling route): nothing went out, no provider judged the image source, and it is final.
 					if (
 						event.type === "error" &&
 						!sawAttemptContent &&
 						event.error.stopReason === "error" &&
-						!AIError.isCyberPolicyRefusal(event.error)
+						!AIError.isCyberPolicyRefusal(event.error) &&
+						!AIError.isHeldModelCall(event.error)
 					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),

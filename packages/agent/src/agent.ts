@@ -63,6 +63,7 @@ import {
 	toolKeyForPrefix,
 	toolSpecsFingerprint,
 } from "./append-only-context";
+import { holdModelCall } from "./model-call-hold";
 import { agentPauseGate } from "./pause";
 import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { isProviderRefusalMessage } from "./replay-policy";
@@ -1514,7 +1515,8 @@ export class Agent {
 		{
 			model = this.#state.model,
 			systemPrompt = this.#state.systemPrompt,
-		}: { model?: Model; systemPrompt?: string[] } = {},
+			ticket,
+		}: { model?: Model; systemPrompt?: string[]; ticket?: object } = {},
 	): Promise<Context> {
 		if (!model) throw new Error("No active model on agent");
 		const tools = this.normalizeNativeTools(model);
@@ -1524,7 +1526,11 @@ export class Agent {
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		if (this.#transformProviderContext) {
-			context = await this.#transformProviderContext(context, model, SIDE_REQUEST);
+			context = await this.#transformProviderContext(
+				context,
+				model,
+				ticket ? { ...SIDE_REQUEST, ticket } : SIDE_REQUEST,
+			);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		const sent = this.encodeDialectHistory(context.messages, model);
@@ -3809,10 +3815,18 @@ export class Agent {
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal, call) => {
-							const result = (await this.#beforeModelCall?.(context, signal, call)) || undefined;
+							// Each gate holds its answers on a call of its own for the same request, taken until that gate
+							// returns and settled before the next gate runs: a stop it held is its answer, and the first stop
+							// wins ({@link AgentModelCall.hold}). The host gate is called as the agent's member, as before;
+							// each added gate bare.
+							const result = this.#beforeModelCall
+								? await holdModelCall(call).ask(gateCall => this.#beforeModelCall?.(context, signal, gateCall))
+								: undefined;
 							if (result?.stop) return result;
 							for (const callback of this.#additionalBeforeModelCalls) {
-								const callbackResult = (await callback(context, signal, call)) || undefined;
+								const callbackResult = await holdModelCall(call).ask(gateCall =>
+									callback(context, signal, gateCall),
+								);
 								if (callbackResult?.stop) return callbackResult;
 							}
 							return undefined;
@@ -3999,10 +4013,11 @@ export class Agent {
 			options?.dequeued?.onClaimed?.();
 			// A request a superseded run left unanswered is not this run's.
 			this.#unansweredRequest = undefined;
+			const streamFn = this.streamFn;
 			const stream = executingRun.run({ agent: this, ordinal: runOrdinal }, () =>
 				messages
-					? agentLoop(messages, context, config, loopSignal, this.streamFn)
-					: agentLoopContinue(context, config, loopSignal, this.streamFn),
+					? agentLoop(messages, context, config, loopSignal, streamFn)
+					: agentLoopContinue(context, config, loopSignal, streamFn),
 			);
 
 			for await (let event of stream) {
@@ -4181,6 +4196,10 @@ export class Agent {
 							credentialUnavailable,
 							timestamp: Date.now(),
 						};
+			// A call a guard held sent nothing, whichever layer ended the run with the hold's error (a dispatch hold's
+			// probe that refused it, say): the reply is the hold's (`isHeldModelCall`), so turn recovery neither retries
+			// it nor falls back from it, and no classifier reads a provider refusal into its reason.
+			if (!stoppedForAbort && AIError.isHeldModelCall(err)) AIError.markHeldModelCall(errorMsg);
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {

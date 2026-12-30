@@ -38,6 +38,7 @@ async function capture(live: AgentSession) {
 	const runCapture = createAutoLearnCaptureRunner({
 		sourceAgent: live.agent,
 		captureTools: () => [learnTool],
+		send: capture => live.sendFromCommitted("autolearn-capture", capture),
 		routeHook: replayRouteHook(live),
 		createAgent: options =>
 			new Agent({

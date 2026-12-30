@@ -10,6 +10,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { type JudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import questionFile from "../prompts/judge/unexpected-stop.json" with { type: "json" };
+import type { SendTicket } from "./provider-send";
 
 /**
  * Yes-probability at or above which a turn counts as an unexpected stop.
@@ -53,6 +54,11 @@ export interface ClassifyUnexpectedStopDeps {
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
 	signal?: AbortSignal;
+	/**
+	 * The ticket every request of the judgment carries to the send point (`JudgeDeps.ticket`); without one the
+	 * judgment is skipped and nothing is sent.
+	 */
+	ticket?: SendTicket;
 }
 
 /** Detects terminal turns eligible for mechanical recovery or smart classification. */
@@ -84,6 +90,7 @@ export async function classifyUnexpectedStop(
 	stop: UnexpectedStopTurn,
 	deps: ClassifyUnexpectedStopDeps,
 ): Promise<boolean | undefined> {
+	if (!deps.ticket) return undefined;
 	try {
 		const judge = resolveJudge({
 			settings: deps.settings,
@@ -95,6 +102,7 @@ export async function classifyUnexpectedStop(
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,
 			cache: sharedJudgmentCache(),
+			ticket: deps.ticket,
 		});
 		const request = stop.request?.trim().slice(0, REQUEST_CHARS);
 		const state: JudgmentState = request ? { request, message: stop.message } : { message: stop.message };

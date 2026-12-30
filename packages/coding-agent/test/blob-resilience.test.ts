@@ -281,11 +281,12 @@ describe("ImageUrlService ordered failover", () => {
 		const broker = service([cheveretoConfig(edge.origin), directConfig(edge.origin)]);
 		const pristine = imageContext();
 
-		const first = await broker.decorateContext(pristine, model);
+		// URL destinations only: no provider file is uploaded, so no request ticket is needed.
+		const first = await broker.decorateContext(pristine, model, undefined);
 		const firstUrl = onlyImage(first).url;
 		expect(firstUrl).toBe(`${edge.origin}/uploaded/1.png`);
 
-		const stable = await broker.decorateContext(pristine, model);
+		const stable = await broker.decorateContext(pristine, model, undefined);
 		expect(onlyImage(stable).url).toBe(firstUrl);
 		expect(edge.uploadSizes).toEqual([IMAGE_BYTES.byteLength]);
 

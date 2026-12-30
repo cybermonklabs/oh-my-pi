@@ -22,14 +22,21 @@ import {
 	type MessageCountOptions,
 	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
-import { findCutPoint as computeCutPoint, type CutPointResult } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	type CompactionPreparation,
+	type CompactionResult,
+	findCutPoint as computeCutPoint,
+	compact as coreCompact,
+	type CutPointResult,
+	type SummaryOptions,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import type { SessionEntry as CompactionSessionEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import { type AuthCredential, SqliteAuthCredentialStore, type TSchema } from "@oh-my-pi/pi-ai";
+import { type ApiKey, type AuthCredential, type Model, SqliteAuthCredentialStore, type TSchema } from "@oh-my-pi/pi-ai";
 import { piEscapeRegexLiteral, piJoinPath } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { getKeybindings, type Keybinding, Text } from "@oh-my-pi/pi-tui";
 import {
@@ -63,6 +70,7 @@ import {
 	truncateHead,
 	truncateTail,
 } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { noConversation, sendHold, ticketedCompleteImpl } from "../session/provider-send";
 import type { SessionEntry } from "../session/session-entries";
 import type { Tool, ToolSession } from "../tools";
 import { BashTool } from "../tools/bash";
@@ -1552,7 +1560,31 @@ export function getPackageDir(): string {
 // `@oh-my-pi/pi-agent-core/compaction`, and the coding-agent barrel below does
 // not forward them, so legacy extensions importing them fail Bun's static
 // export check during validation (issues #6583, #7174, #7403, #10278).
-export { calculateContextTokens, compact, serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
+export { calculateContextTokens, serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
+
+/** The ticket of a legacy extension's own compaction requests: what it passes, no conversation text of the session. */
+const COMPACT_TICKET = noConversation("legacy-coding-agent-compact");
+
+/**
+ * Legacy `compact(preparation, model, apiKey, customInstructions?, signal?, options?)` export: pi-agent-core's
+ * `compact` with every request it sends going through the send point under the legacy extension's ticket. Its
+ * summarization oneshots go through the ticketed completion transport; its remote and provider-native requests,
+ * which fetch on their own, wait on the ticket's hold (`/pause`, then the ticket's check) after the caller's own.
+ */
+export function compact(
+	preparation: CompactionPreparation,
+	model: Model,
+	apiKey: ApiKey,
+	customInstructions?: string,
+	signal?: AbortSignal,
+	options?: SummaryOptions,
+): Promise<CompactionResult> {
+	return coreCompact(preparation, model, apiKey, customInstructions, signal, {
+		...options,
+		completeImpl: ticketedCompleteImpl(COMPACT_TICKET),
+		beforeDispatch: sendHold(COMPACT_TICKET, signal, options?.beforeDispatch),
+	});
+}
 
 const legacyTokenizer = new Tokenizer();
 

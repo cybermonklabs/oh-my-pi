@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Api, ApiKey, DispatchHold, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 
 export type MnemopiLlmCompletionTask = {
 	kind: "memory-extraction";
@@ -25,7 +25,15 @@ export interface MnemopiLlmCompleteOptions {
 export type MnemopiLlmCompletion = (
 	prompt: string,
 	opts?: MnemopiLlmCompleteOptions,
-) => string | null | Promise<string | null>;
+) => MnemopiLlmCompletionReply | Promise<MnemopiLlmCompletionReply>;
+
+/**
+ * What a completion answers: its text, or null for none. A fact extraction's completion (`opts.task`) may answer as a
+ * host's remote extraction ends instead ({@link MnemopiRemoteExtractionOutcome}): a host that built the extraction's
+ * input again gives that `input`, which Mnemopi's local fallback then reads, and one that dropped the extraction gives
+ * `dropped`: no facts, and no fallback.
+ */
+export type MnemopiLlmCompletionReply = string | null | MnemopiRemoteExtractionOutcome;
 
 /**
  * What an embedding provider's `embed` returns: the embedding matrix streamed as async batches,
@@ -65,6 +73,43 @@ export interface MnemopiLlmRuntimeOptions {
 	consolidationPrompt?: string;
 }
 
+/** What a remote fact extraction's send ended with: the endpoint's text, or null and the failure, if one was thrown. */
+export interface MnemopiRemoteExtractionReply {
+	readonly text: string | null;
+	readonly error?: unknown;
+}
+
+/** One remote fact extraction, as Mnemopi hands it to {@link MnemopiRuntimeOptions.remoteExtraction}. */
+export interface MnemopiRemoteExtractionCall {
+	/** The extraction input, cut to the extractor's window. */
+	readonly input: string;
+	/** The prompt Mnemopi built from {@link input}. */
+	readonly prompt: string;
+	/** The prompt Mnemopi builds from another input. */
+	buildPrompt(input: string): string;
+	/** Sends one extraction request with `prompt` to Mnemopi's remote endpoint, as Mnemopi sends one. */
+	send(prompt: string): Promise<MnemopiRemoteExtractionReply>;
+}
+
+/**
+ * How a remote fact extraction ends: `text` to parse (null for none: Mnemopi falls back to its local extraction, over
+ * `input` when given, else over the call's input), or `dropped` with the reason: no facts, and no fallback.
+ */
+export type MnemopiRemoteExtractionOutcome =
+	| { readonly text: string | null; readonly input?: string; readonly dropped?: undefined }
+	| { readonly dropped: string };
+
+/** A host's run of a remote fact extraction: it sends with `call.send`, once or more, and says how it ended. */
+export type MnemopiRemoteExtraction = (call: MnemopiRemoteExtractionCall) => Promise<MnemopiRemoteExtractionOutcome>;
+
+/**
+ * The host's send point for a remote request Mnemopi makes by fetch to `model` (a completion of `llm.baseUrl`, an
+ * embedding): it returns the fetch each attempt goes out by, given `fetchImpl`, which already waits on the dispatch
+ * hold and reads the model-call guards in the step that sends. A host applies its other per-request gates there, such
+ * as its in-flight caps for `model`'s provider.
+ */
+export type MnemopiSendFetch = (fetchImpl: FetchImpl, model: Model<Api>) => FetchImpl;
+
 export interface MnemopiRuntimeOptions {
 	embeddings?: false | MnemopiEmbeddingRuntimeOptions;
 	llm?: false | MnemopiLlmRuntimeOptions | Model<Api> | MnemopiLlmCompletion;
@@ -78,6 +123,14 @@ export interface MnemopiRuntimeOptions {
 	 * request, which then degrades like any other failed remote call.
 	 */
 	beforeDispatch?: DispatchHold;
+	/**
+	 * Runs each fact extraction Mnemopi sends to its remote endpoint (`llm.baseUrl`) in place of the one send it makes:
+	 * a host whose dispatch hold can refuse a request for a reason a new request answers (the input it was built from is
+	 * no longer current) builds it again and sends once more, and says what to fall back over.
+	 */
+	remoteExtraction?: MnemopiRemoteExtraction;
+	/** See {@link MnemopiSendFetch}. */
+	sendFetch?: MnemopiSendFetch;
 }
 
 export interface ResolvedMnemopiEmbeddingRuntimeOptions {
@@ -106,6 +159,8 @@ export interface ResolvedMnemopiRuntimeOptions {
 	llm?: ResolvedMnemopiLlmRuntimeOptions;
 	debug?: boolean;
 	beforeDispatch?: DispatchHold;
+	remoteExtraction?: MnemopiRemoteExtraction;
+	sendFetch?: MnemopiSendFetch;
 }
 
 const runtimeOptionsStorage = new AsyncLocalStorage<ResolvedMnemopiRuntimeOptions>();
@@ -129,6 +184,16 @@ export function mnemopiDebugEnabled(): boolean {
 /** The active runtime scope's dispatch hold, if its instance was given one. */
 export function activeDispatchHold(): DispatchHold | undefined {
 	return runtimeOptionsStorage.getStore()?.beforeDispatch;
+}
+
+/** The active runtime scope's send point for a remote fetch ({@link MnemopiSendFetch}), if its instance was given one. */
+export function activeSendFetch(): MnemopiSendFetch | undefined {
+	return runtimeOptionsStorage.getStore()?.sendFetch;
+}
+
+/** The active runtime scope's remote fact extraction, if its instance was given one. */
+export function activeRemoteExtraction(): MnemopiRemoteExtraction | undefined {
+	return runtimeOptionsStorage.getStore()?.remoteExtraction;
 }
 
 export function resolveEmbeddingProvider(

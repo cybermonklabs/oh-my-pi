@@ -4,6 +4,7 @@ import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
 import { toError } from "@oh-my-pi/pi-utils";
+import type { CostGateApi } from "../session/cost-gate";
 import { generateCodexAttestation } from "./attestation";
 import {
 	buildLiveSessionPayload,
@@ -62,6 +63,12 @@ export interface LiveTransportOptions {
 	 * keeps only the sideband.
 	 */
 	sdpOffer?: string;
+	/**
+	 * The cost gate of the session the call serves: read in the step that opens the call and before each message that
+	 * asks the live model for a response, so a session past `session.maxCost` neither opens a call nor asks for one
+	 * (`CostCapError`, nothing sent). `session.close` is no ask and always goes out.
+	 */
+	costGate?: () => CostGateApi | undefined;
 }
 
 /** Extracts the server-assigned `rtc_*` call ID from a signaling Location header. */
@@ -235,6 +242,8 @@ export class CodexLiveTransport {
 			sdp: offer,
 			session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
 		});
+		// The cap's read in the step that opens the call, after the attestation and credential waits.
+		this.#options.costGate?.()?.admit();
 		const response = await fetchImpl(SIGNALING_URL, {
 			method: "POST",
 			headers,
@@ -397,6 +406,7 @@ export class CodexLiveTransport {
 			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
 				throw new Error("Codex live sideband is not connected");
 			}
+			if (message.type !== "session.close") this.#options.costGate?.()?.admit();
 			sideband.send(JSON.stringify(message));
 		});
 		this.#sendTail = operation.catch(() => {});

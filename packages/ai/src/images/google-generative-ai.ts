@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { imageBaseUrl, imageResponseError, modelHeaders, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
@@ -62,7 +63,8 @@ export async function generateGoogleImage(
 		request.aspectRatio || request.imageSize
 			? { aspectRatio: request.aspectRatio, imageSize: request.imageSize }
 			: undefined;
-	const fetchImpl = options.fetch ?? fetch;
+	// The send reads the model-call guards in its own step, after the key resolution `withAuth` waits for.
+	const fetchImpl = guardedFetch(model, options.fetch ?? fetch);
 	const body = {
 		contents: geminiImageContents(request),
 		generationConfig: {

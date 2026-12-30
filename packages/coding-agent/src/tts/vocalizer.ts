@@ -14,9 +14,12 @@
  *   blocks; each block (small ones coalesced) is rewritten into natural spoken
  *   prose by the tiny/smol model — at most {@link MAX_REWRITES_IN_FLIGHT}
  *   completions in flight, results pushed strictly in order — then segmented
- *   by the same {@link SpeakableStream} as a safety net. A failed or timed-out
- *   rewrite falls back to mechanical cleanup of the raw block, so speech never
- *   blocks on the model.
+ *   by the same {@link SpeakableStream} as a safety net. Each delta names the
+ *   session that spoke it ({@link SpeechRequestHost}); a block keeps the
+ *   session of its first delta, blocks coalesce only with blocks of the same
+ *   session, and that session's request builder sends the rewrite. A failed,
+ *   timed-out or stale-refused rewrite falls back to mechanical cleanup of the
+ *   raw block, so speech never blocks on the model.
  *
  * In both modes the synthesis session (worker, player) opens lazily on the
  * first speakable segment, and an idle timer speaks buffered text when
@@ -44,7 +47,7 @@ import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
 import { SpeakableStream } from "./speakable";
-import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
+import { BlockAccumulator, type SpeechEnhancer, type SpeechRequestHost } from "./speech-enhancer";
 import { createStreamingPlayer, DUCK_GAIN } from "./streaming-player";
 import { type TtsStreamHandle, ttsClient } from "./tts-client";
 
@@ -91,6 +94,10 @@ interface EnhancedUtterance {
 	/** Completed blocks held back for coalescing into one rewrite call. */
 	pending: string[];
 	pendingChars: number;
+	/** The session that spoke the {@link pending} blocks; they coalesce only with blocks of the same session. */
+	pendingHost: SpeechRequestHost | undefined;
+	/** The session whose delta began the block in progress: the block keeps it. */
+	blockHost: SpeechRequestHost | undefined;
 	/** First rewrite skips coalescing for fast time-to-first-audio. */
 	dispatchedFirst: boolean;
 	/** FIFO chain that pushes rewrite results in block order. */
@@ -164,13 +171,18 @@ export class Vocalizer {
 	 * normalizes to silence (pure code, tables, URLs) costs nothing. The
 	 * trailing partial is flushed by {@link flush} or the idle timer. The
 	 * pipeline (enhanced vs mechanical) is latched per utterance.
+	 *
+	 * `host` is the session that spoke the delta: in enhanced mode its request
+	 * builder sends the rewrite of the block the delta begins. Text no session
+	 * spoke (the ask tool's questions) passes none, and its blocks get the
+	 * mechanical cleanup.
 	 */
-	pushDelta(text: string): void {
+	pushDelta(text: string, host?: SpeechRequestHost): void {
 		const speechSettings = this.#modelSource?.settings ?? settings;
 		if (this.#suspensions > 0 || !cfgSpeechEnabled.get(speechSettings)) return;
 		if (!text) return;
 		if (this.#enhanced || (!this.#speakable && this.#enhancer && cfgSpeechEnhanced.get(speechSettings))) {
-			this.#pushEnhanced(text);
+			this.#pushEnhanced(text, host);
 			return;
 		}
 		this.#speakable ??= new SpeakableStream();
@@ -194,10 +206,7 @@ export class Vocalizer {
 		if (utterance) {
 			this.#enhanced = null;
 			const last = utterance.blocks.flush();
-			if (last !== null) {
-				utterance.pending.push(last);
-				utterance.pendingChars += last.length;
-			}
+			if (last !== null) this.#holdBlock(utterance, last, utterance.blockHost);
 			this.#dispatchPending(utterance);
 			utterance.order = utterance.order.then(() => {
 				if (utterance.abort.signal.aborted) return;
@@ -218,9 +227,10 @@ export class Vocalizer {
 	/**
 	 * Speak a complete piece of text in one shot (ask questions, yield-mode final
 	 * message): stream it in and immediately close the input. No-op when disabled.
+	 * `host` is the session that spoke it ({@link pushDelta}).
 	 */
-	speak(text: string): void {
-		this.pushDelta(text);
+	speak(text: string, host?: SpeechRequestHost): void {
+		this.pushDelta(text, host);
 		this.flush();
 	}
 
@@ -267,27 +277,41 @@ export class Vocalizer {
 
 	// --- Enhanced pipeline ---------------------------------------------------
 
-	#pushEnhanced(text: string): void {
+	#pushEnhanced(text: string, host: SpeechRequestHost | undefined): void {
 		if (!this.#enhanced) this.#enhanced = this.#newEnhancedUtterance();
 		const utterance = this.#enhanced;
-		for (const block of utterance.blocks.push(text)) {
-			utterance.pending.push(block);
-			utterance.pendingChars += block.length;
+		// A block keeps the session of its first delta: one this delta begins is this session's.
+		if (!utterance.blocks.pending) utterance.blockHost = host;
+		const completed = utterance.blocks.push(text);
+		for (const [index, block] of completed.entries()) {
+			// The first block this delta completes began at or before it; each later one began in it.
+			this.#holdBlock(utterance, block, index === 0 ? utterance.blockHost : host);
 			// The first rewrite dispatches immediately for fast first audio;
 			// later blocks coalesce so a heading and its list cost one call.
 			if (!utterance.dispatchedFirst || utterance.pendingChars >= COALESCE_MIN_CHARS) {
 				this.#dispatchPending(utterance);
 			}
 		}
+		// Whatever is still in progress after a completed block began in this delta.
+		if (completed.length > 0) utterance.blockHost = host;
 		this.#armIdle(() => {
 			if (this.#enhanced !== utterance) return;
 			const partial = utterance.blocks.flushPartial();
-			if (partial !== null) {
-				utterance.pending.push(partial);
-				utterance.pendingChars += partial.length;
-			}
+			if (partial !== null) this.#holdBlock(utterance, partial, utterance.blockHost);
 			this.#dispatchPending(utterance);
 		});
+	}
+
+	/**
+	 * Hold `block`, spoken by `host`, for the next rewrite. Blocks of another
+	 * session first send the held ones, so each rewrite carries the text of one
+	 * session and goes out with that session's ticket.
+	 */
+	#holdBlock(utterance: EnhancedUtterance, block: string, host: SpeechRequestHost | undefined): void {
+		if (utterance.pending.length > 0 && utterance.pendingHost !== host) this.#dispatchPending(utterance);
+		utterance.pending.push(block);
+		utterance.pendingChars += block.length;
+		utterance.pendingHost = host;
 	}
 
 	#newEnhancedUtterance(): EnhancedUtterance {
@@ -298,6 +322,8 @@ export class Vocalizer {
 			speakable: new SpeakableStream(),
 			pending: [],
 			pendingChars: 0,
+			pendingHost: undefined,
+			blockHost: undefined,
 			dispatchedFirst: false,
 			order: Promise.resolve(),
 			handle: null,
@@ -314,10 +340,12 @@ export class Vocalizer {
 	#dispatchPending(utterance: EnhancedUtterance): void {
 		if (utterance.pending.length === 0) return;
 		const block = utterance.pending.join("\n\n");
+		const host = utterance.pendingHost;
 		utterance.pending = [];
 		utterance.pendingChars = 0;
+		utterance.pendingHost = undefined;
 		utterance.dispatchedFirst = true;
-		const result = this.#boundedRewrite(block, utterance.abort.signal);
+		const result = this.#boundedRewrite(block, host, utterance.abort.signal);
 		utterance.order = utterance.order.then(async () => {
 			const rewritten = await result;
 			if (utterance.abort.signal.aborted) return;
@@ -333,12 +361,16 @@ export class Vocalizer {
 		});
 	}
 
-	/** Run one rewrite through the bounded slot pool; never rejects. */
-	async #boundedRewrite(block: string, signal: AbortSignal): Promise<string | null> {
+	/** Run one rewrite through the bounded slot pool with the request builder of `host`; never rejects. */
+	async #boundedRewrite(
+		block: string,
+		host: SpeechRequestHost | undefined,
+		signal: AbortSignal,
+	): Promise<string | null> {
 		await this.#acquireSlot();
 		try {
 			if (signal.aborted || !this.#enhancer) return null;
-			return await this.#enhancer.rewrite(block, signal);
+			return await this.#enhancer.rewrite(block, host, signal);
 		} finally {
 			this.#releaseSlot();
 		}

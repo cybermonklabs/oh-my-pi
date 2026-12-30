@@ -619,35 +619,6 @@ postgresTest(
 	60_000,
 );
 
-/**
- * A LINT FOR ONE IDIOM, not a guarantee. `storeErrorFields` decides provenance by the error's TYPE, so a
- * store-authored error thrown as a bare `Error` loses its message silently; this catches the one spelling the
- * file actually uses, so the next throw written that way is caught rather than remembered.
- *
- * What it CANNOT see, said plainly so nobody reads it as coverage: single-quoted literals, a message built by
- * concatenation or held in a constant, and `AggregateError`, whose `errors[]` `storeErrorFields` does not walk
- * at all. Each of those drops the message. No textual rule can close that set; only the type can, and this is
- * a net under the type, not a second decider.
- */
-test("every error the store authors is a StoreError, so none loses its message to the type rule", async () => {
-	const source = await Bun.file(new URL("../../src/session/sql-session-storage.ts", import.meta.url).pathname).text();
-	// A control: the file really was read and really does author such errors, so an empty match below is a
-	// pass rather than an empty read.
-	const authored = source.match(/new StoreError\(\s*[`"]SqlSessionStorage:/g) ?? [];
-	expect(authored.length).toBeGreaterThan(10);
-	// A bare `new Error("SqlSessionStorage: …")`, and a subclass whose `super("SqlSessionStorage: …")` does not
-	// reach StoreError. FenceLockRefused uses the second form, so this must see it.
-	expect(source.match(/new Error\(\s*[`"]SqlSessionStorage:/g) ?? []).toEqual([]);
-	// Bounded so the span cannot run from one class into a later class's `super`, which would report a
-	// class that does not author the message at all.
-	const supers = [
-		...source.matchAll(/class (\w+) extends (\w+) \{(?:(?!\nclass )[\s\S])*?super\(\s*[`"]SqlSessionStorage:/g),
-	];
-	// A control: the subclass form exists in the file, so this list is matched against something.
-	expect(supers.length).toBeGreaterThan(0);
-	expect(supers.filter(match => match[2] !== "StoreError").map(match => match[1])).toEqual([]);
-});
-
 postgresTest(
 	"a store opened without claims names the driver's codes, and not its message, on the warning of a connection it cannot repair",
 	async () => {

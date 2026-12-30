@@ -84,7 +84,7 @@ import {
 	type ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
-import { dispatchWhenOpen } from "./utils/dispatch-hold";
+import { dispatchWhenOpen, runChatDispatch, runDispatch } from "./utils/dispatch-hold";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
@@ -596,6 +596,30 @@ async function acquireProviderInFlightSlot(
 	}
 }
 
+/**
+ * One of `provider`'s in-flight slots for a model request that does not pass {@link stream} (a transcription, an image,
+ * speech or embedding request, a provider's own stream, a host's own fetch), taken as the chat dispatch takes one: the
+ * limit is `limits[provider]`, else the process's ({@link configureProviderMaxInFlightRequests}). `signal` ends the wait.
+ * Returns the slot's release, which never rejects (a failed release is logged and stale cleanup reaps the lease), or
+ * `undefined` at once when the provider has no limit.
+ */
+export async function acquireProviderInFlightPermit(
+	provider: string,
+	limits: Record<string, number> | undefined,
+	signal: AbortSignal | undefined,
+): Promise<(() => Promise<void>) | undefined> {
+	const limit = resolveProviderInFlightLimit(provider, limits ? { maxInFlightRequests: limits } : undefined);
+	if (limit === undefined) return undefined;
+	const release = await acquireProviderInFlightSlot(provider, limit, signal);
+	let released: Promise<void> | undefined;
+	return () => {
+		released ??= release().catch(releaseError => {
+			logger.warn("Provider in-flight permit release failed", { provider, error: String(releaseError) });
+		});
+		return released;
+	};
+}
+
 export const __providerInFlightForTesting = {
 	setRoot(root: string | undefined): void {
 		providerInFlightRootOverride = root;
@@ -723,7 +747,22 @@ function dispatchApiKey(options: { apiKey?: unknown } | undefined, fallback: str
 	return typeof options?.apiKey === "string" && options.apiKey ? options.apiKey : fallback;
 }
 
+/**
+ * The chat dispatch chokepoint: every chat request of pi-ai passes here, takes its in-flight slot here and reads its
+ * model's guards here. It runs as `model`'s chat dispatch (`runChatDispatch`), so a host's fetch that the request
+ * reaches knows the slot is taken and which model's guards to read in the step that sends.
+ */
 function withProviderInFlightLimit<
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+>(
+	model: Model<Api>,
+	options: TOptions | undefined,
+	dispatch: (limited: boolean, options: TOptions | undefined) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	return runChatDispatch(model, () => dispatchWithinInFlightLimit(model, options, dispatch));
+}
+
+function dispatchWithinInFlightLimit<
 	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
 >(
 	model: Model<Api>,
@@ -788,39 +827,49 @@ function withProviderInFlightLimit<
 			// the hold's probe and of the signal: a gate that closed in the
 			// microtasks after the hold answered is still seen, and the request
 			// waits again; one cancelled there never reaches this send.
-			const inner = await dispatchWhenOpen(
-				hold,
-				options?.signal,
-				() => {
-					// The guards' second read, in the same step as the dispatch: a hold that began while
-					// this call waited (its slot, its key, the dispatch hold) holds it. A held call ends on
-					// the hold's error message, as on the fast path above; nothing is sent, its key is not
-					// marked sent, and the slot is released once that message is read.
-					const held = heldModelCall(model);
-					if (held) return held;
-					let dispatched = options;
-					if (credential && options) {
-						dispatched = withCurrentCredential(options, credential);
-						credential.sent();
-					}
-					return healLeakedThinking(model, dispatch(limit !== undefined, dispatched));
-				},
-				// A resolved key that the slot wait or the hold may have outlived is
-				// resolved again here, after the holds answer, on every round a
-				// closed gate sends the request back to wait. This is as late as a
-				// key can be chosen for every provider alike: each one writes it into
-				// its own headers, or its body, after this dispatch. A pause that
-				// engages in the milliseconds between here and the transport's own
-				// barrier and then outlives the key sends it stale; the provider
-				// answers 401 before any event is emitted, and the auth-retry driver
-				// that resolved the key replays the request with a refreshed one.
-				credential &&
-					(async () => {
-						if (Date.now() - credential.resolvedAt > RESOLVED_CREDENTIAL_REUSE_MS) {
-							await credential.refresh(options?.signal);
+			// A hold or probe that refuses this request anywhere in this dispatch (here, or at the
+			// transport's read in the step that sends, after the provider's payload hook) ends the stream
+			// with the refusal itself, whatever reply the provider built from it (`dispatchRefusalOf`).
+			// The scope is this dispatch's alone: a model call nested in it has its own.
+			const run = runDispatch(() =>
+				dispatchWhenOpen(
+					hold,
+					options?.signal,
+					() => {
+						// The guards' second read, in the same step as the dispatch: a hold that began while
+						// this call waited (its slot, its key, the dispatch hold) holds it. A held call ends on
+						// the hold's error message, as on the fast path above; nothing is sent, its key is not
+						// marked sent, and the slot is released once that message is read.
+						const held = heldModelCall(model);
+						if (held) return held;
+						let dispatched = options;
+						if (credential && options) {
+							dispatched = withCurrentCredential(options, credential);
+							credential.sent();
 						}
-					}),
+						return healLeakedThinking(model, dispatch(limit !== undefined, dispatched));
+					},
+					// A resolved key that the slot wait or the hold may have outlived is
+					// resolved again here, after the holds answer, on every round a
+					// closed gate sends the request back to wait. This is as late as a
+					// key can be chosen for every provider alike: each one writes it into
+					// its own headers, or its body, after this dispatch. A pause that
+					// engages in the milliseconds between here and the transport's own
+					// barrier and then outlives the key sends it stale; the provider
+					// answers 401 before any event is emitted, and the auth-retry driver
+					// that resolved the key replays the request with a refreshed one.
+					credential &&
+						(async () => {
+							if (Date.now() - credential.resolvedAt > RESOLVED_CREDENTIAL_REUSE_MS) {
+								await credential.refresh(options?.signal);
+							}
+						}),
+					// The step above reads the guards first (`heldModelCall`). A provider that waits after it reads
+					// the hold again at its own wire, where no such read is promised.
+					() => true,
+				),
 			);
+			const inner = await run.result;
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -839,12 +888,22 @@ function withProviderInFlightLimit<
 			// still-live lease, which is particularly costly on Windows.
 			await releaseBestEffort();
 			if (!outer.done) {
-				if (terminalEvent) outer.push(terminalEvent);
+				const failed =
+					terminalEvent?.type === "error"
+						? terminalEvent.error
+						: !terminalEvent && (result.stopReason === "error" || result.stopReason === "aborted")
+							? result
+							: undefined;
+				const refusal = failed && (AIError.dispatchRefusalOf(failed) ?? run.refusal());
+				if (failed && refusal) {
+					AIError.recordReplyRefusal(failed, refusal);
+					outer.fail(refusal);
+				} else if (terminalEvent) outer.push(terminalEvent);
 				else outer.end(result);
 			}
 		} catch (error) {
 			await releaseBestEffort();
-			if (!outer.done) outer.fail(error);
+			if (!outer.done) outer.fail(AIError.dispatchRefusalOf(error) ?? error);
 		}
 	})();
 	return outer;
@@ -1051,6 +1110,8 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		// Called in the step the dispatch chokepoint read the hold's probe in, with no payload hook or await of ours
+		// between: that read is the last before the handoff (`CustomApiOptions.readsDispatchHoldAtWire`).
 		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
 	}
 
@@ -1210,11 +1271,12 @@ function isRetryableThinkingLoop(message: AssistantMessage): boolean {
  */
 async function resolveWithThinkingLoopRetries(
 	signal: AbortSignal | undefined,
-	dispatch: () => AssistantMessageEventStream,
+	dispatch: () => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
 	onAttempt?: (message: AssistantMessage) => void,
 ): Promise<AssistantMessage> {
 	const dispatchAttempt = async (): Promise<AssistantMessage> => {
-		const response = dispatch();
+		const dispatched = dispatch();
+		const response = dispatched instanceof Promise ? await dispatched : dispatched;
 		for await (const _event of response) {
 			// Completion callers do not consume deltas; drain them as they arrive to avoid retaining the response history.
 		}
@@ -1238,6 +1300,19 @@ async function resolveWithThinkingLoopRetries(
 	}
 	if (thinkingLoopRetry) signal?.throwIfAborted();
 	return message;
+}
+
+/**
+ * Complete one request over `dispatch`, a stream the caller opens itself (a session's side stream, with its own gates
+ * in front of the transport): drained as {@link completeSimple} drains its stream, re-sampling a thinking-loop stall the
+ * same way, and reporting every attempt's result to `onAttempt`.
+ */
+export function completeOverStream(
+	signal: AbortSignal | undefined,
+	dispatch: () => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
+	onAttempt?: (message: AssistantMessage) => void,
+): Promise<AssistantMessage> {
+	return resolveWithThinkingLoopRetries(signal, dispatch, onAttempt);
 }
 
 export async function complete<TApi extends Api>(
@@ -1460,6 +1535,8 @@ function streamSimpleRequest<TApi extends Api>(
 						bufferedEvents.push(event);
 						continue;
 					}
+					// An error event never carries a dispatch hold's refusal: the dispatch chokepoint fails the stream
+					// with it instead (`withProviderInFlightLimit`), and the catch below reads it.
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
@@ -1489,8 +1566,10 @@ function streamSimpleRequest<TApi extends Api>(
 					outer.end(result);
 				}
 			} catch (error) {
+				// A dispatch hold's refusal sent nothing, and no other key sends it again (`isDispatchRefusal`).
 				if (
 					!emittedReplayUnsafeEvent &&
+					!AIError.isDispatchRefusal(error) &&
 					isRetryableUpstreamError(
 						model,
 						error,
@@ -1655,6 +1734,8 @@ function streamSimpleRequest<TApi extends Api>(
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
+			// Called in the step the chokepoint read the hold's probe in, with no payload hook or await of ours between:
+			// that read is the last before the handoff (`CustomApiOptions.readsDispatchHoldAtWire`).
 			withProviderInFlightLimit(model, guarded, (limited, opts) =>
 				customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
 			),

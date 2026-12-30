@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import * as connectionPrewarm from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
@@ -8,7 +9,7 @@ import { resetDispatchOriginsForTesting, transportFetch } from "@oh-my-pi/pi-ai/
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { codexPrewarmHold, prewarmUnlessPaused } from "@oh-my-pi/pi-coding-agent/session/connection-prewarm";
-import { pauseHeldFetch } from "@oh-my-pi/pi-coding-agent/tools/pause-held-fetch";
+import { noConversation, sendTranscription, ticketedFetch } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 
 const originalWebSocket = globalThis.WebSocket;
 
@@ -41,17 +42,21 @@ const MAX_DEPTH = 24;
 // Speech synthesis and image generation take a `fetch` but no
 // `beforeDispatch`, so the `tts` and `generate_image` tools sent their
 // requests while `/pause` was engaged.
-describe("pauseHeldFetch", () => {
+describe("ticketedFetch", () => {
 	// The model each request calls; its guards are read as it goes out, and no guard holds it here.
 	const model = getBundledModel("deepinfra", "hexgrad/Kokoro-82M");
 	if (!model) throw new Error("Missing bundled test model: deepinfra/hexgrad/Kokoro-82M");
 
 	test("holds a request until resume", async () => {
 		const sent: boolean[] = [];
-		const fetch = pauseHeldFetch(async () => {
-			sent.push(agentPauseGate.paused);
-			return new Response("ok");
-		}, model);
+		const fetch = ticketedFetch(
+			noConversation("tts-tool"),
+			async () => {
+				sent.push(agentPauseGate.paused);
+				return new Response("ok");
+			},
+			model,
+		);
 
 		agentPauseGate.pause();
 		const pending = fetch("https://speech.example.test/v1/audio/speech", { method: "POST" });
@@ -72,11 +77,15 @@ describe("pauseHeldFetch", () => {
 		let sent = 0;
 		for (let depth = 1; depth <= MAX_DEPTH; depth++) {
 			agentPauseGate.pause();
-			const pending = pauseHeldFetch(async () => {
-				sent++;
-				if (agentPauseGate.paused) sentWhilePaused.push(depth);
-				return new Response("ok");
-			}, model)("https://images.example.test/v1/images/generations", { method: "POST" });
+			const pending = ticketedFetch(
+				noConversation("tts-tool"),
+				async () => {
+					sent++;
+					if (agentPauseGate.paused) sentWhilePaused.push(depth);
+					return new Response("ok");
+				},
+				model,
+			)("https://images.example.test/v1/images/generations", { method: "POST" });
 			agentPauseGate.resume();
 			afterMicrotasks(depth, () => agentPauseGate.pause());
 			await tick();
@@ -89,10 +98,14 @@ describe("pauseHeldFetch", () => {
 
 	test("a request's own abort ends the hold without sending", async () => {
 		const sent: boolean[] = [];
-		const fetch = pauseHeldFetch(async () => {
-			sent.push(agentPauseGate.paused);
-			return new Response("ok");
-		}, model);
+		const fetch = ticketedFetch(
+			noConversation("tts-tool"),
+			async () => {
+				sent.push(agentPauseGate.paused);
+				return new Response("ok");
+			},
+			model,
+		);
 		const abort = new AbortController();
 		const reason = new Error("tool cancelled");
 
@@ -117,11 +130,15 @@ describe("pauseHeldFetch", () => {
 			const abort = new AbortController();
 			const reason = new Error(`tool cancelled at depth ${depth}`);
 			agentPauseGate.pause();
-			const pending = pauseHeldFetch(async () => {
-				sent = true;
-				if (agentPauseGate.paused) sentWhilePaused.push(depth);
-				return new Response("ok");
-			}, model)("https://speech.example.test/v1/audio/speech", { signal: abort.signal });
+			const pending = ticketedFetch(
+				noConversation("tts-tool"),
+				async () => {
+					sent = true;
+					if (agentPauseGate.paused) sentWhilePaused.push(depth);
+					return new Response("ok");
+				},
+				model,
+			)("https://speech.example.test/v1/audio/speech", { signal: abort.signal });
 			agentPauseGate.resume();
 			afterMicrotasks(depth, () => agentPauseGate.pause());
 			await tick();
@@ -136,6 +153,92 @@ describe("pauseHeldFetch", () => {
 		}
 		expect(sentWhilePaused).toEqual([]);
 		expect(cancelled).toContain(1);
+	});
+
+	// `fetch` sends a `post` as a POST: a request whose caller spelled its method in lower case is a model request,
+	// and reads the guards in its send step like an upper-case one.
+	for (const held of [false, true]) {
+		test(
+			held
+				? "a lowercase post a guard holds is not sent"
+				: "control: a lowercase post goes out when no guard holds it",
+			async () => {
+				const sent: string[] = [];
+				const removeGuard = addModelCallGuard({
+					refuse: candidate => (held && candidate.id === model.id ? "held by the test guard" : undefined),
+				});
+				try {
+					const pending = ticketedFetch(
+						noConversation("tts-tool"),
+						async (input, init) => {
+							sent.push(
+								(input instanceof Request ? new Request(input, init) : new Request(String(input), init)).method,
+							);
+							return new Response("ok");
+						},
+						model,
+					)("https://speech.example.test/v1/audio/speech", { method: "post" });
+					if (held) await expect(pending).rejects.toBeInstanceOf(ModelCallRefusedError);
+					else expect(await (await pending).text()).toBe("ok");
+					expect(sent).toEqual(held ? [] : ["POST"]);
+				} finally {
+					removeGuard();
+				}
+			},
+		);
+	}
+});
+
+// Speech-to-text checked its ticket as the transcription started and sent it
+// while `/pause` was engaged: every model call through the send point waits
+// on `/pause`, the dictation's included.
+describe("sendTranscription under /pause", () => {
+	const model = getBundledModel("openai", "whisper-1");
+	if (!model) throw new Error("Missing bundled test model: openai/whisper-1");
+	const request = { audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" } as const;
+
+	test("holds the transcription request until resume", async () => {
+		const sent: boolean[] = [];
+		const fetch = async () => {
+			sent.push(agentPauseGate.paused);
+			return Response.json({ text: "dictated" });
+		};
+
+		agentPauseGate.pause();
+		const pending = sendTranscription(model, request, { apiKey: "key", fetch }, noConversation("stt-dictation"));
+		await untilSentOrIdle(sent);
+		expect(sent).toEqual([]);
+
+		agentPauseGate.resume();
+		expect((await pending).text).toBe("dictated");
+		expect(sent).toEqual([false]);
+	});
+
+	test("a dictation's own abort ends the hold without sending", async () => {
+		const sent: boolean[] = [];
+		const fetch = async () => {
+			sent.push(agentPauseGate.paused);
+			return Response.json({ text: "dictated" });
+		};
+		const abort = new AbortController();
+		const reason = new Error("dictation cancelled");
+
+		agentPauseGate.pause();
+		const pending = sendTranscription(
+			model,
+			request,
+			{ apiKey: "key", fetch, signal: abort.signal },
+			noConversation("stt-dictation"),
+		);
+		await tick();
+		abort.abort(reason);
+		expect(
+			await pending.then(
+				() => "sent",
+				(error: unknown) => (error === reason ? "cancelled" : error),
+			),
+		).toBe("cancelled");
+		expect(sent).toEqual([]);
 	});
 });
 

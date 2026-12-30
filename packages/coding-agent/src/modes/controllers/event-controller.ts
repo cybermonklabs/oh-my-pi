@@ -46,6 +46,7 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AgentSessionEvent, ToolCallRunMark } from "../../session/agent-session";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import {
 	isSilentAbort,
 	isUserInvokedSkillPrompt,
@@ -67,7 +68,7 @@ import { parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import { previewLine, PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
 import { writeDeviceDispatch } from "../../tools/resolve";
-import { SpeechEnhancer } from "../../tts/speech-enhancer";
+import { isSpeechRequestHost, SpeechEnhancer, type SpeechRequestHost } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { type RunStatus, setRunStatus } from "../../utils/run-status";
@@ -427,9 +428,11 @@ export class EventController {
 
 	constructor(private ctx: InteractiveModeContext) {
 		// Enhanced speech (`speech.enhanced`) rewrites blocks through the
-		// tiny/smol role with this session's registry and credentials; the
-		// vocalizer falls back to mechanical cleanup when unset. Tolerates
-		// partial contexts (tests, minimal embeddings) by wiring null.
+		// tiny/smol role with this session's registry and credentials; each
+		// rewrite is sent by the request builder of the session that spoke the
+		// block (`#speakingSession`). The vocalizer falls back to mechanical
+		// cleanup when unset. Tolerates partial contexts (tests, minimal
+		// embeddings) by wiring null.
 		const session = ctx.session;
 		this.#detachToolApprovalPreviewWaiter = session?.extensionRunner?.setToolApprovalPreviewWaiter(toolCallId =>
 			this.#waitForToolApprovalPreview(toolCallId),
@@ -1798,10 +1801,22 @@ export class EventController {
 		const mode = cfgSpeechMode.get(settings);
 		const delta = event.assistantMessageEvent;
 		if (delta.type === "text_delta" && (mode === "assistant" || mode === "all")) {
-			vocalizer.pushDelta(delta.delta);
+			vocalizer.pushDelta(delta.delta, this.#speakingSession());
 		} else if (delta.type === "thinking_delta" && mode === "all") {
-			vocalizer.pushDelta(delta.delta);
+			vocalizer.pushDelta(delta.delta, this.#speakingSession());
 		}
+	}
+
+	/**
+	 * The session whose events the handlers run for now: a focused subagent's
+	 * (the focus controller forwards its events here), else the main session —
+	 * `ctx.viewSession`. Its request builder sends the rewrite of each block it
+	 * speaks. A session homed on a subagent worker builds and sends it there:
+	 * its mirror here carries the request across (`RemoteAgentSession.requestSend`).
+	 */
+	#speakingSession(): SpeechRequestHost | undefined {
+		const view: AgentViewSession | undefined = this.ctx.viewSession;
+		return view && isSpeechRequestHost(view) ? view : undefined;
 	}
 
 	/**
@@ -1818,7 +1833,7 @@ export class EventController {
 		if (event.message.role !== "assistant") return;
 		if (event.message.stopReason === "aborted") return; // interrupted: never speak the aborted partial
 		const text = extractTextContent(event.message);
-		if (text) vocalizer.speak(text);
+		if (text) vocalizer.speak(text, this.#speakingSession());
 	}
 
 	async #restartAssistantStream(message: AgentMessage): Promise<void> {

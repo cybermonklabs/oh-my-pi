@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { agentPauseGate, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKey, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { completeSimple, retryTransientCompletion, validateToolCall } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion, validateToolCall } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { prompt } from "@oh-my-pi/pi-utils";
 import changelogSystemPrompt from "../../commit/prompts/changelog-system.md" with { type: "text" };
@@ -9,6 +9,7 @@ import changelogUserPrompt from "../../commit/prompts/changelog-user.md" with { 
 import type { ChangelogGenerationResult } from "../../commit/types";
 import { toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../utils";
+import { noConversation, sendComplete } from "../../session/provider-send";
 
 // Build the changelog entry schema with arktype
 // Each category maps to an optional array of strings
@@ -60,7 +61,7 @@ export async function generateChangelogEntries({
 	});
 	const response = await retryTransientCompletion(
 		() =>
-			completeSimple(
+			sendComplete(
 				model,
 				{
 					systemPrompt: [prompt.render(changelogSystemPrompt)],
@@ -75,6 +76,7 @@ export async function generateChangelogEntries({
 					// Like the commit message itself: held in a paused session, free otherwise.
 					beforeDispatch: agentPauseGate.dispatchHold(),
 				},
+				noConversation("commit-changelog"),
 			),
 		{ provider: model.provider },
 	);

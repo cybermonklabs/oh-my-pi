@@ -3,6 +3,7 @@ import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT 
 import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import type { ImageContent } from "../types";
 import { requestBaseUrl } from "../utils/request-base-url";
 import type { GeneratedImage, ImageInput } from "./types";
@@ -101,7 +102,8 @@ export async function postJson(options: {
 		options.apiKey,
 		async key => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const response = await options.fetch(url, {
+			// Read in the step of the send, after the key and the headers it waits for.
+			const response = await guardedFetch(options.model, options.fetch)(url, {
 				method: "POST",
 				headers: {
 					...(await modelHeaders(options.model, options.signal)),
@@ -130,7 +132,8 @@ export async function postMultipart(options: {
 		options.apiKey,
 		async key => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const response = await options.fetch(url, {
+			// Read in the step of the send, after the key and the headers it waits for.
+			const response = await guardedFetch(options.model, options.fetch)(url, {
 				method: "POST",
 				headers: {
 					...(await modelHeaders(options.model, options.signal)),

@@ -9,7 +9,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ChainJudge, hasNativeJudge, JudgmentCache, journalJudgmentUsage } from "@oh-my-pi/pi-coding-agent/judgment";
+import {
+	ChainJudge,
+	hasNativeJudge,
+	type JudgeDeps,
+	JudgmentCache,
+	journalJudgmentUsage,
+} from "@oh-my-pi/pi-coding-agent/judgment";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import * as imageResize from "@oh-my-pi/pi-coding-agent/utils/image-resize";
@@ -17,6 +23,12 @@ import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { sessionlessTicket } from "./helpers/send-ticket";
+
+/** A judge-role chain whose every request carries a ticket to the send point. */
+function chainJudge(deps: Omit<JudgeDeps, "ticket">): ChainJudge {
+	return new ChainJudge({ ...deps, ticket: sessionlessTicket() });
+}
 
 const JEV_PREVIEW = {
 	id: "jev-preview",
@@ -261,7 +273,7 @@ describe("ChainJudge", () => {
 			return response;
 		});
 		const onUsage = vi.fn();
-		const judge = new ChainJudge({ settings, registry, purpose: "test", onUsage });
+		const judge = chainJudge({ settings, registry, purpose: "test", onUsage });
 
 		const answer = await judge.withCandidate(async (candidate, kind) => {
 			kinds.push(kind);
@@ -310,7 +322,7 @@ describe("ChainJudge", () => {
 		);
 		const onUsage = vi.fn();
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test", onUsage }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test", onUsage }).judge({
 			state: "redesign the scheduler",
 			questions: { level: TIER_QUESTION },
 		});
@@ -339,7 +351,7 @@ describe("ChainJudge", () => {
 		const manager = SessionManager.inMemory();
 		manager.appendMessage({ role: "user", content: "locate the scheduler", timestamp: 1 });
 		const leafBefore = manager.getLeafId();
-		const judge = new ChainJudge({ settings, registry, purpose: "find", onUsage: journalJudgmentUsage(manager) });
+		const judge = chainJudge({ settings, registry, purpose: "find", onUsage: journalJudgmentUsage(manager) });
 		const request = { state: "redesign the scheduler", questions: { level: TIER_QUESTION } };
 
 		await judge.judge(request);
@@ -386,7 +398,7 @@ describe("ChainJudge", () => {
 		const local = vi.spyOn(tinyModelClient, "complete");
 		const online = vi.spyOn(ai, "completeSimple");
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE_BACKUP }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE_BACKUP }).judge({
 			state: "redesign the scheduler",
 			questions: { level: TIER_QUESTION },
 		});
@@ -413,9 +425,9 @@ describe("ChainJudge", () => {
 		const request = { state: "rename a local", questions: { level: TIER_QUESTION } };
 
 		await expect(
-			new ChainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE, onUsage }).judge(request),
+			chainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE, onUsage }).judge(request),
 		).rejects.toThrow("402");
-		await expect(new ChainJudge({ settings, registry, purpose: "test", onUsage }).judge(request)).rejects.toThrow(
+		await expect(chainJudge({ settings, registry, purpose: "test", onUsage }).judge(request)).rejects.toThrow(
 			"rejected the account recently",
 		);
 
@@ -453,7 +465,7 @@ describe("ChainJudge", () => {
 		);
 		const nativeImage: ImageContent = { ...IMAGE_ONE, detail: "original" };
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at this",
 			questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 			images: [nativeImage],
@@ -493,7 +505,7 @@ describe("ChainJudge", () => {
 		);
 		const chat = vi.spyOn(ai, "completeSimple");
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at this",
 			questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 			images: [JEV_IMAGE],
@@ -528,7 +540,7 @@ describe("ChainJudge", () => {
 		const chat = vi.spyOn(ai, "completeSimple");
 
 		// IMAGE_ONE is 1x1, below Jev's 280 px minimum side, which Jev rejects rather than resizes.
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at this",
 			questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 			images: [IMAGE_ONE],
@@ -572,7 +584,7 @@ describe("ChainJudge", () => {
 			mimeType: "image/png",
 		};
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at these",
 			questions: {
 				toolbar: { type: "box", instructions: "the save button in the first image", image: 0 },
@@ -609,7 +621,7 @@ describe("ChainJudge", () => {
 		});
 		const fetch = vi.spyOn(globalThis, "fetch");
 		const chat = vi.spyOn(ai, "completeSimple");
-		const judge = new ChainJudge({ settings, registry, purpose: "test" });
+		const judge = chainJudge({ settings, registry, purpose: "test" });
 		const ask = (image: number) =>
 			judge.judge({
 				state: "look at this",
@@ -629,7 +641,7 @@ describe("ChainJudge", () => {
 		const local = vi.spyOn(tinyModelClient, "complete");
 
 		await expect(
-			new ChainJudge({ settings, registry, purpose: "test" }).judge({
+			chainJudge({ settings, registry, purpose: "test" }).judge({
 				state: "look at this",
 				questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 				images: [IMAGE_ONE],
@@ -659,7 +671,7 @@ describe("ChainJudge", () => {
 			return response;
 		});
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at this",
 			questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 			images: [IMAGE_ONE],
@@ -713,7 +725,7 @@ describe("ChainJudge", () => {
 			return response;
 		});
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at this",
 			questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 			images: [tinyImage, webpImage],
@@ -754,7 +766,7 @@ describe("ChainJudge", () => {
 		const chat = vi.spyOn(ai, "completeSimple");
 
 		await expect(
-			new ChainJudge({ settings, registry, purpose: "test" }).judge({
+			chainJudge({ settings, registry, purpose: "test" }).judge({
 				state: "look at this",
 				questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 				images: [IMAGE_ONE],
@@ -794,7 +806,7 @@ describe("ChainJudge", () => {
 		);
 		const chat = vi.spyOn(ai, "completeSimple");
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "look at this",
 			questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 			images: [IMAGE_ONE],
@@ -823,7 +835,7 @@ describe("ChainJudge", () => {
 		const chat = vi.spyOn(ai, "completeSimple");
 
 		await expect(
-			new ChainJudge({ settings, registry, purpose: "test" }).judge({
+			chainJudge({ settings, registry, purpose: "test" }).judge({
 				state: "look at this",
 				questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 				images: [{ ...IMAGE_ONE, data: "not base64!" }],
@@ -851,7 +863,7 @@ describe("ChainJudge", () => {
 			return response;
 		});
 
-		const result = await new ChainJudge({
+		const result = await chainJudge({
 			settings,
 			registry,
 			purpose: "test",
@@ -881,7 +893,7 @@ describe("ChainJudge", () => {
 		const chat = vi.spyOn(ai, "completeSimple");
 
 		await expect(
-			new ChainJudge({ settings, registry, purpose: "test", sessionModel: TEXT_ONLY }).judge({
+			chainJudge({ settings, registry, purpose: "test", sessionModel: TEXT_ONLY }).judge({
 				state: "look at this",
 				questions: { visible: { type: "noul", instructions: "Is an object visible?" } },
 				images: [IMAGE_ONE],
@@ -895,22 +907,22 @@ describe("ChainJudge", () => {
 	it("fails over within the native attempt bound and skips the timed-out route until its cooldown expires", async () => {
 		using fixture = nativeLoopback();
 		const request = { state: "locate the scheduler", questions: { level: TIER_QUESTION } };
-		const result = await new ChainJudge(fixture.deps).judge(request, { signal: AbortSignal.timeout(4_500) });
+		const result = await chainJudge(fixture.deps).judge(request, { signal: AbortSignal.timeout(4_500) });
 		expect(result.model).toBe("loopback-backup");
 		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
 
 		fixture.recover();
-		await new ChainJudge(fixture.deps).judge(request);
+		await chainJudge(fixture.deps).judge(request);
 		expect(fixture.attempted.at(-1)).toBe("loopback-backup");
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_001);
-		const recovered = await new ChainJudge(fixture.deps).judge(request);
+		const recovered = await chainJudge(fixture.deps).judge(request);
 		expect(recovered.model).toBe("loopback-primary");
 	});
 
 	it("never cuts off a slow native judge for an implicit candidate when no fallback is configured", async () => {
 		using fixture = nativeLoopback({ configuredFallback: false, delayPrimaryMs: 400 });
 		fixture.recover();
-		const result = await new ChainJudge(fixture.deps).judge({
+		const result = await chainJudge(fixture.deps).judge({
 			state: "locate the scheduler",
 			questions: { level: TIER_QUESTION },
 		});
@@ -920,7 +932,7 @@ describe("ChainJudge", () => {
 
 	it("bounds native response bodies that stop arriving after the headers", async () => {
 		using fixture = nativeLoopback({ hangBody: true });
-		const result = await new ChainJudge(fixture.deps).judge(
+		const result = await chainJudge(fixture.deps).judge(
 			{ state: "locate the scheduler", questions: { level: TIER_QUESTION } },
 			{ signal: AbortSignal.timeout(4_500) },
 		);
@@ -930,7 +942,7 @@ describe("ChainJudge", () => {
 
 	it("bounds native attempts through withCandidate even when the callback omits options", async () => {
 		using fixture = nativeLoopback();
-		const result = await new ChainJudge(fixture.deps).withCandidate(candidate =>
+		const result = await chainJudge(fixture.deps).withCandidate(candidate =>
 			candidate.judge({ state: "locate the scheduler", questions: { level: TIER_QUESTION } }),
 		);
 		expect(result.model).toBe("loopback-backup");
@@ -941,7 +953,7 @@ describe("ChainJudge", () => {
 		using fixture = nativeLoopback();
 		const controller = new AbortController();
 		const request = { state: "locate the scheduler", questions: { level: TIER_QUESTION } };
-		const pending = new ChainJudge(fixture.deps).withCandidate(candidate => candidate.judge(request), {
+		const pending = chainJudge(fixture.deps).withCandidate(candidate => candidate.judge(request), {
 			signal: controller.signal,
 		});
 		await fixture.started;
@@ -950,7 +962,7 @@ describe("ChainJudge", () => {
 		await expect(pending).rejects.toBe(reason);
 		expect(fixture.attempted).toEqual(["loopback-primary"]);
 		fixture.recover();
-		const recovered = await new ChainJudge(fixture.deps).judge(request);
+		const recovered = await chainJudge(fixture.deps).judge(request);
 		expect(recovered.model).toBe("loopback-primary");
 		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-primary"]);
 	});
@@ -960,7 +972,7 @@ describe("ChainJudge", () => {
 		async stage => {
 			using fixture = nativeLoopback();
 			using setup = hangNativeSetup(fixture.deps.registry, stage);
-			const result = await new ChainJudge(fixture.deps).judge(
+			const result = await chainJudge(fixture.deps).judge(
 				{ state: "locate the scheduler", questions: { level: TIER_QUESTION } },
 				{ signal: AbortSignal.timeout(4_500) },
 			);
@@ -980,7 +992,7 @@ describe("ChainJudge", () => {
 			await Bun.sleep(400);
 			return { image, content: { top: 0, left: 0, bottom: 1, right: 1 } };
 		});
-		const result = await new ChainJudge(fixture.deps).judge({
+		const result = await chainJudge(fixture.deps).judge({
 			state: "locate the scheduler",
 			questions: { level: TIER_QUESTION },
 			images: [IMAGE_ONE],
@@ -999,7 +1011,7 @@ describe("ChainJudge", () => {
 			return fitted.promise;
 		});
 		const controller = new AbortController();
-		const pending = new ChainJudge(fixture.deps).judge(
+		const pending = chainJudge(fixture.deps).judge(
 			{ state: "locate the scheduler", questions: { level: TIER_QUESTION }, images: [IMAGE_ONE] },
 			{ signal: controller.signal },
 		);
@@ -1025,7 +1037,7 @@ describe("ChainJudge", () => {
 		const local = vi.spyOn(tinyModelClient, "complete");
 
 		await expect(
-			new ChainJudge({ settings, registry, purpose: "test" }).judge(
+			chainJudge({ settings, registry, purpose: "test" }).judge(
 				{ state: "x", questions: { level: TIER_QUESTION } },
 				{ signal: controller.signal },
 			),
@@ -1046,7 +1058,7 @@ describe("ChainJudge", () => {
 			return reply(model, "level: low");
 		});
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE }).judge({
 			state: "rename a local",
 			questions: { level: TIER_QUESTION },
 		});
@@ -1073,8 +1085,8 @@ describe("ChainJudge", () => {
 		});
 
 		const question = { state: "rename a local", questions: { level: TIER_QUESTION } };
-		const first = await new ChainJudge({ settings, registry, purpose: "test" }).judge(question);
-		const second = await new ChainJudge({ settings, registry, purpose: "test" }).judge(question);
+		const first = await chainJudge({ settings, registry, purpose: "test" }).judge(question);
+		const second = await chainJudge({ settings, registry, purpose: "test" }).judge(question);
 
 		expect(first.answers.level.choice).toBe("low");
 		expect(second.answers.level.choice).toBe("low");
@@ -1085,13 +1097,13 @@ describe("ChainJudge", () => {
 	it("follows a judge role change inside the chain reuse window, agreeing with the native gate", () => {
 		const settings = Settings.isolated({ modelRoles: { judge: `${ONLINE.provider}/${ONLINE.id}` } });
 		const registry = makeRegistry([JEV_PREVIEW, ONLINE], { typesafe: "ts-key", [ONLINE.provider]: "online-key" });
-		expect(new ChainJudge({ settings, registry, purpose: "test" }).primaryModel()?.id).toBe(ONLINE.id);
+		expect(chainJudge({ settings, registry, purpose: "test" }).primaryModel()?.id).toBe(ONLINE.id);
 
 		cfgModelRoles.override(settings, { judge: "typesafe/jev-preview" });
 
 		// A gated feature (find, tab.goal) passes on a native judge, so its judge must route there too.
 		expect(hasNativeJudge(settings, registry)).toBe(true);
-		expect(new ChainJudge({ settings, registry, purpose: "test" }).primaryModel()?.id).toBe(JEV_PREVIEW.id);
+		expect(chainJudge({ settings, registry, purpose: "test" }).primaryModel()?.id).toBe(JEV_PREVIEW.id);
 	});
 
 	it("resolves and forwards configured headers to native judgment models", async () => {
@@ -1129,7 +1141,7 @@ describe("ChainJudge", () => {
 			}),
 		);
 
-		const result = await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+		const result = await chainJudge({ settings, registry, purpose: "test" }).judge({
 			state: "mechanical task",
 			questions: { level: TIER_QUESTION },
 		});
@@ -1164,7 +1176,7 @@ describe("ChainJudge", () => {
 			}),
 		);
 		const onUsage = vi.fn();
-		const judge = new ChainJudge({ settings, registry, purpose: "test", onUsage, cache });
+		const judge = chainJudge({ settings, registry, purpose: "test", onUsage, cache });
 		const question = (instructions: string): NoulQuestion => ({ type: "noul", instructions });
 
 		await judge.judge({ state: { file: "a.ts", body: "x" }, questions: { a: question("A?"), b: question("B?") } });
@@ -1223,7 +1235,7 @@ describe("ChainJudge", () => {
 				}),
 			);
 			const onUsage = vi.fn();
-			const judge = new ChainJudge({ settings, registry, purpose: "test", onUsage, cache });
+			const judge = chainJudge({ settings, registry, purpose: "test", onUsage, cache });
 			const request = {
 				state: { file: "a.ts", body: "x" },
 				questions: { visible: { type: "noul" as const, instructions: "Is an object visible?" } },
@@ -1278,7 +1290,7 @@ describe("ChainJudge", () => {
 				});
 			}),
 		);
-		const judge = new ChainJudge({ settings, registry, purpose: "test", cache });
+		const judge = chainJudge({ settings, registry, purpose: "test", cache });
 		const request = { state: "same", questions, images: [IMAGE_ONE] };
 		await judge.judge(request);
 		await judge.judge({ ...request, images: [IMAGE_TWO] });
@@ -1334,7 +1346,7 @@ describe("ChainJudge", () => {
 					});
 				}),
 			);
-			const judge = new ChainJudge({ settings, registry, purpose: "test", cache });
+			const judge = chainJudge({ settings, registry, purpose: "test", cache });
 
 			const cached = await judge.judge(request);
 			expect(cached.answers.visible).toEqual({ type: "noul", noul: 0.75 });
@@ -1373,7 +1385,7 @@ describe("ChainJudge", () => {
 		});
 		const onUsage = vi.fn();
 		const events: ChatUsageEvent[] = [];
-		const judge = new ChainJudge({
+		const judge = chainJudge({
 			settings,
 			registry,
 			purpose: "test",
