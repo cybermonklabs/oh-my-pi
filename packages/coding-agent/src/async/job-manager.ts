@@ -1024,10 +1024,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const fallback = this.#liveMessageOwner(remaining);
 			if (!fallback) continue;
 			// A notice whose attempt already started remains bound to that sink.
-			if (
-				this.isJobResultConsumed(job.id) ||
-				this.#inFlightDeliveries.some(delivery => this.#isDeliveryOf(delivery, job))
-			) {
+			if (this.isJobResultConsumed(job.id) || this.#deliveryOf(this.#inFlightDeliveries, job) !== undefined) {
 				continue;
 			}
 			job.ownerId = fallback.ownerId;
@@ -1529,11 +1526,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
-			// Only the in-flight delivery of this row's own registration holds the row.
-			const row = this.#jobs.get(jobId);
-			const inFlight = row
-				? this.#inFlightDeliveries.find(delivery => this.#isDeliveryOf(delivery, row))?.promise
-				: undefined;
+			// Only the in-flight delivery of this row's own registration holds the row. The row stays out of this
+			// callback's scope, which the `then` below shares ({@link #deliveryOf}).
+			const inFlight = this.#inFlightDeliveryOfRow(jobId)?.promise;
 			if (!inFlight || !this.isDeliverySuppressed(jobId)) {
 				this.#evictJob(jobId);
 				return;
@@ -1629,9 +1624,28 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Whether a delivery of `job`'s own registration is queued or in flight. */
 	#hasPendingDelivery(job: AsyncJob): boolean {
 		return (
-			this.#deliveries.some(delivery => this.#isDeliveryOf(delivery, job)) ||
-			this.#inFlightDeliveries.some(delivery => this.#isDeliveryOf(delivery, job))
+			this.#deliveryOf(this.#deliveries, job) !== undefined ||
+			this.#deliveryOf(this.#inFlightDeliveries, job) !== undefined
 		);
+	}
+
+	/**
+	 * The first of `deliveries` that carries `job`'s own registration. A loop, not a callback over `job`: a closure
+	 * over a row puts the row in its function's scope, and a pointer to that scope that outlives the call (a pending
+	 * reaction, or a stale stack slot the collector still scans) keeps the row after its eviction, and with it every
+	 * run its widget inputs reach: for a task row, its batch's subagent runs and their tool-output taps.
+	 */
+	#deliveryOf(deliveries: readonly AsyncJobDelivery[], job: AsyncJob): AsyncJobDelivery | undefined {
+		for (const delivery of deliveries) {
+			if (this.#isDeliveryOf(delivery, job)) return delivery;
+		}
+		return undefined;
+	}
+
+	/** The in-flight delivery of the registration of the row under `jobId` ({@link #deliveryOf}); none without a row. */
+	#inFlightDeliveryOfRow(jobId: string): AsyncJobDelivery | undefined {
+		const row = this.#jobs.get(jobId);
+		return row ? this.#deliveryOf(this.#inFlightDeliveries, row) : undefined;
 	}
 
 	/**
