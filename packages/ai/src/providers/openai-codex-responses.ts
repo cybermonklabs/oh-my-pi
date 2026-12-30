@@ -118,12 +118,8 @@ import { getCodexAttestationHeader } from "./openai-codex-attestation";
 import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
 export { createOpenAICodexCompactionRequestContext } from "./openai-codex-compaction";
 import { getOpenAICodexWebSocketEnvValue } from "./openai-codex-transport";
-<<<<<<< HEAD
-import { extractOpenAIWireCacheRoot, type OpenAICursorRole } from "./openai-wire-prefix";
-||||||| 571236a1085b
-=======
 import { nonFunctionTool, openAIFunctionTools, openAIToolsRequest } from "./openai-tool-strict";
->>>>>>> 899836acd5f0
+import { extractOpenAIWireCacheRoot, type OpenAICursorRole } from "./openai-wire-prefix";
 import {
 	createCodexProviderSessionState,
 	getCodexProviderSessionState,
@@ -177,13 +173,7 @@ import {
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
-<<<<<<< HEAD
-	hasExecutableIncompleteResponsesToolCalls,
 	hasResponsesVideoItems,
-||||||| 571236a1085b
-	hasExecutableIncompleteResponsesToolCalls,
-=======
->>>>>>> 899836acd5f0
 	mapOpenAIResponsesStopReason,
 	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
@@ -875,20 +865,12 @@ class CodexStreamRuntime {
 	providerRetryAttempt = 0;
 	sawTerminalEvent = false;
 	canSafelyReplayWebsocketOverSse = true;
-<<<<<<< HEAD
 	toolInputGuard?: CodexToolInputGuard;
 	degenerateToolCallRetries = 0;
-||||||| 571236a1085b
-	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
-	whitespaceLoopRetries = 0;
-=======
-	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
-	whitespaceLoopRetries = 0;
 	/** The evidence each tool call's own events give for a max-output cut. */
 	cutRecorder = new ResponsesCutRecorder();
 	/** Calls whose last non-blank arguments `.done` named no item: it reached the latest item, maybe another call. */
 	keylessDone = new Set<ToolCall>();
->>>>>>> 899836acd5f0
 
 	constructor(initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -1123,14 +1105,8 @@ class CodexStreamRuntime {
 			this.noteToolCallRoute(entry.block, rawEvent);
 			accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
 		} else {
-<<<<<<< HEAD
-			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex, tools);
-||||||| 571236a1085b
-			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
-=======
 			// No route note: Codex records no `input.done`, so a custom call never runs at a cut.
-			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
->>>>>>> 899836acd5f0
+			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex, tools);
 		}
 		return undefined;
 	}
@@ -1154,14 +1130,8 @@ class CodexStreamRuntime {
 		else this.keylessDone.add(entry.block);
 	}
 
-<<<<<<< HEAD
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
-||||||| 571236a1085b
-	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
-=======
-	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
 		this.checkEventKeys(rawEvent);
->>>>>>> 899836acd5f0
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
@@ -2281,52 +2251,6 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-<<<<<<< HEAD
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
-				requestContext.url,
-				requestContext.requestHeaders,
-				requestContext.accountId,
-				requestContext.apiKey,
-				requestContext.transportSessionId,
-				wireBody,
-				state,
-				requestContext.turnState,
-				requestContext.responsesLite,
-				requestContext.codexClientVersion,
-				requestContext.requestMetadata,
-				requestSetup.requestSignal,
-				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts,
-				codexRawEventObserver(options, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-				options?.onResponse
-					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-					: undefined,
-				retry => notifyProviderRetry(options, model, retry),
-||||||| 571236a1085b
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
-				requestContext.url,
-				requestContext.requestHeaders,
-				requestContext.accountId,
-				requestContext.apiKey,
-				requestContext.transportSessionId,
-				wireBody,
-				state,
-				requestContext.turnState,
-				requestContext.responsesLite,
-				requestContext.codexClientVersion,
-				requestContext.requestMetadata,
-				requestSetup.requestSignal,
-				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts,
-				event => options?.onSseEvent?.(event, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-				options?.onResponse
-					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-					: undefined,
-=======
 		const { events, firstEventBudgetLeftMs } = await openCodexSseEventStream(
 			model,
 			requestContext.url,
@@ -2343,15 +2267,15 @@ async function openCodexSseTransport(
 			requestSetup.requestSignal,
 			requestSetup.firstEventTimeoutMs,
 			options?.codexSseMaxAttempts,
-			event => options?.onSseEvent?.(event, model),
+			codexRawEventObserver(options, model),
 			wrapFetchForRequestCompression(
 				withCodexAttestationAtWire(options?.fetch ?? fetch, requestContext.accountId),
 				model,
->>>>>>> 899836acd5f0
 			),
 			options?.onResponse
 				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 				: undefined,
+			retry => notifyProviderRetry(options, model, retry),
 		);
 		return requestSetup.wrapCodexSseStream(events, firstEventBudgetLeftMs);
 	};
@@ -3856,13 +3780,7 @@ export async function prewarmOpenAICodexResponses(
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
 	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
-<<<<<<< HEAD
 	requestIdentity.affinitySessionId = normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options));
-	const attestation = await getCodexAttestationHeader(accountId);
-||||||| 571236a1085b
-	const attestation = await getCodexAttestationHeader(accountId);
-=======
->>>>>>> 899836acd5f0
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
 		model: model.requestModelId ?? model.id,
 	};
@@ -4670,72 +4588,18 @@ async function getOrCreateCodexWebSocketConnection(
 				// (state.connection may have been replaced or cleared).
 			}
 		}
-<<<<<<< HEAD
-	}
-	if (state.connection?.hasActiveRequest()) {
-		throw new CodexWebSocketBusyError("websocket request already in progress");
-	}
-	if (state.connection?.isOpen()) {
-		if (!state.connection.matchesAuth(headerRecord)) {
-			state.connection.close("token-refresh");
-			resetCodexWebSocketAppendState(state);
-		} else if (!state.connection.matchesRoute(headerRecord, state.canAppend === true)) {
-			if (state.connection.isReserved()) throw new CodexWebSocketBusyError("websocket reserved for another route");
-			state.connection.close("routing-change");
-			resetCodexWebSocketAppendState(state);
-		} else if (state.connection.isHealthyForReuse()) {
-			logger.time("codexWs:reuseOpenSocket");
-			return state.connection;
-		} else {
-			// Open in readyState but no inbound traffic recently — likely server-
-			// evicted (issue #1450). Force a fresh handshake instead of writing
-			// `response.create` into a half-open buffer and waiting out the
-			// first-event timeout. Drop append state because the new socket
-			// won't carry the prior `previous_response_id` context.
-			CODEX_DEBUG && logger.debug("[codex] codex websocket reuse rejected by health check", {});
-			state.connection.close("stale-reuse");
-			resetCodexWebSocketAppendState(state);
-||||||| 571236a1085b
-	}
-	if (state.connection?.hasActiveRequest()) {
-		throw new CodexWebSocketBusyError("websocket request already in progress");
-	}
-	if (state.connection?.isOpen()) {
-		if (!state.connection.matchesAuth(headerRecord)) {
-			state.connection.close("token-refresh");
-			resetCodexWebSocketAppendState(state);
-		} else if (!state.canAppend && !state.connection.isBusy() && !state.connection.matchesRoutingHint(headerRecord)) {
-			state.connection.close("routing-change");
-			resetCodexWebSocketAppendState(state);
-		} else if (state.connection.isHealthyForReuse()) {
-			logger.time("codexWs:reuseOpenSocket");
-			return state.connection;
-		} else {
-			// Open in readyState but no inbound traffic recently — likely server-
-			// evicted (issue #1450). Force a fresh handshake instead of writing
-			// `response.create` into a half-open buffer and waiting out the
-			// first-event timeout. Drop append state because the new socket
-			// won't carry the prior `previous_response_id` context.
-			CODEX_DEBUG && logger.debug("[codex] codex websocket reuse rejected by health check", {});
-			state.connection.close("stale-reuse");
-			resetCodexWebSocketAppendState(state);
-=======
 		// Cancelled while it waited on another caller's handshake: this caller
 		// fails here rather than open a socket of its own once that one is over.
 		if (signal?.aborted) throw signal.reason ?? new AIError.AbortError("Request aborted before connect");
 		if (state.connection?.hasActiveRequest()) {
 			throw new CodexWebSocketBusyError("websocket request already in progress");
->>>>>>> 899836acd5f0
 		}
 		if (state.connection?.isOpen()) {
 			if (!state.connection.matchesAuth(headerRecord)) {
 				state.connection.close("token-refresh");
 				resetCodexWebSocketAppendState(state);
-			} else if (
-				!state.canAppend &&
-				!state.connection.isBusy() &&
-				!state.connection.matchesRoutingHint(headerRecord)
-			) {
+			} else if (!state.connection.matchesRoute(headerRecord, state.canAppend === true)) {
+				if (state.connection.isReserved()) throw new CodexWebSocketBusyError("websocket reserved for another route");
 				state.connection.close("routing-change");
 				resetCodexWebSocketAppendState(state);
 			} else if (state.connection.isHealthyForReuse()) {
@@ -4830,14 +4694,8 @@ async function openCodexSseEventStream(
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
-<<<<<<< HEAD
 	onRetry?: (retry: FetchRetry) => void,
-): Promise<AsyncGenerator<Record<string, unknown>>> {
-||||||| 571236a1085b
-): Promise<AsyncGenerator<Record<string, unknown>>> {
-=======
 ): Promise<{ events: AsyncGenerator<Record<string, unknown>>; firstEventBudgetLeftMs: number | undefined }> {
->>>>>>> 899836acd5f0
 	const headers = createCodexHeaders(
 		requestHeaders,
 		accountId,
@@ -4946,32 +4804,14 @@ async function openCodexSseEventStream(
 	if (onResponse) await onResponse(response);
 	// Attach the observer only when a diagnostic listener exists: any observer
 	// turns on per-line raw capture in `readSseJson`.
-<<<<<<< HEAD
-	return readSseJson<Record<string, unknown>>(
-		response.body,
-		signal,
-		onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
-	);
-||||||| 571236a1085b
-	return readSseJson<Record<string, unknown>>(
-		response.body,
-		signal,
-		onSseEvent
-			? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, undefined)
-			: undefined,
-	);
-=======
 	return {
 		events: readSseJson<Record<string, unknown>>(
 			response.body,
 			signal,
-			onSseEvent
-				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, undefined)
-				: undefined,
+			onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
 		),
 		firstEventBudgetLeftMs: attemptGuard?.remaining() ?? firstEventTimeoutMs,
 	};
->>>>>>> 899836acd5f0
 }
 
 function createCodexHeaders(
@@ -4990,57 +4830,18 @@ function createCodexHeaders(
 	const headers = new Headers(initHeaders ?? {});
 	headers.delete("x-api-key");
 	headers.set("Authorization", `Bearer ${accessToken}`);
-<<<<<<< HEAD
+	// The DeviceCheck attestation is ephemeral, so it is minted where the request
+	// leaves, after the dispatch hold (see `withCodexAttestationAtWire` and
+	// `getOrCreateCodexWebSocketConnection`), never with the headers it is built
+	// from here: no attestation here deletes the header.
 	applyCodexRequestHeaders(headers, {
 		accessToken,
 		accountId,
-		attestation,
 		sessionId,
 		affinitySessionId: requestMetadata?.affinitySessionId,
 		routing: routedRequest ? { model: routedRequest.model, serviceTier: routedRequest.service_tier } : undefined,
 		responsesLite,
 	});
-||||||| 571236a1085b
-	if (accountId) headers.set(OPENAI_HEADERS.ACCOUNT_ID, accountId);
-	// codex-rs sends the hint on every ChatGPT-OAuth request and WebSocket
-	// handshake; this provider only ever speaks to the Codex backend.
-	if (routedRequest) {
-		headers.set(OPENAI_HEADERS.ROUTING_HINT, codexRoutingHint(routedRequest.model, routedRequest.service_tier));
-	} else {
-		headers.delete(OPENAI_HEADERS.ROUTING_HINT);
-	}
-	// Region-pinned enterprise workspaces answer 401 `Workspace is not authorized
-	// in this region.` when the request's egress region does not match them and
-	// the client did not declare the workspace's residency. The access token
-	// already carries it, so this needs no configuration. A caller-supplied
-	// header still wins: a proxy fronting Codex may want a different value.
-	applyCodexResidencyHeader(headers, accessToken);
-	if (attestation) {
-		headers.set(OPENAI_HEADERS.ATTESTATION, attestation);
-	} else {
-		headers.delete(OPENAI_HEADERS.ATTESTATION);
-	}
-=======
-	if (accountId) headers.set(OPENAI_HEADERS.ACCOUNT_ID, accountId);
-	// codex-rs sends the hint on every ChatGPT-OAuth request and WebSocket
-	// handshake; this provider only ever speaks to the Codex backend.
-	if (routedRequest) {
-		headers.set(OPENAI_HEADERS.ROUTING_HINT, codexRoutingHint(routedRequest.model, routedRequest.service_tier));
-	} else {
-		headers.delete(OPENAI_HEADERS.ROUTING_HINT);
-	}
-	// Region-pinned enterprise workspaces answer 401 `Workspace is not authorized
-	// in this region.` when the request's egress region does not match them and
-	// the client did not declare the workspace's residency. The access token
-	// already carries it, so this needs no configuration. A caller-supplied
-	// header still wins: a proxy fronting Codex may want a different value.
-	applyCodexResidencyHeader(headers, accessToken);
-	// The DeviceCheck attestation is ephemeral, so it is minted where the request
-	// leaves, after the dispatch hold (see `withCodexAttestationAtWire` and
-	// `getOrCreateCodexWebSocketConnection`), never with the headers it is built
-	// from here.
-	headers.delete(OPENAI_HEADERS.ATTESTATION);
->>>>>>> 899836acd5f0
 	// codex-rs sends `OpenAI-Beta` only on the WebSocket handshake; HTTP carries none.
 	headers.delete(OPENAI_HEADERS.BETA);
 	if (transport === "websocket") {
@@ -5354,11 +5155,12 @@ export function convertOpenAICodexResponsesTools(
 	model: Model<"openai-codex-responses">,
 	includeVideoRead = false,
 ): CodexToolPayload[] {
-<<<<<<< HEAD
-	const allowFreeform = model.applyPatchToolType === "freeform";
+	const request = openAIToolsRequest(model);
+	const declared = openAIFunctionTools(request, tools);
 	const payloads: CodexToolPayload[] = [];
 	let emittedVideoRead = false;
-	for (const tool of tools) {
+	for (let index = 0; index < tools.length; index++) {
+		const tool = tools[index]!;
 		if (tool.native?.type === "video_read") {
 			if (modelSupportsVideoRead(model) && includeVideoRead && !emittedVideoRead) {
 				emittedVideoRead = true;
@@ -5366,89 +5168,35 @@ export function convertOpenAICodexResponsesTools(
 			}
 			continue;
 		}
-		// Subscription models default to the function fallback. Explicit metadata
-		// remains authoritative for future Codex endpoints that implement GA computer use.
-		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {
-			payloads.push({ type: "computer" });
-			continue;
-||||||| 571236a1085b
-	const allowFreeform = model.applyPatchToolType === "freeform";
-	const payloads: CodexToolPayload[] = [];
-	for (const tool of tools) {
-		// Subscription models default to the function fallback. Explicit metadata
-		// remains authoritative for future Codex endpoints that implement GA computer use.
-		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {
-			payloads.push({ type: "computer" });
-			continue;
-=======
-	const request = openAIToolsRequest(model);
-	const declared = openAIFunctionTools(request, tools);
-	return tools.map((tool, index): CodexToolPayload => {
 		switch (nonFunctionTool(request, tool)) {
 			case "computer":
-				return { type: "computer" };
+				payloads.push({ type: "computer" });
+				continue;
 			case "custom": {
 				const customFormat = tool.customFormat!;
-				return {
+				payloads.push({
 					type: "custom",
 					name: tool.customWireName ?? tool.name,
 					description: tool.description || "",
 					format: {
 						type: "grammar",
 						syntax: customFormat.syntax,
-						definition: compactGrammarDefinition(customFormat.syntax, customFormat.definition),
+						definition: wireGrammarDefinition(customFormat),
 					},
-				};
+				});
+				continue;
 			}
->>>>>>> 899836acd5f0
 		}
-<<<<<<< HEAD
-		if (allowFreeform && tool.customFormat) {
-			payloads.push({
-				type: "custom",
-				name: tool.customWireName ?? tool.name,
-				description: tool.description || "",
-				format: {
-					type: "grammar",
-					syntax: tool.customFormat.syntax,
-					definition: wireGrammarDefinition(tool.customFormat),
-				},
-			});
-			continue;
-		}
-		const strict = !!(!NO_STRICT && tool.strict);
-		const baseParameters = sanitizeSchemaForOpenAIResponses(toolWireSchema(tool), { repairArrayItems: true });
-		const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
-		payloads.push({
-||||||| 571236a1085b
-		if (allowFreeform && tool.customFormat) {
-			payloads.push({
-				type: "custom",
-				name: tool.customWireName ?? tool.name,
-				description: tool.description || "",
-				format: {
-					type: "grammar",
-					syntax: tool.customFormat.syntax,
-					definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
-				},
-			});
-			continue;
-		}
-		const strict = !!(!NO_STRICT && tool.strict);
-		const baseParameters = sanitizeSchemaForOpenAIResponses(toolWireSchema(tool), { repairArrayItems: true });
-		const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
-		payloads.push({
-=======
 		const { strict, parameters } = declared[index]!;
-		return {
->>>>>>> 899836acd5f0
+		payloads.push({
 			type: "function",
 			name: tool.name,
 			description: tool.description || "",
 			parameters,
 			...(strict === undefined ? {} : { strict }),
-		};
-	});
+		});
+	}
+	return payloads;
 }
 
 export class CodexWebSocketTransportError extends Error {
