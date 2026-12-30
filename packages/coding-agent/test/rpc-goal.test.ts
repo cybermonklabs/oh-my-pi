@@ -1283,6 +1283,90 @@ describe("RpcGoalController continuation gate", () => {
 		release?.();
 	});
 
+	test("a /goal budget from a transcript that was left and reopened is refused", async () => {
+		const { session, controller, transcript } = fakeSession();
+		const flush = Promise.withResolvers<void>();
+		let applied = false;
+		Object.assign(session.goalRuntime, {
+			onBudgetMutated: async (_budget: number | undefined, options: { assertCurrent: () => void }) => {
+				// The usage flush awaits a goal_updated handler.
+				await flush.promise;
+				options.assertCurrent();
+				applied = true;
+				return session.getGoalModeState();
+			},
+		});
+		const result = controller.runCommand("budget 500");
+		await nextMacrotask();
+		// The session moves to another transcript and back to this one while the update waits.
+		await controller.beginSessionChange();
+		transcript.id = "t2";
+		await controller.endSessionChange();
+		await controller.beginSessionChange();
+		transcript.id = "t1";
+		await controller.endSessionChange();
+		await nextMacrotask();
+		flush.resolve();
+		await expect(result).rejects.toThrow("The session changed");
+		expect(applied).toBe(false);
+	});
+
+	/** Hold the runtime's budget update on its usage flush until the returned release runs. */
+	function holdBudgetUpdate(f: ReturnType<typeof fakeSession>) {
+		const flush = Promise.withResolvers<void>();
+		const outcome = { applied: false };
+		Object.assign(f.session.goalRuntime, {
+			onBudgetMutated: async (_budget: number | undefined, options: { assertCurrent: () => void }) => {
+				await flush.promise;
+				options.assertCurrent();
+				outcome.applied = true;
+				return f.session.getGoalModeState();
+			},
+		});
+		return { outcome, release: () => flush.resolve() };
+	}
+
+	test("a /goal budget from a transcript that overlapping changes left and reopened is refused", async () => {
+		const f = fakeSession();
+		const { outcome, release } = holdBudgetUpdate(f);
+		const result = f.controller.runCommand("budget 500");
+		await nextMacrotask();
+		// Two changes overlap: the first moves to t2 and ends, the second moves back to t1 and ends.
+		await f.controller.beginSessionChange();
+		await f.controller.beginSessionChange();
+		f.transcript.id = "t2";
+		await f.controller.endSessionChange();
+		f.transcript.id = "t1";
+		await f.controller.endSessionChange();
+		await nextMacrotask();
+		release();
+		await expect(result).rejects.toThrow("The session changed");
+		expect(outcome.applied).toBe(false);
+	});
+
+	test("a /goal budget survives a change that keeps its transcript while a reconcile runs", async () => {
+		const f = fakeSession();
+		const { outcome, release } = holdBudgetUpdate(f);
+		const result = f.controller.runCommand("budget 500");
+		await nextMacrotask();
+		// A reconcile (an extension's thread notification) is running, stalled in onThreadResumed.
+		f.journalGoal("goal");
+		f.holdResume();
+		const reconcile = f.controller.reconcile();
+		await nextMacrotask();
+		expect(f.threadResumes()).toBe(1);
+		// A change in t1 begins and ends meanwhile: it reconciles again, but the transcript never changed.
+		await f.controller.beginSessionChange();
+		await f.controller.endSessionChange();
+		await nextMacrotask();
+		release();
+		await expect(result).resolves.toBeDefined();
+		expect(outcome.applied).toBe(true);
+		f.releaseResume();
+		await reconcile;
+		await f.controller.settled();
+	});
+
 	test("a continuation decided before the session closes is never admitted after it", async () => {
 		const { session, controller, admitted, yields } = fakeSession();
 		controller.observe(agentEnd);

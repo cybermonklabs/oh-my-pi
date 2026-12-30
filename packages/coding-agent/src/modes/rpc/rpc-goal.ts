@@ -42,6 +42,8 @@ export interface RpcGoalResult {
 /** Where a goal command started: a session change or host abort since then supersedes it. */
 interface GoalCommandScope {
 	transcript: string;
+	/** {@link RpcGoalController}'s count of transcript switches when the command started. */
+	switches: number;
 	abortGeneration: number;
 }
 
@@ -114,6 +116,13 @@ export class RpcGoalController {
 	 * reconcile again (after it) when the change ends, whatever the ids say.
 	 */
 	#changeOverlappedReconcile = false;
+	/**
+	 * Transcript switches seen at session change boundaries. A command that started before one is stale even when the
+	 * session later reopens its transcript under the same id.
+	 */
+	#transcriptSwitches = 0;
+	/** Transcript id at the last session change boundary ({@link beginSessionChange}, {@link endSessionChange}). */
+	#transcriptAtBoundary: string | undefined;
 	readonly #onContinuationDropped: (() => void) | undefined;
 	readonly #continuationBlocked: (() => boolean) | undefined;
 
@@ -176,6 +185,7 @@ export class RpcGoalController {
 	 * {@link endSessionChange}.
 	 */
 	async beginSessionChange(): Promise<void> {
+		this.#noteTranscript();
 		if (this.#sessionChanges++ === 0) {
 			// The transcript id, not `session.sessionId`: a host-pinned provider session id
 			// (`--provider-session-id`) does not change when the transcript does.
@@ -204,6 +214,7 @@ export class RpcGoalController {
 			this.#pendingContinuationTurns = 0;
 			this.#previousContinuationActivity = undefined;
 		}
+		this.#noteTranscript();
 		if (--this.#sessionChanges > 0) return;
 		const switched =
 			this.#changeOverlappedReconcile || this.#session.sessionManager.getSessionId() !== this.#sessionBeforeChange;
@@ -227,6 +238,19 @@ export class RpcGoalController {
 			reportControllerError(error);
 		}
 		this.#onContinuationDropped?.();
+	}
+
+	/**
+	 * Count a transcript switch when the transcript id differs from the one at the last change boundary. Each
+	 * boundary of every change counts, nested ones too, so overlapping changes that leave a transcript and reopen
+	 * it are seen; a change that keeps the transcript (cancelled, a no-op, or one that only overlapped a reconcile)
+	 * is not a switch.
+	 */
+	#noteTranscript(): void {
+		const transcript = this.#session.sessionManager.getSessionId();
+		if (this.#transcriptAtBoundary !== undefined && transcript !== this.#transcriptAtBoundary)
+			this.#transcriptSwitches++;
+		this.#transcriptAtBoundary = transcript;
 	}
 
 	#queueExit(exit: () => Promise<void>): void {
@@ -359,15 +383,22 @@ export class RpcGoalController {
 	 * @returns the scope to check after each await
 	 */
 	#openScope(): GoalCommandScope {
-		return { transcript: this.#session.sessionManager.getSessionId(), abortGeneration: this.#hostAbortGeneration };
+		return {
+			transcript: this.#session.sessionManager.getSessionId(),
+			switches: this.#transcriptSwitches,
+			abortGeneration: this.#hostAbortGeneration,
+		};
 	}
 
 	/**
 	 * @param scope where the command started
-	 * @returns whether a session change (`branch`, `switch_session`) moved to another transcript since then
+	 * @returns whether a session change (`branch`, `switch_session`) moved to another transcript since then, also
+	 *   when a later change reopened the command's transcript
 	 */
 	#transcriptChanged(scope: GoalCommandScope): boolean {
-		return this.#session.sessionManager.getSessionId() !== scope.transcript;
+		return (
+			this.#session.sessionManager.getSessionId() !== scope.transcript || this.#transcriptSwitches !== scope.switches
+		);
 	}
 
 	/**
