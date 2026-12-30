@@ -13,3 +13,54 @@
 # To regenerate it: run the platform checks with the clippy input on the commit, take
 # pc-report/clippy-lines-windows.txt from that run (the same format, every finding of the run), drop
 # the lines of findings being fixed, keep this header, and commit.
+pi-shell	crates/pi-shell/src/bash/engine.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+pi-shell	crates/pi-shell/src/bash/fd.rs	dead_code	1	associated function `engine_pipe` is never used
+pi-shell	crates/pi-shell/src/bash/mod.rs	unused_imports	1	unused import: `crate::bash::fd::BEFORE_DIRECT_READ`
+pi-shell	crates/pi-shell/src/bash/vm/builtins/history/words.rs	clippy::literal_string_with_formatting_args	2	this looks like a formatting argument but it is not part of a formatting macro
+pi-shell	crates/pi-shell/src/bash/vm/zle/comp/complist/menu.rs	clippy::field_reassign_with_default	1	field assignment outside of initializer for an instance created with Default::default()
+pi-shell	crates/pi-shell/src/bash/vm/zle/comp/compmatch/tests.rs	clippy::cloned_ref_to_slice_refs	2	unnecessary use of `clone` to create a slice from a reference
+pi-shell	crates/pi-shell/src/bash/vm/zle/comp/compmatch/tests.rs	clippy::redundant_clone	1	redundant clone
+pi-shell	crates/pi-shell/src/bash/vm/zle/comp/tricky/tests.rs	clippy::byte_char_slices	1	can be more succinctly written as a byte str
+pi-shell	crates/pi-shell/src/bash/vm/zle/comp/tricky/tests.rs	clippy::ref_option	1	it is more idiomatic to use `Option<&T>` instead of `&Option<T>`
+pi-shell	crates/pi-shell/src/bash/vm/zle/widgets/misc.rs	clippy::map_unwrap_or	1	called `map(_).unwrap_or_default()` on an `Option` value
+pi-shell	crates/pi-shell/src/bash/vm/zle/widgets/textobjects.rs	clippy::literal_string_with_formatting_args	1	this looks like a formatting argument but it is not part of a formatting macro
+pi-shell	crates/pi-shell/src/bash/vm/zle/widgets/word.rs	clippy::map_unwrap_or	1	called `map(_).unwrap_or_default()` on an `Option` value
+pi-shell	crates/pi-shell/src/bash/vm/zsh/zwc.rs	clippy::or_fun_call	1	function call inside of `unwrap_or`
+pi-shell	crates/pi-shell/src/process/mod.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+pi-shell	crates/pi-shell/src/proctree.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+pi-shell	crates/pi-shell/src/shell/tests/mod.rs	dead_code	1	methods `stdin` and `stderr` are never used
+pi-shell	crates/pi-shell/src/shell/tests/mod.rs	unused_imports	1	unused import: `crate::proctree`
+pi-shell	crates/pi-shell/src/shell/tests/mod.rs	unused_imports	1	unused import: `tokio::process::Command`
+pi-shell	crates/pi-shell/src/shell/tests/process_control.rs	unused_imports	1	unused import: `tokio::process::Command`
+pi-shell	crates/pi-shell/src/suites/vfs.rs	clippy::or_fun_call	1	function call inside of `map_or`
+pi-shell	crates/pi-shell/src/sys/fs.rs	clippy::unnecessary_wraps	1	this function's return value is unnecessary
+pi-shell	crates/pi-shell/src/sys/pump/os.rs	clippy::empty_enums	1	enum with no variants
+pi-shell	crates/pi-shell/src/sys/pump/os.rs	clippy::uninhabited_references	3	dereferencing a reference to an uninhabited type is undefined behavior
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_mapfile.rs	clippy::redundant_clone	1	redundant clone
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_p10k.rs	clippy::doc_markdown	2	item in documentation is missing backticks
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_pcre.rs	clippy::needless_raw_string_hashes	1	unnecessary hashes around raw string literal
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_private.rs	clippy::needless_raw_string_hashes	107	unnecessary hashes around raw string literal
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_regex.rs	clippy::needless_raw_string_hashes	3	unnecessary hashes around raw string literal
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_watch.rs	clippy::format_collect	1	use of `format!` to build up a string from an iterator
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_mod_zutil.rs	clippy::needless_raw_string_hashes	54	unnecessary hashes around raw string literal
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_parity.rs	clippy::literal_string_with_formatting_args	1	these look like formatting arguments but are not part of a formatting macro
+pi-shell	crates/pi-shell/src/testkit/suites/zsh_parity.rs	clippy::literal_string_with_formatting_args	1	this looks like a formatting argument but it is not part of a formatting macro
+pi-shell	crates/pi-shell/tests/file_substitution.rs	dead_code	1	constant `MISSING` is never used
+pi-shell	crates/pi-shell/tests/file_substitution.rs	dead_code	1	function `check` is never used
+pi-shell	crates/pi-shell/tests/file_substitution.rs	dead_code	1	function `run` is never used
+pi-shell	crates/pi-shell/tests/file_substitution.rs	dead_code	1	type alias `Row` is never used
+pi-shell	crates/pi-shell/tests/obash.rs	clippy::format_collect	1	use of `format!` to build up a string from an iterator
+pi-builtins	crates/pi-builtins/src/rg.rs	unused_imports	1	unused imports: `Host`, `openfile::OpenFile`, and `run_caught_async`
+pi-builtins	crates/pi-builtins/src/rsync/generator.rs	dead_code	1	function `receiver_starting_late` is never used
+pi-natives	crates/pi-natives/src/edit.rs	dead_code	1	struct `DiskWriter` is never constructed
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	constant `COMMAND_OUTPUT_LIMIT` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	constant `COMMAND_POLL_INITIAL` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	constant `COMMAND_POLL_MAX` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	field `runner` is never read
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	function `file_len` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	function `private_output_file` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	function `read_bounded` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	function `remove_command_outputs` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	function `terminate_child_tree` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/context.rs	dead_code	1	method `run` is never used
+pi-natives	crates/pi-natives/src/oauth_callback/publication.rs	clippy::unnecessary_wraps	1	this function's return value is unnecessary
