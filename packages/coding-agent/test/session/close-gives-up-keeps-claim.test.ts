@@ -4,9 +4,12 @@
  * close's own publish waiting behind it: both can still write once the close has returned, and a write may land
  * only under a claim this process holds. The close still rejects at its bound with SessionCloseNotDrainedError, and
  * the session says it holds its transcript; once the work settles clean the claim goes, and another process can
- * take it.
+ * take it. That other process is a child process (`close-gives-up-keeps-claim-child.ts`), so a SQLite claim, an OS
+ * lock this process holds, can refuse it. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
+ * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	SESSION_WAIT,
@@ -17,12 +20,21 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { openLeaseDb, ROW_LEASE_BACKENDS, STILL, transcript, until, userTurn } from "./sql-session-lease-fixture";
+import {
+	LEASE_BACKENDS,
+	type LeaseDb,
+	openLeaseDb,
+	STILL,
+	transcript,
+	until,
+	userTurn,
+} from "./sql-session-lease-fixture";
 
 const ID = "a1234567-1234-1234-1234-123456789abc";
 
 /** The close bound of every close in this file: short, so the row's close gives up while the check is held. */
 const BOUND_MS = 400;
+const CHILD = path.join(import.meta.dir, "close-gives-up-keeps-claim-child.ts");
 
 /** How a promise settled: `resolved`, or the error's name. */
 function settled(work: Promise<unknown>): Promise<string> {
@@ -57,6 +69,28 @@ function holdFirstWholeRead(reader: SqlSessionStorage, file: string) {
 	return { inScan: inScan.promise, letGo: () => released.resolve(), held: () => held };
 }
 
+/** Whether a second process, a child with a store of its own, takes the session's claim; it lets a claim it took go. */
+async function secondProcessClaims(db: LeaseDb, file: string): Promise<boolean> {
+	const config = { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, sessionId: ID, file };
+	const child = Bun.spawn([process.execPath, CHILD, JSON.stringify(config)], {
+		stdout: "pipe",
+		stderr: "pipe",
+		// The live environment, so a SQLite claim meets this process's session-owner locks.
+		env: process.env,
+	});
+	const [output, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	if (code !== 0) throw new Error(`UNKNOWN: the second process exited ${code}: ${stderr}`);
+	const answer = JSON.parse(output) as { pid: number; held: boolean };
+	if (answer.pid !== child.pid || answer.pid === process.pid) {
+		throw new Error(`UNKNOWN: the claim's answer came from pid ${answer.pid}, not the child ${child.pid}`);
+	}
+	return answer.held;
+}
+
 describe("a close that gives up keeps the claim while its own work still runs", () => {
 	let home: TempDir;
 	beforeAll(async () => {
@@ -71,9 +105,7 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 		resetSettingsForTest();
 	});
 
-	// PostgreSQL and MySQL, whose claim is a lease row: a SQLite claim is a lock this process holds, which a second
-	// store of the same process takes, so no store of this test process can be the second process there.
-	for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	for (const { adapter, url } of LEASE_BACKENDS) {
 		// If this regresses, a close that gives up at the claim's check releases the claim while the check, and the
 		// write waiting behind it, still run: another process takes the claim, and those writes land under it.
 		it.skipIf(!url)(
@@ -107,6 +139,9 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 					// The next turn's claim starts the check, whose scan the row holds.
 					manager.appendMessage(userTurn("pending A turn"));
 					await scan.inScan;
+					// The control that the second process sees this claim: while the check runs, before any close, the
+					// second process is refused.
+					const refusedBeforeClose = !(await secondProcessClaims(db, file));
 					const refusal = await manager.close().then(
 						() => undefined,
 						(error: unknown) => error,
@@ -117,26 +152,23 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 						holds: manager.holdsTranscript(),
 					};
 					// A second process tries to claim the session while the check still runs.
-					const taken = await peer.acquireSessionClaim!(ID, file);
-					taken?.();
-					await peer.drain();
+					const refusedWhileChecking = !(await secondProcessClaims(db, file));
 					scan.letGo();
 					letGone = true;
 					await until(() => !manager.holdsTranscript(), 15_000, { what: "the check to settle" });
 					const secondClose = await settled(manager.close());
 					// The control that the claim goes once the check settled: the second process takes it now.
-					const takenAfter = await peer.acquireSessionClaim!(ID, file);
-					takenAfter?.();
-					await peer.drain();
+					const takenAfterSettle = await secondProcessClaims(db, file);
 					const sibling = notices[0]?.to;
 					const saved = sibling ? ((await db.row(sibling))?.content ?? "") : "";
 					const seen = {
 						...atGiveUp,
 						scanned: scan.held(),
-						refusedWhileChecking: taken === null,
+						refusedBeforeClose,
+						refusedWhileChecking,
 						secondClose,
 						holdsAfter: manager.holdsTranscript(),
-						takenAfterSettle: typeof takenAfter === "function",
+						takenAfterSettle,
 						notices: notices.map(notice => notice.reason),
 						journal: (await db.row(file))?.content === b ? "untouched" : "changed",
 						siblingKeepsA: saved.includes("answer seen by A"),
@@ -147,6 +179,7 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 						wait: expect.stringContaining(SESSION_WAIT.claimRecheck),
 						holds: true,
 						scanned: true,
+						refusedBeforeClose: true,
 						refusedWhileChecking: true,
 						secondClose: "resolved",
 						holdsAfter: false,
