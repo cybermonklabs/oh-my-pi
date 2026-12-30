@@ -8,11 +8,12 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as path from "node:path";
 import type { ProgressiveShakeItem, ShakeActionLevel, ShakeRegion } from "@oh-my-pi/pi-agent-core/compaction";
 import { type SessionStoreMask, SessionStoreMasker } from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MAX_PERSIST_CHARS } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { type ShakeDelta, shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
+import { SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "../utilities";
 import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
@@ -284,6 +285,16 @@ describe("a border of a shaken passage inside a secret", () => {
 		expect(content).not.toContain(SECRET.slice(0, inside));
 	});
 
+	// Values that touch share one marker in the stored text.
+	it("finds its place inside a secret that touches another", async () => {
+		const text = `lead ${SECRET}${SECRET} body ${"x".repeat(200)} tail`;
+		const at = 5 + SECRET.length + inside;
+		const { live, stored, content } = await bordered(text, [[at, text.length - 5]]);
+		expect(live).toBe(`lead ${SECRET}${SECRET.slice(0, inside)}<0> tail`);
+		expect(stored).toBe(`lead ${MARKER}<0> tail`);
+		expect(content).not.toContain(SECRET.slice(0, inside));
+	});
+
 	it("keeps a second passage after a border that moved out", async () => {
 		await using store = await STORES[0]!.open();
 		const text = `lead ${SECRET} body ${"x".repeat(200)} tail ${"#".repeat(200)} end`;
@@ -300,6 +311,60 @@ describe("a border of a shaken passage inside a secret", () => {
 		expect(made.live).toBe(`lead ${SECRET.slice(0, inside)}<0> tail <1> end`);
 		expect(textOf(seen(reopened, made.id))).toBe("lead <0> tail <1> end");
 		await reopened.close();
+	});
+
+	const HEAD = SECRET.slice(0, inside);
+	const BLOCK = "log(1);\n".repeat(600);
+	/** What the user wrote around three blocks, each shaken from inside a secret before it to its end. */
+	const WORDS = ["KEEP A\n", "\nDO NOT DELETE THE DATABASE\n", "\nNOR THE BACKUP\n", "\nKEEP B"];
+
+	/** Shakes the blocks of one text in `order`, a shake for each, and gives what the live and a later session read. */
+	async function shakenApart(order: readonly number[], cold: boolean) {
+		await using store = await STORES[0]!.open();
+		const text = WORDS.join(SECRET + BLOCK);
+		const { made, reopened, content } = await resumed(store, async manager => {
+			const id = AUTHORS.user(manager, text);
+			const kept = AUTHORS.user(manager, "kept");
+			if (cold) {
+				manager.appendCompaction("summary", undefined, kept, 100);
+				manager.buildSessionContext();
+			}
+			expect(isColdEntry(manager.getEntry(id)!)).toBe(cold);
+			for (const block of order) {
+				const now = textOf(seen(manager, id));
+				const start = now.indexOf(WORDS[block]!) + WORDS[block]!.length + inside;
+				const end = now.indexOf(WORDS[block + 1]!);
+				await manager.appendShakeDelta(shakePlanDelta([shaken(passage(manager, id, start, end), `<${block}>`)]));
+			}
+			return { id, live: textOf(seen(manager, id)) };
+		});
+		const stored = textOf(seen(reopened, made.id));
+		await reopened.close();
+		return { live: made.live, stored, content };
+	}
+
+	for (const cold of [false, true]) {
+		for (const order of [
+			[0, 1, 2],
+			[2, 1, 0],
+		]) {
+			it(`keeps the words between passages shaken one by one (${order}, ${cold ? "cold" : "in memory"})`, async () => {
+				const { live, stored, content } = await shakenApart(order, cold);
+				const [a, b, c, d] = WORDS;
+				expect(live).toBe(`${a}${HEAD}<0>${b}${HEAD}<1>${c}${HEAD}<2>${d}`);
+				expect(stored).toBe(`${a}<0>${b}<1>${c}<2>${d}`);
+				expect(content).not.toContain(HEAD);
+			});
+		}
+	}
+
+	// The rest of a secret stays in the live text on both sides, so neither side shows where the passage lies.
+	it("leaves a passage whole at the next open rather than guess its place", async () => {
+		const { live, stored, content } = await shakenApart([0, 2, 1], false);
+		const [a, b, c, d] = WORDS;
+		expect(live).toBe(`${a}${HEAD}<0>${b}${HEAD}<1>${c}${HEAD}<2>${d}`);
+		expect(stored).toBe(`${a}<0>${b}${MARKER}${BLOCK}${c}<2>${d}`);
+		expect(content).not.toContain(HEAD);
 	});
 });
 
@@ -363,6 +428,48 @@ describe("a shake of a masked text the store cuts or writes again", () => {
 			return id;
 		});
 		expect(textOf(seen(reopened, made))).toBe(`gone ${MARKER}`);
+		await reopened.close();
+	});
+
+	// An extension can write a record of this type too, with fields of its own.
+	it("stores no secret from a field that is no part of a shake", async () => {
+		await using store = await STORES[0]!.open();
+		const { made, reopened, content } = await resumed(store, async manager => {
+			const held = AUTHORS.user(manager, `${CODE}\nKey ${SECRET}`);
+			const plain = AUTHORS.user(manager, `${CODE}\nend`);
+			const reply = AUTHORS.reply(manager, "Reading");
+			const output = AUTHORS["tool result"](manager, CODE);
+			const { at, ops } = shakePlanDelta([
+				shaken(passage(manager, held, 0, CODE.length)),
+				shaken(passage(manager, plain, 0, CODE.length)),
+				shaken(result(manager, output)),
+			]);
+			const own = { source: { text: SECRET } };
+			manager.appendCustomEntry(SHAKE_DELTA_TYPE, {
+				at,
+				ops: [
+					...ops.map(op => ({ ...op, ...own, persisted: { end: 1, digest: SECRET, ...own } })),
+					{ kind: "images", entryId: held, digest: SECRET, ...own },
+					{ ...ops[0], entryId: "elsewhere", digest: SECRET, ...own },
+					{ kind: "later", entryId: held, ...own },
+				],
+				anchor: {
+					entryId: reply,
+					tokensRemoved: 1,
+					contextSnapshot: { promptTokens: 3, nonMessageTokens: 1, ...own },
+					...own,
+				},
+				...own,
+			});
+			return { held, plain, reply, output };
+		});
+		expect(content).not.toContain(SECRET);
+		expect(textOf(seen(reopened, made.held))).toBe(`${NOTE}\nKey ${MARKER}`);
+		expect(textOf(seen(reopened, made.plain))).toBe(`${NOTE}\nend`);
+		expect(textOf(seen(reopened, made.output))).toBe(NOTE);
+		expect(seen(reopened, made.reply)).toMatchObject({
+			message: { contextSnapshot: { promptTokens: 3, nonMessageTokens: 1 } },
+		});
 		await reopened.close();
 	});
 });

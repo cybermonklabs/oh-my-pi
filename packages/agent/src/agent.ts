@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -417,6 +418,9 @@ interface QueuedMessageClaim {
 	messages: AgentMessage[];
 	controller: AbortController;
 }
+
+/** The loops whose work is calling, outermost first. */
+const runScope = new AsyncLocalStorage<readonly { readonly agent: Agent; live: boolean }[]>();
 
 export class Agent {
 	#state: AgentState = {
@@ -2120,7 +2124,7 @@ export class Agent {
 			promptOptions = imagesOrOptions as AgentPromptOptions | undefined;
 		}
 
-		await this.#inLogContext(() => this.#runLoop(msgs, promptOptions));
+		await this.#asRun(() => this.#runLoop(msgs, promptOptions));
 	}
 
 	#continuationDequeueSignal(signal?: AbortSignal): AbortSignal | undefined {
@@ -2147,7 +2151,7 @@ export class Agent {
 	 */
 	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
-		return this.#inLogContext(() => this.#continue(signal, options));
+		return this.#asRun(() => this.#continue(signal, options));
 	}
 
 	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
@@ -2217,9 +2221,23 @@ export class Agent {
 		}
 	}
 
-	/** Run `fn` with {@link logContext} on every record it logs. */
-	#inLogContext<T>(fn: () => T): T {
-		return this.logContext ? logger.withContext(this.logContext, fn) : fn();
+	/**
+	 * Whether the caller works inside this agent's running loop: a tool or hook of it, or a subagent that such a tool
+	 * waits for. The loop can end only after such a caller has.
+	 */
+	get isCallerInRun(): boolean {
+		return runScope.getStore()?.some(run => run.agent === this && run.live) ?? false;
+	}
+
+	/** Run a loop, `fn`, with {@link logContext} on every record it logs, and mark its work ({@link isCallerInRun}). */
+	async #asRun(fn: () => Promise<void>): Promise<void> {
+		const run = { agent: this, live: true };
+		const loop = () => runScope.run([...(runScope.getStore() ?? []), run], fn);
+		try {
+			await (this.logContext ? logger.withContext(this.logContext, loop) : loop());
+		} finally {
+			run.live = false;
+		}
 	}
 
 	/**

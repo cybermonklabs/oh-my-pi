@@ -237,6 +237,55 @@ describe("automatic compaction method chain", () => {
 		expect(state.notices).toEqual([]);
 	});
 
+	describe("after a /clear", () => {
+		const CLEARED = "cleared-secret-plan";
+
+		/** A conversation with a large tool result, a `/clear`, and two small finished turns. With `compacted`, a
+		 *  compaction stands before the large result. */
+		const clearedConversation = (compacted: boolean) => (manager: SessionManager) => {
+			const kept = manager.appendMessage({ role: "user", content: `Follow the ${CLEARED}.`, timestamp: Date.now() });
+			manager.appendMessage(assistantMessage("Understood."));
+			if (compacted) manager.appendCompaction(`Summary of the ${CLEARED}.`, undefined, kept, 150_000);
+			largeLastTurn(manager);
+			// Long enough that a shake does not keep the large result as recent.
+			manager.appendMessage(assistantMessage(`This follows the ${CLEARED}. ${words(20_000)}`));
+			manager.appendResetBoundary();
+			for (const turn of ["third", "fourth"]) {
+				manager.appendMessage({ role: "user", content: turn, timestamp: Date.now() });
+				manager.appendMessage(assistantMessage(`${turn} answer`));
+			}
+		};
+		const histories = [
+			{ history: "no compaction before it", compacted: false },
+			{ history: "a compaction before it", compacted: true },
+		];
+
+		// Its summary is newer than the clear, so every later request would carry the cleared turns again.
+		it.each(histories)("keeps the cleared turns from smolscan, with $history", async ({ compacted }) => {
+			const smol = vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
+			const state = await start(["smolscan"], overTrigger("a", 1), clearedConversation(compacted));
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+
+			expect(smol).toHaveBeenCalled();
+			expect(JSON.stringify(smol.mock.calls.map(([, context]) => context))).not.toContain(CLEARED);
+			expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
+			expect(JSON.stringify(state.session.messages)).not.toContain(CLEARED);
+		});
+
+		// Text of the cleared turns is in no request: dropping it frees nothing, whatever it counts.
+		it.each(histories)("tries the method after a shake, with $history", async ({ compacted }) => {
+			const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];
+			const state = await start(["shake", "soft"], responses, clearedConversation(compacted));
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+
+			expect(state.methods).toEqual(["shake", "context-full"]);
+		});
+	});
+
 	it("shortens text before it removes images when shake frees too little", async () => {
 		const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
 		const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];

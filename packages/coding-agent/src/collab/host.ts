@@ -74,6 +74,7 @@ import {
 	type ReplicatedEntry,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
+	withoutResumeRecord,
 } from "./replication-shrink";
 
 /** The fetch cap {@link CollabHost} serves transcripts by; defined in `./protocol`, which the session layer reads. */
@@ -171,6 +172,8 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
  * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
  * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
  * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * A compaction's `firstKeptEntryId` and `providerReplayThroughEntryId` are links too: naming an entry no guest
+ * holds, they would drop the turns the compaction keeps from the context a guest builds.
  * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
  */
 function linkToWireAncestors<E extends StoredSessionEntry>(
@@ -178,10 +181,36 @@ function linkToWireAncestors<E extends StoredSessionEntry>(
 	getEntry: (id: string) => StoredSessionEntry | undefined,
 ): E {
 	const parentId = wireAncestorId(entry.parentId, getEntry);
-	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
-	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
-	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
-	return { ...entry, parentId, activeLeafId };
+	const { activeLeafId: leaf } = entry;
+	const activeLeafId = typeof leaf === "string" ? wireAncestorId(leaf, getEntry) : leaf;
+	const linked = parentId === entry.parentId && activeLeafId === leaf ? entry : { ...entry, parentId, activeLeafId };
+	if (linked.type !== "compaction") return linked;
+	const { providerReplayThroughEntryId: through } = linked;
+	const firstKeptEntryId = firstKeptIdForGuests(linked, getEntry);
+	const providerReplayThroughEntryId = through && (wireAncestorId(through, getEntry) ?? through);
+	if (firstKeptEntryId === linked.firstKeptEntryId && providerReplayThroughEntryId === through) return linked;
+	return { ...linked, firstKeptEntryId, providerReplayThroughEntryId };
+}
+
+/** The first entry guests receive ({@link isWireSessionEntry}) among those `compaction` keeps. */
+function firstKeptIdForGuests(
+	compaction: Extract<StoredSessionEntry, { type: "compaction" }>,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): string {
+	const { firstKeptEntryId } = compaction;
+	const kept = getEntry(firstKeptEntryId);
+	if (!kept || isWireSessionEntry(kept)) return firstKeptEntryId;
+	let first = firstKeptEntryId;
+	const seen = new Set<string>();
+	let current = compaction.parentId;
+	while (current !== null && current !== firstKeptEntryId && !seen.has(current)) {
+		seen.add(current);
+		const entry = getEntry(current);
+		if (!entry) return firstKeptEntryId;
+		if (isWireSessionEntry(entry)) first = current;
+		current = entry.parentId;
+	}
+	return current === firstKeptEntryId ? first : firstKeptEntryId;
 }
 
 /**
@@ -1059,7 +1088,7 @@ export class CollabHost {
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
 				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+				.map(entry => withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)))),
 		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({

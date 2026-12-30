@@ -67,13 +67,15 @@ interface Reload {
 
 /**
  * A session of one turn, and a reload of it that records a turn just before each adoption `recordsAt` answers for.
- * `recorded` runs once the first of those turns is stored; `asks` gives the path the reload names.
+ * `recorded` runs once the first of those turns is stored, `beforeTurn` before each of them; `asks` gives the path the
+ * reload names.
  */
 async function reloadRecording(
 	kind: string,
 	recordsAt: (read: number) => boolean,
 	during: {
 		recorded?: (reload: Reload) => Promise<unknown>;
+		beforeTurn?: (read: number, reload: Reload) => Promise<unknown>;
 		asks?: (reload: Reload) => string | Promise<string>;
 	} = {},
 ) {
@@ -94,6 +96,7 @@ async function reloadRecording(
 	storage.drain = async drained => {
 		const read = ++drains / 2;
 		if (Number.isInteger(read) && recordsAt(read)) {
+			await during.beforeTurn?.(read, { dir, file, storage });
 			recorded.push(`meanwhile ${read}`);
 			manager.appendMessage(user(`meanwhile ${read}`));
 		}
@@ -121,10 +124,10 @@ async function reloadRecording(
 	return { outcome, recorded, shown, stored, sameId, dir, file, storage };
 }
 
-/** Another session's transcript, with one turn. */
-const otherSession = (cwd: string): string => {
+/** Another session's transcript with one turn, `bytes` long when that is given. */
+const otherSession = (cwd: string, bytes?: number): string => {
 	const timestamp = new Date().toISOString();
-	return [
+	const body = [
 		{ type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp, cwd },
 		{
 			type: "message",
@@ -136,6 +139,7 @@ const otherSession = (cwd: string): string => {
 	]
 		.map(line => `${JSON.stringify(line)}\n`)
 		.join("");
+	return bytes === undefined ? body : `${body.slice(0, -1).padEnd(bytes - 1)}\n`;
 };
 const KEPT = {
 	outcome: "adopted",
@@ -184,13 +188,41 @@ test("a session whose journal goes while a reload reads it twice keeps its id an
 	expect({ outcome, sameId, shown, stored }).toEqual(KEPT);
 });
 
-test("a session whose journal becomes another session's while a reload reads it twice writes no turn there", async () => {
-	const { outcome, sameId, shown, stored, file } = await reloadRecording("a file", read => read === 1, {
-		recorded: ({ dir, file }) => fs.writeFile(file, otherSession(dir)),
+for (const kind of ["a file", "memory", "PostgreSQL"]) {
+	const testStore = test.skipIf(kind === "PostgreSQL" && !process.env.OMP_TEST_SQL_POSTGRES_URL);
+
+	// The size this session expects is the file's in the second row, so only a look at the header tells them apart.
+	for (const length of ["another", "the same"]) {
+		testStore(
+			`a session in ${kind} whose journal becomes another session's of ${length} length leaves it`,
+			async () => {
+				const reload = await reloadRecording(kind, read => read === 1, {
+					recorded: async ({ dir, file, storage }) => {
+						const bytes = Buffer.byteLength(await storage.readText(file));
+						await storage.writeText(file, otherSession(dir, length === "the same" ? bytes : undefined));
+					},
+				});
+				const { outcome, sameId, shown, stored } = reload;
+				expect({ outcome, sameId, shown, stored }).toEqual({ ...KEPT, sameId: false });
+				expect(await reload.storage.readText(reload.file)).not.toContain("after");
+			},
+		);
+	}
+
+	testStore(`a session in ${kind} that a turn during a reload moves to a sibling stays there with it`, async () => {
+		const { outcome, sameId, shown, stored } = await reloadRecording(kind, read => read <= 2, {
+			beforeTurn: async (read, { dir, file, storage }) => {
+				if (read === 2) await storage.writeText(file, otherSession(dir));
+			},
+		});
+		expect({ outcome, sameId, shown, stored }).toEqual({
+			outcome: "adopted",
+			sameId: false,
+			shown: ["before", "meanwhile 1", "meanwhile 2"],
+			stored: ["before", "meanwhile 1", "meanwhile 2", "after"],
+		});
 	});
-	expect({ outcome, sameId, shown, stored }).toEqual(KEPT);
-	expect(await fs.readFile(file, "utf8")).not.toContain("after");
-});
+}
 
 test("a reload through a symbolic link keeps a turn recorded during the read", async () => {
 	const { outcome, sameId, shown, stored } = await reloadRecording("a file", read => read === 1, {

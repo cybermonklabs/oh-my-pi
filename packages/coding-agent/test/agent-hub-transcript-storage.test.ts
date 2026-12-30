@@ -6,6 +6,7 @@
  */
 import { SQL } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { agentTranscriptSource, createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
@@ -221,6 +222,49 @@ describe("Agent Hub transcript viewer storage", () => {
 			.map(line => Bun.stripANSI(line))
 			.join("\n");
 		expect(body.match(new RegExp(`WINDOWLINE${LINES - 1}MARK`, "g"))).toHaveLength(1);
+	});
+
+	it("shows a transcript that replaced another one of the same length", async () => {
+		using dir = TempDir.createSync("@omp-hub-replaced-");
+		const file = dir.join("Worker.jsonl");
+		const transcript = (middle: string) =>
+			`${[userLine("a", "h".repeat(6_000)), userLine("b", middle), userLine("c", "t".repeat(6_000))].join("\n")}\n`;
+		await Bun.write(file, transcript("OLDMIDDLE"));
+		const agents = new AgentRegistry();
+		agents.register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: file,
+			status: "parked",
+		});
+		const model = new AgentTranscriptViewerModel({
+			transcript: agentTranscriptSource,
+			agentId: AGENT_ID,
+			registry: agents,
+			terminalRows: () => 24,
+			expandKeys: ["ctrl+o"],
+			hubKeys: ["ctrl+s"],
+			onClose: () => {},
+			onHubClose: () => {},
+		});
+		cleanups.push(() => model.dispose());
+		const shown = () => model.blocks().flatMap(block => (block.kind === "user" ? [block.text] : []));
+		const until = async (holds: () => boolean) => {
+			while (!holds()) {
+				model.poll();
+				await Bun.sleep(5);
+			}
+		};
+		await until(() => shown().length === 3);
+		expect(shown()[1]).toBe("OLDMIDDLE");
+
+		await Bun.write(`${file}.next`, `${transcript("NEWMIDDLE")}${userLine("d", "one more")}\n`);
+		await fs.rename(`${file}.next`, file);
+		await until(() => shown().length === 4);
+		expect(shown()[1]).toBe("NEWMIDDLE");
 	});
 
 	it("returns the next line to a read that starts inside rendered text, though that line is longer than a read window", async () => {

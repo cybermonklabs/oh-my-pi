@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { SingleResult } from "../../src/task/task-details";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { AsyncJobManager } from "../../src/async";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
@@ -64,9 +64,9 @@ afterEach(async () => {
 describe("a pool stopped after its session moved to a sibling", () => {
 	async function runningPoolIn(live: SessionManager, name: string) {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
-		const started = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<AbortSignal>();
 		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
-			started.resolve();
+			started.resolve(request.signal!);
 			await new Promise<void>((_resolve, reject) => {
 				request.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
 			});
@@ -79,9 +79,9 @@ describe("a pool stopped after its session moved to a sibling", () => {
 		} as unknown as ToolSession;
 		await runEvalWorkpool({ op: "create", name, agent: "scout" }, { session });
 		await runEvalWorkpool({ op: "push", name, items: ["one"] }, { session });
-		await started.promise;
+		const signal = await started.promise;
 		const worker = WorkPoolRegistry.global().get("Main", name)!.agents[0]!.id;
-		return { worker, session };
+		return { worker, session, signal };
 	}
 
 	async function stopPool(session: ToolSession, name: string): Promise<void> {
@@ -235,6 +235,27 @@ describe("a pool stopped after its session moved to a sibling", () => {
 			expect(await relaunchedByRestoreOf(sibling)).toEqual([worker]);
 		});
 	}
+
+	it.each<[string, (jobs: AsyncJobManager) => unknown, boolean]>([
+		["the session ends", jobs => jobs.closeOwnerJobs("Main", "interactive", ASYNC_JOB_MANAGER_SHUTDOWN_REASON), true],
+		["the job manager ends", jobs => jobs.dispose(), true],
+		["the user stops the pool", jobs => jobs.cancel("ended", { ownerId: "Main" }), false],
+	])("tells a running batch whether %s", async (_how, end, shutdown) => {
+		// The executor parks a worker a shutdown cut off, for `omp --restore`, and ends one a user stopped.
+		using dir = TempDir.createSync("@pi-pool-shutdown-");
+		const live = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
+		await live.ensureOnDisk();
+		live.appendMessage({ role: "user", content: "run the pool", timestamp: Date.now() });
+		const { session, signal } = await runningPoolIn(live, "ended");
+		const pool = session.asyncJobManager!.getJob("ended")!;
+
+		await end(session.asyncJobManager as AsyncJobManager);
+		await pool.promise.catch(() => {});
+
+		expect(signal.aborted).toBe(true);
+		expect(signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON).toBe(shutdown);
+		await live.close();
+	});
 
 	it("a stop whose record is refused still ends the pool", async () => {
 		using dir = TempDir.createSync("@pi-pool-refused-");

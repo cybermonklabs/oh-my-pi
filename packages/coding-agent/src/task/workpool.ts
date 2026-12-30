@@ -200,15 +200,15 @@ export class WorkPool {
 			async ({ signal }) => {
 				const onAbort = (): void => {
 					this.close();
-					// A shutdown cuts the workers off instead, and `omp --restore` goes on with them.
-					if (signal.reason !== ASYNC_JOB_MANAGER_SHUTDOWN_REASON) {
-						this.#stopRecorded = this.#recordStop().catch(error => {
-							logger.warn("workpool: could not record its stopped workers", {
-								pool: this.name,
-								error: String(error),
-							});
+					// A shutdown cuts the workers off, and `omp --restore` goes on with them. The manager aborts each batch
+					// with that reason itself; a cancel from here would come first, and its worker would read as stopped.
+					if (signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) return;
+					this.#stopRecorded = this.#recordStop().catch(error => {
+						logger.warn("workpool: could not record its stopped workers", {
+							pool: this.name,
+							error: String(error),
 						});
-					}
+					});
 					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId });
 				};
 				if (signal.aborted) onAbort();

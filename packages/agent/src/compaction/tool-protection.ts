@@ -44,13 +44,30 @@ interface PrefixToolCalls {
 	readonly resolved: Map<string, AgentToolCall>;
 }
 
-function indexPrefixToolCalls(entries: readonly SessionEntry[], length: number, revision: number): PrefixToolCalls {
+type MessageEntry = Extract<SessionEntry, { type: "message" }>;
+
+/**
+ * The blocks of an assistant entry's content as far as its tool calls go. A caller that keeps older content out of
+ * memory answers with the calls it knows by id, so that an index over them reads no content back.
+ */
+export type ToolCallBlocks = (
+	entry: MessageEntry,
+) => readonly ({ readonly type: string; readonly id?: string } | null)[];
+
+const contentBlocks: ToolCallBlocks = entry => (entry.message.role === "assistant" ? entry.message.content : []);
+
+function indexPrefixToolCalls(
+	entries: readonly SessionEntry[],
+	length: number,
+	revision: number,
+	blocksOf: ToolCallBlocks,
+): PrefixToolCalls {
 	const entryById = new Map<string, SessionEntry>();
 	for (let i = 0; i < length; i++) {
 		const entry = entries[i];
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		for (const block of entry.message.content) {
-			if (block.type === "toolCall") entryById.set(block.id, entry);
+		for (const block of blocksOf(entry)) {
+			if (block?.type === "toolCall" && block.id !== undefined) entryById.set(block.id, entry);
 		}
 	}
 	return { revision, length, boundary: entries[length], entryById, resolved: new Map() };
@@ -63,17 +80,19 @@ function indexPrefixToolCalls(entries: readonly SessionEntry[], length: number, 
  */
 export class PrefixToolCallCache {
 	readonly #revision: () => number;
+	readonly #blocksOf: ToolCallBlocks;
 	#index: PrefixToolCalls | undefined;
 
-	constructor(revision: () => number) {
+	constructor(revision: () => number, blocksOf: ToolCallBlocks = contentBlocks) {
 		this.#revision = revision;
+		this.#blocksOf = blocksOf;
 	}
 
 	get(entries: readonly SessionEntry[], length: number, id: string): AgentToolCall | undefined {
 		const revision = this.#revision();
 		let index = this.#index;
 		if (!index || index.revision !== revision || index.length !== length || index.boundary !== entries[length]) {
-			index = indexPrefixToolCalls(entries, length, revision);
+			index = indexPrefixToolCalls(entries, length, revision, this.#blocksOf);
 			this.#index = index;
 		}
 		const resolved = index.resolved.get(id);

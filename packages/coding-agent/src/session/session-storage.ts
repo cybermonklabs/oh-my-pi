@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnotempty, isFsError, spillIdOfFileName } from "@oh-my-pi/pi-utils";
 import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
@@ -262,6 +263,8 @@ export interface SessionStorageStat {
 	 * callers fall back to the transcript's own header timestamp.
 	 */
 	birthtimeMs?: number;
+	/** Names the file behind the path (its device and inode). A key-indexed backend has none and omits it. */
+	identity?: string;
 }
 
 export interface SessionStorageWriter {
@@ -383,9 +386,9 @@ export async function retryRacedRead<T>(pass: () => Promise<T>): Promise<T> {
 }
 
 /**
- * The file publish lock is held by another live writer, so freshness cannot
- * be established. Fail-closed: the staged rewrite is discarded without
- * publishing.
+ * The file publish lock is held by another live writer, or cannot be taken at
+ * all, so freshness cannot be established. Fail-closed: the staged rewrite is
+ * discarded without publishing.
  */
 export class SessionLockError extends Error {
 	readonly path: string;
@@ -1404,12 +1407,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#lease = lease;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
-		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
-		}
-		const dirStat = fs.statSync(dir, { bigint: true });
+		const dirStat = fs.statSync(path.dirname(fpath), { bigint: true });
 		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
 		// Open file once, keep fd for lifetime
 		this.#fd = fs.openSync(
@@ -1566,14 +1564,15 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
+		const write = (): void => this.#writeNow(line, this.#reopenIfReplaced());
 		try {
 			if (this.#lease) {
 				// The managed writer holds the publish lease with its descriptor: no
 				// per-line IPC, open or release. A lost daemon connection fails closed.
 				this.#lease.assertHeld();
-				withPublishLock(this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
+				withPublishLock(this.#publishPath, write, { keepFile: true });
 			} else {
-				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
+				withPublishLease(this.#profile, this.#publishPath, write, { keepFile: true });
 			}
 		} catch (err) {
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
@@ -1608,6 +1607,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		} catch {
 			// Ignore close errors
 		}
+		removePublishLockFile(this.#publishPath);
 		this.#lease?.release();
 		if (this.#error) throw this.#error;
 	}
@@ -2136,55 +2136,128 @@ export function isSessionLeaseHeld(sessionId: string): boolean | null {
 	return unknown.length ? null : held.length !== 0;
 }
 
-/** How long a write waits for another process's write of the same journal, and how often it looks. */
+/** How long a write waits for another holder's write of the same journal, and how often it tries. */
 const PUBLISH_LOCK_WAIT_MS = 500;
 const PUBLISH_LOCK_POLL_MS = 2;
 
-/** The journals this process writes right now: a write can run inside another of the same journal, its OS lock cannot. */
-const lockedPublishTargets = new Set<string>();
+/**
+ * The lock file of the writes of the journal `target`. It lies beside the journal, so every process that reaches the
+ * journal meets this lock, by whatever path it came and whatever its home or state directory is. The name is also the
+ * one older builds lock, which keeps a running one out. On Windows it only names a mutex, and no file exists.
+ */
+function publishLockFile(target: string): string {
+	return path.join(fs.realpathSync(path.dirname(target)), `.${path.basename(target)}.lock.os`);
+}
 
-/** Take the OS lock of a write of `target`; `undefined` when it cannot be taken for a reason other than a holder. */
-function acquirePublishLock(target: string): FileLockHandle | undefined {
+/** What `lockFile` names now. The change time tells a new file from a removed one whose number it got. */
+function lockFileIdentity(lockFile: string): string | undefined {
+	if (process.platform === "win32") return lockFile;
+	const stat = fs.lstatSync(lockFile, { bigint: true, throwIfNoEntry: false });
+	return stat && `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+}
+
+/**
+ * Take the lock once, without waiting; `undefined` while another holder, this process included, has it. A holder can
+ * remove the file before it lets go ({@link releasePublishLock}), and a lock on a removed file keeps nobody out. So a
+ * lock counts only when `lockFile` names the same file before and after it was taken.
+ */
+function tryPublishLock(target: string, lockFile: string): FileLockHandle | undefined {
+	let named = lockFileIdentity(lockFile);
+	if (named === undefined) {
+		// The native error has no code. A full disk or a denied directory gives one here, which tells the session that
+		// the store refuses writes, not that another writer is in the way.
+		fs.closeSync(fs.openSync(lockFile, "a", 0o600));
+		named = lockFileIdentity(lockFile);
+	}
+	let lock: NativeFileLock;
 	try {
-		const file = sessionLeasePath(`publish:${target}`, true);
-		const deadline = performance.now() + PUBLISH_LOCK_WAIT_MS;
-		for (;;) {
-			// A claim of a held lock can wait for its holder on Linux, a look at it never does: the last one claims.
-			const last = performance.now() >= deadline;
-			const lock = last || process.platform !== "linux" || !isFileLockHeld(file) ? tryAcquireFileLock(file) : null;
-			if (lock) return lock;
-			if (last) throw new SessionLockError(target, "another writer holds the publish lock");
-			Bun.sleepSync(PUBLISH_LOCK_POLL_MS);
-		}
+		lock = NativeFileLock.tryAcquire(lockFile);
 	} catch (err) {
-		if (err instanceof SessionLockError) throw err;
-		logger.debug("Session publish lock unavailable", { sessionFile: target, error: toError(err).message });
-		return undefined;
+		throw new SessionLockError(target, toError(err).message);
+	}
+	if (lock.acquired && named !== undefined && named === lockFileIdentity(lockFile)) return lock;
+	lock.release();
+	return undefined;
+}
+
+function acquirePublishLock(target: string, lockFile: string): FileLockHandle {
+	const deadline = performance.now() + PUBLISH_LOCK_WAIT_MS;
+	for (;;) {
+		const last = performance.now() >= deadline;
+		const lock = tryPublishLock(target, lockFile);
+		if (lock) return lock;
+		if (last) throw new SessionLockError(target, "another writer holds the publish lock");
+		Bun.sleepSync(PUBLISH_LOCK_POLL_MS);
 	}
 }
+
+/** Remove the lock file, which only the lock's holder may do, and let go of the lock. */
+function releasePublishLock(lock: FileLockHandle, lockFile: string): void {
+	try {
+		if (process.platform !== "win32") fs.unlinkSync(lockFile);
+	} catch (err) {
+		// A file left behind serves the next write as a new one does.
+		if (!isEnoent(err)) logger.debug("Session lock file not removed", { lockFile, error: toError(err).message });
+	} finally {
+		lock.release();
+	}
+}
+
+/** Remove the lock file an open writer kept, unless another writer holds the lock now: that one removes it. */
+function removePublishLockFile(target: string): void {
+	try {
+		const lockFile = publishLockFile(target);
+		if (lockFileIdentity(lockFile) === undefined) return;
+		const lock = tryPublishLock(target, lockFile);
+		if (lock) releasePublishLock(lock, lockFile);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Session lock file not removed", { target, error: toError(err).message });
+	}
+}
+
+interface PublishLockOptions {
+	/** Leave the lock file for the next write: an open writer's appends then create and remove no file. */
+	keepFile?: boolean;
+	/** Let the writes that `write` makes of the same journal run under this lock. */
+	lend?: boolean;
+}
+
+/** The lock files whose lock this realm holds for the writes inside it ({@link PublishLockOptions.lend}). */
+const lentPublishLocks = new Set<string>();
 
 /**
  * Run one write of the journal `target`, from its look at the file to its last byte or its rename, under an OS lock.
  * The daemon's publish lease keeps writers of other processes out only where a daemon runs; print, RPC and ACP starts
  * have none, and a turn another process stored between the look and the rename would go with the replaced file.
+ * Without the lock nothing is written: {@link SessionLockError}, or the file system's error for the lock file.
  */
-function withPublishLock<T>(target: string, write: () => T): T {
-	const lock = lockedPublishTargets.has(target) ? undefined : acquirePublishLock(target);
-	if (lock) lockedPublishTargets.add(target);
+function withPublishLock<T>(target: string, write: () => T, options: PublishLockOptions = {}): T {
+	let lockFile: string;
+	let lock: FileLockHandle | undefined;
+	try {
+		lockFile = publishLockFile(target);
+		// The write that borrows a lent lock takes it off the list: a second writer inside it is refused.
+		if (!lentPublishLocks.delete(lockFile)) lock = acquirePublishLock(target, lockFile);
+	} catch (err) {
+		// The directory is gone, and the journal with it: no other writer can meet this write, which finds that out itself.
+		if (isEnoent(err)) return write();
+		throw err;
+	}
+	if (options.lend) lentPublishLocks.add(lockFile);
 	try {
 		return write();
 	} finally {
-		if (lock) {
-			lockedPublishTargets.delete(target);
-			lock.release();
-		}
+		if (options.lend) lentPublishLocks.delete(lockFile);
+		if (!lock) lentPublishLocks.add(lockFile);
+		else if (options.keepFile) lock.release();
+		else releasePublishLock(lock, lockFile);
 	}
 }
 
-function withPublishLease<T>(profile: string, target: string, write: () => T): T {
+function withPublishLease<T>(profile: string, target: string, write: () => T, options?: PublishLockOptions): T {
 	const lease = acquirePublishLease(profile, target);
 	try {
-		return withPublishLock(target, write);
+		return withPublishLock(target, write, options);
 	} finally {
 		lease.release();
 	}
@@ -2422,8 +2495,8 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	#withPublishLock<T>(fpath: string, operation: () => T): T {
-		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation);
+	#withPublishLock<T>(fpath: string, operation: () => T, options?: PublishLockOptions): T {
+		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation, options);
 	}
 
 	ensureDirSync(dir: string): void {
@@ -2516,7 +2589,13 @@ export class FileSessionStorage implements SessionStorage {
 
 	statSync(path: string): SessionStorageStat {
 		const stats = fs.statSync(path);
-		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime, birthtimeMs: stats.birthtimeMs };
+		return {
+			size: stats.size,
+			mtimeMs: stats.mtimeMs,
+			mtime: stats.mtime,
+			birthtimeMs: stats.birthtimeMs,
+			identity: `${stats.dev}:${stats.ino}`,
+		};
 	}
 
 	trackTranscriptDirectories(): TranscriptDirectorySnapshot | undefined {
@@ -2858,21 +2937,24 @@ export class FileSessionStorage implements SessionStorage {
 		const profile = this.profile ?? getSessionsDir();
 		const lease = acquirePublishLease(profile, target, options?.managed);
 		try {
+			this.ensureDirSync(path.dirname(fpath));
 			const writer = withPublishLock(
 				target,
 				() => new FileSessionStorageWriter(fpath, target, profile, options, options?.managed ? lease : undefined),
+				{ keepFile: true },
 			);
 			if (!options?.managed) lease.release();
 			return writer;
 		} catch (error) {
+			removePublishLockFile(target);
 			lease.release();
 			throw error;
 		}
 	}
 
-	/** Serialize close-time draft collection against the first durable append. */
+	/** Serialize close-time draft collection against the first durable append, which `operation` can be. */
 	withSessionFileLockSync<T>(sessionPath: string, operation: () => T): T {
-		return this.#withPublishLock(sessionPublishTarget(sessionPath), operation);
+		return this.#withPublishLock(sessionPublishTarget(sessionPath), operation, { lend: true });
 	}
 
 	/**
@@ -3007,14 +3089,17 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
-	/** A session claimed by this realm is not owned elsewhere. */
+	/**
+	 * A session claimed by this realm is not owned elsewhere, nor is one whose holder nobody can name: `--continue`
+	 * passes over an owned session, and would go on in an older conversation without a word. The first write still
+	 * claims the session ({@link claimSession}) and moves this process to a sibling if another one holds its lock.
+	 */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
 		const profile = this.profile ?? getSessionsDir();
 		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
 		if (localLeaseHeld(profile, `session:${sessionId}`)) return false;
-		const { held, unknown } = probeSessionLeases([sessionId], profile);
-		return held.length !== 0 || unknown.length !== 0;
+		return probeSessionLeases([sessionId], profile).held.length !== 0;
 	}
 
 	/** A fail-open journal claim is not an ownership fence for remote capture writes. */

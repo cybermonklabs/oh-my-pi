@@ -3811,7 +3811,8 @@ class SqlBlobTier implements SessionBlobTier {
 
 	store(hash: string, data: Buffer, mimeType: string | undefined): void {
 		if (this.#landed.has(hash) || this.#queued.has(hash)) return;
-		this.#queued.set(hash, { data, mimeType });
+		// A type's parameters can hold a file's name, which no mask has read.
+		this.#queued.set(hash, { data, mimeType: mimeType?.split(";", 1)[0] });
 		// Start now, ahead of the transcript write that names it; that write tries a failure again.
 		this.land([hash]).catch(() => undefined);
 	}

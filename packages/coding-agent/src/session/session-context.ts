@@ -371,6 +371,7 @@ function retainedUserTextBlock(
 		last.changeCount === keep.changeCount &&
 		last.maxTokens === maxTokens &&
 		last.start === start &&
+		(last.read.length > 0 || end <= start) &&
 		last.read.every((entry, index) => path[end - last.read.length + index] === entry)
 	) {
 		return last.block;
@@ -596,7 +597,8 @@ export function buildBranchContext(
 	// pre-fallback model, so the thinking level the hop applied (a chain entry's
 	// `:level` suffix) must not outlive it either. Snapshot the level in effect
 	// before the first hop; it wins unless a later change (user pick, restore,
-	// non-fallback model switch) superseded the hop's own entry. Hop entries are
+	// non-fallback model switch) superseded the hop's own entry. Such a change
+	// ends the snapshot, so a hop after it takes a new one. Hop entries are
 	// not saved choices: with none other recorded, the configured default applies.
 	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
 	let thinkingFromFallbackHop = false;
@@ -608,7 +610,10 @@ export function buildBranchContext(
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
-			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
+			if (!thinkingFromFallbackHop) {
+				hasSavedThinkingEntry = true;
+				preFallbackThinking = undefined;
+			}
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
 				preFallbackThinking = undefined;

@@ -214,10 +214,12 @@ export function isCurrentSessionRosterRef(
  * through the tail and restores its own transcripts instead of leaving the
  * other root's refs in this roster. The latch
  * cache is bounded by forgetting settled roots oldest-first, so a switch back
- * to an old root re-scans only once its latch was pruned. IO failure degrades
- * roster counts, never task startup, and remains retryable.
+ * to an old root re-scans only once its latch was pruned. A failed scan degrades
+ * roster counts and remains retryable. Throws when the store cannot tell the
+ * caller's root: without it a lookup cannot tell the caller's agents from
+ * another session's.
  */
-export async function ensurePersistedRoster(
+export async function requirePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
 	storage?: SessionStorage,
@@ -227,10 +229,7 @@ export async function ensurePersistedRoster(
 	try {
 		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
 	} catch (error) {
-		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
-			error: rosterScanError(error),
-		});
-		return undefined;
+		throw new Error(`Cannot read which session the caller belongs to: ${rosterScanError(error)}`, { cause: error });
 	}
 	if (!root) return undefined;
 
@@ -323,6 +322,22 @@ export async function ensurePersistedRoster(
 	latches.set(latchKey, latch);
 	await latch.pending;
 	return root;
+}
+
+/** {@link requirePersistedRoster} for a task start or a peer message, which goes on with in-memory peers when it fails. */
+export async function ensurePersistedRoster(
+	registry: AgentRegistryApi,
+	sessionFileHint?: string | null,
+	storage?: SessionStorage,
+): Promise<string | undefined> {
+	try {
+		return await requirePersistedRoster(registry, sessionFileHint, storage);
+	} catch (error) {
+		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
+			error: rosterScanError(error),
+		});
+		return undefined;
+	}
 }
 
 /** Register persisted subagent and advisor transcripts as parked registry refs. */

@@ -243,6 +243,7 @@ function initializeStatsDatabase(database: Database): void {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_file TEXT NOT NULL,
 			entry_id TEXT NOT NULL,
+			origin TEXT,
 			folder TEXT NOT NULL,
 			model TEXT NOT NULL,
 			provider TEXT NOT NULL,
@@ -272,7 +273,7 @@ function initializeStatsDatabase(database: Database): void {
 			UNIQUE(session_file, entry_id)
 		);
 
-		-- Fork-guard identity lookups key on (entry_id, timestamp). Time-first
+		-- Fork-guard identity lookups key on (origin, timestamp) and use the timestamp alone. Time-first
 		-- keeps one transcript's rows in a few neighbouring leaves; entry-first
 		-- scattered every insert, delete and lookup across the whole index. The
 		-- composite also serves every timestamp range scan.
@@ -518,6 +519,10 @@ function initializeStatsDatabase(database: Database): void {
 		database.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
 	const messageColumns = database.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	// NULL on a row stored before this column existed: the row is its own original.
+	if (!messageColumns.some(column => column.name === "origin")) {
+		database.run("ALTER TABLE messages ADD COLUMN origin TEXT");
+	}
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
 		database.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
 	}
@@ -1330,9 +1335,11 @@ export function completeSessionSync(reconcile: boolean): void {
  * `provider`, token counts, and `responseId`. The `UNIQUE(session_file,
  * entry_id)` constraint alone keys each row by file, so without the guard
  * below the same provider request would land twice and inflate every
- * aggregate. The {@link ChunkedInsert} fork guard skips inserts whose
- * `(entry_id, timestamp)` already exists under a different `session_file` —
- * first-write-wins across the lineage. Same-file re-syncs still hit the
+ * aggregate. A rewind or a recovery also copies calls within one JSONL, under
+ * new ids that name their `origin`. The {@link ChunkedInsert} fork guard skips
+ * inserts whose `(origin, timestamp)` already exists under a different
+ * `session_file` — first-write-wins across the lineage — and a copy is skipped
+ * beside any other row of its call. Same-file re-syncs still hit the
  * `ON CONFLICT(session_file, entry_id)` upsert below, which re-derives the
  * stored cost (orchestration-aware) and keeps `premium_requests` monotonic, so
  * a forced re-parse repairs historical `premium_requests` and cost fix-ups. It
@@ -1342,12 +1349,17 @@ export function completeSessionSync(reconcile: boolean): void {
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
+	const firstRowOfCall = db.query<{ session_file: string; entry_id: string }, [string, number]>(
+		`SELECT session_file, entry_id FROM messages
+		 WHERE COALESCE(origin, entry_id) = ? AND timestamp = ? ORDER BY id LIMIT 1`,
+	);
 	const writer = new ChunkedInsert(db, {
 		verb: "INSERT",
 		table: "messages",
 		columns: [
 			"session_file",
 			"entry_id",
+			"origin",
 			"folder",
 			"model",
 			"provider",
@@ -1375,8 +1387,9 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"service_tier",
 			"purpose",
 		],
-		identity: ["entry_id", "timestamp"],
+		identity: ["COALESCE(origin, entry_id)", "timestamp"],
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
+			origin = excluded.origin,
 			duration = excluded.duration,
 			ttft = excluded.ttft,
 			purpose = excluded.purpose,
@@ -1393,16 +1406,24 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	});
 	return atomically(db, () => {
 		for (const s of stats) {
+			const origin = s.origin ?? s.entryId;
+			if (origin !== s.entryId) {
+				// The lookup does not see rows the writer still buffers.
+				writer.finish();
+				const first = firstRowOfCall.get(origin, s.timestamp);
+				if (first && (first.session_file !== s.sessionFile || first.entry_id !== s.entryId)) continue;
+			}
 			const { cost, unpriced } = resolveStoredCost(s);
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
 			const reportedNano = s.usage.aiu?.nano;
 			const aiuNano = isValidAiuNano(reportedNano) ? reportedNano : null;
 			writer.add(
 				s.sessionFile,
-				[s.entryId, s.timestamp],
+				[origin, s.timestamp],
 				[
 					s.sessionFile,
 					s.entryId,
+					origin,
 					s.folder,
 					s.model,
 					s.provider,

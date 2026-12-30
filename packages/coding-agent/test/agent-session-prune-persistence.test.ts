@@ -10,6 +10,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -273,4 +274,35 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(replayed).not.toContain("30 lines");
 		runtime.dispose();
 	});
+
+	// A read of the same file supersedes only a read that a request still carries.
+	it.each([
+		{ history: "a compaction before the clear", compacted: true },
+		{ history: "no compaction", compacted: false },
+	])(
+		"does not prune a read the user cleared when the same file is read again, with $history",
+		async ({ compacted }) => {
+			const { session, sessionManager } = setup();
+			const fileBody = "export const value = 1;\n".repeat(200);
+			const readCall = (id: string) =>
+				assistantMessage([{ type: "toolCall", id, name: "read", arguments: { path: "src/a.ts" } }]);
+			sessionManager.appendMessage(readCall("call-cleared"));
+			const clearedId = sessionManager.appendMessage(toolResult("call-cleared", "read", fileBody));
+			if (compacted) sessionManager.appendCompaction("Read src/a.ts.", undefined, clearedId, 10_000);
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			expect(await session.resetSessionContext()).toBeDefined();
+			await commitTurn(session, [
+				readCall("call-newer"),
+				toolResult("call-newer", "read", fileBody),
+				say("Read it again."),
+			]);
+
+			const pruned = sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE ? [entry.data] : []));
+			expect(JSON.stringify(pruned)).not.toContain(clearedId);
+			const cleared = sessionManager.getModelBranch().find(entry => entry.id === clearedId);
+			expect(cleared).toMatchObject({ message: { content: [{ type: "text", text: fileBody }] } });
+		},
+	);
 });

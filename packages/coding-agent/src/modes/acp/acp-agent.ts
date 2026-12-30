@@ -1082,6 +1082,13 @@ export function createAcpExtensionUiContext(
 
 /** How an {@link AcpAgent} serves its client. */
 export interface AcpAgentOptions {
+	/**
+	 * Whether this run keeps its sessions in the session store; false under `--no-session`. Without it the agent
+	 * neither advertises nor serves `session/list`, `session/load`, `session/resume` and `session/fork`, nor serves
+	 * `_omp/sessions/listAll`, `_omp/projects/list` and `_omp/chats/byCwd`: it refuses each before it reads the
+	 * store, also for a session of this run. Defaults to true.
+	 */
+	persistSessions?: boolean;
 	/** Where this run keeps its sessions (`--session-dir`), in place of a directory for each cwd. */
 	sessionDir?: string;
 }
@@ -1098,6 +1105,7 @@ export class AcpAgent implements Agent {
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
+	readonly #persistSessions: boolean;
 	readonly #sessionDir: string | undefined;
 
 	constructor(
@@ -1109,6 +1117,7 @@ export class AcpAgent implements Agent {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
+		this.#persistSessions = options.persistSessions ?? true;
 		this.#sessionDir = options.sessionDir;
 	}
 
@@ -1144,7 +1153,7 @@ export class AcpAgent implements Agent {
 			},
 			authMethods,
 			agentCapabilities: {
-				loadSession: true,
+				loadSession: this.#persistSessions,
 				mcpCapabilities: {
 					http: true,
 					sse: true,
@@ -1153,12 +1162,7 @@ export class AcpAgent implements Agent {
 					embeddedContext: true,
 					image: true,
 				},
-				sessionCapabilities: {
-					list: {},
-					fork: {},
-					resume: {},
-					close: {},
-				},
+				sessionCapabilities: this.#persistSessions ? { list: {}, fork: {}, resume: {}, close: {} } : { close: {} },
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
 			// claude-agent-acp and codex-acp advertise steering; clients such as
@@ -1195,6 +1199,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+		this.#assertPersistedSessions("session/load");
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
@@ -1208,6 +1213,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
+		this.#assertPersistedSessions("session/list");
 		if (params.cwd) {
 			this.#assertAbsoluteCwd(params.cwd);
 		}
@@ -1229,6 +1235,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+		this.#assertPersistedSessions("session/resume");
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
@@ -1241,6 +1248,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+		this.#assertPersistedSessions("session/fork");
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#forkManagedSession(params);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
@@ -1817,6 +1825,7 @@ export class AcpAgent implements Agent {
 			case SPEECH_MODELS_LIST_METHOD:
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
+				this.#assertPersistedSessions(method);
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
 				// `total` counts files: telling which of them read as sessions would read every one.
 				const page = await listSessionPage(defaultSessionStorage(), {
@@ -1829,6 +1838,7 @@ export class AcpAgent implements Agent {
 				};
 			}
 			case "_omp/projects/list": {
+				this.#assertPersistedSessions(method);
 				const { projects, sessions } = await listProjectsByCwd(
 					defaultSessionStorage(),
 					await loadPinnedSessionIds(),
@@ -1836,6 +1846,7 @@ export class AcpAgent implements Agent {
 				return { projects, totalSessions: sessions };
 			}
 			case "_omp/chats/byCwd": {
+				this.#assertPersistedSessions(method);
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(500, params.limit as number)) : 100;
@@ -2669,6 +2680,14 @@ export class AcpAgent implements Agent {
 				},
 			}),
 		);
+	}
+
+	/** Refuses `method` as not available when this run keeps no sessions ({@link AcpAgentOptions.persistSessions}). */
+	#assertPersistedSessions(method: string): void {
+		if (this.#persistSessions) return;
+		throw new RequestError(-32601, `${method} requires session persistence; omp was started with --no-session`, {
+			method,
+		});
 	}
 
 	#assertAbsoluteCwd(cwd: string): void {

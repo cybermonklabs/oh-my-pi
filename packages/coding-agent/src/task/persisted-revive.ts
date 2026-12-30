@@ -167,6 +167,8 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 	};
 }
 
+const RETIRED_CONSULT_REVIVAL_REASON = "historical-session consultation was removed";
+
 /**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
  * `parked` subagent ref restored from disk (Agent Hub scan, collab mirror, or a
@@ -196,6 +198,7 @@ export function createPersistedSubagentReviverFactory(
 		// Revive only through the backend holding the transcript; the same path in another one is a different file.
 		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
+		if (peek?.retiredConsult) return { refused: RETIRED_CONSULT_REVIVAL_REASON };
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -309,6 +312,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
+	if (reopened.getHeader()?.seanceSource !== undefined) {
+		await reopened.close();
+		throw new Error(`Cannot revive subagent "${ref.id}": ${RETIRED_CONSULT_REVIVAL_REASON}.`);
+	}
 	const entries = reopened.getEntries();
 	const init = extractSessionInit(entries);
 	if (!init) {

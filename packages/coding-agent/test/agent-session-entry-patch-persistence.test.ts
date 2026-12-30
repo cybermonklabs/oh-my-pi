@@ -22,7 +22,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { goneOnByATurn, storedPatches, writeSessionCopy } from "./helpers/session-copy";
+import { archiveResult } from "./helpers/t-agent-session-6";
 
 /**
  * File storage that counts the bytes the session layer hands it, and how many
@@ -465,6 +468,82 @@ describe("AgentSession entry patch persistence", () => {
 					messages => compactionStamp({ messages }),
 				),
 			).toEqual({ resume: live, fork: live, readOnly: live, htmlExport: live });
+		});
+
+		// A switch cancels a pass that runs before a prompt but does not wait for it, so the pass can reach its stamp
+		// with another session open. A copy of the session holds its compaction under the same id: a stamp found by id,
+		// or on the newest compaction, badges the copy as paused and counts tokens it does not have.
+		it.each([
+			{ pass: "that commits its summary", archive: false },
+			{ pass: "that only rebuilds the archive", archive: true },
+		])("leaves a copy the session switched to during a pass $pass as it was", async ({ archive }) => {
+			// With an archive as its last entry the session has nothing to summarize; the pending prompt trips the pass.
+			const task = "history line\n".repeat(20_000);
+			const { dir, manager } = await persistedManager(archive ? ["first task"] : [task, task, "last task"]);
+			if (archive) {
+				const kept = manager.appendMessage({ role: "user", content: "Kept.", timestamp: Date.now() });
+				const { summary, preserveData } = archiveResult(kept, 40);
+				manager.appendCompaction(summary, "stale", kept, 150_000, {
+					method: "snapcompact",
+					preserveData: {
+						snapcompact: { ...preserveData.snapcompact, text: "¶user: turn\n¶ai: reply\n".repeat(40) },
+					},
+				});
+				vi.spyOn(snapcompact, "compact").mockResolvedValue(archiveResult(kept, 4));
+			}
+			const extensionRunner = {
+				initialize: () => {},
+				onError: () => {},
+				hasHandlers: (type: string) => type === "session_before_compact",
+				emit: async (event: { type: string; preparation?: { firstKeptEntryId: string; tokensBefore: number } }) => {
+					if (event.type !== "session_before_compact" || !event.preparation) return undefined;
+					const { firstKeptEntryId, tokensBefore } = event.preparation;
+					return { compaction: { summary: "compacted", firstKeptEntryId, tokensBefore, details: {} } };
+				},
+				emitBeforeAgentStart: async () => undefined,
+			};
+			const session = new AgentSession({
+				agent: new Agent({ initialState: { model: model(), systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: manager,
+				settings: Settings.isolated({
+					"compaction.thresholdTokens": 60_000,
+					"compaction.methodOrder": ["snapcompact", "soft"],
+				}),
+				modelRegistry,
+				extensionRunner: extensionRunner as never,
+			});
+			sessions.push(session);
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+			vi.spyOn(session.agent, "continue").mockResolvedValue();
+			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190_000, contextWindow: 200_000, percent: 95 });
+			let copy: { id: string; file: string; stamp: ReturnType<typeof compactionStamp> } | undefined;
+			// The user opens the copy while the pass tries to free more context.
+			vi.spyOn(session, "shake").mockImplementation(async () => {
+				if (!copy) {
+					const stamp = compactionStamp({ entries: manager.getEntries() });
+					copy = { ...(await writeSessionCopy(manager, dir, goneOnByATurn)), stamp };
+					await session.switchSession(copy.file);
+				}
+				return { mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+			});
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice" && event.source === "compaction") notices.push(event.message);
+			});
+
+			await session.prompt(archive ? "Go on. ".repeat(40_000) : "Go on.");
+			await session.waitForIdle();
+			await manager.flush();
+
+			if (!copy) throw new Error("Expected the pass to look for more context to free");
+			expect(manager.getSessionId()).toBe(copy.id);
+			// The pass did reach its dead end after the switch.
+			expect(notices.join()).toContain("Compaction freed too little context");
+			expect({
+				live: compactionStamp({ entries: manager.getEntries() }),
+				stored: await storedPatches(copy.file),
+			}).toEqual({ live: copy.stamp, stored: [] });
 		});
 	});
 

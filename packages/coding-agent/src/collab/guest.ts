@@ -694,22 +694,27 @@ export class CollabGuestLink {
 	#applyFrame(frame: CollabFrame): void {
 		switch (frame.t) {
 			case "entry": {
+				const { entry } = frame;
+				const leafId = this.#ctx.sessionManager.getLeafId();
+				// An older host links to entries it never sends: such an entry follows the last one.
+				if (entry.parentId !== null && !this.#ctx.sessionManager.getEntry(entry.parentId)) entry.parentId = leafId;
 				// Entries are never rendered directly — rendering is events-only
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
-				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
-				if (isEntryPatchRecord(frame.entry)) {
-					if (this.#ctx.sessionManager.applyReplicatedPatches(frame.entry)) {
+				this.#ctx.sessionManager.ingestReplicatedEntry(entry);
+				if (isEntryPatchRecord(entry)) {
+					if (this.#ctx.sessionManager.applyReplicatedPatches(entry)) {
 						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 					}
-				} else if (frame.entry.type === "message") {
-					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
-				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
+				} else if (entry.type === "message" && entry.parentId === leafId) {
+					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, entry.message]);
+				} else if (entry.type !== "model_change" && entry.type !== "thinking_level_change") {
 					// Compaction/branch entries rewrite the host's model context: the
-					// pre-boundary transcript collapses behind a summary. Appending
-					// the entry alone leaves the replica holding the stale full
-					// history, so rebuild the message array from the ingested entries
-					// exactly as the host does after appendCompaction/branchWithSummary
+					// pre-boundary transcript collapses behind a summary. A custom
+					// message's model message is built from its entry, and a message
+					// after a `/clear` or a `/tree` move leaves the turns before it.
+					// Rebuild the message array from the ingested entries exactly as
+					// the host does after appendCompaction/branchWithSummary
 					// (session-maintenance.ts, agent-session.ts).
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 				}

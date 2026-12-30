@@ -787,6 +787,30 @@ describe("SessionManager atomic entry batches", () => {
 		await reopened.close();
 	});
 
+	it("stores the later of two titles set while a shake is being written", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		const last = manager.appendMessage(assistant("answer"));
+		await manager.ensureOnDisk();
+		const renamed: Promise<boolean>[] = [];
+		const append = storage.appendSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementationOnce((file, chunk) => {
+			queueMicrotask(() => renamed.push(manager.setSessionName("first", "user")));
+			append(file, chunk);
+		});
+		// Called once the shake is stored, while the first title is still on its way to the slot.
+		manager.onEntryAppended = entry => {
+			if (entry.type === "custom") renamed.push(manager.setSessionName("second", "user"));
+		};
+		await manager.appendShakeDelta({ at: 5, ops: [{ kind: "thinking", entryId: last }] });
+		await Promise.all(renamed);
+		expect(renamed).toHaveLength(2);
+		await manager.close();
+		const reopened = await SessionManager.open(fileOf(manager), "/sessions", storage);
+		expect(reopened.getSessionName()).toBe("second");
+		await reopened.close();
+	});
+
 	for (const { adapter, url } of LEASE_BACKENDS) {
 		it.skipIf(!url)(`keeps a title set while a shake is being written (${adapter})`, async () => {
 			await using db = await openLeaseDb(adapter, url!);

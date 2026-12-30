@@ -4,6 +4,7 @@
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { type AssistantMessage, createAssistantMessageEventStream, type Message, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -22,6 +23,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { rejectionOf } from "./helpers/rejection";
+import { writeSessionCopy } from "./helpers/session-copy";
 import * as harness from "./helpers/t-agent-session-7";
 import { toolSession } from "./helpers/ucodingagen7";
 
@@ -30,6 +32,8 @@ const NO_REASONING = ["¶think:", REASONING];
 const PLAIN_LEGEND = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";
 const FRAME_LEGEND = "Some middle sections: images, not text.";
 const OMITTED = "middle history omitted above";
+/** Fills the turns of an archive that replaces the seeded one. */
+const OTHER_WORK = "other work on the parser. ".repeat(20);
 // An extension may write its own summary over an archive, without the `¶think:` legend, while the archive's kept
 // source still carries GPT's reasoning. The fact only that summary holds must survive the swap.
 const EXTENSION_FACT = "deployment is paused";
@@ -344,6 +348,105 @@ describe("snapcompact archive read by another model", () => {
 		const render = vi.spyOn(snapcompact, "compact");
 		await turn({ ...reader, ...startSession(resumed, claude) }, undefined, { ...VARIANT, frames: images });
 		expect(render).not.toHaveBeenCalled();
+	});
+
+	// Each reader's view of an archive is kept with its compaction. One that outlives the archive sends the model the
+	// history a record has replaced, and the session answers from it until it is opened again.
+	it.each<[string, Model]>([
+		["a model without image input", deepseek],
+		["a model that must not read the reasoning", claude],
+		["a model that reads another frame shape", gemini],
+	])(
+		"sends %s the archive a record gave the compaction, as a session opened afterwards does",
+		async (_name, model) => {
+			const { session, sessionManager } = await setup(gpt);
+			const read = async (reader: AgentSession) => {
+				reader.agent.replaceMessages(reader.buildDisplaySessionContext().messages);
+				return requestContent(await reader.convertMessagesToLlm(reader.messages, undefined, model));
+			};
+			const before = await read(session);
+
+			const other = await seedArchive(SessionManager.inMemory(), undefined, gpt, OTHER_WORK);
+			const { id } = sessionManager.getBranch().find(entry => entry.type === "compaction")!;
+			await sessionManager.patchEntries([{ entryId: id, entry: { preserveData: other.original.preserveData } }]);
+			const after = await read(session);
+
+			expect(after).not.toEqual(before);
+			expect(after).toEqual(await read(startSession(sessionManager, gpt).session));
+		},
+	);
+
+	// A variant takes seconds to render. Stored by the compaction's id alone, it would put the first session's history
+	// into a copy, which holds the compaction under the same id, or undo what the compaction became meanwhile.
+	it.each<{ meanwhile: string; change: (reader: Reader, dir: string) => Promise<{ file: string; owner: string }> }>([
+		{
+			meanwhile: "the session switched to a copy",
+			change: async ({ session, sessionManager }, dir) => {
+				const { file } = await writeSessionCopy(sessionManager, dir, entries =>
+					entries.map(entry =>
+						entry.type === "compaction"
+							? { ...entry, summary: "copied", preserveData: { owner: "copy" } }
+							: entry,
+					),
+				);
+				expect(await session.switchSession(file)).toBe(true);
+				return { file, owner: "copy" };
+			},
+		},
+		{
+			meanwhile: "the session read its file again, with another writer's record",
+			change: async ({ session, sessionManager }) => {
+				await sessionManager.flush();
+				const file = sessionManager.getSessionFile()!;
+				const { id } = sessionManager.getBranch().find(entry => entry.type === "compaction")!;
+				const patches = [{ entryId: id, entry: { preserveData: { owner: "writer" } } }];
+				const record = {
+					type: "custom",
+					customType: "entry_patch",
+					id: "writer",
+					parentId: sessionManager.getLeafId(),
+				};
+				const line = { ...record, timestamp: new Date().toISOString(), data: { patches } };
+				await fs.appendFile(file, `${JSON.stringify(line)}\n`);
+				expect(await session.switchSession(file)).toBe(true);
+				return { file, owner: "writer" };
+			},
+		},
+		{
+			meanwhile: "a record gave the compaction another archive",
+			change: async ({ sessionManager }) => {
+				const { id } = sessionManager.getBranch().find(entry => entry.type === "compaction")!;
+				const { original } = await seedArchive(SessionManager.inMemory(), undefined, gpt, OTHER_WORK);
+				const preserveData = { ...original.preserveData, owner: "record" };
+				await sessionManager.patchEntries([{ entryId: id, entry: { preserveData } }]);
+				return { file: sessionManager.getSessionFile()!, owner: "record" };
+			},
+		},
+	])("stores no variant whose render ends after $meanwhile", async ({ change }) => {
+		const root = harness.harnessDir();
+		const dir = root.join("sessions");
+		const reader = await setup(gpt, undefined, SessionManager.create(root.path(), dir));
+		const { session, sessionManager } = reader;
+		const rendering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const render = snapcompact.compact;
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			rendering.resolve();
+			await release.promise;
+			return render(...args);
+		});
+		const reading = sideRequestText(session, claude);
+		await rendering.promise;
+		const { file, owner } = await change(reader, dir);
+		release.resolve();
+		// The request in flight still reads the variant.
+		expectText(await reading, ["HISTORY"], NO_REASONING);
+		await sessionManager.flush();
+
+		expect((await Bun.file(file).text()).includes("withoutThinking")).toBe(false);
+		const { preserveData } = sessionManager.getBranch().find(entry => entry.type === "compaction")!;
+		expect(preserveData?.owner).toBe(owner);
+		expect(snapcompact.getPreservedArchive(preserveData)?.withoutThinking).toBeUndefined();
 	});
 
 	it.each([

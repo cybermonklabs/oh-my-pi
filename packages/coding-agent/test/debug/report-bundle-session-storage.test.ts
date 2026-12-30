@@ -15,11 +15,13 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DebugTools } from "@oh-my-pi/pi-coding-agent/debug";
 import {
 	clearArtifactCache,
 	createReportBundle,
 	getArtifactCacheStats,
 } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -27,7 +29,8 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getConfigRootDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getReportsDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { paddedTranscript, raceAfterFirstChunk } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
@@ -115,6 +118,33 @@ describe("debug report bundle over the session storage", () => {
 		expect(texts.get("artifacts/SubTask/SubTask.Nested.jsonl")).toBe('{"type":"session","id":"Nested"}\n');
 		expect(texts.get("artifacts/1.bash.log")).toBe("tool output");
 		expect([...texts.values()].some(text => text.includes(otherSecret))).toBe(false);
+	});
+
+	it("reads the viewed session from its own store when the default store is another one", async () => {
+		const root = await reportRoot();
+		setDefaultSessionStorage(new FileSessionStorage());
+		const manager = SessionManager.create(root, path.join(root, "sessions"), await openSql());
+		manager.appendMessage({ role: "user", content: "question in the session's store", timestamp: 1 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const sessionFile = manager.getSessionFile()!;
+		await manager
+			.getStorage()
+			.writeText(path.join(sessionFile.slice(0, -6), "SubTask.jsonl"), '{"type":"session","id":"SubTask"}\n');
+		const tools = new DebugTools(createInteractiveModeContext({ sessionManager: manager }));
+		try {
+			for (const tool of ["dump", "memory"] as const) {
+				await tools.run(tool);
+				const [report, ...others] = await fs.readdir(getReportsDir());
+				expect(others).toEqual([]);
+				const texts = await archiveTexts(path.join(getReportsDir(), report));
+				await fs.rm(path.join(getReportsDir(), report));
+				expect(texts.get("session.jsonl")).toContain("question in the session's store");
+				expect(texts.get("artifacts/SubTask.jsonl")).toBe('{"type":"session","id":"SubTask"}\n');
+			}
+		} finally {
+			await manager.close();
+		}
 	});
 
 	it("bundles supported relative-key children without loading unrelated session rows", async () => {

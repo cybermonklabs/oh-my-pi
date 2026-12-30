@@ -2,10 +2,11 @@
  * State of the Agent Hub transcript viewer: a parked subagent's, an
  * advisor's or a collab guest's transcript (no live in-view session).
  *
- * Local transcripts are read through the host's session storage. Matching
- * head and tail windows mean only new JSONL is parsed and appended; a rewrite,
- * truncation or rotation reloads the transcript. Remote (collab guest)
- * transcripts read the host's byte-capped increments. The message
+ * Local transcripts are read through the host's session storage. An unchanged
+ * file identity with matching head and tail windows means only new JSONL is
+ * parsed and appended; a rewrite, truncation or rotation reloads the
+ * transcript. Remote (collab guest) transcripts read the host's byte-capped
+ * increments. The message
  * draft revives a parked agent (or steers a live one) on send; advisors are
  * read-only.
  */
@@ -354,7 +355,7 @@ export class AgentTranscriptViewerModel {
 			return;
 		}
 		const state = this.#local;
-		if (!state || state.path !== file || stat.size < state.offset) {
+		if (!state || state.path !== file || stat.identity !== state.seen.identity || stat.size < state.offset) {
 			this.#readLocal(file, stat);
 			return;
 		}

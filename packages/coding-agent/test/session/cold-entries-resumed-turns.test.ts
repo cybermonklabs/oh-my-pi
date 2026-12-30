@@ -205,7 +205,7 @@ function countColdReads() {
 }
 
 describe("the turns of a resumed long session", () => {
-	it("read no body before the cut back from the cold store, from the second turn on", async () => {
+	it("read no body before the cut back from the cold store, but the reply that holds a kept result's call", async () => {
 		using dir = TempDir.createSync("@omp-cold-resumed-turns-");
 		const file = path.join(dir.path(), "stored.jsonl");
 		await Bun.write(file, longSession(dir.path()));
@@ -242,6 +242,11 @@ describe("the turns of a resumed long session", () => {
 			expect(opened.requests.length).toBeGreaterThanOrEqual(6);
 			// The newer read of the file replaces the older one, so the turn's end rebuilds the context.
 			expect(prunesByTurn).toEqual({ first: 0, second: 1, third: 1 });
+			// The first turn looks up the call of the kept result, and reads the one reply that holds it.
+			expect(
+				Object.values(byTurn.first!).reduce((sum, count) => sum + count, 0),
+				JSON.stringify(byTurn.first),
+			).toBeLessThanOrEqual(1);
 			expect({ second: byTurn.second, third: byTurn.third }).toEqual({ second: {}, third: {} });
 		} finally {
 			await opened.close();

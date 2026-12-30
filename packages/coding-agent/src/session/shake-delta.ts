@@ -634,33 +634,60 @@ function maskedTarget(entry: SessionEntry, mask: SessionStoreMask): SessionEntry
 }
 
 /**
- * Finds where an offset of `text` lies in `stored`, the text the store holds for it, for offsets in ascending order.
- * The masked text before an offset places it, or the masked text after it, where an earlier border moved. An offset
- * inside a held value has no place in the store: it moves out to that `edge` of the marker standing for the value.
+ * Where the value that `mask` holds in `text` around the offset `at` starts and ends. It starts where the masked text
+ * before `at` leaves the whole masked text, and ends likewise. A value that touches another one shares its marker, so
+ * there the other one's own marker bounds it. undefined unless the text between the two bounds is one marker alone.
+ */
+function heldValueAt(text: string, at: number, mask: SessionStoreMask): { start: number; end: number } | undefined {
+	const masked = mask.maskText(text);
+	const before = mask.maskText(text.slice(0, at));
+	const after = mask.maskText(text.slice(at));
+	let same = 0;
+	while (same < before.length && before[same] === masked[same]) same++;
+	const marker = masked.lastIndexOf(MARKER_PREFIX, same);
+	const markerEnd = masked.indexOf("]", marker) + 1;
+	const touchingEnd = before.indexOf("]", before.lastIndexOf(MARKER_PREFIX)) + 1;
+	for (const back of [before.length - marker, before.length - touchingEnd]) {
+		for (const ahead of [after.length - (masked.length - markerEnd), after.indexOf(MARKER_PREFIX)]) {
+			const start = at - back;
+			const end = at + ahead;
+			if (start < 0 || start >= at || end <= at || end > text.length) continue;
+			const value = mask.maskText(text.slice(start, end));
+			if (value.startsWith(MARKER_PREFIX) && value.indexOf("]") === value.length - 1) return { start, end };
+		}
+	}
+}
+
+/**
+ * Finds where an offset of `text` lies in `stored`, the text the store holds for it, for offsets in ascending order:
+ * right after the masked text before it, or right before the masked text after it. One of the two is enough, since an
+ * earlier passage that ends inside a held value leaves the rest of the value in `text` alone. An offset inside a held
+ * value moves out to that `edge` of the value, so the store gets no part of it. undefined where neither side shows the
+ * place: a guess could take text that no shake took.
  */
 function storedOffsets(text: string, stored: string, mask: SessionStoreMask) {
 	// The last offset placed, in each of the two texts.
 	let from = 0;
 	let storedFrom = 0;
-	return (at: number, edge: "start" | "end"): number => {
+	const place = (at: number): number | undefined => {
+		// Two passages that meet inside one held value: the first took its marker.
+		if (at <= from) return storedFrom;
 		const before = mask.maskText(text.slice(from, at));
-		if (stored.startsWith(before, storedFrom)) {
-			from = at;
-			storedFrom += before.length;
-			return storedFrom;
+		let found = storedFrom + before.length;
+		if (!stored.startsWith(before, storedFrom)) {
+			const after = mask.maskText(text.slice(at));
+			found = stored.length - after.length;
+			if (found < storedFrom || !stored.endsWith(after)) return;
 		}
-		const after = mask.maskText(text.slice(at));
-		if (stored.length - after.length >= storedFrom && stored.endsWith(after)) {
-			from = at;
-			storedFrom = stored.length - after.length;
-			return storedFrom;
-		}
-		let same = storedFrom;
-		while (same < stored.length && stored[same] === before[same - storedFrom]) same++;
-		const marker = stored.lastIndexOf(MARKER_PREFIX, same);
-		const markerEnd = stored.indexOf("]", marker) + 1;
-		if (marker < 0 || markerEnd <= same) return same;
-		return edge === "start" ? marker : markerEnd;
+		from = at;
+		storedFrom = found;
+		return found;
+	};
+	return (at: number, edge: "start" | "end"): number | undefined => {
+		const found = place(at);
+		if (found !== undefined) return found;
+		const value = heldValueAt(text, at, mask);
+		return value && place(value[edge]);
 	};
 }
 
@@ -673,9 +700,10 @@ function textBlockIndices(entry: Editable): number[] {
 }
 
 /**
- * `edits` of one shake as the store holds them: each that finds its target by text names the place and the digest of
- * the text in `stored`, where that differs from the one in `live`, and every text it writes is masked. An edit of a
- * passage that lies wholly inside a marker another passage takes is left out.
+ * `edits` of one shake as the store holds them, each with the fields of an edit alone and its text masked. One that
+ * finds its target by text names the place and the digest of the text in `stored`; one that finds none in `live`
+ * shortens nothing and is masked as free data. The edit of a passage is left out where the store shows no place for it,
+ * so a later session reads that passage whole, and where another passage takes the marker it lies in.
  */
 function storedEdits(
 	edits: readonly ShakeEdit[],
@@ -686,10 +714,15 @@ function storedEdits(
 ): ShakeEdit[] {
 	type Passages = Array<{ edit: Extract<ShakeEdit, { kind: "block" | "prose" }>; end: number }>;
 	const texts = new Map<string, { source: TextSource; target: TextSource; blockIndex: number; passages: Passages }>();
-	/** What the store holds in place of an edit; undefined for one it leaves out. */
-	const moved = new Map<ShakeEdit, ShakeEdit | undefined>();
+	/** What the store holds in place of an edit that finds its target by text; undefined for one it leaves out. */
+	const placed = new Map<ShakeEdit, ShakeEdit | undefined>();
+	const masked = ({ level, replacement, replacementTokens }: Replacement): Replacement => ({
+		level,
+		replacement: mask.maskText(replacement),
+		replacementTokens,
+	});
 	for (const edit of edits) {
-		if (!("digest" in edit)) continue;
+		if (edit.kind !== "toolResult" && edit.kind !== "block" && edit.kind !== "prose") continue;
 		const index = indices.get(edit.entryId);
 		if (index === undefined) continue;
 		const from = live[index];
@@ -699,10 +732,8 @@ function storedEdits(
 			if (to.type !== "message" || to.message.role !== "toolResult") continue;
 			const actual = resultDigest(from.message.content);
 			if (actual !== edit.digest && actual !== edit.persistedDigest) continue;
-			const digests = resultDigests(to.message.content);
-			if (digests.digest === actual) continue;
-			const { persistedDigest: _, ...rest } = edit;
-			moved.set(edit, { ...rest, ...digests });
+			const { kind, entryId, toolCallId } = edit;
+			placed.set(edit, { kind, entryId, toolCallId, ...masked(edit), ...resultDigests(to.message.content) });
 			continue;
 		}
 		if (from.type !== "message" && from.type !== "custom_message") continue;
@@ -720,25 +751,24 @@ function storedEdits(
 		const source = textSource(from, slot.blockIndex);
 		const target = blockIndex === undefined ? undefined : textSource(to, blockIndex);
 		if (!source || !target || blockIndex === undefined) continue;
-		if (source.text === target.text && cutoffOf(source) === cutoffOf(target)) continue;
 		texts.set(key, { source, target, blockIndex, passages: [{ edit, end: slot.end }] });
 	}
 	for (const { source, target, blockIndex, passages } of texts.values()) {
-		const offset = storedOffsets(source.text, target.text, mask);
-		let taken = 0;
+		const offset = source.text === target.text ? (at: number) => at : storedOffsets(source.text, target.text, mask);
 		for (const passage of passages.sort((a, b) => a.edit.start - b.edit.start)) {
-			const { persisted: _, ...edit } = passage.edit;
-			// Two passages that meet inside one held value: the first takes its marker.
-			const start = Math.max(offset(edit.start, "start"), taken);
-			const end = offset(passage.end, "end");
-			if (end <= start) {
-				moved.set(passage.edit, undefined);
+			const { kind, entryId, tokens } = passage.edit;
+			const start = offset(passage.edit.start, "start");
+			const end = start === undefined ? undefined : offset(passage.end, "end");
+			if (start === undefined || end === undefined || end <= start) {
+				placed.set(passage.edit, undefined);
 				continue;
 			}
-			taken = end;
 			const persisted = persistedSpan(target, start, end);
-			moved.set(passage.edit, {
-				...edit,
+			placed.set(passage.edit, {
+				kind,
+				entryId,
+				...masked(passage.edit),
+				tokens,
 				blockIndex,
 				start,
 				end,
@@ -748,10 +778,24 @@ function storedEdits(
 		}
 	}
 	return edits.flatMap((edit): ShakeEdit[] => {
-		const kept = moved.has(edit) ? moved.get(edit) : edit;
-		if (!kept) return [];
-		if ("replacement" in kept) return [{ ...kept, replacement: mask.maskText(kept.replacement) }];
-		return kept.kind === "prune" ? [{ ...kept, notice: mask.maskText(kept.notice) }] : [kept];
+		const { entryId } = edit;
+		switch (edit.kind) {
+			case "images":
+			case "thinking":
+			case "suppressNote":
+				return [{ kind: edit.kind, entryId }];
+			case "prune":
+				return [{ kind: edit.kind, entryId, toolCallId: edit.toolCallId, notice: mask.maskText(edit.notice) }];
+			case "toolExchange": {
+				const { kind, assistantId, toolCallId, toolName, callTokens } = edit;
+				return [{ kind, entryId, assistantId, toolCallId, toolName, callTokens, ...masked(edit) }];
+			}
+			default: {
+				if (!placed.has(edit)) return [maskStoredData(edit, mask)];
+				const kept = placed.get(edit);
+				return kept ? [kept] : [];
+			}
+		}
 	});
 }
 
@@ -760,7 +804,8 @@ function storedEdits(
  * target with its text masked, so what finds a passage or a result by its text differs there: the record names the
  * places and digests of the stored text, for the session a later open reads, and none of the text in memory. `path`
  * gives the entries before the record on its branch: each shake there is replayed on both texts, since an edit starts
- * from the text the ones before it left. Ids stay as written, as they do in the entries they name.
+ * from the text the ones before it left. Ids stay as written, as they do in the entries they name; every field that is
+ * no part of a shake, as an extension's own record can hold, is masked or left out.
  */
 export function maskShakeRecord(
 	record: CustomEntry,
@@ -798,7 +843,15 @@ export function maskShakeRecord(
 				...storedEdits(edits, live, stored, indices, mask),
 				...ops.filter(op => !isEdit(op)).map(op => maskStoredData(op, mask)),
 			],
-			...(anchor !== undefined && { anchor: validAnchor(anchor) ? anchor : maskStoredData(anchor, mask) }),
+			...(anchor !== undefined && {
+				anchor: validAnchor(anchor)
+					? {
+							entryId: anchor.entryId,
+							tokensRemoved: anchor.tokensRemoved,
+							contextSnapshot: maskStoredData(anchor.contextSnapshot, mask),
+						}
+					: maskStoredData(anchor, mask),
+			}),
 		},
 	};
 }

@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
-import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
+import { isSessionTreeRef, requirePersistedRoster } from "../registry/persisted-agents";
 import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import {
 	artifactsTreeScope,
@@ -194,13 +194,19 @@ export function callerTranscriptStorage(
 	return customSessionStorage(own ?? defaultSessionStorage());
 }
 
-/** A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree, if it has one. */
+/**
+ * A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree. A caller without
+ * a root owns only the refs under the temporary artifacts dirs registered for it.
+ */
 export function isTranscriptRefInScope(
 	ref: AgentRef,
 	root: string | undefined,
 	storage: SessionStorage | undefined,
 ): boolean {
-	return agentTranscriptStorage(ref) === storage && (!storage || isSessionTreeRef(ref, root));
+	if (agentTranscriptStorage(ref) !== storage) return false;
+	if (!storage) return true;
+	if (root !== undefined) return isSessionTreeRef(ref, root);
+	return [...extraArtifactsDirs].some(dir => isSessionTreeRef(ref, `${dir}.jsonl`));
 }
 
 /** Directory entries of `dir`, or null when it is missing or not a directory. */
@@ -229,7 +235,7 @@ export async function hasResolvableTranscript(
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const root =
 			storage && context?.sessionFile
-				? await ensurePersistedRoster(registry, context.sessionFile, storage)
+				? await requirePersistedRoster(registry, context.sessionFile, storage)
 				: undefined;
 		const lower = agentId.toLowerCase();
 		const visible = (ref: AgentRef) => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage);

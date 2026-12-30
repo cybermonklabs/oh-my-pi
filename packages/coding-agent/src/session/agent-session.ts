@@ -878,6 +878,14 @@ const cfgWorkspacePromptInputs = combine({
 });
 
 const PLAN_MODE_REMINDER_MAX = 3;
+/** Custom message type of the approved-plan reference. */
+const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
+/**
+ * Custom session entry written when the prompt sent next carries the approved plan in its own text (the
+ * plan-approved prompt, {@link AgentSession.markPlanReferenceSent}): a branch that holds it and grows past it carries
+ * the plan as a reference message would.
+ */
+const PLAN_REFERENCE_PROMPT_ENTRY_TYPE = "plan-reference-prompt";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -1403,6 +1411,17 @@ export function hasEvalActivity(
 	return scan.foundAt !== undefined;
 }
 
+export function readApprovedPlan(branch: readonly SessionEntry[]): string | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type !== "mode_change") continue;
+		if (entry.mode === "plan" || entry.mode === "plan_paused") return undefined;
+		const approved = approvedPlanFileOf(entry);
+		if (approved !== null) return approved;
+	}
+	return undefined;
+}
+
 /** The agents one branch view records as `/tan` clones, as far as it was read. */
 interface TangentScan {
 	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
@@ -1725,6 +1744,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Live subagent observers of the host; see {@link attachSubagentObservers}. */
 	#subagentObservers: SessionObserverRegistry | undefined;
 	#goalTurnCounter = 0;
+	/**
+	 * Whether the current branch carries the approved-plan reference, so no request sends it again: read from the
+	 * branch whenever the session loads one ({@link #syncPlanReferenceToBranch}: at startup, on a switch, a `/tree` move
+	 * or a rewind), and set when this process sends it.
+	 */
 	#planReferenceSent = false;
 	#planReferencePath = "local://PLAN.md";
 	#planReferenceApproved = false;
@@ -1951,6 +1975,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
 	#projectMoveInput?: PromiseWithResolvers<void>;
+	/** Pending while a transition has the agent disconnected; see {@link #holdTransitionInput}. */
+	#transitionInput?: PromiseWithResolvers<void>;
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
 	readonly #independentMoveWriter = new ProjectMoveWriter();
@@ -3020,17 +3046,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
-		// Only a recorded approval may turn a draft file into an execution reference.
-		for (const entry of this.sessionManager.getBranch().reverse()) {
-			if (entry.type !== "mode_change") continue;
-			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
-			const approvedPlanFile = approvedPlanFileOf(entry);
-			if (approvedPlanFile !== null) {
-				this.#planReferencePath = approvedPlanFile;
-				this.#planReferenceApproved = true;
-				break;
-			}
-		}
+		// Only a recorded approval may turn a draft file into an execution reference, and a reference the loaded branch
+		// carries goes out no second time.
+		this.#syncPlanReferenceToBranch();
 		this.settings = config.settings;
 		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
@@ -5174,12 +5192,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * What new input waits for: a project move, or a reload swapping extensions. Extensions being
-	 * restarted may submit from their own handlers, which would deadlock on the reload that runs them.
+	 * What new input waits for: a project move, a transition that has the agent disconnected, or a
+	 * reload swapping extensions. Input from work that the transition or the reload itself waits for
+	 * passes, since it would deadlock: a hook or callback it runs, or a tool of the run it ends.
 	 */
 	get #inputBlocked(): Promise<void> | undefined {
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise;
+		if (this.#transitionInput && !this.#isCallerInTransition() && !this.agent.isCallerInRun) {
+			return this.#transitionInput.promise;
+		}
 		return this.#reloadScope.getStore() === this.#reloadGate ? undefined : this.#reloadGate;
+	}
+
+	/**
+	 * Hold new input until the result is disposed. While a transition has the agent disconnected, a turn
+	 * is recorded nowhere: it would run with the outgoing conversation, get its answer and be lost.
+	 */
+	#holdTransitionInput(): Disposable {
+		const outer = this.#transitionInput;
+		const held = outer ?? Promise.withResolvers<void>();
+		this.#transitionInput = held;
+		return {
+			[Symbol.dispose]: () => {
+				if (outer || this.#transitionInput !== held) return;
+				this.#transitionInput = undefined;
+				held.resolve();
+			},
+		};
+	}
+
+	#isCallerInTransition(): boolean {
+		let turn = sessionTransitionTurnScope.getStore()?.turns.get(this);
+		while (turn?.released) turn = turn.parent;
+		return turn !== undefined && turn !== this.#sessionTransitionRoot;
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
@@ -11271,7 +11316,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#goalRuntime;
 	}
 
+	/**
+	 * Records that the prompt the caller sends next carries the approved plan in its own text (the plan-approved
+	 * prompt), so no reference goes out with it or after it. The record is kept on the branch
+	 * ({@link PLAN_REFERENCE_PROMPT_ENTRY_TYPE}), so a process that resumes the session, a switch back to it and a
+	 * `/tree` move read it as the reference it stands for.
+	 */
 	markPlanReferenceSent(): void {
+		this.sessionManager.appendCustomEntry(PLAN_REFERENCE_PROMPT_ENTRY_TYPE);
 		this.#planReferenceSent = true;
 	}
 
@@ -11476,12 +11528,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		return {
 			role: "custom",
-			customType: "plan-mode-reference",
+			customType: PLAN_MODE_REFERENCE_MESSAGE_TYPE,
 			content,
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+	}
+
+	/**
+	 * Whether the current branch carries the approved-plan reference: since its newest approval, compaction and context
+	 * reset (`/clear`), it holds a reference message, or a record that the prompt after it carried the plan
+	 * ({@link markPlanReferenceSent}) and that prompt. A reference before an approval was for the plan approved before,
+	 * and one before a compaction or reset is not in the context the requests send.
+	 */
+	#branchCarriesPlanReference(): boolean {
+		const branch = this.sessionManager.getBranchFromCut();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			switch (entry.type) {
+				case "custom_message":
+					if (entry.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE) return true;
+					break;
+				case "custom":
+					if (entry.customType === PLAN_REFERENCE_PROMPT_ENTRY_TYPE) return index < branch.length - 1;
+					break;
+				case "mode_change":
+					// From the record's mark while it is cold, so no older record is read back (approvedPlanFileOf).
+					if (approvedPlanFileOf(entry) !== null) return false;
+					break;
+				case "compaction":
+				case "reset_boundary":
+					return false;
+			}
+		}
+		return false;
+	}
+
+	#adoptPlanApprovalFromBranch(): void {
+		this.#planReferenceApproved = false;
+		const approvedPlanFile = readApprovedPlan(this.sessionManager.getBranchView());
+		if (approvedPlanFile !== undefined) this.setPlanReferencePath(approvedPlanFile);
+	}
+
+	/**
+	 * Reads the plan state of the branch the session loaded (at startup, after a switch, a `/tree` move or a rewind):
+	 * the approval it records ({@link #adoptPlanApprovalFromBranch}), and whether it carries the reference
+	 * ({@link #branchCarriesPlanReference}), whichever process sent it. One that lacks it gets it with its next request.
+	 */
+	#syncPlanReferenceToBranch(): void {
+		this.#adoptPlanApprovalFromBranch();
+		this.#planReferenceSent = this.#branchCarriesPlanReference();
 	}
 
 	#isScoutAvailable(): boolean {
@@ -16161,6 +16258,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A lost explicit-id claim must fail while the old context, listeners and ownership are intact.
 		using newSessionClaim = newSessionOptions && this.sessionManager.reserveNewSessionId(newSessionOptions);
 
+		using heldInput = this.#holdTransitionInput();
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		let sessionTransitioned = false;
@@ -16193,6 +16291,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						});
 					}
 				}
+				// A dispose can overtake the waits above. A session opened after it would keep its claim with nobody to
+				// give it back.
+				if (this.#isDisposed) throw new Error("Agent session is closed.");
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
 				this.#prunedTerminalFailure = undefined;
@@ -16289,6 +16390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.resetSessionState();
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent(disconnectGeneration);
+			heldInput[Symbol.dispose]();
 			await this.#reconcileModeAfterTransition();
 			// Drop the process-lifetime context-file cache so the rebuild re-reads
 			// AGENTS.md and friends from disk: the user may have edited them since
@@ -17340,6 +17442,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
+		this.#syncPlanReferenceToBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
@@ -18692,6 +18795,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		using heldInput = this.#holdTransitionInput();
 		const disconnectGeneration = this.#disconnectFromAgent();
 		try {
 			await this.abort({ goalReason: "internal" });
@@ -18944,6 +19048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncPlanReferenceToBranch();
 			if (switchingToDifferentSession) {
 				this.#closeAllProviderSessions("session switch");
 			} else if (didReloadConversationChange) {
@@ -19029,6 +19134,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#prunedTerminalFailure = undefined;
 			}
 			this.#reconnectToAgent();
+			heldInput[Symbol.dispose]();
 			try {
 				await this.#sessionSwitchReconciler?.();
 			} catch (error) {
@@ -19171,9 +19277,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncPlanReferenceToBranch();
 			this.#advisors.resetAllRuntimes();
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
+			heldInput[Symbol.dispose]();
 			try {
 				await this.#sessionSwitchReconciler?.();
 			} catch (reconcileError) {
@@ -19430,6 +19538,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncPlanReferenceToBranch();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
@@ -19966,6 +20075,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
+		this.#syncPlanReferenceToBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
 		this.#branchSummaryAbortController = undefined;

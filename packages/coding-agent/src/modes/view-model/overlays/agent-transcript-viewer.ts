@@ -17,6 +17,8 @@ export type AgentTranscriptEntry =
 export interface AgentTranscriptStat {
 	size: number;
 	mtimeMs: number;
+	/** Another value once the path names another file; see `SessionStorageStat.identity`. */
+	identity?: string;
 }
 
 /** Transcript reads and session parsing supplied by the host. */

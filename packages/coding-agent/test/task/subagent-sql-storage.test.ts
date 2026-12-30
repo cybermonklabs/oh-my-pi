@@ -202,6 +202,54 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
+		it("is read but never revived or written to when it is a consult of a dead agent", async () => {
+			const refused = "historical-session consultation was removed";
+			await using db = await openLeaseDb(adapter, url!);
+			const cwd = workspace.join("home", "work");
+			const setup = agentSetup("consult reply");
+			const store = await db.open({ load: false });
+			const manager = SessionManager.create(cwd, workspace.join("sessions"), store);
+			const parentFile = manager.getSessionFile()!;
+			const session = await openParent(manager, setup, cwd);
+			await spawnByTool(session, "Consult");
+			await AgentLifecycleManager.global().park("Consult");
+			const ref = AgentRegistry.global().get("Consult")!;
+			const childFile = ref.sessionFile!;
+			const prepared = await coldReviver(session, setup)(ref);
+			if (typeof prepared !== "function") throw new Error(`Not revivable: ${JSON.stringify(prepared)}`);
+			await store.drain();
+			const marked = (await db.row(childFile))!.content.replace(
+				'"type":"session",',
+				'"type":"session","seanceSource":"dead",',
+			);
+			expect(marked).toContain("seanceSource");
+			await store.writeText(childFile, marked);
+			await store.drain();
+
+			// A revive prepared before the header said so reads it again when it opens the transcript.
+			await expect(prepared(ref)).rejects.toThrow(refused);
+			await session.dispose();
+			await store.drain();
+			await forgetAgents();
+
+			const laterStore = await db.open({ load: false });
+			const later = await openParent(await SessionManager.open(parentFile, undefined, laterStore), setup, cwd);
+			const lifecycle = AgentLifecycleManager.global();
+			lifecycle.setPersistedSubagentReviverFactory(coldReviver(later, setup), () => 0);
+			try {
+				await ensurePersistedRoster(AgentRegistry.global(), parentFile, laterStore);
+				const parked = AgentRegistry.global().get("Consult")!;
+				expect(parked.status).toBe("parked");
+				expect(await coldReviver(later, setup)(parked)).toEqual({ refused });
+				await expect(lifecycle.ensureLive("Consult")).rejects.toThrow(refused);
+				await laterStore.drain();
+				expect((await db.row(childFile))?.content).toBe(marked);
+			} finally {
+				await later.dispose();
+				setup.authStorage.close();
+			}
+		}, 60_000);
+
 		it("goes on after `omp --restore` when a crash cut its turn off", async () => {
 			await using db = await openLeaseDb(adapter, url!);
 			const cwd = workspace.join("home", "work");

@@ -28,7 +28,7 @@
 
 - Sessions in files take an OS lock on each session and on each write, with or without a daemon, so two processes on one machine no longer write one transcript where no daemon runs.
 - `omp mv` refuses to move a directory while a session of it is open, and names the session to close.
-- A Redis store finds a session by the id in its file name. A session whose file name lacks its id is found only in the launch directory, and a nested subagent transcript is not found by an id prefix.
+- A Redis store finds a session by the id in its file name. A session in a file named for another id is not found, and a nested subagent transcript is not found by an id prefix.
 - `gc.blobs` and `gc.archive` are off by default: a plain `omp gc --apply` sweeps no blobs and archives no sessions unless a setting or `--blobs` or `--archive` asks for it.
 - One `get_subagent_messages` answer holds at most 8 MiB of the transcript (more only for a single record longer than 4 MiB). A client reads a long transcript by repeating the request from `nextByte` until it stops advancing.
 - `--continue`, RPC `open_session`, the continuation search and the ACP session lists read only the sessions they need from a SQL session store: a directory's sessions newest first until the first that is not empty, the heads of later files together, the id table for a session id, and the modification-time groups needed for the sessions a list returns (which can include ties, skipped candidates, and unreadable newer files)
@@ -36,6 +36,14 @@
 
 ### Fixed
 
+- A prompt sent while `/new`, a session switch or a reload is under way waits and runs in the session that follows. Before, it could be answered from the old conversation and stored in neither session.
+- `omp --continue` opens the newest stored session when it cannot be told whether another process holds it, instead of passing it over for an older one.
+- After a `/clear`, a `smolscan` summary no longer brings the cleared conversation back, and an automatic shake no longer counts what it freed there.
+- A thinking level picked between two fallback models is restored on resume.
+- A plan approved in one session is no longer taken as approved in another one that has a file under the same `local://` name.
+- `omp --mode acp --no-session` no longer offers to list, load, fork or resume stored sessions.
+- A reload that finds another session in its journal leaves that file and keeps its turns in a new one.
+- Two processes no longer lose each other's confirmed writes to one session file through a linked directory, another home directory or an unusable lock directory.
 - Resuming a SQL session whose last process was killed no longer logs `Session claim lost to another process` once per second while it waits for that process's claim to expire.
 - On PostgreSQL, entries that a lock of the session's lease row kept out are sent again by themselves for 30 s, and the session reports that it could not save only after that. `flush()` and `close()` wait for those sends, and `appendEntriesAtomically()` waits for them before staging its batch. A refused batch is never sent again by itself. A close no longer reports a failure for entries it stored.
 - A session on PostgreSQL or MySQL/MariaDB keeps its ID when its claim waits too long for a lock but the lease row still names this process, and saves its entries once the claim succeeds. Before, it moved to a new ID.

@@ -72,6 +72,8 @@ export interface MessageStats {
  * decision of the ingest path, not something the parser or a caller supplies.
  */
 export interface MessageStatsInput extends Omit<MessageStats, "usage" | "costUnpriced"> {
+	/** Original entry of this model call (`copyOf ?? id`); absent, the row is its own original. */
+	origin?: string;
 	usage: Omit<Usage, "cost"> & { cost?: Partial<Usage["cost"]> };
 }
 
@@ -111,6 +113,8 @@ export interface SessionMessageEntry {
 	parentId: string | null;
 	timestamp: string;
 	message: AssistantMessage | { role: "user" | "toolResult" };
+	/** Original entry of a call that a rewind or a recovery copied under a new id. */
+	copyOf?: string;
 }
 
 export interface SessionServiceTierChangeEntry {
@@ -142,6 +146,8 @@ export interface SessionModelUsageEntry {
 	judgment?: { state: string; answers: Record<string, number | [string | number, number]>; cached?: number };
 	/** What a text side channel (title generation) was sent and replied; absent on older entries. */
 	completion?: { prompt?: string; reply?: string };
+	/** Original entry of a call that a rewind or a recovery copied under a new id. */
+	copyOf?: string;
 }
 
 /**

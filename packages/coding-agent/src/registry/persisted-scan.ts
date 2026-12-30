@@ -440,8 +440,10 @@ async function readPersistedAgentMetadata(
 	// by readdir can vanish before its metadata is read); the fault is captured
 	// and rethrown only after the stream has settled, so the roster latch drops
 	// and the next call retries.
-	const stat: Promise<{ file?: SessionStorageStat & { birthtimeMs?: number }; error?: unknown }> = Promise.resolve()
-		.then(() => (storage ? storage.statSync(sessionFile) : fs.promises.stat(sessionFile)))
+	const stat: Promise<{ file?: SessionStorageStat; error?: unknown }> = Promise.resolve()
+		.then((): SessionStorageStat | Promise<SessionStorageStat> =>
+			storage ? storage.statSync(sessionFile) : fs.promises.stat(sessionFile),
+		)
 		.then(
 			file => ({ file }),
 			error => (isFilesystemError(error) ? { error } : { file: undefined }),

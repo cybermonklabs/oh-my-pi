@@ -186,4 +186,39 @@ describe("explicit new-session claim transactions", () => {
 		await manager.close();
 		expect(isSessionLeaseHeld(NEW_ID)).toBe(false);
 	});
+
+	it("opens no session, and so takes no claim, once a dispose has overtaken it", async () => {
+		const cwd = h.dir.join("overtaken");
+		fs.mkdirSync(cwd);
+		const storage = new ContendedStorage();
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
+		const { session } = h.create({ sessionManager: manager, mock: { handler: { content: ["answer"] } } });
+		await session.prompt("first");
+		await session.waitForIdle();
+		await manager.flush();
+		const id = manager.getSessionId();
+		const reached = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const flush = manager.flush.bind(manager);
+		vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+			reached.resolve();
+			await released.promise;
+			return flush();
+		});
+		const opened = session.newSession().then(
+			() => "opened",
+			(error: Error) => error.message,
+		);
+		await reached.promise;
+		await session.dispose();
+		released.resolve();
+
+		const outcome = await opened;
+		expect(new Set(storage.attempts)).toEqual(new Set([id]));
+		expect({ outcome, id: manager.getSessionId(), held: isSessionLeaseHeld(id) }).toEqual({
+			outcome: "Agent session is closed.",
+			id,
+			held: false,
+		});
+	});
 });

@@ -100,6 +100,7 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
+import { assistantToolCallContent } from "./cold-message";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import {
 	type CompactionBoundaries,
@@ -934,6 +935,9 @@ export class SessionMaintenance {
 		string,
 		WeakMap<CompactionEntry, { view: snapcompact.ArchiveView; message?: CompactionSummaryMessage }>
 	>();
+	/** The `preserveData` whose archive the views above were made of ({@link #dropReplacedViews}). Weak, so a
+	 *  compaction put away does not keep its archive in memory. */
+	readonly #viewedData = new WeakMap<CompactionEntry, WeakRef<object>>();
 	/** The compaction entry behind each archive summary message, once found. */
 	readonly #summaryEntries = new WeakMap<CompactionSummaryMessage, CompactionEntry>();
 	/** The entry list, and the body revision, on which no archive backed each summary message, so lookups on it are not repeated. */
@@ -959,7 +963,10 @@ export class SessionMaintenance {
 		{ key: string; length: number; first: AgentMessage | undefined }
 	>();
 	/** The tool calls before the compaction boundary, kept across the prune and shake passes that look one up. */
-	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
+	readonly #prefixToolCalls = new PrefixToolCallCache(
+		() => this.#host.sessionManager.bodyRevision,
+		assistantToolCallContent,
+	);
 	readonly #host: SessionMaintenanceHost;
 
 	get #model(): Model | undefined {
@@ -989,15 +996,20 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * First entry the active model reads past the compaction it reads (see `buildSessionContext`), or
-	 * undefined when it reads the whole branch. Pruning, shake and smolscan skip entries before it: they
-	 * are summarized away, so rewriting them only churns persisted history. A model that cannot replay a
-	 * newer native compaction reads the raw history behind it, so that history stays in reach. A compaction
+	 * First entry the active model reads: the entry after the latest `/clear`, or the first one kept by the newest
+	 * compaction it reads past that (see `buildSessionContext`), or undefined when it reads the whole branch.
+	 * Pruning, shake and smolscan skip entries before it: they are summarized away or cleared, so rewriting them
+	 * only churns persisted history, and a summary of them brings a cleared conversation back. A model that cannot
+	 * replay a newer native compaction reads the raw history behind it, so that history stays in reach. A compaction
 	 * that kept no entry bounds them at the last entry it replays through, else at itself: without a bound
 	 * each turn's pass would read every summarized body back.
 	 */
 	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
 		const compaction = getReadableCompactionEntry(entries, this.#model);
+		const compactionIndex = compaction ? entries.lastIndexOf(compaction) : -1;
+		const resetIndex = entries.findLastIndex(entry => entry.type === "reset_boundary");
+		// After a reset with nothing behind it, the reset itself bounds an empty history.
+		if (resetIndex > compactionIndex) return entries[Math.min(resetIndex + 1, entries.length - 1)]!.id;
 		return compaction?.firstKeptEntryId || compaction?.providerReplayThroughEntryId || compaction?.id;
 	}
 
@@ -2724,6 +2736,7 @@ export class SessionMaintenance {
 							details: { kind: "experimental-context-rollover", version: 1 },
 							preserveData: prepared.preserveData,
 						};
+			const journal = this.#host.sessionManager.getJournal();
 			await this.#commitCompactionEntry({
 				...result,
 				fromExtension,
@@ -2754,7 +2767,8 @@ export class SessionMaintenance {
 			if (!safeToContinue) {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
 				const entry = this.#host.sessionManager.getLatestCompaction();
-				if (entry) {
+				// After a switch during the emits the newest compaction is another session's.
+				if (entry && this.#host.sessionManager.getJournal() === journal) {
 					await this.#host.sessionManager.patchEntries([{ entryId: entry.id, entry: { warning } }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
@@ -6737,12 +6751,25 @@ export class SessionMaintenance {
 		return read ?? messages;
 	}
 
+	/** Drops the views kept of `entry`'s archive when a record has given the entry another one since. */
+	#dropReplacedViews(entry: CompactionEntry): void {
+		const { preserveData } = entry;
+		if (!preserveData || this.#viewedData.get(entry)?.deref() === preserveData) return;
+		this.#viewedData.set(entry, new WeakRef(preserveData));
+		this.#withoutThinkingViews.delete(entry);
+		this.#withoutFramesViews.delete(entry);
+		this.#shapedRenders.delete(entry);
+		this.#shapedViews.delete(entry);
+		for (const views of this.#settledShapedViews.values()) views.delete(entry);
+	}
+
 	/** The compaction entry among `entries` whose snapcompact archive `message` was built from; an entry list
 	 *  without one is scanned once until an entry changes in place, which can give a compaction its archive. The time
 	 *  is compared first: a cold compaction reads its summary back. */
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
 		const cached = this.#summaryEntries.get(message);
-		if (cached) return cached;
+		// A record can replace the archive, or take it away: the entry is looked up again then.
+		if (cached?.preserveData && this.#viewedData.get(cached)?.deref() === cached.preserveData) return cached;
 		const { bodyRevision: revision } = this.#host.sessionManager;
 		const missed = this.#archivelessSummaries.get(message);
 		if (missed?.entries === entries && missed.revision === revision) return undefined;
@@ -6753,8 +6780,10 @@ export class SessionMaintenance {
 				entry.summary === message.summary &&
 				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
 		);
-		if (entry) this.#summaryEntries.set(message, entry);
-		else this.#archivelessSummaries.set(message, { entries, revision });
+		if (entry) {
+			this.#dropReplacedViews(entry);
+			this.#summaryEntries.set(message, entry);
+		} else this.#archivelessSummaries.set(message, { entries, revision });
 		return entry;
 	}
 
@@ -6899,10 +6928,13 @@ export class SessionMaintenance {
 	 * re-rendered locally from the archive's source at its frame count and
 	 * stored next to the original (`Archive.withoutThinking`), which stays
 	 * intact for readers that keep reasoning and for other branches. When the
-	 * render fails, the text-only form without frames is read instead.
+	 * render fails, the text-only form without frames is read instead. A view
+	 * rendered from an archive the entry no longer holds is not stored.
 	 */
 	async #renderViewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
-		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+		const journal = this.#host.sessionManager.getJournal();
+		const preserveData = entry.preserveData;
+		const archive = snapcompact.getPreservedArchive(preserveData)!;
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
 		// The stored variant, the original when it carries no reasoning, else the
 		// text-only form without frames.
@@ -6927,20 +6959,32 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
-		const preserveData = entry.preserveData;
+		const manager = this.#host.sessionManager;
+		// A session that took up another journal while the render ran, or read its own again, holds another entry under
+		// this id.
+		if (
+			manager.getJournal() !== journal ||
+			manager.getEntry(entry.id) !== entry ||
+			entry.preserveData !== preserveData
+		) {
+			return view;
+		}
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		try {
-			await this.#host.sessionManager.patchEntries([
-				{
-					entryId: entry.id,
-					entry: {
-						preserveData: {
-							...preserveData,
-							[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
-						},
+		const stored = manager.patchEntries([
+			{
+				entryId: entry.id,
+				entry: {
+					preserveData: {
+						...preserveData,
+						[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
 					},
 				},
-			]);
+			},
+		]);
+		// Set before the call returned. The archive is the same with this view beside it, so its views stay.
+		if (entry.preserveData) this.#viewedData.set(entry, new WeakRef(entry.preserveData));
+		try {
+			await stored;
 		} catch (error) {
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
@@ -7065,7 +7109,10 @@ export class SessionMaintenance {
 			settledViews = new WeakMap();
 			this.#settledShapedViews.set(readerKey, settledViews);
 		}
-		if (settledViews.get(entry)?.view !== settled) settledViews.set(entry, { view: settled });
+		// A view rendered of an archive the entry no longer holds serves this read only.
+		if (this.#shapedViews.get(entry) === views && settledViews.get(entry)?.view !== settled) {
+			settledViews.set(entry, { view: settled });
+		}
 		return settled;
 	}
 
@@ -7564,6 +7611,7 @@ export class SessionMaintenance {
 				// declaring victory on a mere frame-count shrink would skip the
 				// elide/image tiers that can still reach that tail and suppress a
 				// warning the user should see.
+				const journal = this.#host.sessionManager.getJournal();
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
 				if (reason !== "idle") {
@@ -7620,7 +7668,8 @@ export class SessionMaintenance {
 					// unrelated rebuild.
 					if (deadEndWarning && frameRescueResult) {
 						const stampEntry = this.#host.sessionManager.getLatestCompaction();
-						if (stampEntry) {
+						// After a switch during a rescue the newest compaction is another session's.
+						if (stampEntry && this.#host.sessionManager.getJournal() === journal) {
 							await this.#host.sessionManager.patchEntries([
 								{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
 							]);
@@ -8432,6 +8481,7 @@ export class SessionMaintenance {
 		}
 
 		args.onCommitted();
+		const journal = this.#host.sessionManager.getJournal();
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
 			shortSummary: args.shortSummary,
@@ -8530,6 +8580,8 @@ export class SessionMaintenance {
 		if (
 			rescueRan &&
 			savedCompactionEntry &&
+			// A copy the session switched to during a rescue holds this entry under the same id.
+			this.#host.sessionManager.getJournal() === journal &&
 			this.#host.sessionManager.getLatestCompaction()?.id === savedCompactionEntry.id
 		) {
 			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
@@ -8550,7 +8602,7 @@ export class SessionMaintenance {
 			// superseded `savedCompactionEntry` with a rebuilt one, and the
 			// collapsed transcript badges only the active entry.
 			const stampEntry = this.#host.sessionManager.getLatestCompaction() ?? savedCompactionEntry;
-			if (stampEntry) {
+			if (stampEntry && this.#host.sessionManager.getJournal() === journal) {
 				await this.#host.sessionManager.patchEntries([
 					{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
 				]);

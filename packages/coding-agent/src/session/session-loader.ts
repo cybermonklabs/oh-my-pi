@@ -556,6 +556,25 @@ export async function* storedTranscriptChunks(
 	yield new TextEncoder().encode(text);
 }
 
+/** Decodes with replacement characters and keeps a byte order mark, so a line keeps its line end and its place. */
+const REPLACING_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
+const withReplacements = (bytes: Uint8Array): Uint8Array => new TextEncoder().encode(REPLACING_DECODER.decode(bytes));
+
+/**
+ * The place in `bytes` of the offset `at` in `text`, which is `bytes` {@link withReplacements}: both hold the same line
+ * ends. The parser reads one record per line, so an offset inside a line answers that line's end.
+ */
+function placeInBytes(bytes: Uint8Array, text: Uint8Array, at: number): number {
+	let line = 0;
+	let textLine = 0;
+	for (let end = text.indexOf(0x0a); end !== -1 && end < at; end = text.indexOf(0x0a, textLine)) {
+		textLine = end + 1;
+		line = bytes.indexOf(0x0a, line) + 1;
+	}
+	return at === textLine ? line : bytes.indexOf(0x0a, line);
+}
+
 function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
 	for (let index = start; index < end; index++) {
 		const byte = bytes[index];
@@ -669,25 +688,15 @@ class TranscriptRecordParser {
 				this.stopped = true;
 				break;
 			}
-			let end = jsonlWindowEnd(buffer, 0, window);
-			// parseChunk counts a byte that is not UTF-8 as the three of its replacement, so `read` says where a record ends
-			// only in valid input: a line with such a byte is parsed alone, and the lines before it without it.
-			const invalid = !isUtf8(buffer.subarray(0, end));
-			let alone = false;
-			if (invalid) {
-				let line = 0;
-				end = jsonlWindowEnd(buffer, 0, 1);
-				while (isUtf8(buffer.subarray(line, end))) {
-					line = end;
-					end = jsonlWindowEnd(buffer, line, 1);
-				}
-				alone = line === 0;
-				if (!alone) end = line;
-			}
+			const end = jsonlWindowEnd(buffer, 0, window);
 			const partial = end < buffer.length;
 			const input = partial ? buffer.subarray(0, end) : buffer;
 			yield input.length;
-			const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+			// parseChunk counts a byte that is not UTF-8 as the three of its replacement, so in such input `read` names
+			// another place: it gets the text with the replacements, and the place is looked up in the bytes.
+			const text = isUtf8(input) ? input : withReplacements(input);
+			const { values, error, read: readText, done } = Bun.JSONL.parseChunk(text);
+			const read = text === input ? readText : placeInBytes(input, text, readText);
 			if (input.length >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, input, read);
 			for (const value of values) {
 				const entry = value as FileEntry;
@@ -703,17 +712,11 @@ class TranscriptRecordParser {
 				yield 0;
 			}
 			if (this.stopped) break;
-			if (alone || (invalid && !error && !done && read === 0)) {
-				if (!done) this.#skipMalformed(true);
-				advance(input.length);
-				window = Math.min(JSONL_PARSE_WINDOW, Math.max(window, input.length) * 2);
-				continue;
-			}
 			if (error) {
 				// Malformed record: skip past the next newline and continue.
 				const nextNewline = buffer.indexOf(0x0a, read);
 				if (nextNewline === -1) break; // rest of the bad line not yet received
-				this.#skipMalformed(hasPayload(buffer, read, nextNewline));
+				this.#skipMalformed(hasPayload(text, readText, text.indexOf(0x0a, readText)));
 				advance(nextNewline + 1);
 				window = 1;
 				continue;

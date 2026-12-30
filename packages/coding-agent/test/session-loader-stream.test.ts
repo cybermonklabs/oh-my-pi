@@ -424,6 +424,14 @@ describe("readSessionHeaderId", () => {
 			1,
 		],
 		[
+			"their record over two lines",
+			[
+				Buffer.from(`${HEADER_LINE}\n`),
+				Buffer.from(brokenLine("m1", "s1").toString("latin1").replace(',"message"', ',\n"message"'), "latin1"),
+			],
+			0,
+		],
+		[
 			"a full parse window before them",
 			[Buffer.from(`${HEADER_LINE}\n${" ".repeat(65_536)}\n`), brokenLine("m1", "s1")],
 			0,
@@ -434,6 +442,21 @@ describe("readSessionHeaderId", () => {
 		);
 		const read = { ids: ["s1", "m1", "m2", "m3", "m4"], malformed };
 		expect(await readBoth([Buffer.concat([...before, ...later])])).toEqual({ waiting: read, synchronous: read });
+	});
+
+	it("takes the lines around bytes that are not UTF-8 as it takes them around their replacement characters", async () => {
+		const lines = (first: Buffer) => [
+			Buffer.from(`${HEADER_LINE}\n`),
+			Buffer.concat([
+				first.subarray(0, -1),
+				Buffer.from(`${msg("m2", "m1", "on the same line")}\n\r\n${msg("m3", "m1", "日本語")}\r\n{"torn\n`),
+				Buffer.from(`${msg("m4", "m3", "later")}\n`),
+			]),
+		];
+		const broken = brokenLine("m1", "s1");
+		const read = await readBoth(lines(broken));
+		expect(read).toEqual(await readBoth(lines(Buffer.from(broken.toString("utf8")))));
+		expect(read.waiting.ids).toEqual(["s1", "m1", "m3", "m4"]);
 	});
 
 	it("reads the same entries from chunks split inside multibyte characters and CRLF breaks", async () => {

@@ -33,7 +33,7 @@ import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompa
 import type { AgentRef } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { requirePersistedRoster } from "../registry/persisted-agents";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -675,7 +675,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		// root's scan must not be served (or listed as known) in its place.
 		// The refresh is latched per root, so a settled roster never re-scans.
 		const root = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile, storage)
+			? await requirePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		// Advisor transcripts are observability-only and never show up in agent-facing history.
 		const visible = registry

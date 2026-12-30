@@ -25,6 +25,11 @@
  * - KR5: a content block of an entry, of its message or of `compactionSummary.blocks`.
  * - KR6: a block's signature, kept unscanned except an OpenAI Responses reasoning item's summary and content texts.
  * - KR7: image or audio data outside a content array, each keeping what KR5's block of its kind keeps.
+ *   At KR4, KR5, KR7-KR9 and KR11 alike, a media's `image_url` or `audio_url` keeps only a blob reference or a data
+ *   URL's payload, since any other address can carry a token, and its type only what comes before the
+ *   parameters, which can hold a file's name. An image's own `url` is a second address of its `data`: beside
+ *   that data it is left out when it holds a value, and an address that is all there is of a media (that `url`
+ *   without data, a provider file's `uri`, a Gemini `fileUri`) is kept.
  * - KR8: a provider replay carrier: its protocol keys and ciphertext, each at its own place in it; an
  *   `anthropicCompaction` tool change keeps its `type`, its `tool`'s `type` and `name` and its whole
  *   `opaque` object, and a server tool's result content keeps fields by element type only.
@@ -148,6 +153,12 @@ type PositionName =
 interface Position {
 	/** Fields kept as written when their value is a primitive string. */
 	readonly strings?: readonly string[];
+	/** Fields holding a media's type, kept but for its parameters ({@link maskMediaType}). */
+	readonly mediaTypes?: readonly string[];
+	/** Fields holding a media's address, kept where it names or holds the media itself ({@link maskMediaUrl}). */
+	readonly mediaUrls?: readonly string[];
+	/** Fields holding another address of the `data` beside them, left out when it holds a value; kept where there is no `data`. */
+	readonly mirrors?: readonly string[];
 	/** Fields whose value, when a real array, has each primitive-string element kept as written. */
 	readonly stringArrays?: readonly string[];
 	/** Fields whose value, when a plain object, is kept whole and unscanned. */
@@ -172,7 +183,7 @@ interface Position {
 }
 
 /** The fields of a position that list names. */
-type ListedField = "strings" | "stringArrays" | "wholeObjects";
+type ListedField = "strings" | "mediaTypes" | "mediaUrls" | "mirrors" | "stringArrays" | "wholeObjects";
 
 /**
  * The keep rules, one row per position. A field is kept as written only where its row names it,
@@ -363,13 +374,13 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		elements: { acknowledgedSafetyChecks: "safetyCheck" },
 	},
 	/** KR4; KR7: its `image_url`. */
-	screenshot: { strings: ["type", "file_id", "image_url"] },
+	screenshot: { strings: ["type", "file_id"], mediaUrls: ["image_url"] },
 	/** KR4, KR8: a `video_read` result's object `output`. */
 	videoReadOutput: { objects: { audio: "videoReadAudio" }, elements: { frames: "videoReadFrame" } },
 	/** KR7. */
-	videoReadFrame: { strings: ["image_url"] },
+	videoReadFrame: { mediaUrls: ["image_url"] },
 	/** KR7. */
-	videoReadAudio: { strings: ["audio_url"] },
+	videoReadAudio: { mediaUrls: ["audio_url"] },
 	/** KR4, KR5, KR8: an element of a computer-use safety check list. `message` is masked. */
 	safetyCheck: { strings: ["id", "code"] },
 	/** KR4: a `bashExecution` or `pythonExecution` message's `meta`. `diagnostics` is masked. */
@@ -433,13 +444,15 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	fallbackModel: { strings: ["model"] },
 	/** KR5: an `image` block; KR7: an image outside a content array. */
 	image: {
-		strings: ["type", "data", "mimeType", "detail", "url"],
+		strings: ["type", "data", "detail"],
+		mirrors: ["url"],
+		mediaTypes: ["mimeType"],
 		objects: { providerFile: "providerFile" },
 	},
 	/** KR5: an `audio` block; KR7: audio outside a content array. `sourcePath` is masked. */
-	audio: { strings: ["type", "data", "mimeType"], objects: { format: "audioFormat" } },
+	audio: { strings: ["type", "data"], mediaTypes: ["mimeType"], objects: { format: "audioFormat" } },
 	/** KR5, KR7, KR8: the media type of an `audio` block or of an `input_audio` part. */
-	audioFormat: { strings: ["type"] },
+	audioFormat: { mediaTypes: ["type"] },
 	/** KR5, KR7. */
 	providerFile: { strings: ["provider", "id", "uri"] },
 	/** KR8: a message's or `compactionSummary`'s `providerPayload`, by `type`. */
@@ -507,16 +520,16 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			key: "type",
 			by: {
 				/** KR8. */
-				input_image: { strings: ["image_url", "detail", "file_id"] },
+				input_image: { strings: ["detail", "file_id"], mediaUrls: ["image_url"] },
 				/** KR8. */
-				input_audio: { strings: ["audio_url", "file_id"], objects: { format: "audioFormat" } },
+				input_audio: { strings: ["file_id"], mediaUrls: ["audio_url"], objects: { format: "audioFormat" } },
 			},
 		},
 	},
 	/** KR8: a Responses item's `action`, `operation` or object `output`. */
 	responsesTyped: { strings: ["type"] },
 	/** KR8: a `computer_call_output` item's object `output`. */
-	computerOutput: { strings: ["type", "image_url", "file_id"] },
+	computerOutput: { strings: ["type", "file_id"], mediaUrls: ["image_url"] },
 	/** KR8: an `mcp_call`, `mcp_approval_request` or `mcp_approval_response` item. `arguments`, `output`, `error` and `reason` are masked. */
 	mcpItem: { strings: ["server_label", "approval_request_id"] },
 	/** KR8: an `mcp_list_tools` item. `error` is masked. */
@@ -558,9 +571,9 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR8: a Gemini part's `functionCall` or `functionResponse`. `args` and `response` are masked. */
 	geminiFunction: { strings: ["id", "name"] },
 	/** KR8. */
-	geminiInlineData: { strings: ["mimeType", "data"] },
+	geminiInlineData: { strings: ["data"], mediaTypes: ["mimeType"] },
 	/** KR8. */
-	geminiFileData: { strings: ["mimeType", "fileUri"] },
+	geminiFileData: { strings: ["fileUri"], mediaTypes: ["mimeType"] },
 	/** KR8. `code` is masked. */
 	geminiExecutableCode: { strings: ["language"] },
 	/** KR8. `output` is masked. */
@@ -624,7 +637,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		elements: { frames: "snapcompactFrame" },
 	},
 	/** KR9: an element of a snapcompact archive's `frames[]`. */
-	snapcompactFrame: { strings: ["data", "mimeType", "detail", "font", "variant"] },
+	snapcompactFrame: { strings: ["data", "detail", "font", "variant"], mediaTypes: ["mimeType"] },
 	/** KR9. */
 	snapcompactView: { objects: { archive: "snapcompact" } },
 	/** KR11: a `/btw` record. `question`, `answer` and `error` are masked. */
@@ -632,7 +645,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR11: an element of a `/btw` record's `followUps[]`. `question`, `answer` and `error` are masked. */
 	btwTurn: { strings: ["status"], elements: { images: "btwImage" } },
 	/** KR7, KR11: an element of a `/btw` record's or follow-up's `images[]`. */
-	btwImage: { strings: ["type", "data", "mimeType"] },
+	btwImage: { strings: ["type", "data"], mediaTypes: ["mimeType"] },
 };
 
 /**
@@ -933,9 +946,45 @@ function keptImageSite(value: unknown, key: string | number, walk: MaskWalk): Im
 	const site = typeof key === "string" ? resolvedImageSiteOf(value, key) : undefined;
 	if (site === undefined || (site !== "data" && walk.form === "live")) return undefined;
 	const image = imageAt(value, site);
-	return typeof image === "string" && isBlobRef(image) && BLOB_HASH_RE.test(image.slice(BLOB_PREFIX.length))
-		? site
-		: undefined;
+	return typeof image === "string" && namesBlob(image) ? site : undefined;
+}
+
+/** Whether `text` is a whole blob reference, its hash included, not only text that starts as one does. */
+function namesBlob(text: string): boolean {
+	return isBlobRef(text) && BLOB_HASH_RE.test(text.slice(BLOB_PREFIX.length));
+}
+
+/**
+ * The string `value` under `key` of `obj`, a plain object at `at` (with its `variant`), kept as far as the list
+ * naming `key` says, or {@link DROP}.
+ */
+function maskFieldText(
+	obj: Record<string, unknown>,
+	value: string,
+	walk: MaskWalk,
+	at: Position,
+	variant: Position | undefined,
+	key: string,
+): string | typeof DROP {
+	if (listed(at, variant, "strings", key)) return value;
+	if (listed(at, variant, "mediaTypes", key)) return maskMediaType(value, walk);
+	if (listed(at, variant, "mediaUrls", key)) return maskMediaUrl(value, walk);
+	// Masked, the address would fail each later request that sends it; the data does not.
+	if (listed(at, variant, "mirrors", key)) return obj.data && walk.holdsValue(value) ? DROP : value;
+	return walk.text(value);
+}
+
+/** `type`, such as `audio/wav;name=a.wav`, with what follows its first `;` masked. */
+function maskMediaType(type: string, walk: MaskWalk): string {
+	const parameters = type.indexOf(";");
+	return parameters === -1 ? type : type.slice(0, parameters) + walk.text(type.slice(parameters));
+}
+
+/** `url` with a blob reference or a base64 data URL's payload kept, and any other address masked. */
+function maskMediaUrl(url: string, walk: MaskWalk): string {
+	if (namesBlob(url)) return url;
+	const payload = url.startsWith("data:") ? url.indexOf(";base64,") : -1;
+	return payload === -1 ? walk.text(url) : maskMediaType(url.slice(0, payload), walk) + url.slice(payload);
 }
 
 /**
@@ -963,7 +1012,7 @@ function* maskObjectAs(
 			const step = at === undefined ? maskFree(value, key, walk) : maskFieldStep(value, walk, at, variant, key);
 			next = step === undefined ? value : yield step;
 		} else if (at !== undefined && typeof value === "string") {
-			next = listed(at, variant, "strings", key) ? value : walk.text(value);
+			next = maskFieldText(obj, value, walk, at, variant, key);
 		} else next = maskScalar(value, key, walk);
 		if (copy === undefined) {
 			if (Object.is(next, value)) continue;
@@ -993,8 +1042,7 @@ function* maskObjectAs(
  * The step that masks the value under `key` of a plain object at `at` (with its `variant`), one the
  * walk walks into ({@link walksInto}), by the shape `at` declares for `key`, judged on the live
  * value: a value of any other shape is free content. `undefined` for a value `at` keeps whole. A
- * string there is masked by the caller, {@link maskObjectAs}: kept when `at` lists `key` among
- * its strings.
+ * string there is masked by the caller, {@link maskObjectAs}, through {@link maskFieldText}.
  */
 function maskFieldStep(
 	value: object | bigint,

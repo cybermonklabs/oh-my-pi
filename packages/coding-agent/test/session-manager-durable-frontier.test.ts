@@ -745,6 +745,44 @@ describe("an entry that missed the journal once storage recovers", () => {
 	});
 });
 
+describe("a session file another writer appended damaged bytes to", () => {
+	it("is read a bounded number of times by the next turn, which keeps that writer's record", async () => {
+		using dir = TempDir.createSync("@omp-damaged-tail-");
+		let ranges = 0;
+		class CountingStorage extends FileSessionStorage {
+			override readTextRangeSync(file: string, start: number, end: number): string {
+				if (++ranges > 1_000) throw new Error("read again for each byte");
+				return super.readTextRangeSync(file, start, end);
+			}
+		}
+		const storage = new CountingStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const firstId = manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		const [head, tail] = JSON.stringify({
+			type: "message",
+			id: "foreign",
+			parentId: firstId,
+			timestamp: new Date(2).toISOString(),
+			message: { role: "user", content: `DAMAGED ${"x".repeat(100_000)}`, timestamp: 2 },
+		}).split("DAMAGED");
+		fs.appendFileSync(file, Buffer.concat([Buffer.from(head!), Buffer.from([0xff]), Buffer.from(`${tail}\n`)]));
+
+		manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+		await manager.close();
+		expect(ranges).toBeLessThan(100);
+		const reopened = await SessionManager.open(file, dir.path());
+		expect(reopened.getEntries().filter(entry => entry.type === "message")).toMatchObject([
+			{ id: firstId },
+			{ id: "foreign" },
+			{ message: { content: "next" } },
+		]);
+		await reopened.close();
+	});
+});
+
 describe("a session file the heal cannot account for", () => {
 	it("is not recreated by flush() after it vanished; the next turn republishes the whole transcript", async () => {
 		const { manager, sessionDir, sessionFile } = await fileSession();

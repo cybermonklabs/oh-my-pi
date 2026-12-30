@@ -6,10 +6,11 @@
  * it inline, and no guest shows the record as an entry.
  *
  * And: the host's session holds entries it never sends (the
- * `tool_execution_start` record before each tool result, `entry_patch`
- * records in a welcome snapshot). The TUI guest rebuilds its model context
- * from its replica after a record, and that context holds what the host's
- * holds.
+ * `tool_execution_start` record before each tool result, `/clear`
+ * boundaries, other `custom` entries, `entry_patch` records in a welcome
+ * snapshot). The TUI guest's model context holds what the host's holds
+ * after a record, a compaction, a `/clear`, a `/tree` move and a custom
+ * message.
  *
  * A real host `SessionManager` broadcasts through `CollabHost`; the real TUI
  * `CollabGuestLink` and the real web `GuestClient` apply the frames. The
@@ -392,6 +393,34 @@ describe("collab host entry_patch → live guests", () => {
 	}, 30_000);
 });
 
+describe("collab host → a joining guest", () => {
+	it("leaves the resume record an older build stored on a compaction out of the welcome", async () => {
+		const { hostManager, host, targetId } = await startHost();
+		const old = {
+			type: "compaction" as const,
+			id: "old-compaction",
+			parentId: targetId,
+			timestamp: new Date(0).toISOString(),
+			summary: "a summary",
+			firstKeptEntryId: targetId,
+			tokensBefore: 250,
+			resume: { state: "an extension's private state" },
+			resumeLeftOut: true,
+		};
+		// A load drops the record; ingesting keeps it, as an entry that reached the session another way.
+		hostManager.ingestReplicatedEntry(old);
+		const web = new GuestClient(host.link, "web guest");
+		cleanups.push(async () => web.close());
+		web.connect();
+		await settleFrames(() => web.getSnapshot().phase === "live");
+
+		const received = web.getSnapshot().entries.find(entry => entry.id === old.id);
+		expect(received).toMatchObject({ type: "compaction", summary: "a summary", firstKeptEntryId: targetId });
+		expect(received).not.toHaveProperty("resume");
+		expect(received).not.toHaveProperty("resumeLeftOut");
+	}, 30_000);
+});
+
 describe("collab host → TUI guest model context, past entries guests never get", () => {
 	/** A live tool turn, its result's field set inline or by a record, then one more message. */
 	async function liveToolTurn(
@@ -480,5 +509,88 @@ describe("collab host → TUI guest model context, past entries guests never get
 		const guest = contextView(harness.session.messages);
 		expect(guest).toHaveLength(5);
 		expect(guest).toEqual(contextView(hostManager.buildSessionContext().messages));
+	}, 30_000);
+
+	it("keeps a compaction's kept history when its cut starts at an entry guests never get", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "first", timestamp: 0 });
+		hostManager.appendMessage(createAssistantMessage("reply"));
+		const harness = await joinTuiGuest(hostManager);
+		// A cut takes in the non-message entries just before its first kept message.
+		const keptId = hostManager.appendCustomEntry("probe-state", { step: 1 });
+		hostManager.appendMessage({ role: "user", content: "keep", timestamp: 1 });
+		appendToolTurn(hostManager, HEAVY);
+		hostManager.appendCompaction("SUMMARY", undefined, keptId, 100);
+		await settleFrames(() => harness.session.messages[0]?.role === "compactionSummary");
+
+		const guest = contextView(harness.session.messages);
+		expect(guest.map(message => message.role)).toEqual([
+			"compactionSummary",
+			"user",
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+		]);
+		expect(guest).toEqual(contextView(hostManager.buildSessionContext().messages));
+	}, 30_000);
+
+	it("keeps the turns after a native compaction's replay point when that point is an entry guests never get", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "first", timestamp: 0 });
+		const harness = await joinTuiGuest(hostManager);
+		const throughId = hostManager.appendCustomEntry("probe-state", { step: 1 });
+		hostManager.appendMessage(createAssistantMessage("after the replay point"));
+		hostManager.appendCompaction("SUMMARY", undefined, "", 100, {
+			providerReplayThroughEntryId: throughId,
+			preserveData: { anthropicCompaction: { provider: "anthropic", content: "SUMMARY", signature: "sig" } },
+		});
+		await settleFrames(() => harness.session.messages[0]?.role === "compactionSummary");
+
+		const guest = contextView(harness.session.messages);
+		expect(guest.map(message => message.role)).toEqual(["compactionSummary", "assistant"]);
+		expect(guest).toEqual(contextView(hostManager.buildSessionContext().messages));
+	}, 30_000);
+});
+
+describe("collab host → TUI guest model context, the host's after a live entry that does not only add a message", () => {
+	/** Once the guest holds `lastId`: its agent messages equal the host's model context. */
+	async function expectHostContext(harness: GuestHarness, hostManager: SessionManager, lastId: string): Promise<void> {
+		await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
+		expect(contextView(harness.session.messages)).toEqual(contextView(hostManager.buildSessionContext().messages));
+	}
+
+	it("adds a live custom message to the context", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const harness = await joinTuiGuest(hostManager);
+		const noteId = hostManager.appendCustomMessageEntry("probe-note", "a note for the model", true);
+		await expectHostContext(harness, hostManager, noteId);
+		expect(contextView(harness.session.messages)).toContainEqual({ role: "custom", content: "a note for the model" });
+	}, 30_000);
+
+	it("drops the history before a live /clear boundary", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "before the clear", timestamp: 0 });
+		hostManager.appendMessage(createAssistantMessage("reply"));
+		const harness = await joinTuiGuest(hostManager);
+		hostManager.appendResetBoundary();
+		const lastId = hostManager.appendMessage({ role: "user", content: "after the clear", timestamp: 1 });
+		await expectHostContext(harness, hostManager, lastId);
+		expect(contextView(harness.session.messages)).toEqual([{ role: "user", content: "after the clear" }]);
+	}, 30_000);
+
+	it("drops the turns a /tree move left, once a message follows it", async () => {
+		const hostManager = SessionManager.inMemory();
+		const firstId = hostManager.appendMessage({ role: "user", content: "first", timestamp: 0 });
+		hostManager.appendMessage(createAssistantMessage("a reply the move leaves"));
+		const harness = await joinTuiGuest(hostManager);
+		hostManager.branch(firstId);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after the move", timestamp: 1 });
+		await expectHostContext(harness, hostManager, lastId);
+		expect(contextView(harness.session.messages)).toEqual([
+			{ role: "user", content: "first" },
+			{ role: "user", content: "after the move" },
+		]);
 	}, 30_000);
 });

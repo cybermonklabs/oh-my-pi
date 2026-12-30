@@ -1884,6 +1884,8 @@ interface KeepRow {
 	readonly shape: FieldPath;
 	/** Fields below `shape` kept as written. */
 	readonly kept: readonly FieldPath[];
+	/** Of `kept`, the fields left out where the mask holds their value, as {@link keptValuesRegex} does. */
+	readonly leftOut?: readonly FieldPath[];
 	/** Plain objects below `shape` kept whole and unscanned; `kept` lists the strings in them. */
 	readonly whole?: readonly FieldPath[];
 	/**
@@ -2322,6 +2324,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"providerFile.uri",
 			"url",
 		],
+		leftOut: ["url"],
 	},
 	{
 		rule: "KR5",
@@ -2357,6 +2360,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 		record: BASH_MESSAGE,
 		shape: "message.images.0",
 		kept: KEPT_IMAGE_FIELDS,
+		leftOut: ["url"],
 	},
 	{
 		rule: "KR7",
@@ -2364,6 +2368,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 		record: COMPACTION_SUMMARY_MESSAGE,
 		shape: "message.images.0",
 		kept: KEPT_IMAGE_FIELDS,
+		leftOut: ["url"],
 	},
 	{
 		rule: "KR7",
@@ -2371,6 +2376,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 		record: FILE_MENTION_MESSAGE,
 		shape: "message.files.1.image",
 		kept: KEPT_IMAGE_FIELDS,
+		leftOut: ["url"],
 	},
 	{
 		rule: "KR7",
@@ -2790,7 +2796,13 @@ async function storeKeepRuleSession(store: StoreHarness, dir: TempDir): Promise<
 
 /** The cases of `row` in its position: each kept field as written, each masked field its marker. */
 function inPositionCases(row: KeepRow, storedRecord: () => unknown): void {
-	for (const field of row.kept) {
+	for (const field of row.leftOut ?? []) {
+		it(`${row.rule}: ${row.position} leaves out a held ${field}`, () => {
+			const at = joinPath(row.shape, field);
+			expect({ field: at, stored: valueAt(storedRecord(), at) }).toEqual({ field: at, stored: undefined });
+		});
+	}
+	for (const field of row.kept.filter(kept => !row.leftOut?.includes(kept))) {
 		it(`${row.rule}: ${row.position} keeps ${field} as written`, () => {
 			const at = joinPath(row.shape, field);
 			const keptAsWritten = valueAt(storedRecord(), at) === valueAt(row.record, at);
@@ -3705,6 +3717,22 @@ for (const backend of backends) {
 				await manager.close();
 			});
 		}
+
+		it("KR5: leaves out an image's url that holds a value where its data stays, and keeps any other word for word", async () => {
+			// If this regresses, a token in an image's address is stored in plain text, or a resume loses an image's address.
+			const image = (fields: object) => ({ type: "image", mimeType: "image/png", ...fields });
+			const [data, held] = ["iVBORw0KGgoPlainImage", `https://media.example/image.png?token=${ENV_VALUE}`];
+			const open = image({ data, url: "https://media.example/image.png?size=2" });
+			// Its address is all there is of it.
+			const bare = image({ url: held });
+			const content = [image({ data, url: held }), open, bare];
+			const manager = await maskedSession(mask);
+			manager.appendMessage({ role: "user", content, timestamp: NOW } as unknown as AssistantMessage);
+			const text = await storedText(manager);
+			expect(valueAt(storedRecords(text).at(-1), "message.content")).toEqual([image({ data }), open, bare]);
+			expect(valueAt(manager.getEntries().at(-1), "message.content")).toEqual(content);
+			await manager.close();
+		});
 
 		for (const field of SERVER_TOOL_SCANNED_FIELDS) {
 			it(`KR10: drops an anthropicServerTool group whose ${field} holds a value with its siblings, while the live entry keeps them`, async () => {

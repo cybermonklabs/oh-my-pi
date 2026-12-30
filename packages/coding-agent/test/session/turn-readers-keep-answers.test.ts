@@ -9,6 +9,8 @@
  * again.
  */
 import { afterAll, describe, expect, it } from "bun:test";
+import { PRESERVE_KEY } from "@oh-my-pi/snapcompact";
+import { buildSessionContext, type SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { branchReferences } from "@oh-my-pi/pi-coding-agent/atoms/branch-references";
@@ -446,4 +448,29 @@ describe("a reader that keeps its answer between turns", () => {
 		expect(owner.getUsageStatistics().output).toBe(50);
 		await clone.close();
 	});
+});
+
+// If this regresses, the model lacks every user message that a later archive should keep beside it, until a restart.
+it("reads the prompts beside a later archive again when the first one summarized nothing", async () => {
+	const session = SessionManager.inMemory();
+	const archive = { preserveData: { [PRESERVE_KEY]: { text: "archived text", frames: [] } } };
+	const prompts = (context: SessionContext): string => {
+		const summary = context.messages[0];
+		if (summary?.role !== "compactionSummary") throw new Error("expected the archive");
+		return summary.retainedPrompts?.map(block => block.text).join("\n") ?? "";
+	};
+	const firstId = session.appendMessage({
+		role: "user",
+		attribution: "user",
+		content: "the first request",
+		timestamp: 1,
+	});
+	session.appendCompaction("one", undefined, firstId, 500, archive);
+	expect(prompts(session.buildSessionContext())).toBe("");
+	const nextId = session.appendMessage({ role: "user", attribution: "user", content: "the next one", timestamp: 2 });
+	session.appendCompaction("two", undefined, nextId, 600, archive);
+
+	expect(prompts(session.buildSessionContext())).toContain("the first request");
+	expect(prompts(session.buildSessionContext())).toBe(prompts(buildSessionContext(session.getBranch())));
+	await session.close();
 });

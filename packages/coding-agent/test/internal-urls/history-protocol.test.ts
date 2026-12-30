@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
@@ -18,11 +18,16 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	MemorySessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { installPeerBridge, PeerAgentSession } from "@oh-my-pi/pi-coding-agent/thread/peer-agent-session";
 import type { MainThreadLink, WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
 import {
@@ -236,6 +241,72 @@ describe("history:// protocol", () => {
 		expect(await hasResolvableTranscript("DiskOnly", fromLeft)).toBe(false);
 		await expect(router.resolve("history://RightOnly", fromLeft)).rejects.toThrow("Unknown agent");
 		await expect(router.resolve("history://DiskOnly", fromLeft)).rejects.toThrow("Unknown agent");
+	});
+
+	it("refuses a lookup, and shows no other session's agent, while the store cannot name the caller's session", async () => {
+		const storage = new MemorySessionStorage();
+		const rootA = "/sessions/A/first.jsonl";
+		const rootB = "/sessions/B/second.jsonl";
+		storage.writeTextSync(rootA, sessionJsonl("root-a", []));
+		storage.writeTextSync(rootB, sessionJsonl("root-b", []));
+		storage.writeTextSync("/sessions/A/first/Scout.jsonl", sessionFixtureJsonl("only for A"));
+		const router = InternalUrlRouter.instance();
+		const fromA = { sessionFile: rootA, sessionStorage: storage };
+		const fromB = { sessionFile: rootB, sessionStorage: storage };
+		// Leaves A's agent parked in the registry both sessions share.
+		expect((await router.resolve("history://Scout", fromA)).content).toContain("only for A");
+		await expect(router.resolve("history://Scout", fromB)).rejects.toThrow("Unknown agent");
+
+		const exists = storage.exists.bind(storage);
+		const failing = spyOn(storage, "exists").mockImplementation(async file => {
+			if (file === "/sessions/B.jsonl") throw new Error("connection lost");
+			return exists(file);
+		});
+		try {
+			for (const url of ["history://Scout", "history://", "agent://Scout"]) {
+				await expect(router.resolve(url, fromB)).rejects.toThrow("connection lost");
+			}
+			expect(await hasResolvableTranscript("Scout", fromB)).toBe(false);
+			// A subagent start and a peer message go on without the parked agents.
+			expect(await ensurePersistedRoster(AgentRegistry.global(), rootB, storage)).toBeUndefined();
+		} finally {
+			failing.mockRestore();
+		}
+		await expect(router.resolve("history://Scout", fromB)).rejects.toThrow("Unknown agent");
+	});
+
+	it("shows an unsaved caller its own stored children and no saved session's", async () => {
+		const storage = new MemorySessionStorage();
+		const previous = defaultSessionStorage();
+		setDefaultSessionStorage(storage);
+		try {
+			const root = "/sessions/A/first.jsonl";
+			storage.writeTextSync(root, sessionJsonl("root-a", []));
+			storage.writeTextSync("/sessions/A/first/Scout.jsonl", sessionFixtureJsonl("only for A"));
+			const router = InternalUrlRouter.instance();
+			await router.resolve("history://Scout", { sessionFile: root, sessionStorage: storage });
+			const own = "/tmp/unsaved-lease/Own.jsonl";
+			storage.writeTextSync(own, sessionFixtureJsonl("own child"));
+			registerArtifactsDir("/tmp/unsaved-lease");
+			AgentRegistry.global().register({
+				id: "Own",
+				displayName: "task",
+				kind: "sub",
+				session: null,
+				sessionFile: own,
+				sessionStorage: storage,
+				status: "parked",
+			});
+
+			const unsaved = { sessionStorage: SessionManager.inMemory("/project").getStorage() };
+			const index = (await router.resolve("history://", unsaved)).content;
+			expect(index).toContain("| Own | parked |");
+			expect(index).not.toContain("Scout");
+			expect((await router.resolve("history://Own", unsaved)).content).toContain("own child");
+			await expect(router.resolve("history://Scout", unsaved)).rejects.toThrow("Unknown agent");
+		} finally {
+			setDefaultSessionStorage(previous);
+		}
 	});
 
 	it("serves a live subagent of an unsaved session to disk-backed and unsaved callers", async () => {

@@ -394,6 +394,7 @@ function extractStats(
 	return {
 		sessionFile,
 		entryId: entry.id,
+		origin: typeof entry.copyOf === "string" ? entry.copyOf : entry.id,
 		folder,
 		model: msg.model,
 		provider: msg.provider,
@@ -435,6 +436,7 @@ function extractModelUsageStats(
 		{
 			type: "message",
 			id: entry.id,
+			copyOf: entry.copyOf,
 			parentId: entry.parentId,
 			timestamp: entry.timestamp,
 			message: {

@@ -26,7 +26,7 @@ import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/mode
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { requirePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -766,7 +766,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
 		const root = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile, storage)
+			? await requirePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		const preferredDir = root?.slice(0, -6);
 		if (!storage || !preferredDir) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root, storage };

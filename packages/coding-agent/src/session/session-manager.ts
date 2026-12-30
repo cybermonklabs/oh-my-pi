@@ -1792,7 +1792,7 @@ interface AtomicEntryBatch {
 	externalLeafChanged: boolean;
 	externalLeafId: string | null;
 	/** The title set while an append-only batch was open: its append leaves the title slot as it was. */
-	title?: SessionTitleUpdate;
+	titleHeld?: boolean;
 }
 
 /**
@@ -4167,7 +4167,10 @@ export class SessionManager {
 		while (position < storedSize) {
 			let end = Math.min(position + SESSION_TAIL_APPEND_CHUNK_BYTES, storedSize);
 			let chunk: string | undefined;
-			while (end > position) {
+			// A character has at most four bytes, so a chunk ends inside one at most three bytes in. Whatever still does
+			// not fit is no UTF-8.
+			const shortest = Math.max(position + 1, end - 3);
+			while (end >= shortest) {
 				try {
 					chunk = this.#storage.readTextRangeSync(sessionFile, position, end);
 				} catch {
@@ -4217,6 +4220,18 @@ export class SessionManager {
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries({ foreign, at: shared, shared, extendsFrontier: true }, storedSize);
 		return this.#durable !== undefined;
+	}
+
+	/**
+	 * A reload found another session in the journal of the live one, or no journal, and adopts nothing. The size this
+	 * manager expects can still be the file's, and the next append would then go into that other session: look at the
+	 * file now, as a write conflict does, and store the live transcript in the sibling it moves to.
+	 */
+	async #leaveReplacedJournal(): Promise<void> {
+		const file = this.#sessionFile;
+		if (!file || this.#exclusiveStop) return;
+		const next = await this.#readSessionFileBack(file);
+		if (next !== undefined && next !== file && next === this.#sessionFile) await this.#rewriteAtomically();
 	}
 
 	/**
@@ -5137,17 +5152,20 @@ export class SessionManager {
 			});
 	}
 
-	#titleSlotLine(mask = this.storeMask()): string {
-		return serializeTitleSlot(
-			maskTitleUpdate(
-				{
-					title: this.#sessionName,
-					source: this.#titleSource,
-					updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
-				},
-				mask,
-			),
+	/** The title as it is now, masked for the store. */
+	#storedTitle(mask = this.storeMask()): SessionTitleUpdate {
+		return maskTitleUpdate(
+			{
+				title: this.#sessionName,
+				source: this.#titleSource,
+				updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+			},
+			mask,
 		);
+	}
+
+	#titleSlotLine(mask = this.storeMask()): string {
+		return serializeTitleSlot(this.#storedTitle(mask));
 	}
 
 	/** Serialize the whole file lazily, retaining only one JSONL record at a time. */
@@ -5983,7 +6001,7 @@ export class SessionManager {
 	 * rewritten in place when it can be and otherwise carried by the next full
 	 * rewrite.
 	 */
-	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+	async #persistTitleChangeEntry(entry: TitleChangeEntry): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#appendToSessionFile(entry);
 		if (!this.#shouldHaveSessionFile()) return;
@@ -5994,7 +6012,7 @@ export class SessionManager {
 		}
 		// An append-only batch writes no slot, so it stores the title once its own record is stored.
 		if (this.#atomicEntryBatch?.appendOnly) {
-			this.#atomicEntryBatch.title = update;
+			this.#atomicEntryBatch.titleHeld = true;
 			return;
 		}
 		// A batch's or a move's own full rewrite publishes the slot, and while an
@@ -6003,21 +6021,24 @@ export class SessionManager {
 			this.#rewriteRequired = true;
 			return;
 		}
-		await this.#storeTitle(update);
+		await this.#storeTitle();
 	}
 
-	/** Store `update` in the title slot, or with the whole file where the file has no slot. */
-	async #storeTitle(update: SessionTitleUpdate): Promise<void> {
+	/** Store the title in its slot, or with the whole file where the file has no slot. */
+	async #storeTitle(): Promise<void> {
 		if (!this.#hasTitleSlot) {
 			this.#rewriteRequired = true;
 			await this.#rewriteAtomically();
 			return;
 		}
-		await this.#writeTitleSlot(update);
+		await this.#writeTitleSlot();
 	}
 
-	/** Write `update` into the title slot in place on the disk queue; when that fails, rewrite the whole file. */
-	async #writeTitleSlot(update: SessionTitleUpdate): Promise<void> {
+	/**
+	 * Write the title into its slot in place on the disk queue; when that fails, rewrite the whole file. The title is
+	 * the one of the moment it is written: two that were set meanwhile can reach this out of order.
+	 */
+	async #writeTitleSlot(): Promise<void> {
 		const epoch = this.#diskEpoch;
 		const slotFailed = await this.#scheduleDiskWork(
 			async () => {
@@ -6029,7 +6050,7 @@ export class SessionManager {
 					return false;
 				}
 				try {
-					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
+					await this.#storage.updateSessionTitle(sessionFile, this.#storedTitle());
 					return false;
 				} catch {
 					this.#rewriteRequired = true;
@@ -7278,6 +7299,8 @@ export class SessionManager {
 		let readAgain = false;
 		const reread = options?.reread;
 		let staysLive = false;
+		/** A write during the read moved the live session from the journal being read to a sibling, which it stays in. */
+		let movedOff = false;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
 		let reprobedWorkspace: { cwd: string; sessionDir: string } | undefined;
@@ -7379,8 +7402,13 @@ export class SessionManager {
 				this.#refuseSwitchWhileHeld();
 				// The same journal read again: what this session recorded since the read began is in the file, not in what
 				// was read. Adopting that would drop the turn here and count the file's size wrong for the next write.
+				movedOff =
+					priorSessionFile !== undefined &&
+					this.#sessionFile !== priorSessionFile &&
+					sameJournal(this.#storage, priorSessionFile, resolvedSessionFile);
 				if (
 					!staysLive &&
+					!movedOff &&
 					this.#sessionFile &&
 					(this.#entries !== heldEntries ||
 						heldEntries.length !== heldCount ||
@@ -7408,8 +7436,9 @@ export class SessionManager {
 		} finally {
 			if (switching) this.#activeSwitch = undefined;
 		}
-		if (staysLive || readAgain) loaded.coldStore?.close();
-		if (staysLive) return;
+		if (staysLive || movedOff || readAgain) loaded.coldStore?.close();
+		if (movedOff) return;
+		if (staysLive) return this.#leaveReplacedJournal();
 		if (readAgain) {
 			return this.#setSessionFile(requestedFile, {
 				...options,
@@ -8230,11 +8259,7 @@ export class SessionManager {
 					this.#rewriteRequired = true;
 					await this.#rewriteAtomically().catch(() => undefined);
 				} else if (drop.titleHeld) {
-					await this.#writeTitleSlot({
-						title: this.#sessionName,
-						source: this.#titleSource,
-						updatedAt: this.#titleUpdatedAt,
-					}).catch(() => undefined);
+					await this.#writeTitleSlot().catch(() => undefined);
 				}
 			}
 			throw failure;
@@ -9174,9 +9199,9 @@ export class SessionManager {
 			}
 			this.#atomicEntryBatch = undefined;
 			this.#notifyDurableEntries(batch.deferredNotifications);
-			if (batch.title && file === this.#sessionFile) {
+			if (batch.titleHeld && file === this.#sessionFile) {
 				// The batch is stored: a title the store refuses is reported, and the next full rewrite carries it.
-				await this.#storeTitle(batch.title).catch(titleError => this.#noteDiskFailure(titleError));
+				await this.#storeTitle().catch(titleError => this.#noteDiskFailure(titleError));
 			}
 			return result;
 		} catch (error) {
@@ -10968,7 +10993,7 @@ export class SessionManager {
 		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		await this.#persistTitleChangeEntry(entry);
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.

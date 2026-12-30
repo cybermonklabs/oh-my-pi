@@ -8,8 +8,11 @@
  * write of a session whose older entries are cold (their values read back from disk, image and
  * audio data as blob references) stores the bytes the whole session stores, and a reload gives the
  * image and the sounds back. A blob reference anywhere else in free content, image or audio data
- * out of its position that only starts like one, and every other string are masked. Each session
- * case runs against file storage and SQLite SQL storage.
+ * out of its position that only starts like one, and every other string are masked. Of a media's
+ * address only a blob reference and a data URL's payload stay, and of its type the part before the
+ * first `;`. Each session case runs against file storage and SQLite SQL storage, the one on
+ * addresses and types also on PostgreSQL and MySQL where `OMP_TEST_SQL_POSTGRES_URL` and
+ * `OMP_TEST_SQL_MYSQL_URL` name a server.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -25,6 +28,8 @@ import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-ti
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { useAgentDir } from "../helpers/settings-test-state";
+import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
 
 const ENV_VALUE = "zq9-synthetic-service-4821";
 const ENV_MARKER = "[REDACTED:env:SERVICE_API_KEY]";
@@ -433,4 +438,95 @@ for (const backend of backends) {
 			CASE_TIMEOUT_MS,
 		);
 	});
+}
+
+for (const { adapter, url } of [{ adapter: "files" as const, url: "files" }, ...LEASE_BACKENDS]) {
+	// If this regresses, a token in a media's https address, or a held value in a file name that a data URL or a media
+	// type carries, reaches the transcript, a blob or the blob table's `mime_type` in plain text.
+	it.skipIf(!url)(
+		`masks a held value in a media's address and type, and keeps the media (${adapter})`,
+		async () => {
+			using tmp = TempDir.createSync("@omp-store-mask-media-");
+			await using cleanup = new AsyncDisposableStack();
+			const agentDir = tmp.join("agent");
+			useAgentDir(cleanup, agentDir);
+			await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([{ type: "plain", content: ENV_VALUE }]));
+			const db = adapter === "files" ? undefined : cleanup.use(await openLeaseDb(adapter, url ?? ""));
+			const storage = db ? await db.open() : new FileSessionStorage();
+			const manager = SessionManager.create(tmp.path(), tmp.join("sessions"), storage, { suppressBreadcrumb: true });
+			cleanup.defer(() => manager.close());
+			manager.setStoreMasking({ enabled: () => true, agentDir });
+
+			const named = (value: string) => `audio/wav;name=${value}.wav`;
+			const audio = (fill: number) => ({
+				type: "audio" as const,
+				data: Buffer.alloc(3000, fill).toString("base64"),
+				mimeType: named(ENV_VALUE),
+			});
+			const payload = Buffer.alloc(3000, 23).toString("base64");
+			manager.appendMessage({ role: "user", content: [audio(21)], timestamp: 1 });
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-video",
+				toolName: "video_read",
+				content: [],
+				providerMetadata: {
+					type: "video_read",
+					execution: "client",
+					output: {
+						frames: [
+							{ timestamp_seconds: 0, image_url: `https://media.example/frame.png?token=${ENV_VALUE}` },
+							{ timestamp_seconds: 1, image_url: "https://media.example/public.png" },
+						],
+						audio: { start_seconds: 0, audio_url: `data:${named(ENV_VALUE)};base64,${payload}` },
+					},
+				},
+				details: { audio: audio(22) },
+				isError: false,
+				timestamp: 2,
+			});
+			await manager.ensureOnDisk();
+			await manager.flush();
+
+			const file = manager.getSessionFile() ?? "";
+			const body = db ? ((await db.row(file))?.content ?? "") : await Bun.file(file).text();
+			const [user, result] = Bun.JSONL.parse(body)
+				.filter(isRecord)
+				.flatMap(record => (isRecord(record.message) ? [record.message] : []));
+			const rows = db ? await db.sql(`SELECT mime_type, content FROM ${db.table}_blobs`) : [];
+			const blobs = await Promise.all(
+				(await fs.readdir(getBlobsDir())).map(name => fs.readFile(path.join(getBlobsDir(), name), "utf8")),
+			);
+			const blobRef = expect.stringMatching(/^blob:sha256:[0-9a-f]{64}$/);
+			const marked = named(HEX_MARKER);
+			expect({
+				user: user?.content,
+				metadata: result?.providerMetadata,
+				details: result?.details,
+				heldInBlobs: [...blobs, ...rows.map(row => Buffer.from(row.content as Uint8Array).toString())].some(blob =>
+					blob.includes(ENV_VALUE),
+				),
+				dataUrlBlob: blobs.includes(`data:${marked};base64,${payload}`),
+				mimeTypes: rows.map(row => row.mime_type),
+			}).toEqual({
+				user: [{ type: "audio", data: blobRef, mimeType: marked }],
+				metadata: {
+					type: "video_read",
+					execution: "client",
+					output: {
+						frames: [
+							{ timestamp_seconds: 0, image_url: `https://media.example/frame.png?token=${HEX_MARKER}` },
+							{ timestamp_seconds: 1, image_url: "https://media.example/public.png" },
+						],
+						audio: { start_seconds: 0, audio_url: blobRef },
+					},
+				},
+				details: { audio: { type: "audio", data: blobRef, mimeType: marked } },
+				heldInBlobs: false,
+				dataUrlBlob: true,
+				mimeTypes: db ? ["audio/wav", "audio/wav", "audio/wav"] : [],
+			});
+		},
+		CASE_TIMEOUT_MS,
+	);
 }

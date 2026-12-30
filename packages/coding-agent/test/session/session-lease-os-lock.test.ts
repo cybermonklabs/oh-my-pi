@@ -1,14 +1,18 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
+	isSessionStoreWriteRefusal,
 	SessionLockError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { assistantMessage, sonnet } from "../helpers/agent-session-9";
 import { holdAsAnOlderLinuxBuild } from "../helpers/older-build-lock";
+import { useTempAgentDir } from "../helpers/session-dirs-3";
 
 const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
@@ -367,36 +371,343 @@ describe("session lock on the operating system", () => {
 			vi.unstubAllEnvs();
 		}
 	});
+});
 
-	it("keeps another process's append out of a rewrite between its look at the size and its rename", async () => {
-		using tempDir = TempDir.createSync("omp-publish-lock-");
-		const file = tempDir.join("journal.jsonl");
-		fs.writeFileSync(file, "stored\n");
-		const script = tempDir.join("append.ts");
-		fs.writeFileSync(
-			script,
-			`import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
+describe("`omp --continue` and a session's lock", () => {
+	useTempAgentDir("omp-continue-lock-");
+	beforeEach(() => {
+		// The terminal's record of its last session is this test's own.
+		vi.stubEnv("TMUX_PANE", "%continue-lock");
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	/** Two stored sessions of one directory, the second one last written. */
+	function storedSessions(tempDir: TempDir): { dir: string; older: string; newest: string; newestId: string } {
+		const dir = tempDir.join("sessions");
+		fs.mkdirSync(dir);
+		const [older, newest] = [1, 2].map(day => {
+			const id = uniqueId(`continue-${day}`);
+			const timestamp = `2026-01-0${day}T00:00:00.000Z`;
+			const file = path.join(dir, `2026-01-0${day}T00-00-00-000Z_${id}.jsonl`);
+			const message = { role: "user", content: `day ${day}`, timestamp: Date.parse(timestamp) };
+			const entries = [
+				{ type: "session", version: 3, id, timestamp, cwd: tempDir.path() },
+				{ type: "message", id: `m${day}`, parentId: null, timestamp, message },
+			];
+			fs.writeFileSync(file, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
+			fs.utimesSync(file, new Date(timestamp), new Date(timestamp));
+			return { id, file };
+		});
+		return { dir, older: older!.file, newest: newest!.file, newestId: newest!.id };
+	}
+
+	it("opens the newest session when nobody can say who holds it, and saves its next turn there", async () => {
+		using tempDir = TempDir.createSync("omp-continue-lock-");
+		const { dir, newest, newestId } = storedSessions(tempDir);
+		// A directory others can enter holds no trusted lock, so the look at the lock throws.
+		const shared = tempDir.join("owners");
+		fs.mkdirSync(shared);
+		fs.chmodSync(shared, 0o755);
+		vi.stubEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
+		expect(isSessionLeaseHeld(newestId)).toBeNull();
+		const manager = await SessionManager.continueRecent(tempDir.path(), dir, new FileSessionStorage());
+		expect(manager.getSessionFile()).toBe(newest);
+		manager.appendMessage({ role: "user", content: "the next turn", timestamp: 1 });
+		await manager.close();
+		expect(manager.getSessionFile()).toBe(newest);
+		expect(fs.readFileSync(newest, "utf8")).toContain("the next turn");
+	});
+
+	it("passes over the newest session while another process holds it", async () => {
+		using tempDir = TempDir.createSync("omp-continue-lock-");
+		const { dir, older, newestId } = storedSessions(tempDir);
+		const owner = await spawnOwner(tempDir, newestId);
+		try {
+			const manager = await SessionManager.continueRecent(tempDir.path(), dir, new FileSessionStorage());
+			expect(manager.getSessionFile()).toBe(older);
+			await manager.close();
+		} finally {
+			owner.stdin.end();
+			await owner.exited;
+		}
+	}, 60_000);
+});
+
+/** What one append to `file` answered: `appended`, or the name of the error that refused it. */
+type Append = (file: string) => string;
+
+const FOREIGN_LINE = "from another writer\n";
+
+/** An {@link Append} by a second writer in this process. */
+const appendHere: Append = file => {
+	try {
+		const writer = new FileSessionStorage().openWriter(file, { managed: true });
+		writer.appendSync!(FOREIGN_LINE);
+		void writer.close();
+		return "appended";
+	} catch (error) {
+		return (error as Error).name;
+	}
+};
+
+/** An {@link Append} by another process, which gets `env` over this one's. */
+function appendElsewhere(tempDir: TempDir, env: Record<string, string> = {}): Append {
+	const script = tempDir.join("append.ts");
+	fs.writeFileSync(
+		script,
+		`import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
 try {
 	const writer = new FileSessionStorage().openWriter(process.argv[2], { managed: true });
-	writer.appendSync("from another process\\n");
+	writer.appendSync(${JSON.stringify(FOREIGN_LINE)});
 	await writer.close();
 	console.log("appended");
 } catch (error) {
 	console.log(error.name);
 }`,
-		);
-		const append = () =>
-			Bun.spawnSync([process.execPath, script, file], { env: process.env }).stdout.toString().trim();
+	);
+	return file => {
+		const child = Bun.spawnSync([process.execPath, script, file], { env: { ...process.env, ...env } });
+		return child.stdout.toString().trim() || child.stderr.toString();
+	};
+}
+
+/** A stored journal, alone in its directory. */
+function storedJournal(tempDir: TempDir): { dir: string; file: string } {
+	const dir = tempDir.join("sessions");
+	fs.mkdirSync(dir);
+	const file = path.join(dir, "journal.jsonl");
+	fs.writeFileSync(file, "stored\n");
+	return { dir, file };
+}
+
+/** The next output of `child`, which it writes when it is where the test needs it. */
+async function reached(child: Awaited<ReturnType<typeof spawnScript>>, output: string): Promise<void> {
+	const reader = child.stdout.getReader();
+	const { value } = await reader.read();
+	reader.releaseLock();
+	expect(new TextDecoder().decode(value)).toBe(output);
+}
+
+describe("the lock of each write of a journal", () => {
+	/** Rewrites `file` while `append` tries `spelling` between the rewrite's look at the size and its rename. */
+	async function expectRefusedDuringRewrite(file: string, append: Append, spelling = file): Promise<void> {
 		const storage = new FileSessionStorage();
 		const rename = storage.renameSync.bind(storage);
 		const during: string[] = [];
 		storage.renameSync = (from, to) => {
-			during.push(append());
+			during.push(append(spelling));
 			rename(from, to);
 		};
-		await storage.writeTextAtomic(file, "rewritten\n", { expectedSize: 7 });
+		await storage.writeTextAtomic(file, "rewritten\n", { expectedSize: fs.statSync(file).size });
 		expect(during).toEqual([SessionLockError.name]);
-		expect(append()).toBe("appended");
-		expect(fs.readFileSync(file, "utf8")).toBe("rewritten\nfrom another process\n");
+		expect(append(spelling)).toBe("appended");
+		expect(fs.readFileSync(file, "utf8")).toBe(`rewritten\n${FOREIGN_LINE}`);
+		expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+	}
+
+	it("keeps another process's append out of a rewrite between its look at the size and its rename", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		await expectRefusedDuringRewrite(storedJournal(tempDir).file, appendElsewhere(tempDir));
+	}, 60_000);
+
+	it("is one lock for a journal reached through a linked directory", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const { dir, file } = storedJournal(tempDir);
+		const link = tempDir.join("link");
+		fs.symlinkSync(dir, link);
+		await expectRefusedDuringRewrite(file, appendElsewhere(tempDir), path.join(link, "journal.jsonl"));
+	}, 60_000);
+
+	it("holds where the session owners directory can hold no lock", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const shared = tempDir.join("owners");
+		fs.mkdirSync(shared);
+		fs.chmodSync(shared, 0o755);
+		vi.stubEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
+		try {
+			await expectRefusedDuringRewrite(storedJournal(tempDir).file, appendElsewhere(tempDir));
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}, 60_000);
+
+	it.each([
+		["session owners directory", (other: string) => ({ PI_TEST_SESSION_OWNERS_DIR: other })],
+		[
+			"home and state directory",
+			// Outside a test run the owners directory follows these two.
+			(other: string) => ({
+				PI_TEST_RUNTIME: "",
+				PI_TEST_SESSION_OWNERS_DIR: "",
+				HOME: other,
+				XDG_STATE_HOME: other,
+			}),
+		],
+	])(
+		"is one lock for a process with another %s",
+		async (_name, env) => {
+			using tempDir = TempDir.createSync("omp-publish-lock-");
+			const other = tempDir.join("other");
+			fs.mkdirSync(other, { mode: 0o700 });
+			await expectRefusedDuringRewrite(storedJournal(tempDir).file, appendElsewhere(tempDir, env(other)));
+		},
+		60_000,
+	);
+
+	it("keeps out a second writer in the same process", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		await expectRefusedDuringRewrite(storedJournal(tempDir).file, appendHere);
+	});
+
+	it("lends the lock of a whole step to the writes in it, and not to a second writer inside one of them", () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const { file } = storedJournal(tempDir);
+		const storage = new FileSessionStorage();
+		const rename = storage.renameSync.bind(storage);
+		const during: string[] = [];
+		storage.renameSync = (from, to) => {
+			during.push(appendHere(file));
+			rename(from, to);
+		};
+		storage.withSessionFileLockSync(file, () => {
+			storage.writeTextSync(file, "rewritten\n");
+			expect(appendHere(file)).toBe("appended");
+		});
+		expect(during).toEqual([SessionLockError.name]);
+		expect(fs.readFileSync(file, "utf8")).toBe(`rewritten\n${FOREIGN_LINE}`);
+	});
+
+	it.skipIf(process.platform === "win32")("writes nothing when the lock cannot be taken", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const { dir, file } = storedJournal(tempDir);
+		const storage = new FileSessionStorage();
+		const writer = storage.openWriter(file, { managed: true });
+		// A directory in the lock file's place takes no lock, as no file does on a file system without locks.
+		const lockFile = path.join(dir, ".journal.jsonl.lock.os");
+		fs.rmSync(lockFile, { force: true });
+		fs.mkdirSync(lockFile);
+		expect(() => writer.appendSync!("lost\n")).toThrow(SessionLockError);
+		await expect(storage.writeTextAtomic(file, "lost\n")).rejects.toBeInstanceOf(SessionLockError);
+		expect(() => storage.openWriter(file, { flags: "w" })).toThrow(SessionLockError);
+		await expect(writer.close()).rejects.toBeInstanceOf(SessionLockError);
+		expect(fs.readFileSync(file, "utf8")).toBe("stored\n");
+	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"names a directory that denies the lock file as the store's refusal, not as another writer",
+		() => {
+			using tempDir = TempDir.createSync("omp-publish-lock-");
+			const { dir, file } = storedJournal(tempDir);
+			fs.chmodSync(dir, 0o500);
+			try {
+				let refusal: unknown;
+				try {
+					new FileSessionStorage().openWriter(file);
+				} catch (error) {
+					refusal = error;
+				}
+				expect(refusal).toMatchObject({ code: "EACCES" });
+				expect(isSessionStoreWriteRefusal(refusal)).toBe(true);
+			} finally {
+				fs.chmodSync(dir, 0o700);
+			}
+		},
+	);
+
+	it("keeps a refused turn in the session, which stores it once the other writer is done", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const manager = SessionManager.create(tempDir.path(), tempDir.join("sessions"), new FileSessionStorage());
+		manager.appendMessage(assistantMessage(sonnet(), [{ type: "text", text: "before" }]));
+		const file = manager.getSessionFile()!;
+		const refusals: string[] = [];
+		manager.onPersistenceError(error => refusals.push(error.name));
+		const holder = await spawnScript(
+			tempDir,
+			"holder",
+			file,
+			`import * as fs from "node:fs";
+new FileSessionStorage().withSessionFileLockSync(process.argv[2], () => {
+	fs.writeSync(1, "held");
+	fs.readSync(0, Buffer.alloc(1));
+});`,
+			{ ...process.env, PI_TEST_SESSION_OWNERS_DIR: tempDir.join("owners") },
+		);
+		try {
+			await reached(holder, "held");
+			manager.appendMessage({ role: "user", content: "refused", timestamp: 1 });
+			expect(refusals).toEqual([SessionLockError.name]);
+			expect(fs.readFileSync(file, "utf8")).not.toContain("refused");
+		} finally {
+			holder.stdin.end();
+			await holder.exited;
+		}
+		manager.appendMessage({ role: "user", content: "next", timestamp: 2 });
+		await manager.close();
+		expect(manager.getSessionFile()).toBe(file);
+		const stored = fs.readFileSync(file, "utf8").split("\n");
+		const turns = stored.flatMap(line => ["before", "refused", "next"].filter(text => line.includes(`"${text}"`)));
+		expect(turns).toEqual(["before", "refused", "next"]);
+	}, 60_000);
+
+	it("loses no confirmed write of two processes that append, rewrite and close at once", async () => {
+		using tempDir = TempDir.createSync("omp-publish-lock-");
+		const { file } = storedJournal(tempDir);
+		const names = ["one", "two"];
+		const spawnWriter = (name: string) =>
+			spawnScript(
+				tempDir,
+				name,
+				file,
+				`import * as fs from "node:fs";
+const file = process.argv[2];
+const storage = new FileSessionStorage();
+const confirmed = [];
+const attempt = async (line, write) => {
+	try {
+		await write(line);
+		confirmed.push(line);
+	} catch (error) {
+		if (error.name !== "SessionLockError" && error.name !== "SessionWriteConflictError") throw error;
+	}
+};
+fs.writeSync(1, "ready");
+fs.readSync(0, Buffer.alloc(1));
+for (let i = 0; i < 80; i++) {
+	await attempt("${name} append " + i, async line => {
+		const writer = storage.openWriter(file, { managed: true });
+		try {
+			writer.appendSync(line + "\\n");
+		} finally {
+			await writer.close().catch(() => {});
+		}
+	});
+	await attempt("${name} rewrite " + i, async line => {
+		const text = fs.readFileSync(file, "utf8");
+		await storage.writeTextAtomic(file, text + line + "\\n", { expectedSize: Buffer.byteLength(text) });
+	});
+}
+fs.writeFileSync(process.argv[3] + ".confirmed", JSON.stringify(confirmed));`,
+				{ ...process.env, PI_TEST_SESSION_OWNERS_DIR: tempDir.join(`owners-${name}`) },
+			);
+		const writers = await Promise.all(names.map(spawnWriter));
+		try {
+			await Promise.all(writers.map(writer => reached(writer, "ready")));
+			for (const writer of writers) writer.stdin.end();
+			for (const writer of writers) {
+				const errors = await new Response(writer.stderr).text();
+				expect(await writer.exited, errors).toBe(0);
+			}
+			const stored = fs.readFileSync(file, "utf8").split("\n");
+			for (const name of names) {
+				const confirmed: string[] = JSON.parse(fs.readFileSync(tempDir.join(`${name}.jsonl.confirmed`), "utf8"));
+				expect(confirmed.length).toBeGreaterThan(0);
+				expect(confirmed.filter(line => !stored.includes(line))).toEqual([]);
+			}
+		} finally {
+			for (const writer of writers) writer.kill("SIGKILL");
+			await Promise.all(writers.map(writer => writer.exited));
+		}
 	}, 60_000);
 });

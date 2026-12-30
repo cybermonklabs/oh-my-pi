@@ -236,7 +236,7 @@ import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from 
 type RunAcpMode = (
 	createSession: AcpSessionFactory,
 	initialSession?: AgentSession,
-	options?: { sessionDir?: string },
+	options?: { persistSessions?: boolean; sessionDir?: string },
 ) => Promise<never>;
 
 type SessionPicker = (
@@ -2560,7 +2560,10 @@ export async function runRootCommand(
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
-			await runAcpMode(createAcpSession, undefined, { sessionDir: parsedArgs.sessionDir });
+			await runAcpMode(createAcpSession, undefined, {
+				persistSessions: !parsedArgs.noSession,
+				sessionDir: parsedArgs.sessionDir,
+			});
 			return;
 		}
 
