@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { withoutDeliveredRecalls } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import * as memoryBackendResolve from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	answer,
@@ -113,8 +115,10 @@ describe("memory recall in a conversation whose prompt is bound", () => {
 		expect(withoutCacheControl(first.system)).not.toContain("alpha-7");
 		expect(withoutCacheControl(second.system)).toBe(withoutCacheControl(first.system));
 		expect(continuesCachedPrompt(first, second)).toBe(true);
-		// The recall rides the second turn's new messages, then stays in the replayed history, once.
-		expect(withoutCacheControl(second.messages.slice(first.messages.length))).toContain("alpha-7");
+		// The recall rides the second turn's new messages, after its prompt, then stays in the replayed history, once.
+		const added = withoutCacheControl(second.messages.slice(first.messages.length));
+		expect(added.indexOf("second")).toBeGreaterThanOrEqual(0);
+		expect(added.indexOf("alpha-7")).toBeGreaterThan(added.indexOf("second"));
 		expect(continuesCachedPrompt(second, third)).toBe(true);
 		expect(copiesIn(third.messages, "alpha-7")).toBe(1);
 	}, 30_000);
@@ -147,6 +151,41 @@ describe("memory recall in a conversation whose prompt is bound", () => {
 		expect(copiesIn(third.messages, "alpha-7")).toBe(1);
 	}, 30_000);
 
+	it("keeps a recall a turn delivers as a hidden message out of a prompt rebuilt before the turn is sent", async () => {
+		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
+		const { requests } = await runProcess(tempDir, recallingBackend(1), [
+			"first",
+			async session => {
+				// The fold lands after the turn's preparation committed the recall, before the turn is sent.
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(() =>
+					session.forceHeadFold(),
+				);
+			},
+			"second",
+		]);
+		const [first, second] = requests;
+		if (!first || !second) throw new Error("Expected two requests");
+
+		expect(copiesIn(second.system, "alpha-7")).toBe(0);
+		expect(copiesIn(second.messages, "alpha-7")).toBe(1);
+	}, 30_000);
+
+	it("does not promote a recall the resumed conversation carries as a hidden message at a fold", async () => {
+		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
+		const live = await runProcess(tempDir, recallingBackend(1), ["first", "second"]);
+		const resumed = await runProcess(
+			tempDir,
+			recallingBackend(0),
+			[session => session.forceHeadFold(), "third"],
+			live.sessionFile,
+		);
+		const firstAfter = resumed.requests[0];
+		if (!firstAfter) throw new Error("Expected a request after the resume");
+
+		expect(copiesIn(firstAfter.system, "alpha-7")).toBe(0);
+		expect(copiesIn(firstAfter.messages, "alpha-7")).toBe(1);
+	}, 30_000);
+
 	it("keeps a recall the resumed transcript carries after its content out of the system prompt", async () => {
 		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
 		const live = await runProcess(tempDir, recallingBackend(1), ["first", "second"]);
@@ -170,4 +209,27 @@ describe("memory recall in a conversation whose prompt is bound", () => {
 		expect(withoutCacheControl(first.messages)).not.toContain("alpha-7");
 		expect(continuesCachedPrompt(first, second)).toBe(true);
 	}, 30_000);
+
+	it("does not send a first-turn recall the system prompt carries again as a hidden message", async () => {
+		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
+		const { requests } = await runProcess(tempDir, recallingBackend(0, true), ["first", "second"]);
+		const [first, second] = requests;
+		if (!first || !second) throw new Error("Expected two requests");
+
+		expect(copiesIn(second.system, "alpha-7")).toBe(1);
+		expect(copiesIn(second.messages, "alpha-7")).toBe(0);
+		expect(continuesCachedPrompt(first, second)).toBe(true);
+	}, 30_000);
+});
+
+describe("memory instructions without a carried recall", () => {
+	it("leaves out a recall only where the backend appends it", () => {
+		expect(withoutDeliveredRecalls(`Memory instructions.\n\n${MEMORIES}`, [MEMORIES])).toBe("Memory instructions.");
+		expect(withoutDeliveredRecalls(MEMORIES, [MEMORIES])).toBeUndefined();
+		const embedded = `  Keep this\n\n${MEMORIES} and this  `;
+		expect(withoutDeliveredRecalls(embedded, [MEMORIES])).toBe(embedded);
+		expect(withoutDeliveredRecalls(`Memory instructions.\n\n${MEMORIES}`, [])).toBe(
+			`Memory instructions.\n\n${MEMORIES}`,
+		);
+	});
 });

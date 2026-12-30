@@ -221,6 +221,8 @@ export interface SettingsGatedToolDelta {
  * Renders the base prompt for an active tool set. `toolCommands` is the tool command state
  * to render: the live state, or the committed head's roster when a fold
  * re-renders it. `hiddenSkillNames` is the visibility selected for this render.
+ * `carriedRecalls` are memory recalls the conversation carries as hidden messages, which the
+ * render leaves out of the memory instructions.
  * Supplied by `sdk.ts`; called on every head render.
  */
 export type SystemPromptRebuilder = (
@@ -228,6 +230,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
+	carriedRecalls?: readonly string[],
 ) => Promise<BuildSystemPromptResult>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
@@ -780,6 +783,11 @@ export class SessionTools {
 	 * (a removed tool enabled again before a fold) is told too. Empty once a fold declares the roster.
 	 */
 	#rosterAdvertised: ToolRosterNoticeDetails = NO_ROSTER_DIFFERENCE;
+	/**
+	 * A recall a committed turn preparation will deliver as a hidden message, until the message reaches the
+	 * conversation or the turn stops being current: a fold in between must leave it out of the prompt too.
+	 */
+	#stagedRecall: { readonly recall: string; readonly isCurrent: () => boolean } | undefined;
 	/**
 	 * The unsent head a request captured ({@link noteHeadInFlight}) and has not sent yet: replacing it
 	 * would change bytes that request is about to send, so it counts as sent until the request goes
@@ -2262,7 +2270,13 @@ export class SessionTools {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
+			rebuildSystemPrompt(
+				activeToolNames,
+				this.#toolRegistry,
+				this.#toolCommands,
+				candidate.hiddenSkillNames,
+				this.#carriedRecalls(),
+			),
 		);
 		return { built, candidate, signature, activeToolNames };
 	}
@@ -3916,17 +3930,24 @@ export class SessionTools {
 			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
 			if (!isCurrent() || !memory) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory.context;
+			const carried = injected !== undefined && this.#historyRecalls().includes(injected);
 			// Promotion appends to the head, so it only lands where a fold is free (a transcript's
-			// first turn). Elsewhere a recall the conversation has not seen goes after the turn's newest
-			// content as a hidden message, so the cached prompt keeps its bytes.
-			if (!injected || !this.#headFoldAllowed(false)) {
+			// first turn) and the conversation does not carry the recall already. Elsewhere a recall
+			// the conversation has not seen goes after the turn's newest content as a hidden message,
+			// so the cached prompt keeps its bytes.
+			if (!injected || carried || !this.#headFoldAllowed(false)) {
+				const hidden =
+					injected && !carried && !this.#baseSystemPrompt.some(block => block.includes(injected))
+						? memoryRecallMessage(injected)
+						: undefined;
 				let headAtCommit: CommittedHead | undefined;
 				return {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
-					memoryRecall: injected && !this.#recallDelivered(injected) ? memoryRecallMessage(injected) : undefined,
+					memoryRecall: hidden,
 					commit: () => {
 						if (!isCurrent() || !memory.commit()) return false;
+						if (injected && hidden) this.#stagedRecall = { recall: injected, isCurrent };
 						headAtCommit = this.#currentHead();
 						return true;
 					},
@@ -3975,18 +3996,26 @@ export class SessionTools {
 		}
 	}
 
+	/** The recalls the conversation's context carries as hidden recall messages (a turn or an earlier process sent them). */
+	#historyRecalls(): string[] {
+		const recalls: string[] = [];
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "custom" || message.customType !== MEMORY_RECALL_MESSAGE_TYPE) continue;
+			if (typeof message.content === "string" && message.content) recalls.push(message.content);
+		}
+		return recalls;
+	}
+
 	/**
-	 * Whether the conversation already carries `recall`: in the committed head's system prompt, or as a hidden recall
-	 * message in its context (a turn or an earlier process delivered it there).
+	 * The recalls a rendered prompt leaves out of the memory instructions: those the context carries as hidden
+	 * messages, and the one a current turn has committed to deliver but not yet added to the context.
 	 */
-	#recallDelivered(recall: string): boolean {
-		if (this.#baseSystemPrompt.some(block => block.includes(recall))) return true;
-		return this.#host.agent.state.messages.some(
-			message =>
-				message.role === "custom" &&
-				message.customType === MEMORY_RECALL_MESSAGE_TYPE &&
-				message.content === recall,
-		);
+	#carriedRecalls(): string[] {
+		const recalls = this.#historyRecalls();
+		const staged = this.#stagedRecall;
+		if (staged && (recalls.includes(staged.recall) || !staged.isCurrent())) this.#stagedRecall = undefined;
+		else if (staged) recalls.push(staged.recall);
+		return recalls;
 	}
 
 	/**

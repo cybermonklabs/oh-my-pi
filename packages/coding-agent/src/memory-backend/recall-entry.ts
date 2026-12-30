@@ -9,7 +9,6 @@
  * the block holds, so a resume can report what changed since as a new message
  * rather than rewriting the block.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
@@ -197,23 +196,21 @@ export function withdrawRecall(sessionManager: Pick<SessionManager, "appendCusto
 }
 
 /**
- * A memory backend's `instructions` without the recalls `messages` already carry as hidden recall messages
- * ({@link MEMORY_RECALL_MESSAGE_TYPE}), so a rebuilt system prompt does not repeat them. Only a recall the
- * instructions hold verbatim is left out; a backend that renders its recall differently keeps it.
+ * A memory backend's `instructions` without a recall the conversation already carries as a hidden recall message
+ * ({@link MEMORY_RECALL_MESSAGE_TYPE}), so a rebuilt system prompt does not repeat it. Backends append their recall
+ * as the last paragraph of their instructions; only a recall found there verbatim (or as the whole text) is left
+ * out, and every other byte is kept. A backend that renders its recall differently keeps it.
  */
 export function withoutDeliveredRecalls(
 	instructions: string | undefined,
-	messages: readonly AgentMessage[],
+	recalls: readonly string[],
 ): string | undefined {
 	if (!instructions) return instructions;
-	let rest = instructions;
-	for (const message of messages) {
-		if (message.role !== "custom" || message.customType !== MEMORY_RECALL_MESSAGE_TYPE) continue;
-		const recall = message.content;
-		if (typeof recall !== "string" || !recall) continue;
-		const index = rest.lastIndexOf(recall);
-		if (index >= 0) rest = `${rest.slice(0, index).trimEnd()}${rest.slice(index + recall.length)}`;
+	for (const recall of recalls) {
+		if (!recall) continue;
+		if (instructions === recall) return undefined;
+		const paragraph = `\n\n${recall}`;
+		if (instructions.endsWith(paragraph)) return instructions.slice(0, -paragraph.length);
 	}
-	if (rest === instructions) return instructions;
-	return rest.trim() || undefined;
+	return instructions;
 }
