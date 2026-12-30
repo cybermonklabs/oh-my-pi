@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { $, Glob } from "bun";
 
@@ -74,12 +76,38 @@ export interface RunChangelogFixerOptions {
 	since?: string;
 	write?: boolean;
 	recover?: boolean;
+	/**
+	 * Read each changelog as committed at HEAD, never the file on disk, as `--check` (the gate) does
+	 * first. Such a run never writes. The default reads the files on disk, which write mode rewrites.
+	 */
+	committed?: boolean;
 	/** Size ceiling override in bytes; defaults to {@link MAX_CHANGELOG_BYTES}. */
 	maxBytes?: number;
 }
 
+/** A changelog whose late notes a run could not read, and why. */
+export interface UnreadChangelog {
+	path: string;
+	reason: string;
+}
+
 export interface RunChangelogFixerResult {
-	since: string;
+	/** The late-note baseline ({@link resolveSince}); undefined when there is none. */
+	since: string | undefined;
+	/** Why the baseline is the one it is, or why there is none. */
+	baselineReason: string;
+	/** Each changelog the run read. */
+	paths: string[];
+	/**
+	 * Each changelog whose late notes the run could not read, in the order of {@link paths}. None
+	 * under `recover`, which reads no late notes.
+	 */
+	unreadChangelogs: UnreadChangelog[];
+	/**
+	 * Under `committed`: each changelog whose file on disk differs from what HEAD holds, is gone from
+	 * disk, or is on disk only.
+	 */
+	differOnDisk: string[];
 	changedFiles: ChangedChangelogSummary[];
 }
 
@@ -791,15 +819,31 @@ function changelogDiffHeader(oldPath: string, newPath: string): string {
  * hunks are then not certain. Within its part, everything before the first hunk is skipped unread,
  * so the `---`/`+++` lines decide nothing. Whether such an item is promoted depends on the section
  * it sits under in the new file ({@link fixChangelogContent}), not on what else its hunk adds.
+ * When `fileText` (the changelog as the run reads it) is given, each added or context line of the
+ * part must be that line of `fileText`, or the diff is refused with an error that names the
+ * changelog: a diff of other bytes than the formatter edits (a clean filter, a setting) would move
+ * the wrong note by its line number.
  */
-export function collectPromotableAddedItemLines(diffText: string, oldPath: string, newPath: string): Set<number> {
+export function collectPromotableAddedItemLines(
+	diffText: string,
+	oldPath: string,
+	newPath: string,
+	fileText?: string,
+): Set<number> {
 	const candidates: AddedItemCandidate[] = [];
 	const ownHeader = changelogDiffHeader(oldPath, newPath);
 	const removals: RemovedItemOccurrence[] = [];
+	const fileLines = fileText?.replace(/\r\n/g, "\n").split("\n");
 	let ownParts = 0;
 	let inOwnFile = false;
 	let newLine = 0;
 	let hunk = -1;
+	const expectFileLine = (text: string) => {
+		if (fileLines === undefined || fileLines[newLine - 1] === text) return;
+		throw new Error(
+			`Line ${newLine} of the diff of the changelog at ${newPath} reads \`${text}\`, but that line of the file reads \`${fileLines[newLine - 1] ?? "nothing (the file is shorter)"}\`, so the diff is not of the text the formatter edits.`,
+		);
+	};
 	for (const rawLine of diffText.replace(/\r\n/g, "\n").split("\n")) {
 		// A hunk line starts with its marker (`+`, `-`, ` `, `\`), so this is always a file header.
 		if (rawLine.startsWith("diff --git ")) {
@@ -827,6 +871,7 @@ export function collectPromotableAddedItemLines(diffText: string, oldPath: strin
 		const marker = rawLine[0];
 		const text = rawLine.slice(1);
 		if (marker === "+") {
+			expectFileLine(text);
 			if (isListItemLine(text)) {
 				candidates.push({ lineNumber: newLine, text, hunk, pairedWithRemoval: false });
 			}
@@ -842,6 +887,7 @@ export function collectPromotableAddedItemLines(diffText: string, oldPath: strin
 		}
 
 		if (marker === " ") {
+			expectFileLine(text);
 			newLine++;
 		}
 	}
@@ -891,11 +937,77 @@ export function collectPromotableAddedItemLines(diffText: string, oldPath: strin
 	return lines;
 }
 
-async function git(args: readonly string[], cwd: string): Promise<string> {
-	const result = await $`git -c core.fsmonitor=false -c core.untrackedCache=false -c fetch.pruneTags=false ${args}`
+/**
+ * The `GIT_*` variables a git call keeps: those that say which repository, objects and working tree
+ * to read (a hook, a linked worktree, a quarantined push). {@link gitEnvironment} drops every other.
+ */
+const GIT_REPOSITORY_VARIABLES = new Set([
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_QUARANTINE_PATH",
+	"GIT_CEILING_DIRECTORIES",
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+]);
+
+/**
+ * The environment of every git call: this process's without any `GIT_*` variable but
+ * {@link GIT_REPOSITORY_VARIABLES}, plus `extra`. So no variable changes what git prints:
+ * `GIT_DIFF_OPTS` (whose `--unified` wins over the command line's), `GIT_EXTERNAL_DIFF`,
+ * `GIT_CONFIG_*` and `GIT_CONFIG_PARAMETERS` (config as `-c` gives it), the pathspec switches
+ * (`GIT_LITERAL_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`),
+ * `GIT_ATTR_SOURCE`, `GIT_SHALLOW_FILE`, `GIT_REPLACE_REF_BASE`, `GIT_INDEX_FILE`, or one git adds
+ * later.
+ */
+function gitEnvironment(extra: Readonly<Record<string, string>> = {}): Record<string, string> {
+	const environment: Record<string, string> = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (value === undefined) continue;
+		if (name.toUpperCase().startsWith("GIT_") && !GIT_REPOSITORY_VARIABLES.has(name)) continue;
+		environment[name] = value;
+	}
+	return { ...environment, ...extra };
+}
+
+const GIT_GLOBAL_OPTIONS = [
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"core.untrackedCache=false",
+	"-c",
+	"fetch.pruneTags=false",
+];
+
+async function git(
+	args: readonly string[],
+	cwd: string,
+	extraEnvironment: Readonly<Record<string, string>> = {},
+): Promise<string> {
+	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${args}`.cwd(cwd).env(gitEnvironment(extraEnvironment)).quiet();
+	return result.text();
+}
+
+/** {@link git} with `input` on its standard input. */
+async function gitWithInput(
+	args: readonly string[],
+	cwd: string,
+	input: string,
+	extraEnvironment: Readonly<Record<string, string>> = {},
+): Promise<string> {
+	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${args} < ${Buffer.from(input, "utf8")}`
 		.cwd(cwd)
+		.env(gitEnvironment(extraEnvironment))
 		.quiet();
 	return result.text();
+}
+
+/** The first line git printed on stderr for a failed call, else the error's message. */
+function gitErrorLine(error: unknown): string {
+	const stderr = (error as { stderr?: Buffer }).stderr?.toString().trim();
+	const said = stderr || (error instanceof Error ? error.message : String(error));
+	return said.split("\n")[0]?.trim() ?? "";
 }
 
 export async function resolveRepoRoot(repoRoot: string | undefined): Promise<string> {
@@ -903,36 +1015,78 @@ export async function resolveRepoRoot(repoRoot: string | undefined): Promise<str
 	return (await git(["rev-parse", "--show-toplevel"], process.cwd())).trim();
 }
 
-async function latestTag(repoRoot: string): Promise<string> {
-	return ((await gitMaybe(["describe", "--tags", "--abbrev=0", "--match", "v*"], repoRoot)) ?? "").trim();
-}
-
 async function changelogBaselineCommit(repoRoot: string): Promise<string | undefined> {
 	return (await gitMaybe(["rev-parse", "--verify", "--quiet", CHANGELOG_BASELINE_REF], repoRoot))?.trim() || undefined;
 }
 
+/** Whether commit `ancestor` is in the history of `descendant`; false when git cannot tell. */
+async function isAncestor(repoRoot: string, ancestor: string, descendant: string): Promise<boolean> {
+	return (await gitMaybe(["merge-base", "--is-ancestor", ancestor, descendant], repoRoot)) !== undefined;
+}
+
 /**
- * The diff/scan floor for both operations. Prefer the `clog` baseline (the last
- * authoritative changelog rewrite) over the latest version tag whenever the
- * baseline is newer — i.e. a `--recover` landed after the last release. Once the
- * next release tags a commit that descends from the baseline, the version tag
- * wins again, so the pin self-expires without manual cleanup.
- *
- * The baseline lives in a custom ref outside `refs/tags/`, not a tag: this repo
- * runs background `git maintenance` with `fetch.pruneTags=true`, which deletes
- * any local tag not on the remote — a lightweight `clog` tag would vanish. A
- * non-tag ref is never touched by tag pruning and stays invisible to
- * `git describe --tags`.
+ * The newest `v*` tag in HEAD's history, by {@link compareTagNames}: of the tags `for-each-ref
+ * --merged=HEAD` lists, as {@link recoveryTags} reads them, so that a tag on another line of history
+ * is never the baseline. Undefined when HEAD holds none.
  */
-async function resolveSince(repoRoot: string, since: string | undefined): Promise<string> {
-	if (since) return since;
-	const versionTag = await latestTag(repoRoot);
+async function newestMergedVersionTag(repoRoot: string): Promise<string | undefined> {
+	const listed = await gitMaybe(
+		["for-each-ref", "--merged=HEAD", "--format=%(refname:strip=2)", "refs/tags/v*"],
+		repoRoot,
+	);
+	return (listed ?? "")
+		.split("\n")
+		.map(tag => tag.trim())
+		.filter(tag => tag.length > 0)
+		.sort(compareTagNames)
+		.at(-1);
+}
+
+/** The late-note baseline of a run, and why it is that one; `since` is undefined when there is none. */
+interface ChangelogBaseline {
+	since: string | undefined;
+	reason: string;
+}
+
+/**
+ * The late-note baseline: the commit whose changelogs say which releases were out, so that a note
+ * added since under one of them is late. `--since` when given (none when it names no commit).
+ * Otherwise the `clog` ref (the last authoritative rewrite) when it is in HEAD's history and the
+ * newest `v*` tag merged into HEAD ({@link newestMergedVersionTag}) does not hold it, a `--recover`
+ * that landed after the last release; else that tag. So the pin expires when the next release tags
+ * a commit that holds it, and a ref off HEAD's history (another clone's pin, a rewritten branch) is
+ * never the baseline: its changelogs need not hold HEAD's releases, which would hide every late note.
+ * With neither there is no baseline, and each changelog's late notes go unread.
+ *
+ * The baseline lives in a custom ref outside `refs/tags/`, not a tag: this repo runs background
+ * `git maintenance` with `fetch.pruneTags=true`, which deletes any local tag not on the remote — a
+ * lightweight `clog` tag would vanish. A non-tag ref is never touched by tag pruning and is never
+ * one of the tags read here.
+ */
+async function resolveSince(repoRoot: string, since: string | undefined): Promise<ChangelogBaseline> {
+	if (since) {
+		return (await gitMaybe(["rev-parse", "--verify", "--quiet", `${since}^{commit}`], repoRoot)) === undefined
+			? { since: undefined, reason: `--since ${since} names no commit` }
+			: { since, reason: "given by --since" };
+	}
+	const tag = await newestMergedVersionTag(repoRoot);
 	const baseline = await changelogBaselineCommit(repoRoot);
-	if (!baseline) return versionTag;
-	if (!versionTag) return CHANGELOG_BASELINE_REF;
-	const versionTagIsNewer =
-		(await gitMaybe(["merge-base", "--is-ancestor", baseline, versionTag], repoRoot)) !== undefined;
-	return versionTagIsNewer ? versionTag : CHANGELOG_BASELINE_REF;
+	const pin = baseline && `${CHANGELOG_BASELINE_REF} ${baseline.slice(0, 12)}`;
+	if (baseline && (await isAncestor(repoRoot, baseline, "HEAD"))) {
+		if (tag && (await isAncestor(repoRoot, baseline, tag))) {
+			return { since: tag, reason: `the newest v* tag merged into HEAD, which holds ${pin}` };
+		}
+		return {
+			since: CHANGELOG_BASELINE_REF,
+			reason: tag
+				? `${pin} is in HEAD's history and not in that of ${tag}, the newest v* tag merged into HEAD`
+				: `${pin} is in HEAD's history and no v* tag is merged into HEAD`,
+		};
+	}
+	const why = baseline ? `${pin} is not in HEAD's history` : `there is no ${CHANGELOG_BASELINE_REF}`;
+	return tag
+		? { since: tag, reason: `the newest v* tag merged into HEAD; ${why}` }
+		: { since: undefined, reason: `${why} and no v* tag is merged into HEAD` };
 }
 
 /**
@@ -991,10 +1145,7 @@ async function pinChangelogBaseline(repoRoot: string): Promise<string> {
 }
 
 async function gitMaybe(args: readonly string[], cwd: string): Promise<string | undefined> {
-	const result = await $`git -c core.fsmonitor=false -c core.untrackedCache=false -c fetch.pruneTags=false ${args}`
-		.cwd(cwd)
-		.quiet()
-		.nothrow();
+	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${args}`.cwd(cwd).env(gitEnvironment()).quiet().nothrow();
 	if (result.exitCode !== 0) return undefined;
 	return result.text();
 }
@@ -1077,28 +1228,45 @@ const CHANGELOG_HUNK_FLAGS = [
 	"--no-relative",
 ];
 
+/** A changelog's path when the baseline was cut, and whether Git sees it as added since (no file there). */
+interface FormerChangelog {
+	path: string;
+	added: boolean;
+}
+
 /**
- * The changelogs Git sees as changed since `since`, each current path with the path it had there:
- * the path it was renamed from, else its own. A changelog that is not listed has no diff. Read from
- * `-z` output, whose paths Git never quotes, so a path with a space or a non-ASCII byte is the path
- * on disk.
+ * The changelogs Git sees as changed between the baseline `since` and `tree`, each current path with
+ * the path it had there: the path it was renamed from, else its own, and whether it is added (no
+ * file at the baseline). A changelog that is not listed has no diff. Read from `-z` output, whose
+ * paths Git never quotes, so a path with a space or a non-ASCII byte is the path on disk.
  */
-async function changedChangelogs(repoRoot: string, since: string): Promise<Map<string, string>> {
-	const formerPaths = new Map<string, string>();
+async function changedChangelogs(repoRoot: string, since: string, tree: string): Promise<Map<string, FormerChangelog>> {
+	const formerPaths = new Map<string, FormerChangelog>();
 	const output = await git(
-		["diff", "--name-status", "-z", ...RENAME_FLAGS, "--no-color", "--no-relative", since, "--", CHANGELOG_GLOB],
+		[
+			"diff",
+			"--name-status",
+			"-z",
+			...RENAME_FLAGS,
+			"--no-color",
+			"--no-relative",
+			since,
+			tree,
+			"--",
+			CHANGELOG_GLOB,
+		],
 		repoRoot,
 	);
 	const fields = output.split("\0");
 	for (let index = 0; index < fields.length; index++) {
 		const status = fields[index] ?? "";
 		if (status.startsWith("R")) {
-			formerPaths.set(fields[index + 2] ?? "", fields[index + 1] ?? "");
+			formerPaths.set(fields[index + 2] ?? "", { path: fields[index + 1] ?? "", added: false });
 			index += 2;
 		} else if (status.startsWith("C")) {
 			index += 2;
 		} else if (status) {
-			formerPaths.set(fields[index + 1] ?? "", fields[index + 1] ?? "");
+			formerPaths.set(fields[index + 1] ?? "", { path: fields[index + 1] ?? "", added: status.startsWith("A") });
 			index += 1;
 		}
 	}
@@ -1106,15 +1274,23 @@ async function changedChangelogs(repoRoot: string, since: string): Promise<Map<s
 }
 
 /**
- * The diff since `since` of one changelog only: the changelog at `oldPath` when `since` was cut, now
- * at `newPath` (the same path unless Git sees it as renamed). The pathspecs name those two paths
- * literally, from the top of the repository, and leave out the files below a directory at either
- * path, so no other file has a part in this diff. Its hunks are those {@link CHANGELOG_HUNK_FLAGS}
- * decide, and its prefixes and path quoting are set on the command line, whatever `diff.noprefix`,
- * `diff.mnemonicPrefix`, `diff.srcPrefix`, `diff.dstPrefix` or `core.quotePath` say, so the
- * changelog's part opens with the line {@link changelogDiffHeader} builds for it.
+ * The diff between the baseline `since` and `tree` of one changelog only: the changelog at `oldPath`
+ * when `since` was cut, at `newPath` in `tree` (the same path unless Git sees it as renamed). Two
+ * trees, never the working tree, so no clean filter or line-ending conversion applies. The
+ * pathspecs name those two paths literally, from the top of the repository, and leave out the files
+ * below a directory at either path, so no other file has a part in this diff. Its hunks are those
+ * {@link CHANGELOG_HUNK_FLAGS} decide, and its prefixes and path quoting are set on the command line,
+ * whatever `diff.noprefix`, `diff.mnemonicPrefix`, `diff.srcPrefix`, `diff.dstPrefix` or
+ * `core.quotePath` say, so the changelog's part opens with the line {@link changelogDiffHeader}
+ * builds for it.
  */
-async function changelogOwnDiff(repoRoot: string, since: string, oldPath: string, newPath: string): Promise<string> {
+async function changelogOwnDiff(
+	repoRoot: string,
+	since: string,
+	tree: string,
+	oldPath: string,
+	newPath: string,
+): Promise<string> {
 	const pathspecs = [...new Set([oldPath, newPath])].flatMap(changelogPath => [
 		`:(top,literal)${changelogPath}`,
 		`:(top,literal,exclude)${changelogPath}/`,
@@ -1129,6 +1305,7 @@ async function changelogOwnDiff(repoRoot: string, since: string, oldPath: string
 			"--src-prefix=a/",
 			"--dst-prefix=b/",
 			since,
+			tree,
 			"--",
 			...pathspecs,
 		],
@@ -1151,19 +1328,133 @@ async function baselineReleaseIdentities(repoRoot: string, since: string, baseli
 	return identities;
 }
 
+/**
+ * Where a run reads the changelogs ({@link committedChangelogs}, {@link changelogsOnDisk}): their
+ * paths, the text of each, and the tree the late-note diff compares with the baseline. That diff is
+ * between two trees, never against the working tree, so no clean or smudge filter and no line-ending
+ * conversion changes what it reads.
+ */
+interface ChangelogSource {
+	paths: string[];
+	read(changelogPath: string): Promise<string>;
+	tree(): Promise<string>;
+}
+
+/** A changelog path as {@link CHANGELOG_GLOB} matches it. */
+const CHANGELOG_PATH = /^packages\/[^/]+\/CHANGELOG\.md$/;
+
+/** The changelogs `rev`'s tree holds ({@link CHANGELOG_PATH}), each path with its file mode. */
+async function committedChangelogModes(repoRoot: string, rev: string): Promise<Map<string, string>> {
+	const modes = new Map<string, string>();
+	for (const entry of (await git(["ls-tree", "-r", "-z", "--full-tree", rev, "packages/"], repoRoot)).split("\0")) {
+		const tab = entry.indexOf("\t");
+		const [mode, type] = entry.slice(0, Math.max(tab, 0)).split(" ");
+		const entryPath = entry.slice(tab + 1);
+		if (tab > 0 && type === "blob" && CHANGELOG_PATH.test(entryPath)) modes.set(entryPath, mode ?? "100644");
+	}
+	return modes;
+}
+
+/** The changelogs as committed at HEAD: what `--check`, the gate, reads first, whatever is on disk. */
+async function committedChangelogs(repoRoot: string): Promise<ChangelogSource> {
+	return {
+		paths: [...(await committedChangelogModes(repoRoot, "HEAD")).keys()].sort(),
+		read: changelogPath => git(["cat-file", "blob", `HEAD:${changelogPath}`], repoRoot),
+		tree: async () => "HEAD",
+	};
+}
+
+/** The changelogs on disk, which write mode rewrites, read through {@link treeOfChangelogsOnDisk}. */
+async function changelogsOnDisk(repoRoot: string): Promise<ChangelogSource> {
+	const paths = await changelogPaths(repoRoot);
+	return {
+		paths,
+		read: changelogPath => Bun.file(path.join(repoRoot, changelogPath)).text(),
+		tree: () => treeOfChangelogsOnDisk(repoRoot, paths),
+	};
+}
+
+/**
+ * HEAD's tree with each changelog in `paths` as its bytes on disk, unfiltered (`hash-object
+ * --no-filters`), and without a changelog HEAD holds that is gone from disk. Built in a temporary
+ * index; its objects are written to the repository.
+ */
+async function treeOfChangelogsOnDisk(repoRoot: string, paths: readonly string[]): Promise<string> {
+	const committed = await committedChangelogModes(repoRoot, "HEAD");
+	const blobs =
+		paths.length === 0
+			? []
+			: (
+					await gitWithInput(
+						["hash-object", "-w", "--no-filters", "--stdin-paths"],
+						repoRoot,
+						paths.map(changelogPath => `${changelogPath}\n`).join(""),
+					)
+				)
+					.split("\n")
+					.filter(blob => blob.length > 0);
+	const absent = "0".repeat((await git(["rev-parse", "HEAD"], repoRoot)).trim().length);
+	const entries = [
+		...paths.map(
+			(changelogPath, index) => `${committed.get(changelogPath) ?? "100644"} ${blobs[index]}\t${changelogPath}\n`,
+		),
+		...[...committed.keys()]
+			.filter(changelogPath => !paths.includes(changelogPath))
+			.map(gone => `0 ${absent}\t${gone}\n`),
+	];
+	const indexDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "fix-changelogs-index-"));
+	const index = { GIT_INDEX_FILE: path.join(indexDirectory, "index") };
+	try {
+		await git(["read-tree", "HEAD"], repoRoot, index);
+		await gitWithInput(["update-index", "--index-info"], repoRoot, entries.join(""), index);
+		return (await git(["write-tree"], repoRoot, index)).trim();
+	} finally {
+		await fs.rm(indexDirectory, { recursive: true, force: true });
+	}
+}
+
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
-	const since = await resolveSince(repoRoot, options.since);
-	const paths = await changelogPaths(repoRoot);
-	const formerPaths = options.recover ? new Map<string, string>() : await changedChangelogs(repoRoot, since);
+	const baseline = await resolveSince(repoRoot, options.since);
+	const since = baseline.since;
+	const source = options.committed ? await committedChangelogs(repoRoot) : await changelogsOnDisk(repoRoot);
+	const paths = source.paths;
+	// The late notes of each changelog are read against the baseline, or the changelog is unread: no
+	// baseline, no file at the baseline, or a diff git could not give.
+	const unread = new Map<string, string>();
+	let formerPaths = new Map<string, FormerChangelog>();
+	let tree: string | undefined;
+	if (!options.recover) {
+		if (since === undefined) {
+			for (const changelogPath of paths) unread.set(changelogPath, baseline.reason);
+		} else {
+			try {
+				tree = await source.tree();
+				formerPaths = await changedChangelogs(repoRoot, since, tree);
+			} catch (error) {
+				tree = undefined;
+				for (const changelogPath of paths) {
+					unread.set(changelogPath, `git could not diff the changelogs against ${since}: ${gitErrorLine(error)}`);
+				}
+			}
+			for (const changelogPath of paths) {
+				if (formerPaths.get(changelogPath)?.added) unread.set(changelogPath, `it has no file at ${since}`);
+			}
+		}
+	}
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
 	const changedFiles: ChangedChangelogSummary[] = [];
+	const differOnDisk: string[] = [];
 
 	for (const changelogPath of paths) {
 		const absolutePath = path.join(repoRoot, changelogPath);
-		const rawContent = await Bun.file(absolutePath).text();
+		const rawContent = await source.read(changelogPath);
+		if (options.committed) {
+			const onDisk = Bun.file(absolutePath);
+			if (!(await onDisk.exists()) || (await onDisk.text()) !== rawContent) differOnDisk.push(changelogPath);
+		}
 		const { body: currentContent, archiveLink: existingArchiveLink } = splitArchiveFooter(rawContent);
 		const historicalRecovery = historicalRecoveryByPath.get(changelogPath);
 		const recoveredContent =
@@ -1174,22 +1465,29 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 						historicalRecovery.sectionsByTitle,
 						existingArchiveLink !== undefined,
 					);
-		const formerPath = formerPaths.get(changelogPath);
-		const promotable =
-			formerPath === undefined
-				? new Set<number>()
-				: collectPromotableAddedItemLines(
-						await changelogOwnDiff(repoRoot, since, formerPath, changelogPath),
-						formerPath,
-						changelogPath,
-					);
+		const former = formerPaths.get(changelogPath);
+		let promotable = new Set<number>();
+		let baselineReleases: Set<string> | undefined;
+		if (since !== undefined && tree !== undefined && former !== undefined && !former.added) {
+			try {
+				promotable = collectPromotableAddedItemLines(
+					await changelogOwnDiff(repoRoot, since, tree, former.path, changelogPath),
+					former.path,
+					changelogPath,
+					rawContent,
+				);
+				if (promotable.size > 0) baselineReleases = await baselineReleaseIdentities(repoRoot, since, former.path);
+			} catch (error) {
+				promotable = new Set<number>();
+				baselineReleases = undefined;
+				unread.set(changelogPath, `its diff against ${since} could not be read: ${gitErrorLine(error)}`);
+			}
+		}
 		const result = fixChangelogContent(
 			recoveredContent,
 			promotable,
 			historicalRecovery?.itemKeys ?? new Set<string>(),
-			promotable.size > 0
-				? await baselineReleaseIdentities(repoRoot, since, formerPath ?? changelogPath)
-				: undefined,
+			baselineReleases,
 		);
 
 		let body = result.content;
@@ -1230,12 +1528,27 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			collapsedReleases,
 		});
 
-		if (options.write !== false) {
+		if (options.write !== false && !options.committed) {
 			await Bun.write(absolutePath, finalContent);
 		}
 	}
+	if (options.committed) {
+		for (const changelogPath of await changelogPaths(repoRoot)) {
+			if (!paths.includes(changelogPath)) differOnDisk.push(changelogPath);
+		}
+	}
 
-	return { since, changedFiles };
+	return {
+		since,
+		baselineReason: baseline.reason,
+		paths,
+		unreadChangelogs: paths.flatMap(changelogPath => {
+			const reason = unread.get(changelogPath);
+			return reason === undefined ? [] : [{ path: changelogPath, reason }];
+		}),
+		differOnDisk,
+		changedFiles,
+	};
 }
 
 async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
@@ -1303,9 +1616,15 @@ function usage(): string {
 		"and replaced with a footer linking the last commit that still contains them. Repeated",
 		"collapses chain — each footer's commit carries the previous footer.",
 		"",
-		`The baseline defaults to the '${CHANGELOG_BASELINE_NAME}' ref (the last authoritative rewrite)`,
-		"when it is newer than the latest version tag, otherwise the latest version tag — so a",
-		"--recover is not undone by a later plain run.",
+		`The late-note baseline is the '${CHANGELOG_BASELINE_NAME}' ref (the last authoritative rewrite) when it is in`,
+		"HEAD's history and the newest v* tag merged into HEAD does not hold it, otherwise that tag —",
+		`so a --recover is not undone by a later plain run. A '${CHANGELOG_BASELINE_NAME}' ref off HEAD's history is never`,
+		"the baseline. A changelog whose late notes were not read (no baseline, no file at the",
+		"baseline, a diff git could not give, or a diff whose lines are not the file's) is named on an",
+		"UNKNOWN line, never as clean, and the run exits 2 (--check exits 1 first if any would change).",
+		"",
+		"Every diff is between two trees, never against the working tree, so no clean or smudge",
+		"filter changes it, and no GIT_* variable but those that locate the repository reaches git.",
 		"",
 		"With --recover, the fixer scans every tagged changelog snapshot in HEAD's history from the",
 		"baseline forward and treats every historically released bullet as authoritative, so stale",
@@ -1318,7 +1637,8 @@ function usage(): string {
 		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
-		"  --check            Exit 1 if any changelog would change.",
+		"  --check            Read the changelogs committed at HEAD (the files on disk instead when one",
+		"                     differs from HEAD) and write nothing; exit 1 if any would change.",
 		"  --since <tag>      Compare changelog additions against this tag/commit instead of the baseline.",
 		"  --recover          Rebuild against historically released bullets from the baseline forward.",
 		`  --pin              Move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD, then exit.`,
@@ -1326,14 +1646,24 @@ function usage(): string {
 	].join("\n");
 }
 
-function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"]): void {
+function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"], readAtHead: boolean): void {
 	const suffix = mode === "write" ? "" : ` (${mode}, not written)`;
+	const since = result.since ?? "no late-note baseline";
+	for (const unread of result.unreadChangelogs) {
+		console.log(`UNKNOWN: ${unread.path}: late notes not read: ${unread.reason}.`);
+	}
+	if (result.paths.length === 0) {
+		console.log(`UNKNOWN: no changelog matches ${CHANGELOG_GLOB}${readAtHead ? " at HEAD" : ""}.`);
+	}
 	if (result.changedFiles.length === 0) {
-		console.log(`Changelogs already clean since ${result.since}.`);
+		// Clean only when every changelog was read: an unread one is no clean one.
+		if (result.unreadChangelogs.length === 0 && result.paths.length > 0) {
+			console.log(`Changelogs already clean since ${since}.`);
+		}
 		return;
 	}
 
-	console.log(`Fixed ${result.changedFiles.length} changelog(s) since ${result.since}${suffix}:`);
+	console.log(`Fixed ${result.changedFiles.length} changelog(s) since ${since}${suffix}:`);
 	for (const file of result.changedFiles) {
 		const parts = [
 			`${file.promotedItems} promoted item(s)`,
@@ -1372,22 +1702,38 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		const result = await runChangelogFixer({
+		const runOptions: RunChangelogFixerOptions = {
 			repoRoot: cliOptions.repoRoot,
 			since: cliOptions.since,
 			write: cliOptions.mode === "write",
 			recover: cliOptions.recover,
-		});
-		printSummary(result, cliOptions.mode);
+		};
+		// --check reads the changelogs as HEAD holds them (a fresh checkout, as in CI, holds the same
+		// bytes). When a changelog on disk differs from HEAD (an edit not committed yet), the check
+		// reads the changelogs on disk instead, as write mode would edit them: through a tree of their
+		// bytes, never through git's view of the working tree, which a clean filter can change.
+		let result = await runChangelogFixer({ ...runOptions, committed: cliOptions.mode === "check" });
+		const differOnDisk = result.differOnDisk;
+		if (differOnDisk.length > 0) result = await runChangelogFixer({ ...runOptions, write: false });
+		if (!cliOptions.recover) {
+			console.log(`Late-note baseline: ${result.since ?? "none"} (${result.baselineReason}).`);
+		}
+		if (differOnDisk.length > 0) {
+			console.warn(
+				`Note: ${differOnDisk.join(", ")} differ on disk from HEAD, so --check read the changelogs on disk, ` +
+					"as write mode would edit them.",
+			);
+		}
+		printSummary(result, cliOptions.mode, cliOptions.mode === "check" && differOnDisk.length === 0);
 		if (cliOptions.recover && cliOptions.mode === "write" && result.changedFiles.length > 0) {
 			console.log(
 				`\nAuthoritative rewrite written. Commit the changelog changes, then run ` +
 					`'bun scripts/fix-changelogs.ts --pin' to move the '${CHANGELOG_BASELINE_NAME}' baseline ref.`,
 			);
 		}
-		if (cliOptions.mode === "check" && result.changedFiles.length > 0) {
-			process.exit(1);
-		}
+		if (cliOptions.mode === "check" && result.changedFiles.length > 0) process.exit(1);
+		// A changelog whose late notes were not read is never a clean end, in any mode.
+		if (result.unreadChangelogs.length > 0 || result.paths.length === 0) process.exit(2);
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
 		process.exit(1);

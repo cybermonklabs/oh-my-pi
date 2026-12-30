@@ -412,9 +412,10 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		console.log("Skipping CHANGELOGs for canary release.\n");
 	} else {
 		console.log("Updating CHANGELOGs...");
-		// Omit `since` so the fixer resolves its own baseline: the `clog` tag (last
-		// authoritative rewrite) when newer than `latestTag`, else `latestTag`. This
-		// keeps a release run from re-promoting bullets a prior `--recover` restored.
+		// Omit `since` so the fixer resolves its own baseline: the `clog` ref (last
+		// authoritative rewrite) when it is in HEAD's history and newer than the
+		// newest merged v* tag, else that tag. This keeps a release run from
+		// re-promoting bullets a prior `--recover` restored.
 		const fixResult = await runChangelogFixer({});
 		for (const fixed of fixResult.changedFiles) {
 			console.log(
@@ -422,6 +423,9 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 					`${fixed.mergedDuplicateHeadings} duplicate heading(s) merged, ` +
 					`${fixed.removedEmptyHeadings} empty heading(s) removed`,
 			);
+		}
+		for (const unread of fixResult.unreadChangelogs) {
+			console.warn(`  UNKNOWN: ${unread.path}: late notes not read: ${unread.reason}.`);
 		}
 		await updateChangelogsForRelease(version);
 		console.log();

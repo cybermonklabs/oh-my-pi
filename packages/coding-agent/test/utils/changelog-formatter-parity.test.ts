@@ -10,6 +10,11 @@
  * held its new path at the tag, and not a file whose `diff --git` line reads the same as the
  * changelog's. No git setting of the repository or the user changes which lines of the diff are
  * the changelog's or which hunk holds them.
+ * The gate (`--check`) reads its late notes against refs/clog only when HEAD's history holds it,
+ * else against the newest v* tag merged into HEAD, and reads UNKNOWN naming each changelog it could
+ * not read that way, never clean. It reads the changelogs as committed, or where a file on disk
+ * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; and
+ * no GIT_* variable but those that locate the repository reaches its git calls.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -19,7 +24,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
-import { fixChangelogContent, runChangelogFixer } from "../../../../scripts/fix-changelogs";
+import {
+	collectPromotableAddedItemLines,
+	fixChangelogContent,
+	runChangelogFixer,
+} from "../../../../scripts/fix-changelogs";
 import { parseChangelog, RECENT_CHANGELOG_ENTRY_LIMIT } from "../../src/utils/changelog";
 
 const changelogPath = "packages/coding-agent/CHANGELOG.md";
@@ -808,5 +817,321 @@ describe("the release formatter and /changelog read the same releases", () => {
 			expect(written.split("## Upgrade notes")[0]).toContain(note);
 			expect(written.split("## Upgrade notes")[1]?.split("## [1.4.0]")[0]).toContain(later);
 		});
+	});
+});
+
+const formatterPath = path.join(import.meta.dir, "../../../../scripts/fix-changelogs.ts");
+
+/** This process's environment without any `GIT_*` variable, plus `extra`. */
+function environmentWith(extra: Readonly<Record<string, string>> = {}): Record<string, string> {
+	const environment: Record<string, string> = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (value !== undefined && !name.toUpperCase().startsWith("GIT_")) environment[name] = value;
+	}
+	return { ...environment, ...extra };
+}
+
+/** The formatter's command line, as the gate runs it, in `repoRoot` with `extra` in its environment. */
+async function runFormatter(repoRoot: string, args: readonly string[], extra: Readonly<Record<string, string>> = {}) {
+	const child = Bun.spawn([process.execPath, formatterPath, ...args], {
+		cwd: repoRoot,
+		env: environmentWith(extra),
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	return { exitCode, stdout, stderr };
+}
+
+/** Git in `repoRoot` with `extra` in its environment and no user or system config; never throws. */
+async function gitWith(repoRoot: string, extra: Readonly<Record<string, string>>, ...args: string[]) {
+	return $`git ${args}`
+		.cwd(repoRoot)
+		.env(environmentWith({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...extra }))
+		.quiet()
+		.nothrow();
+}
+
+/** Commits on a branch off HEAD a changelog that holds `content`, points refs/clog at it, and returns to main. */
+async function pinOffHistory(file: string, git: Git, content: string) {
+	await git("checkout", "--quiet", "-b", "side");
+	await Bun.write(file, content);
+	await git("commit", "-am", "a rewrite on another line of history");
+	await git("update-ref", "refs/clog", "HEAD");
+	await git("checkout", "--quiet", "main");
+}
+
+/** {@link withLateNote} with a release 9.9.9 above 1.4.0: what refs/clog holds on another line of history. */
+const withSideRelease = withLateNote.replace(
+	"## [1.4.0]",
+	"## [9.9.9] - 2026-02-01\n\n### Fixed\n\n- Side fix.\n\n## [1.4.0]",
+);
+
+describe("the gate's late-note baseline and what it reads", () => {
+	test("a refs/clog off HEAD's history is no baseline: the newest tag merged into HEAD is, and a late note reads red", async () => {
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			await pinOffHistory(file, git, withSideRelease);
+			await Bun.write(file, withLateNote);
+			await git("commit", "-am", "a late note");
+			expect((await gitWith(repoRoot, {}, "merge-base", "--is-ancestor", "refs/clog", "HEAD")).exitCode).toBe(1);
+
+			const checked = await runFormatter(repoRoot, ["--check"]);
+
+			expect(checked.exitCode).toBe(1);
+			expect(checked.stdout).toMatch(
+				/^Late-note baseline: v1\.5\.0 \(the newest v\* tag merged into HEAD; refs\/clog [0-9a-f]{12} is not in HEAD's history\)\.$/m,
+			);
+			expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+			expect((await runChangelogFixer({ repoRoot, write: false })).since).toBe("v1.5.0");
+		});
+	}, 60_000);
+
+	test("a refs/clog in HEAD's history and newer than the tag is the baseline: a note before it stays, one after it moves", async () => {
+		const restored = "- Restored by a recovery.";
+		const later = "- A note added after the recovery.";
+		const recovered = shipped.replace(
+			"- Already-shipped first note.\n",
+			`- Already-shipped first note.\n${restored}\n`,
+		);
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			await Bun.write(file, recovered);
+			await git("commit", "-am", "a recovery");
+			await git("update-ref", "refs/clog", "HEAD");
+			await Bun.write(file, recovered.replace(/(- Already-shipped note 25 [^\n]*\n)/, `$1${later}\n`));
+			await git("commit", "-am", "a note added after the recovery");
+
+			const checked = await runFormatter(repoRoot, ["--check"]);
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(checked.exitCode).toBe(1);
+			expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+			expect(result.since).toBe("refs/clog");
+			expect(result.changedFiles.map(changed => [changed.path, changed.promotedItems])).toEqual([
+				[changelogPath, 1],
+			]);
+			const [unreleased, released] = (await Bun.file(file).text()).split("## [1.4.0]");
+			expect(unreleased).toContain(later);
+			expect(released).toContain(restored);
+		});
+	}, 60_000);
+
+	test("with no baseline the gate reads UNKNOWN naming each changelog, and never clean", async () => {
+		const duplicateHeading = withLateNote.replace("### Fixed\n", "### Fixed\n\n### Fixed\n");
+		const cases: [string, ((file: string, git: Git) => Promise<void>) | null, string[], RegExp, string][] = [
+			[
+				"no tag and no refs/clog",
+				async (_file, git) => {
+					await git("tag", "-d", "v1.5.0");
+				},
+				[],
+				/there is no refs\/clog and no v\* tag is merged into HEAD/,
+				withLateNote,
+			],
+			[
+				"a refs/clog off HEAD's history and no tag",
+				async (file, git) => {
+					await pinOffHistory(file, git, withSideRelease);
+					await git("tag", "-d", "v1.5.0");
+				},
+				[],
+				/refs\/clog [0-9a-f]{12} is not in HEAD's history and no v\* tag is merged into HEAD/,
+				withLateNote,
+			],
+			["--since naming no commit", null, ["--since", "v9.9.9"], /--since v9\.9\.9 names no commit/, withLateNote],
+			[
+				"no tag, and an empty heading to remove",
+				async (_file, git) => {
+					await git("tag", "-d", "v1.5.0");
+				},
+				[],
+				/there is no refs\/clog and no v\* tag is merged into HEAD/,
+				duplicateHeading,
+			],
+		];
+		for (const [, unpin, args, reason, current] of cases) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				if (unpin) await unpin(file, git);
+				await Bun.write(file, current);
+				await git("commit", "-am", "a late note");
+
+				const checked = await runFormatter(repoRoot, ["--check", ...args]);
+				const result = await runChangelogFixer({ repoRoot, since: args[1], write: false });
+
+				const unknown = checked.stdout.split("\n").filter(line => line.startsWith("UNKNOWN: "));
+				expect(unknown).toHaveLength(1);
+				expect(unknown[0]).toStartWith(`UNKNOWN: ${changelogPath}: late notes not read: `);
+				expect(unknown[0]).toMatch(reason);
+				expect(checked.stdout).not.toContain("already clean");
+				expect(checked.exitCode).toBe(current === duplicateHeading ? 1 : 2);
+				expect(result.unreadChangelogs.map(unread => unread.path)).toEqual([changelogPath]);
+				expect(result.since).toBeUndefined();
+			});
+		}
+	}, 60_000);
+
+	test("a changelog with no file at the baseline reads UNKNOWN by name, beside the changelogs read", async () => {
+		const newPackage = "packages/new-package/CHANGELOG.md";
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			await Bun.write(path.join(repoRoot, newPackage), withLateNote.replaceAll("Already-shipped", "New package's"));
+			await git("add", "-A");
+			await git("commit", "-m", "a package new since the release");
+
+			const clean = await runFormatter(repoRoot, ["--check"]);
+			await Bun.write(file, withLateNote);
+			await git("commit", "-am", "a late note");
+			const late = await runFormatter(repoRoot, ["--check"]);
+
+			for (const [checked, exitCode] of [
+				[clean, 2],
+				[late, 1],
+			] as const) {
+				expect(checked.stdout.split("\n").filter(line => line.startsWith("UNKNOWN: "))).toEqual([
+					`UNKNOWN: ${newPackage}: late notes not read: it has no file at v1.5.0.`,
+				]);
+				expect(checked.stdout).not.toContain("already clean");
+				expect(checked.exitCode).toBe(exitCode);
+			}
+			expect(late.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+		});
+	}, 60_000);
+
+	test("a clean filter changes nothing the formatter reads: the commit, or the bytes on disk where they differ from it", async () => {
+		// One filter hides the late note from git's view of the working tree, one shifts its line.
+		for (const [clean, seen] of [
+			["sed '/went out/d'", (patch: string) => !patch.includes(`+${lateNote}`)],
+			["grep -v '^$'", (patch: string) => /^@@ -\S+ \+30 @@/m.test(patch)],
+		] as const) {
+			const filter = async (repoRoot: string, git: Git) => {
+				await Bun.write(path.join(repoRoot, ".git", "info", "attributes"), "*.md filter=fixture\n");
+				await git("config", "filter.fixture.clean", clean);
+			};
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				await Bun.write(file, withLateNote);
+				await git("commit", "-am", "a late note");
+				await filter(repoRoot, git);
+				expect(seen((await git("diff", "--unified=0", "v1.5.0")).text())).toBe(true);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+
+				expect(checked.exitCode).toBe(1);
+				expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+			});
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				await filter(repoRoot, git);
+				await Bun.write(file, withLateNote);
+				expect(seen((await git("diff", "--unified=0", "v1.5.0")).text())).toBe(true);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+				const written = await runFormatter(repoRoot, []);
+
+				expect(checked.exitCode).toBe(1);
+				expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+				expect(checked.stderr).toContain(
+					`Note: ${changelogPath} differ on disk from HEAD, so --check read the changelogs on disk`,
+				);
+
+				expect(written.exitCode).toBe(0);
+				const [unreleased, released] = (await Bun.file(file).text()).split("## [1.4.0]");
+				expect(unreleased).toContain(lateNote);
+				expect(released).toContain("- Already-shipped note 25 with");
+				expect(released).not.toContain(lateNote);
+			});
+		}
+	}, 60_000);
+
+	test("no GIT_* variable changes which note the formatter promotes, in --check or write mode", async () => {
+		// A late note four lines above a typo fix: two hunks, and only the late note is promoted.
+		const lateAndTypo = shipped
+			.replace("- Already-shipped note 3 with", `${lateNote}\n- Already-shipped note 3 with`)
+			.replace("note 6 with", "note 6, typo fixed, with");
+		const families: [string, (attributes: string) => Record<string, string>, ((patch: string) => boolean) | null][] =
+			[
+				[
+					"GIT_DIFF_OPTS",
+					() => ({ GIT_DIFF_OPTS: "--unified=4" }),
+					patch => (patch.match(/^@@ /gm) ?? []).length === 1,
+				],
+				["GIT_LITERAL_PATHSPECS", () => ({ GIT_LITERAL_PATHSPECS: "1" }), patch => patch === ""],
+				["GIT_NOGLOB_PATHSPECS", () => ({ GIT_NOGLOB_PATHSPECS: "1" }), patch => patch === ""],
+				["GIT_GLOB_PATHSPECS", () => ({ GIT_GLOB_PATHSPECS: "1" }), null],
+				["GIT_ICASE_PATHSPECS", () => ({ GIT_ICASE_PATHSPECS: "1" }), null],
+				[
+					"GIT_CONFIG_COUNT",
+					attributes => ({
+						GIT_CONFIG_COUNT: "2",
+						GIT_CONFIG_KEY_0: "filter.fixture.clean",
+						GIT_CONFIG_VALUE_0: "sed '/went out/d'",
+						GIT_CONFIG_KEY_1: "core.attributesFile",
+						GIT_CONFIG_VALUE_1: attributes,
+					}),
+					patch => !patch.includes(`+${lateNote}`),
+				],
+				[
+					"GIT_CONFIG_PARAMETERS",
+					attributes => ({
+						GIT_CONFIG_PARAMETERS: `'filter.fixture.clean'='sed /went.out/d' 'core.attributesfile'='${attributes}'`,
+					}),
+					patch => !patch.includes(`+${lateNote}`),
+				],
+				["GIT_EXTERNAL_DIFF", () => ({ GIT_EXTERNAL_DIFF: "true" }), patch => patch === ""],
+			];
+		for (const [, variables, changesGit] of families) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				await Bun.write(file, lateAndTypo);
+				await git("commit", "-am", "a late note and a typo fix");
+				const attributes = path.join(repoRoot, ".git", "env-attributes");
+				await Bun.write(attributes, "packages/*/CHANGELOG.md filter=fixture\n");
+				const extra = variables(attributes);
+				// The instrument: git itself, under the variable, sees the changelog's diff otherwise.
+				const patch = (
+					await gitWith(
+						repoRoot,
+						extra,
+						"diff",
+						"--unified=0",
+						"--inter-hunk-context=0",
+						"v1.5.0",
+						"--",
+						"packages/*/CHANGELOG.md",
+					)
+				).stdout.toString();
+				if (changesGit) expect(changesGit(patch)).toBe(true);
+
+				const checked = await runFormatter(repoRoot, ["--check"], extra);
+				const written = await runFormatter(repoRoot, [], extra);
+
+				expect(checked.exitCode).toBe(1);
+				expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+				expect(written.exitCode).toBe(0);
+				const [unreleased, released] = (await Bun.file(file).text()).split("## [1.4.0]");
+				expect(unreleased).toContain(lateNote);
+				expect(released).toContain("note 6, typo fixed, with");
+			});
+		}
+	}, 60_000);
+
+	test("a diff whose lines are not the changelog's text is refused, naming the changelog", () => {
+		const diff = [
+			`diff --git a/${changelogPath} b/${changelogPath}`,
+			`--- a/${changelogPath}`,
+			`+++ b/${changelogPath}`,
+			"@@ -4,0 +5 @@",
+			`+${lateNote}`,
+			"",
+		].join("\n");
+		const withNoteOnLine5 = shipped.replace("## [Unreleased]\n\n", `## [Unreleased]\n\n${lateNote}\n`);
+		expect(withNoteOnLine5.split("\n")[4]).toBe(lateNote);
+
+		expect(collectPromotableAddedItemLines(diff, changelogPath, changelogPath, withNoteOnLine5)).toEqual(
+			new Set([5]),
+		);
+		expect(() => collectPromotableAddedItemLines(diff, changelogPath, changelogPath, shipped)).toThrow(
+			`Line 5 of the diff of the changelog at ${changelogPath} reads \`${lateNote}\`, but that line of the file reads \`## [1.4.0] - 2026-01-01\``,
+		);
 	});
 });
