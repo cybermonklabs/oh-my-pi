@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { type as arkType } from "@oh-my-pi/omptype";
 import {
 	type Agent,
 	type AgentMessage,
@@ -59,6 +60,7 @@ import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memo
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
+import heldToolRefusalPrompt from "../prompts/system/held-tool-refusal.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
 import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "text" };
@@ -125,6 +127,7 @@ import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
 	cfgSecurityEnabled,
+	cfgSessionToolGates,
 	cfgToolInterceptorEnabled,
 	cfgToolInterceptorRules,
 	cfgToolsApproval,
@@ -540,6 +543,18 @@ interface CommittedHead {
 	readonly sent: boolean;
 	readonly promptHash: string;
 	readonly toolsHash: string;
+	/**
+	 * The tool-gating settings' values ({@link toolGateValues}) when this head was folded, which a refusal of a
+	 * tool the head declares names the changes against; undefined for a head the branch persisted earlier.
+	 */
+	readonly toolGateValues: ReadonlyMap<string, string> | undefined;
+}
+
+/** Each tool-gating setting's value, as JSON, by setting id ({@link cfgSessionToolGates}). */
+function toolGateValues(settings: Settings): Map<string, string> {
+	return new Map(
+		cfgSessionToolGates.sources.map(setting => [setting.id, JSON.stringify(setting.get(settings)) ?? "unset"]),
+	);
 }
 
 /** Content hashes of a head's two halves: equal hashes, equal bytes on the wire. */
@@ -2252,6 +2267,7 @@ export class SessionTools {
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
+			toolGateValues: restored ? undefined : toolGateValues(this.#host.settings),
 		};
 		this.#heads.set(head.modelKey, head);
 		this.#headModelKey = head.modelKey;
@@ -2528,6 +2544,40 @@ export class SessionTools {
 				for (const name of details.removed) this.#announcedMounts.delete(name);
 			}
 		}
+	}
+
+	/**
+	 * A stand-in for a tool the committed head still declares after a held change took it out of the live tools:
+	 * every call to it fails with the reason. The reason names each tool-gating setting whose value moved since the
+	 * head was folded, and says the tool stays listed until the prompt is rebuilt. Undefined for every other tool.
+	 */
+	heldToolRefusalTool(name: string): AgentTool | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head?.activeToolNames.includes(name)) return undefined;
+		if (this.#host.agent.state.tools.some(tool => tool.name === name)) return undefined;
+		const folded = head.toolGateValues;
+		const changes = folded
+			? [...toolGateValues(this.#host.settings)].flatMap(([id, next]) => {
+					const previous = folded.get(id);
+					return previous === next ? [] : [`\`${id}\`: \`${previous ?? "unset"}\` → \`${next}\``];
+				})
+			: [];
+		const refusal = prompt.render(heldToolRefusalPrompt, {
+			tool: name,
+			changes: changes.length > 0 ? changes.join("; ") : undefined,
+			several: changes.length > 1,
+		});
+		return {
+			name,
+			label: name,
+			description: refusal,
+			parameters: arkType({}),
+			lenientArgValidation: true,
+			intent: "omit",
+			execute: async () => {
+				throw new Error(refusal);
+			},
+		};
 	}
 
 	/**

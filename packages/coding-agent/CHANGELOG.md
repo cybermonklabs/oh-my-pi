@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A call to a tool that a settings change disabled while the prompt is held (the model still has it in its tool list) is refused with the reason: the settings that changed, and that the tool stays listed until the prompt is rebuilt. Before, the call got `Tool <name> not found`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
