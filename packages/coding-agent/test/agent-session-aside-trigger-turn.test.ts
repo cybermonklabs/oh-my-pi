@@ -2749,7 +2749,9 @@ describe("AgentSession triggerTurn aside", () => {
 				spy.mockRestore();
 			}
 
-			expect(session.agent.state.messages.filter(message => JSON.stringify(message).includes("CARD_ONCE"))).toHaveLength(1);
+			expect(
+				session.agent.state.messages.filter(message => JSON.stringify(message).includes("CARD_ONCE")),
+			).toHaveLength(1);
 			expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("CARD_ONCE")).toHaveLength(2);
 		},
 	);
