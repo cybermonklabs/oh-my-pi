@@ -40,12 +40,19 @@ export interface FullDisk {
 	refused: number;
 }
 
+/** Takes the install of {@link installFullDisk} that is on the storage prototype now, if any, off it. */
+let removeFullDisk: (() => void) | undefined;
+
 /**
  * Make every `FileSessionStorage` (the one a test builds and the one the code under test builds) refuse,
  * while `disk.full` is set, the directories and writes under the paths `watches` accepts: directory
  * creation, synchronous and atomic rewrites, and appends. `vi.restoreAllMocks()` removes it.
+ *
+ * One install at a time: an install left on by an earlier row is taken off first, as `vi.spyOn` of a method
+ * already replaced hands back that replacement, which the new one would then call itself through.
  */
 export function installFullDisk(watches: (fpath: string) => boolean, full = true): FullDisk {
+	removeFullDisk?.();
 	const disk: FullDisk = {
 		full,
 		dirs: true,
@@ -62,6 +69,17 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 	};
 	const proto = FileSessionStorage.prototype;
 	const { ensureDirSync, writeTextSync, writeLinesSync, writeTextAtomic, writeLinesAtomic, openWriter } = proto;
+	removeFullDisk = () => {
+		Object.assign(proto, {
+			ensureDirSync,
+			writeTextSync,
+			writeLinesSync,
+			writeTextAtomic,
+			writeLinesAtomic,
+			openWriter,
+		});
+		removeFullDisk = undefined;
+	};
 	vi.spyOn(proto, "ensureDirSync").mockImplementation(function (this: FileSessionStorage, dir: string) {
 		if (disk.full && disk.dirs && watches(path.join(dir, "_"))) {
 			disk.refused++;
@@ -260,13 +278,16 @@ export function nextTurn(): Promise<void> {
 }
 
 /**
- * Yield to the event loop until `done()` holds, at most `turns` times; a counted wait, never a timed
- * one. Throws naming `what` when it never holds.
+ * Yield to the event loop, one turn at a time, until `done()` holds; throws naming `what` when it still does not
+ * hold once `ms` of wall-clock time have passed. The bound is time, not a count of turns: work that finishes off
+ * the event loop (a SQLite or server query) takes as many turns as the loop spins while it runs, which grows with
+ * the machine's load. One send of a refused session took 8263 turns, and its whole case under 400 ms. Fake timers
+ * stop this clock too: a test that fakes them waits with the `until` of `helpers/fake-clock.ts` instead.
  */
-export async function until(done: () => boolean, what: string, turns = 2000): Promise<void> {
-	for (let turn = 0; turn < turns; turn++) {
-		if (done()) return;
+export async function until(done: () => boolean, what: string, ms = 10_000): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!done()) {
+		if (Date.now() > deadline) throw new Error(`never happened within ${ms} ms: ${what}`);
 		await nextTurn();
 	}
-	if (!done()) throw new Error(`never happened within ${turns} event-loop turns: ${what}`);
 }

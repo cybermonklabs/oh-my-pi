@@ -3668,7 +3668,7 @@ describe("AgentSession retry recovery", () => {
 		try {
 			await withTimeout(held.retryContinuation.held.promise, 10_000, "The failure armed no retry");
 			// An assistant reply from outside the agent's runs, with output, arrives while the retry waits. It settles nothing;
-			// it is appended to the history, so the retry's continuation finds a reply at its tail and fails locally.
+			// it stays in the history, and the retry's own request sends the task's input again without it.
 			held.session.agent.emitExternalEvent({
 				type: "message_end",
 				message: assistantMessage({
@@ -3684,34 +3684,96 @@ describe("AgentSession retry recovery", () => {
 			held.releaseAll();
 			await settlesWithin(first);
 		}
-		const [start, end, ...rest] = held.retryEvents;
-		const kept = held.session.unresolvedRetryFailure;
+		const retryRequest = held.mock.calls[1]?.context.messages ?? [];
 		expect({
 			atExternal,
 			settled,
 			retrying: held.session.isRetrying,
 			calls: held.mock.calls.length,
-			start,
-			endsOnItsOwnOutcome:
-				end?.startsWith(
-					"end 1: Retry continuation failed locally: Cannot continue from message role: assistant",
-				) === true,
-			end,
-			rest,
-			// The task's retained outcome: the original 503, and why its retry could not run.
-			keeps503: kept?.error.errorMessage?.includes(RETRIABLE_SERVER_ERROR) === true,
-			keepsTheLocalRefusal: kept?.reason?.includes("Cannot continue from message role: assistant") === true,
+			retryRequestCarriesTask: carries(retryRequest, "First task."),
+			retryRequestCarriesExternal: carries(retryRequest, "An external reply."),
+			contextCarriesExternal: carries(held.session.agent.state.messages, "An external reply."),
+			// The retry's own outcome ends it: its run answered.
+			retryEvents: held.retryEvents,
+			last: held.session.getLastAssistantMessage()?.content,
+			kept: held.session.unresolvedRetryFailure,
 		}).toEqual({
 			atExternal: { retrying: true, retryEvents: ["start 1"] },
 			settled: true,
 			retrying: false,
-			calls: 1,
-			start: "start 1",
-			endsOnItsOwnOutcome: true,
-			end: expect.any(String),
-			rest: [],
-			keeps503: true,
-			keepsTheLocalRefusal: true,
+			calls: 2,
+			retryRequestCarriesTask: true,
+			retryRequestCarriesExternal: false,
+			contextCarriesExternal: true,
+			retryEvents: ["start 1", "end 1: success"],
+			last: [{ type: "text", text: "Recovered." }],
+			kept: undefined,
+		});
+	});
+
+	it("lets a continuation already running as the retry starts serve the retry when an external reply arrived during its backoff", async () => {
+		const held = createEndHoldingSession(
+			[{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Second answer."] }, { content: ["Recovered."] }],
+			[],
+		);
+		held.retryContinuation.hold = true;
+		const externalSeen = Promise.withResolvers<void>();
+		held.session.subscribe(event => {
+			if (event.type === "message_end" && carries([event.message], "An external reply.")) externalSeen.resolve();
+		});
+		const first = held.session.prompt("First task.");
+		let settled = false;
+		let second: Promise<void> | undefined;
+		try {
+			await withTimeout(held.retryContinuation.held.promise, 10_000, "The failure armed no retry");
+			held.session.agent.emitExternalEvent({
+				type: "message_end",
+				message: assistantMessage({
+					content: [{ type: "text", text: "An external reply." }],
+					timestamp: Date.now(),
+				}),
+			});
+			await withTimeout(externalSeen.promise, 10_000, "The external reply was not handled");
+			// A continuation of the task takes a follow-up after the external reply and holds in its model call: it is
+			// running when the retry's continuation starts.
+			const gate = holdNextModelCall(held.session);
+			second = held.continueTask("Second request.");
+			await withTimeout(gate.entered, 10_000, "The follow-up's continuation did not reach its model call");
+			held.retryContinuation.release.resolve();
+			// The retry's continuation, past its delay, finds the running continuation before that run's request goes out.
+			// A real wait: past the hold, the delay runs on the real scheduler, and the scheduler emits nothing as a
+			// continuation finds another running (it joins it or waits for it) for this test to await.
+			await Bun.sleep(50);
+			gate.open("send");
+			settled = await settlesWithin(Promise.all([first, second]).then(() => held.session.waitForIdle()));
+		} finally {
+			held.releaseAll();
+			await settlesWithin(first);
+		}
+		const requests = held.mock.calls.map(call => ({
+			task: carries(call.context.messages, "First task."),
+			external: carries(call.context.messages, "An external reply."),
+			followUp: carries(call.context.messages, "Second request."),
+		}));
+		expect({
+			settled,
+			retrying: held.session.isRetrying,
+			// One run answers both: its request carries the task's input, the external reply the follow-up came after, and
+			// the follow-up, as a reload's history holds them.
+			requests,
+			retryEvents: held.retryEvents,
+			last: held.session.getLastAssistantMessage()?.content,
+			kept: held.session.unresolvedRetryFailure,
+		}).toEqual({
+			settled: true,
+			retrying: false,
+			requests: [
+				{ task: true, external: false, followUp: false },
+				{ task: true, external: true, followUp: true },
+			],
+			retryEvents: ["start 1", "end 1: success"],
+			last: [{ type: "text", text: "Second answer." }],
+			kept: undefined,
 		});
 	});
 

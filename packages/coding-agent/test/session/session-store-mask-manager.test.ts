@@ -1441,6 +1441,7 @@ const ASSISTANT_MESSAGE: StoredRecord = messageEntry(
 		upstreamModel: "keep-upstream-model",
 		serviceTier: "keep-tier",
 		stopReason: "keep-stop-reason",
+		runId: "keep-run-id",
 		stopDetails: { type: "keep-stop-type", category: "keep-stop-category", explanation: HELD },
 		retryRecovery: {
 			kind: "auto-retry",
@@ -1489,6 +1490,7 @@ const TOOL_RESULT_MESSAGE: StoredRecord = messageEntry({
 	details: { note: "plain" },
 	isError: false,
 	attribution: "agent",
+	runId: "keep-run-id",
 	providerMetadata: {
 		type: "computer",
 		screenshot: { type: "computer_screenshot", file_id: "keep-screenshot-file", image_url: blobRef("c3") },
@@ -2140,6 +2142,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"upstreamModel",
 			"serviceTier",
 			"stopReason",
+			"runId",
 			"stopDetails.type",
 			"stopDetails.category",
 			"retryRecovery.kind",
@@ -2180,6 +2183,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"toolCallId",
 			"toolName",
 			"attribution",
+			"runId",
 			"providerMetadata.type",
 			"providerMetadata.screenshot.type",
 			"providerMetadata.screenshot.file_id",

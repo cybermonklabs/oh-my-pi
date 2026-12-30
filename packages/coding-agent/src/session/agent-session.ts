@@ -519,6 +519,7 @@ import {
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
+	clearRunId,
 	type CustomMessage,
 	type CustomMessagePayload,
 	convertMessagesForContextView,
@@ -534,7 +535,11 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	isExcludedFromContext,
+	isFromOutsideRuns,
+	isReplyOutsideRuns,
 	kPersistedSessionEntryId,
+	markOutsideRuns,
+	markRunMessage,
 	type PersistedAssistantMessage,
 	titleContextWordCount,
 	isUserAuthoredMessage,
@@ -546,6 +551,7 @@ import {
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	type PythonExecutionMessage,
 	REWIND_REPORT_MESSAGE_TYPE,
+	runIdOf,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
@@ -672,7 +678,7 @@ import {
 	type SystemPromptPreparation,
 } from "./session-tools";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
-import type { ShakeMode, ShakeResult } from "./shake-types";
+import type { KeptTurnMarkFailure, ShakeMode, ShakeResult } from "./shake-types";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
@@ -681,6 +687,7 @@ import {
 	planTurnPersistence,
 	sameMessageContent,
 	sessionMessagePersistenceKey,
+	stampedPersistenceKey,
 	turnPersistenceReducer,
 } from "./turn-persistence";
 import {
@@ -692,6 +699,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 	type UnresolvedRetryFailure,
+	withFailedRepliesOutsideRunsLeftOut,
 } from "./turn-recovery";
 import { isTurnOnRoute } from "./turn-route";
 import { YieldQueue } from "./yield-queue";
@@ -932,6 +940,21 @@ interface AgentEventPause extends AsyncDisposable {
 		destination: "current" | "outgoing",
 		outgoing?: { sessionFile: string | undefined; dropped?: boolean },
 	): Promise<void>;
+}
+/**
+ * The one keep of the agent's events that every live pause shares ({@link AgentSession} `#pauseAgentEvents`): a
+ * transition inside a manual compaction, or a compaction a transition's hook starts, joins it.
+ */
+interface AgentEventHold extends Omit<AgentEventPause, typeof Symbol.asyncDispose> {
+	/** The live pauses that share this keep: the last one to release it ends it, by {@link AgentEventPause.release}. */
+	members: number;
+	/**
+	 * An "outgoing" release while another pause still holds: write the events kept so far to the journal the session
+	 * left, as that release does, and keep holding, away from the agent, for the pauses that remain.
+	 */
+	handOff(outgoing: { sessionFile: string | undefined; dropped?: boolean } | undefined): Promise<void>;
+	/** The write of the kept events, once the keep ended. */
+	written(): Promise<void>;
 }
 interface DrainedAgentEvent {
 	readonly message: AgentMessage;
@@ -1418,6 +1441,11 @@ type ScheduledAgentContinueSettings = {
 	shouldContinue?: () => boolean;
 	/** The tool choice the continued run's first turn goes out with: a retried turn's own (see `Agent.continue`). */
 	toolChoice?: ToolChoice;
+	/**
+	 * The continued run's view of the agent's messages ({@link AgentContinueOptions.requestHistory}): an automatic
+	 * retry's leaves out the replies from outside the runs after the input it sends again.
+	 */
+	requestHistory?: AgentContinueOptions["requestHistory"];
 	/** Queue eligibility alone, without the scheduling checks this continuation changes. */
 	hasQueuedInput?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
@@ -1655,6 +1683,7 @@ interface TitleInput {
 interface PersistedMessageKeys {
 	/** The (session file, leaf id) the index describes; any other means it is stale. */
 	anchor: string;
+	/** Each entry's persistence key, with the stamp of a reply from outside the runs ({@link stampedPersistenceKey}). */
 	keys: Set<string>;
 	/**
 	 * The newest timestamp of a message entry before the cut. A key holds its
@@ -1960,8 +1989,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#unsubscribeQueueChange?: () => void;
 	/** Agent message count when {@link #disconnectFromAgent} unsubscribed; messages past it reached no persisting handler. */
 	#disconnectedMessageCount?: number;
-	/** The pause of the transition that runs, until its kept events are written; a disposal ends it. */
+	/**
+	 * The pause of the transition or manual compaction that runs, until its kept events are written; a disposal
+	 * ends it. Pauses that nest share it ({@link #eventHold}).
+	 */
 	#eventPause?: EventPauseForDispose;
+	/** The keep of the agent's events every live pause shares, until it ends ({@link #pauseAgentEvents}). */
+	#eventHold?: AgentEventHold;
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
@@ -2452,6 +2486,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#visibleCompactionRecoveryGeneration: number | undefined;
 	/** Monotonic count of `agent_start` events emitted on this session; detects attempts that end without starting a run. */
 	#runEpoch = 0;
+	/**
+	 * Each of the agent's newest runs, by the run's ordinal (`AgentEventOrder.run`): its id, made at random as the run
+	 * starts ({@link #runFor}) and recorded on every assistant turn and tool result the run writes
+	 * ({@link RunMessage}), and the calls of an earlier turn it runs again (`resumedCalls`, a tool replay): their results
+	 * record the run id of the turn that made the call (none for a turn stored before run ids), as they are its results.
+	 */
+	#runs = new Map<number, { id: string; resumedCalls?: Map<string, string | undefined> }>();
 	/**
 	 * Whether the `agent.continue()` run currently starting still needs a wake preparation if no delivered batch
 	 * prepared it before its first model call. Cleared once that first call is prepared or when the attempt ends.
@@ -5288,8 +5329,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasDrainableQueuedMessages: () => this.#hasDrainableQueuedMessages(),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
-			disconnectFromAgent: () => this.#disconnectFromAgent(),
-			reconnectToAgent: () => this.#reconnectToAgent(),
+			// A manual pass keeps its journal: what the pause kept goes back to the session, as at a rollback.
+			pauseAgentEvents: () => {
+				const pause = this.#pauseAgentEvents();
+				return { release: () => pause.release("current") };
+			},
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			whenReleasedRunStarted: () => this.#whenRunPassedStart(),
 			continueReleasedBatch: (pass, hold, staged) => {
@@ -5319,6 +5363,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : []),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			markKeptTurns: () => this.#recovery.markKeptTurns(),
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
 			persistEvalStateContext: () => {
 				// The rewritten history carries no snapshot yet, so always build one.
@@ -7357,8 +7402,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * what a kept retry failure is ordered against ({@link retryFailureOutranks}).
 	 */
 	#lastReply: { message: AssistantMessage; order: AgentEventOrder } | undefined;
-	/** Assistant replies from outside the agent's runs (an external event's): no run's answer, no evidence. */
-	readonly #externalReplies = new WeakSet<AgentMessage>();
 	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
@@ -7407,6 +7450,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		// Whose message the event ends, as the run emits it, before the queued handlers and before any snapshot of the
+		// context (an end's snapshot copies the messages): every copy records the run's id ({@link #stampMessageOwner}).
+		this.#stampMessageOwner(event);
 		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
 		if (event.type === "agent_start") {
 			this.#runCount++;
@@ -7708,10 +7754,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * so the index alone answers for it, and an older one walks them
 	 * ({@link #persistedKeyOnBranch}).
 	 *
-	 * The mid-run ordering check uses key identity alone: same-key content
+	 * The mid-run ordering check uses key identity, not content: same-key content
 	 * variants are one logical message at this boundary, because otherwise a
 	 * display-side rewrite can make the assistant look missing after its tool
-	 * results have already persisted.
+	 * results have already persisted. The index keeps each key with its outside
+	 * stamp ({@link stampedPersistenceKey}): a reply from outside the agent's runs
+	 * is not the run's reply with its key, and read as one, the run's reply is
+	 * never written.
 	 *
 	 * Coherency is anchor-based, not invalidation-based: every branch mutation
 	 * (rewind, branch switch, new session, custom-entry append, compaction)
@@ -7750,22 +7799,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const entry of fromCut) {
 			if (entry.type !== "message") continue;
 			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) keys.add(key);
+			if (key !== undefined) keys.add(stampedPersistenceKey(key, entry.message));
 		}
 		return { anchor, keys, newestBeforeCut };
 	}
 
 	/**
 	 * Whether a message entry on the current branch has `key`, the persistence
-	 * key of `message`. The index answers, unless `message` is stamped no later
-	 * than the newest entry before the cut, whose keys it leaves out: those
-	 * entries are walked then. A timestamp that is not a number compares as
-	 * not later, so its message walks them too.
+	 * key of `message`, and the outside stamp `message` has. The index answers,
+	 * unless `message` is stamped no later than the newest entry before the cut,
+	 * whose keys it leaves out: those entries are walked then. A timestamp that is
+	 * not a number compares as not later, so its message walks them too.
 	 */
 	#persistedKeyOnBranch(index: PersistedMessageKeys, key: string, message: AgentMessage): boolean {
-		if (index.keys.has(key)) return true;
+		if (index.keys.has(stampedPersistenceKey(key, message))) return true;
 		if (message.timestamp > index.newestBeforeCut) return false;
-		return this.sessionManager.readReducer(turnPersistenceReducer, { key }).present;
+		const query = { key, outsideRuns: isReplyOutsideRuns(message) };
+		return this.sessionManager.readReducer(turnPersistenceReducer, query).present;
 	}
 
 	/**
@@ -7792,7 +7842,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const key = sessionMessagePersistenceKey(message);
 		if (key === undefined) return false;
 		const index = this.#ensurePersistedMessageKeys();
-		if (!index.keys.has(key) && message.timestamp > index.newestBeforeCut) return false;
+		if (!index.keys.has(stampedPersistenceKey(key, message)) && message.timestamp > index.newestBeforeCut)
+			return false;
 		return this.sessionManager.readReducer(turnPersistenceReducer, { message }).present;
 	}
 
@@ -7825,7 +7876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const key = sessionMessagePersistenceKey(message);
 		if (wasFresh && cache && key) {
-			cache.keys.add(key);
+			cache.keys.add(stampedPersistenceKey(key, message));
 			cache.anchor = this.#persistedMessageKeysAnchor();
 		}
 		return entryId;
@@ -8057,6 +8108,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return;
 			}
+			// A reply that ended before a stop moved the generation on (an Esc as a failed continuation's message ends),
+			// and that the live context still holds: the next request sends it, so the file records it too, on the
+			// branch it ended on.
+			if (message.role === "assistant" && this.agent.state.messages.includes(message)) {
+				await this.#persistSessionMessageIfMissing(
+					message,
+					this.#promptGeneration,
+					() =>
+						this.#isOriginJournal(origin) &&
+						this.sessionManager.getBranchSelectionVersion() === origin.branch.version,
+					origin,
+				);
+				return;
+			}
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -8233,6 +8298,90 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#filterPendingNextTurnMessages(message => !dropped.has(message));
 	}
 
+	/**
+	 * The agent's run with ordinal `run` ({@link #runs}): its id is made at random the first time the session sees an
+	 * event of the run, its start, and never from anything a message holds, so no copy of a message and no other run has
+	 * it. The newest 64 runs are kept: a run's events reach the session while it runs, and while its end is handled.
+	 */
+	#runFor(run: number): { id: string; resumedCalls?: Map<string, string | undefined> } {
+		let entry = this.#runs.get(run);
+		if (entry === undefined) {
+			entry = { id: crypto.randomUUID() };
+			this.#runs.set(run, entry);
+			for (const old of this.#runs.keys()) {
+				if (this.#runs.size <= 64) break;
+				this.#runs.delete(old);
+			}
+		}
+		return entry;
+	}
+
+	/**
+	 * Records whose message `event` ends ({@link RunMessage}), before the message is persisted: an assistant turn or a
+	 * tool result one of the agent's runs ended records the run's id, or, for the result of a call of an earlier turn
+	 * the run runs again, that turn's; a reply or a tool result from outside the runs is stamped as one
+	 * ({@link markOutsideRuns}) and records no run's id, though it copies one. A run's start makes its
+	 * id, and finds the turns of the calls it runs again.
+	 *
+	 * The agent loop sends each assistant turn in its `message_end` as a copy and keeps its own object for its context,
+	 * which a run's `turn_end` and its `agent_end` (the settled messages) hand back: those objects record the same id,
+	 * by the same rule, given here as those events arrive, so a turn read from the settled messages (a failed turn a
+	 * recovery keeps) is still its run's. A message of theirs that already records an id or the outside stamp keeps it.
+	 */
+	#stampMessageOwner(event: AgentEvent): void {
+		const order = eventOrderOf(event);
+		if (event.type === "agent_start") {
+			if (order === undefined || order.external) return;
+			const run = this.#runFor(order.run);
+			if (!event.resumedToolCallIds?.length || run.resumedCalls) return;
+			run.resumedCalls = new Map();
+			const messages = this.agent.state.messages;
+			for (const callId of event.resumedToolCallIds) {
+				const turn = messages.findLast(
+					message =>
+						message.role === "assistant" &&
+						!isReplyOutsideRuns(message) &&
+						message.content.some(block => block.type === "toolCall" && block.id === callId),
+				);
+				run.resumedCalls.set(callId, runIdOf(turn));
+			}
+			return;
+		}
+		if (event.type === "turn_end" || event.type === "agent_end") {
+			if (order === undefined || order.external) return;
+			const run = this.#runFor(order.run);
+			const settled = event.type === "agent_end" ? event.messages : [event.message, ...event.toolResults];
+			for (const message of settled) {
+				if (message.role !== "assistant" && message.role !== "toolResult") continue;
+				if (runIdOf(message) !== undefined || isFromOutsideRuns(message)) continue;
+				this.#stampRunWrite(run, message);
+			}
+			return;
+		}
+		if (event.type !== "message_end") return;
+		const { message } = event;
+		if (message.role !== "assistant" && message.role !== "toolResult") return;
+		if (order === undefined || order.external) {
+			markOutsideRuns(message);
+			return;
+		}
+		this.#stampRunWrite(this.#runFor(order.run), message);
+	}
+
+	/**
+	 * Records on `message`, an assistant turn or a tool result `run` wrote, the run's id, or, for the result of a call
+	 * of an earlier turn the run runs again, that turn's ({@link #stampMessageOwner}).
+	 */
+	#stampRunWrite(run: { id: string; resumedCalls?: Map<string, string | undefined> }, message: AgentMessage): void {
+		if (message.role === "toolResult" && run.resumedCalls?.has(message.toolCallId)) {
+			const turnRunId = run.resumedCalls.get(message.toolCallId);
+			if (turnRunId === undefined) clearRunId(message);
+			else markRunMessage(message, turnRunId);
+			return;
+		}
+		markRunMessage(message, run.id);
+	}
+
 	#processAgentEvent = async (
 		event: AgentEvent,
 		endSnapshot?: { messages: AgentMessage[]; turnId: number; ttsrInterrupted?: boolean; runEnd?: boolean },
@@ -8248,6 +8397,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ordinal: this.agent.eventOrdinal,
 			external: true,
 		};
+		// Whose message the event ends, before any await and before its persistence is queued below: a run's records
+		// the run's id, a reply from outside the runs is stamped as one and records none ({@link #stampMessageOwner}).
+		this.#stampMessageOwner(event);
 		// The run's own last reply, taken as its end arrives, before any await: a newer run's reply can take the slot
 		// while this end's maintenance waits, and another run's reply is not this end's.
 		const endRun = event.type === "agent_end" ? eventOrderOf(event)?.run : undefined;
@@ -8318,9 +8470,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantReply = { message: event.message, order: replyOrder };
-			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure.
-			if (replyOrder.external) this.#externalReplies.add(event.message);
-			else this.#lastReply = { message: event.message, order: replyOrder };
+			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure. Its
+			// stamp is stored with it (persistence is queued below, after this), so every copy of it a rebuild, a
+			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}); it was given at the
+			// top of this handler. One that arrives while a transition or a manual compaction holds the events never
+			// reaches this handler: the pause stamps it ({@link #pauseAgentEvents}).
+			if (!replyOrder.external) this.#lastReply = { message: event.message, order: replyOrder };
+			// A failed reply from outside the runs that this reply came after without leaves the live request history
+			// here, onto the message before it, as a rebuild leaves it out: the next request is the same, live or after a
+			// reload.
+			const withFailedOutsideRepliesLeftOut = withFailedRepliesOutsideRunsLeftOut(
+				this.agent.state.messages,
+				event.message,
+			);
+			if (withFailedOutsideRepliesLeftOut) this.agent.replaceMessages(withFailedOutsideRepliesLeftOut);
 			// A reply with output to a request sent after the open retry's failure answers that retry: it is over now,
 			// before this reply's handling (which can end late) or a newer failure decides anything.
 			this.#recovery.noteReplyEnd(event.message, replyOrder);
@@ -9592,9 +9755,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * follow-up task's (the return from an auto handoff).
 	 * Later requests are checked by the usage admission of {@link #admitModelCall}.
 	 */
-	#continuationKeepsModel(): boolean {
+	#continuationKeepsModel(requestHistory?: AgentContinueOptions["requestHistory"]): boolean {
 		if (this.#pendingWithdrawnBatchRestore || this.#hasPendingModelReturn()) return false;
-		const messages = this.agent.state.messages;
+		// The run starts on its view of the messages ({@link AgentContinueOptions.requestHistory}).
+		const messages = requestHistory ? requestHistory(this.agent.state.messages) : this.agent.state.messages;
 		const tail = messages.at(-1);
 		const startsOnQueued = !tail || (tail.role === "assistant" && !unpairedToolCallTail(messages));
 		// Such an attempt with nothing queued starts no run, so no preparation can switch the model.
@@ -9776,7 +9940,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// but its answer neither refuses nor admits: the usage admission of `#admitModelCall` checks the first
 			// request's route after that preparation, afresh.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
-				const keepsModel = this.#continuationKeepsModel();
+				const keepsModel = this.#continuationKeepsModel(request.options.requestHistory);
 				if (keepsModel || hasQueuedInput) {
 					const preflight = await this.#runQueuedUsageAwarePreflight(
 						signal,
@@ -9829,6 +9993,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						{
 							toolChoice: request.options.toolChoice,
+							requestHistory: request.options.requestHistory,
 							followUpWake: taggedFollowUpWake
 								? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
 								: undefined,
@@ -10455,12 +10620,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { args, additionalContext, deadlineMs };
 	}
 
-	/** Find the last assistant message in agent state (including aborted ones); `runsOnly` skips external replies. */
+	/**
+	 * Find the last assistant message in agent state (including aborted ones); `runsOnly` skips replies from outside the
+	 * agent's runs, by the stamp stored with each ({@link isReplyOutsideRuns}): a context rebuilt from the session hands
+	 * a reply back as a copy, and the copy is still the reply it copies.
+	 */
 	#findLastAssistantMessage(runsOnly = false): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i];
-			if (msg.role === "assistant" && !(runsOnly && this.#externalReplies.has(msg))) {
+			if (msg.role === "assistant" && !(runsOnly && isReplyOutsideRuns(msg))) {
 				return msg as AssistantMessage;
 			}
 		}
@@ -10503,7 +10672,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Publish a run's settle: report idle, emit the public `agent_end` (held out
 	 * of the eager display pass until maintenance routing decides whether the
 	 * agent continues), then notify extensions. A deferred end can publish again
-	 * after the work it was waiting for drains without resuming it.
+	 * after the work it was waiting for drains without resuming it. Every way a
+	 * run stops publishes here, so an end with the agent's own work over first
+	 * marks the kept turns the live context still holds
+	 * ({@link TurnRecovery.markKeptTurnsAtRunEnd}).
 	 */
 	async #settleAgentEnd(
 		event: AgentEndEvent,
@@ -10513,7 +10685,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#settledAgentEnds.add(event);
 		// This run's own end supersedes any end an earlier run left open for a continuation.
 		this.#continuationAgentEnd = undefined;
-		this.#emitRunState("idle");
 		// Tagged isTerminal so subscribers can tell final settles from scheduled
 		// continuations, and `yielded` so they can tell the agent's own follow-up
 		// work (retries, reminders, compaction) from a finished turn that only
@@ -10521,10 +10692,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `yielded` alone also covers queued steer/follow-up and IRC continuations,
 		// which `#flushPendingAgentEnd` re-tags non-terminal.
 		const awaitingAsyncWork = options?.willContinue === true && options.awaitingAsyncWork === true;
+		const yielded = !options?.willContinue || awaitingAsyncWork;
+		// No continuation of the agent's own follows a yielded end: the next request sends the kept turns the live
+		// context holds, so they are marked before the session reports idle. Nothing to mark awaits nothing.
+		const keptTurnMarks = yielded ? this.#recovery.markKeptTurnsAtRunEnd() : undefined;
+		if (keptTurnMarks) {
+			try {
+				await keptTurnMarks;
+			} catch (error) {
+				logger.error("Marking the kept turns at a run's end failed", { error: String(error) });
+			}
+		}
+		this.#emitRunState("idle");
 		await this.#emitSessionEvent({
 			...event,
 			isTerminal: !options?.willContinue,
-			yielded: !options?.willContinue || awaitingAsyncWork,
+			yielded,
 			...(awaitingAsyncWork ? { awaitingAsyncWork } : {}),
 		});
 		void this.#emitAgentEndNotification([...activeMessages], options).catch(err => {
@@ -11386,22 +11569,69 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session's journal may move, where a disconnect dropped them. The pause holds until the transition publishes
 	 * ("committed") or rolls back ("rolledBack"), on every exit: disposing it ends it as a rollback, and waits for the
 	 * write of the events it kept, so the transition gives up its session only once they are journaled. What the
-	 * session owes a kept event is its journal record: the messages are journaled (see {@link AgentEventPause}); the
-	 * run bookkeeping of an event the transition's abort produced is not replayed, as it was not while disconnected.
-	 * A disposal meanwhile writes them to the journal the transition started on ({@link #eventPause}).
+	 * session owes a kept event is its journal record: the messages are journaled (see {@link AgentEventPause}), and a
+	 * reply from outside the agent's runs is stamped as one as it is kept, so the record says whose it is; the run
+	 * bookkeeping of an event the transition's abort produced is not replayed, as it was not while disconnected.
+	 * A disposal meanwhile writes them to the journal the transition started on ({@link #eventPause}). A manual
+	 * compaction takes the same pause from before its abort until its pass ends, and releases it as "current": its
+	 * journal does not move, and the kept messages are journaled after any entry it appended.
+	 *
+	 * Pauses nest: a pause taken while another holds (a transition whose abort cancels a manual compaction, a
+	 * compaction a transition's hook starts) joins the keep the first one took ({@link #eventHold}), so each event is
+	 * kept once, and the session stays away from the agent until the last of them releases, in whichever order they
+	 * release. A release while another pause holds ends only its own share: a "current" one leaves what was kept for
+	 * the pauses that remain, whose release decides where it belongs; an "outgoing" one writes what was kept so far to
+	 * the journal the session left, as it would alone. The last release ends the keep as a single pause's does, and a
+	 * disposal meanwhile writes all that is kept to the journal the first pause started on.
 	 */
 	#pauseAgentEvents(): AgentEventPause {
+		const hold = this.#eventHold ?? this.#holdAgentEvents();
+		hold.members++;
+		let released = false;
+		const release = async (
+			destination: "current" | "outgoing",
+			outgoing?: { sessionFile: string | undefined; dropped?: boolean },
+		): Promise<void> => {
+			if (released) return await hold.written();
+			released = true;
+			hold.members--;
+			if (hold.members > 0) {
+				if (destination === "outgoing") await hold.handOff(outgoing);
+				return;
+			}
+			await hold.release(destination, outgoing);
+		};
+		return {
+			drain: () => hold.drain(),
+			release,
+			[Symbol.asyncDispose]: async () => {
+				await release("current");
+			},
+		};
+	}
+
+	/** The keep of the agent's events the first of the pauses that nest takes ({@link #pauseAgentEvents}). */
+	#holdAgentEvents(): AgentEventHold {
 		this.#disconnectFromAgent();
-		// The checkpoint's journal: the one the session holds as the transition starts, before anything moves it.
-		const checkpointJournal = this.#messageWriteOrigin(this.#promptGeneration).journal;
+		// The checkpoint's journal: the one the session holds as the transition starts, before anything moves it. A
+		// hand-off moves it to the journal the session holds then: the one it left has what was kept until then.
+		let checkpointJournal = this.#messageWriteOrigin(this.#promptGeneration).journal;
 		const kept: AgentEvent[] = [];
 		const drainedWrites = new Set<DrainedAgentEvent>();
 		const unsubscribeKeep = this.agent.subscribe(event => {
+			// The stamp the subscription's handler gives the message an event ends, by the same rule
+			// ({@link #processAgentEvent}, {@link #stampMessageOwner}), given here, before the event is kept: each write
+			// of a kept event (the drain, the release, a disposal) stores its message alone, and the event's order, which
+			// says whose the message is, does not go with it. Unstamped, a reply from outside the runs would read back as
+			// a run's reply, and a run's message would record no run's id.
+			this.#stampMessageOwner(event);
 			kept.push(event);
 		});
 		let released = false;
 		/** The write of the kept events, once the pause ended. */
 		let written: Promise<void> = Promise.resolve();
+		/** The writes of {@link AgentEventHold.handOff}, which the keep's end waits for; their refusals go to their release. */
+		let handedOff: Promise<void> = Promise.resolve();
 		// The results of the last reply's calls are recorded (or left out) by the abort's own path, with its checks of
 		// the journal and branch they belong to ({@link #persistToolResultsEndedWhileDisconnected}): not again here.
 		const keptMessages = (): AgentMessage[] =>
@@ -11415,6 +11645,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const end = (disposing = false): AgentMessage[] => {
 			released = true;
 			unsubscribeKeep();
+			if (this.#eventHold === hold) this.#eventHold = undefined;
 			const messages: AgentMessage[] = [];
 			for (const drained of drainedWrites) {
 				if (drained.state === "parked" || (disposing && drained.state === "queued")) {
@@ -11425,6 +11656,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drainedWrites.clear();
 			return [...messages, ...keptMessages()];
 		};
+		/** What a hand-off writes: the parked drained writes and the kept events, while the keep goes on. */
+		const handedMessages = (): AgentMessage[] => {
+			const messages: AgentMessage[] = [];
+			for (const drained of drainedWrites) {
+				if (drained.state !== "parked") continue;
+				drainedWrites.delete(drained);
+				messages.push(drained.message);
+			}
+			return [...messages, ...keptMessages()];
+		};
 		const forDispose: EventPauseForDispose = {
 			endForDispose: async () => {
 				if (released) {
@@ -11433,7 +11674,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				const messages = end(true);
-				const write = this.#disposePausedWrites(checkpointJournal, messages);
+				const write = Promise.all([handedOff, this.#disposePausedWrites(checkpointJournal, messages)]).then(
+					() => {},
+				);
 				// A release after this waits for the write and does not fail for it: the disposal reports a refused write.
 				written = write.catch(() => {});
 				await write;
@@ -11458,12 +11701,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that step yet, so they stay kept); the session takes nothing back, and stays unsubscribed.
 			if (this.#isDisposed) return;
 			const messages = end();
-			written = this.#releaseKept(destination, outgoing, checkpointJournal, messages).finally(() => {
-				if (this.#eventPause === forDispose) this.#eventPause = undefined;
-			});
+			written = Promise.all([handedOff, this.#releaseKept(destination, outgoing, checkpointJournal, messages)])
+				.then(() => {})
+				.finally(() => {
+					if (this.#eventPause === forDispose) this.#eventPause = undefined;
+				});
 			await written;
 		};
-		return {
+		const hold: AgentEventHold = {
+			members: 0,
 			drain: () => {
 				// A queued write may still be waiting at disposal or park after later events have arrived.
 				for (const message of keptMessages()) {
@@ -11473,10 +11719,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			},
 			release,
-			[Symbol.asyncDispose]: async () => {
-				await release("current");
+			handOff: async outgoing => {
+				if (released || this.#isDisposed) return;
+				// The keep goes on (this.#eventHold), so the release's reconnect does nothing ({@link #reconnectToAgent}).
+				const write = this.#releaseKept("outgoing", outgoing, checkpointJournal, handedMessages());
+				checkpointJournal = this.#messageWriteOrigin(this.#promptGeneration).journal;
+				handedOff = Promise.all([handedOff, write.catch(() => {})]).then(() => {});
+				await write;
 			},
+			written: () => written,
 		};
+		this.#eventHold = hold;
+		return hold;
 	}
 
 	/** Where {@link #pauseAgentEvents}'s release puts the messages it kept; see {@link AgentEventPause.release}. */
@@ -11894,9 +12148,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Append the messages a transition's pause kept to `manager`'s journal. A message the journal already holds by its
-	 * persistence key (a tool result the transition's abort journaled, say) is not written again, as the session's own
-	 * writes check ({@link #persistSessionMessageIfMissing}).
+	 * Append the messages a transition's pause kept to `manager`'s journal. A message the branch it goes on already holds
+	 * is not written again, as the session's own writes check ({@link #persistSessionMessageIfMissing}). A reply is held
+	 * only as the same reply: the same persistence key, content and error text, and the same stamp of whether it came
+	 * from outside the agent's runs ({@link isReplyOutsideRuns}). Two different replies can share the key (one
+	 * millisecond, one model, one stop reason, no response id): the key alone would drop the second, or let a reply from
+	 * outside the runs stand for a run's. On the branch a `/tree` move left, a tool result is held by its key alone (a
+	 * tool result the transition's abort journaled, say).
 	 */
 	async #appendKeptMessages(
 		manager: SessionManager,
@@ -11916,7 +12174,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						leaf !== null &&
 						manager
 							.getBranch(leaf)
-							.some(entry => entry.type === "message" && sessionMessagePersistenceKey(entry.message) === key)
+							.some(
+								entry =>
+									entry.type === "message" &&
+									sessionMessagePersistenceKey(entry.message) === key &&
+									(message.role !== "assistant" ||
+										(entry.message.role === "assistant" &&
+											sameMessageContent(entry.message, message) &&
+											entry.message.errorMessage === message.errorMessage &&
+											isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(message))),
+							)
 					)
 						continue;
 					branch.leftLeaf = manager.appendMessageToBranch(message, leaf);
@@ -12075,6 +12342,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#unsubscribeAgent) return; // Already connected
 		// A disposed session stays unsubscribed: a transition that ends after the disposal reconnects nothing.
 		if (this.#isDisposed) return;
+		// A pause still keeps the agent's events: the session reconnects when its last release ends the keep.
+		if (this.#eventHold) return;
 		this.#disconnectedMessageCount = undefined;
 		this.#settleUnseenToolCalls();
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
@@ -14067,7 +14336,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Strip image content from the current branch and persist the rewrite. */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+	async dropImages(): Promise<{ removed: number; tokensFreed: number; keptTurnMarks?: KeptTurnMarkFailure }> {
 		// The rewrite writes every entry: those before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#maintenance.dropImages();
@@ -23717,9 +23986,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
-			const didReloadConversationChange =
-				previousSessionContext !== undefined &&
-				didSessionMessagesChange(previousSessionContext.messages, sessionContext.messages);
 			this.#throwIfDisposedDuringTransition();
 			this.#rehydrateCheckpointRewindState();
 
@@ -23737,8 +24003,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					reason: "resume",
 					previousSessionFile,
 				});
+				this.#throwIfDisposedDuringTransition();
+				// The hook may have written to the target's journal (a compaction it committed there, for one): the
+				// switch installs the context that journal holds once the hook returned, never the one built before it.
+				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
 			this.#throwIfDisposedDuringTransition();
+			const didReloadConversationChange =
+				previousSessionContext !== undefined &&
+				didSessionMessagesChange(previousSessionContext.messages, sessionContext.messages);
 
 			// The agent holds B's messages from here, for the steps below; readers get them, with B's journal, only
 			// at the commit. Persisted once the switch can no longer roll back, below. A reload stays on its journal: a

@@ -62,7 +62,6 @@ import type {
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
-import { SessionExclusiveStopError } from "../../session/session-manager";
 import {
 	assertSessionsOnDisk,
 	NO_SESSION_LEASE_REASON,
@@ -79,12 +78,7 @@ import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
-import {
-	disposalFailures,
-	formatPersistenceDurabilityFailure,
-	formatPersistenceFailure,
-	formatPersistenceNotice,
-} from "../persistence-failure";
+import { disposalFailureReport, formatPersistenceFailure, formatPersistenceNotice } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
 import { cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
@@ -2152,8 +2146,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * or the client never learns the failure (review 3983906393). The durability
 	 * loss is mirrored on stderr and the exit code is nonzero. An
 	 * `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved ends the same
-	 * way, exit 1, its own stop line on stderr naming the reason. A dispose
-	 * rejection with no latched store failure still surfaces to the caller.
+	 * way, exit 1, its own stop line on stderr naming the reason. Either can
+	 * come wrapped with the writes the disposal could not finish, and stderr
+	 * then names every transcript that refused one. A dispose rejection that
+	 * holds neither still surfaces to the caller.
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
@@ -2168,22 +2164,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await liveBridge.stop();
 			await session.dispose();
 		} catch (error) {
-			// A disposal that also could not finish a transition's writes rejects with both failures in one error,
-			// so each check below is asked of what that rejection holds (see `disposalFailures`).
-			const failures = disposalFailures(error);
-			if (failures.some(failure => failure instanceof SessionExclusiveStopError)) {
-				// The stop line is on stderr already (the rejection waits for it), and the stop ends the process 1 too.
-				await outputWriter.close();
-				return postmortem.exitAfterCleanup(1);
-			}
 			// The latch holds the latest failure, which may not be the one the observer first heard.
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || !failures.includes(latched)) throw error;
-			// The notice frame this failure queued must reach the client before the
+			const report = disposalFailureReport(error, latched);
+			if (!report) throw error;
+			// The notice frame a store failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();
+			const mirror = report.map(line => `${line}\n`).join("");
 			try {
-				if (!process.stderr.write(`${formatPersistenceDurabilityFailure(latched.message)}\n`)) {
+				if (mirror && !process.stderr.write(mirror)) {
 					const { promise, resolve } = Promise.withResolvers<void>();
 					// A closed stream never emits `drain`; resolve on error/close too
 					// so an undeliverable mirror cannot strand the exit.

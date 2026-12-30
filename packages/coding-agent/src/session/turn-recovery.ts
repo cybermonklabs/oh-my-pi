@@ -71,6 +71,7 @@ import type { ResetRecoveryResult } from "./codex-auto-reset";
 import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
 import type { ContinuationClaim, ContinuationRequest } from "./continuation-sources";
 import { createTurnAbortRecord } from "./exit-diagnostics";
+import { KeptTurnMarksUnpreparedError } from "./kept-turn-marks-error";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
 import {
@@ -86,6 +87,7 @@ import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	getLeftOutTurns,
 	kReplyLeftOut,
+	type LeftOutTurn,
 	type LeftOutTurnsCarrier,
 	type ReplyLeftOutCarrier,
 	setLeftOutTurns,
@@ -95,10 +97,15 @@ import {
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isExcludedFromContext,
+	isFromOutsideRuns,
+	isReplyOutsideRuns,
+	isResultOfTurn,
 	isUserAuthoredMessage,
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
+	runIdOf,
 	withoutLeftOutTurns,
+	withoutTrailingRepliesOutsideRuns,
 } from "./messages";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import {
@@ -274,6 +281,72 @@ function expandCarriedTurnsForResume(messages: readonly AgentMessage[]): AgentMe
 }
 
 /**
+ * `messages` with each failed reply from outside the agent's runs ({@link isReplyOutsideRuns}, stopped by an error or
+ * an abort) right before `reply`, and the results of its own calls ({@link isResultOfTurn}), moved onto the message
+ * before them ({@link getLeftOutTurns}), as a rebuild of the session leaves such a reply out (`buildSessionContext`).
+ * `reply` came after them without them, so the next request carries none of them, live or after a reload: the
+ * conversion puts a carried turn back only where no assistant turn follows it. They stay in the context, on that
+ * message. A run's result between them ({@link runIdOf}: a placeholder the loop wrote after the reply arrived at the
+ * run's turn's message_end) is no part of such a reply, also when the reply copied its call's id: it stays in the list,
+ * where it is. Undefined when no such reply sits right before `reply`.
+ */
+export function withFailedRepliesOutsideRunsLeftOut(
+	messages: readonly AgentMessage[],
+	reply: AgentMessage,
+): AgentMessage[] | undefined {
+	const replyIndex = messages.lastIndexOf(reply);
+	const leftOut: LeftOutTurn[] = [];
+	const runResults: AgentMessage[] = [];
+	let start = replyIndex;
+	while (start > 0) {
+		let index = start - 1;
+		while (index >= 0 && messages[index]!.role === "toolResult") index--;
+		const candidate = messages[index];
+		if (candidate?.role !== "assistant" || !isReplyOutsideRuns(candidate) || candidate.continued === true) break;
+		if (candidate.stopReason !== "error" && candidate.stopReason !== "aborted") break;
+		const between = messages.slice(index + 1, start);
+		const results: LeftOutTurn[] = [];
+		const runs: AgentMessage[] = [];
+		for (const result of between) {
+			if (isResultOfTurn(candidate, result)) results.push(result);
+			else if (runIdOf(result) !== undefined) runs.push(result);
+		}
+		if (results.length + runs.length !== between.length) break;
+		leftOut.unshift(candidate, ...results);
+		runResults.unshift(...runs);
+		start = index;
+	}
+	if (leftOut.length === 0) return undefined;
+	const kept = [...messages.slice(0, start), ...runResults, ...messages.slice(replyIndex)];
+	// With no message before them, a rebuild drops them too.
+	const previous = messages[start - 1];
+	if (previous) kept[start - 1] = withTurnsCarried(previous, leftOut);
+	return kept;
+}
+
+/** A copy of `message` that carries `turns` after the turns it carries already ({@link getLeftOutTurns}). */
+function withTurnsCarried(message: AgentMessage, turns: readonly LeftOutTurn[]): AgentMessage {
+	const carrier: AgentMessage & LeftOutTurnsCarrier = { ...message };
+	copyCompactionSummaryEntry(carrier, message);
+	setLeftOutTurns(carrier, [...(getLeftOutTurns(message) ?? []), ...turns]);
+	return carrier;
+}
+
+/**
+ * `messages` without the turn at `index`. The turns it carries ({@link getLeftOutTurns}: the failed replies from outside
+ * the runs a later reply came after, {@link withFailedRepliesOutsideRunsLeftOut}) are no part of it and stay: they move
+ * onto the message before it, where a rebuild of the session, which leaves the turn out, carries them
+ * (`buildSessionContext`). With no message before it, a rebuild drops them too.
+ */
+function withoutTurnAt(messages: readonly AgentMessage[], index: number): AgentMessage[] {
+	const kept = [...messages.slice(0, index), ...messages.slice(index + 1)];
+	const carried = getLeftOutTurns(messages[index]!);
+	const previous = messages[index - 1];
+	if (carried?.length && previous) kept[index - 1] = withTurnsCarried(previous, carried);
+	return kept;
+}
+
+/**
  * The index in `messages` of the message at `target` once the turns they carry are expanded in place
  * ({@link expandCarriedTurnsForResume}); undefined when `target` is one of the carried turns.
  */
@@ -328,21 +401,44 @@ function endsOnContinueReminder(messages: readonly AgentMessage[]): boolean {
 	return false;
 }
 
-function syntheticToolResultTailStart(messages: readonly AgentMessage[]): number {
-	let index = conversationEnd(messages);
-	while (index > 0 && isSyntheticToolResultMessage(messages[index - 1])) {
-		index--;
-	}
-	return index;
-}
-
+/**
+ * The end of the run's failed or aborted turn that ends `messages`, past the replies and the tool results from outside
+ * the runs ({@link isFromOutsideRuns}: they record no run's id, though they copy one) and the synthetic tool results
+ * after it, in any order: a reply from outside the runs can arrive at the turn's message_end, before the loop writes
+ * the placeholder results of its calls. Undefined when no such turn ends them. A message from outside the runs is never
+ * the turn a retry asks again, nor a result that shows the turn's calls ran, as the automatic retry finds the run's
+ * turn behind it; it is no part of that turn, and a retry keeps it. A turn that records no run id and has no outside
+ * stamp (stored before run ids, or the session's own abort record) is a run's turn here, as before run ids.
+ */
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
-	const turnEnd = syntheticToolResultTailStart(messages);
+	let turnEnd = conversationEnd(messages);
+	for (; turnEnd > 0; turnEnd--) {
+		const last = messages[turnEnd - 1]!;
+		if (!isFromOutsideRuns(last) && !isSyntheticToolResultMessage(last)) break;
+	}
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
 	return turnEnd;
 }
+
+/**
+ * The synthetic tool results in `messages` of the run's turn that ends at `turnEnd`
+ * ({@link retryableAssistantTurnEnd}): the placeholders after it that are the results of its calls
+ * ({@link isResultOfTurn}: written by its run, with the id of one of its calls). They belong to the turn wherever they
+ * sit, also past a reply from outside the runs; a placeholder of another run, or from outside the runs, is none of
+ * them though it has one of its calls' ids, nor is one of its run's placeholders for a call the turn did not make.
+ */
+function syntheticResultsOf(messages: readonly AgentMessage[], turnEnd: number): Set<AgentMessage> {
+	const turn = messages[turnEnd - 1];
+	const results = new Set<AgentMessage>();
+	if (!turn) return results;
+	for (const message of messages.slice(turnEnd)) {
+		if (isSyntheticToolResultMessage(message) && isResultOfTurn(turn, message)) results.add(message);
+	}
+	return results;
+}
+
 /** An assistant turn cut off before any text or tool call; no provider replays it. */
 function isCutOffAssistant(message: AgentMessage): boolean {
 	return message.role === "assistant" && shouldDropTruncatedThinkingOnlyAssistant(message);
@@ -368,8 +464,7 @@ function unansweredPrompt(messages: readonly AgentMessage[], end: number): Agent
 function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 	const turnEnd = retryableAssistantTurnEnd(messages);
 	if (turnEnd === undefined) return false;
-	// Synthetic tool results only ever trail a turn that emitted tool calls.
-	if (isSyntheticToolResultMessage(messages[turnEnd])) return true;
+	if (syntheticResultsOf(messages, turnEnd).size > 0) return true;
 	const beforeTurn = messages[turnEnd - 2];
 	return beforeTurn?.role === "toolResult" && beforeTurn.isError === true;
 }
@@ -617,6 +712,8 @@ export interface TurnRecoveryHost {
 			delayMs?: number;
 			generation?: number;
 			shouldContinue?: () => boolean;
+			/** The continued run's view of the agent's messages (`AgentContinueOptions.requestHistory`). */
+			requestHistory?: (messages: readonly AgentMessage[]) => AgentMessage[];
 			/** The continuation was skipped (`reason`, the scheduler's): one of its terminal callbacks, called once. */
 			onSkip?: (reason?: string) => void;
 			onError?: (error: unknown) => void;
@@ -739,7 +836,8 @@ type RecoveryTarget = {
 /**
  * What a recovery writes on the session entry of a failed assistant turn: a
  * closing retry saga's `retryRecovery`, and `continued` on a turn kept in
- * context that a later turn has continued from (`AssistantMessage.continued`).
+ * context that a later turn has continued from (`AssistantMessage.continued`):
+ * only on the entry whose message records the turn's run id ({@link runIdOf}).
  */
 type RecoveryStamp = RecoveryTarget & {
 	retryRecovery?: AssistantRetryRecovery;
@@ -759,19 +857,27 @@ type UnreadOutcome = { error: unknown; turns: UnsavedOutcome[] };
 
 /**
  * The assistant entry of `branch` that `entryId` names, else the newest one
- * whose message has `persistenceKey`.
+ * whose message has `persistenceKey` and is a run's reply: every caller looks
+ * for a run's turn, and a reply from outside the runs is never one, even with
+ * the same key and content ({@link isReplyOutsideRuns}). With `runId`, only an
+ * entry whose message records that run's id ({@link runIdOf}) is the turn's:
+ * another run's turn with the same key, or the entry an id of another run's
+ * turn names, is not.
  */
 function branchAssistantEntry(
 	branch: readonly SessionEntry[],
 	entryId: string | undefined,
 	persistenceKey: string,
+	runId?: string,
 ): RecoveryTarget | undefined {
 	let byKey: RecoveryTarget | undefined;
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index]!;
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		if (runId !== undefined && runIdOf(entry.message) !== runId) continue;
 		if (entry.id === entryId) return { entryId: entry.id };
 		if (byKey || sessionMessagePersistenceKey(entry.message) !== persistenceKey) continue;
+		if (isReplyOutsideRuns(entry.message)) continue;
 		byKey = { entryId: entry.id };
 		if (entryId === undefined) break;
 	}
@@ -997,8 +1103,9 @@ export class TurnRecovery {
 	readonly #endScope = new AsyncLocalStorage<number>();
 	/**
 	 * The end writes of taken sagas still running ({@link #endTakenSaga}), answered or not: a newer saga can take the
-	 * retry promise while one runs. Only the session's idle wait waits for them ({@link waitForSagaEndWrites}); an
-	 * abort does not, so a held write never makes an abort wait.
+	 * retry promise while one runs. A new prompt's marks of the kept turns it forgets ({@link resetForNewPrompt}) run
+	 * here too. Only the session's idle wait waits for them ({@link waitForSagaEndWrites}); an abort does not, so a
+	 * held write never makes an abort wait.
 	 */
 	readonly #sagaEndWrites = new Set<Promise<void>>();
 	/** Each parked failure's resume routine and failed reply, by park ({@link #startResumes}). */
@@ -1052,6 +1159,12 @@ export class TurnRecovery {
 				/** Whether its sequence announced a start: a never-announced one closes quietly, stamps aside. */
 				announced: boolean;
 				published?: Promise<void>;
+				/**
+				 * The one pending write of the `continued` marks of `keptTurns`, set as that end begins and settled
+				 * with the write, not with the publication: a rebuild that lands meanwhile awaits it rather than
+				 * marking the same turns again ({@link markKeptTurns}).
+				 */
+				marks?: Promise<void>;
 		  }
 		| undefined;
 	/**
@@ -1176,9 +1289,12 @@ export class TurnRecovery {
 	/**
 	 * Failed turns kept in context to be continued from: by a retry
 	 * (`preserveFailedTurn`), or by a stream-stall or malformed-call
-	 * continuation outside any retry. The next successful settle marks
-	 * `continued` those the live context still holds and forgets the rest; a
-	 * new prompt forgets them all.
+	 * continuation outside any retry. The next successful settle, the end of
+	 * the retry saga that kept them (recovered, spent or cancelled), or the end
+	 * of the run ({@link markKeptTurnsAtRunEnd}: every way a run stops, with no
+	 * saga left open) marks `continued` those the live context still holds and
+	 * forgets the rest: the live context keeps them, and every later request
+	 * sends them. A new prompt forgets them all.
 	 */
 	#keptTurns: AssistantMessage[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
@@ -1386,7 +1502,12 @@ export class TurnRecovery {
 		}
 	}
 
-	/** Resets per-prompt recovery counters, terminal-stop acceptance, and the kept turns. */
+	/**
+	 * Resets per-prompt recovery counters, terminal-stop acceptance, and the kept turns. The new prompt's request sends
+	 * the kept turns the live context still holds, with the reminders after them: those are marked `continued` as they
+	 * are forgotten. A newer prompt can run before the end of the run or saga that kept them is published, and that end
+	 * then finds none to mark.
+	 */
 	resetForNewPrompt(): void {
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
@@ -1396,7 +1517,64 @@ export class TurnRecovery {
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
 		this.#usageLimitFailedCredentialIds.clear();
-		this.#keptTurns = [];
+		const marks = this.markKeptTurns();
+		if (!marks) return;
+		const marked = marks.catch(error =>
+			logger.error("Marking the kept turns a new prompt forgets failed", {
+				error: error instanceof Error ? error.message : String(error),
+			}),
+		);
+		this.#sagaEndWrites.add(marked);
+		void marked.then(() => this.#sagaEndWrites.delete(marked));
+	}
+
+	/**
+	 * Marks `continued` the kept turns the live context holds, and forgets them: every later request sends them, also
+	 * from a live context rebuilt from the file. For what forgets the kept turns or rebuilds the live context before
+	 * the end of the run or saga that kept them: a new prompt ({@link resetForNewPrompt}), and a compaction or a
+	 * `/shake` that rebuilds the live context from the file (`SessionMaintenanceHost.markKeptTurns`). Nothing kept
+	 * returns `undefined`.
+	 *
+	 * The turns a reply continued from move onto the answered retry as that reply ends ({@link noteReplyEnd}), and
+	 * their marks go out with its end ({@link publishAnsweredRetry}). A rebuild between the two marks them here, so
+	 * the context it rebuilds holds the first half of the answer and its reminder whichever lands first. They are
+	 * taken, so that end writes each mark once. Once that end holds them, its write is the one pending write of
+	 * their marks: a rebuild awaits it (`#answeredRetry.marks`) rather than marking turns it already took, which
+	 * would write a second `continued` patch for the same entry while the first was still being written.
+	 */
+	markKeptTurns(): Promise<void> | undefined {
+		const answered = this.#answeredRetry;
+		const pending = answered?.marks;
+		// Taken before the first await, as `#continuedStamps` takes the kept turns.
+		const taken =
+			!pending && answered?.keptTurns.length
+				? [...answered.keptTurns.splice(0), ...this.#keptTurns.splice(0)]
+				: undefined;
+		if (!taken && this.#keptTurns.length === 0) return pending;
+		const marking = [...(taken ?? this.#keptTurns)];
+		// `#continuedStamps` forgets the kept turns before its first await. A preparation that threw before the
+		// write carries its own name, as it does where an end of a saga prepares them: nothing was refused.
+		const written = this.#continuedStamps(taken)
+			.catch(error => {
+				throw new KeptTurnMarksUnpreparedError(error);
+			})
+			.then(stamps => this.#writeRecoveryStamps(stamps))
+			.catch(error => {
+				this.#keepUnmarkedTurns(marking);
+				throw error;
+			});
+		return pending ? Promise.all([pending, written]).then(() => {}) : written;
+	}
+
+	/**
+	 * Keeps turns whose `continued` marks a write did not make durable, so the next mark (the run's end, a
+	 * compaction, a new prompt) writes them again: a live context rebuilt from the file drops a turn the file does
+	 * not mark, which is the first half of an answer its continuation finished.
+	 */
+	#keepUnmarkedTurns(turns: readonly AssistantMessage[]): void {
+		for (const turn of [...turns].reverse()) {
+			if (!this.#keptTurns.includes(turn)) this.#keptTurns.unshift(turn);
+		}
 	}
 
 	/** Sets whether one terminal empty stop is accepted for the current prompt. */
@@ -1818,29 +1996,49 @@ export class TurnRecovery {
 	 * rejects only with a failure of the end the user was not told of (as a close's route does: {@link #endTakenSaga}'s
 	 * `routed`), so the answer's own handling goes on past a failure the user was told of; it never throws here, so the
 	 * `catch` each caller chains gets that rejection.
+	 *
+	 * The marks of the turns this end takes are its write alone ({@link markKeptTurns}: a rebuild meanwhile awaits
+	 * `marks`, whose failure this end logs, and writes none of its own).
 	 */
 	publishAnsweredRetry(message?: AssistantMessage): Promise<void> {
 		const answered = this.#answeredRetry;
 		if (!answered || (message !== undefined && answered.message !== message)) return Promise.resolve();
 		if (!answered.published) {
-			const end = this.#endTakenSaga(
-				answered.saga,
-				{
-					end: answered.announced ? { success: true, attempt: answered.attempt } : undefined,
-					record: { retryErrors: { status: "recovered", supersedingMessage: answered.message } },
-				},
-				answered.keptTurns,
-			);
-			answered.published = end.routed;
-			end.done
-				.finally(() => {
-					if (this.#answeredRetry === answered) this.#answeredRetry = undefined;
-				})
-				.catch(error =>
-					logger.error("Writing the end of an answered retry threw", {
-						error: error instanceof Error ? error.message : String(error),
-					}),
+			// Set before the end's first await, as the rebuild a `/shake` runs reaches `markKeptTurns` during it.
+			const marks = Promise.withResolvers<void>();
+			// A waiter of its own reads the failure; this keeps one with no waiter from going unhandled.
+			marks.promise.catch(() => {});
+			answered.marks = marks.promise;
+			try {
+				const end = this.#endTakenSaga(
+					answered.saga,
+					{
+						end: answered.announced ? { success: true, attempt: answered.attempt } : undefined,
+						record: { retryErrors: { status: "recovered", supersedingMessage: answered.message } },
+					},
+					answered.keptTurns,
+					marks,
 				);
+				answered.published = end.routed;
+				end.done
+					.finally(() => {
+						if (this.#answeredRetry === answered) this.#answeredRetry = undefined;
+					})
+					.catch(error =>
+						logger.error("Writing the end of an answered retry threw", {
+							error: error instanceof Error ? error.message : String(error),
+						}),
+					);
+			} catch (error) {
+				// Everything from the promise on: a read of the stored branch before the end's first await throws on
+				// a session whose records are partial, and a waiter must not wait for a write that never starts. The
+				// promise is this publication's alone: it is dropped here, as this end wrote nothing and its turns are
+				// still kept, so a later mark takes them and writes them rather than reading this failure again (this
+				// end is published no further: `#answeredRetry` is cleared where the end's own work settles).
+				if (answered.marks === marks.promise) answered.marks = undefined;
+				marks.reject(new KeptTurnMarksUnpreparedError(error));
+				throw error;
+			}
 		}
 		return answered.published;
 	}
@@ -1945,7 +2143,8 @@ export class TurnRecovery {
 
 	/**
 	 * Closes the open attempt on a failure no retry and no compaction continuation took, when its decider end `end` (the
-	 * failure's end routine) owns it. `order` is where the failed reply stands ({@link eventOrderOf}).
+	 * failure's end routine) owns it. `order` is where the failed reply stands ({@link eventOrderOf}). The kept turns
+	 * the live context still holds are marked where the run's end is published ({@link markKeptTurnsAtRunEnd}).
 	 */
 	async onErrorSettledWithoutRetry(
 		message: AssistantMessage,
@@ -1986,6 +2185,29 @@ export class TurnRecovery {
 		});
 	}
 
+	/**
+	 * Marks `continued` the kept turns the live context still holds when a run's end is published with the agent's own
+	 * work over (a stop, or a wait for background work), and no retry saga is open: every way a run stops (a success, a
+	 * failure, an abort, the empty-stop cap) passes there, and the next request sends those turns with the reminders
+	 * after them. An open saga marks them when it ends. Undefined, at once, when there is nothing to mark.
+	 */
+	markKeptTurnsAtRunEnd(): Promise<void> | undefined {
+		if (this.#retryAttempt !== 0 || this.#keptTurns.length === 0) return undefined;
+		// `#continuedStamps` forgets the kept turns before its first await, and a write that did not land leaves
+		// them to the next mark ({@link #keepUnmarkedTurns}), as the end of a saga does. A preparation that threw
+		// before the write carries its own name there too.
+		const marking = [...this.#keptTurns];
+		return this.#continuedStamps()
+			.catch(error => {
+				throw new KeptTurnMarksUnpreparedError(error);
+			})
+			.then(stamps => this.#writeRecoveryStamps(stamps))
+			.catch(error => {
+				this.#keepUnmarkedTurns(marking);
+				throw error;
+			});
+	}
+
 	/** Persists an otherwise skipped terminal empty error turn. */
 	persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		return this.#persistTerminalEmptyErrorTurn(message);
@@ -2020,9 +2242,9 @@ export class TurnRecovery {
 	 * session stopped on a pinned error. Nothing ran and nothing needs
 	 * replaying: keep the failed turn in context so the model sees its own
 	 * output, append a hidden corrective reminder, and resume; once a
-	 * continuation succeeds, the turn is marked `continued` if the live context
-	 * still holds it, so a context rebuilt from the session keeps it, and the
-	 * reminder after it, too.
+	 * continuation succeeds, or the run ends on a failure, the turn is marked
+	 * `continued` if the live context still holds it, so a context rebuilt from
+	 * the session keeps it, and the reminder after it, too.
 	 * Bounded per prompt; past the cap the error surfaces as before.
 	 */
 	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
@@ -2073,9 +2295,9 @@ export class TurnRecovery {
 	 * from the trailing assistant message would be a prefill, which newer Claude
 	 * models reject: keep the partial turn in context, append a hidden reminder
 	 * to pick up where the text stopped, and continue; once a continuation
-	 * succeeds, the turn is marked `continued` if the live context still holds
-	 * it, so a context rebuilt from the session keeps it, and the reminder after
-	 * it, too.
+	 * succeeds, or the run ends on a failure, the turn is marked `continued` if
+	 * the live context still holds it, so a context rebuilt from the session
+	 * keeps it, and the reminder after it, too.
 	 * Honors `retry.enabled`; bounded per prompt, past the cap the error
 	 * surfaces as before.
 	 * A socket close counts here but not for tool turns: without tool calls there
@@ -2494,8 +2716,11 @@ export class TurnRecovery {
 	 * them, publishes `auto_retry_end` with those annotations, then awaits that write and resolves `retryPromise`
 	 * (`done`, on the idle-only record). `routed` settles once the record writes and the publication are over, and
 	 * rejects only with a failure the user was not told of: what a close's awaiter, and the answer's own handling of an
-	 * answered retry, wait for. A recovered end stamps `continued` the kept turns its answer continued from:
-	 * `keptTurns` when they were taken with the saga ({@link noteReplyEnd}), else those kept now. The saga is taken
+	 * answered retry, wait for. A recovered end stamps `continued` the kept turns its later attempts went out from,
+	 * with the annotations it records ({@link #pendingRetryErrorUpdates}); an end that records no attempts stamps them
+	 * alone. An end without an answer that records its attempts leaves them to the run's end
+	 * ({@link markKeptTurnsAtRunEnd}). `keptTurns` when they were taken with the saga ({@link noteReplyEnd}), else
+	 * those kept now. The saga is taken
 	 * before the first await, so a reply that settles while the outcome is written finds no open saga, and a saga that
 	 * starts meanwhile keeps its own attempt count, errors, refusal walk and retry promise.
 	 * Publishing and releasing run in `finally`, so a session write that throws
@@ -2512,11 +2737,15 @@ export class TurnRecovery {
 	 * the warning names each turn and the outcome it is left without, and
 	 * `auto_retry_end` goes out without annotations. So nothing here throws
 	 * synchronously.
+	 * `marks` is settled with the write of the kept turns' marks as that write starts, before the publication, so a
+	 * rebuild awaiting it ({@link markKeptTurns}) waits for the write alone; an end that writes none settles it as
+	 * its records are over.
 	 */
 	#endTakenSaga(
 		saga: { pendingRetryErrors: PendingRetryError[]; release: () => void },
 		close: SagaClose,
 		keptTurns?: AssistantMessage[],
+		marks?: PromiseWithResolvers<void>,
 	): { routed: Promise<void>; done: Promise<void> } {
 		// What the route that closed the saga awaits: the publication, short of the failures the user is told of here
 		// (an unread branch end or failed turns, an unsaved stop, failed turn or outcome). The route goes on past those
@@ -2563,6 +2792,16 @@ export class TurnRecovery {
 				let outcomeUnread: UnreadOutcome | undefined;
 				// A record write that throws still lets the end go out: its error is thrown after the publication.
 				let recordFailure: { error: unknown } | undefined;
+				// The turns this end takes, read before its first await: both branches below forget them before
+				// their own first await ({@link #continuedStamps}), the answered close through
+				// {@link #pendingRetryErrorUpdates}. A failure anywhere here keeps exactly these, so a close that
+				// took the turns kept now (`keptTurns` undefined) loses no mark where a read or a write failed.
+				const marking = [...(keptTurns ?? this.#keptTurns)];
+				// The turns kept while the records below are written, which `marking` was read too early to
+				// hold: a close that took the turns kept now hands them to `#continuedStamps` with the rest,
+				// which forgets them all, so a failure after them must keep these back as well. A close given
+				// its turns ({@link noteReplyEnd}) leaves whatever is kept now where it is.
+				let lateMarking: AssistantMessage[] = [];
 				let stopFailure: { error: unknown } | undefined;
 				let saveFailure: { error: unknown; turn: AssistantMessage } | undefined;
 				try {
@@ -2620,23 +2859,41 @@ export class TurnRecovery {
 						// lands outside the session's message writes), and a session that refused the end refuses them.
 						unwritten.push(terminalTurn);
 					}
+					lateMarking = keptTurns ? [] : this.#keptTurns.filter(turn => !marking.includes(turn));
 					if (close.record?.retryErrors) {
 						const updates = await this.#pendingRetryErrorUpdates(
 							saga.pendingRetryErrors,
 							close.record.retryErrors,
 							keptTurns,
 						);
-						if ("unread" in updates) outcomeUnread = updates.unread;
-						else {
+						if ("unread" in updates) {
+							outcomeUnread = updates.unread;
+							// Nothing was written: its turns are the next mark's, as a failed write's are.
+							this.#keepUnmarkedTurns([...marking, ...lateMarking]);
+						} else {
 							retryErrors = updates.retryErrors;
 							stamped = updates.stamped;
+							// Awaited below, after the publication; a write that failed leaves its turns to a later mark.
 							stampsWritten = updates.write();
-							// Awaited below, after the publication.
-							stampsWritten.catch(() => {});
+							stampsWritten.catch(() => this.#keepUnmarkedTurns([...marking, ...lateMarking]));
 						}
+					} else {
+						// An end that records no attempts (a cancelled wait, a refusal or cap it ends on) leaves its kept
+						// turns, and the reminders after them, in the live context too: every later request sends them.
+						stampsWritten = this.#writeRecoveryStamps(await this.#continuedStamps(keptTurns));
+						stampsWritten.catch(() => this.#keepUnmarkedTurns([...marking, ...lateMarking]));
 					}
 				} catch (error) {
 					recordFailure = { error };
+					// The write never started: its turns are the next mark's, as a failed write's are.
+					if (!stampsWritten) this.#keepUnmarkedTurns([...marking, ...lateMarking]);
+				} finally {
+					// Before the publication below, and whatever the records did: a rebuild awaiting these marks
+					// waits for their write, never for an `auto_retry_end` its own run may hold up. A preparation
+					// that threw before the write started has no write to wait for, so the wait carries its error,
+					// named as the preparation's: nothing was written and nothing was refused.
+					if (stampsWritten) marks?.resolve(stampsWritten);
+					else marks?.reject(new KeptTurnMarksUnpreparedError(recordFailure?.error ?? outcomeUnread?.error ?? "no stamps were written"));
 				}
 				let publishFailure: { error: unknown } | undefined;
 				try {
@@ -2958,10 +3215,13 @@ export class TurnRecovery {
 		await this.#persistTerminalEmptyErrorTurn(message, () => this.#ownership.owns({ kind: "policy", attempt }));
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
+		// A run's failed turn never matches a reply from outside the runs, even with the same key and content: the stamp
+		// stored with each says whose it is ({@link isReplyOutsideRuns}), as the journal's write check reads it.
 		const isFailedTurnEntry = (entry: SessionEntry): boolean =>
 			entry.type === "message" &&
 			entry.message.role === "assistant" &&
 			sessionMessagePersistenceKey(entry.message) === persistenceKey &&
+			isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(message) &&
 			(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message));
 		// The failed turn was written by this run, in the branch's newest part unless a compaction appended since put the
 		// cut past it.
@@ -2986,12 +3246,16 @@ export class TurnRecovery {
 
 	/**
 	 * The annotations a closing saga writes on its pending errors (`retryRecovery`), computed (its reads may await),
-	 * and the write of their stamps, which the caller starts. A recovered saga closes on a successful turn, which also
-	 * continued from the kept turns (`keptTurns` when they were taken with the saga, else those kept now): their
-	 * `continued` stamps go in the same write. `stamped` holds the error of each turn the write stamps, to name it when
-	 * the write fails. A read of the stored session that fails (a session read from its newest compaction on whose
-	 * resume record no longer holds, a storage failure) finds no turn to write on: `unread` names each turn and the
-	 * outcome it is left without, for the user.
+	 * and the write of their stamps, which the caller starts. A recovered saga's later attempts went out with the kept
+	 * turns (`keptTurns` when they were taken with the saga, else those kept now) in context: their `continued` stamps
+	 * go in the same write, so a model context rebuilt from the session keeps them too. A saga that ends without an
+	 * answer stamps none here. The live context holds its kept turns on, and what forgets or rebuilds them marks them
+	 * first: the run's end ({@link markKeptTurnsAtRunEnd}, after `#routeTerminal`, `#routeStop` and `#settleAgentEnd`;
+	 * an abort waits for it in `#drainAgentEndMaintenance`), a newer prompt's reset ({@link resetForNewPrompt}) and a
+	 * compaction that rebuilds the live context ({@link markKeptTurns}).
+	 * `stamped` holds the error of each turn the write stamps, to name it when the write fails. A read of the stored
+	 * session that fails (a session read from its newest compaction on whose resume record no longer holds, a storage
+	 * failure) finds no turn to write on: `unread` names each turn and the outcome it is left without, for the user.
 	 */
 	async #pendingRetryErrorUpdates(
 		pendingRetryErrors: readonly PendingRetryError[],
@@ -3120,32 +3384,39 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The `continued` stamps for the kept turns a successful turn continued
-	 * from (`taken`, or those kept now): each one the live context still holds
-	 * (matched by persistence key) and the current branch records. Forgets every
-	 * kept turn: one the live context dropped (a compaction, a switch across a
-	 * compaction boundary, a prune) stays unmarked, as the context rebuilt from
-	 * the session leaves it out too.
+	 * The `continued` stamps for the kept turns (`taken`, or those kept now)
+	 * that a successful turn continued from, or that the live context holds on
+	 * after the saga or run that kept them ended: each one the live context still holds
+	 * and the current branch records, matched by the turn's run id
+	 * ({@link runIdOf}) and then its persistence key. Another run's turn with
+	 * the same key, or a reply from outside the runs with it, holds no kept
+	 * turn. Each stamp goes only on the entry whose message records the run
+	 * id. A kept turn stored before run ids records none: no
+	 * stamp is derived from it. Forgets every kept turn: one the live context
+	 * dropped (a compaction, a switch across a compaction boundary, a prune)
+	 * stays unmarked, as the context rebuilt from the session leaves it out too.
 	 */
 	async #continuedStamps(taken?: AssistantMessage[]): Promise<RecoveryStamp[]> {
 		const turns = taken ?? this.#keptTurns;
 		if (!taken) this.#keptTurns = [];
 		if (turns.length === 0) return [];
-		const liveKeys = new Set<string>();
+		const live = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
-			if (message.role !== "assistant") continue;
+			const runId = runIdOf(message);
+			if (message.role !== "assistant" || runId === undefined) continue;
 			const key = sessionMessagePersistenceKey(message);
-			if (key) liveKeys.add(key);
+			if (key) live.add(`${runId}\0${key}`);
 		}
-		const held: { turn: AssistantMessage; persistenceKey: string }[] = [];
+		const held: { turn: AssistantMessage; runId: string; persistenceKey: string }[] = [];
 		for (const turn of turns) {
+			const runId = runIdOf(turn);
 			const persistenceKey = sessionMessagePersistenceKey(turn);
-			if (persistenceKey === undefined || !liveKeys.has(persistenceKey)) continue;
+			if (runId === undefined || persistenceKey === undefined || !live.has(`${runId}\0${persistenceKey}`)) continue;
 			await this.#host.waitForSessionMessagePersistence(turn);
-			held.push({ turn, persistenceKey });
+			held.push({ turn, runId, persistenceKey });
 		}
-		const targetOf = (branch: readonly SessionEntry[], { turn, persistenceKey }: (typeof held)[number]) =>
-			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
+		const targetOf = (branch: readonly SessionEntry[], { turn, runId, persistenceKey }: (typeof held)[number]) =>
+			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey, runId);
 		// A held turn's entry, if written, is in the branch's newest part unless a compaction appended since put the cut
 		// past it while the live context kept the turn.
 		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
@@ -3190,9 +3461,22 @@ export class TurnRecovery {
 	 */
 	async #writeRecoveryStamps(stamps: readonly RecoveryStamp[]): Promise<void> {
 		if (stamps.length === 0) return;
-		await this.#host.sessionManager.patchEntries(
+		const manager = this.#host.sessionManager;
+		// A store that refuses the write latches the failure and resolves the call (`SessionManager.patchEntries`
+		// keeps the entries in memory alone). The latched error does not say which write failed: an indeterminate
+		// one stays latched over every refusal after it, so the mark is read from the store's count of failures,
+		// which moves for each one, and never from the error being another object than the one before.
+		const before = manager.getPersistenceFailureCount();
+		await manager.patchEntries(
 			stamps.map(({ entryId, retryRecovery, continued }) => ({ entryId, message: { retryRecovery, continued } })),
 		);
+		if (manager.getPersistenceFailureCount() !== before) {
+			const failure = manager.getPersistenceFailure();
+			throw new Error(
+				`The marks of the kept turns were not written: ${failure?.message ?? "the write did not land"}`,
+				{ cause: failure },
+			);
+		}
 	}
 
 	#isRecoverableProviderEmptyOutput(message: AssistantMessage): boolean {
@@ -3449,10 +3733,17 @@ export class TurnRecovery {
 		reason = "assistant-context-cleanup",
 	): void {
 		const messages = this.#host.agent.state.messages;
-		const lastMessage = messages[messages.length - 1];
+		// Replies from outside the agent's runs that arrived after a run's turn (an external event's) are no part of it
+		// and stay: the turn is the newest message before them ({@link isReplyOutsideRuns}). So do the failed ones the
+		// turn carries, on the message before it ({@link withoutTurnAt}).
+		let turnIndex = messages.length - 1;
+		if (!isReplyOutsideRuns(assistantMessage)) {
+			while (turnIndex >= 0 && isReplyOutsideRuns(messages[turnIndex]!)) turnIndex--;
+		}
+		const lastMessage = messages[turnIndex];
 		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.slice(0, -1));
+			this.#host.agent.replaceMessages(withoutTurnAt(messages, turnIndex));
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -3627,6 +3918,12 @@ export class TurnRecovery {
 		return branchEntry.id;
 	}
 
+	/**
+	 * Whether `left` and `right` are one reply: the same object, or copies of it (a rebuilt context's, a stored entry's)
+	 * with the same fields, content and error text. A reply from outside the agent's runs is never a run's, even when
+	 * all of those agree: the stamp stored with each says whose it is ({@link isReplyOutsideRuns}), as the journal's
+	 * write check reads it.
+	 */
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
 		return (
 			left === right ||
@@ -3635,6 +3932,7 @@ export class TurnRecovery {
 				left.model === right.model &&
 				left.stopReason === right.stopReason &&
 				left.errorMessage === right.errorMessage &&
+				isReplyOutsideRuns(left) === isReplyOutsideRuns(right) &&
 				Bun.hash(JSON.stringify(left.content)) === Bun.hash(JSON.stringify(right.content)))
 		);
 	}
@@ -6513,6 +6811,9 @@ export class TurnRecovery {
 				source: "automatic-retry",
 				delayMs: 1,
 				generation,
+				// The retry sends again the input its failed turn answered: replies from outside the runs that arrived
+				// after that turn stay in the live context and go out in none of its requests.
+				requestHistory: withoutTrailingRepliesOutsideRuns,
 				// The run this continuation claims the agent with owns the attempt.
 				claim: { retryAttempt: attempt },
 				shouldContinue: () => this.#ownership.owns(continuation) && !retryAbortController.signal.aborted,
@@ -6611,21 +6912,25 @@ export class TurnRecovery {
 	/**
 	 * Positional backstop for {@link removeAssistantMessageFromActiveContext}:
 	 * when the identity check missed, the failed assistant turn is still the
-	 * active tail and the scheduled continue() would reject it. An
-	 * error/aborted-stopped assistant tail is never legal continuation input
-	 * and no recovery path wants it replayed on the wire, so drop it by
-	 * position; any healthy tail is left untouched.
+	 * newest message before any replies from outside the runs, and the
+	 * scheduled continue() would reject it. An error/aborted-stopped assistant
+	 * turn is never legal continuation input and no recovery path wants it
+	 * replayed on the wire, so drop it by position; any healthy turn is left
+	 * untouched. Replies from outside the runs after it are no part of it and
+	 * stay, as in {@link removeAssistantMessageFromActiveContext}.
 	 */
 	#stripFailedAssistantTail(): void {
 		const messages = this.#host.agent.state.messages;
-		const tail = messages[messages.length - 1];
-		if (tail?.role !== "assistant") return;
-		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
+		let turnIndex = messages.length - 1;
+		while (turnIndex >= 0 && isReplyOutsideRuns(messages[turnIndex]!)) turnIndex--;
+		const turn = messages[turnIndex];
+		if (turn?.role !== "assistant") return;
+		if (turn.stopReason !== "error" && turn.stopReason !== "aborted") return;
 		logger.debug("agent active context failed assistant tail stripped positionally", {
-			stopReason: tail.stopReason,
-			timestamp: tail.timestamp,
+			stopReason: turn.stopReason,
+			timestamp: turn.timestamp,
 		});
-		this.#host.agent.replaceMessages(messages.slice(0, -1));
+		this.#host.agent.replaceMessages(withoutTurnAt(messages, turnIndex));
 	}
 
 	/**
@@ -6888,12 +7193,18 @@ export class TurnRecovery {
 			// never resurrects it even when a non-turn custom row sits between them.
 			if (decision.selected) this.#appendRetryReplacedEntry(decision.selected);
 			// Remove the failed/aborted assistant message plus its synthetic tool
-			// results (same as auto-retry does before re-attempting), keeping the
-			// trailing context deliveries the continuation is sent with.
-			this.#host.agent.replaceMessages([
-				...messages.slice(0, decision.turnEnd - 1),
-				...messages.slice(conversationEnd(messages)),
-			]);
+			// results (same as auto-retry does before re-attempting), found by the
+			// calls they answer wherever they sit, keeping the replies from outside
+			// the runs after the turn (also one between it and its results), the
+			// turns it carries (on the message before it) and the trailing context
+			// deliveries the continuation is sent with.
+			const results = syntheticResultsOf(messages, decision.turnEnd);
+			this.#host.agent.replaceMessages(
+				withoutTurnAt(
+					messages.filter(message => !results.has(message)),
+					decision.turnEnd - 1,
+				),
+			);
 		} else if (decision.selected) {
 			this.#appendRetryReplacedEntry(decision.selected);
 			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
@@ -6926,6 +7237,9 @@ export class TurnRecovery {
 			generation: this.#host.promptGeneration(),
 			// An operator's retry: the attempt still open closed above, and the turn starts a fresh one.
 			claim: "none",
+			// As the automatic retry does: the replies from outside the runs after the turn it asks again stay in the
+			// live context and go out in none of its requests.
+			requestHistory: withoutTrailingRepliesOutsideRuns,
 		});
 
 		return true;
@@ -7067,17 +7381,13 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Removes only the specific failed assistant turn `selected` (and any paired tool results right after it) from the
-	 * carrier holding it in `messages`, leaving every earlier carried failure intact.
+	 * Removes only the specific failed assistant turn `selected` (and the results of its calls right after it,
+	 * {@link isResultOfTurn}) from the carrier holding it in `messages`, leaving every earlier carried failure intact.
 	 */
 	#removeSelectedLeftOutTurn(
 		messages: readonly AgentMessage[],
 		selected: AssistantMessage,
 	): AgentMessage[] | undefined {
-		const callIds = new Set<string>();
-		for (const block of selected.content) {
-			if (block.type === "toolCall") callIds.add(block.id);
-		}
 		let changed = false;
 		const next = messages.map(message => {
 			const carried = getLeftOutTurns(message);
@@ -7087,11 +7397,7 @@ export class TurnRecovery {
 			);
 			if (targetIndex < 0) return message;
 			let end = targetIndex + 1;
-			while (end < carried.length) {
-				const candidate = carried[end];
-				if (candidate.role !== "toolResult" || !callIds.has(candidate.toolCallId)) break;
-				end++;
-			}
+			while (end < carried.length && isResultOfTurn(selected, carried[end]!)) end++;
 			changed = true;
 			const remaining = [...carried.slice(0, targetIndex), ...carried.slice(end)];
 			if (remaining.length === 0) {
