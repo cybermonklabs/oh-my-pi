@@ -84,8 +84,15 @@ export interface AgentsProbe {
 	): Promise<string | undefined>;
 	/** What this worker's bus proxy answers for {@link IrcBus.sentRunsSince} (main answers it over the link). */
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): Promise<number[]>;
-	/** Register a notice sink for `ownerId` that names the conversation of its local session, if it has one here. */
-	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
+	/**
+	 * Register a notice sink for `ownerId` that names the conversation of its local session, if it has one here. With
+	 * `beforeReceipt` (a call to main), each delivery waits for it before the sink takes the notice and returns.
+	 */
+	registerPeerNoticeSink(
+		manager: AsyncJobManagerApi,
+		ownerId: string,
+		beforeReceipt?: () => Promise<void>,
+	): Promise<void>;
 	/** The instances those sinks read at each delivery, and the jobs they delivered. */
 	peerNoticeSinkLog(): Promise<{ reads: Array<string | undefined>; deliveries: string[] }>;
 	/**
@@ -349,11 +356,12 @@ const probe: AgentsProbe = {
 	},
 	sentRunsSince: async (from, to, sinceTs, sessionKey, toInstance) =>
 		IrcBus.global().sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
-	registerPeerNoticeSink: async (manager, ownerId) => {
+	registerPeerNoticeSink: async (manager, ownerId, beforeReceipt) => {
 		const session = sessions.get(ownerId);
 		manager.registerDeliverySink(
 			ownerId,
-			jobId => {
+			async jobId => {
+				if (beforeReceipt) await beforeReceipt();
 				sinkLog.deliveries.push(jobId);
 			},
 			session

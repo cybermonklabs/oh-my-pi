@@ -36,12 +36,13 @@ import {
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
 	type AsyncJobRunContext,
+	DELIVERY_REFUSED,
 	ReportCustody,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
 import type { ThreadId } from "../identity";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	ASYNC_JOB_MANAGER_KIND,
@@ -354,7 +355,18 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 				threadId,
 				manager.registerDeliverySink(
 					ownerId,
-					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
+					async (jobId, text, job) => {
+						try {
+							return await sink(jobId, text, job ? toJobWire(job) : undefined);
+						} catch (error) {
+							// The worker's link closed before its sink returned a receipt: a message's notice goes back as
+							// refused, as a closing session's sink refuses it, and on to the next owner captured with it,
+							// whatever the retention. A sink that threw would leave it to a retry that zero retention, or
+							// the end of the window, cuts off.
+							if (error instanceof RpcClosedError && job?.type === "message") return DELIVERY_REFUSED;
+							throw error;
+						}
+					},
 					instanceCheckedBySink ? { instanceCheckedBySink: true } : undefined,
 				),
 			),
