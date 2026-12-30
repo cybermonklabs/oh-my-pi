@@ -574,7 +574,7 @@ export interface AgentSessionConfig {
  * Where a piece of input came from, set only where it crosses the session's outer boundary.
  * `"outside"`: a person, or a harness on their behalf (an extension relaying a person's turn). Anything
  * else, unset included, came from inside the session: its extensions, loops, job results, queued drains,
- * other agents. It records provenance and changes no behaviour.
+ * other agents. It is an option passed at that boundary: it changes no behaviour, and nothing stores it to read back.
  */
 export type InputOrigin = "outside" | "inside";
 

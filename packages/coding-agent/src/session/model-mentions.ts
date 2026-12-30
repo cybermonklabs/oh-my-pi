@@ -157,6 +157,12 @@ export class ModelMentionRegistry {
 		return mention;
 	}
 
+	/**
+	 * The alias `resolved` gets: its reservation's, or the next `mN` that no published or reserved alias holds.
+	 * A name depends on the reservations held when it is taken and does not change, so it can differ from the name the
+	 * alias would get alone: an input that reserved `m2` while an earlier one held `m1` keeps `m2` when the earlier
+	 * one is withdrawn.
+	 */
 	#reserve(resolved: ResolvedModelMention): ModelMention {
 		const existing = this.#reserved.get(resolved.selector)?.mention;
 		if (existing && !this.#agents.has(existing.agent)) return existing;

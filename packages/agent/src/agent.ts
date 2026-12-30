@@ -384,7 +384,8 @@ export interface AgentPromptOptions {
 /**
  * A continuation that only a queued steer or an accepted opening follow-up batch authorizes. A steer
  * still queued after the dequeue hooks opens the run; otherwise the opening follow-up batch must pass
- * `accept`, so a withdrawal in the hooks never lets an unaccepted follow-up start the run.
+ * `accept` before and after its preparation, so a withdrawal in the hooks or while the batch prepares never lets an
+ * unaccepted follow-up start the run.
  */
 type FollowUpWake = {
 	/** The opening follow-up batch must still contain an input allowed to wake the run. */
@@ -1400,7 +1401,12 @@ export class Agent {
 			try {
 				const preparation = await prepare(messages, preparationSignal, queue);
 				signal.throwIfAborted();
-				if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
+				// A withdrawal while the batch prepared can remove the input that let it open the run.
+				if (
+					!preparationSignal.aborted &&
+					this.#queuedMessageClaims[queue] === claim &&
+					(!accept || accept(messages))
+				) {
 					const additional = preparation?.commit();
 					if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
 						if (preparation && additional === undefined) {

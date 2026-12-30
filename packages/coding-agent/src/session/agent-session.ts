@@ -5085,6 +5085,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return false;
 	}
 
+	/** Whether input that arrives now waits for a plugin reload or a project move before it is admitted. */
+	get isInputBlocked(): boolean {
+		return this.#inputBlocked !== undefined;
+	}
+
 	/** The session tree's cost gate; a root session's is replaced on `/new` and on a switch to another saved session. */
 	get costGate(): CostGateApi {
 		return this.#costGate;

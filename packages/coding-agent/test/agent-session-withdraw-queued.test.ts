@@ -1166,6 +1166,65 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await targetRunning;
 		}
 	});
+
+	it.each([true, false])(
+		"W19: Stop withdraws a tagged send waiting for a plugin reload on an idle session (withdraw = %p)",
+		async withdrawSend => {
+			const { session, mock } = await createSession([{ content: ["answered"] }]);
+			const reloading = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const reload = session.reloadAll(async () => {
+				reloading.resolve();
+				await release.promise;
+			});
+			let sent: Promise<SendUserInputResult> | undefined;
+			try {
+				await reloading.promise;
+				expect(session.hasRunInProgress).toBe(false);
+				sent = sendSessionUserInput(session, "sent during the reload", { deliverAs: "followUp", tag: TAG });
+				if (withdrawSend) {
+					expect(
+						withdraw(session, [TAG], { forInterrupt: true }).withdrawn.map(entry => [entry.tag, entry.state]),
+					).toEqual([[TAG, "admitting"]]);
+					await session.abort(interrupt);
+				}
+			} finally {
+				release.resolve();
+				await reload;
+			}
+			expect(await sent).toEqual({ handled: withdrawSend ? "withdrawn" : "prompt" });
+			await session.waitForIdle();
+			expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(!withdrawSend);
+			expect(mock.calls).toHaveLength(withdrawSend ? 0 : 1);
+		},
+	);
+
+	it.each([true, false])(
+		"W20: a send held in an input hook never runs in the session that replaced its own (replaced = %p)",
+		async replace => {
+			const hookEntered = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession([{ content: ["answered"] }], async () => {
+				hookEntered.resolve();
+				await releaseHook.promise;
+			});
+			const sent = sendSessionUserInput(session, "carried over +500k", { tag: TAG });
+			await hookEntered.promise;
+			if (replace) expect(await session.newSession()).toBe(true);
+			releaseHook.resolve();
+			const outcome = await sent.catch((error: unknown) => error);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(replace ? 0 : 1);
+			expect(manager.getTurnBudget().total).toBe(replace ? null : 500_000);
+			expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(!replace);
+			if (replace) {
+				expect(outcome).toBeInstanceOf(Error);
+				expect((outcome as Error).message).toBe("The session changed while processing extension input.");
+			} else {
+				expect(outcome).toEqual({ handled: "prompt" });
+			}
+		},
+	);
 	describe("tagged input effects wait for the transcript", () => {
 		const MENTION = "^anthropic/claude-sonnet-4-5";
 		const EFFECT_TEXT = `budget +500k for ${MENTION}`;
@@ -1325,6 +1384,36 @@ describe("AgentSession tagged queue withdrawal", () => {
 			},
 			7000,
 		);
+
+		it("E13: withdrawing the only wake while the held follow-up prepares keeps it suppressed", async () => {
+			const { session, mock, streamStarted } = await createParkedSession([{ content: ["resumed"] }]);
+			session.agent.setFollowUpMode("one-at-a-time");
+			const running = session.prompt("first task");
+			await streamStarted;
+			await session.prompt("before interrupt", { streamingBehavior: "followUp", tag: OTHER_TAG });
+			const prepare = session.agent.prepareQueuedMessages;
+			if (!prepare) throw new Error("the session prepares no queued input");
+			const prepared = Promise.withResolvers<{ batch: string[]; withdrawn: string[] }>();
+			session.agent.prepareQueuedMessages = async (messages, signal, queue) => {
+				session.agent.prepareQueuedMessages = prepare;
+				const preparation = await prepare(messages, signal, queue);
+				// The new follow-up authorized this older batch; take it back before the batch commits.
+				const withdrawn = withdraw(session, [TAG]).withdrawn.map(entry => entry.tag);
+				prepared.resolve({ batch: messages.map(contentText), withdrawn });
+				return preparation;
+			};
+			const aborting = session.abort(interrupt);
+			const sent = session.prompt("new after interrupt", { streamingBehavior: "followUp", tag: TAG });
+			await Promise.all([aborting, running, sent]);
+			expect(await withTimeout(prepared.promise, 5000, "the held batch was never prepared")).toEqual({
+				batch: ["before interrupt"],
+				withdrawn: [TAG],
+			});
+			await session.waitForIdle();
+			expect(session.agent.peekFollowUpQueue().map(contentText)).toEqual(["before interrupt"]);
+			expect(session.agent.state.messages.some(message => tagOf(message) === OTHER_TAG)).toBe(false);
+			expect(mock.calls).toHaveLength(1);
+		}, 7000);
 
 		it("E8: a model preflight failure does not apply a tagged opener's effects", async () => {
 			const { session, manager, mock } = await createSession([]);
