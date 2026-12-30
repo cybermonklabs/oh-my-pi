@@ -7,6 +7,9 @@
  * take it. That other process is a child process (`close-gives-up-keeps-claim-child.ts`), so a SQLite claim, an OS
  * lock this process holds, can refuse it. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
+ *
+ * An explicit claim's check that finds the journal replaced leaves it for a sibling that holds A's entries at once,
+ * the one its notice names.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
@@ -168,6 +171,7 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 						const secondClose = await settled(manager.close());
 						// The control that the claim goes once the check settled: the second process takes it now.
 						const takenAfterSettle = await secondProcessClaims(db, file);
+						await settled(reader.drain());
 						const sibling = notices[0]?.to;
 						const saved = sibling ? ((await db.row(sibling))?.content ?? "") : "";
 						const seen = {
@@ -181,13 +185,8 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 							takenAfterSettle,
 							notices: notices.map(notice => notice.reason),
 							journal: (await db.row(file))?.content === b ? "untouched" : "changed",
-							// What an explicit claim's sibling holds is the member's (init-from-cut's publish at the leave).
-							...(start === "write"
-								? {
-										siblingKeepsA: saved.includes("answer seen by A"),
-										siblingKeepsTurn: saved.includes("pending A turn"),
-									}
-								: {}),
+							siblingKeepsA: saved.includes("answer seen by A"),
+							...(start === "write" ? { siblingKeepsTurn: saved.includes("pending A turn") } : {}),
 						};
 						expect(seen, JSON.stringify(seen)).toEqual({
 							refusal: "SessionCloseNotDrainedError",
@@ -202,11 +201,78 @@ describe("a close that gives up keeps the claim while its own work still runs", 
 							takenAfterSettle: true,
 							notices: ["replaced"],
 							journal: "untouched",
-							...(start === "write" ? { siblingKeepsA: true, siblingKeepsTurn: true } : {}),
+							siblingKeepsA: true,
+							...(start === "write" ? { siblingKeepsTurn: true } : {}),
 						});
 					} finally {
 						if (!letGone) scan.letGo();
 						if (claim) await settled(claim);
+						await settled(manager.close());
+					}
+				},
+				60_000,
+			);
+		}
+
+		for (const put of ["B of A's size", "nothing"] as const) {
+			// If this regresses, an explicit claim that finds the journal replaced names a sibling in its notice, and the
+			// sibling holds none of A, before the close or after it: the close resolves with A saved nowhere.
+			it.skipIf(!url)(
+				put === "nothing"
+					? `${adapter}: an explicit claim on an unchanged journal keeps A there`
+					: `${adapter}: an explicit claim that finds the journal replaced saves A in the sibling it names`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const file = db.dir.join("sessions", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+					const old = await db.open({ claims: false });
+					const peer = await db.open({ claims: true, lease: STILL });
+					const reader = await db.open({ claims: true, lease: STILL });
+					const a = transcript(ID, "answer seen by A", db.dir.path());
+					const b = transcript(ID, "replacement by B", db.dir.path()).replace('"id":"m1"', '"id":"m2"');
+					await old.writeText(file, a);
+					await old.drain();
+					const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					expect(manager.getLeafId()).toBe("m1");
+					const replaced = put !== "nothing";
+					if (replaced) {
+						const peerRelease = await peer.acquireSessionClaim!(ID, file);
+						if (!peerRelease) throw new Error("UNKNOWN: the peer did not acquire the claim");
+						await peer.writeText(file, b);
+						await peer.drain();
+						peerRelease();
+						await peer.drain();
+					}
+					try {
+						const claimed = await settled(manager.claimOpenedSession());
+						await settled(reader.drain());
+						const target = manager.getSessionFile()!;
+						const beforeClose = (await db.row(target))?.content ?? "";
+						const closed = await settled(manager.close());
+						await settled(reader.drain());
+						const afterClose = (await db.row(target))?.content ?? "";
+						const seen = {
+							claimed,
+							closed,
+							moved: target !== file,
+							notices: notices.map(notice => notice.reason),
+							noticeNamesSibling: notices[0]?.to === target,
+							keepsABeforeClose: beforeClose.includes("answer seen by A"),
+							keepsAAfterClose: afterClose.includes("answer seen by A"),
+							journal: (await db.row(file))?.content === (replaced ? b : a) ? "untouched" : "changed",
+						};
+						expect(seen, JSON.stringify(seen)).toEqual({
+							claimed: "resolved",
+							closed: "resolved",
+							moved: replaced,
+							notices: replaced ? ["replaced"] : [],
+							noticeNamesSibling: replaced,
+							keepsABeforeClose: true,
+							keepsAAfterClose: true,
+							journal: "untouched",
+						});
+					} finally {
 						await settled(manager.close());
 					}
 				},

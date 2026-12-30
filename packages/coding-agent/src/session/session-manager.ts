@@ -4973,15 +4973,18 @@ export class SessionManager {
 	 * journal left. A session resumed from its newest compaction's cut never read the entries before the cut, and the
 	 * journal no longer proves the ones it holds now are this session's: the sibling starts at the cut
 	 * ({@link #dropUnreadHistory}), the compaction's summary standing for what came before, and the notice counts the
-	 * entries it does not keep (`notKept`).
+	 * entries it does not keep (`notKept`). The sibling is published whole here, as a lost claim's is
+	 * ({@link #onSessionClaimLost}): a claim that no write follows still leaves the session in the sibling the notice
+	 * names, and a write that waited for the check lands after this publish.
 	 */
 	#leaveReplacedJournal(): void {
 		const history = this.#history;
 		if (history) this.#dropUnreadHistory();
-		this.#moveOffSessionFile("replaced", {
+		const sibling = this.#moveOffSessionFile("replaced", {
 			why: "another writer replaced it before this session held its claim",
 			notKept: history ? { entries: history.entryCount } : undefined,
 		});
+		if (sibling) this.#rewriteSynchronously();
 	}
 
 	/**
