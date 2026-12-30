@@ -1712,8 +1712,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disconnectedMessageCount?: number;
 	/** Whether the current run sent a request to the model yet. */
 	#runRequested = false;
-	/** Whether the current run took input before it sent a request: the prompt that opened it, which no model has. */
-	#promptUnsent = false;
+	/** Whether the request the run prepares now went out: set as it goes, cleared as its reply ends. */
+	#requestSent = false;
+	/**
+	 * Whether the transcript holds input that no request carried to the model yet: a prompt that opened a run, or a
+	 * person's steer or follow-up that a later request of the run takes. It stays set across runs until a request goes.
+	 */
+	#inputUnsent = false;
 	/** The run a transition cuts, from its disconnect to its reconnect. */
 	#cutRun?: CutRun;
 	#cancelExitRecorder?: () => void;
@@ -4241,7 +4246,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
 			disconnectFromAgent: () => this.#disconnectFromAgent(),
-			interruptedUnsentPrompt: () => this.#promptUnsent,
+			interruptedUnsentPrompt: () => this.#inputUnsent,
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
@@ -6332,13 +6337,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#noteRunStart(): void {
 		this.#runRequested = false;
-		this.#promptUnsent = false;
+		this.#requestSent = false;
 	}
 
-	/** The current run's request goes out. The session streamFn calls this once the provider is about to send it. */
+	/** The current request goes out. The session streamFn calls this as the provider sends it. */
 	noteRequestSent(): void {
 		this.#runRequested = true;
-		this.#promptUnsent = false;
+		this.#requestSent = true;
+		this.#inputUnsent = false;
+	}
+
+	/**
+	 * Notes input the transcript takes. The run's next request carries it, unless the current one already went out: the
+	 * provider can tell that before the session hears of the input. Later in a run, only a person's input counts; an aside
+	 * rides the next request without a turn of its own.
+	 */
+	#noteInput(message: AgentMessage): void {
+		if (this.#requestSent) return;
+		const attribution = "attribution" in message ? message.attribution : undefined;
+		const fromPerson = attribution === "user" || (message.role === "user" && attribution !== "agent");
+		if (!this.#runRequested || fromPerson) this.#inputUnsent = true;
 	}
 
 	/**
@@ -6350,9 +6368,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const run = this.#cutRun;
 		if (!run) return;
 		// A listener can add input while it hears of this one, so the session collects until nothing is left.
-		for (let event = run.missed.shift(); event; event = run.missed.shift()) void this.#handleAgentEvent(event);
+		let tookInput = false;
+		for (let event = run.missed.shift(); event; event = run.missed.shift()) {
+			tookInput ||= event.type === "message_end";
+			void this.#handleAgentEvent(event);
+		}
 		run.unsubscribe();
 		await this.#messageEndPersistenceTail;
+		// A session with no reply yet has no file until one comes. `/new` and a switch leave it now, so it gets one.
+		if (tookInput) await this.sessionManager.ensureOnDisk();
 	}
 
 	/**
@@ -6643,8 +6667,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "turn_start") this.#streamingEditGuard.reset();
 		// Not every provider tells when it sends; a reply that starts tells too.
 		if (event.type === "message_start" && event.message.role === "assistant") this.noteRequestSent();
+		// Input after a reply goes in the run's next request.
+		if (event.type === "message_end" && event.message.role === "assistant") this.#requestSent = false;
 		if (event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
-			this.#promptUnsent = !this.#runRequested;
+			this.#noteInput(event.message);
 		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run

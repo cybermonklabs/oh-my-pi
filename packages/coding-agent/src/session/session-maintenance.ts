@@ -548,6 +548,18 @@ interface ReadyCompaction {
 	fail(error: unknown): void;
 }
 
+/** The first input after the latest reply on `branch`: what a cut run left for the model to answer. */
+function firstUnansweredInput(branch: readonly SessionEntry[]): string | undefined {
+	let first: string | undefined;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type === "compaction" || (entry.type === "message" && entry.message.role === "assistant")) break;
+		if (entry.type === "custom_message" || (entry.type === "message" && entry.message.role === "user"))
+			first = entry.id;
+	}
+	return first;
+}
+
 /** Locate a snapshot that can still be extended by the live branch's tail. */
 function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string): number {
 	const index = branch.findIndex(entry => entry.id === leafId);
@@ -1852,6 +1864,9 @@ export class SessionMaintenance {
 				// reaches the agent). The abort bump drops that prompt, so resuming on
 				// its behalf would nudge the model on the previous transcript instead.
 				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
+				// The abort below moves the generation by one. Another move while it waits (an explicit abort, a
+				// session change) ends the turn for good, so the resume keeps the generation this abort made.
+				const generationBeforeAbort = this.#host.promptGeneration();
 				this.#host.disconnectFromAgent();
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
 				unsentPrompt = this.#host.interruptedUnsentPrompt();
@@ -1859,7 +1874,7 @@ export class SessionMaintenance {
 					(interruptedActiveTurn || inheritedResume) &&
 					options?.suppressContinuation !== true &&
 					(unsentPrompt || cfgCompactionAutoContinue.get(this.#host.settings) !== false);
-				interruptedTurnGeneration = this.#host.promptGeneration();
+				interruptedTurnGeneration = generationBeforeAbort + 1;
 			}
 			if (ownsCompactionController) {
 				manualCompactionStarted = true;
@@ -2083,7 +2098,14 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			// Input no model has had yet goes on verbatim: the turn that resumes answers it.
+			const preparation = prepareCompaction(
+				pathEntries,
+				effectiveSettings,
+				activeModel,
+				this.#tokenizer,
+				this.#host.interruptedUnsentPrompt() ? firstUnansweredInput(pathEntries) : undefined,
+			);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];

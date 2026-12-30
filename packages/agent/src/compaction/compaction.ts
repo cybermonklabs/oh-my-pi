@@ -1601,9 +1601,11 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	/** An entry the compaction keeps verbatim, with all after it, whatever the budget (input no model has had yet). */
+	keepFromEntryId?: string,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, keepFromEntryId),
 	);
 }
 
@@ -1612,6 +1614,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	keepFromEntryId: string | undefined,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1719,7 +1722,15 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const keepFrom =
+		keepFromEntryId === undefined ? -1 : compactionEntries.findIndex(entry => entry.id === keepFromEntryId);
+	if (keepFrom !== -1 && keepFrom < cutPoint.firstKeptEntryIndex) {
+		const turnStartIndex = isTurnStartEntry(compactionEntries[keepFrom])
+			? -1
+			: findTurnStartIndex(compactionEntries, keepFrom, 0);
+		cutPoint = { firstKeptEntryIndex: keepFrom, turnStartIndex, isSplitTurn: turnStartIndex !== -1 };
+	}
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
