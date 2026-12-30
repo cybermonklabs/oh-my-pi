@@ -199,8 +199,10 @@ pub(crate) struct Host {
 	/// this host; see [`Sigpipe`].
 	sigpipe:               Arc<Sigpipe>,
 	/// Requests to the adapter's [`CommandRunner`]; `None` unless the utility
-	/// set [`Utility::RUNS_COMMANDS`].
-	commands:              Option<flume::Sender<CommandRequest>>,
+	/// set [`Utility::RUNS_COMMANDS`]. The adapter owns the queue
+	/// ([`Requests`]) and this holds it weakly, so the requests still in it go
+	/// when the adapter stops serving.
+	commands:              Option<flume::WeakSender<CommandRequest>>,
 	/// Raised when the utility reports an error yet goes on; `None` when the
 	/// shell asked for no such report.
 	reported_error:        Option<Arc<AtomicBool>>,
@@ -1232,7 +1234,7 @@ impl Host {
 	/// Failures to run the command itself surface from [`RunningCommand::wait`].
 	pub fn spawn_command(&mut self, command: ShellCommand) -> io::Result<RunningCommand> {
 		let (commands, request, response) = self.enqueue(command)?;
-		commands.send(request).map_err(|_| cancelled_command())?;
+		send_request(&commands, request)?;
 		Ok(RunningCommand { response })
 	}
 
@@ -1254,7 +1256,7 @@ impl Host {
 	pub async fn spawn_command_async(&mut self, command: ShellCommand) -> io::Result<RunningCommandAsync> {
 		let _ = self.drain_output(true).await;
 		let (commands, request, response) = self.enqueue(command)?;
-		commands.send_async(request).await.map_err(|_| cancelled_command())?;
+		send_request(&commands, request)?;
 		Ok(RunningCommandAsync { response })
 	}
 
@@ -1263,7 +1265,11 @@ impl Host {
 	fn enqueue(
 		&mut self,
 		mut command: ShellCommand,
-	) -> io::Result<(flume::Sender<CommandRequest>, CommandRequest, flume::Receiver<io::Result<CommandStatus>>)> {
+	) -> io::Result<(
+		flume::WeakSender<CommandRequest>,
+		CommandRequest,
+		flume::Receiver<io::Result<CommandStatus>>,
+	)> {
 		let Some(commands) = self.commands.clone() else {
 			return Err(io::Error::new(
 				io::ErrorKind::Unsupported,
@@ -1275,6 +1281,15 @@ impl Host {
 		let _ = self.stderr.flush();
 		Ok((commands, CommandRequest { command, reply }, response))
 	}
+}
+
+/// Sends `request` into the adapter's queue ([`Requests`]); fails with
+/// [`cancelled_command`] once the adapter has stopped serving. The strong
+/// sender lives for the send alone: kept, it would keep the queue, and a
+/// request in it, past the adapter's end.
+fn send_request(requests: &flume::WeakSender<CommandRequest>, request: CommandRequest) -> io::Result<()> {
+	let requests = requests.upgrade().ok_or_else(cancelled_command)?;
+	requests.send(request).map_err(|_| cancelled_command())
 }
 
 /// A command started by [`Host::spawn_command_async`].
@@ -2384,9 +2399,11 @@ pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 	});
 
 	// Respect shell abort/`timeout`. On cancel `drive` sets the host's cancel
-	// flag, which makes a blocked stdin read return EOF, and drops the runner,
-	// which fails any later `spawn_command`; the utility unwinds cleanly
-	// (flushing what it already produced) and the blocking task completes.
+	// flag, which makes a blocked stdin read fail as cancelled, and drops the
+	// runner and the queue of requests ([`Requests`]): a later `spawn_command`
+	// fails, and a command still queued never starts and its wait ends. The
+	// utility unwinds cleanly (flushing what it already produced) and the
+	// blocking task completes.
 	// The blocking thread cannot be dropped, so it is always awaited: no
 	// detached thread keeps writing to the builtin's descriptors.
 	drive(spec, cancel, cancel_flag, commands, async { handle.await.ok() }, false).await
@@ -2408,7 +2425,27 @@ pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -
 }
 
 /// The runner serving a utility's command requests, and the requests.
-type Commands = (Box<dyn CommandRunner>, flume::Receiver<CommandRequest>);
+type Commands = (Box<dyn CommandRunner>, Requests);
+
+/// The queue of a utility's command requests, which the adapter owns: the
+/// host only holds a weak sender ([`Host::spawn_command`]), so dropping
+/// this (the run was cancelled, or its task aborted) drops every request
+/// still in it. Each takes its reply along, which ends the utility's wait
+/// for it as [`cancelled_command`]; its command never starts. A queue the
+/// host kept open would hold them, and that wait, for good.
+struct Requests {
+	queue: flume::Receiver<CommandRequest>,
+	/// The queue's only strong sender: the host's sends upgrade from it.
+	_open: flume::Sender<CommandRequest>,
+}
+
+#[cfg(test)]
+impl Requests {
+	/// Whether no request waits to be served.
+	fn is_empty(&self) -> bool {
+		self.queue.is_empty()
+	}
+}
 
 /// A utility ready to run: parsed arguments, its host, and the adapter's
 /// cancellation and command-serving state.
@@ -2457,9 +2494,9 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 	let cancel_flag = host.cancel_flag();
 	let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel_flag));
 	let commands = runner.map(|runner| {
-		let (sender, requests) = flume::unbounded();
-		host.commands = Some(sender);
-		(runner, requests)
+		let (open, queue) = flume::unbounded();
+		host.commands = Some(open.downgrade());
+		(runner, Requests { queue, _open: open })
 	});
 	Ok(Prepared { parsed, host, commands, cancel, cancel_flag, _cancel_on_drop: cancel_on_drop })
 }
@@ -2494,6 +2531,8 @@ async fn drive(
 			biased;
 			() = &mut cancelled => {
 				cancel_flag.store(true, Ordering::Relaxed);
+				// Nothing more starts, and each request still queued goes
+				// unanswered, which ends the utility's wait for it.
 				drop(commands.take());
 				if abandon && !spec.owns_cancellation {
 					drain(&mut running).await;
@@ -2511,7 +2550,7 @@ async fn drive(
 				let interrupted = cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
 				break final_status(spec.owns_cancellation, interrupted, result);
 			},
-			Some(request) = next_request(commands.as_ref().map(|(_, requests)| requests)) => {
+			Some(request) = next_request(commands.as_ref().map(|(_, requests)| &requests.queue)) => {
 				if let Some((runner, _)) = commands.as_mut() {
 					// The answer goes nowhere once the utility stopped waiting
 					// (it was cancelled); the command still runs to its end.
@@ -2550,8 +2589,8 @@ async fn drain<F: Future>(running: &mut FuturesUnordered<F>) {
 	while running.next().await.is_some() {}
 }
 
-/// The next [`Host::spawn_command`] request, or `None` once the utility has
-/// dropped its host (or never had a runner).
+/// The next [`Host::spawn_command`] request; `None` only without a runner,
+/// since the adapter keeps its queue open ([`Requests`]).
 async fn next_request(requests: Option<&flume::Receiver<CommandRequest>>) -> Option<CommandRequest> {
 	match requests {
 		Some(requests) => requests.recv_async().await.ok(),
@@ -4440,6 +4479,97 @@ mod testing {
 			assert_eq!(final_status(false, false, Some(3)), 3);
 			assert_eq!(final_status(true, false, None), 1);
 		}
+	}
+
+	/// A runner that counts the commands it is asked to start and reports
+	/// each one as having exited 0 at once.
+	#[cfg(feature = "util.xargs")]
+	struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+	#[cfg(feature = "util.xargs")]
+	impl super::CommandRunner for Counting {
+		fn start(
+			&mut self,
+			_command: super::ShellCommand,
+		) -> futures::future::BoxFuture<'static, io::Result<super::CommandStatus>> {
+			self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Box::pin(std::future::ready(Ok(super::CommandStatus::Exited(0))))
+		}
+	}
+
+	/// The run is cancelled while a command xargs asked for still waits in
+	/// the adapter's queue: the command never starts, xargs's wait for it
+	/// ends, and the run ends with the cancellation's status.
+	///
+	/// This is the order of a real abort of `producer | xargs cmd`: the
+	/// cancellation kills the producer, xargs reads the end of its input
+	/// before the adapter raised the flag `Host::is_cancelled` reads, asks
+	/// for the command of the arguments it holds, and the adapter, woken by
+	/// both, takes the cancellation first. The test fixes that order before
+	/// the adapter is first polled: xargs (input `/dev/null`) has asked for
+	/// `echo`, then the token fires, then `drive` runs. A queued request
+	/// that outlives the adapter's end of the queue keeps its reply from
+	/// ever coming, and xargs waits in `RunningCommand::wait_any` for good:
+	/// the runtime thread never sends, and the test fails at its 5 s bound
+	/// rather than hanging.
+	#[cfg(feature = "util.xargs")]
+	#[test]
+	fn a_command_still_queued_when_the_run_is_cancelled_never_starts_and_ends_its_wait() {
+		use std::{
+			sync::{
+				atomic::{AtomicUsize, Ordering},
+				mpsc::{RecvTimeoutError, channel},
+			},
+			time::Duration,
+		};
+
+		use crate::xargs::Xargs;
+
+		let started = Arc::new(AtomicUsize::new(0));
+		let mut invocation = crate::extras::Invocation::new(
+			vec![OsString::from("xargs"), OsString::from("echo")],
+			std::env::temp_dir(),
+			omp_vfs::Fs::native(),
+		);
+		let null =
+			std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).expect("null device");
+		invocation.stdio[0] = crate::extras::Fd::File(null);
+		let token = CancellationToken::new();
+		invocation.cancel = Some(token.clone());
+		invocation.commands = Some(Box::new(Counting(Arc::clone(&started))));
+		let (done, finished) = channel();
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.expect("runtime");
+			let status = runtime.block_on(async {
+				let spec = Spec::of_sync::<Xargs>();
+				let Ok(super::Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop }) =
+					super::prepare::<Xargs>(invocation, spec)
+				else {
+					panic!("`xargs echo` did not parse");
+				};
+				let body = tokio::task::spawn_blocking(move || run_caught::<Xargs>(parsed, &mut host));
+				// xargs reads the end of its input at once and asks for `echo`;
+				// nothing serves the queue before `drive` runs.
+				while commands.as_ref().is_some_and(|(_, requests)| requests.is_empty()) {
+					std::thread::yield_now();
+				}
+				token.cancel();
+				super::drive(spec, cancel, cancel_flag, commands, async { body.await.ok() }, false).await
+			});
+			let _ = done.send(status);
+		});
+		let status = match finished.recv_timeout(Duration::from_secs(5)) {
+			Ok(status) => status,
+			Err(RecvTimeoutError::Timeout) => {
+				panic!("DEADLINE fired: xargs still waited for a command the cancelled run never started")
+			},
+			Err(RecvTimeoutError::Disconnected) => panic!("the runtime thread ended without a status; it panicked"),
+		};
+		assert_eq!(status, super::INTERRUPTED_EXIT_CODE, "a cancelled run reports 130");
+		assert_eq!(started.load(Ordering::SeqCst), 0, "a command asked for after the cancellation started");
 	}
 
 	#[cfg(unix)]
