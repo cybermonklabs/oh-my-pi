@@ -39,7 +39,7 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -164,6 +164,11 @@ type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
 	| ((req: CreateElicitationRequest) => Promise<CreateElicitationResponse>);
+type FakeCustomPromptOptions = {
+	streamingBehavior?: "steer" | "followUp";
+	queueChipText?: string;
+	throwOnDrop?: boolean;
+};
 
 class FakeAgentSession {
 	sessionManager: SessionManager;
@@ -185,7 +190,7 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
+	customMessageOptions: Array<FakeCustomPromptOptions | undefined> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -265,7 +270,7 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
+		options?: FakeCustomPromptOptions,
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -2031,6 +2036,49 @@ describe("ACP agent", () => {
 				}
 			},
 		);
+
+		it("answers a prompt that the cost cap refuses before any model request", async () => {
+			const cwd = harnessDir().path();
+			const sessionManager = SessionManager.inMemory(cwd);
+			sessionManager.appendMessage(userMessage("Earlier work."));
+			sessionManager.appendMessage(costing(1));
+			const { session, mock } = createTestSession({
+				responses: [answer],
+				sessionManager,
+				settings: { "session.maxCost": 0.5 },
+			});
+			const clientToAgent = new TransformStream<Uint8Array>();
+			const agentToClient = new TransformStream<Uint8Array>();
+			const client = new ClientSideConnection(
+				() => ({
+					requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+					sessionUpdate: async () => {},
+				}),
+				ndJsonStream(clientToAgent.writable, agentToClient.readable),
+			);
+			const server = createAcpConnection(
+				ndJsonStream(agentToClient.writable, clientToAgent.readable),
+				async () => session,
+			);
+			try {
+				await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				const answered = await rejection(
+					client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] }),
+				);
+				expect(answered).toMatchObject({
+					code: -32603,
+					data: { message: expect.stringContaining("Cost cap reached"), retryable: false, code: "cost_cap" },
+				});
+				expect(mock.calls).toHaveLength(0);
+				await client.closeSession({ sessionId });
+			} finally {
+				await clientToAgent.writable.close();
+				await server.closed;
+				await agentToClient.writable.close();
+				await client.closed;
+			}
+		});
 	});
 
 	it("replays assistant tool calls and matching results without duplicating the start", async () => {
@@ -2253,7 +2301,7 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", throwOnDrop: true });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
@@ -3451,6 +3499,37 @@ describe("ACP agent", () => {
 		expect(response.stopReason).toBe("end_turn");
 		expect(session.forcedToolChoice).toBe("bash");
 		expect(session.promptCalls).toEqual(["/local-command"]);
+	});
+
+	it.each([
+		{ kind: "prompt", text: "dropped" },
+		{ kind: "/force residual prompt", text: "/force read dropped" },
+		{ kind: "skill command", text: "/skill:sample dropped" },
+	])("answers a $kind that the session drops before its run starts", async ({ text }) => {
+		const { harness, sessionId, session } = await openSession();
+		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
+		// Without `throwOnDrop` a drop resolves like a started run, and no `agent_end` follows.
+		let drop = true;
+		const dropped = Promise.withResolvers<void>();
+		const prompt = session.prompt.bind(session);
+		const promptCustomMessage = session.promptCustomMessage.bind(session);
+		session.prompt = async (input: string, options?: { throwOnDrop?: boolean }) => {
+			if (!drop) return prompt(input);
+			dropped.resolve();
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		session.promptCustomMessage = async (message, options) => {
+			if (!drop) return promptCustomMessage(message);
+			dropped.resolve();
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+		};
+		const answer = promptText(harness, sessionId, text);
+		await dropped.promise;
+		expect(await settlesThisTick(answer)).toBe(true);
+		expect(await answer).toMatchObject({ stopReason: "cancelled" });
+		drop = false;
+		expect((await promptText(harness, sessionId, "next")).stopReason).toBe("end_turn");
 	});
 
 	it.each([
