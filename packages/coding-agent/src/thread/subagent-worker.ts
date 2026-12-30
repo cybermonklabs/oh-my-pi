@@ -207,13 +207,7 @@ export class SubagentWorker implements WorkerPeer {
 		return this.#runs;
 	}
 
-<<<<<<< HEAD
 	/** Runs plus holds ({@link retain}); a worker at 0 is idle. */
-||||||| 571236a1085b
-	/** Runs plus resident holds ({@link retain}); a worker at 0 is idle. */
-=======
-	/** Runs plus holds for open sessions or awaited calls ({@link retain}). A worker at 0 is idle. */
->>>>>>> 899836acd5f0
 	get load(): number {
 		return this.#runs + this.#holds;
 	}
@@ -234,14 +228,6 @@ export class SubagentWorker implements WorkerPeer {
 	}
 
 	/**
-<<<<<<< HEAD
-	 * Hold the worker for a resident (an open session, a revive) or for a call main awaits here (a
-	 * command to a session homed here, an agent's release hook): keeps it and the process alive and
-	 * its idle shutdown off, without counting for placement. The release fn is idempotent.
-||||||| 571236a1085b
-	 * Hold the worker for a resident (an open session, a revive): keeps it and the process
-	 * alive and its idle shutdown off, without counting for placement. The release fn is idempotent.
-=======
 	 * Settles once the worker's thread has stopped, after {@link terminate} or its own exit: Bun
 	 * stops the thread after `terminate()` returns, and the descriptors it opened (its session
 	 * leases among them) close only then. See {@link WorkerPeer.ended}.
@@ -251,10 +237,9 @@ export class SubagentWorker implements WorkerPeer {
 	}
 
 	/**
-	 * Keep the worker and process alive and defer idle shutdown for an open session or an awaited call,
-	 * such as a session command, release hook, or revive. The hold does not count toward placement.
-	 * The returned release is idempotent.
->>>>>>> 899836acd5f0
+	 * Hold the worker for a resident (an open session, a revive) or for a call main awaits here (a
+	 * command to a session homed here, an agent's release hook): keeps it and the process alive and
+	 * its idle shutdown off, without counting for placement. The release fn is idempotent.
 	 */
 	retain(): () => void {
 		this.#holds++;

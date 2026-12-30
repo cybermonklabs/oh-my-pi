@@ -815,17 +815,13 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
-<<<<<<< HEAD
 	restartRequest: publisher => {
 		publisher.session.requests.live?.restart();
 	},
 	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
 	rawSseText: publisher => publisher.rawSseText(),
 	renderTranscript: (publisher, options) => publisher.session.renderTranscript(options),
-||||||| 571236a1085b
-=======
 	subagentParentInputs: (publisher, id, descriptors) => serveSubagentParentInputs(publisher.session, id, descriptors),
->>>>>>> 0937feb22ad2
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

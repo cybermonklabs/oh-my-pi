@@ -458,16 +458,15 @@ function registerAuthErrors(): void {
 	if (authErrorsRegistered) return;
 	authErrorsRegistered = true;
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
-<<<<<<< HEAD
 	registerRpcError("SealedCredentialError", message => {
 		const error = new SealedCredentialError("");
-||||||| 571236a1085b
-=======
+		error.message = message;
+		return error;
+	});
 	registerRpcError("AccountPoolUnavailableError", message => {
 		// A worker's turn must read the pool error's own class: that is what makes its key
 		// failure retryable rather than the end of the turn.
 		const error = new AccountPoolUnavailableError("", undefined);
->>>>>>> 899836acd5f0
 		error.message = message;
 		return error;
 	});

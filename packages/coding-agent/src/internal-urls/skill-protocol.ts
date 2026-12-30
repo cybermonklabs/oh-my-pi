@@ -335,7 +335,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			// Most such names are not MCP resources at all, so one budget caps deferred startup (which
 			// never returns while a handshake hangs and the startup window is 0) plus the catalog wait.
 			const deadline = Date.now() + UNKNOWN_SKILL_MCP_WAIT_MS;
-<<<<<<< HEAD
+			// The calling session's own manager first (see `McpProtocolHandler.resolve`).
 			let mcpManager: MCPManagerApi | undefined = context?.session?.mcpManager;
 			if (!mcpManager && context?.session?.enableMCP !== false) {
 				try {
@@ -350,36 +350,6 @@ export class SkillProtocolHandler implements ProtocolHandler {
 					logger.debug("MCP startup failed while resolving an unknown skill", { url: url.href, error: loadError });
 					throw error;
 				}
-||||||| 571236a1085b
-			let mcpManager: MCPManagerApi | undefined;
-			try {
-				mcpManager = await withTimeout(
-					MCPManager.load(),
-					UNKNOWN_SKILL_MCP_WAIT_MS,
-					"MCP startup outlasted the unknown-skill wait",
-					context?.signal,
-				);
-			} catch (loadError) {
-				if (context?.signal?.aborted) throw loadError;
-				logger.debug("MCP startup failed while resolving an unknown skill", { url: url.href, error: loadError });
-				throw error;
-=======
-			let mcpManager: MCPManagerApi | undefined;
-			try {
-				// The calling session's own manager first (see `McpProtocolHandler.resolve`).
-				mcpManager =
-					context?.session?.mcpManager ??
-					(await withTimeout(
-						MCPManager.load(),
-						UNKNOWN_SKILL_MCP_WAIT_MS,
-						"MCP startup outlasted the unknown-skill wait",
-						context?.signal,
-					));
-			} catch (loadError) {
-				if (context?.signal?.aborted) throw loadError;
-				logger.debug("MCP startup failed while resolving an unknown skill", { url: url.href, error: loadError });
-				throw error;
->>>>>>> 899836acd5f0
 			}
 			const resource =
 				mcpManager &&
@@ -421,22 +391,10 @@ export class SkillProtocolHandler implements ProtocolHandler {
 				context?.containSkillPaths === true,
 			);
 		} catch (error) {
-<<<<<<< HEAD
 			const hasMcp =
 				context?.session?.mcpManager !== undefined ||
 				(context?.session?.enableMCP !== false && MCPManager.available());
 			if (error instanceof UnknownSkillError && !options?.localOnly && hasMcp) return null;
-||||||| 571236a1085b
-			if (error instanceof UnknownSkillError && !options?.localOnly && MCPManager.available()) return null;
-=======
-			if (
-				error instanceof UnknownSkillError &&
-				!options?.localOnly &&
-				(context?.session?.mcpManager !== undefined || MCPManager.available())
-			) {
-				return null;
-			}
->>>>>>> 899836acd5f0
 			throw error;
 		}
 		return options?.create || target.stats ? target.path : null;

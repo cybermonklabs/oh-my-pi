@@ -62,7 +62,8 @@ export class HelpProtocolHandler implements ProtocolHandler {
 	}
 
 	#topics(session: ToolSession, name: string): Readonly<Record<string, string>> {
-<<<<<<< HEAD
+		const refusal = session.heldToolRefusal?.(name);
+		if (refusal !== undefined) throw new ToolError(refusal);
 		// createTools can populate the registry without installing the SDK lookup.
 		const tool =
 			name === "read" && !session.getToolByName ? session.toolRegistry?.get(name) : session.getToolByName?.(name);
@@ -72,27 +73,6 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		// but not when the session's registry explicitly omits read.
 		if (name === "read" && this.urlReference && (tool || (!session.getToolByName && !session.toolRegistry))) {
 			return getReadDocTopics(session.settings, this.urlReference());
-||||||| 571236a1085b
-		const tool = session.getToolByName?.(name);
-		const topics =
-			tool?.docTopics?.() ??
-			(name === "eval" && !tool
-				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
-				: undefined);
-		if (!topics) {
-			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
-=======
-		const refusal = session.heldToolRefusal?.(name);
-		if (refusal !== undefined) throw new ToolError(refusal);
-		const tool = session.getToolByName?.(name);
-		const topics =
-			tool?.docTopics?.() ??
-			(name === "eval" && !tool
-				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
-				: undefined);
-		if (!topics) {
-			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
->>>>>>> 899836acd5f0
 		}
 		// A session without eval still serves the eval docs its assignments link.
 		if (name === "eval" && !tool) {

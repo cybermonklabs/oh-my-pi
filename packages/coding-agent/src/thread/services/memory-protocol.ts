@@ -16,12 +16,7 @@ import type {
 	GetMentalModelOptions,
 	HindsightBankConfig,
 	HindsightClientApi,
-<<<<<<< HEAD
 	HindsightRequestOptions,
-||||||| 571236a1085b
-=======
-	HindsightOperationStatus,
->>>>>>> 899836acd5f0
 	ListDocumentsOptions,
 	ListDocumentsResponse,
 	ListMemoriesOptions,
@@ -94,7 +89,6 @@ export type HindsightClientProtocol = {
 	refreshMentalModel: RpcMethod<[bankId: string, mentalModelId: string], RefreshMentalModelResponse>;
 	deleteMentalModel: RpcMethod<[bankId: string, mentalModelId: string], boolean>;
 	getMentalModelHistory: RpcMethod<[bankId: string, mentalModelId: string], MentalModelHistoryEntry[]>;
-	getOperation: RpcMethod<[bankId: string, operationId: string], HindsightOperationStatus>;
 	getBankConfig: RpcMethod<[bankId: string], HindsightBankConfig>;
 };
 

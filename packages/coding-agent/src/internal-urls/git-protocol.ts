@@ -655,23 +655,13 @@ async function resolveDiff(
 	let heading: string;
 	let immutable = false;
 	switch (mode) {
-<<<<<<< HEAD
 		case "uncommitted": {
 			// An unborn HEAD has no tree; everything tracked is new relative to the empty tree.
 			const headCommit = (await repo.head(signal)).commit;
-			options = { base: headCommit ?? EMPTY_TREE };
+			options = { base: headCommit ?? EMPTY_TREE, files: REPOSITORY_PATHSPEC };
 			heading = headCommit
 				? "Uncommitted changes (HEAD → working tree)"
 				: "Uncommitted changes (unborn HEAD → working tree)";
-||||||| 571236a1085b
-		case "uncommitted":
-			options = { base: "HEAD" };
-			heading = "Uncommitted changes (HEAD → working tree)";
-=======
-		case "uncommitted":
-			options = { base: "HEAD", files: REPOSITORY_PATHSPEC };
-			heading = "Uncommitted changes (HEAD → working tree)";
->>>>>>> 899836acd5f0
 			break;
 		}
 		case "staged":

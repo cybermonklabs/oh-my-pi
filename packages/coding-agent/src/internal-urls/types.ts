@@ -181,14 +181,10 @@ export interface SchemeHost {
 	subagent: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
-<<<<<<< HEAD
 	/** The session may read MCP resources; false (an agent with `mcp: none`) hides `mcp://`. Default: true. */
 	mcpUriAccess?: boolean;
-||||||| 571236a1085b
-=======
 	/** Tool names the system prompt counts as present (its `tools`, mounted tool commands included); omitted means none. */
 	tools?: readonly string[];
->>>>>>> 899836acd5f0
 }
 
 /**

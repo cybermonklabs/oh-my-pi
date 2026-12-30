@@ -209,15 +209,9 @@ export async function runFollowUpTurnOnHome(
 
 /**
  * Main thread: cold-revive the agent of `spec` where `pool` places it, like a fresh spawn: in a
-<<<<<<< HEAD
- * worker (returning its mirror) or through `reviveHere` on this thread. Once `wait` aborts (the
- * caller stopped waiting), the revive no longer counts on its worker, so it keeps nothing alive.
-||||||| 571236a1085b
- * worker (returning its mirror) or through `reviveHere` on this thread.
-=======
  * worker (returning its mirror), its live inputs bridged as a run's are, or through `reviveHere`
- * on this thread.
->>>>>>> 899836acd5f0
+ * on this thread. Once `wait` aborts (the caller stopped waiting), the revive no longer counts on
+ * its worker, so it keeps nothing alive.
  */
 export async function revivePersistedPlaced(
 	pool: SubagentWorkerPool,
@@ -234,17 +228,19 @@ export async function revivePersistedPlaced(
 	}
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
-<<<<<<< HEAD
-		return await placement.worker.link.call("revivePersisted", { ...spec, sessionStorage: undefined }, expected);
-||||||| 571236a1085b
-		return await placement.worker.link.call("revivePersisted", spec, expected);
-=======
 		return await placement.worker.link.call(
 			"revivePersisted",
-			bridgePersistedReviveSpec({ ...spec, storage: undefined }),
+			bridgePersistedReviveSpec(
+<<<<<<< HEAD
+				{ ...spec, sessionStorage: undefined },
+||||||| 571236a1085b
+				spec,
+=======
+				{ ...spec, storage: undefined },
+>>>>>>> 899836acd5f0
+			),
 			expected,
 		);
->>>>>>> 899836acd5f0
 	} finally {
 		// A worker-homed revived session's open mirror retains its worker from here on.
 		wait?.removeEventListener("abort", placement.release);
