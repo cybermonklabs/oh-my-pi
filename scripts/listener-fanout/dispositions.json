@@ -4,16 +4,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/activity/index.ts",
-			"line": 698,
-			"fingerprint": "d53fc25634b7ed8c6d9dedfad6b3183eb0b604c1f5d674924d595bf9133a9c09",
+			"line": 699,
+			"fingerprint": "03ef036c030a63150ff51d429e1520576c1d42f4ac48d89cc13b355f2b511401",
 			"row": 1,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "observer",
 			"policy": "Deliver every observer, log failures and preserve the committed operation or its actual outcome.",
 			"commit": 4,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "Journal/activity state is already updated and revision bumped. Do not abort a transcript-read refresh or its siblings."
+			"siteRule": "Publish the updated activity rows and revision. Complete the transcript refresh and advance the remote cursor despite observer failures.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -1530,16 +1531,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/downloads/activity.ts",
-			"line": 57,
-			"fingerprint": "4c1c16a3fa594ae67f78887c43e68d52c544eac3cebeaa345e7df06ecd5c51fc",
+			"line": 60,
+			"fingerprint": "8fe700f3bc9fd20721d4481aab58e3c7cc94e03af2cf63da94c3e2c5ac983da8",
 			"row": 16,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "observer",
 			"policy": "Deliver every observer, log failures and preserve the committed operation or its actual outcome.",
 			"commit": 4,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "Status is HUD telemetry; keep a fresh snapshot per observer and status sequence. Return work result, or rethrow its exact rejection after failed status; tracker does not throw for notification errors."
+			"siteRule": "Status is HUD telemetry; keep a fresh snapshot per observer and status sequence. Return work result, or rethrow its exact rejection after failed status; tracker does not throw for notification errors.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -2817,15 +2819,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/launch/services.ts",
-			"line": 90,
-			"fingerprint": "586ab00ee2d914d7d2f34a29729befd51029cdd92b1736c6a4437075eb5d5f51",
+			"line": 91,
+			"fingerprint": "4825e8d6e36b53f373c78f3f38308342a42e493329ce2dd1c3561e2e7f78bb61",
 			"row": 51,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "completion",
 			"policy": "Isolate service observer errors and finish launch bookkeeping and lifecycle publication in their original order.",
 			"commit": 4,
 			"treeCBehavior": "A throwing launch observer skips later observers and escapes the completion or lifecycle callback.",
-			"censusRationale": "The caller also owns launch bookkeeping and completion delivery after notifications."
+			"censusRationale": "The caller also owns launch bookkeeping and completion delivery after notifications.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -2833,15 +2836,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/launch/services.ts",
-			"line": 98,
-			"fingerprint": "a29e28c576af51f664987ceadc19589bd7fb08e7328aa25fc24a217e1e5bc793",
+			"line": 99,
+			"fingerprint": "e1725e0a5726e06c79f118d81cd6c9a2655a6caaac263db85a7e74048dc01b49",
 			"row": 52,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "completion",
 			"policy": "Isolate service observer errors and finish launch bookkeeping and lifecycle publication in their original order.",
 			"commit": 4,
 			"treeCBehavior": "A throwing launch observer skips later observers and escapes the completion or lifecycle callback.",
-			"censusRationale": "The caller also owns launch bookkeeping and completion delivery after notifications."
+			"censusRationale": "The caller also owns launch bookkeeping and completion delivery after notifications.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -2849,15 +2853,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/launch/services.ts",
-			"line": 106,
-			"fingerprint": "af7a6cd64e0c2766f49d69a15b1a04ea748bd2470d9eb768cd765c780c1351f7",
+			"line": 107,
+			"fingerprint": "77c32831b43c325c6be465849f5a84a6e878d2b2a2847f0ad632afd23943e25e",
 			"row": 53,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "completion",
 			"policy": "Isolate service observer errors and finish launch bookkeeping and lifecycle publication in their original order.",
 			"commit": 4,
 			"treeCBehavior": "A throwing launch observer skips later observers and escapes the completion or lifecycle callback.",
-			"censusRationale": "The caller also owns launch bookkeeping and completion delivery after notifications."
+			"censusRationale": "The caller also owns launch bookkeeping and completion delivery after notifications.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3851,16 +3856,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-subagents.ts",
-			"line": 191,
-			"fingerprint": "20f17ec38c60c3ac79821feac38286a21c4db286ec8c54adaea3b21c005d7e2c",
+			"line": 192,
+			"fingerprint": "d043c5bbd89d4186840da889a1d0be09068b1c0be80bb7e878f5244a2433ceb1",
 			"row": 75,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "observer",
 			"policy": "Deliver every observer, log failures and preserve the committed operation or its actual outcome.",
 			"commit": 4,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "Clear and dispose must finish releasing listener ownership; onChange observes the roster after changes and cannot fail the RPC host."
+			"siteRule": "Publish the empty roster after clear and retain its change subscribers. On disposal, publish the empty roster and then release the subscriptions.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -4487,16 +4493,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/session/agent-session.ts",
-			"line": 19716,
-			"fingerprint": "04cc7c98310c99092fc4f2f3fcc84118aae8d87da7c4a93797d74c8b63ae363f",
+			"line": 19717,
+			"fingerprint": "457b20438b5ea412bc97f4ebe64e2c48762f83d7632fc0780d7010c96a9d3ac4",
 			"row": 87,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "observer",
 			"policy": "Deliver every observer, log failures and preserve the committed operation or its actual outcome.",
 			"commit": 4,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "Hold acquisition must return the release closure; preserve wake bookkeeping and the worker-state publisher after an observer fails."
+			"siteRule": "Hold acquisition must return the release closure; preserve wake bookkeeping and the worker-state publisher after an observer fails.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5288,16 +5295,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/stream/streamer.ts",
-			"line": 396,
-			"fingerprint": "8e9020e3e17b22fdd1f81567558e92dd02a59722cdac893a915a21bb398f68ec",
+			"line": 397,
+			"fingerprint": "f408551837e15dbabb057b4846a435c85da06c73a7c75bc8a5b7d7f356a30e36",
 			"row": 95,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "observer",
 			"policy": "Deliver every observer, log failures and preserve the committed operation or its actual outcome.",
 			"commit": 4,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "A console subscriber observes StreamMuxHost events; preserve connection/reconnect and other pane events."
+			"siteRule": "A console subscriber observes StreamMuxHost events; preserve connection/reconnect and other pane events.",
+			"helper": "notifyObservers"
 		}
 	],
 	[

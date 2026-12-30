@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { activityOneLine, compareActivityRows } from "@oh-my-pi/pi-tui/overlays/agent-activity";
 import type {
 	AgentActivityRow,
@@ -695,6 +696,6 @@ export class AgentActivityIndex {
 
 	#notify(): void {
 		this.#revision++;
-		for (const listener of this.#listeners) listener();
+		notifyObservers(this.#listeners, listener => listener(), "Agent activity observer failed");
 	}
 }
