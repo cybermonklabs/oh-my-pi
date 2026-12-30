@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool call arguments padded past OpenAI's length limit with JSON whitespace no longer fail requests ([#22945](https://github.com/can1357/oh-my-pi/pull/22945))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

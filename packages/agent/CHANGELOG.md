@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI V1 remote compaction removes excess JSON whitespace from oversized stored tool call arguments before it checks whether the request fits.
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed
