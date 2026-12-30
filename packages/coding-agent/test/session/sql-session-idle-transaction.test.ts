@@ -2019,13 +2019,16 @@ postgresTest(
 			expect(kept()).toHaveLength(1);
 
 			const load = storage.load.bind(storage);
-			let destinationLoads = 0;
+			let destinationLoaded = false;
 			using _gate = spyOn(storage, "load").mockImplementation(async scope => {
 				const dest = scope?.paths?.find(
 					candidate => candidate !== childFile && path.basename(candidate) === "Worker.jsonl",
 				);
-				// The copy loads the destination first, then the child loads the copied transcript before following.
-				if (dest && ++destinationLoads === 2) {
+				// The copy stages the child journal and publishes it as one whole write, which loads the
+				// destination key inside the store rather than through `load`; so the first load of that key is
+				// the child's own read of the copied transcript, which its follow makes before it adopts the key.
+				if (dest && !destinationLoaded) {
+					destinationLoaded = true;
 					destinationLoad.resolve(dest);
 					await resumeMove.promise;
 				}

@@ -71,7 +71,7 @@ import {
 	type SessionBridgeClient,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
-	type SessionMirrorState,
+	type PublishedSessionState,
 	type SessionQueuedEntry,
 	type SessionRunState,
 	type SessionViewState,
@@ -80,9 +80,13 @@ import {
 	type SessionMessagesDelta,
 } from "./session-mirror";
 
-/** Full state of a local session, as published to main. */
-export function captureSessionState(session: AgentSession): SessionMirrorState {
-	return {
+/**
+ * Full state of a local session, as published to main. Roots main provided are left out: main's mirror reads
+ * them from its own provider (`SessionOpened.extensionRoots`), and reading them here is a synchronous call to
+ * main that parks this worker for as long as main's loop is busy.
+ */
+export function captureSessionState(session: AgentSession): PublishedSessionState {
+	const state: PublishedSessionState = {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
@@ -104,8 +108,11 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		advisorOverview: read.advisorOverview(session),
 		sessionAgents: read.sessionAgents(session),
 		hindsightActive: read.hindsightActive(session),
-		effectiveExtensionRoots: read.effectiveExtensionRoots(session),
 	};
+	if (!isRpcProxy(session.extensionRootsProvider)) {
+		state.effectiveExtensionRoots = read.effectiveExtensionRoots(session);
+	}
+	return state;
 }
 
 /** Id main knows a queued message by (see the module doc). */
@@ -206,7 +213,7 @@ export class SessionPublisher {
 	readonly session: AgentSession;
 	readonly #bridge: SessionBridgeClient;
 	readonly #key: string;
-	#state: SessionMirrorState;
+	#state: PublishedSessionState;
 	/** Messages main holds, by identity, in order. */
 	#published: AgentMessage[];
 	/**
@@ -249,6 +256,7 @@ export class SessionPublisher {
 			agentId: session.getAgentId(),
 			host: this,
 			state: this.#state,
+			extensionRoots: isRpcProxy(session.extensionRootsProvider) ? session.extensionRootsProvider : null,
 			messages: toWireData(this.#published),
 			modelRegistry: isRpcProxy(session.modelRegistry) ? session.modelRegistry : null,
 			asyncJobManager: jobs && isRpcProxy(jobs) ? jobs : null,
@@ -282,7 +290,7 @@ export class SessionPublisher {
 			// once the older ones are read (see watch).
 			if (this.#watched && this.#view && this.#historyLoaded()) this.#publishEntries();
 			const next = captureSessionState(this.session);
-			const patch: Partial<SessionMirrorState> = {};
+			const patch: Partial<PublishedSessionState> = {};
 			let changed = false;
 			for (const field in next) {
 				if (!isStateField(field, next)) continue;
@@ -584,13 +592,13 @@ export class SessionPublisher {
 	}
 }
 
-function isStateField(field: string, state: SessionMirrorState): field is keyof SessionMirrorState {
+function isStateField(field: string, state: PublishedSessionState): field is keyof PublishedSessionState {
 	return Object.hasOwn(state, field);
 }
 
-function copyField<K extends keyof SessionMirrorState>(
-	patch: Partial<SessionMirrorState>,
-	state: SessionMirrorState,
+function copyField<K extends keyof PublishedSessionState>(
+	patch: Partial<PublishedSessionState>,
+	state: PublishedSessionState,
 	field: K,
 ): void {
 	patch[field] = state[field];

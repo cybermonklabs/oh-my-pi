@@ -193,7 +193,10 @@ describe("SqlSessionStorage resolved for first use on a MySQL server that refuse
 		using dir = TempDir.createSync("@omp-first-use-mysql-refused-");
 		const dsnFile = dir.join("dsn");
 		await Bun.write(dsnFile, "mysql://omp@127.0.0.1:1/sessions\n");
-		const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile };
+		// The store this row reads is this thread's own: it waits on the opening the blob waited on and reads the
+		// tier's own queue. A store on the storage thread is the same store, read over a link, and the rows that
+		// say what the refusal holds there are in `session-storage-config.test.ts`.
+		const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile, OMP_SESSION_STORAGE_THREAD: "0" };
 		// What the same configuration refuses with at start-up, read from the product rather than spelled
 		// out here: the store that opens at once.
 		const atStartUp = await rejection(resolveSessionStorage({ settings: Settings.isolated(), env }));
@@ -278,7 +281,7 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 		await Bun.write(dsnFile, refusingPostgres("28P01", PLANTED));
 		const storage = await resolveSessionStorage({
 			settings: Settings.isolated(),
-			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile, OMP_SESSION_STORAGE_THREAD: "0" },
 			openOnFirstUse: true,
 		});
 		if (!(storage instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
@@ -463,19 +466,20 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			end: () => sqlite.end(),
 		};
 		let openings = 0;
-		const fourth = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
 		try {
 			const storage = SqlSessionStorage.createOnFirstUse({ client: guarded }, err => {
-				// The landing `store` starts spends three openings; the first try of the one `land` starts is the fourth.
-				if (++openings === 4) fourth.resolve();
+				// The blob has one write, which `store` starts and `land` joins: its first two tries spend the first two
+				// openings, and its third and last try is the one that must wait on none.
+				if (++openings === 2) second.resolve();
 				return described(toError(err), `THE REFUSED OPENING ${openings}`);
 			});
 			const data = Buffer.from(`a session image whose later tries wait on no opening ${sequence++}`);
 			const hash = new Bun.SHA256().update(data).digest("hex");
 			storage.blobTier.store(hash, data, "image/png");
 			const landing = rejection(blobLanding(storage.blobTier).land([hash]));
-			await fourth.promise;
-			// Let the fourth opening reject, and the try that waited on it start its back-off. A real wait: the
+			await second.promise;
+			// Let the second opening reject, and the try that waited on it start its back-off. A real wait: the
 			// store's back-off between tries is real time, and the store must open inside it.
 			await Bun.sleep(20);
 			phase = "open";
@@ -483,8 +487,8 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			expect(storage.pendingOpen()).toBeUndefined();
 			phase = "insert-fails";
 			const error = await landing;
-			// Controls: the fourth opening did refuse with that object, and its words were there to be quoted.
-			expect(openings).toBe(4);
+			// Controls: the second opening did refuse with that object, and its words were there to be quoted.
+			expect(openings).toBe(2);
 			expect(heldClientError(error.cause)).toBe(refusal);
 			expect(error.message).toBe(blobFailure(storage, hash));
 			expect(error.message).not.toContain("THE REFUSED OPENING");
@@ -501,7 +505,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			await Bun.write(dsnFile, refusingPostgres("28P01", PLANTED));
 			const refused = await resolveSessionStorage({
 				settings: Settings.isolated(),
-				env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+				env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile, OMP_SESSION_STORAGE_THREAD: "0" },
 				openOnFirstUse: true,
 			});
 			if (!(refused instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
@@ -549,13 +553,15 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 		[mode, "one description object it updates for each opening"] as const,
 	])) {
 		it(`gives a blob the words of the opening it waited on while another waiter retries with ${mode}, given ${describer}`, async () => {
+			// The blob has one write, which `store` starts and `land` joins, and each of its tries waits on one opening:
+			// the first try's refuses at once, the second's is held, and the third and last try joins the run after it.
 			const reached = Promise.withResolvers<void>();
-			const fifth = Promise.withResolvers<never>();
-			const sixth = Promise.withResolvers<never>();
+			const second = Promise.withResolvers<never>();
+			const third = Promise.withResolvers<never>();
 			const joined = Promise.withResolvers<void>();
-			const sixthRefusal = new Error(`the sixth opening: ${PLANTED}`);
-			const seventhRefusal =
-				mode === "a synchronous throw of the same error" ? sixthRefusal : new Error("the seventh opening");
+			const thirdRefusal = new Error(`the third opening: ${PLANTED}`);
+			const fourthRefusal =
+				mode === "a synchronous throw of the same error" ? thirdRefusal : new Error("the fourth opening");
 			let calls = 0;
 			let openings = 0;
 			const client: SqlSessionStorageClient = {
@@ -564,14 +570,14 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 					// Every opening starts with the server's version, which is where these refuse.
 					if (!query.includes("VERSION()")) return Promise.reject(new Error("an unexpected statement"));
 					const call = ++calls;
-					if (call === 5) {
+					if (call === 2) {
 						reached.resolve();
-						return fifth.promise;
+						return second.promise;
 					}
-					if (call === 6) return sixth.promise;
-					if (call === 7) {
-						if (mode === "an immediate rejection") return Promise.reject(seventhRefusal);
-						throw seventhRefusal;
+					if (call === 3) return third.promise;
+					if (call === 4) {
+						if (mode === "an immediate rejection") return Promise.reject(fourthRefusal);
+						throw fourthRefusal;
 					}
 					return Promise.reject(new Error(`opening ${call}`));
 				},
@@ -602,27 +608,27 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			const landing = rejection(blobLanding(storage.blobTier).land([hash]));
 			await reached.promise;
 			const held = attempts();
-			fifth.reject(new Error("the fifth opening"));
+			second.reject(new Error("the second opening"));
 			await rejection(held?.done ?? Promise.resolve());
 			watch.run = attempts();
-			expect(calls).toBe(6);
+			expect(calls).toBe(3);
 			// The other waiter starts the next run as soon as this one refuses, before the blob has read it.
 			const other = watch.run?.done.then(
 				() => {
-					throw new Error("the sixth opening did not refuse");
+					throw new Error("the third opening did not refuse");
 				},
 				async err => {
-					expect(heldClientError(err)).toBe(sixthRefusal);
+					expect(heldClientError(err)).toBe(thirdRefusal);
 					return rejection(attempts()?.done ?? Promise.resolve());
 				},
 			);
 			await joined.promise;
-			sixth.reject(sixthRefusal);
+			third.reject(thirdRefusal);
 			const error = await landing;
-			expect(heldClientError(await other)).toBe(seventhRefusal);
-			expect(calls).toBe(7);
-			expect(heldClientError(error.cause)).toBe(sixthRefusal);
-			expect(error.message).toBe(`${blobFailure(storage, hash)}: OPENING 6`);
+			expect(heldClientError(await other)).toBe(fourthRefusal);
+			expect(calls).toBe(4);
+			expect(heldClientError(error.cause)).toBe(thirdRefusal);
+			expect(error.message).toBe(`${blobFailure(storage, hash)}: OPENING 3`);
 		}, 30_000);
 	}
 
@@ -777,7 +783,14 @@ describe("a refused open's driver text reaches no message, printed error or log 
 				using dir = TempDir.createSync("@omp-refused-open-text-");
 				const dsnFile = dir.join("dsn");
 				await Bun.write(dsnFile, `${pooler.url()}\n`);
-				const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile };
+				const env = {
+					OMP_SESSION_STORAGE: "sql",
+					OMP_SESSION_SQL_DSN_FILE: dsnFile,
+					// This store is read on the thread that opens it: each operation below reads the store's own
+					// tier, queue or listing. What the same refusal holds when a storage thread opens it is in
+					// `session-storage-config.test.ts`, which runs with the thread as the settings leave it.
+					OMP_SESSION_STORAGE_THREAD: "0",
+				};
 				const logged = loggedText();
 				const error = await rejection(run(env));
 				// The control: the driver's error under the refusal does quote the pooler, password and all.

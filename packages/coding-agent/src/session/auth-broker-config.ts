@@ -42,6 +42,7 @@ import { combine, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import type { AuthStorage } from "./auth-storage";
+import { authThreadLink } from "./auth-thread-client";
 
 import { cfgAuthAccountPolicies, cfgAuthBrokerToken, cfgAuthBrokerUrl } from "../config/model-settings";
 import { cfgRetryUsageReservePct } from "./settings";
@@ -189,6 +190,15 @@ export function createAuthStorageSettingsSync(scope: ScopeLike, authStorage: Aut
 			cachedConfigKey = null;
 			const next = await resolveAuthBrokerConfigShared(resolveOptions);
 			if (previous?.url === next?.url && previous?.token === next?.token) return;
+			const link = authThreadLink(authStorage);
+			if (link) {
+				// The credential store is the auth thread's: it opens the new one there, lets its pool load, and
+				// swaps it in. The account policies below then apply against that pool.
+				await link.call("replaceBroker", next ? { url: next.url, token: next.token } : undefined);
+				activeBroker = Promise.resolve(next);
+				logger.info("Auth credential store switched after broker settings change", { source: "auth thread" });
+				return;
+			}
 			const { store, sourceLabel } = await openAuthCredentialStore({ brokerConfig: next, agentDir });
 			await authStorage.replaceStore(store, { sourceLabel });
 			activeBroker = Promise.resolve(next);

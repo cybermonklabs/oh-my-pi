@@ -231,6 +231,7 @@ import {
 	loadEffectiveAuthAccountPolicyConfig,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import { setAuthEnv } from "./session/auth-thread-host";
 import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
@@ -629,7 +630,9 @@ function logMCPLoadErrors(errors: MCPLoadResult["errors"]): void {
 
 function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
 	if (result.exaApiKeys.length > 0 && !$env.EXA_API_KEY) {
-		Bun.env.EXA_API_KEY = result.exaApiKeys[0];
+		// Deferred discovery assigns this after startup, and Exa then looks a key up: the auth thread reads its own
+		// environment, so the assignment goes there as well (`./session/auth-thread-host`).
+		setAuthEnv("EXA_API_KEY", result.exaApiKeys[0]);
 	}
 }
 

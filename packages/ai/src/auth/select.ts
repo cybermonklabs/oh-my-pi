@@ -1139,8 +1139,10 @@ export class CredentialSelector {
 					credentialId,
 					options?.signal,
 				);
+				// A custom provider's hook may live on another thread (the auth thread keeps an extension's hooks on
+				// the thread that registered them), so its answer can be a promise.
 				const apiKey = customProvider.getApiKey
-					? customProvider.getApiKey(refreshedCredentials)
+					? await customProvider.getApiKey(refreshedCredentials)
 					: refreshedCredentials.access;
 				result = { newCredentials: refreshedCredentials, apiKey };
 			} else {

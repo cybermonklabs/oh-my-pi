@@ -100,6 +100,8 @@ import { resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import { redactUrlForLog } from "../mcp/json-rpc";
 import type { AuthStorage } from "../session/auth-storage";
+import { queueAuthInput } from "../session/auth-thread-client";
+import type { WireCustomOAuthProvider } from "../session/auth-thread-protocol";
 import {
 	ApiKeyCommandError,
 	type ApiKeyResolverModel,
@@ -117,6 +119,7 @@ import {
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
 import {
+	commandConfigMirror,
 	commandFailureRetryAfterMs,
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
@@ -4896,12 +4899,16 @@ export class ModelRegistry {
 		};
 	}
 	/**
-	 * The remaining failure backoff for a configured `!command` API key. Mirrors ask their
-	 * owner because main runs the command and owns its failure map.
+	 * The remaining failure backoff for a configured `!command` API key. Mirrors ask their owner because main runs
+	 * the command and owns its failure map; main asks the auth thread when the key cascade runs there instead
+	 * (`./resolve-config-value`'s {@link CommandConfigMirror}).
 	 */
 	async commandKeyRetryAfterMs(provider: string): Promise<number | undefined> {
 		if (this.#owner) return this.#owner.commandKeyRetryAfterMs(provider);
-		return commandFailureRetryAfterMs(this.#customProviderApiKeys.get(provider));
+		const config = this.#customProviderApiKeys.get(provider);
+		const mirror = commandConfigMirror();
+		if (mirror && isCommandConfigValue(config)) return await mirror.retryAfterMs(config);
+		return commandFailureRetryAfterMs(config);
 	}
 
 	async #peekApiKeyForProvider(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
@@ -4968,6 +4975,7 @@ export class ModelRegistry {
 		for (const sourceId of sourceIds) {
 			unregisterCustomApis(sourceId);
 			unregisterOAuthProviders(sourceId);
+			queueAuthInput(this.authStorage, { kind: "oauth.unregister", sourceId });
 			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId);
 			if (!sourceProviders || sourceProviders.size === 0) {
 				continue;
@@ -5008,6 +5016,7 @@ export class ModelRegistry {
 			this.#runtimeProviderSourceByName.delete(providerName);
 		}
 		unregisterOAuthProvider(providerName);
+		queueAuthInput(this.authStorage, { kind: "oauth.unregisterId", id: providerName });
 		this.#ensureFullSnapshot();
 		this.#clearRuntimeProviderState(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
@@ -5164,10 +5173,17 @@ export class ModelRegistry {
 		}
 
 		if (config.oauth) {
-			registerOAuthProvider({
+			const provider = {
 				...config.oauth,
 				id: providerName,
 				sourceId,
+			};
+			registerOAuthProvider(provider);
+			// The key cascade runs on the auth thread when one is up: it needs this provider before the model
+			// config below is published to a worker (`../session/auth-thread-protocol`).
+			queueAuthInput(this.authStorage, {
+				kind: "oauth.register",
+				provider: provider as unknown as WireCustomOAuthProvider,
 			});
 		}
 

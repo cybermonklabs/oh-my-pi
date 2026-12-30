@@ -57,6 +57,18 @@ function isMissingDirectory(err: unknown): boolean {
 	return isEnoent(err) || hasFsCode(err, "ENOTDIR");
 }
 
+/** A write a store refused, as it reports it: the key the write went to and the store's error. */
+export interface SessionWriteRefusal {
+	readonly path: string;
+	readonly error: Error;
+}
+
+/** A store operation long enough to be worth saying while it waits: see {@link SessionStorage.saysOwnWaits}. */
+export type SessionStoreWait = "drain" | "drainSessions";
+
+/** Which {@link SessionStoreWait}s a store says itself; an operation it leaves out is said by its caller. */
+export type SessionStoreWaitsSaid = Partial<Record<SessionStoreWait, true>>;
+
 /**
  * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
  * target's basename. A live publish renames it away within milliseconds;
@@ -971,6 +983,20 @@ export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
 	/**
+	 * A subagent worker's client of the session storage thread (`./remote-session-storage`): hand entries a manager
+	 * made on `path` to the thread, which owns them until its own read of the store shows them; returns once the
+	 * thread accepted them. `prefix` is the title slot and header for a file the store does not hold yet;
+	 * `materialize` says whether the manager would write the file. Absent on every other store.
+	 */
+	readonly spoolAccept?: (
+		path: string,
+		entries: readonly { readonly id: string; readonly parentId: string | null; readonly line: string }[],
+		prefix: string | undefined,
+		materialize: boolean,
+	) => void;
+	/** Coordination shared with the managers of the process's other realms (review fix 5); absent on a one-realm store. */
+	readonly coordination?: SessionCoordination;
+	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
 	 * gets them back; unset when the storage keeps none (file storage).
@@ -1423,6 +1449,25 @@ export interface SessionStorage {
 	 * reported to `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
+	/**
+	 * The path this store recorded `error` under, for a caller that caught it from the drain of ANOTHER path:
+	 * {@link drain} reports a failure on another path while no write has landed since it, and a close that
+	 * reported such a hint under its own key named a session that had refused nothing. One error object can refuse
+	 * writes to several paths (one shared by a driver, say): `drained`, the path of the drain that reported it, is
+	 * the answer when the store recorded the error under that path too, else the first path it recorded it under.
+	 * `undefined` for an error this store never recorded. A store that keeps no such record omits it.
+	 */
+	refusalPath?(error: unknown, drained?: string): string | undefined;
+	/**
+	 * The store operations whose waits this store says itself, so a caller does not say them a second time. A
+	 * store that leaves one out gets its caller's line instead: a close that waits in a store nobody speaks for
+	 * is the fault this record exists to stop, and silence is the one failure that cannot be noticed.
+	 *
+	 * Per OPERATION, not per store: a subclass can override one drain and add a wait of its own inside it (the
+	 * SQL store waits for a claim release after the indexed drain), so a store that says one and not the other
+	 * names only the one it says. Omitted entirely by a store that says nothing, which is the safe default.
+	 */
+	readonly saysOwnWaits?: SessionStoreWaitsSaid;
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start
@@ -4172,6 +4217,35 @@ export function defaultSessionStorage(): SessionStorage {
 /** Install the process-wide default storage. Call before any session is opened. */
 export function setDefaultSessionStorage(storage: SessionStorage): void {
 	defaultStorage = storage;
+}
+
+/**
+ * Review fix 5: what the managers of one process share although they live in several realms (main and each subagent
+ * worker): offered by a store whose managers live in several realms (a client of the session storage thread).
+ */
+export interface SessionCoordination {
+	/** Set `key` of `table` to `value` for this realm (`undefined` deletes it), in order with its other calls. */
+	put(table: string, key: string, value: unknown): void;
+	/** The value any realm set for `key` of `table`. */
+	get(table: string, key: string): Promise<unknown>;
+	/** Resolves once no realm holds `key` of `table` (it deleted it, or its realm ended). */
+	whenClear(table: string, key: string): Promise<void>;
+	/** Deliver `topic` with `payload` to every other realm's coordination sink. */
+	publish(topic: string, payload: unknown): void;
+}
+
+/** Receives what other realms publish through `storage`'s {@link SessionCoordination}. */
+export type SessionCoordinationSink = (topic: string, payload: unknown, storage: SessionStorage) => void;
+let coordinationSink: SessionCoordinationSink | undefined;
+
+/** Where a store delivers the coordination events other realms publish (the session manager installs it). */
+export function setSessionCoordinationSink(sink: SessionCoordinationSink): void {
+	coordinationSink = sink;
+}
+
+/** Deliver an event another realm published through `storage` (called by the store's client). */
+export function deliverSessionCoordination(topic: string, payload: unknown, storage: SessionStorage): void {
+	coordinationSink?.(topic, payload, storage);
 }
 
 /**

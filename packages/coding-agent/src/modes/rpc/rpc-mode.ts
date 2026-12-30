@@ -2217,6 +2217,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// the session too. Earlier in startup (while extensions load) no mode teardown exists yet; the store that holds the
 	// lease gives it back itself, after every other cleanup callback has settled (postmortem's `afterOthers`).
 	postmortem.register("rpc-mode-session", async reason => {
+		// A signal that joins the stdin-end disposal keeps the session's completed background results at once,
+		// before the awaits below ({@link AgentSession.markProcessEnding}).
+		session.markProcessEnding(reason);
 		subagentRegistry?.dispose();
 		dictationBridge.dispose();
 		await liveBridge.stop().catch(() => undefined);

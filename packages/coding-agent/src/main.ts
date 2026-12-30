@@ -110,8 +110,14 @@ import {
 	SessionModelRestoreError,
 } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
-import { createAuthStorageSettingsSync, describeAuthBrokerStartupError } from "./session/auth-broker-config";
+import {
+	createAuthStorageSettingsSync,
+	describeAuthBrokerStartupError,
+	loadEffectiveAuthAccountPolicyConfig,
+} from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import { startAuthThread } from "./session/auth-thread-host";
+import { AUTH_THREAD_ENV } from "./session/auth-thread-protocol";
 import { recordSessionActivation, turnTailReducer } from "./session/exit-diagnostics";
 import {
 	createForeignSessionStore,
@@ -2291,9 +2297,24 @@ export async function runRootCommand(
 			? Promise.resolve(deps.settings)
 			: logger.time("settings:init", Settings.init, { cwd, configFiles: parsedArgs.config });
 		settingsPromise.catch(() => {});
-		const authStoragePromise = logger.time("discoverAuthStorage", async () =>
-			(deps.discoverAuthStorage ?? discoverAuthStorage)(undefined, { settings: await settingsPromise }),
-		);
+		// The process's credential store opens on the auth thread, so a subagent's key lookup never waits for this
+		// loop (INFRA-10195). `OMP_AUTH_THREAD=0` keeps it here, and a caller that brings its own discovery keeps it.
+		const authStoragePromise = logger.time("discoverAuthStorage", async () => {
+			const settings = await settingsPromise;
+			if (deps.discoverAuthStorage || Bun.env[AUTH_THREAD_ENV] === "0")
+				return (deps.discoverAuthStorage ?? discoverAuthStorage)(undefined, { settings });
+			const agentDir = getAgentDir();
+			const policy = await loadEffectiveAuthAccountPolicyConfig({ settings, cwd, agentDir });
+			return startAuthThread({
+				agentDir,
+				accountPolicies: policy.accountPolicies,
+				defaultReservePct: policy.defaultReservePct,
+				// A Bun worker does not see a variable main sets after it spawned: later auth-relevant assignments
+				// reach the thread as input operations (`session/auth-thread-protocol`).
+				env: { ...process.env },
+				projectDir: getProjectDir(),
+			});
+		});
 		authStoragePromise.catch(() => {});
 		let authStorage: AuthStorage;
 		try {

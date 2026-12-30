@@ -84,7 +84,11 @@ export interface ProviderDefinition {
 	readonly login?: (callbacks: OAuthController) => Promise<OAuthCredentials | string>;
 	/** Refresh a stored grant; the signal bounds provider network work to refresh ownership. */
 	readonly refreshToken?: (credentials: OAuthCredentials, signal?: AbortSignal) => Promise<OAuthCredentials>;
-	readonly getApiKey?: (credentials: OAuthCredentials) => string;
+	/**
+	 * The bearer for a stored grant. A provider an extension registered may hold its hook on another thread (the
+	 * auth thread calls back to the thread that registered it), so the answer may be a promise.
+	 */
+	readonly getApiKey?: (credentials: OAuthCredentials) => string | Promise<string>;
 	/** Store OAuth credentials under a different provider id (e.g. `openai-codex-device` ⇒ `openai-codex`). */
 	readonly storeCredentialsAs?: string;
 	// --- coding-agent login UX ---

@@ -140,7 +140,8 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  * `perCallModelGrants` crosses intact (its `settings` becomes the worker's live mirror).
  */
 export function bridgeIntegrationOptions(options: SubagentRunOptions): SubagentRunOptions {
-	// Placement admitted the storage's worker-local file default; never send the main-thread instance.
+	// Placement admitted only a run on the store the worker opens as its own default (a client of main's storage
+	// thread, else its file default); never send the main-thread instance.
 	const bridged: SubagentRunOptions = { ...options, sessionStorage: undefined };
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());

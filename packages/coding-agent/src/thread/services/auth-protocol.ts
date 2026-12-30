@@ -352,6 +352,12 @@ export type WireMirrorChange =
 /** A `ModelRegistryMirrorBatch` on the wire. */
 export interface WireMirrorBatch extends Omit<ModelRegistryMirrorBatch, "changes"> {
 	readonly changes: readonly WireMirrorChange[];
+	/**
+	 * The revision of main's key overrides the auth thread has applied when this batch left main. The worker reads
+	 * at it before it applies the batch, so a lookup it sends next never resolves from an older override map
+	 * (`../../session/auth-thread-protocol`). Absent when main keeps the credential store on its own thread.
+	 */
+	readonly authRevision?: number;
 }
 
 /** What a worker needs to build its mirror of a main-thread `ModelRegistry`. */

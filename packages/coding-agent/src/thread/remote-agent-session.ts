@@ -125,6 +125,7 @@ import {
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
 	type SessionMessagesDelta,
+	type PublishedSessionState,
 	type SessionMirrorState,
 	type SessionQueuedEntry,
 	type SessionRestorableQueue,
@@ -245,7 +246,10 @@ export interface RemoteAgentSessionInit {
 	readonly home: ThreadId;
 	readonly agentId: string | undefined;
 	readonly host: SessionHostClient | undefined;
-	readonly state: SessionMirrorState;
+	/** The publisher's state; it lacks `effectiveExtensionRoots` when `extensionRoots` provides them. */
+	readonly state: PublishedSessionState;
+	/** Main's own provider of the session's extension roots (`SessionOpened.extensionRoots`). */
+	readonly extensionRoots?: (() => EffectiveExtensionRoots) | null;
 	readonly messages: AgentMessage[];
 	/** Main registry the worker session's registry mirrors. */
 	readonly modelRegistry?: ModelRegistry | null;
@@ -402,6 +406,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	#abandonOn: AbortSignal | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
+	/** Main's own provider of the session's roots; read on each access instead of a published copy. */
+	readonly #extensionRoots: (() => EffectiveExtensionRoots) | undefined;
 	#state: SessionMirrorState;
 	#pendingToolCalls: Set<string>;
 	readonly #messages: AgentMessage[];
@@ -447,7 +453,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
-		this.#state = init.state;
+		this.#extensionRoots = init.extensionRoots ?? undefined;
+		this.#state = {
+			...init.state,
+			effectiveExtensionRoots: init.state.effectiveExtensionRoots ?? emptyMirrorState().effectiveExtensionRoots,
+		};
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
@@ -574,7 +584,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
-		return this.#state.effectiveExtensionRoots;
+		return this.#extensionRoots ? this.#extensionRoots() : this.#state.effectiveExtensionRoots;
 	}
 
 	get hindsightActive(): boolean {

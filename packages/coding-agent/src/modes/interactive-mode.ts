@@ -2698,7 +2698,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// runs callbacks in REVERSE registration order — this callback (registered
 		// after the AgentSession constructor's `agent-session:<id>` recorder) runs
 		// FIRST and its dispose() would otherwise persist the generic "dispose".
-		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
+		// A signal that joins a keypress teardown already running still says the process is ending to the session,
+		// which keeps its completed background results at once ({@link AgentSession.markProcessEnding}); the teardown
+		// itself keeps the first call's reason.
+		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => {
+			this.session.markProcessEnding(reason);
+			return this.#signalTeardown!(reason);
+		});
 
 		// Wire the report_tool_issue consent gate to the Yes/No dialog popup.
 		// The handler is process-global — subagent tools (which can't reach

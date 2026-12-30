@@ -4877,8 +4877,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	}
 
 	/**
-	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
-	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * {@link IndexedSessionStorage.drain}, then the claim releases in flight that cover `path` (every one without
+	 * `path`), so a closed session's lease is gone and another session's release is never waited for. Without
+	 * `path`, the blob writes queued so far too. With `path`, the blobs its own writes name only: each of those
+	 * writes lands the blobs it names before it writes ({@link SqlBlobTier}), so the journal drain, which waits for
+	 * them and reports their failures, covers them, and another session's blob write is never waited for.
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
@@ -4886,9 +4889,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			await this.#backend.blobs.land().catch(() => undefined);
+			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
 		} finally {
-			await this.#backend.releasesSettled();
+			await this.#backend.releasesSettled(path);
 		}
 	}
 }
@@ -4903,16 +4906,22 @@ export class SqlSessionStorage extends IndexedSessionStorage {
  * waits for none. A blob write is tried {@link BLOB_WRITE_ATTEMPTS} times. A
  * blob write that still fails stays queued and fails the transcript writes
  * naming it, which the session reports as a persistence error, and the next
- * such write tries it again. Each land is one pass over the queued blobs,
- * one write after another, so a burst of images holds one connection at a
- * time; a blob that fails does not stop the others, but an error whose
- * repairs are spent ({@link SqlSessionStorageBackend.repairsSpent}) fails
- * its blob at once and ends the pass: each queued blob the pass did not try
- * fails with that error as its cause and stays queued.
+ * such write tries it again. The writes {@link store} starts run one after
+ * another, so a burst of images holds one connection at a time. A land waits
+ * for the blobs it names alone: one whose write is in flight it waits for,
+ * and one still queued it writes itself, one after another. So a session's
+ * transcript write, and its close, never wait behind another session's image,
+ * whose insert a lock elsewhere can hold for as long as the lock lasts. A
+ * blob that fails does not stop the others, but an error whose repairs are
+ * spent ({@link SqlSessionStorageBackend.repairsSpent}) fails its blob at once
+ * and ends the land's own writes: each blob it names and did not try fails
+ * with that error as its cause and stays queued, and one whose write is
+ * already in flight it still waits for, since that costs it no connection.
  *
  * So on PostgreSQL connections no transaction can repair, each land makes at
  * most r = {@link PG_REPAIR_RETRIES} + 1 attempts and closes as many
- * connections. A transcript write that names n newly stored images meets at
+ * connections; a blob whose write is in flight costs a land that waits for it
+ * nothing more. A transcript write that names n newly stored images meets at
  * most n + 1 lands (each image's own, which {@link store} starts, and the
  * write's), so it closes at most r(n + 1); one whose transaction then finds
  * k of the blobs it names gone meets at most k + 1 more, which land them
@@ -4940,7 +4949,13 @@ class SqlBlobTier implements SessionBlobTier {
 	readonly #queued = new Map<string, { data: Buffer; mimeType: string | undefined }>();
 	/** The last error of each queued blob whose write failed. */
 	readonly #failed = new Map<string, Error>();
+	/**
+	 * The writes {@link store} starts, one after another. A land does not queue behind them ({@link land}): it waits
+	 * for the writes of its own blobs ({@link #landing}).
+	 */
 	#tail: Promise<void> = Promise.resolve();
+	/** Each blob's write in flight, answering its error: a land that names the blob waits for it and starts no other. */
+	readonly #landing = new Map<string, Promise<{ raw: unknown; error: Error } | undefined>>();
 
 	constructor(backend: SqlSessionStorageBackend) {
 		this.#backend = backend;
@@ -4949,8 +4964,9 @@ class SqlBlobTier implements SessionBlobTier {
 	store(hash: string, data: Buffer, mimeType: string | undefined): void {
 		if (this.#landed.has(hash) || this.#queued.has(hash)) return;
 		this.#queued.set(hash, { data, mimeType });
-		// Start now, ahead of the transcript write that names it; that write tries a failure again.
-		this.land([hash]).catch(() => undefined);
+		// Start now, ahead of the transcript write that names it, behind the blobs stored before it; that write lands it
+		// itself if this has not reached it, and tries a failure again.
+		this.#tail = this.#tail.then(() => this.land([hash]).catch(() => undefined));
 	}
 
 	/** Whether `hash` is a blob of this store's: landed by it, found in the table, or queued. A write naming one needs its row. */
@@ -4965,20 +4981,43 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/**
 	 * Land the queued blobs among `hashes` (every queued blob, without
-	 * `hashes`), behind the ones queued before them. Rejects when one of
-	 * `hashes` did not land in its tries, and also for one the pass did not
-	 * try: a blob queued before it whose write's repairs are spent ends the
-	 * pass, and the rejection has that write's error as its cause (see
-	 * {@link SqlBlobTier}, which states the rule). Either way it stays
-	 * queued. Another blob's failure rejects it in no other way.
+	 * `hashes`), one after another, each by the write of it already in flight
+	 * or by a write of its own; a blob not among them is never waited for.
+	 * Rejects when one of `hashes` did not land in its tries, and also for one
+	 * this land did not try: a blob it tried before whose write's repairs are
+	 * spent ends the land's own writes, and the rejection has that write's
+	 * error as its cause (see {@link SqlBlobTier}, which states the rule); a
+	 * write already in flight costs no connection of the land's, so the land
+	 * still waits for it. Either way a blob that did not land stays queued.
+	 * Another blob's failure rejects it in no other way.
 	 */
 	async land(hashes?: Iterable<string>): Promise<void> {
 		const wanted =
 			hashes === undefined ? [...this.#queued.keys()] : [...hashes].filter(hash => this.#queued.has(hash));
 		if (wanted.length === 0) return;
-		const landing = this.#tail.then(() => this.#landQueued());
-		this.#tail = landing;
-		await landing;
+		// The blob whose write's repairs are spent, with that write's error: this land starts no write after it.
+		let spent: { hash: string; error: Error } | undefined;
+		for (const hash of wanted) {
+			if (spent === undefined) {
+				const failed = await this.#landOneQueued(hash);
+				if (failed && this.#backend.repairsSpent(failed.raw)) spent = { hash, error: failed.error };
+				continue;
+			}
+			const inFlight = this.#landing.get(hash);
+			if (inFlight) {
+				await inFlight;
+			} else if (this.#queued.has(hash)) {
+				// Never tried, so it waited on no opening of its own and quotes none.
+				this.#failed.set(
+					hash,
+					this.#landFailure(
+						hash,
+						spent.error,
+						`: it was not tried after session image ${spent.hash} met only PostgreSQL connections no transaction can repair`,
+					),
+				);
+			}
+		}
 		for (const hash of wanted) {
 			if (!this.#queued.has(hash)) continue;
 			throw this.#failed.get(hash) ?? new StoreError(`SqlSessionStorage: session image ${hash} is still queued`);
@@ -5003,73 +5042,75 @@ class SqlBlobTier implements SessionBlobTier {
 		return queued;
 	}
 
-	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
-	async #landQueued(): Promise<void> {
-		// A driver's, a pooler's or a wrapped client's words go in the cause, never in this message: a
-		// consumer that prints only the message then holds nothing any of them wrote, and such a text can
-		// quote the connection string it tried. What this message does carry is the description the
-		// describer RETURNED for the opening this landing itself waited on, which `held` keeps (see
-		// {@link SqlSessionStorageBackend.awaitOpening}) — never a rejection's own message, whatever its
-		// type; and never another opening's words, since a later run of the open is another object. Without
-		// it a blob that was the first use of a store that could not open named no reason at all, while the
-		// same store's first write said which file named the database and why it refused.
-		const failure = (hash: string, cause: Error, words?: string, why = "") =>
-			new StoreError(
-				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
-					`so no transcript naming it is written yet${why}${words ? `: ${words}` : ""}`,
-				undefined,
-				{ cause },
-			);
-		const queued = [...this.#queued];
-		// The blob whose write's repairs are spent, with that write's error: the pass tries no blob after it.
-		let spent: { hash: string; error: Error } | undefined;
-		for (const [hash, blob] of queued) {
-			if (this.#queued.get(hash) !== blob) continue;
-			if (spent !== undefined) {
-				// Never tried, so it waited on no opening of its own and quotes none.
-				this.#failed.set(
-					hash,
-					failure(
-						hash,
-						spent.error,
-						undefined,
-						`: it was not tried after session image ${spent.hash} met only PostgreSQL connections no transaction can repair`,
-					),
-				);
-				continue;
-			}
-			// The opening this blob's last try waited on, if it waited on one at all, and how many tries it took.
-			const held: { attempt?: SessionOpenAttempt; tries?: number } = {};
-			try {
-				await this.#landOne(hash, blob.data, blob.mimeType, held);
+	/**
+	 * Write `hash` if it is still queued: join the write of it in flight, or start one. Answers the runner's error of
+	 * that write when it failed, as it threw it, so {@link land} can ask
+	 * {@link SqlSessionStorageBackend.repairsSpent} about it, and the error the failure records as its cause; the
+	 * failure is recorded in {@link #failed} either way.
+	 */
+	#landOneQueued(hash: string): Promise<{ raw: unknown; error: Error } | undefined> {
+		const inFlight = this.#landing.get(hash);
+		if (inFlight) return inFlight;
+		const blob = this.#queued.get(hash);
+		if (!blob) return Promise.resolve(undefined);
+		// The opening this write's last try waited on, if it waited on one at all, and how many tries it took.
+		const held: { attempt?: SessionOpenAttempt; tries?: number } = {};
+		const landing = this.#landOne(hash, blob.data, blob.mimeType, held).then(
+			() => {
 				this.#failed.delete(hash);
-			} catch (err) {
-				// Its words, and only if this is the refusal they were returned for: the try may have got
-				// past the open and failed at the insert, and that failure is not what they describe. The
-				// rejection is compared as it was thrown, never as `toError` remade it: a describer may give
-				// any error object, a Proxy among them, and a remade one is another object. The cause is then
-				// the error the describer gave, not a copy that lost its fields.
+				return undefined;
+			},
+			(raw: unknown) => {
+				// Its words, and only if this is the refusal they were returned for: the try may have got past the open
+				// and failed at the insert, and that failure is not what they describe. The rejection is compared as it
+				// was thrown, never as `toError` remade it: a describer may give any error object, a Proxy among them, and
+				// a remade one is another object. The cause is then the error the describer gave, not a copy that lost
+				// its fields.
 				const refusal = held.attempt?.refusal;
-				const described = refusal !== undefined && refusal.error === err ? refusal : undefined;
-				const error = described?.error ?? toError(err);
-				const failed = failure(hash, error, described?.words);
+				const described = refusal !== undefined && refusal.error === raw ? refusal : undefined;
+				const error = described?.error ?? toError(raw);
+				const failed = this.#landFailure(hash, error, "", described?.words);
 				this.#failed.set(hash, failed);
-				// The log says what the rejection says, and the codes under it; never the message of what it
-				// wraps, which is the driver's, a pooler's or a wrapped client's (see storeErrorFields).
+				// The log says what the rejection says, and the codes under it; never the message of what it wraps,
+				// which is the driver's, a pooler's or a wrapped client's (see storeErrorFields).
 				logger.warn("Storing a session blob in the session database failed; the next write naming it tries again", {
 					hash,
 					bytes: blob.data.byteLength,
 					attempts: held.tries,
 					...storeErrorFields(failed),
 				});
-				if (this.#backend.repairsSpent(err)) spent = { hash, error };
-			}
-		}
+				return { raw, error };
+			},
+		);
+		this.#landing.set(hash, landing);
+		void landing.finally(() => {
+			if (this.#landing.get(hash) === landing) this.#landing.delete(hash);
+		});
+		return landing;
+	}
+
+	/**
+	 * The error a transcript write naming `hash` fails with while its blob stays queued. A driver's, a pooler's or a
+	 * wrapped client's words go in the cause, never in this message: a consumer that prints only the message then
+	 * holds nothing any of them wrote, and such a text can quote the connection string it tried. What this message
+	 * does carry is `words`, the description the describer RETURNED for the opening the write itself waited on (see
+	 * {@link SqlSessionStorageBackend.awaitOpening}) — never a rejection's own message, whatever its type; and never
+	 * another opening's words, since a later run of the open is another object. Without them a blob that was the first
+	 * use of a store that could not open named no reason at all, while the same store's first write said which file
+	 * named the database and why it refused.
+	 */
+	#landFailure(hash: string, cause: Error, why = "", words?: string): StoreError {
+		return new StoreError(
+			`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
+				`so no transcript naming it is written yet${why}${words ? `: ${words}` : ""}`,
+			undefined,
+			{ cause },
+		);
 	}
 
 	/**
 	 * Write one blob, in at most {@link BLOB_WRITE_ATTEMPTS} tries. Throws the
-	 * last try's error as the runner threw it, so {@link #landQueued} can ask
+	 * last try's error as the runner threw it, so {@link land} can ask
 	 * {@link SqlSessionStorageBackend.repairsSpent} about it. `held` is left
 	 * holding the opening the LAST try waited on, which is the try whose error
 	 * this throws (see {@link SqlSessionStorageBackend.awaitOpening}), and the
@@ -5725,6 +5766,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
+	/** The paths each release in {@link #releases} covers, by session id: the drain of one of them waits for it. */
+	readonly #releasePaths = new Map<string, ReadonlySet<string>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
@@ -6275,9 +6318,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			});
 		this.#releases.set(sessionId, released);
+		// The paths this release unfences, with the ones of the release it follows: a drain of any of them waits for it.
+		const covered = new Set(this.#releasePaths.get(sessionId));
+		covered.add(file);
+		for (const leased of claim.paths.keys()) covered.add(leased);
+		for (const [leased, owner] of this.#leasedPaths) if (owner === claim) covered.add(leased);
+		this.#releasePaths.set(sessionId, covered);
 		void released.finally(() => {
 			if (pgRelease) this.#pgLeaseReleases.delete(pgRelease);
-			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
+			if (this.#releases.get(sessionId) === released) {
+				this.#releases.delete(sessionId);
+				this.#releasePaths.delete(sessionId);
+			}
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
 				this.#cancelExitRelease = undefined;
@@ -6454,9 +6506,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	/** Resolve once every claim release in flight has finished. */
-	async releasesSettled(): Promise<void> {
-		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
+	/**
+	 * Resolve once every claim release in flight that covers `path` has finished (with `path` omitted, every one),
+	 * also one that starts meanwhile: the drain of a closed session waits for its own lease delete, and never for
+	 * another session's, which a lock elsewhere can hold for the delete's bound.
+	 */
+	async releasesSettled(path?: string): Promise<void> {
+		for (;;) {
+			const pending: Promise<void>[] = [];
+			for (const [sessionId, release] of this.#releases)
+				if (path === undefined || this.#releasePaths.get(sessionId)?.has(path)) pending.push(release);
+			if (pending.length === 0) return;
+			await Promise.allSettled(pending);
+		}
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */

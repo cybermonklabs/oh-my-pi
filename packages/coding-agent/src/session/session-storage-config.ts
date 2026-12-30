@@ -31,24 +31,24 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import { IndexedSessionStorage, SessionOpenRefusal } from "./indexed-session-storage";
+import { isMainThread } from "../thread/identity";
+import { IndexedSessionStorage } from "./indexed-session-storage";
 import {
-	driverLabels,
 	FileSessionStorage,
-	isHeldClientError,
 	MemorySessionStorage,
 	type SessionStorage,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
-	SqlDriverError,
 	sessionHeaderIdInPrefix,
 	sessionLeaseId,
 	setDefaultSessionStorage,
 	storeUnavailable,
 } from "./session-storage";
-import { eexist, enoent, enotdir } from "./session-storage-errors";
-import { localBlob, SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage, StoreError } from "./sql-session-storage";
-import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
+import { eexist, enoent, enotdir, SessionStorageConfigError } from "./session-storage-errors";
+import { localBlob, SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
+import { startSessionStorageThread } from "./storage-thread-host";
+import { sessionOpenFailure } from "./session-open-failure";
+import { cfgSessionSqlDsnFile, cfgSessionSqlStorageThread, cfgSessionStorage } from "./storage-settings";
 import { warnStorageUser } from "./storage-user-warnings";
 
 const SESSION_STORAGE_ENV = "OMP_SESSION_STORAGE";
@@ -84,13 +84,8 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 export const SESSION_SQL_POOL_MAX = 2;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
-/** A session-storage configuration the process refuses to start with. */
-export class SessionStorageConfigError extends Error {
-	constructor(message: string, options?: ErrorOptions) {
-		super(message, options);
-		this.name = "SessionStorageConfigError";
-	}
-}
+// The class lives beside the store's other errors, so the storage threads name it without this module's graph.
+export { SessionStorageConfigError };
 
 /**
  * Runtime facilities supplied to a session-storage provider: the running build's own classes and
@@ -205,6 +200,8 @@ const OPTIONAL_STORAGE_METHODS = {
 	deleteSessionWithArtifactsIf: true,
 	waitForAppendAdmission: true,
 	readSpend: true,
+	spoolAccept: true,
+	refusalPath: true,
 } satisfies Record<OptionalStorageMethod, true>;
 
 function isSessionStorage(value: unknown): value is SessionStorage {
@@ -346,56 +343,60 @@ export async function resolveSessionStorage({
 	}
 	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
 	const createTable = !(createTableValue === "0" || createTableValue === "false");
+	// PostgreSQL and MySQL/MariaDB: the one store lives on the session storage thread, and main and every subagent
+	// worker are its clients (`./storage-thread-host`), so subagents run off the main thread and a starved main
+	// delays neither the lease heartbeat nor a worker's writes. SQLite (its database file is this process's) and a
+	// worker thread (which gets a client of main's storage thread at boot) stay as they were.
+	if (SERVER_DSN_RE.test(dsn) && isMainThread() && storageThreadWanted(settings, env)) {
+		void client.end().catch(() => undefined);
+		try {
+			return await startSessionStorageThread({
+				dsn,
+				// The thread builds the same refusal for a store it opens on its first use.
+				source,
+				dsnFile,
+				poolMax: SESSION_SQL_POOL_MAX,
+				idleTimeoutSeconds: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS,
+				createTable,
+				openOnFirstUse,
+			});
+		} catch (err) {
+			// The thread built the refusal where its open met the error (`./storage-thread-entry`), with the
+			// store's sentence and the client's codes; worded again here from the copy, it would lose both. A
+			// thread that failed in some other way (it crashed, or never answered) is worded here.
+			throw err instanceof SessionStorageConfigError ? err : sessionOpenFailure(source, dsnFile, err).error;
+		}
+	}
 	// The CLI claims every session it writes, so a second live process moves off it.
 	const options = { client, claims: true, createTable };
 	// The client stays open: the next use tries the database again.
-	if (openOnFirstUse) return SqlSessionStorage.createOnFirstUse(options, err => openFailure(source, dsnFile, err));
+	if (openOnFirstUse)
+		return SqlSessionStorage.createOnFirstUse(options, err => sessionOpenFailure(source, dsnFile, err));
 	try {
 		return await SqlSessionStorage.create(options);
 	} catch (err) {
 		// The refusal is what the open met: an end() that throws at once, or rejects, is dropped, never shown.
 		void Promise.try(() => client.end()).catch(() => undefined);
-		throw openFailure(source, dsnFile, err).error;
+		throw sessionOpenFailure(source, dsnFile, err).error;
 	}
 }
 
+/** `0` or `false` keeps a PostgreSQL or MySQL/MariaDB store on the main thread (no storage thread; subagents then run inline). */
+export const SESSION_STORAGE_THREAD_ENV = "OMP_SESSION_STORAGE_THREAD";
+
 /**
- * The refusal for a database that could not be opened: the variable or
- * setting and the path it named, then the driver's code, the SQLSTATE when a
- * server answered, and MySQL's error number, in that order ({@link driverLabels});
- * never the connection string, and never the driver's own sentence. When the
- * store itself refused (a {@link StoreError}: a table it may not make, a lock
- * syntax the server refuses), the store's own message follows, since this
- * repository wrote it and it names the reason no code does; the type says so,
- * never the text. Such a refusal names the codes of the client error it was
- * caused by, when its cause is one.
- *
- * That sentence is the driver's, the pooler's or a wrapped client's words, and
- * such a text can quote the connection string it tried, password and all; on a
- * real server it names the login at least. So it is in no message: the code,
- * the SQLSTATE and the error number already tell a refused connection, a login
- * the server does not know and a password it rejects apart (Bun gives every
- * server refusal one code, `ERR_POSTGRES_SERVER_ERROR` or
- * `ERR_MYSQL_SERVER_ERROR`, and the SQLSTATE says which: 57P03 starting up,
- * 53300 no connection slot left, 28P01 a password it rejects; MySQL sends many
- * refusals under 42000, and the number says which: 1049 an unknown database,
- * 1044 no right on it). The driver's error is the refusal's cause, as a
- * {@link SqlDriverError}, which holds it where no printer of a cause chain reads.
- *
- * The same sentence is the description a store may repeat in a message of its
- * own, RETURNED beside the refusal ({@link SessionOpenRefusal}), so a first use
- * is refused in the words a start-up is.
+ * Whether the store goes on the session storage thread: the environment first, as every other storage choice
+ * reads it, then `session.sql.storageThread`, else on. `0` and `false` both turn it off, as the sibling
+ * `OMP_SESSION_SQL_CREATE_TABLE` reads them.
  */
-function openFailure(source: string, dsnFile: string, err: unknown): SessionOpenRefusal {
-	const driver = SqlDriverError.of(err);
-	const opening = `${source} names ${dsnFile}, but the session database could not be opened`;
-	// The store's own refusal holds no code itself: the client error it was caused by, held, has them.
-	const codes = err instanceof StoreError && isHeldClientError(driver.cause) ? driver.cause : driver;
-	const named = driverLabels(codes);
-	const coded = named.length > 0 ? `${opening} (${named})` : opening;
-	const words = err instanceof StoreError ? `${coded}: ${err.message}` : coded;
-	return new SessionOpenRefusal(new SessionStorageConfigError(words, { cause: driver }), words);
+function storageThreadWanted(settings: Settings, env: Record<string, string | undefined>): boolean {
+	const value = env[SESSION_STORAGE_THREAD_ENV]?.trim().toLowerCase();
+	if (value !== undefined && value !== "") return !(value === "0" || value === "false");
+	return cfgSessionSqlStorageThread.layered(settings) ?? true;
 }
+
+/** A connection string of a database server, not SQLite's file. */
+const SERVER_DSN_RE = /^(postgres|postgresql|mysql|mysqls|mariadb):\/\//i;
 
 /**
  * Resolve the configured storage and install it as the process default. A

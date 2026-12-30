@@ -76,12 +76,17 @@ async function buildLargeTree(tempDir: TempDir): Promise<{ rootFile: string; cou
 	return { rootFile, count };
 }
 
+/** Main's side of a link to a worker whose agents keep their transcripts in files (no storage thread). */
+function fileWorkerBridge(): MainSessionBridge {
+	return new MainSessionBridge({ threadId: "w1" } as never);
+}
+
 /**
  * A worker thread's proxy of `main`, its calls served in place by main's side
  * of the link; `calls` records each method the proxy calls.
  */
 function workerProxyOf(main: AgentRegistry, calls: string[] = []): RemoteAgentRegistry {
-	const serve = serveRegistry({} as never) as unknown as Record<
+	const serve = serveRegistry(fileWorkerBridge()) as unknown as Record<
 		string,
 		(target: AgentRegistry, ...args: unknown[]) => unknown
 	>;
@@ -196,7 +201,7 @@ describe("a subagent worker's roster", () => {
 		const freshFile = path.join(dir, "root", "Fresh.jsonl");
 		fs.mkdirSync(path.dirname(freshFile), { recursive: true });
 		fs.copyFileSync(template, freshFile);
-		const serve = serveRegistry({} as never) as unknown as Record<string, (target: AgentRegistry) => unknown>;
+		const serve = serveRegistry(fileWorkerBridge()) as unknown as Record<string, (target: AgentRegistry) => unknown>;
 		serve.rosterWriterChanged(main);
 		using worker = workerProxyOf(main);
 		const found = await lookOnceMore(worker, () => worker.get("Fresh"), { sessionFile: rootFile });
@@ -212,7 +217,7 @@ describe("a subagent worker's roster", () => {
 		const revision = settledRosterRevision(worker, rootFile);
 		expect(revision).toBeDefined();
 
-		const serve = serveRegistry({} as never);
+		const serve = serveRegistry(fileWorkerBridge());
 		const foreign = tempDir.join("foreign", "Peer.jsonl");
 		serve.rosterWriterChanged(main, foreign);
 		expect(settledRosterRevision(worker, rootFile)).toBe(revision);

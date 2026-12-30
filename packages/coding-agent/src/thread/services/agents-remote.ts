@@ -53,8 +53,8 @@ import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } fr
 
 /**
  * No storage instance crosses the RPC: none encodes (RpcEncodeError, file
- * storage included). Main's side records file storage for every ref a worker
- * registers, since a worker run is always file-backed (see serveRegistry).
+ * storage included). Main's side records, for every ref a worker registers,
+ * the store the worker opens its sessions on (see serveRegistry).
  */
 function withoutStorage(input: RegisterInput): RegisterInput {
 	if (input.storage === undefined) return input;

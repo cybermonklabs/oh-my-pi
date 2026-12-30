@@ -447,7 +447,7 @@ describe("subagent drive result ownership", () => {
 			agent: new Agent({ initialState: { systemPrompt: ["system prompt"], messages: [], tools: [] } }),
 			sessionManager: SessionManager.inMemory("/tmp"),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 		});
 		try {
 			live.agent.appendMessage(

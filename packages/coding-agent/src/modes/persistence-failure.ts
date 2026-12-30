@@ -34,13 +34,19 @@ export function formatPersistenceFailure(failure: Error | string): string {
 
 /**
  * A {@link LeftTranscriptWriteError}: a committed session transition could not write what the session emitted
- * meanwhile to the transcript it left. Says what is lost and where, and promises no retry: nothing retries it, and
- * the session's current transcript keeps saving.
+ * meanwhile to the transcript it left, or the store refused a write there that the drain of that transcript took
+ * after the session moved on (no count: the refusal does not say which of the session's events the write held).
+ * Says what is lost and where, and promises no retry: nothing retries it, and the session's current transcript keeps
+ * saving.
  */
 export function formatLeftTranscriptWriteFailure(error: LeftTranscriptWriteError): string {
 	const cause = error.cause instanceof Error ? error.cause.message : String(error.cause);
 	const detail = truncateToWidth(replaceTabs(sanitizeText(cause)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
-	const message = `Session transcript ${shortenPath(error.sessionFile)} lacks ${error.unwritten} event(s) a session transition could not write there (${detail}). Nothing retries them; the current session keeps saving.`;
+	const file = shortenPath(error.sessionFile);
+	const message =
+		error.unwritten === undefined
+			? `Session transcript ${file} lacks the events of a write the store refused after the session moved on (${detail}). Nothing retries it; the current session keeps saving.`
+			: `Session transcript ${file} lacks ${error.unwritten} event(s) a session transition could not write there (${detail}). Nothing retries them; the current session keeps saving.`;
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }
 

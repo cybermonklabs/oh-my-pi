@@ -39,12 +39,17 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import { MainSessionBridge, serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { VIBE_CLI_AGENT, type VibeParentSession, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { cliDatabase, LEASE_BACKENDS } from "../session/sql-session-lease-fixture";
+
+/** Main's side of a link to a worker whose agents keep their transcripts in files (no storage thread). */
+function fileWorkerBridge(): MainSessionBridge {
+	return new MainSessionBridge({ threadId: "w1" } as never);
+}
 
 describe("agent kill tombstone storage", () => {
 	const cleanups: (() => Promise<void> | void)[] = [];
@@ -455,10 +460,11 @@ describe("agent kill tombstone storage", () => {
 				await sessionManager.close();
 			}, 30_000);
 
-			// A worker run is always file-backed, and no storage crosses the RPC: main's side of the
-			// registry proxy records file storage for the worker's ref. Under a SQL default (an SDK host
-			// with a file-backed parent) a kill whose transcript directory is gone then fails as file
-			// storage does, instead of making the directory under main's default.
+			// A worker with no storage thread keeps its transcripts in files, and no storage crosses the RPC: main's
+			// side of the registry proxy records file storage for the worker's ref. Under a SQL default (an SDK host
+			// with a file-backed parent) a kill whose transcript directory is gone then fails as file storage does,
+			// instead of making the directory under main's default. (A worker of a storage thread: see
+			// test/thread/worker-transcript-storage.test.ts.)
 			it("fails the kill of a worker agent whose transcript directory is gone, under a SQL default", async () => {
 				useDefault(await sqlStorage(backend));
 				const dir = tempDir("@omp-tombstone-worker-gone-");
@@ -466,7 +472,7 @@ describe("agent kill tombstone storage", () => {
 				const sessionFile = dir.join("gone", `${workerId}.jsonl`);
 				// The global registry is a local one in tests, which is what the worker proxy's main side serves.
 				const registry = AgentRegistry.global() as AgentRegistry;
-				const ref = await serveRegistry({} as never).register(registry, {
+				const ref = await serveRegistry(fileWorkerBridge()).register(registry, {
 					id: workerId,
 					displayName: "task",
 					kind: "sub",
@@ -491,7 +497,7 @@ describe("agent kill tombstone storage", () => {
 				const workerId = "Spawned-Sub";
 				const sessionFile = dir.join("gone", `${workerId}.jsonl`);
 				const registry = AgentRegistry.global() as AgentRegistry;
-				const ref = await serveRegistry({} as never).registerIfAvailable(
+				const ref = await serveRegistry(fileWorkerBridge()).registerIfAvailable(
 					registry,
 					{
 						id: workerId,
