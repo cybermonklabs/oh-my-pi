@@ -37,12 +37,8 @@ import {
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
-<<<<<<< HEAD
 import { jsonSchemaToTypeScript } from "../utils/schema/typescript";
-||||||| 571236a1085b
-=======
 import { assertModelCallAllowed } from "../model-call-guard";
->>>>>>> 899836acd5f0
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { flattenFallbackMediaBlocks } from "./vision-guard";

@@ -11,12 +11,8 @@ import {
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-<<<<<<< HEAD
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
-||||||| 571236a1085b
-=======
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
->>>>>>> 899836acd5f0
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";

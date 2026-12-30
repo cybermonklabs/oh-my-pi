@@ -1,12 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-<<<<<<< HEAD
 import { createHash } from "node:crypto";
-||||||| 571236a1085b
-=======
 import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import type { DispatchHold } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
->>>>>>> 899836acd5f0
 import {
 	ResponsesWebSocketConnection,
 	type ResponsesWebSocketConnectionOptions,

@@ -485,16 +485,8 @@ describe("side request affinity on the OpenCode session header", () => {
 		expect(setupHeaders(goMuse(), { ...routed, ...FAMILY })[SESSION]).toBe("parent:task");
 	});
 
-<<<<<<< HEAD
-	it("routes by the parent on OpenCode Anthropic while the Claude session header keeps the side id", () => {
-		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...routed });
-||||||| 571236a1085b
-	it("routes by the parent on OpenCode Anthropic while the Claude session header keeps the side id", () => {
-		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...side });
-=======
 	it("routes by the parent on OpenCode Anthropic, Claude session header included", () => {
-		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...side });
->>>>>>> 899836acd5f0
+		const options = buildAnthropicClientOptions({ model: goAnthropic(), apiKey: "opencode_test_key", ...routed });
 		expect(options.defaultHeaders[SESSION]).toBe("parent");
 		expect(options.defaultHeaders["X-Claude-Code-Session-Id"]).toBe("parent");
 	});

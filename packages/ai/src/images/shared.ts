@@ -4,12 +4,8 @@ import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
-<<<<<<< HEAD
 import { mediaRequestError, mediaRequestHeaders, modelHeaders } from "../utils/media-request";
-||||||| 571236a1085b
-=======
 import { requestBaseUrl } from "../utils/request-base-url";
->>>>>>> 899836acd5f0
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -52,11 +48,6 @@ export function errorMessage(rawText: string): string {
 	}
 }
 
-<<<<<<< HEAD
-async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
-||||||| 571236a1085b
-export async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
-=======
 /**
  * The error a failed image response raises, for every image client: `<label> (<status>): <reason>`, and the
  * body's code read through the shared reader (`responseFailure`) on the error, where the shared classifiers read
@@ -78,32 +69,15 @@ export function imageFailureError(body: unknown, message: string): AIError.Provi
 	return failure ? new AIError.ProviderResponseError(message, { code: failure.code }) : undefined;
 }
 
-export async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
->>>>>>> 899836acd5f0
+async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
 	const text = await response.text();
-<<<<<<< HEAD
 	if (!response.ok) {
 		throw mediaRequestError(
 			model,
-			new ImageApiError(
-				`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
-				response.status,
-				{ headers: response.headers },
-			),
+			imageResponseError(`${model.provider}/${model.id} image request failed`, response, text),
 			text,
 		);
 	}
-||||||| 571236a1085b
-	if (!response.ok) {
-		throw new ImageApiError(
-			`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
-			response.status,
-			{ headers: response.headers },
-		);
-	}
-=======
-	if (!response.ok) throw imageResponseError(`${model.provider}/${model.id} image request failed`, response, text);
->>>>>>> 899836acd5f0
 	try {
 		return JSON.parse(text) as unknown;
 	} catch (cause) {

@@ -4,14 +4,7 @@ import {
 	PROVIDER_DESCRIPTORS,
 	resolveModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-<<<<<<< HEAD
 import { openaiCodexModelManagerOptions, subqModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
-||||||| 571236a1085b
-import { PROVIDER_DESCRIPTORS, resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
-import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
-=======
-import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
->>>>>>> 899836acd5f0
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 
 const scope = (providerId: string, apiKey?: string, baseUrl?: string) =>
@@ -31,13 +24,9 @@ test("lightweight cache resolver matches every descriptor default and scoped inp
 		"opencode-go": "https://opencode.example/go",
 		"opencode-zen": "https://opencode.example/zen/v1/",
 		vllm: "http://vllm.example:8000/v1",
-<<<<<<< HEAD
 		stencil: "https://pass.example/team/v1",
-||||||| 571236a1085b
-=======
 		coreweave: "https://gateway.example/v1",
 		"gmi-cloud": "https://gateway.example/v1/",
->>>>>>> 899836acd5f0
 	};
 	for (const providerId in scoped) {
 		const config = { apiKey: "cache-test-key", baseUrl: scoped[providerId as keyof typeof scoped] };

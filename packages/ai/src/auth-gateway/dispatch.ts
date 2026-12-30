@@ -287,18 +287,10 @@ function modelKeyOptions(model: Model<Api>, signal: AbortSignal, serviceTier?: S
  * the bearer they sent. Every step resolves under the scoped client's
  * credential session when `opts.client` binds the provider, so refresh,
  * blocking and sibling rotation stay inside its accounts. `onResolvedKey`
-<<<<<<< HEAD
- * observes every rotation; routes that retain provider session state use it
- * to re-key the account lease, one-shot routes pass `undefined`. `onRotation`
- * receives every step (c)'s `CredentialRotation.retryAtMs`.
-||||||| 571236a1085b
- * observes every rotation; routes that retain provider session state use it
- * to re-key the account lease, one-shot routes pass `undefined`.
-=======
  * observes every credential a step after the first resolves; routes that
  * retain provider session state use it to re-key the account lease, one-shot
- * routes pass `undefined`.
->>>>>>> 899836acd5f0
+ * routes pass `undefined`. `onRotation` receives every step (c)'s
+ * `CredentialRotation.retryAtMs`.
  */
 export function buildGatewayApiKeyResolver(
 	opts: AuthGatewayCredentialOptions,

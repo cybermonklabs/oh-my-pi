@@ -10,16 +10,8 @@ import * as AIError from "../error";
 import { guardModelRequest } from "../model-call-guard";
 import { getProviderHooks } from "../provider-hooks";
 import { assertProviderEnabled } from "../registry/oauth";
-<<<<<<< HEAD
-import { generateAntigravityCliImage } from "./antigravity-cli";
-||||||| 571236a1085b
-import { isFactoryDroidModel } from "../providers/factory-droid";
-import { generateFactoryDroidImage } from "./factory-droid";
-=======
-import { isFactoryDroidModel } from "../providers/factory-droid";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
-import { generateFactoryDroidImage } from "./factory-droid";
->>>>>>> 899836acd5f0
+import { generateAntigravityCliImage } from "./antigravity-cli";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateOpenAIImage } from "./openai-images";
 import { generateHostedImage } from "./openai-hosted";
@@ -65,9 +57,9 @@ export function defaultImageFetch(model: Model<Api>, carrier?: Model<Api>): Fetc
 	return vendorRequestFetch(undefined, redirected);
 }
 
-/** Factory Droid claims its image models before the hosted Responses client. */
+/** Whether the hosted Responses image client serves the model. */
 function sendsToHostedImage(model: Model<Api>): boolean {
-	return !isFactoryDroidModel(model) && (model.api === "openai-responses" || model.api === "openai-codex-responses");
+	return model.api === "openai-responses" || model.api === "openai-codex-responses";
 }
 
 function dispatchImage(
@@ -77,13 +69,6 @@ function dispatchImage(
 ): Promise<ImageGenerationResult> {
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
-<<<<<<< HEAD
-||||||| 571236a1085b
-	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);
-=======
-	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);
-	if (sendsToHostedImage(model)) return generateHostedImage(model, request, options);
->>>>>>> 899836acd5f0
 	switch (model.api) {
 		case "openai-images":
 			return generateOpenAIImage(model, request, options);
@@ -91,18 +76,11 @@ function dispatchImage(
 			return generateOpenRouterImage(model, request, options);
 		case "google-generative-ai":
 			return generateGoogleImage(model, request, options);
-<<<<<<< HEAD
 		case "openai-responses":
 		case "openai-codex-responses":
 			return generateHostedImage(model, request, options);
 		case "antigravity-acp":
 			return generateAntigravityCliImage(model, request, options);
-||||||| 571236a1085b
-		case "openai-responses":
-		case "openai-codex-responses":
-			return generateHostedImage(model, request, options);
-=======
->>>>>>> 899836acd5f0
 		default:
 			throw new AIError.ValidationError(`Image generation does not support model API ${model.api}`);
 	}

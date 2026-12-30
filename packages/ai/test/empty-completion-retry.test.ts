@@ -5,7 +5,7 @@ import { assistant as replayedAssistant } from "./helpers/tai7";
  * so output is never duplicated.
  */
 import { describe, expect, it } from "bun:test";
-import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, AssistantMessageEvent, Context, ToolCall } from "@oh-my-pi/pi-ai/types";
 import {
 	MAX_EMPTY_COMPLETION_RETRIES,
 	type ReplaySafeStreamRetryPolicy,
@@ -18,8 +18,6 @@ import { createCodexModel } from "./helpers";
 import { usage } from "./helpers/tai7";
 
 const context: Context = { messages: [] };
-/** The retry reads the model-call guards with the model before each retry; none is registered here. */
-const MODEL = {} as Model<Api>;
 
 function assistant(texts: string[] = []): AssistantMessage {
 	return replayedAssistant(
@@ -53,13 +51,7 @@ function retry(
 	let attempts = 0;
 	const waits: number[] = [];
 	const stream = withReplaySafeStreamRetry(
-<<<<<<< HEAD
 		createCodexModel("gpt-5"),
-||||||| 571236a1085b
-		{},
-=======
-		MODEL,
->>>>>>> 899836acd5f0
 		context,
 		{
 			providerRetryWait: async ms => void waits.push(ms),

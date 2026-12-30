@@ -12,25 +12,11 @@ import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
-<<<<<<< HEAD
-import { modelHeaders } from "../utils/media-request";
-||||||| 571236a1085b
-=======
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
->>>>>>> 899836acd5f0
+import { modelHeaders } from "../utils/media-request";
 import {
-<<<<<<< HEAD
-	errorMessage,
-	ImageApiError,
-||||||| 571236a1085b
-	errorMessage,
-	ImageApiError,
-	modelHeaders,
-=======
 	imageFailureError,
 	imageResponseError,
-	modelHeaders,
->>>>>>> 899836acd5f0
 	resolveOpenAIImageSize,
 	sniffBase64ImageMimeType,
 	toDataUrl,

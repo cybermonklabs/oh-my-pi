@@ -1,14 +1,8 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-<<<<<<< HEAD
 import { modelHeaders } from "../utils/media-request";
-import { errorMessage, ImageApiError, imageBaseUrl, usageFromWire, validateImageInput } from "./shared";
-||||||| 571236a1085b
-import { errorMessage, ImageApiError, imageBaseUrl, modelHeaders, usageFromWire, validateImageInput } from "./shared";
-=======
-import { imageBaseUrl, imageResponseError, modelHeaders, usageFromWire, validateImageInput } from "./shared";
->>>>>>> 899836acd5f0
+import { imageBaseUrl, imageResponseError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 interface GeminiPart {

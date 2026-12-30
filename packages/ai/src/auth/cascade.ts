@@ -647,20 +647,8 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
-<<<<<<< HEAD
 			if (this.#deps.pool.isSealed(provider)) throw new AIError.SealedCredentialError(provider);
-			throw new AIError.MissingApiKeyError(
-				provider,
-				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
-			);
-||||||| 571236a1085b
-			throw new AIError.MissingApiKeyError(
-				provider,
-				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
-			);
-=======
 			throw new AIError.AccountPoolUnavailableError(provider, sessionId);
->>>>>>> 899836acd5f0
 		}
 		const loginApiKey = await this.#selectStoredApiKey(
 			provider,

@@ -1,9 +1,5 @@
-<<<<<<< HEAD
-import { literalOpeners } from "./markup";
-||||||| 571236a1085b
-=======
 import { ContainerPath, type NestedWalk, runNested } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
+import { literalOpeners } from "./markup";
 import type { Message, ToolCall } from "../types";
 import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
 import { mintToolCallId, scanToOpener } from "./coercion";

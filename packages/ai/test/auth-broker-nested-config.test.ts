@@ -12,15 +12,9 @@ test.each([
 		`"auth.broker.url": https://flat.example\n"auth.broker.token": flat-token\n${NESTED}`,
 	],
 ])("%s", async (_name, yaml) => {
-<<<<<<< HEAD
-	await using temp = await TempDir.create("pi-ai-auth-broker-config-");
-||||||| 571236a1085b
-	await using temp = await TempDir.create("@pi-ai-auth-broker-config-");
-=======
 	using _nestedBroker = allowAuthBrokerForTests("https://nested.example");
 	using _flatBroker = allowAuthBrokerForTests("https://flat.example");
-	await using temp = await TempDir.create("@pi-ai-auth-broker-config-");
->>>>>>> 899836acd5f0
+	await using temp = await TempDir.create("pi-ai-auth-broker-config-");
 	await Bun.write(temp.join("config.yml"), yaml);
 	await withEnv({ OMP_AUTH_BROKER_URL: undefined, OMP_AUTH_BROKER_TOKEN: undefined }, async () => {
 		expect(await resolveAuthBrokerConfig({ agentDir: temp.path() })).toEqual({

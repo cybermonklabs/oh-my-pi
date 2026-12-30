@@ -7,7 +7,6 @@ import { getCustomApi } from "../api-registry";
 import { getProviderDefinition } from "../registry";
 import type { Api, Model, SimpleStreamOptions } from "../types";
 import { sameOwnFields } from "../utils/same-own-fields";
-import { factoryDroidRouteModel } from "./factory-droid";
 import { gitLabDuoUpstreamModel } from "./gitlab-duo";
 import { kimiRequestModel } from "./kimi";
 import { syntheticRequestModel } from "./synthetic";
@@ -32,7 +31,6 @@ const wireModels = new WeakMap<Model<Api>, Map<string, WireModelEntry>>();
  * The model a main request on `model` with `options` goes out as, as `streamSimple` dispatches it: a wrapper
  * transport's inner model, with the API, id and compat of the request it sends; `model` itself elsewhere.
  *
- * - Factory Droid (`factory-droid-agent`): the shared transport's model for the route ({@link factoryDroidRouteModel}).
  * - GitLab Duo: the routed API's model under the upstream id ({@link gitLabDuoUpstreamModel}).
  * - Kimi Code and Synthetic: the Anthropic- or OpenAI-compatible model of the API format the options or the model
  *   select ({@link kimiRequestModel}, {@link syntheticRequestModel}).
@@ -64,7 +62,6 @@ function resolveWireModel(
 ): Model<Api> {
 	if (model.transport === "pi-native" || getCustomApi(model.api)) return model;
 	if (model.provider === "gitlab-duo") return gitLabDuoUpstreamModel(model) ?? model;
-	if (model.api === "factory-droid-agent") return factoryDroidRouteModel(model as Model<"factory-droid-agent">);
 	if (model.provider === "kimi-code") return kimiRequestModel(model as Model<"openai-completions">, kimiApiFormat);
 	if (model.provider === "synthetic") {
 		return syntheticRequestModel(model as Model<"openai-completions">, syntheticApiFormat);

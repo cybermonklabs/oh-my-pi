@@ -4,12 +4,8 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { mergeHeaders } from "../providers/anthropic-headers";
-<<<<<<< HEAD
 import { modelHeaders } from "../utils/media-request";
-||||||| 571236a1085b
-=======
 import { requestBaseUrl } from "../utils/request-base-url";
->>>>>>> 899836acd5f0
 import type { RerankRequest, RerankResult } from "./types";
 
 export interface RerankOptions {
