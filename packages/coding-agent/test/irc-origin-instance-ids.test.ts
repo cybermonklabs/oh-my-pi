@@ -10,7 +10,7 @@ import { Agent, type AgentMessage, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AsyncJobManager, DELIVERY_REFUSED } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { sendCleanseFollowUp } from "@oh-my-pi/pi-coding-agent/cleanse/agent";
@@ -4983,5 +4983,603 @@ describe("a lost report's notice goes to the owner of the result it promises", (
 			release.resolve();
 			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
 		}, 15_000);
+	}
+});
+
+describe("a loss notice's hold is its own, and a row changes owner only by its hand-off", () => {
+	type Notice = { to: string; body: string; ownerAtSend: string | undefined; kept?: boolean };
+	/**
+	 * Sender's failed message row, whose notice falls back to Root. Sender's sink holds the row's delivery in flight
+	 * until `release`, then answers `senderAnswer()`; Root's answers `rootAnswer()`. A report claims the result. Every
+	 * bus send that names the job is recorded with the row's owner at the moment the send reaches the bus.
+	 */
+	async function refusingSender(
+		retentionMs: number,
+		senderAnswer: () => typeof DELIVERY_REFUSED | undefined,
+		rootAnswer: () => typeof DELIVERY_REFUSED | undefined = () => undefined,
+	) {
+		const sender = realSession("Sender", "sender");
+		const root = realSession("Root", "root");
+		register("Sender", sender);
+		register("Root", root);
+		for (const recipient of [sender, root]) {
+			vi.spyOn(recipient, "deliverIrcMessage").mockRejectedValue(new Error("the mailbox keeps this message"));
+		}
+		const manager = new AsyncJobManager({ retentionMs });
+		cleanups.push(() => manager.dispose());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		cleanups.push(() => release.resolve());
+		cleanups.push(
+			manager.registerDeliverySink(
+				"Sender",
+				async (): Promise<typeof DELIVERY_REFUSED | undefined> => {
+					entered.resolve();
+					await release.promise;
+					return senderAnswer();
+				},
+				{ instanceId: () => "sender" },
+			),
+		);
+		cleanups.push(manager.registerDeliverySink("Root", () => rootAnswer(), { instanceId: () => "root" }));
+		const id = manager.register(
+			"message",
+			"failure",
+			async () => {
+				throw new Error("the message reached no one");
+			},
+			{
+				ownerId: "Sender",
+				ownerInstanceId: "sender",
+				agentId: "Child",
+				messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+				queued: true,
+			},
+		);
+		await entered.promise;
+		// With no retention the row goes as soon as the message settles: its registration is still Sender's.
+		const owned = manager.getOwnedRegistrations("Sender").filter(ref => ref.id === id);
+		const [ref] = owned;
+		if (owned.length !== 1 || ref === undefined) {
+			throw new Error(`the message left ${owned.length} registrations of Sender's`);
+		}
+		const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+		expect(claim.won).toBe(true);
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const notices: Notice[] = [];
+		const receipts: Promise<unknown>[] = [];
+		vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
+			const receipt = send(message, signal, onKept);
+			if (message.body.includes(`Job ${id} `)) {
+				const entry: Notice = { to: message.to, body: message.body, ownerAtSend: manager.getJob(id)?.ownerId };
+				notices.push(entry);
+				receipts.push(
+					receipt.then(r => {
+						entry.kept = r.kept === true;
+					}),
+				);
+			}
+			return receipt;
+		});
+		return { manager, id, ref, release, bus, notices, receipts };
+	}
+	const keeps = (id: string) => `Job ${id} keeps its result`;
+	const withdrawn = (id: string) => `Job ${id} no longer keeps its result`;
+	/** Each notice as the owner it went to, the owner the row had as it went, whether it promises, and its fate. */
+	const sent = (id: string, notices: Notice[]) =>
+		notices.map(notice => ({
+			to: notice.to,
+			ownerAtSend: notice.ownerAtSend,
+			keeps: notice.body.includes(keeps(id)),
+			kept: notice.kept,
+		}));
+
+	// If this regresses, a hand-off right after the loss takes the loss's notice back before its own notice holds the
+	// row: the hand-off's notice is only queued when the cancel runs, and what keeps the cancel from ending the last
+	// hold is the hold that notice already took. With no retention the loss leaves the row on a window that is already
+	// over, so the last hold to end takes the result: the next owner is sent a withdrawal instead of the promise, and
+	// the hand-off's own notice holds a row that is gone. Before the loss (the control) nothing is out to take back;
+	// after the loss's send the bus has that notice, and each owner keeps one promise.
+	for (const transfer of ["before the loss", "after the loss", "after the loss's send"] as const) {
+		it(`leaves the next owner one standing promise at zero retention (hand-off ${transfer})`, async () => {
+			const { manager, id, ref, release, notices, receipts } = await refusingSender(0, () => undefined);
+			if (transfer === "before the loss") {
+				manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			}
+			manager.settleResultClaim(ref, false);
+			if (transfer === "after the loss's send") {
+				for (let i = 0; i < 10 && notices.length === 0; i++) await Promise.resolve();
+			}
+			const sentBeforeHandOff = notices.length;
+			if (transfer !== "before the loss") {
+				manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			}
+			await Bun.sleep(300);
+			await Promise.all(receipts);
+			const count = (to: string, text: string) =>
+				notices.filter(notice => notice.to === to && notice.body.includes(text)).length;
+			const state = {
+				sentBeforeHandOff,
+				owner: manager.getJob(id)?.ownerId,
+				rootKeeps: count("Root", keeps(id)),
+				rootWithdrawn: count("Root", withdrawn(id)),
+				senderKeeps: count("Sender", keeps(id)),
+				senderWithdrawn: count("Sender", withdrawn(id)),
+				allKept: notices.every(notice => notice.kept === true),
+			};
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			expect(state).toEqual({
+				sentBeforeHandOff: transfer === "after the loss's send" ? 1 : 0,
+				owner: "Root",
+				rootKeeps: 1,
+				rootWithdrawn: 0,
+				senderKeeps: transfer === "after the loss's send" ? 1 : 0,
+				senderWithdrawn: 0,
+				allKept: true,
+			});
+		}, 20_000);
+	}
+
+	// If this regresses, a delivery attempt changes the row's owner outside the hand-off right after a loss: Sender's
+	// sink refuses its in-flight notice, and the attempt the refusal starts gives the row to Root before the next
+	// microtask, where the loss's notice is built. The loss is injected inside that refusal, before the hand, and no
+	// retirement runs. The attempt hands the row on by the hand-off, so the one notice reaches Root, which lists the
+	// job.
+	it("sends one notice, to the row's owner, when a delivery attempt hands the row on just after a loss", async () => {
+		const { manager, id, ref, release, notices, receipts } = await refusingSender(60_000, () => DELIVERY_REFUSED);
+		let lostInside = false;
+		let ownerAtLoss: string | undefined;
+		let handOffs = 0;
+		const retire = manager.retireRegistrations.bind(manager);
+		vi.spyOn(manager, "retireRegistrations").mockImplementation((...args) => {
+			handOffs++;
+			return retire(...args);
+		});
+		const warn = logger.warn.bind(logger);
+		vi.spyOn(logger, "warn").mockImplementation(((message: unknown, ...rest: unknown[]) => {
+			const refusal = typeof message === "string" && message.startsWith("Async job delivery refused by its sink");
+			if (!lostInside && refusal) {
+				lostInside = true;
+				manager.settleResultClaim(ref, false);
+				ownerAtLoss = manager.getJob(id)?.ownerId;
+			}
+			return (warn as (...args: unknown[]) => void)(message, ...rest);
+		}) as never);
+		release.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+		await Bun.sleep(100);
+		await Promise.all(receipts);
+		expect({ lostInside, ownerAtLoss, handOffs, notices: sent(id, notices) }).toEqual({
+			lostInside: true,
+			ownerAtLoss: "Sender",
+			handOffs: 0,
+			notices: [{ to: "Root", ownerAtSend: "Root", keeps: true, kept: true }],
+		});
+	}, 20_000);
+
+	// If this regresses, a delivery attempt that gives the row to the next owner after the loss's notice went to the
+	// bus tells that owner nothing: the notice promises Sender a result whose row Sender's `wait` no longer lists, and
+	// Root, which lists it, holds no notice of it. The attempt hands the row on by the hand-off, which tells Root; the
+	// notice the bus already has stays Sender's.
+	it("tells the next owner of a promise already out when a delivery attempt hands the row on", async () => {
+		const { manager, id, ref, release, notices, receipts } = await refusingSender(
+			60_000,
+			() => DELIVERY_REFUSED,
+			() => DELIVERY_REFUSED,
+		);
+		manager.settleResultClaim(ref, false);
+		for (let i = 0; i < 10 && notices.length === 0; i++) await Promise.resolve();
+		const sentBeforeRefusal = notices.map(notice => notice.to);
+		// Sender's sink refuses its in-flight notice: the next attempt gives the row to Root.
+		release.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+		await Bun.sleep(100);
+		await Promise.all(receipts);
+		expect({ sentBeforeRefusal, owner: manager.getJob(id)?.ownerId, notices: sent(id, notices) }).toEqual({
+			sentBeforeRefusal: ["Sender"],
+			owner: "Root",
+			notices: [
+				{ to: "Sender", ownerAtSend: "Sender", keeps: true, kept: true },
+				{ to: "Root", ownerAtSend: "Root", keeps: true, kept: true },
+			],
+		});
+	}, 20_000);
+
+	// If this regresses, a delivery attempt for a result a report still holds gives the row to the next owner and then
+	// hands over nothing: the row changes owner by an attempt that delivers nothing, and the notice of the report's
+	// later loss goes to Root. The attempt reads the claim first, and the row stays Sender's.
+	it("leaves the row with its owner when a delivery attempt finds a report holding the result", async () => {
+		const { manager, id, ref, release, notices, receipts } = await refusingSender(60_000, () => DELIVERY_REFUSED);
+		release.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+		const ownerWhileReported = manager.getJob(id)?.ownerId;
+		manager.settleResultClaim(ref, false);
+		await Bun.sleep(100);
+		await Promise.all(receipts);
+		expect({ ownerWhileReported, owner: manager.getJob(id)?.ownerId, notices: sent(id, notices) }).toEqual({
+			ownerWhileReported: "Sender",
+			owner: "Sender",
+			notices: [{ to: "Sender", ownerAtSend: "Sender", keeps: true, kept: true }],
+		});
+	}, 20_000);
+
+	// If this regresses, the former owner's read of its own copy ends every hold of the row, the one Root's unread
+	// notice stands on included: two retention windows later the row Root was told to `wait` for is gone, and Root is
+	// told nothing. Neither sink takes the message's failure notice, so no delivery carries the result to anyone.
+	// With no read (the control) the row stays.
+	for (const senderReads of [false, true]) {
+		it(`keeps Root's promise standing after ${senderReads ? "Sender reads its own copy" : "no read"}`, async () => {
+			const { manager, id, ref, bus, notices, receipts } = await refusingSender(
+				400,
+				() => DELIVERY_REFUSED,
+				() => DELIVERY_REFUSED,
+			);
+			// The report is lost while Sender owns the row: its notice goes to Sender.
+			manager.settleResultClaim(ref, false);
+			for (let i = 0; i < 10 && notices.length === 0; i++) await Promise.resolve();
+			// A switch then hands the row on: Root gets the hand-off's notice.
+			manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			for (let i = 0; i < 10 && notices.length < 2; i++) await Promise.resolve();
+			await Promise.all(receipts);
+			const senderRead: string[] = [];
+			if (senderReads) {
+				const takeOne = () => bus.take("Sender", undefined, "sender");
+				for (let message = takeOne(); message; message = takeOne()) senderRead.push(message.body);
+			}
+			// Two retention windows pass; Root has not read its notice.
+			await Bun.sleep(1_000);
+			await Promise.all(receipts);
+			expect({
+				notices: sent(id, notices).map(({ to, keeps, kept }) => ({ to, keeps, kept })),
+				senderRead: senderRead.filter(body => body.includes(keeps(id))).length,
+				rootUnread: bus.unreadCount("Root"),
+				rowForRoot: manager.getAllJobs({ ownerId: "Root" }).some(job => job.id === id),
+				withdrawnToRoot: notices.filter(notice => notice.to === "Root" && notice.body.includes(withdrawn(id)))
+					.length,
+			}).toEqual({
+				notices: [
+					{ to: "Sender", keeps: true, kept: true },
+					{ to: "Root", keeps: true, kept: true },
+				],
+				senderRead: senderReads ? 1 : 0,
+				rootUnread: 1,
+				rowForRoot: true,
+				withdrawnToRoot: 0,
+			});
+		}, 20_000);
+	}
+
+	/**
+	 * Sender's failed message row, its result claimed by a report and the row evicted (unless `allowRefusal`). Sender's
+	 * sink holds the row's delivery until `release`; Root's never answers. Sender's session admits a message only after
+	 * `admitOld` with `blockOldAdmission`, and both mailboxes keep what reaches them. The retention windows armed for
+	 * the row are captured; `runWindow` runs the last of them.
+	 */
+	async function lostResult(
+		retentionMs: number,
+		options: { blockOldAdmission?: boolean; allowRefusal?: boolean } = {},
+	) {
+		const sender = realSession("Sender", "sender");
+		const root = realSession("Root", "root");
+		register("Sender", sender);
+		register("Root", root);
+		const oldAdmission = Promise.withResolvers<void>();
+		const admitOld = Promise.withResolvers<void>();
+		cleanups.push(() => admitOld.resolve());
+		vi.spyOn(sender, "deliverIrcMessage").mockImplementation(async () => {
+			oldAdmission.resolve();
+			if (options.blockOldAdmission) await admitOld.promise;
+			throw new Error("Sender keeps this in its mailbox");
+		});
+		vi.spyOn(root, "deliverIrcMessage").mockRejectedValue(new Error("Root keeps this in its mailbox"));
+		const timers: (() => void)[] = [];
+		const actualTimer = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: Parameters<typeof setTimeout>[0],
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === retentionMs && typeof handler === "function") {
+				timers.push(() => (handler as (...rest: unknown[]) => void)(...args));
+			}
+			return actualTimer(handler, delay, ...args);
+		}) as typeof setTimeout);
+		const manager = new AsyncJobManager({ retentionMs });
+		cleanups.push(() => manager.dispose());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<typeof DELIVERY_REFUSED | undefined>();
+		const releaseFallback = Promise.withResolvers<void>();
+		cleanups.push(
+			() => release.resolve(undefined),
+			() => releaseFallback.resolve(),
+		);
+		cleanups.push(
+			manager.registerDeliverySink(
+				"Sender",
+				() => {
+					entered.resolve();
+					return release.promise;
+				},
+				{ instanceId: () => "sender" },
+			),
+		);
+		cleanups.push(manager.registerDeliverySink("Root", () => releaseFallback.promise, { instanceId: () => "root" }));
+		const id = manager.register(
+			"message",
+			"failure",
+			async () => {
+				throw new Error("the message reached no one");
+			},
+			{
+				ownerId: "Sender",
+				ownerInstanceId: "sender",
+				ownerConversation: { instanceId: "sender" },
+				agentId: "Child",
+				messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+				queued: true,
+			},
+		);
+		if (options.blockOldAdmission) await manager.getJob(id)?.promise.catch(() => {});
+		else await entered.promise;
+		await Bun.sleep(0);
+		const registration = manager.getJob(id)?.registration;
+		if (registration === undefined) throw new Error("the settled message has no registration");
+		const ref = { id, registration };
+		const claim = () => {
+			const attempt = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			if (!attempt.won) throw new Error(`a report could not take the result: ${attempt.reason}`);
+		};
+		claim();
+		if (!options.allowRefusal) expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+		const lose = () => manager.settleResultClaim(ref, false);
+		const swap = () => manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const attempts: { to: string; receipt: Promise<IrcDeliveryReceipt> }[] = [];
+		/** The owners a withdrawal of this job went to, in order. */
+		const withdrawals: string[] = [];
+		vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
+			const receipt = send(message, signal, onKept);
+			if (message.body.includes(keeps(id))) attempts.push({ to: message.to, receipt });
+			if (message.body.includes(withdrawn(id))) withdrawals.push(message.to);
+			return receipt;
+		});
+		/** The receipt of the `index`th promise that went to the bus. */
+		const receiptOf = async (index: number): Promise<IrcDeliveryReceipt> => {
+			const attempt = attempts[index];
+			if (!attempt) throw new Error(`no promise ${index} went to the bus`);
+			return await attempt.receipt;
+		};
+		const runWindow = () => {
+			const fire = timers.at(-1);
+			if (!fire) throw new Error("no retention window was armed for this row");
+			fire();
+		};
+		const takeAll = (owner: string, instance: string): string[] => {
+			const read: string[] = [];
+			const takeOne = () => bus.take(owner, undefined, instance);
+			for (let message = takeOne(); message; message = takeOne()) read.push(message.body);
+			return read;
+		};
+		return {
+			manager,
+			id,
+			ref,
+			claim,
+			lose,
+			swap,
+			bus,
+			attempts,
+			withdrawals,
+			receiptOf,
+			release,
+			oldAdmission,
+			admitOld,
+			runWindow,
+			takeAll,
+		};
+	}
+
+	// If this regresses, the loss's notice is built for the owner the row had at the loss although a sink's refusal
+	// gave the row to the next owner first: the refusal's continuation runs ahead of the notice. Without a refusal
+	// (the control) the row and its notice stay Sender's.
+	for (const refuses of [false, true]) {
+		it(`sends the loss notice to whoever a refusal gives the row to (${refuses ? "refused" : "kept"})`, async () => {
+			const f = await lostResult(27_023, { allowRefusal: true });
+			// Resolving the in-flight sink queues its refusal's continuation ahead of the loss notice's microtask.
+			if (refuses) f.release.resolve(DELIVERY_REFUSED);
+			f.lose();
+			expect(f.attempts).toHaveLength(0);
+			for (let i = 0; i < 10 && f.attempts.length === 0; i++) await Promise.resolve();
+			const receipts = await Promise.all(f.attempts.map(attempt => attempt.receipt));
+			const owner = refuses ? "Root" : "Sender";
+			expect({
+				owner: f.manager.getJob(f.id)?.ownerId,
+				sends: f.attempts.map(attempt => attempt.to),
+				kept: receipts.map(receipt => receipt.kept),
+				newMailbox: f.bus.unreadCount(owner),
+			}).toEqual({ owner, sends: [owner], kept: [true], newMailbox: 1 });
+		});
+	}
+
+	// If this regresses, a cancel of a notice whose hold a read already ended takes another notice's hold: after a
+	// read of the first notice, two more losses queue two notices, a hand-off takes both back, and the second cancel
+	// ends the hold of the hand-off's own notice. The window then removes the row Root was told to `wait` for, and
+	// Root gets a withdrawal beside the promise. Read before the second loss (the control), nothing is out to debit.
+	for (const read of ["before the second loss", "after the second loss"] as const) {
+		it(`takes no other notice's hold with a cancel (first notice read ${read})`, async () => {
+			const f = await lostResult(27_037);
+			f.lose();
+			await Promise.resolve();
+			expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender"]);
+			expect((await f.receiptOf(0)).kept).toBe(true);
+			await Bun.sleep(0);
+			const readFirst = () => {
+				expect(f.bus.take("Sender", undefined, "sender")?.body).toContain(`Job ${f.id} keeps its result`);
+			};
+			if (read === "before the second loss") readFirst();
+			f.claim();
+			f.lose();
+			if (read === "after the second loss") readFirst();
+			f.claim();
+			f.lose();
+			expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender"]);
+			f.swap();
+			expect(f.manager.getJob(f.id)?.ownerId).toBe("Root");
+			await Promise.resolve();
+			expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender", "Root"]);
+			expect((await f.receiptOf(1)).kept).toBe(true);
+			await Bun.sleep(0);
+			f.runWindow();
+			await Bun.sleep(0);
+			expect({ unread: f.bus.unreadCount("Root"), owner: f.manager.getJob(f.id)?.ownerId }).toEqual({
+				unread: 1,
+				owner: "Root",
+			});
+		});
+	}
+
+	// If this regresses, the former owner's read of its copy, still being admitted when the hand-off ran, ends the
+	// hold of Root's notice too, and the window removes the row while Root's promise waits unread. A cancel while a
+	// session admits the notice is answered `false`: the message lands, and its hold ends only with its own end.
+	// With Sender's copy unread (the control) the row stays.
+	for (const readOld of [false, true]) {
+		it(`keeps the new owner's hold over a former owner's late copy (${readOld ? "read" : "unread"})`, async () => {
+			const f = await lostResult(27_019, { blockOldAdmission: true });
+			f.lose();
+			await f.oldAdmission.promise;
+			expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender"]);
+			expect(f.bus.unreadCount("Sender")).toBe(0);
+			f.swap();
+			expect(f.manager.getJob(f.id)?.ownerId).toBe("Root");
+			await Promise.resolve();
+			expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender", "Root"]);
+			f.admitOld.resolve();
+			const receipts = await Promise.all(f.attempts.map(attempt => attempt.receipt));
+			expect(receipts.map(receipt => receipt.kept)).toEqual([true, true]);
+			await Bun.sleep(0);
+			if (readOld) expect(f.bus.take("Sender", undefined, "sender")?.body).toContain(`Job ${f.id} keeps its result`);
+			f.runWindow();
+			await Bun.sleep(0);
+			expect({ rootUnread: f.bus.unreadCount("Root"), owner: f.manager.getJob(f.id)?.ownerId }).toEqual({
+				rootUnread: 1,
+				owner: "Root",
+			});
+		});
+	}
+
+	// If this regresses, a notice whose hold already ended takes another notice's hold as it ends: Sender reads its
+	// first copy, which ends the holds of both copies it has; a third loss then holds the row with a new notice, and
+	// Sender's read of its second copy ends that notice's hold, so the window removes the row the unread third notice
+	// tells Sender to `wait` for. The end of a copy whose hold a read already ended takes nothing.
+	it("takes nothing with the end of a copy whose hold its owner's earlier read ended", async () => {
+		const f = await lostResult(27_041);
+		f.lose();
+		await Promise.resolve();
+		f.claim();
+		f.lose();
+		await Promise.resolve();
+		expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender", "Sender"]);
+		expect([(await f.receiptOf(0)).kept, (await f.receiptOf(1)).kept]).toEqual([true, true]);
+		await Bun.sleep(0);
+		expect(f.bus.take("Sender", undefined, "sender")?.body).toContain(keeps(f.id));
+		f.claim();
+		f.lose();
+		await Promise.resolve();
+		expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender", "Sender", "Sender"]);
+		expect((await f.receiptOf(2)).kept).toBe(true);
+		await Bun.sleep(0);
+		expect(f.bus.take("Sender", undefined, "sender")?.body).toContain(keeps(f.id));
+		f.runWindow();
+		await Bun.sleep(0);
+		expect({ senderUnread: f.bus.unreadCount("Sender"), owner: f.manager.getJob(f.id)?.ownerId }).toEqual({
+			senderUnread: 1,
+			owner: "Sender",
+		});
+	});
+
+	/** Sender's promise, then a hand-off that sends Root its own: both kept unread in the two mailboxes. */
+	async function promisedToBoth(retentionMs: number) {
+		const f = await lostResult(retentionMs);
+		f.lose();
+		await Promise.resolve();
+		expect((await f.receiptOf(0)).kept).toBe(true);
+		await Bun.sleep(0);
+		f.swap();
+		await Promise.resolve();
+		expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender", "Root"]);
+		expect((await f.receiptOf(1)).kept).toBe(true);
+		await Bun.sleep(0);
+		return f;
+	}
+
+	/** Wait a little for a withdrawal the eviction sends; the first row below shows this wait sees one. */
+	async function settleWithdrawals(f: { withdrawals: string[] }): Promise<void> {
+		for (let i = 0; i < 50 && f.withdrawals.length === 0; i++) await Bun.sleep(1);
+	}
+
+	// If this regresses, a former owner's read of its own copy counts as a read of the promise: Root's copy went
+	// unread (a full mailbox dropped it), Sender reads the copy it got before the hand-off, and the row stands on a
+	// window that starts at that read, which nobody who can take the result had. Root is never told the result went.
+	it("tells the owner the result went when only a former owner read its promise", async () => {
+		const f = await promisedToBoth(27_047);
+		// A full mailbox drops its oldest message: Root's promise, unread.
+		for (let i = 0; i < 100; i++) await f.bus.send({ from: "Filler", to: "Root", body: `filler ${i}` });
+		const senderRead = f.takeAll("Sender", "sender").filter(body => body.includes(keeps(f.id)));
+		f.runWindow();
+		await settleWithdrawals(f);
+		expect({
+			senderRead: senderRead.length,
+			withdrawals: f.withdrawals,
+			row: f.manager.getJob(f.id)?.ownerId,
+		}).toEqual({ senderRead: 1, withdrawals: ["Root"], row: undefined });
+	});
+
+	// If this regresses, the read of the owner that has the row leaves the former owner's copy holding the result,
+	// and that copy's later read ends the last hold as an unread one: Root, which read its promise, is told the
+	// result no longer waits, and the row goes on the window it had before Root's read.
+	it("keeps the promise the row's owner read when a former owner reads its copy afterwards", async () => {
+		const f = await promisedToBoth(27_049);
+		const rootRead = f.takeAll("Root", "root").filter(body => body.includes(keeps(f.id)));
+		const senderRead = f.takeAll("Sender", "sender").filter(body => body.includes(keeps(f.id)));
+		f.runWindow();
+		await settleWithdrawals(f);
+		expect({ rootRead: rootRead.length, senderRead: senderRead.length, withdrawals: f.withdrawals }).toEqual({
+			rootRead: 1,
+			senderRead: 1,
+			withdrawals: [],
+		});
+	});
+
+	// If this regresses, the notice read from the owner's mailbox names the conversation the row was bound to before a
+	// rebind: before the loss (the row evicted, its delivery rebound but not the row the loss brings back), or after
+	// it (the addressee read at the loss). With no rebind (the control) it names the sender's conversation.
+	for (const rebind of ["none", "before the loss", "after the loss"] as const) {
+		it(`names the row's bound conversation in the notice its owner reads (rebind ${rebind})`, async () => {
+			const f = await lostResult(27_031);
+			const bind = () =>
+				expect(
+					f.manager.rebindOwnerConversation(f.ref, {
+						ownerInstanceId: "sender-2",
+						ownerConversation: { instanceId: "sender-2" },
+					}),
+				).toBe(true);
+			if (rebind === "before the loss") bind();
+			f.lose();
+			if (rebind === "after the loss") bind();
+			expect(f.attempts).toHaveLength(0);
+			await Promise.resolve();
+			const receipts = await Promise.all(f.attempts.map(attempt => attempt.receipt));
+			const read = f.bus.take("Sender", undefined, "sender");
+			const bound = rebind === "none" ? "sender" : "sender-2";
+			expect({
+				owner: f.manager.getJob(f.id)?.ownerId,
+				instance: f.manager.getJob(f.id)?.ownerConversation?.instanceId,
+				kept: receipts.map(receipt => receipt.kept),
+				described: /for your conversation instance (\S+) was lost/.exec(read?.body ?? "")?.[1],
+			}).toEqual({ owner: "Sender", instance: bound, kept: [true], described: bound });
+		});
 	}
 });

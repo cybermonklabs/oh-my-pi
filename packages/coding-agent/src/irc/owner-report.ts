@@ -247,20 +247,24 @@ export function sendLostOwnerReportNotice(
 		options.noticeEnded?.(read);
 	};
 	// The sender may take the notice back while it is still here, and must know when it is too late: a withdrawal
-	// of what the notice promises is never delivered before the notice itself ({@link LostNoticeSend}).
-	let sent = false;
-	let cancelled = false;
+	// of what the notice promises is never delivered before the notice itself ({@link LostNoticeSend}). Where the
+	// notice is: `queued` here, where a cancel takes it back; `admitting`, from the moment the bus has it, as a
+	// session of the owner's may be taking it in, so a cancel can no longer keep the message from landing and is
+	// answered `false`, leaving the notice's hold to the message's own end (read, refused, dropped unread); or
+	// `ended`, gone nowhere or taken back.
+	let state: "queued" | "admitting" | "ended" = "queued";
 	const done = Promise.withResolvers<void>();
 	queueMicrotask(() => {
-		if (cancelled) return;
+		if (state !== "queued") return;
 		const to = typeof addressee === "function" ? addressee() : addressee;
 		if (to?.ownerId === undefined) {
 			logger.warn("Lost owner report notice has no owner to go to", { from: agentId, jobId });
+			state = "ended";
 			end(false);
 			done.resolve();
 			return;
 		}
-		sent = true;
+		state = "admitting";
 		void deliverLostOwnerReportNotice(
 			agentId,
 			to.ownerId,
@@ -277,8 +281,8 @@ export function sendLostOwnerReportNotice(
 	});
 	return {
 		cancel: () => {
-			if (sent) return false;
-			cancelled = true;
+			if (state !== "queued") return false;
+			state = "ended";
 			end(false);
 			done.resolve();
 			return true;
@@ -288,9 +292,10 @@ export function sendLostOwnerReportNotice(
 }
 
 /**
- * A lost report's notice on its way out: the sender takes it back with `cancel` while nothing has gone to the bus
- * yet (answered `true`), and otherwise waits on `done`, which settles once the notice is with its owner or
- * nowhere.
+ * A lost report's notice on its way out: the sender takes it back with `cancel` while it is still queued and nothing
+ * has gone to the bus (answered `true`). Once the bus has it (a session may be admitting it), or it went nowhere,
+ * `cancel` answers `false` and changes nothing: a message that lands keeps its notice's hold until it ends. The
+ * sender then waits on `done`, which settles once the notice is with its owner or nowhere.
  */
 export interface LostNoticeSend {
 	cancel(): boolean;
