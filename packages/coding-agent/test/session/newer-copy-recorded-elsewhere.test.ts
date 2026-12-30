@@ -44,7 +44,8 @@ afterEach(async () => {
 });
 
 async function createWorld() {
-	const temp = cleanup.adopt(TempDir.createSync("@omp-newer-copy-elsewhere-"), dir => dir.removeSync());
+	// The daemon a program started outlives it for seconds and still writes here, so what is left does not fail a test.
+	const temp = cleanup.use(TempDir.createSync("@omp-newer-copy-elsewhere-"));
 	const root = fs.realpathSync(temp.path());
 	const home = path.join(root, "home");
 	const agentDir = path.join(home, ".omp", "agent");

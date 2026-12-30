@@ -153,6 +153,19 @@ function holdCompression(): Held {
 	return { reached: reached.promise, release: () => gate.resolve() };
 }
 
+/**
+ * Let a turn of the event loop pass before each asynchronous decompression
+ * (`Bun.zstdDecompress`), until `vi.restoreAllMocks()`. A fast one can end
+ * before the loop reaches its next turn, so its own speed shows nothing.
+ */
+function decompressAfterATurn(): void {
+	const decompress = Bun.zstdDecompress;
+	vi.spyOn(Bun, "zstdDecompress").mockImplementation((async (data: Uint8Array) => {
+		await new Promise<void>(resolve => setImmediate(resolve));
+		return Reflect.apply(decompress, Bun, [data]);
+	}) as typeof Bun.zstdDecompress);
+}
+
 /** A rewrite's body of five chunks: four full ones, then the newline. */
 const FIVE_CHUNKS = [`${"x".repeat(4 * LINE_STREAM_CHUNK)}\n`];
 
@@ -913,6 +926,7 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 	// one turn of the event loop when it publishes to a backend that takes the stream without waiting on I/O.
 	it("decompresses a body kept in memory without an account id between turns of the event loop as it publishes", async () => {
 		withoutAccountId();
+		decompressAfterATurn();
 		const target = "/sessions/decompressed.jsonl";
 		const backend = new StreamingMemoryBackend();
 		const publish = watchPublish(backend);
