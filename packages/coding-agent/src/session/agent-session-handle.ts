@@ -8,6 +8,7 @@
  * represented by a proxy with the same surface. The TUI's focused-subagent
  * view additionally reads {@link AgentViewSession}.
  */
+import type { RecordedAncestor } from "../registry/agent-registry";
 import type { SessionStorage } from "./session-storage";
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
@@ -116,6 +117,12 @@ export interface AgentSessionHandle {
 	 * id that transition would install, which no conversation holds yet.
 	 */
 	readonly instanceChanging?: boolean;
+	/**
+	 * The agents above this session as recorded when it was spawned (its registered ref's lineage), each with
+	 * the session instance it then held, fixed for the session's life (a change of conversation keeps it): the
+	 * agents that may take a failure notice of its messages. Empty or undefined for a top-level session.
+	 */
+	readonly lineage?: readonly RecordedAncestor[];
 	/**
 	 * Read `fields` together, in one call to the session's home thread: present on a handle each of whose reads is
 	 * such a call (a peer handle), so that no change there falls between two of them. Without it,

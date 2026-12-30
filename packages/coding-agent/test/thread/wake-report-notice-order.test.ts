@@ -236,7 +236,11 @@ test("a row handed on while its notice waits for admission reaches the owner tha
 		return await send(...args);
 	});
 	const { actualTimer } = captureRetentionWindows(retentionMs);
-	const sinks = [ownerId, rootOwner].map(id => manager.registerDeliverySink(id, () => {}));
+	// The fallback is recorded with the conversation its sink delivers into, as a session's sink names one.
+	const sinks = [
+		manager.registerDeliverySink(ownerId, () => {}),
+		manager.registerDeliverySink(rootOwner, () => {}, { instanceId: () => "root-conversation" }),
+	];
 	try {
 		const id = manager.register(
 			"message",
@@ -248,7 +252,7 @@ test("a row handed on while its notice waits for admission reaches the owner tha
 				id: "handed-in-admission",
 				agentId: "Child",
 				ownerId,
-				messageFailureOwners: [rootOwner],
+				messageFailureOwners: [{ id: rootOwner, instanceId: "root-conversation" }],
 				ownerConversation: { instanceId: "owner-conversation" },
 			},
 		);

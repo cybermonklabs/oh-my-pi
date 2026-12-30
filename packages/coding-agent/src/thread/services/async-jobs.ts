@@ -349,11 +349,13 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 			manager.retireRegistrations(refs, ownerId, fromWireReason(reason)),
 		isRegistrationRetired: (manager, registration) => manager.isRegistrationRetired(registration),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink) =>
+		registerDeliverySink: (manager, ownerId, sink, instanceCheckedBySink) =>
 			cleanups.track(
 				threadId,
-				manager.registerDeliverySink(ownerId, (jobId, text, job) =>
-					sink(jobId, text, job ? toJobWire(job) : undefined),
+				manager.registerDeliverySink(
+					ownerId,
+					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
+					instanceCheckedBySink ? { instanceCheckedBySink: true } : undefined,
 				),
 			),
 		rebindOwnerConversation: (manager, ref, binding) => manager.rebindOwnerConversation(ref, binding),

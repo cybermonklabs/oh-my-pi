@@ -203,7 +203,10 @@ test.each([false, true])(
 			throw new Error("old recipient queues the notice");
 		});
 		keptBy(root);
-		const sinks = [owner, root].map(name => manager.registerDeliverySink(name, () => undefined));
+		const sinks = [
+			manager.registerDeliverySink(owner, () => undefined),
+			manager.registerDeliverySink(root, () => undefined, { instanceId: () => viewer.instanceId }),
+		];
 		try {
 			const id = manager.register(
 				"message",
@@ -215,7 +218,7 @@ test.each([false, true])(
 					ownerId: owner,
 					agentId: sender,
 					queued: true,
-					messageFailureOwners: [root],
+					messageFailureOwners: [{ id: root, instanceId: viewer.instanceId }],
 				},
 			);
 			expect(manager.watchJobs([id])).toBe(1);
@@ -325,7 +328,11 @@ test.each([false, true])(
 		keptBy(owner);
 		keptBy(root);
 		keptBy(third);
-		const sinks = [owner, root, third].map(name => manager.registerDeliverySink(name, () => undefined));
+		const sinks = [
+			manager.registerDeliverySink(owner, () => undefined),
+			manager.registerDeliverySink(root, () => undefined, { instanceId: () => viewer.instanceId }),
+			manager.registerDeliverySink(third, () => undefined, { instanceId: () => viewer.instanceId }),
+		];
 		try {
 			const id = manager.register(
 				"message",
@@ -337,7 +344,10 @@ test.each([false, true])(
 					ownerId: owner,
 					agentId: sender,
 					queued: true,
-					messageFailureOwners: [root, third],
+					messageFailureOwners: [
+						{ id: root, instanceId: viewer.instanceId },
+						{ id: third, instanceId: viewer.instanceId },
+					],
 				},
 			);
 			expect(manager.watchJobs([id])).toBe(1);

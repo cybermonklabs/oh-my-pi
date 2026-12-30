@@ -100,6 +100,12 @@ export interface AgentRef {
 	 * on a ref no registry minted. Read them through {@link agentAncestors}.
 	 */
 	readonly ancestors?: readonly string[];
+	/**
+	 * The ancestors that were registered when this ref was minted, nearest first, each with the session instance
+	 * it then held ({@link lineageUnder}): the agents that may take a failure notice of this agent's messages, each
+	 * only while its name still delivers into that instance. Absent on a ref no registry minted.
+	 */
+	readonly lineage?: readonly RecordedAncestor[];
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -130,6 +136,11 @@ export interface AgentRef {
  * main when that copy was taken, in the same call as the lookup that returned it. See {@link refInstanceId}.
  */
 export const kCapturedInstance = Symbol("agent-registry.captured-instance");
+/**
+ * On a snapshot copied from another thread: whether its session was changing conversation when main captured its
+ * instance ({@link kCapturedInstance}), read with it.
+ */
+export const kCapturedChanging = Symbol("agent-registry.captured-changing");
 
 /**
  * The session-instance id `ref` names now: its live session's, else the one the record keeps. A killed
@@ -147,6 +158,32 @@ export function refInstanceId(ref: AgentRef | undefined): string | undefined {
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
+
+/** An agent above another, as recorded when the lower one was spawned or registered. */
+export interface RecordedAncestor {
+	readonly id: string;
+	/** Session-instance id the ancestor held then ({@link refInstanceId}); none while it was changing conversation. */
+	readonly instanceId?: string;
+	/** The ancestor was changing conversation then (`/new`, a switch): this entry takes no job. */
+	readonly changing?: true;
+}
+
+/**
+ * The {@link AgentRef.lineage} of an agent spawned by `parentId`, whose ref is `parent` now: the parent with the
+ * session instance it holds, then the lineage the parent recorded. Empty without a registered parent: no agent that
+ * holds a name later is known to be an ancestor. A parent that is changing conversation already names the instance
+ * the change would install, which no conversation holds yet: its entry records the change, never that instance.
+ */
+export function lineageUnder(parentId: string | undefined, parent: AgentRef | undefined): RecordedAncestor[] {
+	const instanceId = refInstanceId(parent);
+	if (parentId === undefined || parent === undefined || instanceId === undefined) return [];
+	// A worker's copy of the ref carries the flag main read with its instance; a live ref reads its session.
+	const changing =
+		kCapturedInstance in parent
+			? Reflect.get(parent, kCapturedChanging) === true
+			: parent.session?.instanceChanging === true;
+	return [changing ? { id: parentId, changing: true } : { id: parentId, instanceId }, ...(parent.lineage ?? [])];
+}
 
 /** The extension of a subagent's transcript, `<artifacts dir>/<id>.jsonl`. */
 export const SESSION_FILE_EXTENSION = ".jsonl";
@@ -591,13 +628,13 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	register(input: RegisterInput): AgentRef {
-		const ancestors =
-			input.parentId === undefined ? [] : [input.parentId, ...agentAncestors(this, this.#refs.get(input.parentId))];
-		return this.#mint(input, ancestors);
+		const parent = input.parentId === undefined ? undefined : this.#refs.get(input.parentId);
+		const ancestors = input.parentId === undefined ? [] : [input.parentId, ...agentAncestors(this, parent)];
+		return this.#mint(input, ancestors, lineageUnder(input.parentId, parent));
 	}
 
 	/** Mint and register the ref for `input.id`, with the ancestry it records. */
-	#mint(input: RegisterInput, ancestors: readonly string[]): AgentRef {
+	#mint(input: RegisterInput, ancestors: readonly string[], lineage: readonly RecordedAncestor[]): AgentRef {
 		const now = Date.now();
 		// Built in a ref's field order, which a spread or JSON of it lists; its session file is an accessor
 		// ({@link keptSessionFile}).
@@ -608,6 +645,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: input.kind,
 			parentId: input.parentId,
 			ancestors,
+			lineage,
 			status: input.status ?? "running",
 			session: input.session,
 		} as AgentRef;
@@ -689,6 +727,7 @@ export class AgentRegistry implements AgentRegistryApi {
 				instanceId: current.instanceId,
 			},
 			agentAncestors(this, current),
+			current.lineage ?? [],
 		);
 	}
 

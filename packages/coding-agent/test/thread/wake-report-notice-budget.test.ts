@@ -208,7 +208,11 @@ test.each([{ transfer: "before" }, { transfer: "after" }, { transfer: "none" }])
 		});
 		const { actualTimer } = captureRetentionWindows(retentionMs);
 		// A message job whose owner has a failure fallback: cancelling the owner's jobs hands the row to it.
-		const sinks = [ownerId, rootOwner].map(id => manager.registerDeliverySink(id, () => {}));
+		// The fallback is recorded with the conversation its sink delivers into, as a session's sink names one.
+		const sinks = [
+			manager.registerDeliverySink(ownerId, () => {}),
+			manager.registerDeliverySink(rootOwner, () => {}, { instanceId: () => "root-conversation" }),
+		];
 		try {
 			// A message that failed keeps its result for its owner, and its owner has a fallback: cancelling the
 			// owner's jobs hands the row to that fallback.
@@ -222,7 +226,7 @@ test.each([{ transfer: "before" }, { transfer: "after" }, { transfer: "none" }])
 					id: "handed-row",
 					agentId: "Child",
 					ownerId,
-					messageFailureOwners: [rootOwner],
+					messageFailureOwners: [{ id: rootOwner, instanceId: "root-conversation" }],
 					ownerConversation: { instanceId: "owner-conversation" },
 				},
 			);
