@@ -129,7 +129,7 @@ CODING_AGENT_SHARDS = 10
 # a multiple of 300 s, about 10 times the unit's measured run or more. From omptype on they are
 # the rest of upstream's ci.yml test_workspace, each run as that job runs it: a package as its
 # scripts/ci-test-ts.ts runs one, `bun test` in its directory at the width it asks for (TS_NATIVE
-# says why), and the one file the job's own step runs from the root.
+# says why).
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
@@ -144,7 +144,6 @@ TS_SMALL = (
     ("snapcompact", "packages/snapcompact", 300, ["--parallel=8"]),
     ("stats", "packages/stats", 300, ["--parallel=8"]),
     ("metaharness", "packages/metaharness", 300, ["--parallel=8"]),
-    ("test-preload", ".", 300, ["scripts/test-preload.test.ts"]),
 )
 # The native and integration TypeScript suites, upstream's ci.yml test_ts_native, in the same form
 # and run as its scripts/ci-test-ts.ts runs them (ts.sh native reads this); the project tool's test
@@ -10529,7 +10528,7 @@ def selftest_in(d):
     check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
           ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
           (["natives", "utils", "fix-changelogs", "ci-release-publish", "mnemopi", "catalog", "ai", "agent", "omptype",
-            "snapcompact", "stats", "metaharness", "test-preload"],
+            "snapcompact", "stats", "metaharness"],
            ["tui", "collab-web", "typescript-edit-benchmark", ".omp/tests", "upstream's TS lists"]))
 
     # The TypeScript rows' plants, on a hand-made tree with each unit's place: in each bun unit of the

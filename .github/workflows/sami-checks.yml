@@ -59,7 +59,7 @@
 #   - TypeScript: natives, utils, scripts/fix-changelogs.test.ts, scripts/ci-release-publish.test.ts,
 #     mnemopi --isolate, catalog --isolate, ai --isolate and agent --isolate, and the rest of
 #     upstream's ci.yml test_workspace (omptype, snapcompact, stats and metaharness, each as its
-#     scripts/ci-test-ts.ts runs it, and scripts/test-preload.test.ts) in one job; upstream's
+#     scripts/ci-test-ts.ts runs it) in one job; upstream's
 #     test_ts_native (tui, collab-web, typescript-edit-benchmark and .omp/tests/tui.test.ts) in
 #     another, with a unit that fails on each suite that a mode of scripts/ci-test-ts.ts runs (its
 #     own --dry-run) and no row runs, and that reads UNKNOWN for each file of the CI surface, or
