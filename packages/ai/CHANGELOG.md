@@ -12,6 +12,8 @@
 ### Fixed
 
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
+- A connection that dies without an HTTP status now has its own error flag, `AIError.Flag.Connection`. A chunked body or a stream that a gateway cut ("premature close", `TransferEncodingError`) counts as retryable.
+- A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
 
 ## [19.9.0] - 2026-12-29

@@ -1963,24 +1963,113 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_applied")).toEqual([applied(model, to, role, "")]);
 	});
 
-	it("falls back to the chain when credential rotation exhausts the retry budget", async () => {
-		// Rotation always claims a sibling is available while every request keeps failing.
-		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
-		const { session, requested, events } = h.fallback({
-			chains: { [SONNET]: [MINI] },
-			roles: {},
-			settings: { "retry.maxRetries": 2 },
-			respond: { [SONNET]: { throw: USAGE_LIMIT } },
-		});
+	// Rotation always claims a sibling credential is available; `servedBy`
+	// names the stored credential row that served the n-th failed request.
+	it.each([
+		{
+			// Rotation spends the whole budget, then the exhausted attempt consults
+			// the chain instead of giving up, and the fallback model gets a fresh
+			// retry budget (attempt resets to 1).
+			switches: "every switch reaches a new account",
+			servedBy: (request: number) => request,
+			primaryRequests: 3,
+			expectedAttempts: [1, 2, 1],
+		},
+		{
+			// As when selection refuses the sibling the rotation check called free:
+			// the repeat goes to the chain instead of spending the rest of the
+			// budget on that account.
+			switches: "the switch lands on the capped account again",
+			servedBy: () => 1,
+			primaryRequests: 2,
+			expectedAttempts: [1, 2],
+		},
+	])(
+		"spends the retry budget only on credential switches that reach a new account: $switches",
+		async ({ servedBy, primaryRequests: expectedPrimaryRequests, expectedAttempts }) => {
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const { session, requested, events } = h.fallback({
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				settings: { "retry.maxRetries": 2 },
+				respond: (model, { attempt }) =>
+					sel(model) === SONNET
+						? errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: servedBy(attempt + 1) })
+						: { content: [`ok:${sel(model)}`] },
+			});
 
-		await turn(session);
+			await turn(session, "Exhaust rotation, then fail over");
 
-		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
-		expect(sel(session.model!)).toBe(MINI);
-		// The fallback model gets a fresh retry budget.
-		expect(events("auto_retry_start").map(event => event.attempt)).toEqual([1, 2, 1]);
-		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
-	});
+			expect(requested).toEqual([...Array<string>(expectedPrimaryRequests).fill(SONNET), MINI]);
+			expect(sel(session.model!)).toBe(MINI);
+			expect(events("auto_retry_start").map(event => event.attempt)).toEqual([...expectedAttempts]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		},
+	);
+
+	// A retry turn that ends aborted leaves the saga's attempt counter running,
+	// so the next turn's first failure would otherwise count as a repeat of the
+	// aborted saga's account and skip a genuine switch. After a user abort
+	// followed by an agent-initiated turn only the `abortRetry()` clear runs;
+	// after an aborted settle the user never cancelled, only the
+	// `resetForNewPrompt()` clear runs.
+	it.each([
+		{
+			ending: "the user aborts the retried request, then prompts again",
+			retriedResponse: { content: ["never finishes"], delayMs: 60_000 } satisfies MockResponse,
+			userAborts: true,
+			nextTurn: (next: AgentSession): Promise<unknown> => next.prompt("Hit the limit again"),
+		},
+		{
+			ending: "the user aborts the retried request, then an agent-initiated turn runs",
+			retriedResponse: { content: ["never finishes"], delayMs: 60_000 } satisfies MockResponse,
+			userAborts: true,
+			nextTurn: (next: AgentSession): Promise<unknown> =>
+				next.sendCustomMessage(
+					{ customType: "background-result", content: "background result", display: false },
+					{ triggerTurn: true },
+				),
+		},
+		{
+			ending: "the retried request settles aborted with partial content, then the user prompts again",
+			retriedResponse: { content: ["partial"], stopReason: "aborted" } satisfies MockResponse,
+			userAborts: false,
+			nextTurn: (next: AgentSession): Promise<unknown> => next.prompt("Hit the limit again"),
+		},
+	])(
+		"trusts a credential switch in the next turn after $ending",
+		async ({ retriedResponse, userAborts, nextTurn }) => {
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const retryStreamStarted = Promise.withResolvers<void>();
+			const { session, requested } = h.fallback({
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				respond: (model, { attempt }) => {
+					if (sel(model) !== SONNET || attempt === 3) return { content: [`ok:${sel(model)}`] };
+					if (attempt === 1) {
+						retryStreamStarted.resolve();
+						return retriedResponse;
+					}
+					return errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: 1 });
+				},
+			});
+
+			const firstPrompt = session.prompt("Hit the limit, then end the retry aborted");
+			if (userAborts) {
+				await retryStreamStarted.promise;
+				await session.abort();
+			}
+			await firstPrompt;
+			await session.waitForIdle();
+			await nextTurn(session);
+			await session.waitForIdle();
+
+			// The next turn's failure on row 1 starts a new saga: its claimed switch
+			// is trusted and the retry stays on the primary.
+			expect(requested).toEqual([SONNET, SONNET, SONNET, SONNET]);
+			expect(sel(session.model!)).toBe(SONNET);
+		},
+	);
 
 	// The mock reduces a thrown error to its message text, so the 402 lives in the message.
 	it.each(["HTTP 402 Payment is required", "HTTP 402"])(

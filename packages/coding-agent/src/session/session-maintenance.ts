@@ -74,6 +74,7 @@ import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
+import { appendRetryAfterHint, getHeadersFromError } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
@@ -8305,7 +8306,10 @@ export class SessionMaintenance {
 								break;
 							}
 
-							const retryAfterMs = this.#host.parseRetryAfterMsFromError(message);
+							// OpenAI's compaction endpoints state the wait in a header only, which the error's text leaves out.
+							const retryAfterMs = this.#host.parseRetryAfterMsFromError(
+								appendRetryAfterHint(message, getHeadersFromError(error)),
+							);
 							// An input the summarizer cannot fit is deterministic: the same
 							// prompt fails identically every attempt, so the retry budget is
 							// pure latency and the next candidate (a larger window) is the

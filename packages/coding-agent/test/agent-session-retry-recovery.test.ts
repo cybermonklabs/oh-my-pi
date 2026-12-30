@@ -7,8 +7,10 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -343,6 +345,56 @@ describe("AgentSession retry recovery", () => {
 		expect(retryEndEvents).toEqual([]);
 	});
 
+	it.each<[string, (session: AgentSession) => unknown]>([
+		["an abort", session => session.abort({ reason: USER_INTERRUPT_LABEL })],
+		["a cancel of the retry", session => session.abortRetry()],
+	])(
+		"reports a prompt that %s stops during the backoff as aborted over RPC, so no host sends it again",
+		async (_label, stop) => {
+			const { session, mock } = start({
+				mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },
+			});
+			const reported = Promise.withResolvers<RpcPromptResultFrame>();
+			const results = new RpcPromptResults(session, reported.resolve, undefined, {
+				isStoppedAttempt: message => session.isStoppedAttempt(message),
+			});
+			session.subscribe(event => {
+				results.observe(event);
+				if (event.type === "auto_retry_start") void stop(session);
+			});
+			const ticket = results.begin("stopped");
+			await session.prompt("Stop while omp waits to retry");
+			results.settle(ticket);
+			expect(await reported.promise).toMatchObject({ id: "stopped", status: "aborted" });
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
+
+	it("ends a retry whose reply omp itself cuts off, so the next prompt starts with a whole budget", async () => {
+		const cutOff: MockResponse = { content: ["partial"], stopReason: "aborted", errorMessage: "Edit preview failed" };
+		const { session, retryEndEvents, prompt } = start({
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					cutOff,
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["recovered"] },
+				],
+			},
+		});
+		const attempts: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") attempts.push(event.attempt);
+		});
+		await prompt("Prompt whose retried reply is cut off");
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+		await prompt("Next prompt");
+		expect(attempts).toEqual([1, 1]);
+		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+	});
+
 	it("ends a retry cancelled during its start notification without waiting or retrying", async () => {
 		const { session, mock, retryEndEvents, schedulerWait } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },
@@ -477,38 +529,81 @@ describe("AgentSession retry recovery", () => {
 	});
 	type Route = "primary" | "fallback";
 
-	// A transport drop, gateway truncation, or Codex steering rejection after streamed reasoning
-	// says nothing about model health, so the first attempt replays the primary; the chain
-	// applies once that same-model retry is spent or unavailable (`maxRetries: 0`). A drop with
-	// no streamed progress switches routes immediately.
+	// A cut wire says nothing about the model, so it keeps two retries there while no layer below has
+	// repeated the request. Capacity, a timeout and a failure a provider's own loop already repeated
+	// go to the chain at once, and so does everything once the budget is spent (`maxRetries: 0`).
 	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
-		["second socket drop falls through to the chain", sonnetToGpt, [drop, drop], 2, ["primary", "fallback"]],
+		[
+			"third socket drop falls through to the chain",
+			sonnetToGpt,
+			[drop, drop, drop],
+			2,
+			["primary", "primary", "fallback"],
+		],
 		["socket drop with no same-model budget uses the chain", sonnetToGpt, [drop], 0, ["fallback"]],
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
-		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
-		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
 		[
-			"Codex gateway truncation after reasoning retries the same model",
-			codex,
-			[truncation(thinking)],
+			"provider connection error falls back immediately",
+			sonnetToGpt,
+			[{ stopReason: "error", errorMessage: "Connection error." }],
+			2,
+			["fallback"],
+		],
+		[
+			"chunked cut retries the same model",
+			sonnetToGpt,
+			[
+				{
+					...drop,
+					errorMessage: "TransferEncodingError: the chunked response body ended before its terminating chunk",
+				},
+			],
 			2,
 			["primary"],
 		],
 		[
-			"second Codex gateway truncation falls through to the chain",
-			codex,
-			[truncation(thinking), truncation(thinking)],
-			2,
-			["primary", "fallback"],
-		],
-		[
-			"Codex gateway truncation with no streamed content falls back immediately",
-			codex,
-			[truncation()],
+			"wire timeout after reasoning falls back",
+			sonnetToGpt,
+			[
+				{
+					...drop,
+					errorMessage:
+						"upstream connect error or disconnect/reset before headers. reset reason: connection timeout",
+				},
+			],
 			2,
 			["fallback"],
 		],
+		[
+			"account-policy wire wording falls back",
+			sonnetToGpt,
+			[{ ...drop, errorMessage: "permission_error: socket is closed" }],
+			2,
+			["fallback"],
+		],
+		[
+			"unreplayed contentless cut retries",
+			sonnetToGpt,
+			[{ stopReason: "error", errorMessage: "premature close" }],
+			2,
+			["primary"],
+		],
+		[
+			"provider failure event falls back",
+			sonnetToGpt,
+			[
+				{
+					stopReason: "error",
+					errorMessage: "Codex error event: upstream closed the connection (code=model_error)",
+				},
+			],
+			2,
+			["fallback"],
+		],
+		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
+		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+		["Codex gateway truncation after reasoning falls back", codex, [truncation(thinking)], 2, ["fallback"]],
 	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,
@@ -635,6 +730,17 @@ describe("AgentSession retry recovery", () => {
 			isError: false,
 			...expected,
 		});
+	});
+
+	it("spreads a held retry over its whole backoff window, so sessions cut together do not ask together", async () => {
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const { session, prompt } = start({ mock: { responses: [drop, { content: ["recovered"] }] } });
+		const delays: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") delays.push(event.delayMs);
+		});
+		await prompt("Trigger a socket drop");
+		expect(delays).toEqual([0]);
 	});
 
 	it("presentation: maps unrecovered errors and silent aborts", () => {
