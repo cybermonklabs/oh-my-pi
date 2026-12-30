@@ -1086,6 +1086,9 @@ async function requestRemoteSummary(
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
+	if (!remote.summary.trim()) {
+		throw new AIError.ProviderResponseError("Remote compaction returned no summary text", { kind: "empty-output" });
+	}
 	return remote.summary;
 }
 
@@ -1126,6 +1129,7 @@ function completeSummaryPrompt(
 			oneshotKind,
 			completeImpl: options?.completeImpl,
 			retry: summaryOneshotRetry(options),
+			requireText: true,
 		},
 	);
 }

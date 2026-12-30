@@ -1377,15 +1377,15 @@ export async function requestRemoteCompaction(
 		const data = (await response.json()) as ChatCompletionsResponse | undefined;
 		const choice = data?.choices?.[0]?.message?.content;
 		let summary: string | undefined;
-		if (typeof choice === "string") {
-			summary = choice;
+		if (typeof choice === "string" || choice === null) {
+			summary = choice ?? "";
 		} else if (Array.isArray(choice)) {
 			summary = choice
 				.filter((part): part is { type?: string; text: string } => typeof part?.text === "string")
 				.map(part => part.text)
 				.join("");
 		}
-		if (typeof summary !== "string" || summary.length === 0) {
+		if (typeof summary !== "string") {
 			throw new Error("Remote compaction response missing choices[0].message.content");
 		}
 		return { summary };

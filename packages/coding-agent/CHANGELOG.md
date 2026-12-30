@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A compaction or branch summary that the model answers with nothing is tried again like any other failure and fails when no answer has text. The conversation stays as it was; before, omp stored the empty summary, reported "Compaction complete" and the model lost the older messages.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

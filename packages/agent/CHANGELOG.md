@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A model that answers a summary request without text no longer empties the conversation: `compact()`, `generateSummary()` and `generateBranchSummary()` take such an answer for a transient failure, from a local model and from a configured `remoteEndpoint`, instead of returning an empty summary. An Anthropic compaction block with only spaces is a failed native compaction.
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed
