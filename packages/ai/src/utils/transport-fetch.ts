@@ -102,6 +102,47 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * on auth retries, so without the stamp each entry point would add another
  * layer (three PI_REQ_DEBUG dumps for one request).
  */
+/** The provider slot a request holds while it sends: a held attempt gives it up and takes it again before it is sent. */
+export interface HeldDispatchSlot {
+	/** Gives the slot up; the returned function takes it again (it rejects when the request aborts first). */
+	yield(): () => Promise<void>;
+}
+
+/** Each request's slot, by the request's `beforeDispatch` hook; a hook two requests share at once gives none up. */
+const heldDispatchSlots = new WeakMap<object, { slot: HeldDispatchSlot | undefined; requests: number }>();
+
+/**
+ * Lets an attempt that `beforeDispatch` holds give up `slot` while it waits, so requests that share the slot keep
+ * going while a paused request's provider retry waits. Returns the undo, called when the request ends.
+ */
+export function bindHeldDispatchSlot(
+	beforeDispatch: (() => void | Promise<void>) | undefined,
+	slot: HeldDispatchSlot,
+): () => void {
+	if (!beforeDispatch) return () => {};
+	const entry = heldDispatchSlots.get(beforeDispatch);
+	if (entry) {
+		entry.requests++;
+		entry.slot = undefined;
+	} else {
+		heldDispatchSlots.set(beforeDispatch, { slot, requests: 1 });
+	}
+	return () => {
+		const current = heldDispatchSlots.get(beforeDispatch);
+		if (current && --current.requests === 0) heldDispatchSlots.delete(beforeDispatch);
+	};
+}
+
+/** Awaits `beforeDispatch` for one attempt; a held attempt waits without the provider slot its request holds. */
+async function awaitBeforeDispatch(beforeDispatch: (() => void | Promise<void>) | undefined): Promise<void> {
+	const held = beforeDispatch?.();
+	if (!held) return;
+	const entry = beforeDispatch ? heldDispatchSlots.get(beforeDispatch) : undefined;
+	const takeAgain = entry?.requests === 1 ? entry.slot?.yield() : undefined;
+	await held;
+	await takeAgain?.();
+}
+
 export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
@@ -133,7 +174,7 @@ export function transportFetch(
 		// when the caller aborts; a fetch that ignores the signal would send anyway.
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
-		await beforeDispatch?.();
+		await awaitBeforeDispatch(beforeDispatch);
 		signal?.throwIfAborted();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);

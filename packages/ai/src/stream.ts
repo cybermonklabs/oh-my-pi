@@ -101,7 +101,7 @@ import { withResolvedHeaders } from "./utils/model-headers";
 import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
-import { withTransportFetch } from "./utils/transport-fetch";
+import { bindHeldDispatchSlot, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -393,6 +393,7 @@ function withProviderInFlightLimit<
 			release?.();
 			release = undefined;
 		};
+		let unbindSlot: (() => void) | undefined;
 		try {
 			release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
 			if (options?.signal?.aborted) {
@@ -408,6 +409,15 @@ function withProviderInFlightLimit<
 					throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 				}
 			}
+			// A provider retry held in the transport fetch gives up the slot the same way.
+			unbindSlot = bindHeldDispatchSlot(options?.beforeDispatch, {
+				yield: () => {
+					releaseOnce();
+					return async () => {
+						release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+					};
+				},
+			});
 			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -433,6 +443,8 @@ function withProviderInFlightLimit<
 		} catch (error) {
 			releaseOnce();
 			if (!outer.done) outer.fail(error);
+		} finally {
+			unbindSlot?.();
 		}
 	})();
 	return outer;
