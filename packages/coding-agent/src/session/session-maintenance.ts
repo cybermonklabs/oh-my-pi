@@ -43,6 +43,7 @@ import {
 	RESCUE_SHAKE_CONFIG,
 	remoteCompactionPolicyModel,
 	remotePreserveReusable,
+	renderHandoffPrompt,
 	resolveBudgetReserveTokens,
 	resolveThresholdTokens,
 	type ShakeConfig,
@@ -655,9 +656,10 @@ export interface SessionMaintenanceHost {
 	retryFallbackPrimary?(): Model | undefined;
 	/**
 	 * The fallback a session held by `retry.fallbackReturn: compaction` stays on; undefined when nothing holds it. Its
-	 * compaction goes there first, not to the requested model, which the hold keeps from the whole context.
+	 * compaction goes there first, not to the requested model, which the hold keeps from the whole context. `pending`
+	 * is the request's own input (a handoff's instructions), which the hold's early return counts.
 	 */
-	heldFallback?(): Model | undefined;
+	heldFallback?(pending?: readonly AgentMessage[]): Model | undefined;
 	isStreaming(): boolean;
 	/** The agent streams a run that `abort()` already stopped: it ends for good. */
 	activeRunStopped(): boolean;
@@ -2322,7 +2324,7 @@ export class SessionMaintenance {
 				}
 				const document = await this.#host.generateHandoffDocument(options?.internalGuidance ?? customInstructions, {
 					// A held session's handoff is written by its fallback, as its summary is.
-					model: this.#host.heldFallback?.() ?? activeModel,
+					model: this.#heldHandoffModel(options?.internalGuidance ?? customInstructions) ?? activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
 				});
@@ -5284,6 +5286,22 @@ export class SessionMaintenance {
 		return this.resolveCompactionModelCandidates(this.#host.heldFallback?.() ?? this.#model, availableModels, filter);
 	}
 
+	/**
+	 * The fallback a held session's handoff goes to ({@link SessionMaintenanceHost.heldFallback}), as its summary does;
+	 * undefined when nothing holds the session. The handoff's own instructions count toward the hold's early return
+	 * (`retry.fallbackReturnMaxTokens`): a return sends them to the requested model with the rest.
+	 */
+	#heldHandoffModel(instructions: string | undefined): Model | undefined {
+		return this.#host.heldFallback?.([
+			{
+				role: "user",
+				content: [{ type: "text", text: renderHandoffPrompt(instructions) }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+		]);
+	}
+
 	resolveCompactionModelCandidates(
 		preferredModel: Model | null | undefined,
 		availableModels: Model[],
@@ -7952,7 +7970,7 @@ export class SessionMaintenance {
 			let handoffDocument: string | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
 				// A held session's handoff is written by its fallback, as its summary is.
-				const model = this.#host.heldFallback?.() ?? this.#model;
+				const model = this.#heldHandoffModel(AUTO_HANDOFF_THRESHOLD_FOCUS) ?? this.#model;
 				if (!model) throw new Error("No model selected for handoff");
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,

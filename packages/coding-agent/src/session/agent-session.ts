@@ -4769,7 +4769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
-			heldFallback: () => this.#recovery.heldFallback(),
+			heldFallback: pending => this.#recovery.heldFallback(pending),
 			isStreaming: () => this.isStreaming,
 			activeRunStopped: () =>
 				this.agent.state.isStreaming && (this.#abortsStopping > 0 || this.#stoppedRun === this.agent.waitForIdle()),
