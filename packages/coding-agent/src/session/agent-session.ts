@@ -4483,7 +4483,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
+			chooseSideRoute: (models, signal, tried, walk, afterFailure) =>
+				this.#chooseSideRoute(models, signal, tried, walk, undefined, afterFailure),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
@@ -4751,7 +4752,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: async (signal, pending) => (await this.#chooseConversationSideRoute(signal, pending)).route,
+			chooseSideRoute: async (signal, pending, afterFailure) =>
+				(await this.#chooseConversationSideRoute(signal, pending, afterFailure)).route,
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			sessionId: () => this.sessionId,
@@ -5502,9 +5504,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tried: ReadonlySet<string> = new Set(),
 		walk: RefusalWalk = new RefusalWalk(),
 		pending?: readonly AgentMessage[],
+		afterFailure?: boolean,
 	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk, pending), signal });
+			const answer = await this.#router.choose({
+				...this.#sideRouteRequest(models, tried, walk, pending, afterFailure),
+				signal,
+			});
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
@@ -5526,16 +5532,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the request of the model that listed it; a route of `tried` is passed over, and so is a route the side
 	 * request's own walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). `pending` is the side request's
 	 * own input (a handoff's instructions), which the hold's early return counts. A walk past a route it tried (a
-	 * failed or keyless attempt) asks without the hold (`retry.fallbackReturn`), so the setting does not change where
-	 * a failed side request is retried.
+	 * failed or keyless attempt), and a request after an earlier request of the same maintenance failed
+	 * (`afterFailure`: the next compaction method), ask without the hold (`retry.fallbackReturn`), so the setting does
+	 * not change where a failed side request is retried.
 	 */
 	#sideRouteRequest(
 		models: readonly Model[],
 		tried: ReadonlySet<string>,
 		walk: RefusalWalk = new RefusalWalk(),
 		pending?: readonly AgentMessage[],
+		afterFailure?: boolean,
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
-		const hold = tried.size > 0 ? false : undefined;
+		const hold = tried.size > 0 || afterFailure === true ? false : undefined;
 		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, walk, { pending, hold }));
 		const listedBy = new Map<RouteCandidate, (typeof requests)[number]>();
 		const routes = new Set<string>();
@@ -5572,11 +5580,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #chooseConversationSideRoute(
 		signal?: AbortSignal,
 		pending?: readonly AgentMessage[],
+		afterFailure?: boolean,
 	): Promise<{ route: Model; requested: Model }> {
 		for (;;) {
 			const requested = this.#requestedModel ?? this.model;
 			if (!requested) throw new Error("No active model on session");
-			const route = await this.#chooseSideRoute([requested], signal, undefined, undefined, pending);
+			const route = await this.#chooseSideRoute([requested], signal, undefined, undefined, pending, afterFailure);
 			if ((this.#requestedModel ?? this.model) !== requested) continue;
 			if (route) return { route, requested };
 			throw new Error(

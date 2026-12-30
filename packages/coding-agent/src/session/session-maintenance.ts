@@ -526,12 +526,15 @@ export interface SessionMaintenanceHost {
 	 * every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that names the soonest.
 	 * With none that can serve and none cooling, the first model the router passed over for its key alone;
 	 * undefined when there is none (a model the turn's own tests pass over is no permission to send).
+	 * `afterFailure`: an earlier request of the same maintenance failed, so the choice is asked as without the hold of
+	 * `retry.fallbackReturn`.
 	 */
 	chooseSideRoute(
 		models: readonly Model[],
 		signal: AbortSignal,
 		tried: ReadonlySet<string>,
 		walk: RefusalWalk,
+		afterFailure?: boolean,
 	): Promise<Model | undefined>;
 	/**
 	 * Whether a route of `models` and their chains, passing over the routes of `tried` and those `walk` skips, can
@@ -5889,6 +5892,11 @@ export class SessionMaintenance {
 			/** A preceding shake already rewrote history before this fallback attempt. */
 			fallbackFromShake?: boolean;
 			/**
+			 * A preferred method before this one failed its request: each route request of this and each later method
+			 * asks as without the hold of `retry.fallbackReturn`, as the summary walk after a failed attempt does.
+			 */
+			afterFailedRequest?: boolean;
+			/**
 			 * This call services an explicit model-requested rollover
 			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
 			 * falls through to ordinary summary compaction when the experimental
@@ -6331,6 +6339,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					autoTriggered: true,
 					signal: autoCompactionSignal,
+					afterFailedRequest: options.afterFailedRequest,
 				});
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
@@ -6363,7 +6372,7 @@ export class SessionMaintenance {
 					return await this.runAutoCompaction(
 						reason,
 						willRetry,
-						{ ...options, methodIndex: methodIndex + 1 },
+						{ ...options, methodIndex: methodIndex + 1, afterFailedRequest: true },
 						visibleOnly,
 					);
 				}
@@ -6634,7 +6643,13 @@ export class SessionMaintenance {
 					// the soonest cooldown of them all.
 					let candidate: Model | undefined;
 					try {
-						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes, walk);
+						candidate = await this.#host.chooseSideRoute(
+							candidates,
+							autoCompactionSignal,
+							triedRoutes,
+							walk,
+							options.afterFailedRequest === true,
+						);
 					} catch (error) {
 						if (autoCompactionSignal.aborted) throw error;
 						lastError ??= error;
@@ -7030,7 +7045,7 @@ export class SessionMaintenance {
 				return await this.runAutoCompaction(
 					reason,
 					willRetry,
-					{ ...options, methodIndex: methodIndex + 1 },
+					{ ...options, methodIndex: methodIndex + 1, afterFailedRequest: true },
 					visibleOnly,
 				);
 			}
