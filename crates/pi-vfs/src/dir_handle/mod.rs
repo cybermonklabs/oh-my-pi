@@ -1622,10 +1622,13 @@ pub(crate) fn alone(name: &str) -> bool {
 /// of a line), so the child's `UNKNOWN:` cannot be read as the parent's.
 #[cfg(all(test, unix))]
 fn quoted(out: &str, err: &str) -> String {
-	out.lines()
-		.chain(err.lines())
-		.map(|line| format!("  | {line}\n"))
-		.collect()
+	let mut shown = String::new();
+	for line in out.lines().chain(err.lines()) {
+		shown.push_str("  | ");
+		shown.push_str(line);
+		shown.push('\n');
+	}
+	shown
 }
 
 /// The first line of the payload of the first panic in `err` (a test run's
