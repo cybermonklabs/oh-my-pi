@@ -3166,6 +3166,13 @@ export class SessionManager {
 	 */
 	#claimRecheckWait: { settled: Promise<void>; rewrite: boolean } | undefined;
 	/**
+	 * Every run of that check until it settles ({@link #recheckUnderClaim}), whichever claim started it: a write's,
+	 * which {@link #claimRecheckWait} also tracks with the write it holds, or an explicit claim's
+	 * ({@link claimOpenedSession}), which nothing else tracks. Each can still move the session and write, or find the
+	 * journal replaced, so {@link close} waits for them before it decides anything ({@link #claimChecksSettled}).
+	 */
+	readonly #claimChecks = new Set<Promise<void>>();
+	/**
 	 * Ids of the entries whose line, as this manager last loaded or wrote it,
 	 * holds {@link TRANSCRIPT_READ_CAP} bytes or more, newline aside: a collab
 	 * guest cannot fetch such a line, so {@link patchEntries} rewrites the file
@@ -3955,19 +3962,29 @@ export class SessionManager {
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
 	 * another live omp process holds it (the claim is then left unset, as for a
 	 * refused write-path claim), or `superseded` when another open or switch
-	 * replaced the session while the storage answered. It moves nothing. A
-	 * storage without `acquireSessionClaim` answers `held`.
+	 * replaced the session, or a close or a seal let it go, while the storage
+	 * answered: a claim that lands then goes at once. It moves nothing. A
+	 * storage without `acquireSessionClaim` answers `held`. `onHeld` runs
+	 * wherever it answers `held`, in the same step that holds the claim: work
+	 * it starts there is work that a close which sees the claim held finds to
+	 * wait for ({@link claimOpenedSession}).
 	 */
 	async #holdClaim(
 		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } = {},
+		onHeld?: () => void,
 	): Promise<"held" | "refused" | "superseded"> {
+		const held = (): "held" => {
+			onHeld?.();
+			return "held";
+		};
 		const sessionFile = this.#sessionFile;
-		if (!this.#storage.acquireSessionClaim || !this.#persist || !sessionFile) return "held";
+		if (!this.#storage.acquireSessionClaim || !this.#persist || !sessionFile) return held();
 		const sessionId = this.#sessionId;
 		const current = this.#sessionClaim;
-		if (current?.sessionId === sessionId && current.release) return "held";
+		if (current?.sessionId === sessionId && current.release) return held();
 		if (current && current.sessionId !== sessionId) current.release?.();
 		this.#sessionClaim = undefined;
+		const closes = this.#closes;
 		// Opening for writing claims as the journal's one writer, as #claimSession does.
 		const release = await this.#storage.acquireSessionClaim(sessionId, sessionFile, {
 			...options,
@@ -3975,12 +3992,19 @@ export class SessionManager {
 			handover: this.#reclaimsJournalHandedToClone(sessionId, sessionFile),
 			onLost: () => this.#onSessionClaimLost(sessionId),
 		});
-		if (this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) {
+		// A close or a seal meanwhile let the session go: a claim that lands after it goes at once, so a closed manager
+		// does not take the session back from the next process (as #waitForOpenFileClaim).
+		if (
+			this.#released ||
+			this.#closes !== closes ||
+			this.#sessionId !== sessionId ||
+			this.#sessionFile !== sessionFile
+		) {
 			release?.();
 			return "superseded";
 		}
 		this.#sessionClaim = { sessionId, release: release ?? undefined };
-		return release ? "held" : "refused";
+		return release ? held() : "refused";
 	}
 
 	/**
@@ -4009,13 +4033,21 @@ export class SessionManager {
 		if (this.#released) return;
 		if (!this.#storage.acquireSessionClaim) return this.#waitForOpenFileClaim(options);
 		let holder: SessionClaimHolder | undefined;
-		const outcome = await this.#holdClaim({
-			waitMs: options.waitMs,
-			onWait: found => {
-				holder = found;
-				options.onWait?.(found);
+		// The claim's check starts in the step that holds the claim, not once this call resumes: a close that began in
+		// between saw the claim held and no check to wait for, resolved, and let the claim go while the check still ran.
+		const started: { check?: Promise<void> } = {};
+		const outcome = await this.#holdClaim(
+			{
+				waitMs: options.waitMs,
+				onWait: found => {
+					holder = found;
+					options.onWait?.(found);
+				},
 			},
-		});
+			() => {
+				started.check = this.#recheckUnderClaim(true);
+			},
+		);
 		if (outcome === "refused") {
 			// A subagent transcript whose parent another process holds follows the parent instead.
 			if (this.#followParentMove()) return;
@@ -4029,7 +4061,7 @@ export class SessionManager {
 			}
 			this.#moveOffSessionFile("open-elsewhere", { holder, why: "another omp process holds its lease" });
 		} else if (outcome === "held") {
-			await this.#recheckUnderClaim(true);
+			await started.check;
 		}
 	}
 
@@ -4402,6 +4434,11 @@ export class SessionManager {
 			},
 		);
 		if (tracked) tracked.run = run;
+		this.#claimChecks.add(run);
+		const forget = () => {
+			this.#claimChecks.delete(run);
+		};
+		void run.then(forget, forget);
 		return run;
 	}
 
@@ -4475,6 +4512,11 @@ export class SessionManager {
 	/** Wait until no check a write's claim started runs ({@link #claimRecheckWait}), one started meanwhile too. */
 	async #claimRecheckSettled(): Promise<void> {
 		while (this.#claimRecheckWait) await this.#claimRecheckWait.settled;
+	}
+
+	/** Wait until no run of the claim's check runs ({@link #claimChecks}), one started meanwhile too. Never rejects. */
+	async #claimChecksSettled(): Promise<void> {
+		while (this.#claimChecks.size > 0) await Promise.allSettled([...this.#claimChecks]);
 	}
 
 	/**
@@ -11449,9 +11491,11 @@ export class SessionManager {
 	 * manager last: an older entry of it cannot be read once its store is
 	 * closed. Rejects only while storage is still not proven to hold every
 	 * entry, and after an `OMP_SESSION_EXCLUSIVE=1` stop with the stop
-	 * ({@link SessionExclusiveStopError}) while it does not. A sealed
-	 * session whose claim's check found another writer replaced its journal
-	 * writes nothing more there and rejects with
+	 * ({@link SessionExclusiveStopError}) while it does not. It first waits
+	 * for every check a claim runs on what the store holds, an explicit
+	 * claim's ({@link claimOpenedSession}) too, and keeps the claim until
+	 * then. A sealed session whose claim's check found another writer
+	 * replaced its journal writes nothing more there and rejects with
 	 * {@link SessionJournalReplacedError}, its entries kept in memory. While a
 	 * {@link dropSession} deletes the current file, this waits for the delete
 	 * to settle first. A close that rejects while the store refuses this
@@ -11467,6 +11511,9 @@ export class SessionManager {
 		await this.#pendingDrop?.settled.promise;
 		if (this.#scopeLoad) await this.#scopeSettled();
 		await this.#claimRecheckSettled();
+		// So is every run of the claim's check, an explicit claim's too (claimOpenedSession): it can still move the
+		// session and write, or find the journal replaced, which a sealed close must report rather than resolve.
+		await this.#claimChecksSettled();
 		if (!this.#persist) {
 			// A clone made without persistence shares its source's store.
 			this.#releaseColdStore();
