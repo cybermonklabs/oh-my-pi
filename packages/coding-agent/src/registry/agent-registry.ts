@@ -200,22 +200,36 @@ export interface AgentRegistryApi {
 	readonly awaits: AgentAwaitsApi;
 	/** Register (or replace) the ref for `input.id`; always mints a new generation. */
 	register(input: RegisterInput): AgentRef;
-	/** Register an absent id, or reuse the exact detached `parked` ref `expected`. */
+	/**
+	 * Register an absent id, or reuse the exact detached `parked` ref `expected`. A ref that a startup claimed (see
+	 * {@link claimStartup}) is not reused.
+	 */
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined;
 	/** Start a fresh `parked` generation for the killed ref `expected`. */
 	reopen(id: string, expected: AgentRef): AgentRef | undefined;
 	/**
 	 * Reserve `id` for a fresh launch in one step, or confirm a reservation. Without `token`: when no launch holds a
-	 * reservation of `id` and no agent holds it, reserve it and return a new token; a parked agent without a session
-	 * lets the reservation through, since only `freeAgentIdForSpawn`, which the launch runs while it holds the
-	 * reservation, can tell a dead one it reclaims from one that is revivable (a refusal there releases the
-	 * reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else `undefined`. A
-	 * top-level startup that revives a parked ref holds a reservation of its id too, until it attaches its session or
-	 * fails, so no other revive or launch of the id starts meanwhile.
+	 * reservation of `id`, no agent holds it and no startup claims its ref, reserve it and return a new token; a parked
+	 * agent without a session lets the reservation through, since only `freeAgentIdForSpawn`, which the launch runs
+	 * while it holds the reservation, can tell a dead one it reclaims from one that is revivable (a refusal there
+	 * releases the reservation). Else `undefined`. With `token`: `token` when it holds the reservation of `id`, else
+	 * `undefined`.
 	 */
 	reserveLaunch(id: string, token?: string): string | undefined;
 	/** Release the launch reservation of `id` when `token` holds it. */
 	releaseLaunch(id: string, token: string): void;
+	/**
+	 * Claim the detached `parked` ref `expected` of `id` for one top-level startup that revives it, from before the
+	 * startup publishes process-wide state until it attaches its session or fails. Returns the claim's token, or
+	 * `undefined` when `expected` is not the current detached parked ref of `id` or another startup claims it. While the
+	 * claim holds, {@link registerIfAvailable} does not reuse the ref, {@link reserveLaunch} does not reserve its id, a
+	 * fresh spawn does not reclaim it, and only an {@link attachSession} that passes the token attaches a session to it.
+	 */
+	claimStartup(id: string, expected: AgentRef): string | undefined;
+	/** Release the startup claim of `id` when `token` holds it. */
+	releaseStartupClaim(id: string, token: string): void;
+	/** Whether a startup claims `ref`, the ref of `id`, with a claim other than `token`. */
+	isStartupClaimed(id: string, ref: AgentRef, token?: string): boolean;
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
 	adoptProjectPaths(token: string, paths: readonly ProjectPathMove[]): void;
@@ -230,7 +244,8 @@ export interface AgentRegistryApi {
 	/**
 	 * Attach a live session to `id` when it still matches `expected`. With `requireDetached`, only while the ref holds
 	 * no session: a startup attaching the session it built must not replace the one another startup that reused the
-	 * same parked ref attached first.
+	 * same parked ref attached first. While a startup claims the ref (see {@link claimStartup}), only an attach that
+	 * passes the claim's token as `claim` attaches.
 	 */
 	attachSession(
 		id: string,
@@ -238,6 +253,7 @@ export interface AgentRegistryApi {
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 		requireDetached?: boolean,
+		claim?: string,
 	): boolean;
 	/** Detach the live session of `id` when it still matches `expected`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
@@ -287,6 +303,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	#generation = 0;
 	/** Launch reservations: the token of the launch holding each reserved id. */
 	readonly #launches = new Map<string, string>();
+	/** Startup claims: the ref each claimed id's startup revives, and the claim's token. */
+	readonly #startupClaims = new Map<string, { ref: AgentRef; token: string }>();
 	/** Which of these agents are blocked until others finish. */
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
 
@@ -333,12 +351,18 @@ export class AgentRegistry implements AgentRegistryApi {
 	 * Register a new id only when it is absent, or reuse the exact detached
 	 * `parked` ref a revival was authorized to revive. A missing, replaced, or
 	 * terminal expected ref is a failed CAS: delayed revivers must never claim an
-	 * id after its prior generation disappeared or was hard-killed.
+	 * id after its prior generation disappeared or was hard-killed. A ref a
+	 * startup claims is refused too: that startup revives it.
 	 */
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
 		const current = this.#refs.get(input.id);
 		if (expected === null) return current ? undefined : this.register(input);
-		return current === expected && current.status === "parked" && !current.session ? current : undefined;
+		return current === expected &&
+			current.status === "parked" &&
+			!current.session &&
+			!this.isStartupClaimed(input.id, current)
+			? current
+			: undefined;
 	}
 
 	reserveLaunch(id: string, token?: string): string | undefined {
@@ -346,7 +370,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (token !== undefined) return held === token ? token : undefined;
 		if (held !== undefined) return undefined;
 		const current = this.#refs.get(id);
-		if (current && (current.status !== "parked" || current.session)) return undefined;
+		if (current && (current.status !== "parked" || current.session || this.isStartupClaimed(id, current))) {
+			return undefined;
+		}
 		const reserved = crypto.randomUUID();
 		this.#launches.set(id, reserved);
 		return reserved;
@@ -354,6 +380,25 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	releaseLaunch(id: string, token: string): void {
 		if (this.#launches.get(id) === token) this.#launches.delete(id);
+	}
+
+	claimStartup(id: string, expected: AgentRef): string | undefined {
+		const current = this.#refs.get(id);
+		if (current !== expected || current.status !== "parked" || current.session) return undefined;
+		if (this.isStartupClaimed(id, current)) return undefined;
+		// A claim on an earlier ref of `id` is stale: that ref is gone, so this one replaces it.
+		const token = crypto.randomUUID();
+		this.#startupClaims.set(id, { ref: current, token });
+		return token;
+	}
+
+	releaseStartupClaim(id: string, token: string): void {
+		if (this.#startupClaims.get(id)?.token === token) this.#startupClaims.delete(id);
+	}
+
+	isStartupClaimed(id: string, ref: AgentRef, token?: string): boolean {
+		const claim = this.#startupClaims.get(id);
+		return claim !== undefined && claim.ref === ref && claim.token !== token;
 	}
 
 	/**
@@ -551,6 +596,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 		requireDetached?: boolean,
+		claim?: string,
 	): boolean {
 		const ref = this.#refs.get(id);
 		// Never attach a late-created session to a hard-killed tombstone. This
@@ -558,6 +604,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		if (requireDetached && ref.session) return false;
+		// A startup that claimed this ref revives it: no other caller attaches a session to it meanwhile.
+		if (this.isStartupClaimed(id, ref, claim)) return false;
 		ref.session = session;
 		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {

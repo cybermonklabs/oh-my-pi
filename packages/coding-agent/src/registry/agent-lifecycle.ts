@@ -379,9 +379,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	/**
 	 * Reclaim a provably-dead parked corpse so a fresh spawn can reuse its id.
-	 * Refuses live, adopted, in-flight, or cold-revivable refs. For a parked ref
-	 * restored from disk, the persisted factory is consulted before removal
-	 * because cold revivers are created lazily by {@link ensureLive}.
+	 * Refuses live, adopted, in-flight, startup-claimed, or cold-revivable refs.
+	 * For a parked ref restored from disk, the persisted factory is consulted
+	 * before removal because cold revivers are created lazily by {@link ensureLive}.
 	 *
 	 * Only refs in the registry this manager owns are touched; the transcript
 	 * stays readable at `history://<id>`. Returns true when the corpse was
@@ -390,6 +390,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	async reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {
 		const ref = this.#registry.get(id);
 		if (ref !== expected || ref.status !== "parked" || ref.session) return false;
+		// A top-level startup that claimed the ref revives it (see `AgentRegistryApi.claimStartup`).
+		if (this.#registry.isStartupClaimed(id, ref)) return false;
 		if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
 
 		const persistedFactory = ref.sessionFile ? this.#persistedReviverFactory : undefined;
@@ -406,6 +408,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// The factory awaited I/O; another lifecycle operation may now own or
 			// have replaced this ref. Revalidate every reclaim invariant.
 			if (this.#registry.get(id) !== ref || ref.status !== "parked" || ref.session) return false;
+			if (this.#registry.isStartupClaimed(id, ref)) return false;
 			if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
 		}
 		return this.#registry.unregister(id, ref);

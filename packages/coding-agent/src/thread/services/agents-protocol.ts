@@ -37,6 +37,9 @@ export type AgentRegistryProtocol = {
 	reopen: RpcMethod<[id: string, expected: AgentRef], AgentRef | undefined>;
 	reserveLaunch: RpcMethod<[id: string, token?: string], string | undefined>;
 	releaseLaunch: RpcMethod<[id: string, token: string], void>;
+	claimStartup: RpcMethod<[id: string, expected: AgentRef], string | undefined>;
+	releaseStartupClaim: RpcMethod<[id: string, token: string], void>;
+	isStartupClaimed: RpcMethod<[id: string, ref: AgentRef, token?: string], boolean>;
 	setHistory: RpcMethod<[id: string, history: AgentHistorySummary, expectedSessionFile?: string], boolean>;
 	adoptProjectPaths: RpcMethod<[token: string, paths: readonly ProjectPathMove[]], void>;
 	setStatus: RpcMethod<[id: string, status: AgentStatus, expected?: AgentRefExpectation], boolean>;
@@ -50,6 +53,7 @@ export type AgentRegistryProtocol = {
 			sessionFile?: string | null,
 			expected?: AgentRefExpectation,
 			requireDetached?: boolean,
+			claim?: string,
 		],
 		boolean
 	>;

@@ -690,6 +690,118 @@ export default function (api) {
 		}
 	});
 
+	/**
+	 * Starts `slow`, a revive of `parked` that publishes its lists, and holds it while its custom tools load: after it
+	 * claimed the ref and published, before it attaches. `published` collects the rules each notification published.
+	 */
+	async function holdPublishingRevive(parked: AgentRef) {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-skill-rule-lists-tool-${Snowflake.next()}-`));
+		tempDirs.push(dir);
+		const key = `omp.test.publishing-revive.${Snowflake.next()}`;
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		(globalThis as Record<symbol, unknown>)[Symbol.for(key)] = { entered: entered.resolve, gate: gate.promise };
+		const module = await customTool(
+			dir,
+			"held-revive",
+			`export default async function () {
+  const held = globalThis[Symbol.for(${JSON.stringify(key)})];
+  held.entered();
+  await held.gate;
+  return [];
+}
+`,
+		);
+		const published: string[][] = [];
+		const stopObserving = onActiveRulesChange(() => published.push(getActiveRules().map(entry => entry.name)));
+		const slow = open("slow", { agentId: "parked", expectedAgentRef: parked, preloadedCustomToolPaths: [{ path: module }] });
+		const outcome = slow.then(
+			() => "attached",
+			(error: Error) => error.message,
+		);
+		await Promise.race([entered.promise, outcome]);
+		return {
+			published,
+			slow,
+			/** Lets the revive go on, and settles with how its startup ended. */
+			release: (): Promise<string> => {
+				gate.resolve();
+				return outcome;
+			},
+			async [Symbol.asyncDispose]() {
+				stopObserving();
+				gate.resolve();
+				await outcome;
+				delete (globalThis as Record<symbol, unknown>)[Symbol.for(key)];
+			},
+		};
+	}
+
+	it("refuses a later revive of a parked ref that publishes nothing while an earlier revive that publishes claims it", async () => {
+		const parked = parkedRef();
+		await using held = await holdPublishingRevive(parked);
+
+		const helper = await open("helper", { agentId: "parked", expectedAgentRef: parked, bindProcessState: false }).then(
+			() => "attached",
+			(error: Error) => error.message,
+		);
+
+		expect(helper).toContain("already owned by another session generation");
+		expect(held.published).toEqual([["slow-rule"]]);
+		expect(await held.release()).toBe("attached");
+		expect(parked.session).toBe(await held.slow);
+	});
+
+	it("refuses the attach of a revive of a parked ref that registered before a revive that publishes claimed it", async () => {
+		const parked = parkedRef();
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const discoverAgents = TaskTool.discoverAgents;
+		let heldOnce = false;
+		// Holds the helper between its registration and its attach.
+		spyOn(TaskTool, "discoverAgents").mockImplementation(async (...args) => {
+			if (!heldOnce) {
+				heldOnce = true;
+				entered.resolve();
+				await gate.promise;
+			}
+			return discoverAgents.apply(TaskTool, args);
+		});
+		const helper = open("helper", { agentId: "parked", expectedAgentRef: parked, bindProcessState: false }).then(
+			() => "attached",
+			(error: Error) => error.message,
+		);
+		try {
+			await entered.promise;
+			await using held = await holdPublishingRevive(parked);
+
+			gate.resolve();
+			expect(await helper).toBe('Agent "parked" was replaced during session initialization.');
+			expect(held.published).toEqual([["slow-rule"]]);
+			expect(await held.release()).toBe("attached");
+			expect(parked.session).toBe(await held.slow);
+		} finally {
+			gate.resolve();
+			await helper;
+		}
+	});
+
+	it("refuses a fresh spawn of a parked ref's id while a revive that publishes claims the ref", async () => {
+		const parked = parkedRef();
+		await using held = await holdPublishingRevive(parked);
+
+		const fresh = await open("fresh", { agentId: "parked", expectedAgentRef: null }).then(
+			() => "attached",
+			(error: Error) => error.message,
+		);
+
+		expect(fresh).toContain("already owned by another session generation");
+		expect(held.published).toEqual([["slow-rule"]]);
+		expect(AgentRegistry.global().get("parked")).toBe(parked);
+		expect(await held.release()).toBe("attached");
+		expect(parked.session).toBe(await held.slow);
+	});
+
 	it("refuses a starting session whose agent id a rules observer takes back while its lists publish, before its extensions run", async () => {
 		await open("live");
 		const agents = AgentRegistry.global();
@@ -713,6 +825,70 @@ export default function (api) {
 				}),
 			).rejects.toThrow('Agent "observed" was replaced during session initialization.');
 			expect(removed).toBe(true);
+			expect(extensionRan).toBe(false);
+			expect(await unscoped()).toEqual({ skills: ["live-skill"], rules: ["live-rule"] });
+		} finally {
+			stopObserving();
+		}
+	});
+
+	it("refuses a starting session whose ref a listener kills in the step that registered it, before it publishes", async () => {
+		await open("live");
+		const agents = AgentRegistry.global();
+		let killed = false;
+		const stopWatching = agents.onChange(event => {
+			if (event.type === "registered" && event.ref.id === "killed")
+				killed = agents.setStatus("killed", "aborted", event.ref);
+		});
+		let publishedKilled = 0;
+		const stopObserving = onActiveRulesChange(() => {
+			if (getActiveRules().some(entry => entry.name === "killed-rule")) publishedKilled++;
+		});
+		let extensionRan = false;
+		try {
+			await expect(
+				open("killed", {
+					expectedAgentRef: null,
+					extensions: [
+						() => {
+							extensionRan = true;
+						},
+					],
+				}),
+			).rejects.toThrow('Agent "killed" was replaced during session initialization.');
+			expect(killed).toBe(true);
+			expect(publishedKilled).toBe(0);
+			expect(extensionRan).toBe(false);
+			expect(await unscoped()).toEqual({ skills: ["live-skill"], rules: ["live-rule"] });
+		} finally {
+			stopWatching();
+			stopObserving();
+		}
+	});
+
+	it("refuses a starting session whose ref a rules observer kills while its lists publish, before its extensions run", async () => {
+		await open("live");
+		const agents = AgentRegistry.global();
+		let killed = false;
+		const stopObserving = onActiveRulesChange(() => {
+			const ref = agents.get("killed");
+			if (ref && !killed && getActiveRules().some(entry => entry.name === "killed-rule")) {
+				killed = agents.setStatus("killed", "aborted", ref);
+			}
+		});
+		let extensionRan = false;
+		try {
+			await expect(
+				open("killed", {
+					expectedAgentRef: null,
+					extensions: [
+						() => {
+							extensionRan = true;
+						},
+					],
+				}),
+			).rejects.toThrow('Agent "killed" was replaced during session initialization.');
+			expect(killed).toBe(true);
 			expect(extensionRan).toBe(false);
 			expect(await unscoped()).toEqual({ skills: ["live-skill"], rules: ["live-rule"] });
 		} finally {

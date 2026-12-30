@@ -109,6 +109,7 @@ export class MainSessionBridge {
 	readonly #revivers = new Set<{ lifecycle: AgentLifecycleManager; id: string; revive: AgentReviver }>();
 	/** Launch reservations this worker took and has not released, by id. */
 	readonly #launches = new Map<string, { registry: AgentRegistry; token: string }>();
+	readonly #startupClaims = new Map<string, { registry: AgentRegistry; token: string }>();
 	/** Aborts IRC waits the worker parked on main. */
 	readonly exited = new AbortController();
 
@@ -235,6 +236,22 @@ export class MainSessionBridge {
 		if (this.#launches.get(id)?.token === token) this.#launches.delete(id);
 	}
 
+	/**
+	 * Claim the parked ref `expected` of `id` in `registry` for a startup on this worker (see
+	 * {@link AgentRegistry.claimStartup}); the claim is kept here until the worker releases it or exits.
+	 */
+	claimStartup(registry: AgentRegistry, id: string, expected: AgentRef): string | undefined {
+		const claimed = registry.claimStartup(id, expected);
+		if (claimed !== undefined) this.#startupClaims.set(id, { registry, token: claimed });
+		return claimed;
+	}
+
+	/** Release this worker's startup claim of `id` when `token` holds it. */
+	releaseStartupClaim(registry: AgentRegistry, id: string, token: string): void {
+		registry.releaseStartupClaim(id, token);
+		if (this.#startupClaims.get(id)?.token === token) this.#startupClaims.delete(id);
+	}
+
 	/** The worker died: see the module doc for the ordering. */
 	exit(reason: string): void {
 		this.exited.abort(new Error(`Subagent worker ${this.#peer.threadId} exited: ${reason}`));
@@ -251,6 +268,8 @@ export class MainSessionBridge {
 		for (const { lifecycle, id, revive } of revivers) lifecycle.forgetReviver(id, revive);
 		for (const [id, launch] of this.#launches) launch.registry.releaseLaunch(id, launch.token);
 		this.#launches.clear();
+		for (const [id, claim] of this.#startupClaims) claim.registry.releaseStartupClaim(id, claim.token);
+		this.#startupClaims.clear();
 		const registry = AgentRegistry.global();
 		for (const ref of registry.list()) {
 			const session = ref.session;
@@ -311,14 +330,17 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
+		claimStartup: (registry, id, expected) => bridge.claimStartup(registry, id, expected),
+		releaseStartupClaim: (registry, id, token) => bridge.releaseStartupClaim(registry, id, token),
+		isStartupClaimed: (registry, id, ref, token) => registry.isStartupClaimed(id, ref, token),
 		setHistory: (registry, id, history, expectedSessionFile) => registry.setHistory(id, history, expectedSessionFile),
 		adoptProjectPaths: (registry, token, paths) => registry.adoptProjectPaths(token, paths),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity, expected) => registry.setActivity(id, activity, expected),
-		attachSession: (registry, id, session, sessionFile, expected, requireDetached) =>
-			registry.attachSession(id, session, sessionFile, expected, requireDetached),
+		attachSession: (registry, id, session, sessionFile, expected, requireDetached, claim) =>
+			registry.attachSession(id, session, sessionFile, expected, requireDetached, claim),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		get: (registry, id) => registry.get(id),
