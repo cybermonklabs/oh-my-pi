@@ -16,10 +16,15 @@ import systemPromptChangeTemplate from "../prompts/system/system-prompt-change.m
 import type { SessionStoreMask } from "../secrets/session-store-mask";
 import { type CustomMessage, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "./messages";
 
-/** What a notice told: the hash of the prompt it holds, and of the head prompt it was told over. */
+/**
+ * What a notice told: the hash of the prompt it holds, and of the head prompt it was told over. `skills` are the
+ * skills the told prompt lists: the skill notice diffs against them, so a skill this notice told is not told again.
+ * Absent where the render did not say which skills it lists.
+ */
 export interface SystemPromptChangeDetails {
 	headHash: string;
 	promptHash: string;
+	skills?: Array<{ name: string; description: string }>;
 }
 
 /** A system prompt and its hash. */
@@ -54,12 +59,14 @@ export function hasSystemPromptChangeNotice(headHash: string, messages: readonly
 /**
  * The notice that tells the model `rendered`, sent while `head` leads its requests, or undefined when the model
  * already works from it. `messages` is the conversation the request continues; `mask` is the session store's.
+ * `skills` are the skills `rendered` lists, or undefined where that is not known.
  */
 export function systemPromptChangeNotice(
 	head: HashedPrompt,
 	rendered: readonly string[],
 	messages: readonly AgentMessage[],
 	mask: SessionStoreMask | null,
+	skills: ReadonlyArray<{ name: string; description: string }> | undefined,
 ): CustomMessage<SystemPromptChangeDetails> | undefined {
 	// Both prompts as the session store writes them; `maskText` throws where it cannot vouch for a block.
 	const headBlocks = mask ? head.systemPrompt.map(block => mask.maskText(block)) : head.systemPrompt;
@@ -80,7 +87,11 @@ export function systemPromptChangeNotice(
 		role: "custom",
 		customType: SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE,
 		content: prompt.render(systemPromptChangeTemplate, { prompt: text }),
-		details: { headHash: head.promptHash, promptHash },
+		details: {
+			headHash: head.promptHash,
+			promptHash,
+			...(skills ? { skills: skills.map(({ name, description }) => ({ name, description })) } : {}),
+		},
 		attribution: "agent",
 		display: false,
 		timestamp: Date.now(),

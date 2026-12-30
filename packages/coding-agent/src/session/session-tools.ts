@@ -109,7 +109,7 @@ import type { ClientBridge } from "./client-bridge";
 import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { resolveToolWireName } from "../utils/tool-wire-name";
-import type { CustomMessage } from "./messages";
+import { type CustomMessage, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "./messages";
 import {
 	hasSystemPromptChangeNotice,
 	type SystemPromptChangeDetails,
@@ -3015,10 +3015,23 @@ export class SessionTools {
 			return;
 		}
 		try {
+			// Skills as they were when the render began: one a change adds meanwhile is told again, never lost.
+			const skillsByName = new Map(this.#skills.map(skill => [skill.name, skill]));
 			const rendered = await this.#renderHead([...head.promptToolNames], head.surface, head.signature ?? "");
 			if (!rendered) return;
 			const mask = this.#host.sessionManager.storeMask();
-			const notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, this.#promptChangeContext(), mask);
+			// The skills the rendered text lists; without the render's sources the notice records none.
+			const skills = rendered.built.sources?.sources.flatMap(source => {
+				const skill = source.kind === "skills" ? skillsByName.get(source.label) : undefined;
+				return skill ? [skill] : [];
+			});
+			const notice = systemPromptChangeNotice(
+				head,
+				rendered.built.systemPrompt,
+				this.#promptChangeContext(),
+				mask,
+				skills,
+			);
 			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 		} catch (error) {
 			logger.debug("Prompt render for the change notice failed", { error: String(error) });
@@ -3094,9 +3107,23 @@ export class SessionTools {
 				.filter(skill => isSkillListed(skill, promptHidden))
 				.map(skill => [skill.name, skill.description]),
 		);
-		for (const message of this.#host.agent.state.messages) {
-			if (message.role !== "custom" || message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
+		const headHash = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey)?.promptHash;
+		// The context and a prompt change notice taken for this turn: a notice told over the current head holds the
+		// whole prompt, whose skill list the model works from instead of the head's.
+		for (const message of this.#promptChangeContext()) {
+			if (message.role !== "custom") continue;
 			const details = message.details;
+			if (message.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) {
+				if (!isRecord(details) || details.headHash !== headHash || !Array.isArray(details.skills)) continue;
+				known.clear();
+				for (const entry of details.skills) {
+					if (isRecord(entry) && typeof entry.name === "string" && typeof entry.description === "string") {
+						known.set(entry.name, entry.description);
+					}
+				}
+				continue;
+			}
+			if (message.customType !== SKILL_NOTICE_MESSAGE_TYPE) continue;
 			if (!isRecord(details) || !Array.isArray(details.announced) || !Array.isArray(details.removed)) continue;
 			for (const entry of details.announced) {
 				if (isRecord(entry) && typeof entry.name === "string" && typeof entry.description === "string") {
