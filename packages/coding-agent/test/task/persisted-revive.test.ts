@@ -1458,7 +1458,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 	it("warm-revives with the roster it was sent with, not a discarded rebuild's or a joined peer's", async () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).not.toContain("parked peer(s) omitted");
 		registerPeer();
 		await spawned.session.proposeHeadRefresh(() => false);
 		expect(spawned.session.systemPrompt.join("\n")).not.toContain("`Peer`");

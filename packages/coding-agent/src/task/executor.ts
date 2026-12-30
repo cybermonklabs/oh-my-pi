@@ -91,8 +91,8 @@ import {
 	type AgentReviver,
 	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -5185,7 +5185,7 @@ interface SubagentPromptInputs {
 	/** How the run treats jobs it leaves running (see {@link pendingJobsPolicy}); unset, it waits for them. */
 	pendingJobs?: TaskPendingJobs;
 	ircEnabled: boolean;
-	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
+	/** Session tree whose parked peers count in the prompt; live peers are not filtered by this root. */
 	ircRoot: { sessionFile?: string };
 	/** Peer roster each prompt block the live session rendered shows, keyed by that block. */
 	ircRenders: Map<string, IrcPeerRosterData>;
@@ -5335,20 +5335,20 @@ function trackSubagentIrcRoster(session: AgentSession, inputs: SubagentPromptInp
 	});
 }
 
-/** Re-resolves the IRC roster root a subagent's prompt scopes its peer rows to. */
-async function refreshSubagentIrcRoot(
+/**
+ * Resolves the session tree root used to count known parked peers. It does not filter live peers
+ * or restore transcripts; lookups that need parked agents discover them on demand.
+ */
+async function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
 	sessionFile: string | null,
 ): Promise<void> {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();
-	inputs.ircRoot.sessionFile = await ensurePersistedRoster(
+	inputs.ircRoot.sessionFile = await resolveRosterRoot(
 		registry,
-		sessionManager.getSessionFile() ??
-			sessionFile ??
-			registry.get(inputs.id)?.sessionFile ??
-			registry.get(MAIN_AGENT_ID)?.sessionFile,
+		sessionManager.getSessionFile() ?? sessionFile ?? registry.get(inputs.id)?.sessionFile,
 		sessionFile ? sessionManager.getStorage() : undefined,
 	);
 }
@@ -5533,7 +5533,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		if (capture.pendingCacheCandidate !== undefined) {
 			reopened.setTaskSiblingCandidate(capture.pendingCacheCandidate);
 		}
-		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, capture.sessionFile);
+		await resolveSubagentIrcRoot(capture.spec.prompt, reopened, capture.sessionFile);
 		const mcpManager = capture.spec.options.mcpManager;
 		// The revived session reopens its own view from the grants its record kept, so it renders
 		// the tools its earlier requests rendered.
@@ -6451,7 +6451,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
 			sessionOpenedAt = performance.now();
-			await refreshSubagentIrcRoot(sessionSpec.prompt, sessionManager, sessionFile);
+			await resolveSubagentIrcRoot(sessionSpec.prompt, sessionManager, sessionFile);
 
 			const hasExistingModelRole = sessionManager.getLastModelChangeRole() !== undefined;
 			// Subscribe before the builder mints proxies so a manager change during
