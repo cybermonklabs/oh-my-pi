@@ -4419,6 +4419,16 @@
 		}
 	],
 	[
+		"packages/coding-agent/src/session/agent-session.ts :: AgentSession.withdrawQueued :: nextTurn.setups",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/session/agent-session.ts",
+			"line": 16964,
+			"fingerprint": "25d683d58b61abfa99cad6ec76b89c91e00a9ada1fc9013b12854885323f2d49",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 16964: setup.abort()"
+		}
+	],
+	[
 		"packages/coding-agent/src/session/agent-session.ts :: AgentSession.clearQueue :: steeringAll.filter(isRestorableQueuedMessage)",
 		{
 			"kind": "excluded",
