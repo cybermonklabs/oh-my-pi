@@ -37,7 +37,7 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { Laps, logger, prompt } from "@oh-my-pi/pi-utils";
 import {
 	AgentLoopError,
@@ -3623,7 +3623,8 @@ export class Agent {
 				const override = firstRequestEffort;
 				firstRequestEffort = undefined;
 				return override &&
-					override.model === requestModel &&
+					// The same model, also as another object a route hook put in place.
+					routedModelsAreEqual(override.model, requestModel) &&
 					!this.#state.disableReasoning &&
 					lastContextMessage(this.#state.messages) === retryTail
 					? override.effort

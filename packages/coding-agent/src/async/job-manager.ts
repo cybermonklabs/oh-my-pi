@@ -693,8 +693,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
 	readonly #releasedForegroundJobs = new Set<string>();
-	/** Released foreground rows notify their worker only when discarded, never after promotion. */
-	readonly #discardListeners = new WeakMap<AsyncJob, () => void>();
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
@@ -1158,7 +1156,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.foreground = undefined;
 		this.#usedAutoIds.add(jobId);
 		this.#releasedForegroundJobs.delete(jobId);
-		this.#discardListeners.delete(job);
 		this.#suppressedDeliveries.delete(jobId);
 		if (job.status === "completed" || job.status === "failed") {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
@@ -1177,11 +1174,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!job?.foreground) return;
 		if (job.endTime !== undefined) this.#discardForegroundJob(jobId);
 		else this.#releasedForegroundJobs.add(jobId);
-	}
-
-	/** Call once this exact foreground row is discarded after release; promotion drops the listener unheard. */
-	onForegroundDiscard(job: AsyncJob, listener: () => void): void {
-		if (job.foreground && this.#jobs.get(job.id) === job) this.#discardListeners.set(job, listener);
 	}
 
 	getDeliveryState(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDeliveryState {
@@ -1657,18 +1649,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * regardless of completion order.
 	 */
 	#discardForegroundJob(jobId: string): void {
-		const job = this.#jobs.get(jobId);
-		const listener = job ? this.#discardListeners.get(job) : undefined;
 		this.#releasedForegroundJobs.delete(jobId);
 		this.#evictJob(jobId);
-		try {
-			listener?.();
-		} catch (error) {
-			logger.warn("Async job discard listener failed", {
-				jobId,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
 	}
 
 	#claimJobId(request: {
@@ -1829,7 +1811,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (job) {
 			this.tailCursors.forgetJob(jobId, job.generation);
 			this.#runRetainedArtifactsCleanup(job);
-			this.#discardListeners.delete(job);
 		}
 		if (job && reason && !job.foreground) {
 			this.#evicted.delete(jobId);

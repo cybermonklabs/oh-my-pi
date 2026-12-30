@@ -200,9 +200,14 @@ async function deliverSend(
 	const isBroadcast = requestedTo === "all";
 	order?.signal.throwIfAborted();
 	const recipient = !isBroadcast && !params.remote ? registry.get(to) : undefined;
-	// A task still opening its session takes this message from the mailbox when it starts.
+	// A task still opening its session takes this message from the mailbox when it starts. An agent that runs
+	// elsewhere (an extension's, served by an IrcBus receiver) has no session and is not parked.
 	const startingJob =
-		!isBroadcast && !params.remote && !recipient?.session && (!recipient || recipient.status === "running")
+		!isBroadcast &&
+		!params.remote &&
+		!recipient?.session &&
+		(!recipient || recipient.status === "running") &&
+		!IrcBus.global().hasReceiver(to)
 			? order?.manager.getJob(to)
 			: undefined;
 	const parkIfStarting = startingJob?.agentId === to && startingJob.status === "running";
