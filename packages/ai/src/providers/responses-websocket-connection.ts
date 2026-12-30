@@ -49,9 +49,16 @@ export interface ResponsesWebSocketTimeouts {
 	idleTimeoutMs?: number;
 }
 
-<<<<<<< HEAD
-/** `more` are frames the peer must receive right after `send`, before anything else. */
+/**
+ * What {@link ResponsesWebSocketConnection.streamRequest} does: put a frame on the wire for `model`, or read a
+ * response the server already started. `hold` is the caller's dispatch hold, awaited after the request-debug
+ * dump; the frame goes out in the same synchronous step as the hold's last check and the read of `model`'s
+ * model-call guards. A frame without `model` is a delta tunnel's: the HTTP request it carries already passed
+ * the holds and guards of its transport fetch. `more` are frames the peer must receive right after `send`,
+ * before anything else.
+ */
 export type ResponsesWebSocketExchange =
+	| { send: Record<string, unknown>; model: Model<Api>; hold?: DispatchHold }
 	| { send: Record<string, unknown>; more?: readonly Record<string, unknown>[] }
 	| { receive: true };
 
@@ -67,19 +74,6 @@ export interface ResponsesWebSocketFrameCodec {
 	/** Whether `frame` ends the exchange that received it. */
 	isTerminal(frame: Record<string, unknown>): boolean;
 }
-||||||| 571236a1085b
-export type ResponsesWebSocketExchange = { send: Record<string, unknown> } | { receive: true };
-=======
-/**
- * What {@link ResponsesWebSocketConnection.streamRequest} does: put a frame on the wire for `model`, or read a
- * response the server already started. `hold` is the caller's dispatch hold, awaited after the request-debug
- * dump; the frame goes out in the same synchronous step as the hold's last check and the read of `model`'s
- * model-call guards.
- */
-export type ResponsesWebSocketExchange =
-	| { send: Record<string, unknown>; model: Model<Api>; hold?: DispatchHold }
-	| { receive: true };
->>>>>>> 899836acd5f0
 
 export interface ResponsesWebSocketControlFrames {
 	consume(frame: Record<string, unknown>): boolean | Error;
@@ -498,30 +492,29 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-<<<<<<< HEAD
-				this.sendControl(exchange.send);
-				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
-||||||| 571236a1085b
-				this.sendControl(exchange.send);
-=======
-				// The debug dump above outlasts a `/pause` engaged while it runs, and
-				// this frame is what the provider bills. It goes out in the same
-				// synchronous step as the hold's last check, so a pause landing after
-				// the hold answered still stops it. The model-call guards are read in
-				// that step too: the dump and the hold can outlast the caller's own
-				// read, and a resend (a stale anchor's complete replay) has none of its
-				// own. A held frame is not sent, and the request fails with the hold's
-				// error; it takes nothing the socket holds for its next frame
-				// (`onOwned`), which the request whose frame does go out takes.
-				const frame = exchange.send;
-				const model = exchange.model;
-				await dispatchWhenOpen(exchange.hold, signal, () => {
-					assertModelCallAllowed(model);
+				if (!("model" in exchange)) {
 					onOwned?.();
-					const payload = this.sendControl(frame, exchange.hold);
-					observeWireRequest(exchange.hold, "websocket", model, this.#options.url, this.#options.headers, payload);
-				});
->>>>>>> 899836acd5f0
+					this.sendControl(exchange.send);
+					if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
+				} else {
+					// The debug dump above outlasts a `/pause` engaged while it runs, and
+					// this frame is what the provider bills. It goes out in the same
+					// synchronous step as the hold's last check, so a pause landing after
+					// the hold answered still stops it. The model-call guards are read in
+					// that step too: the dump and the hold can outlast the caller's own
+					// read, and a resend (a stale anchor's complete replay) has none of its
+					// own. A held frame is not sent, and the request fails with the hold's
+					// error; it takes nothing the socket holds for its next frame
+					// (`onOwned`), which the request whose frame does go out takes.
+					const frame = exchange.send;
+					const model = exchange.model;
+					await dispatchWhenOpen(exchange.hold, signal, () => {
+						assertModelCallAllowed(model);
+						onOwned?.();
+						const payload = this.sendControl(frame, exchange.hold);
+						observeWireRequest(exchange.hold, "websocket", model, this.#options.url, this.#options.headers, payload);
+					});
+				}
 			}
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();
@@ -607,21 +600,8 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-<<<<<<< HEAD
-	sendControl(frame: Record<string, unknown>): void {
-		let payload: string | Uint8Array;
-		if (this.#options.codec) payload = this.#options.codec.encode(frame);
-		else {
-			payload = JSON.stringify(frame);
-			notifyFrame(this.#streamObserver, frame, payload, "→");
-		}
-||||||| 571236a1085b
-	sendControl(frame: Record<string, unknown>): void {
-		const payload = JSON.stringify(frame);
-		notifyFrame(this.#streamObserver, frame, payload, "→");
-=======
 	/**
-	 * Hand `frame` to the socket, mark the successful send, then tell the raw-stream observer, and return the text sent.
+	 * Hand `frame` to the socket, mark the successful send, then tell the raw-stream observer, and return the payload sent.
 	 * Callers run this in the same synchronous step as a dispatch hold's last
 	 * check, and the observer is caller code: told before the send, it could
 	 * close the gate on a frame that goes out anyway, and it would hear of a
@@ -629,9 +609,12 @@ export class ResponsesWebSocketConnection {
 	 * hold hears the time read just before `socket.send`: what the send and
 	 * `onSent` run is after the frame went out.
 	 */
-	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold, onSent?: () => void): string {
-		const payload = JSON.stringify(frame);
->>>>>>> 899836acd5f0
+	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold, onSent?: () => void): string | Uint8Array {
+		// A codec frame is not JSON text: the raw-stream observer hears only JSON frames.
+		let payload: string | Uint8Array;
+		let text: string | undefined;
+		if (this.#options.codec) payload = this.#options.codec.encode(frame);
+		else payload = text = JSON.stringify(frame);
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable", {
@@ -654,7 +637,7 @@ export class ResponsesWebSocketConnection {
 			}
 			onSent?.();
 			notifyRequestDispatched(dispatch, sentAt);
-			notifyFrame(this.#streamObserver, frame, payload, "→");
+			if (text !== undefined) notifyFrame(this.#streamObserver, frame, text, "→");
 		} finally {
 			this.#reportsAfterSend = undefined;
 			for (const report of arrived) report();

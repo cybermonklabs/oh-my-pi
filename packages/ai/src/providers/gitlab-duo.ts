@@ -216,7 +216,6 @@ export function streamGitLabDuo(
 							signal: options.signal,
 							cacheRetention: options.cacheRetention,
 							omitDemotedReasoning: options.omitDemotedReasoning,
-							relocateDemotedReasoning: options.relocateDemotedReasoning,
 							headers,
 							maxRetryDelayMs: options.maxRetryDelayMs,
 							retryRateLimits: options.retryRateLimits,
@@ -228,6 +227,8 @@ export function streamGitLabDuo(
 							onPayload: options.onPayload,
 							onResponse: options.onResponse,
 							onSseEvent: options.onSseEvent,
+							onProviderRetry: options.onProviderRetry,
+							onProviderLatch: options.onProviderLatch,
 							fetch: wireFetch,
 							thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
 							thinkingBudgetTokens: anthropicReasoningEffort
@@ -242,6 +243,8 @@ export function streamGitLabDuo(
 					: upstreamModel.api === "openai-responses"
 						? streamOpenAIResponses(upstreamModel as Model<"openai-responses">, context, {
 								apiKey: directAccess.token,
+								textToolCalls: options.textToolCalls,
+								textCallLacksIntent: options.textCallLacksIntent,
 								temperature: options.temperature,
 								topP: options.topP,
 								topK: options.topK,
@@ -263,6 +266,8 @@ export function streamGitLabDuo(
 								onPayload: options.onPayload,
 								onResponse: options.onResponse,
 								onSseEvent: options.onSseEvent,
+								onProviderRetry: options.onProviderRetry,
+								onProviderLatch: options.onProviderLatch,
 								fetch: wireFetch,
 								reasoning: reasoningEffort,
 								disableReasoning: options.disableReasoning,
@@ -271,6 +276,8 @@ export function streamGitLabDuo(
 							} satisfies OpenAIResponsesOptions)
 						: streamOpenAICompletions(upstreamModel as Model<"openai-completions">, context, {
 								apiKey: directAccess.token,
+								textToolCalls: options.textToolCalls,
+								textCallLacksIntent: options.textCallLacksIntent,
 								temperature: options.temperature,
 								topP: options.topP,
 								topK: options.topK,
@@ -282,13 +289,6 @@ export function streamGitLabDuo(
 								maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
 								signal: options.signal,
 								cacheRetention: options.cacheRetention,
-<<<<<<< HEAD
-								omitDemotedReasoning: options.omitDemotedReasoning,
-||||||| 571236a1085b
-								omitDemotedReasoning: options.omitDemotedReasoning,
-								relocateDemotedReasoning: options.relocateDemotedReasoning,
-=======
->>>>>>> 899836acd5f0
 								headers,
 								maxRetryDelayMs: options.maxRetryDelayMs,
 								retryRateLimits: options.retryRateLimits,
@@ -300,206 +300,14 @@ export function streamGitLabDuo(
 								onPayload: options.onPayload,
 								onResponse: options.onResponse,
 								onSseEvent: options.onSseEvent,
-<<<<<<< HEAD
 								onProviderRetry: options.onProviderRetry,
 								onProviderLatch: options.onProviderLatch,
-								fetch: options.fetch,
-								thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
-								thinkingBudgetTokens: anthropicReasoningEffort
-									? (options.thinkingBudgets?.[anthropicReasoningEffort] ??
-										ANTHROPIC_THINKING[anthropicReasoningEffort])
-									: undefined,
-								reasoning: anthropicReasoningEffort,
-								toolChoice: mapAnthropicToolChoice(options.toolChoice),
-||||||| 571236a1085b
-								fetch: options.fetch,
-								thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
-								thinkingBudgetTokens: anthropicReasoningEffort
-									? (options.thinkingBudgets?.[anthropicReasoningEffort] ??
-										ANTHROPIC_THINKING[anthropicReasoningEffort])
-									: undefined,
-								reasoning: anthropicReasoningEffort,
-								toolChoice: mapAnthropicToolChoice(options.toolChoice),
-=======
 								fetch: wireFetch,
 								reasoning: reasoningEffort,
 								disableReasoning: options.disableReasoning || options.forceReasoningOff,
 								toolChoice: options.toolChoice,
->>>>>>> 899836acd5f0
 								waitForTerminalDrain: options.waitForTerminalDrain,
-<<<<<<< HEAD
-							},
-						)
-					: route.api === "openai-responses"
-						? streamOpenAIResponses(
-								buildModel({
-									...model,
-									id: identity.upstreamModelId,
-									api: "openai-responses",
-									baseUrl: OPENAI_PROXY_URL,
-									compat: model.compatConfig,
-								} as ModelSpec<"openai-responses">),
-								context,
-								{
-									apiKey: directAccess.token,
-									textToolCalls: options.textToolCalls,
-									textCallLacksIntent: options.textCallLacksIntent,
-									temperature: options.temperature,
-									topP: options.topP,
-									topK: options.topK,
-									minP: options.minP,
-									presencePenalty: options.presencePenalty,
-									repetitionPenalty: options.repetitionPenalty,
-									maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
-									signal: options.signal,
-									cacheRetention: options.cacheRetention,
-									headers,
-									maxRetryDelayMs: options.maxRetryDelayMs,
-									metadata: options.metadata,
-									sessionId: options.sessionId,
-									promptCacheKey: options.promptCacheKey,
-									statefulResponses: options.statefulResponses,
-									providerSessionState: options.providerSessionState,
-									onPayload: options.onPayload,
-									onResponse: options.onResponse,
-									onSseEvent: options.onSseEvent,
-									onProviderRetry: options.onProviderRetry,
-									onProviderLatch: options.onProviderLatch,
-									fetch: options.fetch,
-									reasoning: reasoningEffort,
-									disableReasoning: options.disableReasoning,
-									forceReasoningOff: options.forceReasoningOff,
-									toolChoice: options.toolChoice,
-								} satisfies OpenAIResponsesOptions,
-							)
-						: streamOpenAICompletions(
-								buildModel({
-									...model,
-									id: identity.upstreamModelId,
-									api: "openai-completions",
-									baseUrl: OPENAI_PROXY_URL,
-									compat: model.compatConfig,
-								} as ModelSpec<"openai-completions">),
-								context,
-								{
-									apiKey: directAccess.token,
-									textToolCalls: options.textToolCalls,
-									textCallLacksIntent: options.textCallLacksIntent,
-									temperature: options.temperature,
-									topP: options.topP,
-									topK: options.topK,
-									minP: options.minP,
-									presencePenalty: options.presencePenalty,
-									repetitionPenalty: options.repetitionPenalty,
-									stopSequences: options.stopSequences,
-									frequencyPenalty: options.frequencyPenalty,
-									maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
-									signal: options.signal,
-									cacheRetention: options.cacheRetention,
-									headers,
-									maxRetryDelayMs: options.maxRetryDelayMs,
-									metadata: options.metadata,
-									sessionId: options.sessionId,
-									promptCacheKey: options.promptCacheKey,
-									providerSessionState: options.providerSessionState,
-									onPayload: options.onPayload,
-									onResponse: options.onResponse,
-									onSseEvent: options.onSseEvent,
-									onProviderRetry: options.onProviderRetry,
-									onProviderLatch: options.onProviderLatch,
-									fetch: options.fetch,
-									reasoning: reasoningEffort,
-									// OpenAICompletionsOptions carries no forceReasoningOff; fold it
-									// like the azure-openai-responses mapping does.
-									disableReasoning: options.disableReasoning || options.forceReasoningOff,
-									toolChoice: options.toolChoice,
-									waitForTerminalDrain: options.waitForTerminalDrain,
-								} satisfies OpenAICompletionsOptions,
-							);
-||||||| 571236a1085b
-							},
-						)
-					: route.api === "openai-responses"
-						? streamOpenAIResponses(
-								buildModel({
-									...model,
-									id: identity.upstreamModelId,
-									api: "openai-responses",
-									baseUrl: OPENAI_PROXY_URL,
-									compat: model.compatConfig,
-								} as ModelSpec<"openai-responses">),
-								context,
-								{
-									apiKey: directAccess.token,
-									temperature: options.temperature,
-									topP: options.topP,
-									topK: options.topK,
-									minP: options.minP,
-									presencePenalty: options.presencePenalty,
-									repetitionPenalty: options.repetitionPenalty,
-									maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
-									signal: options.signal,
-									cacheRetention: options.cacheRetention,
-									headers,
-									maxRetryDelayMs: options.maxRetryDelayMs,
-									metadata: options.metadata,
-									sessionId: options.sessionId,
-									promptCacheKey: options.promptCacheKey,
-									statefulResponses: options.statefulResponses,
-									providerSessionState: options.providerSessionState,
-									onPayload: options.onPayload,
-									onResponse: options.onResponse,
-									onSseEvent: options.onSseEvent,
-									fetch: options.fetch,
-									reasoning: reasoningEffort,
-									disableReasoning: options.disableReasoning,
-									forceReasoningOff: options.forceReasoningOff,
-									toolChoice: options.toolChoice,
-								} satisfies OpenAIResponsesOptions,
-							)
-						: streamOpenAICompletions(
-								buildModel({
-									...model,
-									id: identity.upstreamModelId,
-									api: "openai-completions",
-									baseUrl: OPENAI_PROXY_URL,
-									compat: model.compatConfig,
-								} as ModelSpec<"openai-completions">),
-								context,
-								{
-									apiKey: directAccess.token,
-									temperature: options.temperature,
-									topP: options.topP,
-									topK: options.topK,
-									minP: options.minP,
-									presencePenalty: options.presencePenalty,
-									repetitionPenalty: options.repetitionPenalty,
-									stopSequences: options.stopSequences,
-									frequencyPenalty: options.frequencyPenalty,
-									maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
-									signal: options.signal,
-									cacheRetention: options.cacheRetention,
-									headers,
-									maxRetryDelayMs: options.maxRetryDelayMs,
-									metadata: options.metadata,
-									sessionId: options.sessionId,
-									promptCacheKey: options.promptCacheKey,
-									providerSessionState: options.providerSessionState,
-									onPayload: options.onPayload,
-									onResponse: options.onResponse,
-									onSseEvent: options.onSseEvent,
-									fetch: options.fetch,
-									reasoning: reasoningEffort,
-									// OpenAICompletionsOptions carries no forceReasoningOff; fold it
-									// like the azure-openai-responses mapping does.
-									disableReasoning: options.disableReasoning || options.forceReasoningOff,
-									toolChoice: options.toolChoice,
-									waitForTerminalDrain: options.waitForTerminalDrain,
-								} satisfies OpenAICompletionsOptions,
-							);
-=======
 							} satisfies OpenAICompletionsOptions);
->>>>>>> 899836acd5f0
 
 			for await (const event of inner) {
 				stream.push(event);
