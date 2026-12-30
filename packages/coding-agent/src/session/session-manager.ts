@@ -2843,12 +2843,16 @@ export interface SessionPersistenceNotice {
 	/** The fresh sibling it saves to from now on: same directory, a new session id whose `parentSession` is the old one. */
 	to: string;
 	/**
-	 * Set on a `"replaced"` notice whose sibling lacks entries this session had: `entries`, the entries before the
-	 * newest compaction's cut of a session resumed from that cut, which it had not read when another writer replaced
-	 * the journal that held them. The sibling holds this session's own entries from the cut on, the compaction's
-	 * summary standing for the ones before.
+	 * Set on a notice whose sibling lacks entries this session had: `entries`, the entries before the newest
+	 * compaction's cut of a session resumed from that cut, which it had not read when another writer replaced the
+	 * journal that held them (`"replaced"`), or when it moved off a journal another live process holds and can still
+	 * rewrite, which no revision the storage names proves unchanged since this session read it (`"open-elsewhere"`).
+	 * The sibling holds this session's own entries from the cut on, the compaction's summary standing for the ones
+	 * before.
 	 */
 	notKept?: { entries: number };
+	/** With `notKept` on an `"open-elsewhere"` notice: the process that holds `from`, where the storage names it. */
+	holder?: SessionClaimHolder;
 }
 
 /**
@@ -3401,10 +3405,17 @@ export class SessionManager {
 	/**
 	 * A move off `file` (session `sessionId`) that a session read from its newest compaction's cut on owes: a write, a
 	 * refused claim or a lease loss found another writer owning the file while the entries before the cut were not
-	 * read. The move changes the id and the file and publishes the sibling whole, so it waits for that read; until then
-	 * nothing writes `file` ({@link #sessionOwnedElsewhere}), sealed or not. Cleared by the move and by a switch.
+	 * read. The move changes the id and the file and publishes the sibling whole, so it waits for that read, or for the
+	 * drop of entries the file cannot prove are the adopted read's ({@link #dropsUnprovenHistory}); until then nothing
+	 * writes `file` ({@link #sessionOwnedElsewhere}), sealed or not. Cleared by the move and by a switch.
 	 */
 	#moveOffOwed: { file: string; sessionId: string } | undefined;
+	/**
+	 * The entries before the cut that a move off `file` (session `sessionId`) left unread, `entries` of them
+	 * ({@link #dropsUnprovenHistory}), and the process that has them (`holder`), where the storage names it: the move's
+	 * notice counts them (`notKept`) and names it. Cleared by the move.
+	 */
+	#droppedHistory: { file: string; sessionId: string; entries: number; holder?: SessionClaimHolder } | undefined;
 	/** How many times {@link close} has begun: a file-lease wait that began before a close ends without the claim. */
 	#closes = 0;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
@@ -3955,8 +3966,12 @@ export class SessionManager {
 	 * launcher-named session's wait on its file lease
 	 * ({@link #waitForOpenFileClaim}). A session read from its newest
 	 * compaction's cut on reads the entries before the cut before it moves,
-	 * since its sibling is published whole: a read that fails rejects with the
-	 * id and the file unchanged, and nothing writes the held file meanwhile.
+	 * since its sibling is published whole, but only where the file still names
+	 * the revision the read was adopted at (file storage): the holder can
+	 * rewrite the file at any time, so elsewhere they are not read, the sibling
+	 * starts at the cut, and the notice counts them and names the holder
+	 * ({@link #dropsUnprovenHistory}). A read that fails rejects with the id and
+	 * the file unchanged, and nothing writes the held file meanwhile.
 	 */
 	async claimOpenedSession(
 		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder | undefined) => void } = {},
@@ -4449,7 +4464,8 @@ export class SessionManager {
 	 * another process owns; under `OMP_SESSION_EXCLUSIVE=1` it stops instead.
 	 * A session read from its newest compaction's cut on moves once the entries
 	 * before the cut are read: the move is owed ({@link #moveOffOwed}), and its
-	 * whole rewrite reads them first and moves only then. A loss of a session
+	 * whole rewrite reads them first and moves only then, or drops the ones the
+	 * file cannot prove ({@link #dropsUnprovenHistory}). A loss of a session
 	 * this manager already left changes nothing.
 	 */
 	#onSessionClaimLost(sessionId: string): void {
@@ -5623,6 +5639,8 @@ export class SessionManager {
 	 * A session read from its newest compaction's cut on is moved only once the entries before the cut are read:
 	 * the caller publishes the sibling whole, so a move before that read would change the id and the file and then
 	 * fail. Each caller reads them first, or owes the move until its rewrite has read them ({@link #moveOffOwed}).
+	 * Entries the file another holder has cannot prove are dropped instead ({@link #dropsUnprovenHistory}), and the
+	 * notice counts them (`notKept`).
 	 */
 	#moveOffSessionFile(
 		reason: SessionPersistenceNotice["reason"],
@@ -5631,6 +5649,11 @@ export class SessionManager {
 		{ recordLeft = true }: { recordLeft?: boolean } = {},
 	): string | undefined {
 		const from = this.#sessionFile as string;
+		const dropped = this.#droppedHistory;
+		this.#droppedHistory = undefined;
+		const ownDrop = dropped?.file === from && dropped.sessionId === this.#sessionId ? dropped : undefined;
+		const notKept = detail.notKept ?? (ownDrop ? { entries: ownDrop.entries } : undefined);
+		const holder = detail.holder ?? ownDrop?.holder;
 		this.#dropStartedSessionFile();
 		if (isSessionExclusive() && !place) {
 			this.#stopExclusive(reason, detail);
@@ -5685,8 +5708,8 @@ export class SessionManager {
 		this.#movedOffFrom.add(path.resolve(from));
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
 		this.#claimSession();
-		const notice: SessionPersistenceNotice = detail.notKept
-			? { reason, from, to, notKept: detail.notKept }
+		const notice: SessionPersistenceNotice = notKept
+			? { reason, from, to, notKept, ...(holder ? { holder } : {}) }
 			: { reason, from, to };
 		this.#movedOffSessionIds.set(notice, previousSessionId);
 		this.#notifyPersistenceNotice(notice);
@@ -9554,6 +9577,9 @@ export class SessionManager {
 		if (!history) return Promise.resolve();
 		let load = this.#historyLoad;
 		if (!load) {
+			// A move off a file another holder has reads no entries it cannot prove are the adopted read's.
+			const dropped = this.#dropsUnprovenHistory(history);
+			if (dropped) return dropped;
 			if (reason) SessionManager.historyFallbacks[reason] = (SessionManager.historyFallbacks[reason] ?? 0) + 1;
 			load = this.#readHistory(history).catch((error: unknown) => {
 				if (this.#historyLoad === load) this.#historyLoad = undefined;
@@ -9562,6 +9588,44 @@ export class SessionManager {
 			this.#historyLoad = load;
 		}
 		return load;
+	}
+
+	/**
+	 * Whether the entries before `history`'s cut are left unread for a move off a file another holder has
+	 * ({@link #moveOffOwed}), and dropped here ({@link #dropUnreadHistory}): a promise that settles once the process
+	 * that has them is looked up, where the storage names it, else undefined. That move publishes them in its sibling,
+	 * so they must be the ones the adopted read stood for, and only a path that still names the revision the read was
+	 * adopted at proves that (file storage). A key-indexed store names no revision, and a holder that has the session
+	 * can rewrite it at any time with the size, the entry count and the cut's parent the read checks all kept: such
+	 * entries are not this session's to publish. The sibling then starts at the cut, the compaction's summary standing
+	 * for what came before, and the move's notice counts them and names that process ({@link #moveOffSessionFile},
+	 * `notKept`, `holder`).
+	 */
+	#dropsUnprovenHistory(history: SessionHistory): Promise<void> | undefined {
+		if (this.#history !== history || !this.#owesMoveOff()) return undefined;
+		const adopted = this.#adoptedRead;
+		if (
+			adopted?.file === history.file &&
+			adopted.revision !== undefined &&
+			statRevision(this.#storage, history.file) === adopted.revision
+		) {
+			return undefined;
+		}
+		const dropped: { file: string; sessionId: string; entries: number; holder?: SessionClaimHolder } = {
+			file: history.file,
+			sessionId: this.#sessionId,
+			entries: history.entryCount,
+		};
+		this.#droppedHistory = dropped;
+		this.#dropUnreadHistory();
+		const storage = this.#storage;
+		if (!storage.sessionClaimHolder) return Promise.resolve();
+		return storage.sessionClaimHolder(this.#leaseId()).then(
+			found => {
+				dropped.holder = found;
+			},
+			() => undefined,
+		);
 	}
 
 	/** {@link loadHistory}'s read of `history`, then the splice into this manager's entries. */
@@ -9582,6 +9646,9 @@ export class SessionManager {
 		}
 		// A switch to another session meanwhile leaves this one's entries unread.
 		if (this.#history !== history) return;
+		// So does a move off the file owed since the read began, unless the file still proves them.
+		const dropped = this.#dropsUnprovenHistory(history);
+		if (dropped) return dropped;
 		this.#spliceHistory(older);
 		SessionManager.transcriptLoads.history++;
 	}

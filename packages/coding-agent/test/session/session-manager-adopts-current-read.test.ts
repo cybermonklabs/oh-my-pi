@@ -958,8 +958,9 @@ describe("a switch or an open adopts only a read the path still holds", () => {
 	 * that claims sessions): once it holds the claim, the manager compares what the store holds with what it wrote, by
 	 * content and not only by size. B, of A's size or another, replaced A's last entry, and another session's journal
 	 * replaced A: the manager leaves the journal as `replaced`, untouched, and goes on in a sibling that holds A and its
-	 * next turn after A's leaf, with a notice; a session read from its cut whose journal now holds another session
-	 * cannot read its entries before the cut, so its turn stays unsaved and its flush says why. A line another holder
+	 * next turn after A's leaf, with a notice; a journal that now holds another session refuses the claim, and the
+	 * session goes on in a sibling as `open-elsewhere`, where one read from its cut starts at the cut: nothing proves the
+	 * entries before the cut are this session's, and the notice counts them. A line another holder
 	 * appended to A is taken in as a side branch: the turn stays after A's leaf, in the journal. No publish is the
 	 * control. The claim is the open's (`claimOpenedSession`) or the first write's, which runs the same check before
 	 * that write lands.
@@ -1059,31 +1060,29 @@ describe("a switch or an open adopts only a read the path still holds", () => {
 										firstTurn: written.includes('"content":"start"'),
 									};
 									// A journal that holds another session is refused by the store's own claim: the session
-									// leaves it as `open-elsewhere`, and one read from its cut cannot read the entries
-									// before the cut there any more, so it saves nothing and says why.
-									const unsaved = another && read === "cut";
+									// leaves it as `open-elsewhere`.
 									const adopted = publish === "a line appended to A" && claim === "its claim";
 									expect(seen, JSON.stringify(seen)).toEqual({
 										// The controls that the switch or the open adopted A, and that the publish landed before the claim.
 										opened: "A",
 										disk: true,
-										claimed: claim === "its claim" ? (unsaved ? "rewritten" : "resolved") : "no claim",
-										flushed: unsaved ? "rewritten" : "resolved",
-										notices: unsaved ? [] : replaced ? ["replaced"] : another ? ["open-elsewhere"] : [],
-										file: !(replaced || another) || unsaved,
+										claimed: claim === "its claim" ? "resolved" : "no claim",
+										flushed: "resolved",
+										notices: replaced ? ["replaced"] : another ? ["open-elsewhere"] : [],
+										file: !(replaced || another),
 										// A line another holder appended before the claim is taken in, so a turn recorded
 										// after that stands on it; one recorded before the check keeps the leaf it was
 										// recorded at, and what another holder wrote stays a side branch.
 										leaf: adopted ? "A+" : "A",
 										recorded: "project-a",
-										journal: unsaved || replaced || another ? "untouched" : "holds the turn",
-										parent: unsaved ? "no appended entry" : adopted ? "A+" : "A",
-										parentInFile: !unsaved,
-										lastAnswer: !unsaved,
+										journal: replaced || another ? "untouched" : "holds the turn",
+										parent: adopted ? "A+" : "A",
+										parentInFile: true,
+										lastAnswer: true,
 										appendedKept: publish === "a line appended to A",
 										// A sibling of a session read from its cut starts at the cut: the journal left no longer
 										// proves the entries before it are this session's.
-										firstTurn: !(replaced && read === "cut"),
+										firstTurn: !((replaced || another) && read === "cut"),
 									});
 								} finally {
 									await settled(manager?.close());

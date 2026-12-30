@@ -817,10 +817,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await second.manager.close();
 		});
 
-		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
-		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
-		// flush rejects with its entry in no row.
-		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
+		// If this regresses, a second manager that read the session from its newest compaction on joins the entries
+		// before the cut, which the first can rewrite at any time, to its own in its sibling, or its notice does not say
+		// what it left out and who has it; or its first write meets the history fence, and flush rejects with its entry
+		// in no row.
+		it("moves a second manager that read the session from its newest compaction on to a sibling from the cut", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -836,14 +837,31 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 			await second.claimOpenedSession();
 			const sibling = second.getSessionFile() ?? "";
-			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			// What the second holds once it moved: the last entries of the session, from the cut on.
+			const fromCut = second.getEntries().map(entry => entry.id);
+			expect([fromCut.length > 0, fromCut.length < atOpen.ids.length]).toEqual([true, true]);
+			expect(atOpen.ids.slice(-fromCut.length)).toEqual(fromCut);
+			// The entries before the cut are the first's to rewrite: the notice counts them and names the first's
+			// process, where the store names one (a SQLite claim is an OS lock, which does not).
+			expect(moves).toEqual([
+				{
+					notice: {
+						reason: "open-elsewhere",
+						from: file,
+						to: sibling,
+						notKept: { entries: atOpen.ids.length - fromCut.length },
+						...(adapter === "sqlite" ? {} : { holder: { host: expect.any(String), pid: process.pid } }),
+					},
+					loaded: true,
+				},
+			]);
 			const appended = second.appendMessage(userTurn("from the second"));
 			await second.flush();
 
 			expect(await readWhole(db, sibling)).toEqual({
 				id: second.getSessionId(),
 				parentSession: atOpen.id,
-				ids: [...atOpen.ids, appended],
+				ids: [...fromCut, appended],
 			});
 			expect(await db.row(file)).toEqual(before);
 			await first.manager.close();
@@ -1176,10 +1194,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
-		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
-		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
+		// If this regresses, a session read from its newest compaction on that another holder took over joins the
+		// entries before the cut, which that holder can rewrite at any time, to its own in its sibling, or its notice
+		// does not say what it left out and who has it; or the sibling's whole body meets the history fence, and the
 		// entry the fence refused is in no row.
-		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+		it("writes an entry the fence refused in a sibling from the cut, naming the entries it does not keep", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -1201,11 +1220,29 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.flush();
 
 			const sibling = manager.getSessionFile() ?? "";
-			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			// What the session holds once it moved: the last entries of the session, from the cut on, then its two.
+			const held = manager.getEntries().map(entry => entry.id);
+			const fromCut = held.slice(0, -2);
+			expect([fromCut.length > 0, fromCut.length < atOpen.ids.length]).toEqual([true, true]);
+			expect(atOpen.ids.slice(-fromCut.length)).toEqual(fromCut);
+			// The holder that took the session over is a client of this process.
+			expect(moves).toEqual([
+				{
+					notice: {
+						reason: "open-elsewhere",
+						from: file,
+						to: sibling,
+						notKept: { entries: atOpen.ids.length - fromCut.length },
+						holder: { host: expect.any(String), pid: process.pid },
+					},
+					loaded: true,
+				},
+			]);
+			expect(held.slice(-2)).toEqual([kept, refused]);
 			expect(await readWhole(db, sibling)).toEqual({
 				id: manager.getSessionId(),
 				parentSession: atOpen.id,
-				ids: [...atOpen.ids, kept, refused],
+				ids: [...fromCut, kept, refused],
 			});
 			expect(await db.row(file)).toEqual(before);
 			await manager.close();
