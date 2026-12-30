@@ -1,5 +1,4 @@
 import * as path from "node:path";
-import { types as utilTypes } from "node:util";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
@@ -1947,24 +1946,15 @@ export interface AutoLearnCaptureRunnerOptions {
 
 /**
  * Cleanup a session runs once, when it is disposed. One added after that runs at once, and one that throws is
- * logged without stopping the rest. A run skips a callback that an earlier one unregistered, unless it runs a
- * snapshot: then every callback registered when it began runs.
+ * logged without stopping the rest.
  */
 class DisposeCallbacks {
 	#callbacks = new Set<() => void>();
 	#ran = false;
-	/** While `run()` drains: the failures to log once every callback has run, with those of a callback added meanwhile. */
-	#drainFailures: unknown[] | undefined;
-	readonly #snapshot: boolean;
-
-	/** `snapshot`: `run()` runs every callback registered when it began, also one that an earlier one unregistered. */
-	constructor(options: { snapshot?: boolean } = {}) {
-		this.#snapshot = options.snapshot ?? false;
-	}
 
 	add(callback: () => void): () => void {
 		if (this.#ran) {
-			runDisposeCallback(callback, this.#drainFailures);
+			runDisposeCallback(callback);
 			return () => {};
 		}
 		this.#callbacks.add(callback);
@@ -1973,135 +1963,17 @@ class DisposeCallbacks {
 
 	run(): void {
 		this.#ran = true;
-		// Failures are logged once every callback has run, so nothing that logging runs (a log sink) can change which
-		// callbacks run.
-		const failures: unknown[] = [];
-		this.#drainFailures = failures;
-		for (const callback of this.#snapshot ? [...this.#callbacks] : this.#callbacks) {
-			try {
-				callback();
-			} catch (error) {
-				failures.push(error);
-			}
-		}
+		for (const callback of this.#callbacks) runDisposeCallback(callback);
 		this.#callbacks.clear();
-		this.#drainFailures = undefined;
-		for (const error of failures) logDisposeFailure(error);
 	}
 }
 
-/** Runs `callback`; its failure joins `drainFailures` while a drain runs, and is logged at once otherwise. */
-function runDisposeCallback(callback: () => void, drainFailures: unknown[] | undefined): void {
+function runDisposeCallback(callback: () => void): void {
 	try {
 		callback();
 	} catch (error) {
-		if (drainFailures) drainFailures.push(error);
-		else logDisposeFailure(error);
-	}
-}
-
-/**
- * Logged as text: the logger drops a record it cannot write as JSON (an error with a BigInt cause, an object that
- * refers to itself), and nothing would say a cleanup failed.
- */
-function logDisposeFailure(error: unknown): void {
-	logger.warn("Session dispose: cleanup callback failed", { error: describeThrown(error) });
-}
-
-// Captured at module load: code installed later (a replaced intrinsic or getter) must not run when a failure is
-// described. test/sdk-dispose-callbacks.test.ts reads these declarations: a child process there hooks each capture,
-// and a declaration whose capture it cannot tell fails it.
-const { getOwnPropertyDescriptor, getPrototypeOf, hasOwn } = Object;
-const { isNativeError, isProxy } = utilTypes;
-const toText = String;
-const IntrinsicError = Error;
-const symbolDescription = capturedGetter<symbol, string | undefined>(Symbol.prototype, "description");
-const domExceptionName = capturedGetter<object, string>(DOMException.prototype, "name");
-const domExceptionMessage = capturedGetter<object, string>(DOMException.prototype, "message");
-const NATIVE_ERROR_LABELS = new Map<object, string>(
-	[Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError].map(ctor => [
-		ctor.prototype,
-		ctor.name,
-	]),
-);
-const nativeErrorLabel = Map.prototype.get.bind(NATIVE_ERROR_LABELS);
-const THROWN_FIELD_MAX = 1_000;
-const THROWN_BIGINT_LIMIT = 10n ** 999n;
-const THROWN_BIGINT_MIN = -THROWN_BIGINT_LIMIT;
-/** The most frames the error a DOMException getter throws for a foreign receiver may capture. */
-const THROWN_STACK_FRAMES_MAX = 100;
-const THROWN_UNSHOWABLE = "(a thrown value that cannot be shown)";
-
-/** The getter of `target[key]` as it is now, called with its receiver as the first argument. */
-function capturedGetter<Receiver, Value>(target: object, key: PropertyKey): (receiver: Receiver) => Value {
-	return Function.prototype.call.bind(getOwnPropertyDescriptor(target, key)!.get!) as (receiver: Receiver) => Value;
-}
-
-function boundedText(text: string): string {
-	return text.length > THROWN_FIELD_MAX ? `(${text.length} characters, not shown)` : text;
-}
-
-/** Own string data property of a native Error: an ordinary object, so the lookup runs none of its code. */
-function ownErrorText(error: Error, key: "name" | "message"): string | undefined {
-	const descriptor = getOwnPropertyDescriptor(error, key);
-	return descriptor !== undefined && hasOwn(descriptor, "value") && typeof descriptor.value === "string"
-		? boundedText(descriptor.value)
-		: undefined;
-}
-
-/**
- * `<name>: <message>` of a DOMException (an aborted signal's reason), read through the getters captured at load, or
- * "an object". A getter called on anything else throws an error that captures up to `Error.stackTraceLimit` frames,
- * so the getters run only while that limit is an own data property from 0 to {@link THROWN_STACK_FRAMES_MAX}.
- */
-function describeDomException(thrown: object): string {
-	const limit = getOwnPropertyDescriptor(IntrinsicError, "stackTraceLimit");
-	if (
-		limit === undefined ||
-		!hasOwn(limit, "value") ||
-		typeof limit.value !== "number" ||
-		!(limit.value >= 0 && limit.value <= THROWN_STACK_FRAMES_MAX)
-	) {
-		return "an object";
-	}
-	try {
-		return `${boundedText(domExceptionName(thrown))}: ${boundedText(domExceptionMessage(thrown))}`;
-	} catch {
-		return "an object";
-	}
-}
-
-/**
- * Text for a thrown value, for a log record. It runs none of the value's code (inspection hooks, getters, proxy
- * traps, conversions, stack formatting) and nothing installed after load, and its work and its text stay bounded.
- */
-function describeThrown(thrown: unknown): string {
-	try {
-		switch (typeof thrown) {
-			case "string":
-				return boundedText(thrown);
-			case "bigint":
-				return thrown > THROWN_BIGINT_MIN && thrown < THROWN_BIGINT_LIMIT
-					? `(bigint) ${toText(thrown)}`
-					: "(a bigint too large to show)";
-			case "symbol": {
-				const description = symbolDescription(thrown);
-				return description === undefined ? "(symbol)" : `(symbol) ${boundedText(description)}`;
-			}
-			case "object":
-			case "function":
-				break;
-			default:
-				return `(${typeof thrown}) ${toText(thrown)}`;
-		}
-		if (thrown === null) return "(null)";
-		if (isProxy(thrown)) return "a Proxy (not read)";
-		if (!isNativeError(thrown)) return typeof thrown === "function" ? "a function" : describeDomException(thrown);
-		const label = ownErrorText(thrown, "name") || nativeErrorLabel(getPrototypeOf(thrown)) || "Error";
-		const message = ownErrorText(thrown, "message");
-		return message === undefined ? label : `${label}: ${message}`;
-	} catch {
-		return THROWN_UNSHOWABLE;
+		// Passed as is: `String()` throws for some values.
+		logger.warn("Session dispose: cleanup callback failed", { error });
 	}
 }
 
@@ -6367,9 +6239,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// unavailable built-in (lsp with language servers off) is not advertised.
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
-				// Cleanup the slate's tools register runs when the slate is released, and goes with it. A release runs
-				// every callback registered when it began, also one that an earlier one unregistered.
-				const releaseCallbacks = new DisposeCallbacks({ snapshot: true });
+				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
+				const releaseCallbacks = new DisposeCallbacks();
 				advisorSession.registerDisposeCallback = callback => releaseCallbacks.add(callback);
 				const tools: Tool[] = [];
 				for (const name of advisorBuiltinNames) {
