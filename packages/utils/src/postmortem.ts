@@ -393,14 +393,16 @@ function armHardExitWatchdog(): void {
  *
  * Buffered log records are written first: `reallyExit` skips the `exit` event
  * the logger otherwise flushes on, which would drop the last batch on every
- * signal and fatal exit. The watchdog is armed before that flush, which writes
+ * signal and fatal exit. That flush is the process's last
+ * ({@link logger.flushForExit}), so the native addon's queued records are written
+ * with it and later ones go to stderr. The watchdog is armed before that flush, which writes
  * to a file descriptor that can itself block, and the record it writes names
  * the bound, so a process the kernel ends here says so in its log.
  */
 export function exitProcess(code: number): never {
 	armHardExitWatchdog();
 	logger.debug("Hard exit; kernel watchdog armed", { code, deadlineSeconds: HARD_EXIT_DEADLINE_SECONDS });
-	logger.flush();
+	logger.flushForExit();
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
 	const exit = nativeHardExit(process.exit as HardExitFn);
 	if (reallyExit) process.reallyExit = reallyExit as typeof process.reallyExit;

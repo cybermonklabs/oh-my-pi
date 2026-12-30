@@ -51,6 +51,7 @@ pub mod line_match;
 pub mod live;
 pub mod memory;
 pub mod mermaid;
+pub mod native_log;
 pub mod oauth_callback;
 /// PDF inspection and Markdown conversion.
 pub mod pdf;
@@ -349,12 +350,14 @@ pub fn pi_natives_build_version() -> Option<String> {
 }
 
 /// Native module entry point: install crash diagnostics before any tool can
-/// invoke a panicking or allocating native call, and size napi-rs's built-in
-/// Tokio runtime. This runs during `.node` load, while the dynamic-loader lock
-/// is held, so it MUST NOT spawn threads; recording the runtime's thread counts
-/// spawns none. It must happen here: module registration, which follows this
-/// and precedes the loader's [`omp_install_tokio_runtime`] call, already builds
-/// that runtime.
+/// invoke a panicking or allocating native call, forward the `log` and
+/// `tracing` records of every linked crate to omp's logger (see
+/// [`native_log`]), and size napi-rs's built-in Tokio runtime. This runs
+/// during `.node` load, while the dynamic-loader lock is held, so it MUST NOT
+/// spawn threads; neither the log forwarder nor recording the runtime's
+/// thread counts spawns one. It must happen here: module registration, which
+/// follows this and precedes the loader's [`omp_install_tokio_runtime`] call,
+/// already builds that runtime.
 ///
 /// On Windows, a custom Tokio runtime is host-sized to prevent aborts under
 /// memory limits (see [`create_windows_napi_tokio_runtime`]). Elsewhere the
@@ -363,6 +366,7 @@ pub fn pi_natives_build_version() -> Option<String> {
 #[module_init]
 fn install_native_crash_handler() {
 	crash_handler::install();
+	native_log::install();
 	#[cfg(not(target_os = "windows"))]
 	napi::bindgen_prelude::set_default_tokio_worker_threads(pool_threads(
 		"TOKIO_WORKER_THREADS",

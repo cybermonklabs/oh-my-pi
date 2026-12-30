@@ -52,8 +52,11 @@ export const VcsJjWorkspace = nativeBindings.VcsJjWorkspace ?? missingNativeClas
 export const VcsRepo = nativeBindings.VcsRepo ?? missingNativeClass("VcsRepo");
 
 // functions
+export const __ompCloseNativeLog = nativeBindings.__ompCloseNativeLog ?? missingNativeExport("__ompCloseNativeLog");
 export const __ompInstallTokioRuntime = nativeBindings.__ompInstallTokioRuntime ?? missingNativeExport("__ompInstallTokioRuntime");
 export const __ompSetGrammarDir = nativeBindings.__ompSetGrammarDir ?? missingNativeExport("__ompSetGrammarDir");
+export const __ompSetNativeLogSink = nativeBindings.__ompSetNativeLogSink ?? missingNativeExport("__ompSetNativeLogSink");
+export const __ompTakeNativeLogRecords = nativeBindings.__ompTakeNativeLogRecords ?? missingNativeExport("__ompTakeNativeLogRecords");
 export const __piNativesBuildVersion = nativeBindings.__piNativesBuildVersion;
 export const appleFmAvailability = nativeBindings.appleFmAvailability ?? missingNativeExport("appleFmAvailability");
 export const appleFmCancel = nativeBindings.appleFmCancel ?? missingNativeExport("appleFmCancel");

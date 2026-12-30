@@ -999,6 +999,16 @@ export declare class VcsRepo {
 }
 
 /**
+ * Take the records queued now and close the log: the process's last flush.
+ *
+ * The drain the threadsafe function asks for runs on an event loop turn that
+ * an exiting process never reaches, so every record logged from now on is
+ * written to stderr at once, as a line that says it was logged after the log
+ * closed.
+ */
+export declare function __ompCloseNativeLog(): Array<NativeLogRecord>
+
+/**
  * Install the bounded Rayon global pool used by native parallel iterators,
  * and on Windows the bounded Tokio runtime napi-rs adopts for async exports.
  *
@@ -1028,6 +1038,30 @@ export declare function __ompInstallTokioRuntime(): void
  * with `<natives dir>/grammars`; grammars then load lazily from it.
  */
 export declare function __ompSetGrammarDir(dir: string): void
+
+/**
+ * Deliver the `log` and `tracing` records of every crate in the addon to
+ * `callback`.
+ *
+ * The records arrive on the JavaScript thread, in batches. `level` is the
+ * most verbose level forwarded: `error`, `warn` or `info`. Records logged
+ * before this call (up to the queue's capacity) are delivered first. A later
+ * call replaces the callback.
+ *
+ * # Errors
+ * Returns an error for an unknown `level`, or when the threadsafe function
+ * cannot be created.
+ */
+export declare function __ompSetNativeLogSink(callback: (records: NativeLogRecord[]) => void, level: "error" | "warn" | "info"): void
+
+/**
+ * Take the records queued now, without waiting for a drain.
+ *
+ * For omp's logger when it flushes: a reader of the log file then finds the
+ * records logged before the flush. The drop count rides on the first record,
+ * as in a drain.
+ */
+export declare function __ompTakeNativeLogRecords(): Array<NativeLogRecord>
 
 /**
  * Release version stamped into this `.node` after linking.
@@ -3100,6 +3134,26 @@ export interface MinimizerResult {
  * unless a text mixes U+FFFD words with lone-surrogate words.
  */
 export declare function mmrRerankIndices(contents: Array<string>, scores: Float64Array, lambdaParam: number, topK: number): Uint32Array
+
+/** One record a Rust crate logged through `log` or `tracing`. */
+export interface NativeLogRecord {
+  /** `error`, `warn` or `info`. */
+  level: string
+  /** The logging crate's target, e.g. `pi_natives::oauth_callback`. */
+  target: string
+  /**
+   * The formatted message; a `tracing` event's other fields follow it as
+   * `name=value`.
+   */
+  message: string
+  /** When the record was logged, in milliseconds since the Unix epoch. */
+  timestampMs: number
+  /**
+   * Records dropped because the queue was full since the previous record
+   * that carried a count. Zero on most records.
+   */
+  dropped: number
+}
 
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {

@@ -42,7 +42,10 @@ napi.workspace = true
 napi-derive.workspace = true
 # Already in the graph via pi-builtins; wakes the OAuth callback wait.
 notify = "=8.2.0"
+# The two facades the forwarder in src/native_log.rs installs into omp's logger.
+# tracing is already in the graph via html-to-markdown-rs, jj-lib and zbus.
 log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Already in the graph via pi-builtins; SIMD newline search for IPC line framing.
 memchr = "2.7.4"
 pi-vcs.workspace = true

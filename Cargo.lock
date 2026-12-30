@@ -6538,6 +6538,7 @@ dependencies = [
  "tinyvec",
  "tokio",
  "tokio-util",
+ "tracing",
  "uiautomation",
  "unicode-bidi",
  "windows 0.62.2",

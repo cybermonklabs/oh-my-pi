@@ -116,9 +116,10 @@ export function setLogForwarder(forwarder: LogForwarder | undefined): void {
  * merged in. On a thread that forwards itself, the record is forwarded on.
  *
  * The sinks are told where the record got with this process's log file: a worker's record is
- * written here, so this is the only place that can say whether it reached the file.
+ * written here, so this is the only place that can say whether it reached the file. The caller is
+ * told too ({@link LogFileWrite}); a forwarded record reads `"unknown"`.
  */
-export function emitForeign(event: LogEvent): void {
+export function emitForeign(event: LogEvent): LogFileWrite {
 	const forwarder = logForwarder;
 	if (forwarder) {
 		try {
@@ -126,7 +127,7 @@ export function emitForeign(event: LogEvent): void {
 		} catch {
 			// Forwarding is as best-effort as local writes.
 		}
-		return;
+		return "unknown";
 	}
 	let file: LogFileWrite = "failed";
 	try {
@@ -136,6 +137,7 @@ export function emitForeign(event: LogEvent): void {
 		// log file does not hold it.
 	}
 	dispatchToSinks({ ...event, file });
+	return file;
 }
 
 /** Forward one record logged on this thread; never throws. */
@@ -533,9 +535,44 @@ let exitFlushInstalled = false;
 /** Set once the process is exiting: every later record is written immediately. */
 let exiting = false;
 
-function flushOnExit(): void {
-	exiting = true;
-	flush();
+/** Sources of records held outside this logger; see {@link registerFlushSource}. */
+const flushSources = new Set<(final: boolean) => void>();
+/** A source is handing over its records: a flush it causes must not ask the sources again. */
+let drainingFlushSources = false;
+
+/**
+ * Register a source of records held outside this logger (the native addon's queue, see
+ * `native-log.ts`). Every {@link flush} first asks each source to log what it holds, so those
+ * records are written with the rest. `final` is true on the process's last flush
+ * ({@link flushForExit}): nothing drains after it, so the source must stop holding records. A
+ * source that throws is reported on stderr. Returns a disposer.
+ */
+export function registerFlushSource(source: (final: boolean) => void): () => void {
+	flushSources.add(source);
+	return () => {
+		flushSources.delete(source);
+	};
+}
+
+function drainFlushSources(final: boolean): void {
+	if (drainingFlushSources) return;
+	drainingFlushSources = true;
+	try {
+		for (const source of flushSources) {
+			try {
+				source(final);
+			} catch (error) {
+				// Its records are in no file; stderr is the one place left that a person reads.
+				try {
+					fs.writeSync(2, `omp: a log source could not hand over its records: ${String(error)}${os.EOL}`);
+				} catch {
+					// Nothing is left to report to.
+				}
+			}
+		}
+	} finally {
+		drainingFlushSources = false;
+	}
 }
 
 /**
@@ -569,8 +606,8 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 	if (!exitFlushInstalled) {
 		exitFlushInstalled = true;
 		// Natural exit and process.exit(); signal and fatal exits that bypass the
-		// `exit` event flush through postmortem's exitProcess().
-		process.on("exit", flushOnExit);
+		// `exit` event call flushForExit() through postmortem's exitProcess().
+		process.on("exit", flushForExit);
 	}
 	// The sink opens (and creates) its file on the first batch written.
 	return new RotatingFileSink({
@@ -609,12 +646,30 @@ function resolveFileLevelRank(): number {
 }
 
 /**
- * Write buffered file records to disk now. The file transport batches records
- * (one write per second or per 64 KiB) and writes `warn`/`error` records
+ * Write buffered file records to disk now, after the records the sources of
+ * {@link registerFlushSource} hold. The file transport batches records (one
+ * write per second or per 64 KiB) and writes `warn`/`error` records
  * immediately; process exit flushes on its own. Call this before handing the
  * log file to something that reads it in-process. Never throws.
  */
 export function flush(): void {
+	drainFlushSources(false);
+	flushTransports();
+}
+
+/**
+ * The process's last flush: every later record is written at once, each source of
+ * {@link registerFlushSource} hands over its records and stops holding any, and the buffered
+ * records are written. Runs on the `exit` event, and from postmortem's exitProcess(), whose exit
+ * skips that event. Never throws.
+ */
+export function flushForExit(): void {
+	exiting = true;
+	drainFlushSources(true);
+	flushTransports();
+}
+
+function flushTransports(): void {
 	try {
 		if (logForwarder) logForwarder.flush();
 		else activeTransports?.file?.flush();
