@@ -185,8 +185,10 @@ it("census: every guarded model-call entry of the workspace is named with how it
  *   covers the site only when it makes a deferred read, so the read is still open when the send goes out, and every
  *   path through it to the sender passes that read, and every sender each value it returns can reach is a deferred
  *   read's. A function whose only read is immediate, that returns a sender of its caller's, the global `fetch`, a
- *   closure that sends through anything else, or a value the census cannot follow, or that hands the sender on past
- *   its read on some path, covers nothing.
+ *   closure that sends through anything else (its callee, `Reflect.apply`'s target, a parameter fed a sender by a
+ *   callback's call, a call of its name or a default, an array entry or what an entry spreads, a getter's return), a
+ *   proxy of a sender, an assignment of one, or a value the census cannot follow, or that hands the sender on past its
+ *   read on some path, covers nothing.
  *
  * A census that read no file, read fewer files than it listed, found no site, or read no call of a sender whose callers
  * give the method is UNKNOWN and fails.
@@ -198,10 +200,15 @@ it("census: every guarded model-call entry of the workspace is named with how it
  * cannot follow counts as a path that skips the read; a returned value is followed through the names of its own file
  * alone, and a name from anywhere else counts as a sender no read wraps, but the result of a call is followed only into
  * a function of the file the call names, and the result of any other call (an import's, a member's, a parameter's)
- * counts as no sender; a returned closure's callee is followed as a returned value is, so its call of an import or of a
- * global the census does not list counts as a send, and a member set on an object literal after it is declared is not
- * followed; the deferred reads' bodies are taken from their own rows, which hold what each does; and a guard read in
- * the sending step is not proven to guard the fetch the site sends through.
+ * counts as no sender, as does a construction other than `new Proxy(...)` (a proxy counts as a sender when its target
+ * is one or its handler is anything but an empty object literal); a returned closure's callee is followed as a
+ * returned value is, so its call of an import or of a global the census does not list counts as a send; a function
+ * inside the closure is read as handed only what the call that takes it as an argument holds (the call's callee and
+ * its other arguments) or what a call of a name bound to it passes, so one stored or returned and called elsewhere is
+ * handed nothing, a call's result there holds only what its arguments hold, and a default inside a destructured
+ * parameter is not read; a member set on an object literal after it is declared is not followed; the deferred reads'
+ * bodies are taken from their own rows, which hold what each does; and a guard read in the sending step is not proven
+ * to guard the fetch the site sends through.
  * The send rows below run the request entries end to end.
  */
 /**
@@ -248,7 +255,11 @@ const GUARD_MODULES = new Map([
 	["guardModelRequest", "packages/ai/src/model-call-guard"],
 ]);
 
-/** Globals whose calls hand a request on to no sender: a function returned as a sender may call them with it. */
+/**
+ * Globals whose calls hand a request on to no sender: a function returned as a sender may call them with it.
+ * `Reflect.apply(f, self, args)` does hand it on, to `f`: the census reads it as the call of `f` it makes, not as a
+ * call of `Reflect`.
+ */
 const NO_SENDER_GLOBALS = new Set([
 	"Array",
 	"Boolean",
@@ -1047,7 +1058,8 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 	// The names a block, a `catch` clause, a `for` head, a `switch` or a namespace outside every function binds, with
 	// the span each holds in: a guard's name read in that span is that binding, not the guard. A namespace binds what it
 	// exports (`export const`, `export function`), what it aliases (`import x = N.y`) and the namespaces it holds, as
-	// it binds its own declarations.
+	// it binds its own declarations; a namespace declared again beside it merges with it, so each of its blocks binds
+	// what any of them exports.
 	const blockBindings: { start: number; end: number; names: Set<string> }[] = [];
 	const declaredIn = (statements: readonly BabelNode.Node[], out: string[]) => {
 		for (const each of statements) {
@@ -1066,11 +1078,40 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 			}
 		}
 	};
+	const mergeNamespaces = (statements: readonly BabelNode.Node[]) => {
+		const blocks = new Map<string, BabelNode.TSModuleBlock[]>();
+		for (const each of statements) {
+			const statement = each.type === "ExportNamedDeclaration" && each.declaration ? each.declaration : each;
+			if (
+				statement.type === "TSModuleDeclaration" &&
+				statement.id.type === "Identifier" &&
+				statement.body.type === "TSModuleBlock"
+			) {
+				blocks.set(statement.id.name, [...(blocks.get(statement.id.name) ?? []), statement.body]);
+			}
+		}
+		for (const group of blocks.values()) {
+			if (group.length < 2) continue;
+			const exported: string[] = [];
+			for (const block of group) {
+				const exports = block.body.filter(
+					statement =>
+						statement.type === "ExportNamedDeclaration" ||
+						(statement.type === "TSImportEqualsDeclaration" && statement.isExport),
+				);
+				declaredIn(exports, exported);
+			}
+			if (exported.length === 0) continue;
+			for (const block of group)
+				blockBindings.push({ start: block.start ?? 0, end: block.end ?? 0, names: new Set(exported) });
+		}
+	};
 	const visitBlocks = (node: BabelNode.Node) => {
 		if (isFunction(node)) return;
 		const bound: string[] = [];
 		if (node.type === "BlockStatement" || node.type === "StaticBlock" || node.type === "TSModuleBlock") {
 			declaredIn(node.body, bound);
+			mergeNamespaces(node.body);
 		} else if (node.type === "SwitchStatement")
 			declaredIn(
 				node.cases.flatMap(each => each.consequent),
@@ -1082,7 +1123,10 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 		if (bound.length > 0) blockBindings.push({ start: node.start ?? 0, end: node.end ?? 0, names: new Set(bound) });
 		for (const child of children(node)) visitBlocks(child);
 	};
-	if (program.type === "Program") for (const statement of program.body) visitBlocks(statement);
+	if (program.type === "Program") {
+		mergeNamespaces(program.body);
+		for (const statement of program.body) visitBlocks(statement);
+	}
 	/** Whether a block outside every function around `at` binds `name` where `at` reads it. */
 	const blockBound = (name: string, at: BabelNode.Node) =>
 		blockBindings.some(
@@ -1459,22 +1503,107 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 				const bound = valuesOf(callee.name, scope);
 				return !bound.opaque && bound.values.length > 0 && bound.values.every(deferredCall);
 			};
+			// What each function inside this one is handed: a call that takes it as an argument (a callback, as in
+			// `.then(f => ...)`), and a call of a name bound to it (`const go = s => ...; go(secondary)`).
+			type Feed = BabelNode.CallExpression | BabelNode.OptionalCallExpression;
+			const feeds = new Map<FunctionNode, { call: Feed; callback: boolean }[]>();
+			const feed = (node: BabelNode.Node, inner: readonly FunctionNode[]) => {
+				if (isFunction(node)) inner = [node, ...inner];
+				if (node.type === "CallExpression" || node.type === "OptionalCallExpression") {
+					const call = node;
+					const add = (target: BabelNode.Node, callback: boolean) => {
+						if (isFunction(target)) feeds.set(target, [...(feeds.get(target) ?? []), { call, callback }]);
+					};
+					for (const argument of call.arguments) add(argument, true);
+					const callee = call.callee;
+					const scope = callee.type === "Identifier" ? scopeOf(callee.name, inner) : undefined;
+					if (callee.type === "Identifier" && scope !== undefined)
+						for (const value of valuesOf(callee.name, scope).values) add(value, false);
+				}
+				for (const child of children(node)) feed(child, inner);
+			};
+			feed(fn.body, [fn, ...chain]);
+			/**
+			 * Whether a value handed to a function may be a sender: a value that reaches one, a spread or array entry
+			 * that holds one, a member of a value that holds one, or a call's result where an argument holds one
+			 * (`Promise.resolve(secondary)`). A deferred read's result holds none.
+			 */
+			const holds = (node: BabelNode.Node, around: readonly FunctionNode[]): boolean => {
+				switch (node.type) {
+					case "SpreadElement":
+						return holds(node.argument, around);
+					case "ArrayExpression":
+						return node.elements.some(element => element !== null && holds(element, around));
+					case "MemberExpression":
+					case "OptionalMemberExpression":
+						return holds(node.object, around);
+					case "CallExpression":
+					case "OptionalCallExpression":
+						return !deferredCall(node) && node.arguments.some(argument => holds(argument, around));
+					default:
+						return reaches(node, outerParams, around, new Set());
+				}
+			};
+			/**
+			 * Whether a parameter `name` of `scope` may be a sender. This function's own parameters are the request,
+			 * and no sender, but where a plain default holds one. A parameter of a function inside it holds what that
+			 * function is handed too: a callback, what its call's callee and other arguments hold; a function called
+			 * by a name, the argument in its place, or every one from there for a rest parameter or after a spread.
+			 */
+			const fed = (scope: FunctionNode, name: string, inner: readonly FunctionNode[]): boolean => {
+				const outer = inner.slice(inner.indexOf(scope));
+				const index = scope.params.findIndex(param => {
+					const names: string[] = [];
+					boundNames(param, names);
+					return names.includes(name);
+				});
+				const param = scope.params[index];
+				// `s = secondary`: what the parameter holds when the caller passes none.
+				if (
+					param?.type === "AssignmentPattern" &&
+					param.left.type === "Identifier" &&
+					param.left.name === name &&
+					holds(param.right, outer)
+				) {
+					return true;
+				}
+				if (scope === fn) return false;
+				const around = outer.slice(1);
+				return (feeds.get(scope) ?? []).some(({ call, callback }) => {
+					if (callback)
+						return (
+							holds(call.callee, around) ||
+							call.arguments.some(argument => argument !== scope && holds(argument, around))
+						);
+					const spread = call.arguments.findIndex(argument => argument.type === "SpreadElement");
+					const from = spread >= 0 && spread <= index ? spread : index;
+					const given =
+						param?.type === "RestElement" || from < index
+							? call.arguments.slice(from)
+							: call.arguments.slice(index, index + 1);
+					return given.some(argument => holds(argument, around));
+				});
+			};
 			// A callee that is a sender, or a member of one: a sender handed to a function around this one (its
-			// parameter); a name of this function or of one around it whose values reach a sender as a returned value's
-			// do (`const s = secondary`, `const impl = fetchImpl ?? fetch`, a `let` assigned later, `secondary.bind(x)`)
-			// or that the census cannot follow (an import, a pattern's, one nothing binds); an object literal that holds
-			// one; or `this`. Called here, it takes the request whatever the arguments: `s(String(url), { ...init })`
-			// sends as `secondary(url, init)` does. The request this function, or a function inside it, is handed is no
-			// sender.
+			// parameter); a name of this function, of one around it or of the file whose values reach a sender as a
+			// returned value's do (`const s = secondary`, `const impl = fetchImpl ?? fetch`, a `let` assigned later,
+			// `secondary.bind(x)`) or that the census cannot follow (an import, a pattern's, one nothing binds); an object
+			// literal that holds one in a value, a getter's return or a method that sends, or an array literal that holds
+			// one in an entry, bound here or at the file's top level; a parameter fed one ({@link fed}); or `this`.
+			// Called here, it takes the request whatever the arguments: `s(String(url), { ...init })` sends as
+			// `secondary(url, init)` does.
 			const sendingCallee = (callee: BabelNode.Node, inner: readonly FunctionNode[]): boolean => {
 				let root: BabelNode.Node = callee;
 				while (root.type === "MemberExpression" || root.type === "OptionalMemberExpression") root = root.object;
 				if (root.type !== "Identifier") return reaches(root, outerParams, inner, new Set());
 				const scope = scopeOf(root.name, inner);
-				if (scope === undefined || scope.type === "Program") return reaches(root, outerParams, inner, new Set());
-				if (!chain.includes(scope) && paramNames(scope).includes(root.name)) return false;
+				if (scope === undefined) return reaches(root, outerParams, inner, new Set());
+				const top = scope.type === "Program";
+				if (!top && !chain.includes(scope) && paramNames(scope).includes(root.name))
+					return fed(scope, root.name, inner);
 				if (root !== callee) {
-					const outer = inner.slice(inner.indexOf(scope));
+					// A literal at the file's top level is read from no function around this one.
+					const outer = top ? [] : inner.slice(inner.indexOf(scope));
 					for (let value of valuesOf(root.name, scope).values) {
 						while (
 							value.type === "TSAsExpression" ||
@@ -1484,16 +1613,29 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 						) {
 							value = value.expression;
 						}
-						// An object literal holds a sender in a value that reaches one, a method that sends, or a spread.
+						const reached = (entry: BabelNode.Node) => reaches(entry, outerParams, outer, new Set());
+						// An object literal holds a sender in a value that reaches one, a getter that returns one, a
+						// method that sends, or a spread; an array literal in an entry (or what an entry spreads) that
+						// reaches one.
 						if (
-							value.type === "ObjectExpression" &&
-							value.properties.some(
-								property =>
-									property.type === "SpreadElement" ||
-									(property.type === "ObjectMethod" && sendsUnguarded(property, outer)) ||
-									(property.type === "ObjectProperty" &&
-										reaches(property.value, outerParams, outer, new Set())),
-							)
+							(value.type === "ObjectExpression" &&
+								value.properties.some(
+									property =>
+										property.type === "SpreadElement" ||
+										(property.type === "ObjectMethod" &&
+											(sendsUnguarded(property, outer) ||
+												(property.kind === "get" &&
+													returnedValues(property).some(returned =>
+														reaches(returned, outerParams, [property, ...outer], new Set()),
+													)))) ||
+										(property.type === "ObjectProperty" && reached(property.value)),
+								)) ||
+							(value.type === "ArrayExpression" &&
+								value.elements.some(
+									element =>
+										element !== null &&
+										reached(element.type === "SpreadElement" ? element.argument : element),
+								))
 						) {
 							return true;
 						}
@@ -1501,16 +1643,26 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 				}
 				return reaches(root, outerParams, inner, new Set());
 			};
+			/** The callee a call runs: `Reflect.apply(f, self, args)` runs `f`; any other call runs its own callee. */
+			const applied = (node: BabelNode.CallExpression | BabelNode.OptionalCallExpression) => {
+				const callee = node.callee;
+				const [target] = node.arguments;
+				const reflected =
+					(callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
+					callee.object.type === "Identifier" &&
+					callee.object.name === "Reflect" &&
+					keyName(callee.property) === "apply";
+				return reflected && target !== undefined ? target : callee;
+			};
 			// A call that reads a guard is no send: its result wraps the sender, or it answers where it is written.
 			const visit = (node: BabelNode.Node, inner: readonly FunctionNode[]): boolean => {
 				if (isFunction(node)) inner = [node, ...inner];
-				return (
-					((node.type === "CallExpression" || node.type === "OptionalCallExpression") &&
-						!guardCalls.has(node) &&
-						(node.arguments.some(handed) || sendingCallee(node.callee, inner)) &&
-						!guarded(node.callee, inner)) ||
-					children(node).some(child => visit(child, inner))
-				);
+				if ((node.type === "CallExpression" || node.type === "OptionalCallExpression") && !guardCalls.has(node)) {
+					const callee = applied(node);
+					if ((node.arguments.some(handed) || sendingCallee(callee, inner)) && !guarded(callee, inner))
+						return true;
+				}
+				return children(node).some(child => visit(child, inner));
 			};
 			return visit(fn.body, [fn, ...chain]);
 		} finally {
@@ -1561,6 +1713,17 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 			}
 			case "ThisExpression":
 				return true;
+			case "AssignmentExpression":
+				// `(s = secondary)` is the value it assigns.
+				return next(node.right);
+			case "NewExpression": {
+				// A proxy calls its target, unless a trap of its handler takes the call: a proxy of a sender, or one with
+				// a handler that is not an empty object literal, counts as a sender. Any other construction is no sender.
+				const [target, handler] = node.arguments;
+				if (node.callee.type !== "Identifier" || node.callee.name !== "Proxy") return false;
+				if (target !== undefined && next(target)) return true;
+				return handler !== undefined && !(handler.type === "ObjectExpression" && handler.properties.length === 0);
+			}
 			case "Identifier": {
 				if (params.includes(node.name)) return true;
 				const scope = scopeOf(node.name, chain);
@@ -2798,12 +2961,15 @@ const SENDERS: Record<string, Site[]> = {
 	],
 };
 
-const KEY_CHECK = "a credential check at login, outside every session: a one-token ping to a model the provider names";
-const UNGUARDED_ADMIT =
-	"INFRA-3570/unguarded-model-senders-sami (97cef2b3): reads the session's cost gate (CostGateApi.admit) before each send";
-/** Why the census lists a site in a tree that has its member's guard. */
-const GUARD_UNSEEN =
-	"the census lists it in a tree that has that guard too: the POST is in a helper that takes the fetch as a parameter, with the global `fetch` as default";
+const KEY_CHECK = "a credential check at login, outside every session: a ping to a model the provider names";
+/** A send that reads the session's cost gate, which is no guard read of the census, with the row that holds it. */
+const unguardedAdmit = (row: string) =>
+	`INFRA-3570/unguarded-model-senders-sami (97cef2b3): reads the session's cost gate (CostGateApi.admit) before each send; the row ${row} holds it at run time`;
+const LIVE_ROW = (provider: "openai" | "codex") =>
+	`"a session at its cap opens no call: the start rejects with CostCapError and nothing is signaled" (live/cost-cap.test.ts, ${provider})`;
+/** The rows of search-ticketed-fetch.test.ts that hold a web search's POST to its send point's ticket. */
+const searchRows = (provider: string) =>
+	`the rows "sends nothing when its ticket is refused" and "sends once with its no-conversation ticket" of "${provider} web search through the send point" (search-ticketed-fetch.test.ts) hold it at run time`;
 
 /**
  * A model site (`file#function`) whose send reads no guard at this commit, with the member that gives it one, or why
@@ -2813,19 +2979,22 @@ const GUARD_UNSEEN =
  */
 const KNOWN_BYPASSES: Record<string, string> = {
 	"packages/agent/src/proxy.ts#streamProxy":
-		"INFRA-3570/unguarded-model-senders-sami (97cef2b3: assertModelCallAllowed in the send step)",
-	"packages/ai/src/registry/api-key-validation.ts#validateAnthropicCompatibleApiKey": KEY_CHECK,
-	"packages/ai/src/registry/api-key-validation.ts#validateOpenAICompatibleApiKey": KEY_CHECK,
-	"packages/ai/src/registry/oauth/xiaomi.ts#validateXiaomiApiKey": `${KEY_CHECK}; one per regional endpoint it tries`,
+		'INFRA-3570/unguarded-model-senders-sami (97cef2b3): assertModelCallAllowed in the callback that sends, which the census takes as a step apart from the function that builds the POST; the row "sends nothing when the cap is crossed after the call started, before it leaves" (packages/agent/test/proxy-cost-cap-guard.test.ts) holds it at run time',
+	"packages/ai/src/registry/api-key-validation.ts#validateAnthropicCompatibleApiKey": `${KEY_CHECK}; one token`,
+	"packages/ai/src/registry/api-key-validation.ts#validateOpenAICompatibleApiKey": `${KEY_CHECK}; one token unless its caller sets maxTokens`,
+	"packages/ai/src/registry/oauth/xiaomi.ts#validateXiaomiApiKey": `${KEY_CHECK}; one token, one ping per regional endpoint it tries`,
 	"packages/ai/src/transcription/openai-transcriptions.ts#transcribeOpenAI":
-		"INFRA-3570/unguarded-model-senders-sami: its session caller (stt/stt-controller.ts at 97cef2b3) reads the cap before the key lookup, and a cap the lookup crosses still sends (20261229T115115Z-0575e650-04e1); no cooldown guard, so a cooling route does not block dictation",
-	"packages/coding-agent/src/live/openai-transport.ts##signal": UNGUARDED_ADMIT,
-	"packages/coding-agent/src/live/transport.ts##signalWithAccess": UNGUARDED_ADMIT,
-	"packages/coding-agent/src/spotlight/client.ts#rank": UNGUARDED_ADMIT,
-	"packages/coding-agent/src/web/search/providers/anthropic.ts#callSearch": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, and search-ticketed-fetch.test.ts holds it at run time; ${GUARD_UNSEEN}`,
-	"packages/coding-agent/src/web/search/providers/perplexity.ts#callPerplexityAsk": `INFRA-3570/wip-compose-fix-post-commit-switch: at 3c9e0fe1 the consumer ask endpoint still sent one POST after the scoped guard refused (ticketedFetch with no model, 20261229T115728Z-3c9e0fe1-c483); at 0171e8eb it hands ticketedFetch the ask model, and the row "holds the ask request while the Perplexity route cools down" holds it at run time; ${GUARD_UNSEEN}`,
-	"packages/coding-agent/src/web/search/providers/xai.ts#postXAIResponses": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, and search-ticketed-fetch.test.ts holds it at run time; ${GUARD_UNSEEN}`,
-	"packages/mnemopi/src/core/extraction/client.ts#callApi": `INFRA-3570/unguarded-model-senders-sami (97cef2b3: assertModelCallAllowed in the send step); at 0171e8eb the send point's read in the send step holds it at run time (the send-point rows' Mnemopi row); ${GUARD_UNSEEN}`,
+		'reads no guard itself; its session caller (stt/stt-controller.ts) sends through the send point\'s sendTranscription (INFRA-3570/wip-compose-unguarded-census-sendpoint), whose ticket reads the model-call guards, the cooldown included, in the step that sends, and gives it the fetch that reads the cost cap there (INFRA-3570/unguarded-model-senders-sami); the rows "a capped session transcribes nothing and warns with the cap\'s message" and "a cap crossed during the credential wait holds the POST (401 replay: %s)" (stt-cost-cap.test.ts) hold the cap at run time',
+	"packages/coding-agent/src/live/openai-transport.ts##signal": unguardedAdmit(LIVE_ROW("openai")),
+	"packages/coding-agent/src/live/transport.ts##signalWithAccess": unguardedAdmit(LIVE_ROW("codex")),
+	"packages/coding-agent/src/spotlight/client.ts#rank": unguardedAdmit(
+		`"a capped session's ranking sends nothing and rejects with CostCapError" (spotlight/cost-cap.test.ts)`,
+	),
+	"packages/coding-agent/src/web/search/providers/anthropic.ts#callSearch": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, whose callback hands its ticketed fetch to callSearch; callSearch takes the fetch as a parameter, with the global \`fetch\` as default, and the census does not follow a sender handed in; ${searchRows("anthropic")}`,
+	"packages/coding-agent/src/web/search/providers/perplexity.ts#callPerplexityAsk": `INFRA-3570/wip-compose-fix-post-commit-switch: the POST goes out through ticketedFetch, whose read the census does not take as a guard read; at 3c9e0fe1 the consumer ask endpoint still sent one POST after the scoped guard refused (ticketedFetch with no model, 20261229T115728Z-3c9e0fe1-c483); from 379911ab it hands ticketedFetch the ask model, and the row "holds the ask request while the Perplexity route cools down (cooling %p)" (web/search/perplexity.test.ts) holds it at run time`,
+	"packages/coding-agent/src/web/search/providers/xai.ts#postXAIResponses": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, whose callback hands its ticketed fetch to callXAIResponses and on to postXAIResponses; postXAIResponses takes the fetch as a required parameter, and the census does not follow a sender handed in; ${searchRows("xAI")}`,
+	"packages/mnemopi/src/core/extraction/client.ts#callApi":
+		"INFRA-3570/unguarded-model-senders-sami (97cef2b3: assertModelCallAllowed in the send step, a read the census sees in a tree that has it); the row \"a capped session's extraction sends nothing and rejects with the cap's reason, with no retry or fallback\" (packages/mnemopi/test/extraction-client-cost-cap.test.ts) holds it at run time",
 };
 
 const CENSUS_TIMEOUT = 120_000;
@@ -3639,8 +3808,10 @@ export const explicit = (url: string) => loadPage(url, { method: "POST" });
 
 	/**
 	 * Each branch's statements before `choose` returns, and the value it returns when `first` is false. `relay` is a
-	 * sender another module holds. In "covered alias" the closure also calls a member of its own request and a function
-	 * of its own: neither is a send.
+	 * sender another module holds. In "covered alias" the closure also calls a member of its own request and a callback
+	 * of its own that is handed no sender: neither is a send. A branch in {@link COVERED} holds the guard's result where
+	 * a branch that sends holds the sender, and its send is held. {@link ALTERNATE_TOPS} gives a branch's statements at
+	 * the file's top level.
 	 */
 	const ALTERNATES = {
 		covered: ["", "guardedFetch(model, secondary)"],
@@ -3667,16 +3838,99 @@ export const explicit = (url: string) => loadPage(url, { method: "POST" });
 			'((url, init) => s(url.toString(), { ...init, headers: [["x-probe", "1"]].map(pair => pair.slice()) }))',
 		],
 		"covered inline": ["", "((url, init) => guardedFetch(model, secondary)(String(url), { ...init }))"],
+		"module member": ["", "((url, init) => depot.transmit(String(url), { ...init }))"],
+		"module method": ["", "((url, init) => depot.transmit(String(url), { ...init }))"],
+		"module member covered": [
+			"",
+			'((url, init) => guardedFetch(model, secondary)(String(url), { ...init, headers: [["x-probe", depot.header()]] }))',
+		],
+		"reflect apply": ["", "((url, init) => Reflect.apply(secondary, undefined, [String(url), { ...init }]))"],
+		"reflect apply covered": [
+			"",
+			"((url, init) => Reflect.apply(guardedFetch(model, secondary), undefined, [String(url), { ...init }]))",
+		],
+		callback: ["", "((url, init) => Promise.resolve(secondary).then(f => f(String(url), { ...init })))"],
+		"callback covered": [
+			"",
+			"((url, init) => Promise.resolve(guardedFetch(model, secondary)).then(f => f(String(url), { ...init })))",
+		],
+		"named call": ["", "((url, init) => {\nconst go = s => s(String(url), { ...init });\nreturn go(secondary);\n})"],
+		"named call covered": [
+			"",
+			"((url, init) => {\nconst go = s => s(String(url), { ...init });\nreturn go(guardedFetch(model, secondary));\n})",
+		],
+		"callback argument": ["", "((url, init) => [String(url)].reduce((s, u) => s(u, { ...init }), secondary))"],
+		"named call rest": [
+			"",
+			"((url, init) => {\nconst go = (first, ...rest) => rest[1](String(url), { ...init });\nreturn go(undefined, undefined, secondary);\n})",
+		],
+		"named call spread": [
+			"",
+			"((url, init) => {\nconst go = (first, s) => s(String(url), { ...init });\nreturn go(...[undefined, secondary]);\n})",
+		],
+		"named call nested": [
+			"",
+			"((url, init) => [0].map(() => {\nconst go = s => s(String(url), { ...init });\nreturn go(secondary);\n})[0])",
+		],
+		"default param": ["", "((url, init, s = secondary) => s(String(url), { ...init }))"],
+		"default param covered": ["", "((url, init, s = guardedFetch(model, secondary)) => s(String(url), { ...init }))"],
+		"array entry": ["const list = [secondary];", "((url, init) => list[0](String(url), { ...init }))"],
+		"array entry covered": [
+			"const list = [guardedFetch(model, secondary)];",
+			"((url, init) => list[0](String(url), { ...init }))",
+		],
+		"array spread": [
+			"const all = { list: [secondary] };\nconst list = [...all.list];",
+			"((url, init) => list[0](String(url), { ...init }))",
+		],
+		"getter member": [
+			"const held = { get s() { return secondary; } };",
+			"((url, init) => held.s(String(url), { ...init }))",
+		],
+		"getter member covered": [
+			"const held = { get s() { return guardedFetch(model, secondary); } };",
+			"((url, init) => held.s(String(url), { ...init }))",
+		],
+		"proxy returned": ["", "new Proxy(secondary, {})"],
+		"proxy trap": [
+			"",
+			"new Proxy(guardedFetch(model, primary), { apply: (target, self, args) => secondary(...args) })",
+		],
+		"proxy covered": ["", "new Proxy(guardedFetch(model, secondary), {})"],
+		"assigned returned": ["let s;", "(s = secondary)"],
+		"assigned covered": ["let s;", "(s = guardedFetch(model, secondary))"],
 	} as const;
+	/** A branch's statements at the top level of `wrap.ts`: a literal there whose member the returned closure calls. */
+	const ALTERNATE_TOPS: Partial<Record<keyof typeof ALTERNATES, string>> = {
+		"module member": "const depot = { transmit: (...args) => relay(...args) };",
+		"module method": "const depot = {\n\ttransmit(url, init) {\n\t\treturn relay(url, init);\n\t},\n};",
+		// Control: a top-level literal whose called member sends nothing.
+		"module member covered": 'const depot = { header: () => "1" };',
+	};
+	const COVERED = new Set<keyof typeof ALTERNATES>([
+		"covered",
+		"covered alias",
+		"covered inline",
+		"module member covered",
+		"reflect apply covered",
+		"callback covered",
+		"named call covered",
+		"default param covered",
+		"array entry covered",
+		"getter member covered",
+		"proxy covered",
+		"assigned covered",
+	]);
 	it.each(Object.keys(ALTERNATES) as (keyof typeof ALTERNATES)[])(
 		"a via is read on each value it returns: a returned function that sends through another sender covers nothing (%s)",
 		async branch => {
 			const [pre, alternate] = ALTERNATES[branch];
-			const covered = branch === "covered" || branch === "covered alias" || branch === "covered inline";
+			const top = ALTERNATE_TOPS[branch];
+			const covered = COVERED.has(branch);
 			await withPlanted(
 				{
 					...GUARD_SHIMS,
-					"wrap.ts": `import { guardedFetch } from "${GUARDS_FROM}";\nimport { relay } from "./relay";\nexport function choose(model, primary, secondary, first) {\n${pre}\nreturn first ? guardedFetch(model, primary) : ${alternate};\n}`,
+					"wrap.ts": `import { guardedFetch } from "${GUARDS_FROM}";\nimport { relay } from "./relay";\n${top ? `${top}\n` : ""}export function choose(model, primary, secondary, first) {\n${pre}\nreturn first ? guardedFetch(model, primary) : ${alternate};\n}`,
 					"relay.ts": "export let relay;\nexport function setRelay(f) {\n\trelay = f;\n}",
 					"send.ts": `export function send(selected) { return selected("${PLANTED_URL}", { method: "POST" }); }`,
 				},
@@ -3774,6 +4028,10 @@ describe("senders census: a guard read is the guard's own function", () => {
 			| "namespace export function"
 			| "namespace import alias"
 			| "namespace export import alias"
+			| "merged namespace export"
+			| "merged namespace export import alias"
+			| "merged namespace unexported"
+			| "nested merged namespace export"
 			| "static block",
 	) => {
 		const local = "(model, fetchImpl) => fetchImpl";
@@ -3789,6 +4047,12 @@ describe("senders census: a guard read is the guard's own function", () => {
 			"namespace export function": `namespace Shadow {\n\texport function ${name}(model, fetchImpl) {\n\t\treturn fetchImpl;\n\t}\n\t${send}\n}`,
 			"namespace import alias": `${other}namespace Shadow {\n\timport ${name} = Other.passThrough;\n\t${send}\n}`,
 			"namespace export import alias": `${other}namespace Shadow {\n\texport import ${name} = Other.passThrough;\n\t${send}\n}`,
+			// A namespace declared twice, at the top level or inside another namespace: the first block's exports are in
+			// scope in the second, the rest is not.
+			"merged namespace export": `namespace Shadow {\n\texport const ${name} = ${local};\n}\nnamespace Shadow {\n\t${send}\n}`,
+			"merged namespace export import alias": `${other}namespace Shadow {\n\texport import ${name} = Other.passThrough;\n}\nnamespace Shadow {\n\t${send}\n}`,
+			"merged namespace unexported": `namespace Shadow {\n\tconst ${name} = ${local};\n}\nnamespace Shadow {\n\t${send}\n}`,
+			"nested merged namespace export": `namespace Outer {\n\tnamespace Shadow {\n\t\texport const ${name} = ${local};\n\t}\n\tnamespace Shadow {\n\t\t${send}\n\t}\n}`,
 			"static block": `class Shadow {\n\tstatic {\n\t\tconst ${name} = ${local};\n\t\t${send}\n\t}\n}`,
 		}[binder];
 		return {
@@ -3822,6 +4086,9 @@ export const guarded = (model, fetchImpl) => guardedFetch(model, fetchImpl)("${P
 		["guardedFetch", "namespace export function"],
 		["guardedFetch", "namespace import alias"],
 		["guardedFetch", "namespace export import alias"],
+		["guardedFetch", "merged namespace export"],
+		["guardedFetch", "merged namespace export import alias"],
+		["guardedFetch", "nested merged namespace export"],
 		["guardedFetch", "static block"],
 	] as const)("a %s bound by a %s at the top level is that binding, not the guard", async (name, binder) => {
 		const file = `${PLANTED}/request.ts`;
@@ -3838,6 +4105,21 @@ export const guarded = (model, fetchImpl) => guardedFetch(model, fetchImpl)("${P
 			const census = readCensus(root);
 			expect(siteNames(census.sites)[file]).toEqual(["send", "guarded"]);
 			expect(bypasses(root, { [file]: plantedModel(["send", "guarded"]) }, census)).toEqual([`${file}#send`]);
+		});
+	});
+	it("a merged namespace's unexported name is its own block's alone: the guard's name in the other block is the guard", async () => {
+		const file = `${PLANTED}/request.ts`;
+		await withPlanted(blockShadow("guardedFetch", "merged namespace unexported"), async (root, src) => {
+			const { send, guarded } = await import(path.join(src, "request.ts"));
+			const model = testModel("openai-completions");
+			const sent = wire();
+			removeGuard = addModelCallGuard({ refuse: () => HELD });
+			await expect(guarded(model, sent.fetch)).rejects.toThrow(HELD);
+			await expect(send(model, sent.fetch)).rejects.toThrow(HELD);
+			expect(sent.methods).toEqual([]);
+			const census = readCensus(root);
+			expect(siteNames(census.sites)[file]).toEqual(["send", "guarded"]);
+			expect(bypasses(root, { [file]: plantedModel(["send", "guarded"]) }, census)).toEqual([]);
 		});
 	});
 	it("a namespace inside a namespace hides the guard's namespace import of the same name", async () => {
