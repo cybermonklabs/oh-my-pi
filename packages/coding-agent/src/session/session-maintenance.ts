@@ -1,5 +1,6 @@
 /** Context maintenance for an active coding-agent session. */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduler } from "node:timers/promises";
 import {
 	type Agent,
@@ -70,7 +71,7 @@ import type {
 	ProviderSessionState,
 	ToolChoice,
 } from "@oh-my-pi/pi-ai";
-import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
+import { inOneDecision, resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -727,6 +728,16 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
 }
 
+/**
+ * The route walk of one compaction entry call: the session's routes, taken at the call's first read and taken again
+ * when the active model changes; `open` turns false when the call returns.
+ */
+interface EntryRouteWalk {
+	open: boolean;
+	model?: Model;
+	readers?: readonly Model[];
+}
+
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
@@ -869,6 +880,41 @@ export class SessionMaintenance {
 		);
 	}
 
+	/** The route walk of the compaction entry call running in this async context ({@link #inOneRouteWalk}). */
+	readonly #entryRouteWalk = new AsyncLocalStorage<EntryRouteWalk>();
+
+	/**
+	 * Run one compaction entry call with one walk of the session's routes. The call reads its policy and its window
+	 * many times, and each read would walk the whole fallback chain again; inside the call they share the walk. The
+	 * walk ends when the call returns, so the next call, and work this call started that runs later, walk afresh.
+	 */
+	async #inOneRouteWalk<T>(call: () => Promise<T>): Promise<T> {
+		const walk: EntryRouteWalk = { open: true };
+		try {
+			return await this.#entryRouteWalk.run(walk, call);
+		} finally {
+			walk.open = false;
+		}
+	}
+
+	/**
+	 * Every model a run of the session may be served by: the entry call's walk, or a fresh walk outside one. A walk
+	 * checks every chain entry's credentials as one decision ({@link inOneDecision}), so it reads each AWS shared file
+	 * once. The walk feeds only the compaction policy and window; retry routing takes its own walks outside any
+	 * decision, and each of them reads the files afresh.
+	 */
+	#routeReaders(): readonly Model[] {
+		const walk = this.#entryRouteWalk.getStore();
+		const model = this.#model;
+		if (walk?.open && walk.readers && walk.model === model) return walk.readers;
+		const readers = inOneDecision(() => this.#host.routeReaders?.() ?? []);
+		if (walk?.open) {
+			walk.readers = readers;
+			walk.model = model;
+		}
+		return readers;
+	}
+
 	/**
 	 * Compaction policy for the active model. A route that cannot read a native result rules out remote compaction.
 	 * A system prompt replacement also rules it out: soft compaction re-expands the opaque boundary and summarizes
@@ -892,7 +938,7 @@ export class SessionMaintenance {
 		if (
 			!model ||
 			!methods.includes("remote") ||
-			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
+			this.#routeReaders().every(reader => canReplayRemoteCompactionFrom(model, reader))
 		) {
 			return settings;
 		}
@@ -910,7 +956,7 @@ export class SessionMaintenance {
 		const window = this.#model?.contextWindow ?? 0;
 		if (window <= 0) return window;
 		let smallest = window;
-		for (const reader of this.#host.routeReaders?.() ?? []) {
+		for (const reader of this.#routeReaders()) {
 			const readerWindow = reader.contextWindow ?? 0;
 			if (readerWindow > 0 && readerWindow < smallest) smallest = readerWindow;
 		}
@@ -3220,7 +3266,11 @@ export class SessionMaintenance {
 		return !previousArchive || previousArchive.frames.length === 0 || previousArchive.text !== undefined;
 	}
 
-	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
+	runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
+		return this.#inOneRouteWalk(() => this.#runPrePromptCompactionIfNeeded(messages));
+	}
+
+	async #runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
 		const contextWindow = this.#compactionWindow;
@@ -3319,7 +3369,15 @@ export class SessionMaintenance {
 	 * synchronously persisted if async message hooks have not reached the normal
 	 * append path yet.
 	 */
-	async maintainContextMidRun(
+	maintainContextMidRun(
+		activeMessages: AgentMessage[],
+		signal: AbortSignal | undefined,
+		context: AgentTurnEndContext | undefined,
+	): Promise<void> {
+		return this.#inOneRouteWalk(() => this.#maintainContextMidRun(activeMessages, signal, context));
+	}
+
+	async #maintainContextMidRun(
 		activeMessages: AgentMessage[],
 		signal: AbortSignal | undefined,
 		context: AgentTurnEndContext | undefined,
@@ -3491,10 +3549,18 @@ export class SessionMaintenance {
 	 *   `session_stop` and other agent continuations when `continuationScheduled`
 	 *   is true.
 	 */
-	async checkCompaction(
+	checkCompaction(
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck = true,
 		autoContinue = true,
+	): Promise<CompactionCheckResult> {
+		return this.#inOneRouteWalk(() => this.#checkCompaction(assistantMessage, skipAbortedCheck, autoContinue));
+	}
+
+	async #checkCompaction(
+		assistantMessage: AssistantMessage,
+		skipAbortedCheck: boolean,
+		autoContinue: boolean,
 	): Promise<CompactionCheckResult> {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;

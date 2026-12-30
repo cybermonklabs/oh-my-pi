@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { $env, $flag } from "@oh-my-pi/pi-utils";
 import { awsSharedFilePaths, hasConfiguredAwsProfile } from "../utils/aws-profile";
+import { readOncePerDecision } from "./decision";
 import { AUTHENTICATED_SENTINEL } from "./types";
 
 export interface AwsBedrockProviderOptions extends Readonly<Record<string, unknown>> {
@@ -45,10 +46,15 @@ function isEc2Host(): boolean {
 
 let awsProfileProbe: { key: string; value: boolean } | undefined;
 
-/** Change stamp of one shared INI file; a missing file has its own stamp. */
+/**
+ * Change stamp of one shared INI file; a missing file has its own stamp. Stat'ed once per decision
+ * ({@link readOncePerDecision}).
+ */
 function awsFileStamp(filePath: string): string {
-	const stat = fs.statSync(filePath, { throwIfNoEntry: false });
-	return stat ? `${stat.mtimeMs}:${stat.size}` : "-";
+	return readOncePerDecision(awsFileStamp, filePath, () => {
+		const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+		return stat ? `${stat.mtimeMs}:${stat.size}` : "-";
+	});
 }
 
 /**
