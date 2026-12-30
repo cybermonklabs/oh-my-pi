@@ -9,7 +9,8 @@ const REPO_ROOT = path.join(import.meta.dir, "..");
 describe("the source smoke's omp", () => {
 	it("starts without the shell's names omp reads, in a home of its own", async () => {
 		await using runtime = await TempDir.create("@omp-smoke-env-test-");
-		// Made up, as a developer's shell names an auth broker, a profile and omp's directories.
+		// Made up, as a developer's shell names an auth broker, a profile, omp's directories, and Bun
+		// options that load a file of theirs into every Bun process.
 		const env = smokeEnv(
 			{
 				PATH: "/usr/bin:/bin",
@@ -22,6 +23,8 @@ describe("the source smoke's omp", () => {
 				OMP_CONFIG_ROOT: "/home/developer/.omp-root",
 				PI_NATIVES_DIR: "/home/developer/natives",
 				PI_TEST_RUNTIME: "1",
+				BUN_OPTIONS: "--env-file=/home/developer/.env",
+				BUN_INSPECT_PRELOAD: "/home/developer/preload.ts",
 			},
 			runtime,
 		);
@@ -45,6 +48,7 @@ describe("the source smoke's omp", () => {
 			Path: "C:\\bin",
 			oMp_Auth_Broker_Url: "http://127.0.0.1:9/not-a-broker",
 			pi_test_runtime: "1",
+			bun_options: "--env-file=C:\\Users\\developer\\.env",
 			Omp_Test_Shard: "1",
 		};
 		const kept = (platform: NodeJS.Platform) =>
@@ -53,7 +57,7 @@ describe("the source smoke's omp", () => {
 			// A test runner's own control is kept, as in upper case.
 			win32: ["Path", "Omp_Test_Shard"],
 			// The control: elsewhere a name in another case is another name, which omp does not read.
-			linux: ["Path", "oMp_Auth_Broker_Url", "pi_test_runtime", "Omp_Test_Shard"],
+			linux: ["Path", "oMp_Auth_Broker_Url", "pi_test_runtime", "bun_options", "Omp_Test_Shard"],
 		});
 	});
 });
@@ -72,12 +76,16 @@ describe("the install smoke's omp", () => {
 			fs.mkdirSync(bin);
 			const log = work.join("calls.log");
 			const omp = work.join("omp");
-			// The installed omp: its directory, home, data directory, the broker and the marker it sees.
+			// The installed omp: its directory, home, data directory, the broker, the marker and the Bun
+			// options it sees.
 			fs.writeFileSync(
 				omp,
-				`#!/bin/sh\nprintf 'omp|%s|%s|%s|%s|%s|%s\\n' "$*" "$PWD" "$HOME" "$XDG_DATA_HOME" "\${OMP_AUTH_BROKER_URL-unset}" "\${PI_TEST_RUNTIME-unset}" >> "$SMOKE_CALLS"\n`,
+				`#!/bin/sh\nprintf 'omp|%s|%s|%s|%s|%s|%s|%s\\n' "$*" "$PWD" "$HOME" "$XDG_DATA_HOME" "\${OMP_AUTH_BROKER_URL-unset}" "\${PI_TEST_RUNTIME-unset}" "\${BUN_OPTIONS-unset}" >> "$SMOKE_CALLS"\n`,
 				{ mode: 0o755 },
 			);
+			// A file of the developer's that their Bun options name: a Bun-run omp would load it.
+			const developerEnv = work.join("developer.env");
+			fs.writeFileSync(developerEnv, "OMP_AUTH_BROKER_URL=http://127.0.0.1:9/from-a-named-file\n");
 			// `bun`: this Bun for the smoke's own script, which lists the names to drop; a record otherwise.
 			fs.writeFileSync(
 				path.join(bin, "bun"),
@@ -97,6 +105,7 @@ describe("the install smoke's omp", () => {
 					XDG_DATA_HOME: work.join("developer", "xdg"),
 					OMP_AUTH_BROKER_URL: "http://127.0.0.1:9/not-a-broker",
 					PI_TEST_RUNTIME: "1",
+					BUN_OPTIONS: `--env-file=${developerEnv}`,
 				},
 				stdout: "pipe",
 				stderr: "pipe",
@@ -116,6 +125,7 @@ describe("the install smoke's omp", () => {
 					runtime,
 					runtime,
 					path.join(runtime, "xdg"),
+					"unset",
 					"unset",
 					"unset",
 				]),

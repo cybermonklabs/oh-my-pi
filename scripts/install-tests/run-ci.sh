@@ -32,7 +32,8 @@ smoke_cli() (
    runtime_dir="$(mktemp -d "$WORK_DIR/compiled-runtime.XXXXXX")"
    cd "$runtime_dir"
    # The names the source smoke starts omp without (scripts/ci-test-cli.ts): the machine's (a
-   # developer's auth broker and its token, profile and omp's directories) and the test marker.
+   # developer's auth broker and its token, profile and omp's directories), the test marker, and
+   # Bun's options that would load a file of the developer's into a Bun-run omp (BUN_OPTIONS).
    # Before the exports below: the XDG names are among them.
    local dropped name
    dropped="$(bun --no-env-file "$ROOT_DIR/scripts/ci-test-cli.ts" --dropped-names)"

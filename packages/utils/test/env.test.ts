@@ -530,13 +530,13 @@ describe("a project's .env in a test's child", () => {
 	}
 
 	// `projectDir` is given to the directory resolver (`setProjectDir`) before env.ts loads, as omp's
-	// `--cwd` does, in the spelling it has.
+	// `--cwd` does, in the spelling it has. `home` is the probe's home: a new one by default.
 	async function readProjectValue(
 		cwd: string,
 		env: Record<string, string | undefined>,
 		projectDir?: string,
+		home: string = dirOutsideCheckout("pi-utils-project-env-home-"),
 	): Promise<string | null> {
-		const home = dirOutsideCheckout("pi-utils-project-env-home-");
 		const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
 		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
 		const script = [
@@ -600,6 +600,135 @@ describe("a project's .env in a test's child", () => {
 			markedOwnProject: "own-project",
 		});
 	}, 30_000);
+
+	// The developer's own files are no project's: a marked child whose directory is the home, a
+	// config root (the home's, or one `OMP_CONFIG_ROOT` names) or a directory below it would read the
+	// home's, the config root's, the agent directory's or a profile's `.env` as its project's.
+	it.skipIf(process.platform === "win32")(
+		"is not read in the developer's home or config directory by a marked process",
+		async () => {
+			const home = dirOutsideCheckout("pi-utils-developer-home-");
+			const dirs = {
+				home,
+				configRoot: path.join(home, ".omp"),
+				agentDir: path.join(home, ".omp", "agent"),
+				profileDir: path.join(home, ".omp", "profiles", "work"),
+				namedRoot: path.join(home, "named-root"),
+				namedRootProfileDir: path.join(home, "named-root", "profiles", "work"),
+				projectInHome: path.join(home, "project"),
+			};
+			for (const [name, dir] of Object.entries(dirs)) {
+				fs.mkdirSync(dir, { recursive: true });
+				fs.writeFileSync(path.join(dir, ".env"), `PROJECT_DOTENV_PROBE=${name}\n`);
+			}
+			const marked = { PI_TEST_RUNTIME: "1" };
+			const markedNamedRoot = { PI_TEST_RUNTIME: "1", OMP_CONFIG_ROOT: dirs.namedRoot };
+			expect({
+				markedHome: await readProjectValue(dirs.home, marked, undefined, home),
+				markedConfigRoot: await readProjectValue(dirs.configRoot, marked, undefined, home),
+				markedAgentDir: await readProjectValue(dirs.agentDir, marked, undefined, home),
+				markedProfileDir: await readProjectValue(dirs.profileDir, marked, undefined, home),
+				markedNamedRoot: await readProjectValue(dirs.namedRoot, markedNamedRoot, undefined, home),
+				markedNamedRootProfileDir: await readProjectValue(dirs.namedRootProfileDir, markedNamedRoot, undefined, home),
+				// The controls: a project of its own in the home is read, and an unmarked process reads
+				// the home's `.env` in the home and a directory below the named root as its project's.
+				markedProjectInHome: await readProjectValue(dirs.projectInHome, marked, undefined, home),
+				productionHome: await readProjectValue(dirs.home, {}, undefined, home),
+				productionNamedRootProfileDir: await readProjectValue(
+					dirs.namedRootProfileDir,
+					{ OMP_CONFIG_ROOT: dirs.namedRoot },
+					undefined,
+					home,
+				),
+			}).toEqual({
+				markedHome: null,
+				markedConfigRoot: null,
+				markedAgentDir: null,
+				markedProfileDir: null,
+				markedNamedRoot: null,
+				markedNamedRootProfileDir: null,
+				markedProjectInHome: "projectInHome",
+				productionHome: "home",
+				productionNamedRootProfileDir: "namedRootProfileDir",
+			});
+		},
+		30_000,
+	);
+});
+
+// A Worker made with an `env` of its own has no test marker: in a process marked as a test's it is
+// still a thread of that test, and reads none of the developer's `.env` files, as the process does.
+describe("a Worker of a process marked as a test's", () => {
+	it.skipIf(process.platform === "win32")(
+		"reads no developer `.env` when its env drops the marker",
+		async () => {
+			const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-utils-worker-home-"));
+			tempDirs.push(home);
+			for (const [dir, name] of [
+				[home, "HOME"],
+				[path.join(home, ".omp"), "CONFIG"],
+				[path.join(home, ".omp", "agent"), "AGENT"],
+			] as const) {
+				fs.mkdirSync(dir, { recursive: true });
+				fs.writeFileSync(path.join(dir, ".env"), `WORKER_DOTENV_${name}=${name.toLowerCase()}\n`);
+			}
+			// The test's directory: inside the checkout, in a directory git ignores (`*.tmp`).
+			const insideCheckout = path.join(import.meta.dir, `worker-env-${crypto.randomUUID()}.tmp`);
+			fs.mkdirSync(insideCheckout);
+			tempDirs.push(insideCheckout);
+			fs.writeFileSync(path.join(insideCheckout, ".env"), "WORKER_DOTENV_PROJECT=project\n");
+			const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
+			const workerFile = path.join(home, "worker.ts");
+			fs.writeFileSync(
+				workerFile,
+				[
+					`await import(${JSON.stringify(envModulePath)});`,
+					"const { WORKER_DOTENV_HOME: home, WORKER_DOTENV_CONFIG: config, WORKER_DOTENV_AGENT: agent, WORKER_DOTENV_PROJECT: project } = Bun.env;",
+					"postMessage({ home: home ?? null, config: config ?? null, agent: agent ?? null, project: project ?? null });",
+				].join("\n"),
+			);
+			// The process loads env.ts, then makes a Worker whose env holds the home and no marker.
+			const script = [
+				`await import(${JSON.stringify(envModulePath)});`,
+				`const worker = new Worker(${JSON.stringify(workerFile)}, { env: { HOME: ${JSON.stringify(home)}, USERPROFILE: ${JSON.stringify(home)} } });`,
+				"const values = await new Promise(resolve => { worker.onmessage = event => resolve(event.data); });",
+				"worker.terminate();",
+				"process.stdout.write(JSON.stringify(values));",
+			].join("\n");
+			const readWorkerValues = async (env: Record<string, string | undefined>): Promise<unknown> => {
+				const proc = Bun.spawn([process.execPath, "--no-install", "--no-env-file", "--eval", script], {
+					cwd: insideCheckout,
+					env: {
+						...process.env,
+						HOME: home,
+						USERPROFILE: home,
+						...DIR_RESOLUTION_ENV_RESET,
+						PI_CODING_AGENT_DIR: undefined,
+						PI_TEST_RUNTIME: undefined,
+						...env,
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				expect(exitCode, stderr).toBe(0);
+				return JSON.parse(stdout);
+			};
+			expect({
+				marked: await readWorkerValues({ PI_TEST_RUNTIME: "1" }),
+				// The control: the Worker of a process that is no test's reads all four.
+				production: await readWorkerValues({}),
+			}).toEqual({
+				marked: { home: null, config: null, agent: null, project: null },
+				production: { home: "home", config: "config", agent: "agent", project: "project" },
+			});
+		},
+		30_000,
+	);
 });
 
 /**

@@ -165,6 +165,7 @@
 		"check-spoofed-versions": "bun scripts/check-spoofed-versions.ts"
 	},
 	"devDependencies": {
+		"@babel/parser": "catalog:",
 		"@types/bun": "catalog:",
 		"lint-staged": "catalog:",
 		"oxfmt": "catalog:",

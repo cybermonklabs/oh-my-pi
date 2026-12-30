@@ -66,3 +66,25 @@ export function isBunTestRunnerThread(): boolean {
 	const { getEnvironmentData } = require("node:worker_threads") as typeof WorkerThreads;
 	return getEnvironmentData(BUN_TEST_RUNNER_DATA_KEY) === true;
 }
+
+/**
+ * The worker environment data that env.ts sets to `true` in a test realm (see
+ * {@link isTestRealmThread}). Every Worker the thread makes after that reads it, a Worker made with
+ * an `env` of its own and a Worker of a Worker included; no child process does.
+ */
+export const TEST_REALM_DATA_KEY = "@oh-my-pi/test-realm";
+
+/**
+ * True in a thread that a thread of a test realm made: a Worker of a process marked as a test's
+ * keeps that realm when its `env` drops the marker (`env: {}`), as a child process does not.
+ */
+export function isTestRealmThread(): boolean {
+	const { getEnvironmentData } = require("node:worker_threads") as typeof WorkerThreads;
+	return getEnvironmentData(TEST_REALM_DATA_KEY) === true;
+}
+
+/** Makes every Worker this thread makes from now on a thread of a test realm ({@link isTestRealmThread}). */
+export function markTestRealmThreads(): void {
+	const { setEnvironmentData } = require("node:worker_threads") as typeof WorkerThreads;
+	setEnvironmentData(TEST_REALM_DATA_KEY, true);
+}

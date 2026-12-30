@@ -1,3 +1,4 @@
+import { type ParserPlugin, parse } from "@babel/parser";
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -51,79 +52,6 @@ function stringEnd(text: string, start: number): number {
 		else if (text[start] === "`" && text.startsWith("${", at)) at = bracketEnd(text, at + 2) - 1;
 	}
 	return text.length;
-}
-
-/**
- * The index of the slash that closes the regular expression literal whose slash is at `start`, or
- * `start` where none closes it on its line (a division).
- */
-function regexEnd(text: string, start: number): number {
-	let inClass = false;
-	for (let at = start + 1; at < text.length && text[at] !== "\n"; at++) {
-		const char = text[at]!;
-		if (char === "\\") at++;
-		else if (char === "[") inClass = true;
-		else if (char === "]") inClass = false;
-		else if (char === "/" && !inClass) return at;
-	}
-	return start;
-}
-
-/** Words after which a slash starts a regular expression literal, not a division. */
-const REGEX_AFTER_WORDS = new Set([
-	"return",
-	"typeof",
-	"case",
-	"do",
-	"else",
-	"in",
-	"of",
-	"void",
-	"yield",
-	"await",
-	"throw",
-	"delete",
-	"new",
-]);
-
-/**
- * `text` with each comment blanked, its line ends kept, so that every index and line number stays
- * where it was: a launch in a comment is no launch, and a comment among an array's words is no
- * word. Strings and regular expression literals are read past, not into.
- */
-function withoutComments(text: string): string {
-	let kept = "";
-	let from = 0;
-	// The last character of code before `at` that is not a space.
-	let previous = "";
-	for (let at = 0; at < text.length; at++) {
-		const char = text[at]!;
-		if (char === '"' || char === "'" || char === "`") {
-			at = stringEnd(text, at);
-			previous = char;
-		} else if (text.startsWith("//", at) || text.startsWith("/*", at)) {
-			const lineEnd = text.indexOf("\n", at);
-			const blockEnd = text.indexOf("*/", at + 2);
-			const close =
-				text[at + 1] === "/" ? (lineEnd < 0 ? text.length : lineEnd) : blockEnd < 0 ? text.length : blockEnd + 2;
-			kept += text.slice(from, at) + text.slice(at, close).replace(/[^\n]/g, " ");
-			from = close;
-			at = close - 1;
-		} else if (char === "/" && startsRegex(text, at, previous)) {
-			at = regexEnd(text, at);
-			previous = "/";
-		} else if (!/\s/.test(char)) {
-			previous = char;
-		}
-	}
-	return kept + text.slice(from);
-}
-
-/** Whether the slash at `at`, after the code character `previous`, starts a regular expression literal. */
-function startsRegex(text: string, at: number, previous: string): boolean {
-	if (previous === "" || "(,=:[!&|?{};+-*%<>~^".includes(previous)) return true;
-	const word = /(?:^|[^\w$.])([A-Za-z]+)\s*$/.exec(text.slice(Math.max(0, at - 16), at));
-	return word !== null && REGEX_AFTER_WORDS.has(word[1]!);
 }
 
 /** The index past the bracket that closes the one just before `start`, over strings and comments. */
@@ -1068,22 +996,70 @@ function runnerCommands(
 /**
  * The simple commands of a shell script, each as its words with the quotes taken off: split at
  * `&&`, `||`, `;`, `|`, `&`, parentheses and line ends outside quotes. A `#` that starts a word
- * outside quotes starts a comment; a `$(...)` stays inside its word.
+ * outside quotes starts a comment. A substitution (`$(...)`, backquotes, `<(...)`) stays inside its
+ * word, and the commands inside it are read as commands too. A redirection (`>f`, `> f`, `2>&1`,
+ * `&>f`, `<f`, `N<&M`, ...) is no word of its command, and neither is its target. A here-document's
+ * body, and a here-string, is data: read as commands where it feeds a shell that reads its
+ * commands there ({@link shellInput}), and for the substitutions an unquoted delimiter runs. The
+ * script a shell's `-c` names is read as commands.
  */
 function shellCommands(script: string): string[][] {
 	const commands: string[][] = [];
 	let words: string[] = [];
 	let word = "";
 	let inWord = false;
+	// Whether a quote or a backslash wrote part of the word: a delimiter so written expands nothing
+	// in its here-document, and digits so written name no descriptor.
+	let quoted = false;
+	// What the next word is after a redirection: its target, a here-document's delimiter (`<<`, or
+	// `<<-`, which takes the tabs off each line), or a here-string (`<<<`).
+	let target: "file" | "<<" | "<<-" | "<<<" | undefined;
+	// The here-documents the line opened, whose bodies follow it, each with the words of its command.
+	const documents: { delimiter: string; quoted: boolean; tabs: boolean; words: string[] }[] = [];
+	// The here-strings of the command.
+	let strings: string[] = [];
 	const endWord = () => {
-		if (inWord) words.push(word);
+		if (!inWord) return;
+		if (target === "<<" || target === "<<-")
+			documents.push({ delimiter: word, quoted, tabs: target === "<<-", words });
+		else if (target === "<<<") strings.push(word);
+		else if (target === undefined) words.push(word);
+		target = undefined;
 		word = "";
 		inWord = false;
+		quoted = false;
 	};
 	const endCommand = () => {
 		endWord();
-		if (words.length > 0) commands.push(words);
+		target = undefined;
+		if (words.length > 0) {
+			commands.push(words);
+			const input = shellInput(words);
+			if (typeof input === "object") commands.push(...shellCommands(input.script));
+			if (input === "stdin") for (const text of strings) commands.push(...shellCommands(text));
+		}
 		words = [];
+		strings = [];
+	};
+	// Reads the bodies of the here-documents the line that ends at `lineEnd` opened; returns the end
+	// of the last line read.
+	const readDocuments = (lineEnd: number): number => {
+		let end = lineEnd;
+		for (const document of documents.splice(0)) {
+			const body: string[] = [];
+			while (end < script.length) {
+				const next = script.indexOf("\n", end + 1);
+				const written = script.slice(end + 1, next < 0 ? script.length : next);
+				end = next < 0 ? script.length : next;
+				const line = document.tabs ? written.replace(/^\t+/, "") : written;
+				if (line === document.delimiter) break;
+				body.push(line);
+			}
+			const text = body.join("\n");
+			if (shellInput(document.words) === "stdin") commands.push(...shellCommands(text));
+			else if (!document.quoted) commands.push(...substitutionCommands(text));
+		}
+		return end;
 	};
 	for (let at = 0; at < script.length; at++) {
 		const char = script[at]!;
@@ -1091,12 +1067,14 @@ function shellCommands(script: string): string[][] {
 			if (script[at + 1] !== "\n") {
 				word += script[at + 1] ?? "";
 				inWord = true;
+				quoted = true;
 			}
 			at++;
 		} else if (char === "'") {
 			const close = script.indexOf("'", at + 1);
 			word += script.slice(at + 1, close < 0 ? script.length : close);
 			inWord = true;
+			quoted = true;
 			at = close < 0 ? script.length : close;
 		} else if (char === '"') {
 			let close = at + 1;
@@ -1110,31 +1088,90 @@ function shellCommands(script: string): string[][] {
 					word += script.slice(close, end);
 					close = end - 1;
 					continue;
+				} else if (script[close] === "`") {
+					const end = backquoteEnd(script, close);
+					commands.push(...shellCommands(backquoted(script.slice(close + 1, end))));
+					word += script.slice(close, end + 1);
+					close = end;
+					continue;
 				}
 				word += script[close];
 			}
 			inWord = true;
+			quoted = true;
 			at = close;
-		} else if (char === "$" && script[at + 1] === "(") {
-			// The word keeps the substitution; the commands inside it are read as commands too.
+		} else if ((char === "$" || char === "<" || char === ">") && script[at + 1] === "(") {
+			// The word keeps the substitution (`$(...)`, or a process's, `<(...)`); the commands inside
+			// it are read as commands too.
 			const close = bracketEnd(script, at + 2);
 			commands.push(...shellCommands(script.slice(at + 2, close - 1)));
 			word += script.slice(at, close);
 			inWord = true;
 			at = close - 1;
+		} else if (char === "`") {
+			const close = backquoteEnd(script, at);
+			commands.push(...shellCommands(backquoted(script.slice(at + 1, close))));
+			word += script.slice(at, close + 1);
+			inWord = true;
+			at = close;
 		} else if (char === "#" && !inWord) {
 			const lineEnd = script.indexOf("\n", at);
 			at = (lineEnd < 0 ? script.length : lineEnd) - 1;
 		} else if (char === " " || char === "\t") {
 			endWord();
+		} else if (char === ">" || char === "<" || (char === "&" && script[at + 1] === ">")) {
+			// A redirection. Digits just before it name its descriptor (`2>&1`), no word of the command.
+			if (inWord && !quoted && /^\d+$/.test(word)) {
+				word = "";
+				inWord = false;
+			} else {
+				endWord();
+			}
+			const operator = /^(?:<<<|<<-|<<|&>>|&>|>>|>&|>\||<&|<>|>|<)/.exec(script.slice(at, at + 3))![0];
+			target = operator === "<<<" || operator === "<<-" || operator === "<<" ? operator : "file";
+			at += operator.length - 1;
 		} else if ("\n;&|()".includes(char)) {
 			endCommand();
+			if (char === "\n") at = readDocuments(at);
 		} else {
 			word += char;
 			inWord = true;
 		}
 	}
 	endCommand();
+	return commands;
+}
+
+/** The index of the backquote that closes the command substitution whose backquote is at `start`. */
+function backquoteEnd(text: string, start: number): number {
+	for (let at = start + 1; at < text.length; at++) {
+		if (text[at] === "\\") at++;
+		else if (text[at] === "`") return at;
+	}
+	return text.length;
+}
+
+/** The commands of a backquoted substitution, from what is written between its backquotes: `\\`, `` \` `` and `\$` stand for the character. */
+function backquoted(text: string): string {
+	return text.replace(/\\([\\`$])/g, "$1");
+}
+
+/** The commands of each substitution (`$(...)`, backquotes) in `text`, data a shell expands (an unquoted here-document's body). */
+function substitutionCommands(text: string): string[][] {
+	const commands: string[][] = [];
+	for (let at = 0; at < text.length; at++) {
+		if (text[at] === "\\") {
+			at++;
+		} else if (text.startsWith("$(", at)) {
+			const close = bracketEnd(text, at + 2);
+			commands.push(...shellCommands(text.slice(at + 2, close - 1)));
+			at = close - 1;
+		} else if (text[at] === "`") {
+			const close = backquoteEnd(text, at);
+			commands.push(...shellCommands(backquoted(text.slice(at + 1, close))));
+			at = close;
+		}
+	}
 	return commands;
 }
 
@@ -1149,24 +1186,85 @@ const WRAPPERS = new Set(["env", "exec", "command", "timeout", "nice", "nohup", 
 /** The shell's words that start a command before its own words: `if bun test …`, `then bun test …`, `! bun test …`. */
 const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "!", "{"]);
 
-/** The Bun a shell command starts, from its word naming Bun on (past keywords, assignments and wrappers), or nothing. */
-function bunInvocation(words: string[]): string[] | undefined {
+/** The shells whose `-c` names the script they run, and that read their commands from their standard input otherwise, where no script's file is named. */
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+
+/**
+ * Where a simple command's own command is: the index of its first word past the shell's keywords,
+ * assignments, and wrappers with their options and operands, with the assignments before it; or
+ * nothing where no word is left.
+ */
+function commandStart(words: string[]): { at: number; assignments: string[] } | undefined {
 	let wrapped = false;
 	let start = 0;
+	const assignments: string[] = [];
 	while (start < words.length && SHELL_KEYWORDS.has(words[start]!)) start++;
 	for (let at = start; at < words.length; at++) {
 		const word = words[at]!;
-		if (isBun(word)) return words.slice(at);
-		if (/^[A-Za-z_]\w*=/.test(word)) continue;
+		if (isBun(word)) return { at, assignments };
+		if (/^[A-Za-z_]\w*=/.test(word)) {
+			assignments.push(word);
+			continue;
+		}
 		if (WRAPPERS.has(path.basename(word))) {
 			wrapped = true;
 			continue;
 		}
 		// A wrapper's options and operands (`timeout -k 10 900`, `env -i`), and expansions among them.
 		if (wrapped && (word.startsWith("-") || word.startsWith("$") || /^\d/.test(word))) continue;
-		return undefined;
+		return { at, assignments };
 	}
 	return undefined;
+}
+
+/**
+ * What the shell a simple command starts (past keywords, assignments and wrappers) runs: the
+ * script its `-c` names (`bash -c`, `sh -ec`, `bash -o pipefail -c`), its standard input (`-s`, or
+ * no script's file: `bash <<EOF`), or nothing of either (a script's file, or no shell). Options end
+ * at the first operand, `--` or `-`; `-o`, `-O`, `--rcfile` and `--init-file` take the next word.
+ */
+function shellInput(words: string[]): { script: string } | "stdin" | undefined {
+	const start = commandStart(words);
+	if (start === undefined || !SHELLS.has(path.basename(words[start.at]!))) return undefined;
+	let command = false;
+	let stdin = false;
+	let operand: string | undefined;
+	for (let at = start.at + 1; at < words.length; at++) {
+		const word = words[at]!;
+		if (word === "--" || word === "-") {
+			operand = words[at + 1];
+			break;
+		}
+		if (word.startsWith("--")) {
+			if (word === "--rcfile" || word === "--init-file") at++;
+			continue;
+		}
+		if (/^[-+][A-Za-z]+$/.test(word)) {
+			if (word.startsWith("-")) {
+				command ||= word.includes("c");
+				stdin ||= word.includes("s");
+			}
+			if (/[oO]/.test(word)) at++;
+			continue;
+		}
+		operand = word;
+		break;
+	}
+	if (command) return operand === undefined ? undefined : { script: operand };
+	return stdin || operand === undefined ? "stdin" : undefined;
+}
+
+/**
+ * The Bun a shell command starts, from its word naming Bun on (past keywords, assignments and
+ * wrappers), or nothing; with the options an assignment of `BUN_OPTIONS` names just after that word,
+ * where Bun reads them (Bun 1.4.5, measured: `BUN_OPTIONS=--env-file=.env bun test --no-env-file`
+ * loads the file, and `BUN_OPTIONS=--no-env-file bun test` loads no `.env`).
+ */
+function bunInvocation(words: string[]): string[] | undefined {
+	const start = commandStart(words);
+	if (start === undefined || !isBun(words[start.at]!)) return undefined;
+	const options = start.assignments.findLast(word => word.startsWith("BUN_OPTIONS="))?.slice("BUN_OPTIONS=".length);
+	return [words[start.at]!, ...(options ?? "").split(/\s+/).filter(word => word !== ""), ...words.slice(start.at + 1)];
 }
 
 /** The runners of test children: started as a script, they must keep Bun's `.env` loading off too. */
@@ -1303,110 +1401,289 @@ function scriptLaunchFaults(script: string): { faults: string[]; launches: numbe
 	return { faults, launches };
 }
 
-/**
- * An array literal whose first element may be Bun, wherever a source writes it: `spawn([bun, …])`,
- * `cmd: [bun, …]`, or `const argv = [bun, …]` that a call takes later. Its first element is read by
- * {@link isBunElement}.
- */
-const SOURCE_ARRAY = /\[(?=\s*(process\.execPath|"[^"\\\n]*"|'[^'\\\n]*')\s*,)/g;
+/** A node of the syntax tree `@babel/parser` makes, as far as the readers here look into one. */
+interface SyntaxNode {
+	type: string;
+	start: number;
+	end: number;
+	loc: { start: { line: number } };
+	[key: string]: unknown;
+}
 
-/** Whether `element` (as a source writes it) is Bun: `process.execPath`, or a string {@link isBun} accepts (`"bun"`, `"/usr/local/bin/bun"`). */
-function isBunElement(element: string): boolean {
-	return element === "process.execPath" || (/^["'].*["']$/.test(element) && isBun(element.slice(1, -1)));
+/** Whether `value` is a node of a syntax tree. */
+function isSyntaxNode(value: unknown): value is SyntaxNode {
+	return typeof value === "object" && value !== null && "type" in value && typeof value.type === "string";
+}
+
+/** The node under `key` of `node`, if it holds one there. */
+function child(node: SyntaxNode | undefined, key: string): SyntaxNode | undefined {
+	const value = node?.[key];
+	return isSyntaxNode(value) ? value : undefined;
+}
+
+/** The nodes of the list under `key` of `node`, a hole as `undefined`. */
+function children(node: SyntaxNode | undefined, key: string): (SyntaxNode | undefined)[] {
+	const value = node?.[key];
+	return Array.isArray(value) ? value.map(item => (isSyntaxNode(item) ? item : undefined)) : [];
+}
+
+/** The name of an identifier, or nothing for any other node. */
+function nameOf(node: SyntaxNode | undefined): string | undefined {
+	return node?.type === "Identifier" && typeof node.name === "string" ? node.name : undefined;
+}
+
+/** The TypeScript around a value that changes nothing of it: `x as T`, `x satisfies T`, `x!`, `<T>x`. */
+const TYPE_WRAPPERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion"]);
+
+/** `node` without the {@link TYPE_WRAPPERS} around it. */
+function bare(node: SyntaxNode | undefined): SyntaxNode | undefined {
+	let value = node;
+	while (value !== undefined && TYPE_WRAPPERS.has(value.type)) value = child(value, "expression");
+	return value;
+}
+
+/** The text of a template's part between its `${...}`: as written (`raw`), or as the string holds it (`cooked`). */
+function quasiText(quasi: SyntaxNode | undefined, form: "raw" | "cooked"): string | undefined {
+	const value = quasi?.value;
+	if (typeof value !== "object" || value === null || !("raw" in value) || !("cooked" in value)) return undefined;
+	const text = form === "raw" ? value.raw : value.cooked;
+	return typeof text === "string" ? text : undefined;
+}
+
+/** The value of a string literal, or of a template with no `${...}`; nothing for any other node. */
+function stringValue(node: SyntaxNode | undefined): string | undefined {
+	const value = bare(node);
+	if (value?.type === "StringLiteral" && typeof value.value === "string") return value.value;
+	if (value?.type === "TemplateLiteral" && children(value, "expressions").length === 0) {
+		return quasiText(children(value, "quasis")[0], "cooked");
+	}
+	return undefined;
 }
 
 /**
- * The Bun Shell template whose backtick is just before `start`, as the script it runs:
- * `${process.execPath}` as `bun`, and any other value as one word `<expr>`, which Bun would read as
- * an operand, so a flag it may hold is not counted.
+ * Whether `node` (an argv's element, a call's argument, or a template's `${...}`) is Bun:
+ * `process.execPath`, a string {@link isBun} accepts (`"bun"`, `"/usr/local/bin/bun"`), or one of
+ * `names`, the constants of the file that name one of those (`const bun = process.execPath`).
  */
-function shellTemplate(text: string, start: number): string {
-	let script = "";
-	for (let at = start; at < text.length && text[at] !== "`"; at++) {
-		if (text[at] === "\\") {
-			script += text.slice(at, at + 2);
-			at++;
-		} else if (text.startsWith("${", at)) {
-			const close = bracketEnd(text, at + 2);
-			script += isBunElement(text.slice(at + 2, close - 1).trim()) ? "bun" : "<expr>";
-			at = close - 1;
-		} else {
-			script += text[at];
+function isBunElement(node: SyntaxNode | undefined, names: ReadonlySet<string>): boolean {
+	const value = bare(node);
+	const name = nameOf(value);
+	if (name !== undefined) return names.has(name);
+	if (value?.type === "MemberExpression") {
+		const property = child(value, "property");
+		const key = value.computed ? stringValue(property) : nameOf(property);
+		return nameOf(child(value, "object")) === "process" && key === "execPath";
+	}
+	const text = stringValue(value);
+	return text !== undefined && isBun(text);
+}
+
+/**
+ * The script a template writes, as a shell reads it: each `${...}` as `bun` where it is Bun, and
+ * otherwise as one word `<expr>` (quoted, so that the shell reads no redirection in it), which Bun
+ * would read as an operand, so a flag it may hold is not counted. A Bun Shell reads the template
+ * as written (`raw`); a call hands a shell the string's value (`cooked`).
+ */
+function templateScript(node: SyntaxNode, names: ReadonlySet<string>, form: "raw" | "cooked"): string {
+	const expressions = children(node, "expressions");
+	return children(node, "quasis")
+		.map((quasi, index) => {
+			const expression =
+				index < expressions.length ? (isBunElement(expressions[index], names) ? "bun" : "'<expr>'") : "";
+			return (quasiText(quasi, form) ?? "") + expression;
+		})
+		.join("");
+}
+
+/** Whether a tagged template's tag is a Bun Shell: `$` or `Bun.$`, or a call on one that returns it (`$.cwd(dir)`, `$.nothrow()`). */
+function isShellTag(node: SyntaxNode | undefined): boolean {
+	const tag = bare(node);
+	if (tag?.type === "MemberExpression") {
+		return !tag.computed && nameOf(child(tag, "object")) === "Bun" && nameOf(child(tag, "property")) === "$";
+	}
+	if (tag?.type === "CallExpression") {
+		const callee = child(tag, "callee");
+		return callee?.type === "MemberExpression" && isShellTag(child(callee, "object"));
+	}
+	return nameOf(tag) === "$";
+}
+
+/** The name of the function a call calls: `f`, of `f(...)` and of `x.f(...)`. */
+function calleeName(call: SyntaxNode): string | undefined {
+	const callee = bare(child(call, "callee"));
+	if (callee?.type === "MemberExpression" || callee?.type === "OptionalMemberExpression") {
+		return callee.computed ? undefined : nameOf(child(callee, "property"));
+	}
+	return nameOf(callee);
+}
+
+/** Whether a call's options run its command in a shell: an object among its arguments whose `shell` is `true` or a shell's path. */
+function runsInShell(args: (SyntaxNode | undefined)[]): boolean {
+	for (const argument of args) {
+		const options = bare(argument);
+		if (options?.type !== "ObjectExpression") continue;
+		for (const property of children(options, "properties")) {
+			if (property?.type !== "ObjectProperty") continue;
+			const key = child(property, "key");
+			if ((property.computed ? stringValue(key) : (nameOf(key) ?? stringValue(key))) !== "shell") continue;
+			const value = bare(child(property, "value"));
+			if (value?.type === "BooleanLiteral" ? value.value === true : Boolean(stringValue(value))) return true;
 		}
 	}
-	return script;
+	return false;
 }
 
-/**
- * The words of the array literal whose `[` is just before `start`: a string as its value,
- * `process.execPath` as `bun`, and any other element (a variable, a spread) as `<expr>`, which Bun
- * would read as an operand, so a flag it may hold is not counted.
- */
-function arrayWords(text: string, start: number): string[] {
-	const end = bracketEnd(text, start) - 1;
-	const elements: string[] = [];
-	let from = start;
-	let depth = 0;
-	for (let at = start; at < end; at++) {
-		const char = text[at]!;
-		if (char === '"' || char === "'" || char === "`") at = stringEnd(text, at);
-		else if ("([{".includes(char)) depth++;
-		else if (")]}".includes(char)) depth--;
-		else if (char === "," && depth === 0) {
-			elements.push(text.slice(from, at).trim());
-			from = at + 1;
+/** The syntax `@babel/parser` reads a source in, by its extension: TypeScript (with JSX in a `.tsx`), or JavaScript with JSX. */
+function sourcePlugins(file: string): ParserPlugin[] {
+	const extension = path.extname(file);
+	if (extension === ".tsx") return ["typescript", "jsx"];
+	return [".ts", ".mts", ".cts"].includes(extension) ? ["typescript"] : ["jsx"];
+}
+
+/** Calls `visit` with each node of the tree `value` holds, a node before the nodes it holds. */
+function visitNodes(value: unknown, visit: (node: SyntaxNode) => void): void {
+	if (Array.isArray(value)) {
+		for (const item of value) visitNodes(item, visit);
+	} else if (isSyntaxNode(value)) {
+		visit(value);
+		for (const key in value) {
+			if (key !== "loc" && key !== "extra" && key !== "comments" && key !== "errors") visitNodes(value[key], visit);
 		}
 	}
-	elements.push(text.slice(from, end).trim());
-	return elements
-		.filter(element => element !== "")
-		.map(element => {
-			const literal = /^"([^"\\]*)"$|^'([^'\\]*)'$/.exec(element);
-			if (literal) return literal[1] ?? literal[2]!;
-			return element === "process.execPath" ? "bun" : "<expr>";
-		});
 }
 
+/** The nodes a launch may be written as: an array (an argv), a call, and a tagged template (a Bun Shell). */
+const LAUNCH_SITES = new Set([
+	"ArrayExpression",
+	"CallExpression",
+	"OptionalCallExpression",
+	"NewExpression",
+	"TaggedTemplateExpression",
+]);
+
 /**
- * Launches a source names on purpose without the flag, as `file: elements` (the array's, without
- * its brackets, so that this list holds no array the readers would count): the census's probe
- * measures what Bun's own loading puts in a test, with and without the flag (`flags` holds it or not).
+ * What a source holds wherever it names Bun in a form the readers take as Bun: `process.execPath`,
+ * or a word {@link isBun} accepts (`bun`, a path to it, `bun.exe`, `$bun`), in a string, in a script
+ * or in the constant that names it; `bun:` starts a module's name (`bun:test`), no word of a
+ * command. A source without it launches no Bun the readers could see, and is not parsed: most test
+ * sources name only `bun:test`, and parsing every one would take most of this test's time.
+ */
+const BUN_MENTION = /execPath|\bbun\b(?!:)/;
+
+/**
+ * Launches a source names on purpose without the flag, as `file: elements` (the argv's, as written,
+ * joined by `, `): the census's probe measures what Bun's own loading puts in a test, with and
+ * without the flag (`flags` holds it or not).
  */
 const SOURCE_LAUNCHES_WITHOUT_THE_FLAG = new Set([
 	'scripts/test-child-dir.test.ts: process.execPath, "test", ...flags, ...files',
 ]);
 
 /**
- * Each launch of a test, or of a runner of test children, written in `text` (the source of `file`)
- * that breaks the rule, and the count read: as an array that begins with Bun, or in a Bun Shell
- * template. A comment is no launch, and no word of one.
+ * Each launch of a test, or of a runner of test children, that `text` (the source of `file`) writes
+ * and that breaks the rule, and the count read, from the syntax tree `@babel/parser` makes of it
+ * (a source it cannot read even past its errors is a fault, not passed over). A launch is an argv:
+ * an array that begins with Bun ({@link isBunElement}), a wrapper or a shell
+ * (`["bash", "-c", script]`), or a call's first argument naming one of those and its second, an
+ * array (`execFileSync`, `spawn`, any call so written); or a script a shell runs: a Bun Shell
+ * template (`$`, `Bun.$`, `$.cwd(dir)`), the string or template `exec` and `execSync` take, or
+ * the command of a call whose options say `shell: true`. A string, a template no shell runs, a
+ * regular expression and a comment are data, and no launch.
  */
 function sourceLaunchFaults(file: string, text: string): { faults: string[]; launches: number } {
+	const relative = path.relative(REPO_ROOT, file);
+	if (!BUN_MENTION.test(text)) return { faults: [], launches: 0 };
+	let tree: unknown;
+	try {
+		tree = parse(text, {
+			sourceType: "module",
+			errorRecovery: true,
+			attachComment: false,
+			allowReturnOutsideFunction: true,
+			plugins: sourcePlugins(file),
+		});
+	} catch (error) {
+		return {
+			faults: [`${relative}: does not parse: ${error instanceof Error ? error.message : error}`],
+			launches: 0,
+		};
+	}
+	const declarators: SyntaxNode[] = [];
+	const sites: SyntaxNode[] = [];
+	visitNodes(tree, node => {
+		if (node.type === "VariableDeclarator") declarators.push(node);
+		else if (LAUNCH_SITES.has(node.type)) sites.push(node);
+	});
+	// The constants that name Bun, in the order the file declares them.
+	const names = new Set<string>();
+	for (const declarator of declarators) {
+		const name = nameOf(child(declarator, "id"));
+		if (name !== undefined && isBunElement(child(declarator, "init"), names)) names.add(name);
+	}
 	const found: { index: number; fault: string }[] = [];
 	let launches = 0;
-	const code = withoutComments(text);
-	const relative = path.relative(REPO_ROOT, file);
-	const lineOf = (index: number) => code.slice(0, index).split("\n").length;
-	for (const match of code.matchAll(SOURCE_ARRAY)) {
-		if (!isBunElement(match[1]!)) continue;
-		const start = match.index + match[0].length;
-		const words = arrayWords(code, start);
-		if (bunLaunch(words) === undefined) continue;
-		launches++;
-		const elements = code
-			.slice(start, bracketEnd(code, start) - 1)
-			.replace(/\s+/g, " ")
-			.trim();
-		const fault = launchFault(words);
-		if (fault !== undefined && !SOURCE_LAUNCHES_WITHOUT_THE_FLAG.has(`${relative}: ${elements}`)) {
-			found.push({ index: match.index, fault: `${relative}:${lineOf(match.index)}: ${fault}: [${elements}]` });
-		}
-	}
-	for (const match of code.matchAll(SHELL_CALL)) {
-		const read = scriptLaunchFaults(shellTemplate(code, match.index + match[0].length));
+	const where = (node: SyntaxNode) => `${relative}:${node.loc.start.line}`;
+	// The word a value writes into a command: a string as its value, Bun as `bun`, any other as `other`.
+	const wordOf = (node: SyntaxNode, other: string) => stringValue(node) ?? (isBunElement(node, names) ? "bun" : other);
+	// The command a call hands a shell: a string, or a template.
+	const commandOf = (node: SyntaxNode | undefined) => {
+		const value = bare(node);
+		return value?.type === "TemplateLiteral" ? templateScript(value, names, "cooked") : stringValue(value);
+	};
+	// Whether an argv whose first element is `node` may launch Bun: it is Bun, a wrapper or a shell.
+	const startsArgv = (node: SyntaxNode | undefined) => {
+		const value = stringValue(node);
+		const name = value === undefined ? "" : path.basename(value);
+		return isBunElement(node, names) || WRAPPERS.has(name) || SHELLS.has(name);
+	};
+	const readScript = (site: SyntaxNode, script: string) => {
+		const read = scriptLaunchFaults(script);
 		launches += read.launches;
-		for (const fault of read.faults) {
-			found.push({ index: match.index, fault: `${relative}:${lineOf(match.index)}: ${fault}` });
+		for (const fault of read.faults) found.push({ index: site.start, fault: `${where(site)}: ${fault}` });
+	};
+	// An argv: Bun's (past wrappers and assignments, as a shell command), or a shell's whose `-c` names a script.
+	const readArgv = (site: SyntaxNode, elements: SyntaxNode[]) => {
+		const words = elements.map(element => wordOf(element, "<expr>"));
+		const bun = bunInvocation(words);
+		if (bun === undefined || bunLaunch(bun) === undefined) {
+			const input = shellInput(words);
+			if (typeof input === "object") readScript(site, input.script);
+			return;
+		}
+		launches++;
+		const argv = elements.map(element => text.slice(element.start, element.end).replace(/\s+/g, " ")).join(", ");
+		const fault = launchFault(bun);
+		if (fault !== undefined && !SOURCE_LAUNCHES_WITHOUT_THE_FLAG.has(`${relative}: ${argv}`)) {
+			found.push({ index: site.start, fault: `${where(site)}: ${fault}: [${argv}]` });
+		}
+	};
+	for (const site of sites) {
+		if (site.type === "ArrayExpression") {
+			const elements = children(site, "elements").filter(element => element !== undefined);
+			if (startsArgv(elements[0])) readArgv(site, elements);
+			continue;
+		}
+		if (site.type === "TaggedTemplateExpression") {
+			const quasi = child(site, "quasi");
+			if (quasi !== undefined && isShellTag(child(site, "tag")))
+				readScript(site, templateScript(quasi, names, "raw"));
+			continue;
+		}
+		const [first, second] = children(site, "arguments");
+		const list = bare(second);
+		const listed =
+			list?.type === "ArrayExpression" ? children(list, "elements").filter(element => element !== undefined) : [];
+		const name = calleeName(site);
+		if (runsInShell(children(site, "arguments"))) {
+			// `node:child_process` joins the command and its arguments with spaces, and a shell runs the line.
+			const command = commandOf(first);
+			if (command !== undefined)
+				readScript(site, [command, ...listed.map(element => wordOf(element, "'<expr>'"))].join(" "));
+		} else if (name === "exec" || name === "execSync") {
+			const command = commandOf(first);
+			if (command !== undefined) readScript(site, command);
+		} else if (first !== undefined && list?.type === "ArrayExpression" && startsArgv(first)) {
+			readArgv(site, [first, ...listed]);
 		}
 	}
 	found.sort((a, b) => a.index - b.index);
@@ -1450,6 +1727,32 @@ function workflowScripts(): [string, string][] {
 		}
 	}
 	return scripts;
+}
+
+/**
+ * The stand-ins a made-up source of the controls below writes for the launches it holds, and
+ * `{{...}}` for a template's `${...}`, so that the census of this file does not find them here.
+ */
+const STAND_INS: Record<string, string> = {
+	SPAWN: "Bun.spawn",
+	EXEC: "process.execPath",
+	BUN: '"bun"',
+	OPTBUN: '"/opt/bun/bin/bun"',
+	SHELL: "Bun.$",
+	DOLLAR: "$",
+	EXEC_FILE: "execFileSync",
+	EXEC_SHELL: "execSync",
+	CHILD: "childProcess.spawn",
+};
+
+/** The count of launches {@link sourceLaunchFaults} reads in a test source made of `lines` (with {@link STAND_INS}), and the `file:line` of each that breaks the rule. */
+function madeUpSourceFaults(lines: string[]): { launches: number; faults: string[] } {
+	const text = lines
+		.join("\n")
+		.replace(/\{\{(.*?)\}\}/g, (_, expression: string) => `\${${expression}}`)
+		.replace(new RegExp(String.raw`\b(?:${Object.keys(STAND_INS).join("|")})\b`, "g"), name => STAND_INS[name]!);
+	const read = sourceLaunchFaults(path.join(REPO_ROOT, "packages", "example", "test", "a.test.ts"), text);
+	return { launches: read.launches, faults: read.faults.map(fault => fault.split(": ")[0]!) };
 }
 
 describe("the repository's launches of a test", () => {
@@ -1633,24 +1936,8 @@ describe("the repository's launches of a test", () => {
 			true,
 		]);
 		expect(["bunx", "/opt/bundle/bun-wrapper", "node", "$bunx"].map(isBun)).toEqual([false, false, false, false]);
-		// Launches a source writes. Written with stand-ins (SPAWN, EXEC, BUN, OPTBUN, SHELL, DOLLAR, and
-		// `{{...}}` for a template's `${...}`), so that the census of this file does not find them here.
-		const STAND_INS: Record<string, string> = {
-			SPAWN: "Bun.spawn",
-			EXEC: "process.execPath",
-			BUN: '"bun"',
-			OPTBUN: '"/opt/bun/bin/bun"',
-			SHELL: "Bun.$",
-			DOLLAR: "$",
-		};
-		const source = (lines: string[]) => {
-			const text = lines
-				.join("\n")
-				.replace(/\{\{(.*?)\}\}/g, (_, expression: string) => `\${${expression}}`)
-				.replace(/\b(?:SPAWN|EXEC|BUN|OPTBUN|SHELL|DOLLAR)\b/g, name => STAND_INS[name]!);
-			const read = sourceLaunchFaults(path.join(REPO_ROOT, "packages", "example", "test", "a.test.ts"), text);
-			return { launches: read.launches, faults: read.faults.map(fault => fault.split(": ")[0]) };
-		};
+		// Launches a source writes, with the stand-ins of {@link STAND_INS}.
+		const source = madeUpSourceFaults;
 		expect(
 			source([
 				'SPAWN([EXEC, "test", "--no-env-file", file], { cwd });',
@@ -1696,6 +1983,80 @@ describe("the repository's launches of a test", () => {
 				"packages/example/test/a.test.ts:22",
 				"packages/example/test/a.test.ts:24",
 			],
+		});
+	});
+
+	// A launch is found where a shell's `-c` runs it, where a here-document or a here-string feeds
+	// it to a shell that reads its commands there, in a substitution (`$(...)`, backquotes) an
+	// unquoted here-document runs, past redirections (before, between and after its words: a
+	// redirection's target is no word of Bun's), with the options `BUN_OPTIONS` gives Bun, in a call
+	// that names Bun apart from its argv, in the command a call runs through a shell (`exec`,
+	// `shell: true`), in an argv that starts a shell, and through a constant naming Bun. Text a
+	// program only holds is no launch: a string, a regular expression, a comment, a template no
+	// shell runs, or a here-document fed to a command other than a shell.
+	it("are read where a shell or a call runs them, and not from text a program only holds", () => {
+		// Each script, with the count of launches read in it and of those that break the rule.
+		const scripts: [string, number, number][] = [
+			["bash -c 'bun test ./probe.test.ts'", 1, 1],
+			['timeout 60 env CI=1 sh -ec "bun test x"', 1, 1],
+			[">out.log bun test ./probe.test.ts", 1, 1],
+			["bun 2>/dev/null test x", 1, 1],
+			["bun test x > --no-env-file", 1, 1],
+			["bash <<'EOF'\nbun test ./probe.test.ts\nEOF", 1, 1],
+			["bash -s <<<'bun test x'", 1, 1],
+			["cat <<EOF\n$(bun test x)\nEOF", 1, 1],
+			["cat <<-EOF\n\tbun test x\n\tEOF\nbun test y", 1, 1],
+			["out=`bun test x`", 1, 1],
+			["BUN_OPTIONS=--env-file=.env bun test --no-env-file x", 1, 1],
+			["bash -c 'bun test --no-env-file ./probe.test.ts'", 1, 0],
+			["bun test x 2>&1 --no-env-file", 1, 0],
+			["bun test x &>out.log --no-env-file", 1, 0],
+			["BUN_OPTIONS=--no-env-file bun test x", 1, 0],
+			// Text a program only holds.
+			["cat <<'END' >/dev/null\nbun test ./probe.test.ts\nEND\n", 0, 0],
+			["bash ./run.sh <<'EOF'\nbun test x\nEOF", 0, 0],
+			["bash ./run.sh -c 'bun test x'", 0, 0],
+			["echo '`bun test x`'", 0, 0],
+		];
+		expect(
+			scripts.map(([script]) => {
+				const { launches, faults } = scriptLaunchFaults(script);
+				return [script, launches, faults.length];
+			}),
+		).toEqual(scripts);
+		// A source that does not name Bun in a form the reader takes as Bun is not parsed: each such
+		// form names it in a way {@link BUN_MENTION} finds.
+		expect(
+			["process.execPath", process.execPath, "bun", "/usr/local/bin/bun", "bun.exe", "$bun", `\${bun}`].filter(
+				form => !BUN_MENTION.test(form),
+			),
+		).toEqual([]);
+		// Each test source (with the stand-ins of {@link STAND_INS}), with the same counts.
+		const sources: [string, number, number][] = [
+			['EXEC_FILE(EXEC, ["test", "./probe.test.ts"]);', 1, 1],
+			['EXEC_SHELL("bun test ./probe.test.ts");', 1, 1],
+			['CHILD("bun test", [file], { shell: true });', 1, 1],
+			['SPAWN(["bash", "-c", "bun test ./probe.test.ts"]);', 1, 1],
+			['const bun = EXEC; SPAWN([bun, "test", file]);', 1, 1],
+			["await DOLLAR.cwd(dir)`bun test {{file}}`;", 1, 1],
+			['EXEC_FILE(EXEC, ["test", "--no-env-file", file]);', 1, 0],
+			["EXEC_SHELL(`{{EXEC}} test --no-env-file {{file}}`);", 1, 0],
+			// Text a program only holds.
+			['const sample = \'[BUN, "test", "./probe.test.ts"]\';', 0, 0],
+			['const pattern = /[BUN, "test", "./probe.test.ts"]/;', 0, 0],
+			['const quoted = `SPAWN([EXEC, "test", file])`;', 0, 0],
+			['// EXEC_FILE(EXEC, ["test", file]);', 0, 0],
+		];
+		expect(
+			sources.map(([line]) => {
+				const { launches, faults } = madeUpSourceFaults([line]);
+				return [line, launches, faults.length];
+			}),
+		).toEqual(sources);
+		// A source that does not parse is named, not passed over.
+		expect(madeUpSourceFaults(['SPAWN([EXEC, "test", file]); }'])).toEqual({
+			launches: 0,
+			faults: ["packages/example/test/a.test.ts"],
 		});
 	});
 });

@@ -7,8 +7,16 @@ import {
 	NATIVES_DIR_HANDOFF_ENV_KEY,
 	startedWithNativesDirHandoff,
 } from "@oh-my-pi/pi-natives/natives-dir";
-import { getAgentDir, getConfigRootDir, getProjectDir, isAgentDirNamed, refreshDirsFromEnv } from "./dirs";
-import { isBunTestRunnerThread, isBunTestRuntime } from "./test-runtime";
+import {
+	getAgentDir,
+	getBaseConfigRoot,
+	getConfigDirName,
+	getConfigRootDir,
+	getProjectDir,
+	isAgentDirNamed,
+	refreshDirsFromEnv,
+} from "./dirs";
+import { isBunTestRunnerThread, isBunTestRuntime, isTestRealmThread, markTestRealmThreads } from "./test-runtime";
 
 export * from "./test-runtime";
 export * from "./worker-host";
@@ -379,23 +387,34 @@ function isSameOrInside(dir: string, root: string): boolean {
 	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+/** Whether `a` and `b` are one directory on disk. */
+function isSameDir(a: string, b: string): boolean {
+	return path.relative(canonicalPath(a), canonicalPath(b)) === "";
+}
+
 // Eagerly parse the user's $HOME/.env, the config root's .env, the agent dir's .env and the
-// current project's .env (from cwd). A test realm (a process marked as a test's, or any thread of
-// the process Bun's test runner runs, `isBunTestRunnerThread`) reads neither of the first two:
-// they are the developer's own (an auth broker and its token, provider keys, a telemetry
-// collector). It reads the agent dir's only where a name chose that directory when the directory
-// resolver started (`isAgentDirNamed`), as the test environment does for its own:
-// `PI_CODING_AGENT_DIR` in the default profile, or the config root `OMP_CONFIG_ROOT` names. A name
-// set after the resolver started, or one whose value only equals the directory in effect, chose
-// nothing: the default under the home is the developer's, whatever the realm's marker says (a
-// Worker started with `env: { PI_TEST_RUNTIME: "1" }` has nothing else). The process Bun's test
-// runner runs reads no project `.env` either, nor does any thread of it: its cwd is where
-// `bun test` started, which at the repository's root holds the developer's own `.env`. A marked
-// process reads no project `.env` inside the checkout it runs from, a symbolic link into it
+// current project's .env (from cwd). A test realm reads neither of the first two: they are the
+// developer's own (an auth broker and its token, provider keys, a telemetry collector). A test
+// realm is a process marked as a test's, a thread one of them made (`isTestRealmThread`: a Worker
+// made with `env: {}` drops the marker, not the realm), or any thread of the process Bun's test
+// runner runs (`isBunTestRunnerThread`). It reads the agent dir's only where a name chose that
+// directory when the directory resolver started (`isAgentDirNamed`), as the test environment does
+// for its own: `PI_CODING_AGENT_DIR` in the default profile, or the config root `OMP_CONFIG_ROOT`
+// names. A name set after the resolver started, or one whose value only equals the directory in
+// effect, chose nothing: the default under the home is the developer's, whatever the realm's
+// marker says (a Worker started with `env: { PI_TEST_RUNTIME: "1" }` has nothing else). The process
+// Bun's test runner runs reads no project `.env` either, nor does any thread of it: its cwd is
+// where `bun test` started, which at the repository's root holds the developer's own `.env`. A
+// marked realm reads no project `.env` inside the checkout it runs from, a symbolic link into it
 // included: a child that takes the test's directory, the root or a package, would read the
-// developer's. A child a test starts in a project of its own, outside the checkout, reads that
-// project's `.env` as a user's omp does, and so does an unmarked child anywhere.
-const inTestRealm = isBunTestRuntime() || isBunTestRunnerThread();
+// developer's. Nor does it read one of the developer's own files as its project's: in the home, or
+// in a config root (`~/.omp`, or the one `OMP_CONFIG_ROOT` names) or any directory below it, each
+// profile and agent directory included. A child a test starts in a project of its own, outside the
+// checkout and those directories, reads that project's `.env` as a user's omp does, and so does an
+// unmarked child anywhere.
+const markedRealm = isBunTestRuntime() || isTestRealmThread();
+const inTestRealm = markedRealm || isBunTestRunnerThread();
+if (inTestRealm) markTestRealmThreads();
 const readsHomeDotenv = !inTestRealm;
 const homeEnv = readsHomeDotenv ? parseEnvFile(path.join(os.homedir(), ".env")) : {};
 const piEnv = readsHomeDotenv ? parseEnvFile(path.join(getConfigRootDir(), ".env")) : {};
@@ -403,7 +422,13 @@ const readsAgentDotenv = !inTestRealm || isAgentDirNamed();
 const agentEnv = readsAgentDotenv ? parseEnvFile(path.join(getAgentDir(), ".env")) : {};
 const checkoutRoot = sourceCheckoutRoot();
 const projectInCheckout = checkoutRoot !== undefined && isSameOrInside(getProjectDir(), checkoutRoot);
-const readsProjectDotenv = !isBunTestRunnerThread() && !(isBunTestRuntime() && projectInCheckout);
+const projectIsDevelopersOwn =
+	isSameDir(getProjectDir(), os.homedir()) ||
+	[path.join(os.homedir(), getConfigDirName()), getBaseConfigRoot()].some(root =>
+		isSameOrInside(getProjectDir(), root),
+	);
+const readsProjectDotenv =
+	!isBunTestRunnerThread() && !(markedRealm && (projectInCheckout || projectIsDevelopersOwn));
 const projectEnv = readsProjectDotenv ? parseEnvFile(path.join(getProjectDir(), ".env")) : {};
 
 for (const key of Object.keys(Bun.env)) {

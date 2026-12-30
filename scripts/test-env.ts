@@ -113,12 +113,21 @@ export function isMachineEnvName(name: string, platform: NodeJS.Platform = proce
 }
 
 /**
+ * Bun's own settings that load a file or code into every Bun process started with them:
+ * `BUN_OPTIONS` adds command-line options (`--env-file=<file>`, `--preload`), and
+ * `BUN_INSPECT_PRELOAD` preloads a file.
+ */
+const BUN_LOADER_NAMES: ReadonlySet<string> = new Set(["BUN_OPTIONS", "BUN_INSPECT_PRELOAD"]);
+
+/**
  * Whether a child a test starts as production starts without `name`: the machine's names
- * ({@link isMachineEnvName}) and the test-runtime marker `PI_TEST_RUNTIME`, in any case on Windows.
+ * ({@link isMachineEnvName}), the test-runtime marker `PI_TEST_RUNTIME`, and Bun's settings that
+ * would load the developer's files or code into it (`BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`), in any
+ * case on Windows.
  */
 export function isProductionChildDroppedName(name: string, platform: NodeJS.Platform = process.platform): boolean {
 	const key = platform === "win32" ? name.toUpperCase() : name;
-	return key === "PI_TEST_RUNTIME" || isMachineEnvName(name, platform);
+	return key === "PI_TEST_RUNTIME" || BUN_LOADER_NAMES.has(key) || isMachineEnvName(name, platform);
 }
 
 /** The names {@link createTestEnv} sets. */

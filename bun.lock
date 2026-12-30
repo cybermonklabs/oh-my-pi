@@ -5,6 +5,7 @@
     "": {
       "name": "omp",
       "devDependencies": {
+        "@babel/parser": "catalog:",
         "@types/bun": "catalog:",
         "lint-staged": "catalog:",
         "oxfmt": "catalog:",
