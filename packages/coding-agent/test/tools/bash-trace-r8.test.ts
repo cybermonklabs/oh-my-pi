@@ -13,8 +13,10 @@
  * load, so the time each move took is printed in the row as information only.
  *
  * Round 10 (review): the budget binds per paint, however the host coalesces its paint requests, and a preparation
- * that fails asks the host to paint the damage notice over the preview. The seek row counts the events the move back
- * to the end reduces after each backward seek, as work done, not a prediction read where the replay already stands.
+ * that fails asks the host to paint. The seek row counts the events the move back to the end reduces after each
+ * backward seek, as work done, not a prediction read where the replay already stands. Round 11: the failed
+ * preparation leaves the replay on the render-thread copy, named, and a move that reaches the damage falls back to the
+ * preview, named.
  */
 import { afterAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -689,7 +691,7 @@ describe("round 10: the replay's budget binds per paint, and a failed preparatio
 	);
 
 	it(
-		"a failed preparation asks the host to repaint a waiting seek and shows the damage over the preview",
+		"a failed preparation asks the host to repaint a waiting seek, which goes on, named, and falls back to the preview at the damage",
 		async () => {
 			const command = loop(12_000, "x".repeat(850));
 			const run = await seal(command);
@@ -783,12 +785,16 @@ describe("round 10: the replay's budget binds per paint, and a failed preparatio
 					// Control: the native preparation itself rejected, naming the damaged file.
 					expect(nativeError).toContain("damaged-events.json");
 					const notified = requests > requestedBefore;
-					// Paint only once the card asked for it, as a quiet terminal does.
+					// Paint only once the card asked for it, as a quiet terminal does: the seek goes on over the
+					// render-thread copy, a budget per paint, until it reaches the damage.
+					let first: wire.ShellVizPresentation | undefined;
 					let shown: wire.ShellVizPresentation | undefined;
+					let paints = 0;
 					if (notified) {
-						for (let paints = 0; paints < 200; paints++) {
+						first = describeCard();
+						for (; paints < 400; paints++) {
 							shown = describeCard();
-							if (shown?.message?.includes("The trace artifact is damaged:")) break;
+							if (shown?.timeline.length === previewLength) break;
 							vi.advanceTimersByTime(1);
 						}
 					}
@@ -797,6 +803,8 @@ describe("round 10: the replay's budget binds per paint, and a failed preparatio
 							nativeError,
 							notified,
 							previewLength,
+							paints,
+							first: { length: first?.timeline.length, message: first?.message },
 							length: shown?.timeline.length,
 							cursor: shown?.timeline.cursor,
 							message: shown?.message,
@@ -804,9 +812,19 @@ describe("round 10: the replay's budget binds per paint, and a failed preparatio
 					);
 					expect({
 						notified,
+						whole: first?.timeline.length === run.events,
+						namedFirst: first?.message?.includes("The trace artifact is damaged:") ?? false,
+						waiting: first?.message?.includes("Preparing the replay") ?? true,
 						preview: shown?.timeline.length === previewLength,
 						namedDamage: shown?.message?.includes("The trace artifact is damaged:") ?? false,
-					}).toEqual({ notified: true, preview: true, namedDamage: true });
+					}).toEqual({
+						notified: true,
+						whole: true,
+						namedFirst: true,
+						waiting: false,
+						preview: true,
+						namedDamage: true,
+					});
 				} finally {
 					vi.useRealTimers();
 				}

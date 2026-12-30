@@ -94,17 +94,36 @@ export interface ShellHistory {
 	readonly notice: string | undefined;
 }
 
+/**
+ * Why the trace artifact cannot be replayed: its bytes do not read as a trace (`damaged`: the same bytes fail the same
+ * way on every read), or the system refused the read (`unreadable`: an OS error, such as no free file handles or no
+ * such file, which another open may not meet).
+ */
+export type ShellHistoryFault =
+	| { readonly kind: "damaged"; readonly damage: string }
+	| { readonly kind: "unreadable"; readonly error: string };
+
 /** What opening the trace artifact a stored preview names found. */
 export type ShellHistoryOpening =
 	/** It holds the run the preview shows. */
 	| { readonly kind: "opened"; readonly history: ShellHistory }
 	/** It holds another run (another script or last revision): the replay keeps the preview. */
 	| { readonly kind: "other-run" }
-	/** It or its index cannot be read; `damage` says why. */
-	| { readonly kind: "damaged"; readonly damage: string };
+	/** It or its index cannot be read, and why. */
+	| ShellHistoryFault;
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The native reader's error as a fault. Its message holds the OS error's own text when the system refused the read: a
+ * Rust `io::Error` from the OS prints as `<description> (os error <code>)`, and the reader writes no such text for
+ * bytes it cannot parse.
+ */
+export function shellHistoryFault(error: unknown): ShellHistoryFault {
+	const text = errorText(error);
+	return /\(os error -?[0-9]+\)/.test(text) ? { kind: "unreadable", error: text } : { kind: "damaged", damage: text };
 }
 
 /** `source` when its header is the run `stored` previews (same script, same last revision); closes it otherwise. */
@@ -132,7 +151,7 @@ function checkedShellHistory(source: ShellHistoryReplay, stored: ShellTrace, his
 
 /**
  * Open the sealed trace artifact at `historyPath` through its seek index at `indexPath`, on this thread: the native
- * reader checks every index record and reads no event. `damaged` when either file is unreadable or malformed (an index
+ * reader checks every index record and reads no event. A fault when either file is unreadable or malformed (an index
  * {@link rebuildShellHistory} can rebuild, or an artifact that is not a whole trace).
  */
 export function readShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistoryOpening {
@@ -141,7 +160,7 @@ export function readShellHistory(historyPath: string, indexPath: string, stored:
 		source = new ShellHistoryReplay(historyPath, indexPath);
 	} catch (error) {
 		logger.debug("Trace artifact cannot be opened through its index", { historyPath, error: errorText(error) });
-		return { kind: "damaged", damage: errorText(error) };
+		return shellHistoryFault(error);
 	}
 	return checkedShellHistory(source, stored, historyPath);
 }
@@ -149,7 +168,7 @@ export function readShellHistory(historyPath: string, indexPath: string, stored:
 /**
  * Open the trace artifact at `historyPath` off the JS thread: when its seek index is absent (`indexPath` null, as for
  * a result saved before seek indexes), empty or damaged, or the artifact is a pre-index trace, one streaming pass over
- * the artifact rebuilds the index. Never rejects: `damaged` names why the artifact cannot be replayed.
+ * the artifact rebuilds the index. Never rejects: a fault names why the artifact cannot be replayed.
  */
 export async function rebuildShellHistory(
 	historyPath: string,
@@ -161,7 +180,7 @@ export async function rebuildShellHistory(
 		source = await ShellHistoryReplay.open(historyPath, indexPath);
 	} catch (error) {
 		logger.warn("Trace artifact cannot be replayed", { historyPath, error: errorText(error) });
-		return { kind: "damaged", damage: errorText(error) };
+		return shellHistoryFault(error);
 	}
 	return checkedShellHistory(source, stored, historyPath);
 }

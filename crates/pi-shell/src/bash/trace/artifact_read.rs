@@ -100,6 +100,62 @@ pub struct ArtifactSource {
 	rebuilt: Option<String>,
 	/// "trace artifact <path>": what an error reading an event starts with.
 	name:    String,
+	/// The largest `t_ns` of each page of index records, taken when the
+	/// index was checked or built ([`Self::first_past`]).
+	clock:   Clock,
+}
+
+/// The largest `t_ns` of each [`RECORD_PAGE`] index records (a page), in a
+/// tree of maxima, so the first page from a given one that holds an event
+/// past a clock is found in `log2` of the pages, with no read
+/// ([`ArtifactSource::first_past`]). At most 32 bytes per page.
+#[derive(Debug)]
+struct Clock {
+	/// Node `i`'s children are `2i` and `2i + 1`, each node the larger of
+	/// them; page `p` is leaf `leaves + p`, and a leaf past the last page
+	/// is 0. Node 0 is unused.
+	tree:   Vec<u64>,
+	leaves: usize,
+}
+
+impl Clock {
+	/// The tree of `pages`, each the largest `t_ns` of its page.
+	fn new(pages: &[u64]) -> Self {
+		let leaves = pages.len().next_power_of_two();
+		let mut tree = vec![0; 2 * leaves];
+		tree[leaves..leaves + pages.len()].copy_from_slice(pages);
+		for node in (1..leaves).rev() {
+			tree[node] = tree[2 * node].max(tree[2 * node + 1]);
+		}
+		Self { tree, leaves }
+	}
+
+	/// The first page at or after `page` that holds an event whose `t_ns`
+	/// is past `ns`.
+	fn first_past(&self, page: usize, ns: u64) -> Option<usize> {
+		if page >= self.leaves {
+			return None;
+		}
+		let mut node = self.leaves + page;
+		// Each step moves to the subtree right after every page looked at.
+		while self.tree[node] <= ns {
+			while node & 1 == 1 {
+				node >>= 1;
+			}
+			if node == 0 {
+				return None;
+			}
+			node += 1;
+		}
+		while node < self.leaves {
+			node = if self.tree[2 * node] > ns {
+				2 * node
+			} else {
+				2 * node + 1
+			};
+		}
+		Some(node - self.leaves)
+	}
 }
 
 fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -184,6 +240,7 @@ impl ArtifactSource {
 				PRE_INDEX.to_owned()
 			}),
 			name: String::new(),
+			clock: Clock::new(&rebuilt.pages),
 		}
 		.named(history_path))
 	}
@@ -220,7 +277,7 @@ impl ArtifactSource {
 				.end(),
 		};
 		let (trailer_at, header, expected) = trailer(&history, history_len, claimed, length)?;
-		let digest = check_records(&index, length, first, trailer_at)?;
+		let (digest, pages) = check_records(&index, length, first, trailer_at)?;
 		match expected {
 			None => {
 				return Err(OpenError::Index(format!(
@@ -243,6 +300,7 @@ impl ArtifactSource {
 			header,
 			rebuilt: None,
 			name: String::new(),
+			clock: Clock::new(&pages),
 		})
 	}
 
@@ -290,6 +348,35 @@ impl ArtifactSource {
 			)));
 		}
 		read_records(&self.index, start, count.min(self.length - start))
+	}
+
+	/// The first event at or after `start` whose `t_ns` is past `ns`, else
+	/// [`Self::len`]: what a walk from `start` that stops at the first such
+	/// event finds, though `t_ns` may go back a little ([`Self::open`]). It
+	/// reads at most two pages of index records: the rest of `start`'s page
+	/// when that page holds an event past `ns`, and the first later page
+	/// that does; it passes every page between them unread ([`Clock`]).
+	///
+	/// # Errors
+	/// A read fails.
+	pub fn first_past(&self, start: u64, ns: u64) -> io::Result<u64> {
+		let mut at = start.min(self.length);
+		while at < self.length {
+			let page = at / RECORD_PAGE;
+			let Some(found) = self.clock.first_past(page as usize, ns) else {
+				break;
+			};
+			if found as u64 != page {
+				at = found as u64 * RECORD_PAGE;
+			}
+			let end = ((at / RECORD_PAGE + 1) * RECORD_PAGE).min(self.length);
+			let records = read_records(&self.index, at, end - at)?;
+			if let Some(past) = records.iter().position(|record| record.t_ns > ns) {
+				return Ok(at + past as u64);
+			}
+			at = end;
+		}
+		Ok(self.length)
 	}
 
 	/// Visit events `start..end` in order, each with its index record,
@@ -470,15 +557,23 @@ fn trailer(
 /// Check every index record against the artifact: record 0 starts at
 /// `first`, each next one a byte (the comma) after the one before ends,
 /// `seq` never decreases (`t_ns` may), and the last one ends at
-/// `trailer_at`. Returns the records' digest.
-fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Result<u64, OpenError> {
+/// `trailer_at`. Returns the records' digest and the largest `t_ns` of
+/// each [`RECORD_PAGE`] of them ([`Clock`]).
+fn check_records(
+	index: &File,
+	length: u64,
+	first: u64,
+	trailer_at: u64,
+) -> Result<(u64, Vec<u64>), OpenError> {
 	let mut previous: Option<Record> = None;
 	let mut digest = DIGEST_SEED;
+	let mut pages = Vec::with_capacity(length.div_ceil(RECORD_PAGE) as usize);
 	let mut start = 0;
 	while start < length {
 		let count = RECORD_PAGE.min(length - start);
 		let records =
 			read_records(index, start, count).map_err(|error| OpenError::Index(error.to_string()))?;
+		pages.push(records.iter().map(|record| record.t_ns).max().unwrap_or(0));
 		for (offset, record) in records.into_iter().enumerate() {
 			let at = start + offset as u64;
 			let damage = if record.len < 2 || record.len > EVENT_LIMIT {
@@ -520,7 +615,7 @@ fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Resu
 			last.end()
 		)));
 	}
-	Ok(digest)
+	Ok((digest, pages))
 }
 
 /// An index a streaming pass built.
@@ -529,6 +624,8 @@ struct Rebuilt {
 	index:  File,
 	length: u64,
 	events: Range<u64>,
+	/// The largest `t_ns` of each [`RECORD_PAGE`] records it wrote.
+	pages:  Vec<u64>,
 	/// The trace's other fields, as one JSON object.
 	header: String,
 	/// The artifact has the sealed layout: `history` first, right after
@@ -684,6 +781,8 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 	let mut key = Vec::new();
 	// The history's key position, its event count and where its events lie.
 	let mut found: Option<(usize, (u64, Range<u64>))> = None;
+	// The largest `t_ns` of each page of the events' records.
+	let mut pages = Vec::new();
 	let mut array_at = 0;
 	let mut v_next = false;
 	let mut keys = 0;
@@ -711,7 +810,7 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 				return Err(format!("holds a second history at byte {at}"));
 			}
 			array_at = stream.position();
-			found = Some((keys, events(&mut stream, &mut writer)?));
+			found = Some((keys, events(&mut stream, &mut writer, &mut pages)?));
 		} else {
 			if let Some((history_key, ..)) = found
 				&& history_key + 1 == keys
@@ -754,14 +853,16 @@ fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
 		.into_inner()
 		.map_err(|error| format!("cannot write the temporary index: {}", error.error()))?;
 	let sealed = history_key == 0 && array_at + 1 == PREFIX.len() as u64 && v_next;
-	Ok(Rebuilt { index, length, events, header, sealed })
+	Ok(Rebuilt { index, length, events, header, sealed, pages })
 }
 
 /// Read the history array (its `[` next): a record for each event, written
-/// to `writer`. Returns the event count and where the events lie.
+/// to `writer`, and the largest `t_ns` of each [`RECORD_PAGE`] of them
+/// added to `pages`. Returns the event count and where the events lie.
 fn events(
 	stream: &mut Stream<'_>,
 	writer: &mut BufWriter<File>,
+	pages: &mut Vec<u64>,
 ) -> Result<(u64, Range<u64>), String> {
 	stream.expect(b'[', "the history's `[`")?;
 	let mut events = stream.position()..stream.position();
@@ -784,6 +885,11 @@ fn events(
 		writer
 			.write_all(&record.encode())
 			.map_err(|error| format!("cannot write the temporary index: {error}"))?;
+		if length.is_multiple_of(RECORD_PAGE) {
+			pages.push(record.t_ns);
+		} else if let Some(page) = pages.last_mut() {
+			*page = (*page).max(record.t_ns);
+		}
 		if length == 0 {
 			events.start = offset;
 		}
@@ -834,4 +940,43 @@ fn unlinked_temp(near: &Path) -> io::Result<File> {
 		}
 	}
 	Err(last)
+}
+
+#[cfg(test)]
+mod clock_tests {
+	use super::Clock;
+
+	/// What [`Clock::first_past`] must answer: a walk over the pages.
+	fn walked(pages: &[u64], page: usize, ns: u64) -> Option<usize> {
+		(page..pages.len()).find(|&p| pages[p] > ns)
+	}
+
+	#[test]
+	fn the_tree_answers_as_a_walk_over_the_pages() {
+		let shapes: [&[u64]; 6] =
+			[&[], &[0], &[7], &[1, 2, 3, 4, 5], &[9, 1, 1, 8, 2, 2, 2, 10, 3], &[5, 5, 0, 5, 0, 0, 6]];
+		for pages in shapes {
+			let clock = Clock::new(pages);
+			for page in 0..=pages.len() + 2 {
+				for ns in 0..=11 {
+					assert_eq!(
+						clock.first_past(page, ns),
+						walked(pages, page, ns),
+						"pages {pages:?}, from page {page}, past {ns}"
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_large_tree_answers_as_a_walk() {
+		let pages: Vec<u64> = (0..3000_u64).map(|p| (p * 7919) % 1000).collect();
+		let clock = Clock::new(&pages);
+		for page in (0..3000).step_by(37) {
+			for ns in [0, 499, 990, 998, 999, u64::MAX] {
+				assert_eq!(clock.first_past(page, ns), walked(&pages, page, ns));
+			}
+		}
+	}
 }

@@ -638,9 +638,10 @@ export declare class RunTrace {
    * trace artifact), `historyDropped` counts the records lost for good per
    * limit (on "artifactBytes", `after` counts the artifact's records before
    * them), `historySpilled` the records the trace artifact holds before
-   * `history`, and `lineageDropped` the processes and runs whose parent link
-   * fell out of the trace's lineage tables, which loses no record (decimal
-   * strings). History timestamps are measured ns since `RunStart`;
+   * `history`, `lineageDropped` the processes and runs the trace's lineage
+   * tables dropped, and `lineageEventsDropped` the records of theirs it
+   * dropped with them, which a replay skips (decimal strings). History
+   * timestamps are measured ns since `RunStart`;
    * output identifies its real producer (`u`, `n`, `command`) when known.
    * Semantic entries carry their actual `vpid`; `rootVpid` distinguishes
    * root lifecycle from owned tool children even after journal trimming.
@@ -763,7 +764,7 @@ export declare class ShellHistoryReplay {
   countThroughSeq(seq: number): number
   /**
    * From `cursor`, the cursor past every following event whose `t_ns` <=
-   * `ns` (reads the index in pages).
+   * `ns`; it seeks by the index, reading at most two pages of it.
    */
   advance(cursor: number, ns: number): number
   /**

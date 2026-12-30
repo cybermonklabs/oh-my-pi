@@ -5,8 +5,8 @@
  * native journal saturates its counts at 2^64 - 1, so a count that reaches it reads "more than". A sealed trace
  * artifact (`fromStart`) never warns that it starts mid-trace, and names the events it dropped at its size limit as a
  * skip only when it kept a head before them (`after`). A final result (`ended`) does not promise that the events its
- * live journal saved replay once the run ends. A lineage table that overflowed loses no event: the notice names
- * nothing for it.
+ * live journal saved replay once the run ends. A lineage table that overflowed names nothing by itself; the events the
+ * trace dropped with the processes and runs it dropped (`lineageEventsDropped`) are a skip the notice counts.
  */
 import { describe, expect, it } from "bun:test";
 import { isShellTrace, type ShellTrace, type ShellTraceHistoryDrop, shellTraceReplayNotice } from "@oh-my-pi/pi-wire";
@@ -100,7 +100,7 @@ describe("a shell trace's counts", () => {
 		expect(isShellTrace(trace({ historyDropped: [{ limit: "events", events: "1" } as ShellTraceHistoryDrop] }))).toBe(
 			false,
 		);
-		for (const key of ["historyCut", "historySpilled", "lineageDropped"] as const) {
+		for (const key of ["historyCut", "historySpilled", "lineageDropped", "lineageEventsDropped"] as const) {
 			expect(isShellTrace(trace({ [key]: "19703" } as Partial<ShellTrace>))).toBe(true);
 			expect(isShellTrace(trace({ [key]: String(MAX) } as Partial<ShellTrace>))).toBe(true);
 			for (const bad of [19_703, "-1", "1.5", "01", String(MAX + 1n)])
@@ -220,6 +220,28 @@ describe("shellTraceReplayNotice", () => {
 		expect(shellTraceReplayNotice(trace({ lineageDropped: "4001" }), { fromStart: true })).toBeUndefined();
 		expect(shellTraceReplayNotice(trace({ lineageDropped: String(MAX), historyCut: "2" }))).toBe(
 			"Replay starts after 2 events this result's preview left out",
+		);
+	});
+
+	it("names the events the trace dropped with the processes its lineage tables dropped, as a skip", () => {
+		const skip = "from processes the trace stopped tracking at its lineage limit";
+		expect(shellTraceReplayNotice(trace({ lineageDropped: "4001", lineageEventsDropped: "1" }))).toBe(
+			`Replay skips 1 event ${skip}`,
+		);
+		expect(shellTraceReplayNotice(trace({ lineageEventsDropped: "12345" }), { fromStart: true })).toBe(
+			`Replay skips 12,345 events ${skip}`,
+		);
+		expect(shellTraceReplayNotice(trace({ lineageEventsDropped: String(MAX) }))).toBe(
+			`Replay skips ${MORE_THAN_MAX} events ${skip}`,
+		);
+		expect(shellTraceReplayNotice(trace({ lineageEventsDropped: "0" }))).toBeUndefined();
+		// After the head, before the units drawn without source.
+		expect(shellTraceReplayNotice(trace({ historyCut: "2", lineageEventsDropped: "3", unitsDropped: "1" }))).toBe(
+			[
+				"Replay starts after 2 events this result's preview left out",
+				`Replay skips 3 events ${skip}`,
+				"Replay draws the commands of 1 compiled unit without source: the trace dropped them at its limit on unit bytes",
+			].join(" · "),
 		);
 	});
 

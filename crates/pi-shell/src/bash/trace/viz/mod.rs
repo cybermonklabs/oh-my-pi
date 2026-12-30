@@ -81,7 +81,7 @@ pub(super) fn live(inner: &Inner, options: &Options) -> Result<String, VizError>
 		inner.root_vpid,
 		inner.t_ns,
 		inner.journal.starts_late(),
-		inner.journal.lost(),
+		inner.journal.lost() || inner.lineage_events != 0,
 	))?)
 }
 
@@ -210,14 +210,20 @@ struct StoredTrace {
 	/// Read only for presence: events a settled preview left out.
 	#[serde(default, rename = "historyCut")]
 	history_cut:       Option<serde::de::IgnoredAny>,
+	/// Read only for presence: events of processes the lineage tables
+	/// dropped, lost for good.
+	#[serde(default, rename = "lineageEventsDropped")]
+	lineage_events:    Option<serde::de::IgnoredAny>,
 }
 
 impl StoredTrace {
-	/// Whether an event was lost for good: a counted drop, or a legacy
-	/// trace that starts mid-run and counts nothing. Events a trace artifact
-	/// holds (`historySpilled`) or a preview left out (`historyCut`) are not.
+	/// Whether an event was lost for good: a counted drop, an event of a
+	/// process the lineage tables dropped, or a legacy trace that starts
+	/// mid-run and counts nothing. Events a trace artifact holds
+	/// (`historySpilled`) or a preview left out (`historyCut`) are not.
 	const fn lost(&self) -> bool {
 		!self.history_dropped.is_empty()
+			|| self.lineage_events.is_some()
 			|| (self.history_truncated && self.history_spilled.is_none() && self.history_cut.is_none())
 	}
 }

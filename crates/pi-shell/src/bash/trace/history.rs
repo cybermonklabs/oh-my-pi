@@ -339,7 +339,35 @@ pub enum HistoryData {
 }
 
 impl HistoryData {
+	/// Whether the journal records an event of `data`'s kind: [`Self::of`]
+	/// records no other.
+	pub(super) const fn recorded(data: &EventData<'_>) -> bool {
+		matches!(
+			data,
+			EventData::RunStart { .. }
+				| EventData::RunEnd { .. }
+				| EventData::CmdStart { .. }
+				| EventData::CmdExpanded { .. }
+				| EventData::CmdEnd { .. }
+				| EventData::Pipeline { .. }
+				| EventData::Branch { .. }
+				| EventData::IterStart { .. }
+				| EventData::LoopEnd { .. }
+				| EventData::Background { .. }
+				| EventData::FuncEnter { .. }
+				| EventData::FuncExit { .. }
+				| EventData::Assign { .. }
+				| EventData::Diag { .. }
+				| EventData::Exit { .. }
+				| EventData::ErrExit { .. }
+				| EventData::Spawn { .. }
+		)
+	}
+
 	pub(super) fn of(ev: &Event<'_>) -> Option<Self> {
+		if !Self::recorded(&ev.data) {
+			return None;
+		}
 		Some(match ev.data {
 			EventData::RunStart { .. } => Self::RunStart,
 			EventData::RunEnd { status } => Self::RunEnd { status },

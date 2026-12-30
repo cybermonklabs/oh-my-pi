@@ -15,6 +15,7 @@
 pub mod artifact;
 pub mod artifact_read;
 pub mod history;
+mod lineage;
 mod nodes;
 pub mod syntax;
 pub mod viz;
@@ -300,14 +301,29 @@ pub struct Snapshot {
 		serialize_with = "history::decimal::serialize"
 	)]
 	pub history_spilled:   u64,
-	/// Processes and runs whose parent link fell out of the trace's bounded
-	/// lineage tables; no entry is lost. A decimal string, absent when 0.
+	/// Processes and runs the trace's lineage tables dropped: evicted past
+	/// [`history::HISTORY_EVENTS`] each, and the ones those started after.
+	/// A later event of one is not in `history`; [`Self::lineage_events`]
+	/// counts it. A decimal string, absent when 0.
 	#[serde(
 		rename = "lineageDropped",
 		skip_serializing_if = "is_zero_u64",
 		serialize_with = "history::decimal::serialize"
 	)]
 	pub lineage_dropped:   u64,
+	/// Events the trace dropped because a process or run it came from was
+	/// one the lineage tables dropped ([`Self::lineage_dropped`]): only the
+	/// kinds the journal records, each once; a replay skips them. The trace
+	/// keeps the ids of the dropped ones in at most
+	/// [`history::HISTORY_EVENTS`] ranges; past that the oldest two merge,
+	/// so the count can then hold the events of a process between them that
+	/// is not this run's. A decimal string, absent when 0.
+	#[serde(
+		rename = "lineageEventsDropped",
+		skip_serializing_if = "is_zero_u64",
+		serialize_with = "history::decimal::serialize"
+	)]
+	pub lineage_events:    u64,
 	/// Units the trace keeps no record of past [`UNITS_BYTES`]: one
 	/// announced past the bound, or one it kept and then cut there
 	/// ([`Unit::cut`]). It holds no source or node table for either, so
@@ -437,6 +453,14 @@ struct Inner {
 	journal:         history::Journal,
 	/// Lineage table evictions: see [`Snapshot::lineage_dropped`].
 	lineage_dropped: u64,
+	/// The processes the lineage table evicted, and the ones those started
+	/// after: their events count in [`Self::lineage_events`], never fold.
+	forgotten:       lineage::Ranges,
+	/// The runs the lineage table evicted, and the ones a forgotten process
+	/// started: as [`Self::forgotten`].
+	forgotten_runs:  lineage::Ranges,
+	/// See [`Snapshot::lineage_events`].
+	lineage_events:  u64,
 	/// What [`RunTrace::seal_history`] returned; once set, the trace takes
 	/// no more events.
 	sealed:          Option<Result<Option<u64>, String>>,
@@ -487,6 +511,8 @@ impl EventSink for SegmentObserver {
 		inner.vpid_order.clear();
 		inner.runs.clear();
 		inner.run_order.clear();
+		inner.forgotten.clear();
+		inner.forgotten_runs.clear();
 		inner.segment = Some(SegmentState { index: self.index, source: self.source, mapped: None });
 	}
 
@@ -543,6 +569,9 @@ impl RunTrace {
 				diags:           Vec::new(),
 				journal:         history::Journal::new(sink),
 				lineage_dropped: 0,
+				forgotten:       lineage::Ranges::new(history::HISTORY_EVENTS),
+				forgotten_runs:  lineage::Ranges::new(history::HISTORY_EVENTS),
+				lineage_events:  0,
 				sealed:          None,
 				segment:         None,
 				next_segment:    0,
@@ -723,6 +752,24 @@ impl EventSink for RunTrace {
 					inner.descendant_run(id);
 				},
 				None if inner.vpids.contains(&ev.vpid) => {},
+				// A run or process the lineage tables forgot, or one a
+				// forgotten process started: counted, never folded.
+				Some(id) if inner.forgotten_runs.contains(id.0) => {
+					inner.forgotten_event(ev);
+					return;
+				},
+				Some(id)
+					if matches!(ev.data, EventData::RunStart { .. })
+						&& inner.forgotten.contains(u64::from(ev.vpid.0)) =>
+				{
+					inner.forget_run(id);
+					inner.forgotten_event(ev);
+					return;
+				},
+				None if inner.forgotten.contains(u64::from(ev.vpid.0)) => {
+					inner.forgotten_event(ev);
+					return;
+				},
 				_ => return,
 			}
 		}
@@ -790,6 +837,7 @@ impl Inner {
 			{
 				self.vpids.remove(&old);
 				self.by_id.remove(&old);
+				self.forgotten.insert(u64::from(old.0));
 				self.lineage_dropped = self.lineage_dropped.saturating_add(1);
 			}
 		}
@@ -802,8 +850,46 @@ impl Inner {
 				&& let Some(old) = self.run_order.pop_front()
 			{
 				self.runs.remove(&old);
+				self.forgotten_runs.insert(old.0);
 				self.lineage_dropped = self.lineage_dropped.saturating_add(1);
 			}
+		}
+	}
+
+	/// An event of a run or process the lineage tables forgot
+	/// ([`Self::forgotten`]): it folds nothing and counts when the journal
+	/// records its kind ([`Snapshot::lineage_events`]). The
+	/// processes it starts are forgotten with it, so theirs count too.
+	fn forgotten_event(&mut self, ev: &Event<'_>) {
+		match ev.data {
+			EventData::Subshell { child } | EventData::Background { pid: child, .. } => {
+				self.forget(child);
+			},
+			EventData::Pipeline { stages } => {
+				for &child in stages {
+					self.forget(child);
+				}
+			},
+			_ => {},
+		}
+		if history::HistoryData::recorded(&ev.data) {
+			self.lineage_events = self.lineage_events.saturating_add(1);
+		}
+	}
+
+	/// A process a forgotten process started; counted once in
+	/// [`Snapshot::lineage_dropped`].
+	fn forget(&mut self, child: Vpid) {
+		if !self.vpids.contains(&child) && self.forgotten.insert(u64::from(child.0)) {
+			self.lineage_dropped = self.lineage_dropped.saturating_add(1);
+		}
+	}
+
+	/// A run a forgotten process started; counted once in
+	/// [`Snapshot::lineage_dropped`].
+	fn forget_run(&mut self, run: RunId) {
+		if !self.runs.contains(&run) && self.forgotten_runs.insert(run.0) {
+			self.lineage_dropped = self.lineage_dropped.saturating_add(1);
 		}
 	}
 
@@ -1446,6 +1532,7 @@ impl Inner {
 			history_dropped:   self.journal.drops(),
 			history_spilled:   self.journal.spilled(),
 			lineage_dropped:   self.lineage_dropped,
+			lineage_events:    self.lineage_events,
 			units_dropped:     self.units_dropped,
 		}
 	}
@@ -1470,7 +1557,7 @@ fn trailer_json(inner: &Inner, plan: artifact::SealPlan) -> Vec<u8> {
 impl Serialize for SnapshotJson<'_> {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		let inner = self.inner;
-		let mut out = serializer.serialize_struct("Snapshot", 12)?;
+		let mut out = serializer.serialize_struct("Snapshot", 13)?;
 		out.serialize_field("v", &VERSION)?;
 		out.serialize_field("seq", &inner.seq)?;
 		if let Some(status) = inner.status {
@@ -1509,6 +1596,9 @@ impl Serialize for SnapshotJson<'_> {
 		}
 		if inner.lineage_dropped != 0 {
 			out.serialize_field("lineageDropped", &inner.lineage_dropped.to_string())?;
+		}
+		if inner.lineage_events != 0 {
+			out.serialize_field("lineageEventsDropped", &inner.lineage_events.to_string())?;
 		}
 		if inner.units_dropped != 0 {
 			out.serialize_field("unitsDropped", &inner.units_dropped.to_string())?;

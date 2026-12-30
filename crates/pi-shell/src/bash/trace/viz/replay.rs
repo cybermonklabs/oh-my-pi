@@ -475,25 +475,14 @@ impl HistoryReplay {
 	}
 
 	/// From `cursor`, the cursor past every following event whose `t_ns` is
-	/// at most `ns`.
+	/// at most `ns`. It seeks by the index: it reads at most two pages of
+	/// index records however far the cursor moves
+	/// ([`ArtifactSource::first_past`]).
 	///
 	/// # Errors
 	/// A read fails.
 	pub fn advance(&self, cursor: u64, ns: u64) -> Result<u64, VizError> {
-		const PAGE: u64 = 4096;
-		let mut cursor = cursor.min(self.source.len());
-		while cursor < self.source.len() {
-			let records = self.source.records(cursor, PAGE)?;
-			let passed = records
-				.iter()
-				.take_while(|record| record.t_ns <= ns)
-				.count();
-			cursor += passed as u64;
-			if passed < records.len() {
-				break;
-			}
-		}
-		Ok(cursor)
+		Ok(self.source.first_past(cursor, ns)?)
 	}
 
 	/// As [`StoredVisualization::presentation_json`] over the whole

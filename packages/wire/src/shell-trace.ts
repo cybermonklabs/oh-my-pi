@@ -261,10 +261,16 @@ export interface ShellTrace {
 	/** True when any replay record or output byte was evicted. */
 	historyTruncated?: boolean;
 	/**
-	 * Decimal count of the processes and runs whose parent the trace forgot when its lineage tables were full. No event
-	 * is lost: a replay names nothing for them. Absent when 0.
+	 * Decimal count of the processes and runs the trace's lineage tables dropped: the ones evicted when a table was
+	 * full, and the ones those started after. Their later events are not in {@link history}; {@link lineageEventsDropped}
+	 * counts them. Absent when 0.
 	 */
 	lineageDropped?: string;
+	/**
+	 * Decimal count of the events the trace dropped because they came from a process or run its lineage tables dropped
+	 * ({@link lineageDropped}): a replay skips them, and names how many ({@link shellTraceReplayNotice}). Absent when 0.
+	 */
+	lineageEventsDropped?: string;
 	/**
 	 * Decimal count of the compiled units the trace dropped past its bound on unit bytes (each `eval` of a new string
 	 * compiles one): it keeps no source or node table for them, so their commands replay without source. Absent when 0.
@@ -562,6 +568,7 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
 		optional(value, "historyTruncated", boolean) &&
 		optional(value, "lineageDropped", decimalCount) &&
+		optional(value, "lineageEventsDropped", decimalCount) &&
 		optional(value, "unitsDropped", decimalCount) &&
 		optional(value, "historyDropped", items => Array.isArray(items) && items.every(historyDrop)) &&
 		optional(value, "historyCut", decimalCount) &&
@@ -681,11 +688,23 @@ interface HeadCuts {
  * artifact's own limit after its head are a gap the replay skips: `Replay skips 12,345 events the trace artifact
  * dropped at its limit of 16 MiB`, joined to the rest of the notice with ` · `; with no head the replay starts after
  * them. With `ended`, the saved events read as ones this copy cannot replay.
+ * The events the trace dropped with the processes its lineage tables dropped ({@link ShellTrace.lineageEventsDropped})
+ * are a skip as well: `Replay skips 12 events from processes the trace stopped tracking at its lineage limit`. The
+ * compiled units it dropped ({@link ShellTrace.unitsDropped}) come last.
  * Undefined when the trace starts at its first event and skips none.
  */
 export function shellTraceReplayNotice(trace: ShellTrace, options?: ShellTraceReplayNoticeOptions): string | undefined {
-	const parts = [historyReplayNotice(trace, options), unitsReplayNotice(trace)].filter(part => part !== undefined);
+	const parts = [historyReplayNotice(trace, options), lineageReplayNotice(trace), unitsReplayNotice(trace)].filter(
+		part => part !== undefined,
+	);
 	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/** The events {@link ShellTrace.lineageEventsDropped} counts, named; undefined when it counts none (or is malformed). */
+function lineageReplayNotice(trace: ShellTrace): string | undefined {
+	const dropped = trace.lineageEventsDropped === undefined ? undefined : countOf(trace.lineageEventsDropped);
+	if (dropped === undefined || dropped === 0n) return undefined;
+	return `Replay skips ${eventsText(dropped)} from processes the trace stopped tracking at its lineage limit`;
 }
 
 /** The units {@link ShellTrace.unitsDropped} counts, named; undefined when it counts none (or is malformed). */
