@@ -15,7 +15,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
 import { runBunCli } from "../bun-cli";
 
 import { isValidNameSegment } from "./types";
@@ -119,6 +119,26 @@ async function installDeclaredDependencies(dir: string, pluginName: string): Pro
 }
 
 /**
+ * Make the private staging directory for a copy of `basename`. Its name,
+ * `.<basename>XXXXXX`, is exactly as long as the generation name
+ * `<basename>@XXXXXX` a later copy of this version publishes under, so a
+ * name this filesystem cannot hold is refused before the first copy is
+ * published, never at a reinstall.
+ */
+async function makeStagingDir(stagingPrefix: string, basename: string): Promise<string> {
+	try {
+		return await fs.mkdtemp(stagingPrefix);
+	} catch (err) {
+		if (hasFsCode(err, "ENAMETOOLONG")) {
+			throw new Error(
+				`Plugin cache name is too long for this filesystem to keep a reinstall copy: ${basename} (${Buffer.byteLength(basename)} bytes). Use shorter marketplace, plugin or version names.`,
+			);
+		}
+		throw err;
+	}
+}
+
+/**
  * Prepare a complete copy beside the final path, then publish it with one rename.
  * The first copy uses the legacy name. Existing copies stay in place until the
  * caller has repointed its registrations and checked whether it can remove them.
@@ -135,10 +155,10 @@ export async function cachePlugin(
 ): Promise<string> {
 	const canonicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
 	const basename = path.basename(canonicalPath);
-	const stagingPrefix = path.join(cacheDir, ".stage-");
+	const stagingPrefix = path.join(cacheDir, `.${basename}`);
 	await fs.mkdir(cacheDir, { recursive: true });
 
-	const stagingPath = await fs.mkdtemp(stagingPrefix);
+	const stagingPath = await makeStagingDir(stagingPrefix, basename);
 	try {
 		const mode = process.platform === "win32" ? undefined : (await fs.stat(sourcePath)).mode & 0o777;
 		await fs.cp(sourcePath, stagingPath, { recursive: true });

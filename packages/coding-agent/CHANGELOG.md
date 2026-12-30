@@ -5,6 +5,7 @@
 ### Fixed
 
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
+- A marketplace plugin whose cache name is too long for the filesystem to keep a reinstall copy beside it is refused at install with an error that says so, instead of installing and then failing every same-version reinstall.
 
 ## [19.9.0] - 2026-12-29
 
