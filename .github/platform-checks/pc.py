@@ -1828,6 +1828,12 @@ def probe_selftest():
 
 
 def selftest():
+    # The workflow's top-level env gives every step the dispatch's inputs (PC_CLIPPY, PC_PLANT, ...),
+    # and GitHub gives it the run's id and attempt. The controls set what each of them needs, so
+    # none of the dispatch's may reach them: with PC_CLIPPY set, a report expects clippy records
+    # no control wrote, and a pass reads UNKNOWN.
+    for k in [k for k in os.environ if k.startswith("PC_") and k != "PC_SCAN_TOKEN"] + ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"]:
+        os.environ.pop(k, None)
     bad = classifier_selftest()
     bad = probe_selftest() or bad
     bad = attempts_selftest() or bad
