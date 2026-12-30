@@ -4,13 +4,17 @@
  * an RPC client hear it), and a queued Bash result an explicit `session/close` could not store (the session's error
  * notice, sent before the close answers). A `session/close` or `session/cancel` of a session whose close (a first
  * `session/close`, or the ACP agent's dispose) is still writing answers only when that close has ended, as it does: a
- * client may drop the connection on the first answer; the agent's dispose settles only after a close in flight. A
- * close of a session the agent no longer holds is a named not-found error, not an empty answer. A notice the client
- * can no longer get (its connection dropped, or the dispose ended while the notice waited for the bootstrap guard)
- * goes to standard error. The ACP agent, the session, its Bash queue and its journal are real; only the storage's
- * failed or held write is injected, and the client is a recorder.
+ * client may drop the connection on the first answer; the agent's dispose settles only after every close in flight,
+ * also two closes of one session id; a `session/load` or `session/resume` of a closing session answers only once that
+ * close has ended. A close, a `_session/steering` of a session the agent no longer holds, and a load, resume or fork
+ * of an id never stored are a named not-found error (-32002), not an empty answer. A notice the client can no longer
+ * get (its connection dropped, its transport refused the send, or the dispose ended while the notice waited for the
+ * bootstrap guard) goes to standard error. The ACP agent, the session, its Bash queue and its journal are real; only
+ * the storage's failed or held write is injected, and the client is a recorder (or the product's own transport).
  */
 import { expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -18,14 +22,15 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection, AnyMessage } from "@oh-my-pi/pi-utils/acp";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { MemoryBackend } from "./helpers/memory-session-backend";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
@@ -216,6 +221,11 @@ interface HeldWriteEnding {
 	second?: "close" | "cancel" | "dispose";
 	/** The client's connection drops while the write is held, after `second` was sent. */
 	disconnect?: boolean;
+	/**
+	 * The client's transport refuses the notice once its send began (the client process went away: the write fails
+	 * with EPIPE), while the connection's signal stays open.
+	 */
+	refuseNotice?: boolean;
 }
 
 /** What {@link endWhileTheWriteIsHeld} read. */
@@ -267,6 +277,10 @@ async function endWhileTheWriteIsHeld(failing: boolean, ending: HeldWriteEnding)
 			traffic.push("notice started");
 			delivering.resolve();
 			await delivery.promise;
+			if (ending.refuseNotice) {
+				traffic.push("notice refused");
+				throw Object.assign(new Error("write EPIPE (the client process went away)"), { code: "EPIPE" });
+			}
 			traffic.push("notice delivered");
 		},
 	} as unknown as AgentSideConnection;
@@ -486,4 +500,536 @@ it("names as not found an ACP close of a session the agent no longer holds: afte
 		}
 		dir.removeSync();
 	}
+});
+
+it("names on standard error a result an ACP close could not store whose notice the client's transport refused", async () => {
+	const row = await endWhileTheWriteIsHeld(true, { first: "close", refuseNotice: true });
+	expect(row.saved).toBe(false);
+	expect(row.notices, `UNKNOWN: no notice was sent to the client's transport ${JSON.stringify(row)}`).toHaveLength(1);
+	expect(row.traffic, JSON.stringify(row)).toEqual(["notice started", "notice refused", "first close answered"]);
+	expect(row.stderr, JSON.stringify(row)).toHaveLength(1);
+	expect(row.stderr[0]).toContain(WRITE_ERROR);
+});
+
+/**
+ * Over the product's own ACP transport (`createAcpConnection`, with its inbound drain): the client sends session/close
+ * and its input ends (EOF) while the close's write of a queued Bash result is held; that write then fails. With
+ * `clientReads`, the client still reads the agent's output (a half-close); else its process is gone and every later
+ * write to it fails with EPIPE, while the connection's signal is still open (the transport aborts it only after its
+ * inbound drain, which waits for that close). Reads whether the signal was open while the write was held, whether the
+ * connection closed, the notices the client read, how many writes it refused, and what standard error got that names
+ * the command.
+ */
+async function closeThenTheClientGoes(clientReads: boolean) {
+	const dir = TempDir.createSync("@pi-acp-client-goes-");
+	const backend = new MemoryBackend();
+	const storage = new IndexedSessionStorage(backend);
+	await storage.initialize();
+	const manager = SessionManager.create(dir.path(), "/acp-client-goes/proj", storage);
+	const fixture = await createTestSession({ sessionManager: manager });
+	const { session } = fixture;
+	const held = Promise.withResolvers<void>();
+	const writing = Promise.withResolvers<void>();
+	const stderr: string[] = [];
+	const received: AnyMessage[] = [];
+	const answers = new Map<number, PromiseWithResolvers<AnyMessage>>();
+	let gone = false;
+	let refusedWrites = 0;
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const toAgent = inbound.writable.getWriter();
+	const writable = new WritableStream<AnyMessage>({
+		write(message) {
+			if (gone) {
+				refusedWrites++;
+				throw Object.assign(new Error("write EPIPE (the client process is gone)"), { code: "EPIPE" });
+			}
+			received.push(message);
+			const id = "id" in message && typeof message.id === "number" ? message.id : undefined;
+			if (id !== undefined && !("method" in message)) answers.get(id)?.resolve(message);
+		},
+	});
+	const connection = createAcpConnection({ readable: inbound.readable, writable }, async () => session);
+	const request = (id: number, method: string, params: unknown) => {
+		const answer = Promise.withResolvers<AnyMessage>();
+		answers.set(id, answer);
+		void toAgent.write({ jsonrpc: "2.0", id, method, params } as AnyMessage);
+		return answer.promise;
+	};
+	try {
+		manager.appendMessage(userMsg("seed request"));
+		manager.appendMessage(assistantMsg("seed answer"));
+		await session.flushToDisk();
+		const file = manager.getSessionFile();
+		if (!file || backend.sessions.get(file) === undefined) throw new Error("UNKNOWN: the backend has no journal");
+		let writes = 0;
+		const hold = async (text: string) => {
+			if (!text.includes(COMMAND)) return;
+			writes++;
+			writing.resolve();
+			await held.promise;
+			throw Object.assign(new Error(WRITE_ERROR), { code: "ENOSPC" });
+		};
+		const append = backend.append.bind(backend);
+		vi.spyOn(backend, "append").mockImplementation(async (p, line) => {
+			await hold(line);
+			await append(p, line);
+		});
+		const writeFull = backend.writeFull.bind(backend);
+		vi.spyOn(backend, "writeFull").mockImplementation(async (p, text) => {
+			await hold(text);
+			await writeFull(p, text);
+		});
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			if (String(chunk).includes(`\`${COMMAND}\``)) stderr.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		await request(1, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+		const created = await request(2, "session/new", { cwd: dir.path(), mcpServers: [] });
+		const result = "result" in created ? (created.result as { sessionId?: unknown }) : undefined;
+		const sessionId = typeof result?.sessionId === "string" ? result.sessionId : undefined;
+		if (!sessionId) throw new Error(`UNKNOWN: session/new gave no session id: ${JSON.stringify(created)}`);
+		queueBashResult(session);
+		void request(3, "session/close", { sessionId });
+		await writing.promise;
+		if (!clientReads) gone = true;
+		await toAgent.close();
+		// A timer turn: the transport reads the EOF and starts its inbound drain.
+		await settle();
+		const signalOpenWhileTheWriteWasHeld = !connection.signal.aborted;
+		held.resolve();
+		const closedInTime = await Promise.race([connection.closed.then(() => true), Bun.sleep(5000).then(() => false)]);
+		expect(writes, "UNKNOWN: the storage was not asked to write the Bash result").toBeGreaterThan(0);
+		const journal = backend.sessions.get(file) ?? "";
+		const notices = received.filter(
+			message =>
+				"method" in message && message.method === "session/update" && JSON.stringify(message).includes(COMMAND),
+		);
+		return {
+			signalOpenWhileTheWriteWasHeld,
+			closedInTime,
+			notices: notices.length,
+			refusedWrites,
+			stderr,
+			saved: journal.includes(COMMAND),
+		};
+	} finally {
+		held.resolve();
+		vi.restoreAllMocks();
+		await toAgent.close().catch(() => {});
+		await fixture.cleanup().catch(() => {});
+		dir.removeSync();
+	}
+}
+
+it("control: over the ACP transport, a client that still reads after its input ended gets the notice of the lost result, and standard error none", async () => {
+	const row = await closeThenTheClientGoes(true);
+	expect(row.saved).toBe(false);
+	expect(row.closedInTime, JSON.stringify(row)).toBe(true);
+	expect(row.notices, JSON.stringify(row)).toBe(1);
+	expect(row.stderr, JSON.stringify(row)).toEqual([]);
+});
+
+it("names on standard error, over the ACP transport, a lost result whose notice failed with EPIPE because the client process went away", async () => {
+	const row = await closeThenTheClientGoes(false);
+	expect(row.saved).toBe(false);
+	expect(
+		row.signalOpenWhileTheWriteWasHeld,
+		`UNKNOWN: the signal aborted before the write ${JSON.stringify(row)}`,
+	).toBe(true);
+	expect(row.closedInTime, `UNKNOWN: the connection did not close ${JSON.stringify(row)}`).toBe(true);
+	expect(
+		row.refusedWrites,
+		`UNKNOWN: the agent wrote nothing after the client went ${JSON.stringify(row)}`,
+	).toBeGreaterThan(0);
+	expect(row.stderr, JSON.stringify(row)).toHaveLength(1);
+	expect(row.stderr[0]).toContain(WRITE_ERROR);
+});
+
+/** Queues a Bash result on `session` as a command that ended during a turn does. */
+function queueBashResult(session: AgentSession): void {
+	Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+	try {
+		session.recordBashResult(COMMAND, {
+			output: "done",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			totalLines: 1,
+			totalBytes: 4,
+			outputLines: 1,
+			outputBytes: 4,
+		});
+	} finally {
+		Reflect.deleteProperty(session, "isStreaming");
+	}
+	expect(session.hasPendingBashMessages, "UNKNOWN: the Bash result was not queued").toBe(true);
+}
+
+/**
+ * An agent dir of its own, with a cwd in it, and a factory that hands each ACP session a file-backed test session in
+ * the agent dir's default place (so session/load and session/resume find what it stores). `onCreate` sees each one.
+ */
+async function inAnAgentDir<T>(
+	run: (env: { cwd: string; factory: (dir: string) => Promise<AgentSession>; sessions: AgentSession[] }) => Promise<T>,
+	onCreate: (session: AgentSession, index: number) => Promise<void> | void = () => {},
+): Promise<T> {
+	const root = TempDir.createSync("@pi-acp-reopen-");
+	const previousAgentDir = getAgentDir();
+	const agentDir = path.join(root.path(), "agent");
+	const cwd = path.join(root.path(), "cwd");
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.mkdirSync(cwd, { recursive: true });
+	setAgentDir(agentDir);
+	const fixtures: Array<{ cleanup: () => Promise<void> }> = [];
+	const sessions: AgentSession[] = [];
+	const factory = async (dir: string) => {
+		const fixture = await createTestSession({
+			sessionManager: SessionManager.create(dir, undefined, new FileSessionStorage()),
+		});
+		fixtures.push(fixture);
+		sessions.push(fixture.session);
+		await onCreate(fixture.session, sessions.length - 1);
+		return fixture.session;
+	};
+	try {
+		return await run({ cwd, factory, sessions });
+	} finally {
+		vi.restoreAllMocks();
+		for (const fixture of fixtures) await fixture.cleanup().catch(() => {});
+		setAgentDir(previousAgentDir);
+		root.removeSync();
+	}
+}
+
+/** Stores the journal of `session` with two user entries (no model to restore), and answers its file. */
+async function storeJournal(session: AgentSession): Promise<string> {
+	const manager = session.sessionManager;
+	manager.appendMessage(userMsg("seed request"));
+	manager.appendMessage(userMsg("seed follow-up"));
+	await manager.ensureOnDisk();
+	await session.flushToDisk();
+	const file = manager.getSessionFile();
+	if (!file || !fs.existsSync(file)) throw new Error("UNKNOWN: the session has no journal file");
+	return file;
+}
+
+/** Holds the first disposal of `session` until `held` settles; `holding` settles when it starts. */
+function holdTheDisposal(session: AgentSession, held: Promise<void>, holding: PromiseWithResolvers<void>): void {
+	const realDispose = session.dispose.bind(session);
+	let heldOnce = false;
+	vi.spyOn(session, "dispose").mockImplementation(async options => {
+		if (!heldOnce) {
+			heldOnce = true;
+			holding.resolve();
+			await held;
+		}
+		return realDispose(options);
+	});
+}
+
+/**
+ * How long a session/load or session/resume gets to answer before the next request. A real wait: the rows read that
+ * such a request does not answer while a close of its session is in flight, and nothing signals a request that waits.
+ * A reopen that waits for nothing answers well within it (it reads one small journal).
+ */
+const REOPEN_WINDOW_MS = 2000;
+
+/** What {@link reopenWhileACloseIsInFlight} read. */
+interface ReopenRow {
+	/** How the session/load or session/resume answered: `answered`, `failed: <error>`, or `not sent`. */
+	reopened: string;
+	beforeTheCloseEnded: string[];
+	traffic: string[];
+	/** Whether the journal held the result when `second` settled. */
+	storedWhenSecondSettled: boolean | undefined;
+	saved: boolean;
+}
+
+/**
+ * Queues a Bash result on a file-backed ACP session, sends session/close and holds that close inside the session's
+ * disposal, before it writes the result (the file store writes it synchronously, so the hold sits one step before the
+ * write: the close is in flight and the result not stored). While it is held, sends `reopen` (a session/load or
+ * session/resume of the same id) and gives it {@link REOPEN_WINDOW_MS} to answer, then sends `second`: the agent's
+ * dispose, or another session/close. Reads what settled before the hold was let go, the whole traffic, and whether
+ * the journal held the result when `second` settled and at the end.
+ */
+async function reopenWhileACloseIsInFlight(
+	reopen: "load" | "resume" | undefined,
+	second: "dispose" | "close" | undefined,
+): Promise<ReopenRow> {
+	const held = Promise.withResolvers<void>();
+	const holding = Promise.withResolvers<void>();
+	return inAnAgentDir(
+		async ({ cwd, factory, sessions }) => {
+			const acp = new AcpAgent(client(), factory);
+			const traffic: string[] = [];
+			try {
+				const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+				const first = sessions[0]!;
+				const file = await storeJournal(first);
+				queueBashResult(first);
+				const stored = () => fs.readFileSync(file, "utf8").includes(COMMAND);
+				const closing = acp.closeSession({ sessionId }).then(
+					() => traffic.push("first close answered"),
+					(error: unknown) => traffic.push(`first close failed: ${String(error)}`),
+				);
+				const reached = await Promise.race([holding.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
+				if (!reached) throw new Error("UNKNOWN: the close never reached the session's disposal");
+				let reopened = "not sent";
+				let reopening: Promise<unknown> = Promise.resolve();
+				if (reopen) {
+					const params = { sessionId, cwd, mcpServers: [] };
+					const sent = reopen === "load" ? acp.loadSession(params) : acp.resumeSession(params);
+					reopening = sent.then(
+						() => {
+							reopened = "answered";
+							traffic.push(`${reopen} answered`);
+						},
+						(error: unknown) => {
+							reopened = `failed: ${String(error)}`;
+							traffic.push(`${reopen} failed`);
+						},
+					);
+					await Promise.race([reopening, Bun.sleep(REOPEN_WINDOW_MS)]);
+				}
+				let storedWhenSecondSettled: boolean | undefined;
+				let secondSettled: Promise<unknown> = Promise.resolve();
+				if (second) {
+					const sent: Promise<unknown> = second === "dispose" ? acp.dispose() : acp.closeSession({ sessionId });
+					secondSettled = sent.then(
+						() => {
+							storedWhenSecondSettled = stored();
+							traffic.push(`second ${second} settled`);
+						},
+						(error: unknown) => {
+							storedWhenSecondSettled = stored();
+							traffic.push(`second ${second} failed: ${String(error)}`);
+						},
+					);
+				}
+				await settle();
+				const beforeTheCloseEnded = [...traffic];
+				held.resolve();
+				await Promise.all([closing, reopening, secondSettled]);
+				return { reopened, beforeTheCloseEnded, traffic, storedWhenSecondSettled, saved: stored() };
+			} finally {
+				held.resolve();
+				await acp.dispose();
+			}
+		},
+		(session, index) => {
+			if (index === 0) holdTheDisposal(session, held.promise, holding);
+		},
+	);
+}
+
+/** A client that takes every update and answers nothing. */
+function client(): AgentSideConnection {
+	return {
+		signal: new AbortController().signal,
+		closed: Promise.withResolvers<void>().promise,
+		extNotification: async () => undefined,
+		sessionUpdate: async () => undefined,
+	} as unknown as AgentSideConnection;
+}
+
+it("control: the agent's dispose waits for a session/close in flight of a file-backed session", async () => {
+	const row = await reopenWhileACloseIsInFlight(undefined, "dispose");
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.storedWhenSecondSettled).toBe(true);
+});
+
+it("control: a second session/close waits for the session/close in flight of a file-backed session", async () => {
+	const row = await reopenWhileACloseIsInFlight(undefined, "close");
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.storedWhenSecondSettled).toBe(true);
+});
+
+it("answers a session/load of a session whose close is in flight only once that close has stored the result", async () => {
+	const row = await reopenWhileACloseIsInFlight("load", undefined);
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.traffic, JSON.stringify(row)).toEqual(["first close answered", "load answered"]);
+});
+
+it("answers a session/resume of a session whose close is in flight only once that close has stored the result", async () => {
+	const row = await reopenWhileACloseIsInFlight("resume", undefined);
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.traffic, JSON.stringify(row)).toEqual(["first close answered", "resume answered"]);
+});
+
+it("settles the agent's dispose only after a session/close in flight has stored the result, also when the client loads that session again during the close", async () => {
+	const row = await reopenWhileACloseIsInFlight("load", "dispose");
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
+});
+
+it("answers a second session/close only after the session/close in flight has stored the result, also when the client loads that session again during the close", async () => {
+	const row = await reopenWhileACloseIsInFlight("load", "close");
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
+});
+
+/**
+ * Two session/loads of a stored session that run at once. One of them registers a record; a Bash result is queued on
+ * its session and the client sends session/close, which is held inside that session's disposal before it writes the
+ * result. Only then does the other load, held until now while its session was created, register a record of the same
+ * id. Then sends `second`: the agent's dispose, or another session/close. Reads what settled before the first close's
+ * hold was let go, and whether the journal held the result when `second` settled and at the end.
+ */
+async function twoLoadsThenACloseInFlight(second: "dispose" | "close") {
+	const held = Promise.withResolvers<void>();
+	const holding = Promise.withResolvers<void>();
+	const opening = Promise.withResolvers<void>();
+	return inAnAgentDir(
+		async ({ cwd, factory, sessions }) => {
+			// The stored session, made and closed by an agent of its own.
+			const storing = new AcpAgent(client(), factory);
+			const { sessionId } = await storing.newSession({ cwd, mcpServers: [] });
+			const file = await storeJournal(sessions[0]!);
+			await storing.closeSession({ sessionId });
+			await storing.dispose();
+			const stored = () => fs.readFileSync(file, "utf8").includes(COMMAND);
+			const acp = new AcpAgent(client(), factory);
+			const traffic: string[] = [];
+			try {
+				const params = { sessionId, cwd, mcpServers: [] };
+				const loads = [acp.loadSession(params), acp.loadSession(params)].map(load =>
+					load.then(
+						() => "loaded",
+						(error: unknown) => `refused: ${String(error)}`,
+					),
+				);
+				const firstLoad = await Promise.race(loads);
+				if (firstLoad !== "loaded") throw new Error(`UNKNOWN: the first load did not succeed: ${firstLoad}`);
+				queueBashResult(sessions[1]!);
+				const closing = acp.closeSession({ sessionId }).then(
+					() => traffic.push("first close answered"),
+					(error: unknown) => traffic.push(`first close failed: ${String(error)}`),
+				);
+				const reached = await Promise.race([holding.promise.then(() => true), Bun.sleep(5000).then(() => false)]);
+				if (!reached) throw new Error("UNKNOWN: the close never reached the session's disposal");
+				opening.resolve();
+				const loaded = await Promise.all(loads);
+				if (loaded.some(load => load !== "loaded")) throw new Error(`UNKNOWN: a load did not succeed: ${loaded}`);
+				if (sessions.length !== 3)
+					throw new Error(`UNKNOWN: the loads made ${sessions.length - 1} sessions, not 2`);
+				let storedWhenSecondSettled: boolean | undefined;
+				const sent: Promise<unknown> = second === "dispose" ? acp.dispose() : acp.closeSession({ sessionId });
+				const secondSettled = sent.then(
+					() => {
+						storedWhenSecondSettled = stored();
+						traffic.push(`second ${second} settled`);
+					},
+					(error: unknown) => {
+						storedWhenSecondSettled = stored();
+						traffic.push(`second ${second} failed: ${String(error)}`);
+					},
+				);
+				await settle();
+				const beforeTheCloseEnded = [...traffic];
+				held.resolve();
+				await Promise.all([closing, secondSettled]);
+				return { beforeTheCloseEnded, traffic, storedWhenSecondSettled, saved: stored() };
+			} finally {
+				held.resolve();
+				opening.resolve();
+				await acp.dispose();
+			}
+		},
+		async (session, index) => {
+			// Session 0 is the stored one's own; 1 is the first load's; 2, the other load's, waits to be let go.
+			if (index === 1) holdTheDisposal(session, held.promise, holding);
+			if (index === 2) await opening.promise;
+		},
+	);
+}
+
+it("answers a second session/close only after an earlier close of the session has stored the result, also when a load already opening registered a new record during that close", async () => {
+	const row = await twoLoadsThenACloseInFlight("close");
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
+});
+
+it("settles the agent's dispose only after every close in flight has stored its result, also two closes of one session id", async () => {
+	const row = await twoLoadsThenACloseInFlight("dispose");
+	expect(row.saved, `UNKNOWN: the healthy close did not store the result ${JSON.stringify(row)}`).toBe(true);
+	expect(row.beforeTheCloseEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.storedWhenSecondSettled, JSON.stringify(row)).toBe(true);
+});
+
+it("names as not found (-32002) a _session/steering of a session the agent does not hold, and a session/load, session/resume or session/fork of an id never stored", async () => {
+	await inAnAgentDir(async ({ cwd, factory }) => {
+		const acp = new AcpAgent(client(), factory);
+		try {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			await acp.closeSession({ sessionId });
+			const outcome = (request: Promise<unknown>) =>
+				request.then(
+					answer => ({ answered: answer ?? null }),
+					(error: unknown) => ({
+						code: typeof error === "object" && error !== null && "code" in error ? error.code : undefined,
+						message: String(error),
+					}),
+				);
+			const steer = (id: string) =>
+				outcome(acp.extMethod("_session/steering", { sessionId: id, prompt: [{ type: "text", text: "hi" }] }));
+			const never = "never-stored-session";
+			const params = { sessionId: never, cwd, mcpServers: [] };
+			const read = {
+				steeringOfTheClosedSession: await steer(sessionId),
+				steeringOfANeverOpenedSession: await steer(never),
+				load: await outcome(acp.loadSession(params)),
+				resume: await outcome(acp.resumeSession(params)),
+				fork: await outcome(acp.unstable_forkSession(params)),
+				// Control: the closed session is stored, so a load of it answers.
+				loadOfTheStoredSession: await outcome(acp.loadSession({ sessionId, cwd, mcpServers: [] })),
+			};
+			const notFound = (id: string) => ({ code: -32002, message: expect.stringContaining(id) });
+			expect(read).toMatchObject({
+				steeringOfTheClosedSession: notFound(sessionId),
+				steeringOfANeverOpenedSession: notFound(never),
+				load: notFound(never),
+				resume: notFound(never),
+				fork: notFound(never),
+				loadOfTheStoredSession: { answered: expect.anything() },
+			});
+		} finally {
+			await acp.dispose();
+		}
+	});
+});
+
+it("tells the ACP client of a warning the session reported outside a prompt turn, by the event mapper's rule and text, and of no info notice", async () => {
+	await inAnAgentDir(async ({ cwd, factory, sessions }) => {
+		const texts: string[] = [];
+		const recorder = {
+			signal: new AbortController().signal,
+			closed: Promise.withResolvers<void>().promise,
+			extNotification: async () => undefined,
+			sessionUpdate: async ({ update }: { update: { content?: { text?: string } } }) => {
+				texts.push(update.content?.text ?? "");
+			},
+		} as unknown as AgentSideConnection;
+		const acp = new AcpAgent(recorder, factory);
+		try {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			const session = sessions[0]!;
+			session.emitNotice("info", "an info notice outside a turn", "usage");
+			session.emitNotice("warning", "a warning notice outside a turn", "usage");
+			// The close names the session: delivery of what was held for the bootstrap guard opens, before it answers.
+			await acp.closeSession({ sessionId });
+			expect(texts.filter(text => text.includes("notice outside a turn"))).toEqual([
+				"Warning: a warning notice outside a turn",
+			]);
+		} finally {
+			await acp.dispose();
+		}
+	});
 });

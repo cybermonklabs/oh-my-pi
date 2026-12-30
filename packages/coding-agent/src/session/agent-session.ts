@@ -4293,6 +4293,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
 			reportLostBashResult: lost => this.#tellLostBashResult(this.#eventListeners, lost),
+			reportLeftTranscriptStored: sessionFile => this.#dropLeftTranscriptWriteMessage(sessionFile),
 		};
 		this.#bash = new BashRunner(bashHost);
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
@@ -18473,6 +18474,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: Date.now(),
 			},
 			false,
+		);
+	}
+
+	/**
+	 * The transcript a session switch left has stored every Bash result it was said to lack (its storage recovered, or
+	 * its close stored them): the model is no longer told, in its next request, that the transcript lacks them. A
+	 * notice it already got said that transcript's close retries them, which is what happened.
+	 */
+	#dropLeftTranscriptWriteMessage(sessionFile: string): void {
+		this.#filterPendingNextTurnMessages(
+			message =>
+				!(
+					message.customType === "session-left-transcript-write-error" &&
+					isRecord(message.details) &&
+					message.details.sessionFile === sessionFile &&
+					message.details.retried === true
+				),
 		);
 	}
 

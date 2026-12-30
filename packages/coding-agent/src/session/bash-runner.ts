@@ -33,6 +33,8 @@ export interface BashSessionTarget {
 	detachedEntries?: WrittenBashResult[];
 	/** Reports how many of those results its storage lacks, when its write failure stands and that number grew. */
 	reportUnstored?: () => void;
+	/** Tells the live session that the detached destination now holds every result it was told the destination lacks. */
+	reportStored?: () => void;
 	/** Stops handing the detached destination's own write failures to the live session. */
 	stopReports?: () => void;
 }
@@ -123,6 +125,11 @@ export interface BashRunnerHost {
 	 * could not store. Its command may have answered success already, so this is the one report that reaches them.
 	 */
 	reportLostBashResult(lost: LostBashResult): void;
+	/**
+	 * Tells the live session that `sessionFile`, the transcript a session switch left, now holds every Bash result it
+	 * was told that transcript lacks: its storage recovered, or its close stored them.
+	 */
+	reportLeftTranscriptStored(sessionFile: string): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
@@ -484,8 +491,10 @@ export class BashRunner {
 	 * of those results the transcript lacks and that its close retries them (a `"retried"`
 	 * {@link LeftTranscriptWriteError}). The journal tells its observers once per failure, and a result appended while
 	 * the failure stands fails without a report of its own, so each append reports again while it stands, when the
-	 * number the transcript lacks has grown. Ends when the detached journal's close settles; that close names each
-	 * result it still cannot store (see {@link #closeDetached}).
+	 * number the transcript lacks has grown. Once the transcript holds what it was said to lack (its storage recovered,
+	 * or its close stored them), the live session is told so ({@link BashRunnerHost.reportLeftTranscriptStored}). Ends
+	 * when the detached journal's close settles; that close names each result it still cannot store (see
+	 * {@link #closeDetached}).
 	 */
 	#reportDetachedFailures(target: BashSessionTarget, detached: SessionManager): void {
 		const sessionFile = detached.getSessionFile();
@@ -498,6 +507,12 @@ export class BashRunner {
 			reported = unstored;
 			live.reportPersistenceError(new LeftTranscriptWriteError(sessionFile, unstored, cause, "retried"));
 		};
+		// What the live session was told the transcript lacks is stored now: it stops telling the model so.
+		const stored = () => {
+			if (reported === 0) return;
+			reported = 0;
+			this.#host.reportLeftTranscriptStored(sessionFile);
+		};
 		detached.leaveFailureReportsToOwner();
 		// A write can fail inside the append, before the entry it holds is in `detachedEntries`.
 		const unsubscribe = detached.onPersistenceError(error => queueMicrotask(() => report(error)));
@@ -505,11 +520,13 @@ export class BashRunner {
 			const failure = detached.getPersistenceFailure();
 			// A failure that cleared stored what it held: a later one counts from nothing again.
 			if (failure) report(failure);
-			else reported = 0;
+			else stored();
 		};
+		target.reportStored = stored;
 		target.stopReports = () => {
 			unsubscribe();
 			target.reportUnstored = undefined;
+			target.reportStored = undefined;
 		};
 	}
 
@@ -525,6 +542,7 @@ export class BashRunner {
 		target.detachedEntries = undefined;
 		try {
 			await detached.close();
+			target.reportStored?.();
 		} catch (error) {
 			nameUnstoredBashResults(entries, error, lost => this.#host.reportLostBashResult(lost));
 			throw error;

@@ -1589,6 +1589,7 @@ describe("a queued Bash result after a branch change", () => {
 			extensionRunner: () => undefined,
 			isStreaming: () => true,
 			reportLostBashResult: () => {},
+			reportLeftTranscriptStored: () => {},
 		});
 		for (const command of ["first", "second"]) {
 			runner.recordBashResult(command, {
@@ -1691,6 +1692,7 @@ describe("a queued Bash result the store refuses before writing it", () => {
 			extensionRunner: () => undefined,
 			isStreaming: () => true,
 			reportLostBashResult: () => {},
+			reportLeftTranscriptStored: () => {},
 		});
 		for (const command of ["first", "second"]) {
 			runner.recordBashResult(command, {

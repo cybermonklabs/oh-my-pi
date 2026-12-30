@@ -4,10 +4,11 @@
  * journal's close has failed, an error notice names every result its storage lacks and none it holds (a command that
  * answered success before learns of it only there), and the last command's caller gets the close's error. While the
  * journal lives, the live session's persistence observers hear how many results it lacks and that its close retries
- * them, and the model's next request carries that as a hidden notice with the latest count. A close that stores the
- * results names none. A session disposed before the commands end has no listener left: standard error and the error
- * log name what it lost. The session, its Bash runner, the switch and the file-backed journals are real; only each
- * command's completion (a user_bash hook), the storage's failed writes and the model's answer are injected.
+ * them, and the model's next request carries that as a hidden notice with the latest count, or none once the journal
+ * stored them after all. A close that stores the results names none. A session disposed before the commands end has
+ * no listener left: standard error and the error log name what it lost. The session, its Bash runner, the switch and
+ * the file-backed journals are real; only each command's completion (a user_bash hook), the storage's failed writes
+ * and the model's answer are injected.
  */
 import { expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -314,6 +315,37 @@ it("names nothing, and promises no loss, when the left journal's storage recover
 		stderr: [],
 	});
 	expect(row.shown.filter(message => message.includes("Nothing retries"))).toEqual([]);
+});
+
+it("tells the model of no lacking result once the left journal's storage recovers and its close stores both", async () => {
+	let fail = true;
+	let refused = 0;
+	const row = await runAcrossASwitch(
+		[FIRST, SECOND],
+		() => {
+			if (fail) refused++;
+			return fail;
+		},
+		{
+			beforeFinishing: command => {
+				if (command === SECOND) fail = false;
+			},
+			prompt: true,
+		},
+	);
+	expect(refused, "UNKNOWN: the storage failed no write before the recovery").toBeGreaterThan(0);
+	expect(
+		row.retriedCounts.length,
+		"UNKNOWN: the live session was never told the left journal lacks a result",
+	).toBeGreaterThan(0);
+	expect(row.saved, "UNKNOWN: the left journal does not hold both results").toEqual([FIRST, SECOND]);
+	expect(row.named).toEqual([]);
+	expect(row.request.length, "UNKNOWN: the model got no request").toBeGreaterThan(0);
+	expect(
+		row.request.filter(message => message.includes(row.leftFile)),
+		JSON.stringify(row.request),
+	).toEqual([]);
+	expect(row.hidden, JSON.stringify(row.hidden)).toEqual([]);
 });
 
 it("names on standard error and in the error log each result lost after the session was disposed", async () => {

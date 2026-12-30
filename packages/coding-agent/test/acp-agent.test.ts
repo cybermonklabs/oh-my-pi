@@ -1820,15 +1820,15 @@ describe("ACP agent", () => {
 		const harness = await createHarness();
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 
-		// An unknown session is a client error, not a server fault: it must
-		// surface as -32602 invalid params, not the generic -32603 a plain
-		// Error becomes.
+		// An unknown session is a client error, not a server fault: it is the
+		// not-found error (-32002) every other session request gives, not the
+		// generic -32603 a plain Error becomes.
 		await expect(
 			harness.agent.extMethod("_session/steering", {
 				sessionId: "missing-session",
 				prompt: [{ type: "text", text: "hi" }],
 			}),
-		).rejects.toThrow("unknown session");
+		).rejects.toMatchObject({ code: -32002, message: expect.stringContaining("missing-session") });
 		// Null/non-object params map to the method's -32602 contract, not the
 		// -32603 a TypeError dereference would surface as.
 		for (const badParams of [null, "steer", 42] as never[]) {
@@ -1916,7 +1916,7 @@ describe("ACP agent", () => {
 				(rejection: unknown) => rejection,
 			);
 		expect(unknownSessionError).toBeInstanceOf(RequestError);
-		expect((unknownSessionError as RequestError).code).toBe(-32602);
+		expect((unknownSessionError as RequestError).code).toBe(-32002);
 
 		harness.abortController.abort();
 		await Bun.sleep(0);

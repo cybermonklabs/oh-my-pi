@@ -118,6 +118,7 @@ import {
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
+	noticeMessageText,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 
@@ -164,6 +165,14 @@ const ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES = 3;
 
 /** Dispose of a session the server drops while it serves others ({@link AgentSessionDisposeOptions.ownedJobsEnd}). */
 const ACP_SESSION_DROP_DISPOSE: AgentSessionDisposeOptions = { ownedJobsEnd: "stop" };
+
+/**
+ * A session/load, session/resume or session/fork of an id no stored session has: the not-found error (-32002) the
+ * agent's other requests give for a session it does not hold, with the id named.
+ */
+function storedSessionNotFound(sessionId: string): RequestError {
+	return new RequestError(-32002, `ACP session not found: ${sessionId}`, { uri: sessionId });
+}
 
 /**
  * `<agentDir>/acp-session-handles.json` maps ACP handles whose durable session an
@@ -425,13 +434,13 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
-	/** Error messages the session reported outside a prompt turn before delivery opened (see #deliverSessionNotice). */
+	/** Errors and warnings the session reported outside a prompt turn before delivery opened (see #deliverSessionNotice). */
 	pendingSessionNotices: string[] | undefined;
 	/** The deliveries of those messages still in flight: a close answers after them. */
 	noticeDeliveries: Set<Promise<void>>;
 	/** Forwards the session journal's write failures to the client; ends once the session's disposal settles. */
 	persistenceErrorUnsubscribe: (() => void) | undefined;
-	/** The session is being disposed: of its lifetime events, only its error notices still go to the client. */
+	/** The session is being disposed: of its lifetime events, only its error and warning notices still go to the client. */
 	disposing: boolean;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
@@ -1062,9 +1071,14 @@ export class AcpAgent implements Agent {
 	/**
 	 * The close in flight for each session id, which has left {@link #sessions}: a session/close, a cancel whose
 	 * cleanup timed out, or this agent's dispose. A later close or cancel of that session waits for it and answers as
-	 * it does (see {@link #closeManagedSession}).
+	 * it does (see {@link #closeManagedSession}), and a session/load or session/resume of that id waits for it first.
 	 */
 	readonly #closingSessions = new Map<string, { record: ManagedSessionRecord; close: Promise<void> }>();
+	/**
+	 * Every close in flight, also two of one session id (a session loaded again while an earlier close of it still
+	 * ran): this agent's dispose waits for each of them, not only the latest of each id.
+	 */
+	readonly #closesInFlight = new Set<Promise<void>>();
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
@@ -1228,13 +1242,22 @@ export class AcpAgent implements Agent {
 		// A close already under way (a session/close that came first, a cancel whose cleanup timed out, or this agent's
 		// dispose) answers this one too: the client may drop the connection on the first answer, so none comes before
 		// the close has ended.
-		const record = this.#sessions.get(params.sessionId) ?? this.#closingSessions.get(params.sessionId)?.record;
+		const earlier = this.#closingSessions.get(params.sessionId);
+		const record = this.#sessions.get(params.sessionId) ?? earlier?.record;
 		// A session this agent does not hold (never, or no longer: a close or the dispose ended it) has no close left to
 		// wait for. It is named as not found: an empty answer would say a close of it ended here.
 		if (!record) throw RequestError.resourceNotFound(params.sessionId);
 		// The client named the session, so it knows it: what its teardown reports needs no bootstrap guard.
 		this.#activateLifetimeUpdates(record);
-		await this.#closeManagedSession(params.sessionId, record);
+		const close = this.#closeManagedSession(params.sessionId, record);
+		// An earlier record of this session id is still closing (a load of the id that was already opening when that
+		// close began registered a new record): this closes the record the agent holds now, and answers only once the
+		// earlier close has ended too, so no close of the session answers while a write of it is still held.
+		if (earlier && earlier.record !== record) {
+			this.#activateLifetimeUpdates(earlier.record);
+			await earlier.close.catch(() => undefined);
+		}
+		await close;
 		return {};
 	}
 
@@ -1880,12 +1903,9 @@ export class AcpAgent implements Agent {
 		if (typeof sessionId !== "string" || sessionId.length === 0) {
 			throw RequestError.invalidParams({ method: SESSION_STEERING_METHOD }, "sessionId required");
 		}
-		let record: ManagedSessionRecord;
-		try {
-			record = this.#getSessionRecord(sessionId);
-		} catch {
-			throw RequestError.invalidParams({ method: SESSION_STEERING_METHOD }, `unknown session: ${sessionId}`);
-		}
+		// A session the agent does not hold (never opened, closed, or ended by the dispose) is the not-found error
+		// (-32002) the agent's other session requests give.
+		const record = this.#getSessionRecord(sessionId);
 		this.#throwIfRecordClosed(record);
 
 		const promptBlocks = toSteeringPromptBlocks(params.prompt);
@@ -1958,6 +1978,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		await this.#waitForClose(sessionId);
 		const existing = this.#sessions.get(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
@@ -1970,6 +1991,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		await this.#waitForClose(sessionId);
 		const existing = this.#sessions.get(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
@@ -1981,6 +2003,21 @@ export class AcpAgent implements Agent {
 		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
 	}
 
+	/**
+	 * Waits until no close of `sessionId` is in flight. A session/load or session/resume of a session that is closing
+	 * opens its journal only once that close has written it, and the close settles with the record it closed: the
+	 * load makes no second record of the id while the first one still closes.
+	 */
+	async #waitForClose(sessionId: string): Promise<void> {
+		for (
+			let closing = this.#closingSessions.get(sessionId);
+			closing;
+			closing = this.#closingSessions.get(sessionId)
+		) {
+			await closing.close.catch(() => undefined);
+		}
+	}
+
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
 	async #findHandleSession(handle: string, cwd: string): Promise<StoredSessionInfo> {
 		await this.#handleWrites;
@@ -1988,7 +2025,7 @@ export class AcpAgent implements Agent {
 		const stored =
 			(moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
 			(await this.#findStoredSession(handle, cwd));
-		if (!stored) throw new Error(`ACP session not found: ${handle}`);
+		if (!stored) throw storedSessionNotFound(handle);
 		return stored;
 	}
 
@@ -2128,14 +2165,13 @@ export class AcpAgent implements Agent {
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		if (event.type === "notice") {
-			// A Bash result the session could not save (`describeLostBashResult`). While a prompt turn is live its own
-			// subscription maps it (see the event mapper's notice arm); outside one, and at the session's close, only
-			// this subscription is left to tell the client.
+			// A warning or error the session reported (a Bash result it could not save, among others). While a prompt
+			// turn is live its own subscription maps it (see the event mapper's notice arm); outside one, and at the
+			// session's close, only this subscription is left to tell the client, by the same rule and text.
 			const promptTurn = record.promptTurn;
 			const turnMapsIt = promptTurn !== undefined && !promptTurn.settled && !promptTurn.cancelRequested;
-			if (event.level === "error" && event.source === "bash" && !turnMapsIt) {
-				this.#deliverSessionNotice(record, event.message);
-			}
+			const text = noticeMessageText(event);
+			if (text !== undefined && !turnMapsIt) this.#deliverSessionNotice(record, text);
 			return;
 		}
 		if (record.disposing) return;
@@ -2194,10 +2230,10 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Sends `text`, an error the session reported outside a prompt turn, to the client as a message of its own: a Bash
-	 * result it could not save, or a write its journal failed. Held until the client knows the session (see
-	 * {@link #activateLifetimeUpdates}). Once the connection is gone, standard error gets it instead (see
-	 * {@link #writeUndeliverableNotice}).
+	 * Sends `text`, an error or warning the session reported outside a prompt turn, to the client as a message of its
+	 * own: a Bash result it could not save, or a write its journal failed, among others. Held until the client knows
+	 * the session (see {@link #activateLifetimeUpdates}). When the connection is gone, or its transport refuses the
+	 * send, standard error gets it instead (see {@link #writeUndeliverableNotice}).
 	 */
 	#deliverSessionNotice(record: ManagedSessionRecord, text: string): void {
 		if (this.#connection.signal.aborted) {
@@ -2217,15 +2253,17 @@ export class AcpAgent implements Agent {
 			},
 		});
 		this.#trackLifetimeDelivery(record, "notice", delivery);
-		const settled = delivery.catch(() => undefined);
+		// A send the transport refuses once it began (the client went away and the write fails with EPIPE while the
+		// connection's signal is still open) reached nobody: standard error gets the notice, beside the log's warning.
+		const settled = delivery.catch(() => this.#writeUndeliverableNotice(text));
 		record.noticeDeliveries.add(settled);
 		void settled.then(() => record.noticeDeliveries.delete(settled));
 	}
 
 	/**
-	 * A session notice the client can no longer get (its connection is gone, or the session's disposal ended while the
-	 * notice was still held for the bootstrap guard) goes to standard error, as a session with no listener left writes
-	 * a lost Bash result there.
+	 * A session notice the client can no longer get (its connection is gone, its transport refused the send, or the
+	 * session's disposal ended while the notice was still held for the bootstrap guard) goes to standard error, as a
+	 * session with no listener left writes a lost Bash result there.
 	 */
 	#writeUndeliverableNotice(text: string): void {
 		process.stderr.write(`${text}\n`);
@@ -2265,6 +2303,8 @@ export class AcpAgent implements Agent {
 	}
 
 	async #resolveForkSourceSessionPath(sessionId: string): Promise<string> {
+		// A fork of a session that is closing reads its journal once the close has written it.
+		await this.#waitForClose(sessionId);
 		const loaded = this.#sessions.get(sessionId);
 		if (loaded) {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
@@ -2279,9 +2319,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const storedSession = await this.#findStoredSessionById(sessionId);
-		if (!storedSession) {
-			throw new Error(`ACP session not found: ${sessionId}`);
-		}
+		if (!storedSession) throw storedSessionNotFound(sessionId);
 		return storedSession.path;
 	}
 
@@ -3756,8 +3794,10 @@ export class AcpAgent implements Agent {
 			await this.#disposeSessionRecord(record, options);
 		})();
 		this.#closingSessions.set(sessionId, { record, close });
+		this.#closesInFlight.add(close);
 		const settled = () => {
 			if (this.#closingSessions.get(sessionId)?.close === close) this.#closingSessions.delete(sessionId);
+			this.#closesInFlight.delete(close);
 		};
 		void close.then(settled, settled);
 		return close;
@@ -3829,9 +3869,12 @@ export class AcpAgent implements Agent {
 				}),
 			);
 			this.#sessions.clear();
-			// A close already in flight is part of this teardown too.
-			const closing = Array.from(this.#closingSessions.values(), ({ close }) => close.catch(() => undefined));
-			await Promise.all([...closes, ...closing]);
+			// Every close already in flight is part of this teardown too, two of one session id as well (see
+			// #closesInFlight), and so is one that starts while it waits.
+			while (this.#closesInFlight.size > 0) {
+				await Promise.all(Array.from(this.#closesInFlight, close => close.catch(() => undefined)));
+			}
+			await Promise.all(closes);
 
 			const initialSession = this.#initialSession;
 			this.#initialSession = undefined;
