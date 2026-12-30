@@ -65,7 +65,7 @@ import { loadAllExtensions } from "../../modes/components/extensions/state-manag
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
-import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
@@ -3522,22 +3522,30 @@ export class AcpAgent implements Agent {
 		// cold revives. Build a reviver scoped to just this session instead. The
 		// lifecycle asks it, with every other session's, before a spawn reclaims
 		// a parked agent's id, so no spawn takes the id of an agent a session can
-		// revive; disposing the session removes it.
-		const reviverFactory = createPersistedSubagentReviverFactory({
-			session: record.session,
-			authStorage: record.session.modelRegistry.authStorage,
-			modelRegistry: record.session.modelRegistry,
-			settings: record.session.settings,
-			enableLsp: cfgTaskEnableLsp.get(record.session.settings) !== false,
-			// MCP servers here belong to the ACP client (`#configureMcpServers`,
-			// which may run after this point), never to workspace `.mcp.json`.
-			mcpManager: () => record.mcpManager,
-		});
+		// revive; disposing the session removes it. A session with or without an
+		// extension runner registers one. A session built with no model registry
+		// has no auth to revive an agent with: it gets no reviver and still
+		// configures.
 		record.removeReviverFactory?.();
-		record.removeReviverFactory = AgentLifecycleManager.global().addSessionReviverFactory(
-			reviverFactory,
-			`the reviver factory of ACP session ${record.protocolSessionId}`,
-		);
+		record.removeReviverFactory = undefined;
+		let reviverFactory: PersistedSubagentReviverFactory | undefined;
+		const modelRegistry = record.session.modelRegistry as AgentSession["modelRegistry"] | undefined;
+		if (modelRegistry) {
+			reviverFactory = createPersistedSubagentReviverFactory({
+				session: record.session,
+				authStorage: modelRegistry.authStorage,
+				modelRegistry,
+				settings: record.session.settings,
+				enableLsp: cfgTaskEnableLsp.get(record.session.settings) !== false,
+				// MCP servers here belong to the ACP client (`#configureMcpServers`,
+				// which may run after this point), never to workspace `.mcp.json`.
+				mcpManager: () => record.mcpManager,
+			});
+			record.removeReviverFactory = AgentLifecycleManager.global().addSessionReviverFactory(
+				reviverFactory,
+				`the reviver factory of ACP session ${record.protocolSessionId}`,
+			);
+		}
 
 		const extensionRunner = record.session.extensionRunner;
 		if (!extensionRunner) {

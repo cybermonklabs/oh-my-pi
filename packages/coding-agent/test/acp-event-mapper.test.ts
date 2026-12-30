@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import path from "node:path";
@@ -23,6 +23,7 @@ import {
 	mapToolKind,
 	normalizeReplayToolArguments,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { expectAcpStructure } from "./helpers/acp-schema";
@@ -111,6 +112,48 @@ class ReplayTestSession {
 	}
 
 	async refreshMCPTools(_tools: unknown): Promise<void> {}
+}
+
+/** A replay session that has a model registry, and still no extension runner. */
+class ReplayTestSessionWithRegistry extends ReplayTestSession {
+	modelRegistry = { authStorage: {} };
+}
+
+/**
+ * Opens one ACP session that `makeSession` builds and returns the names of the reviver factories its configuration
+ * registered for it. No factory reaches the process's lifecycle.
+ */
+async function reviverFactoriesOfNewSession(
+	makeSession: (cwd: string, sessionDir: string) => ReplayTestSession,
+): Promise<string[]> {
+	const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-reviver-"));
+	const cwd = path.join(root, "cwd");
+	const names: string[] = [];
+	const lifecycle = AgentLifecycleManager.global();
+	const register = spyOn(lifecycle, "addSessionReviverFactory").mockImplementation((_factory, name) => {
+		names.push(name);
+		return () => {};
+	});
+	const abortController = new AbortController();
+	try {
+		await fs.promises.mkdir(cwd, { recursive: true });
+		const connection = {
+			sessionUpdate: async () => {},
+			signal: abortController.signal,
+			closed: Promise.resolve(),
+		} as unknown as AgentSideConnection;
+		const agent = new AcpAgent(
+			connection,
+			async (sessionCwd: string) => makeSession(sessionCwd, path.join(root, "sessions")) as unknown as AgentSession,
+			makeSession(cwd, path.join(root, "initial-session")) as unknown as AgentSession,
+		);
+		const created = await agent.newSession({ cwd, mcpServers: [] });
+		return names.filter(name => name.endsWith(`ACP session ${created.sessionId}`));
+	} finally {
+		register.mockRestore();
+		abortController.abort();
+		await fs.promises.rm(root, { recursive: true, force: true });
+	}
 }
 
 describe("ACP event mapper", () => {
@@ -959,6 +1002,15 @@ describe("ACP event mapper", () => {
 			abortController.abort();
 			await fs.promises.rm(root, { recursive: true, force: true });
 		}
+	});
+	it("configures an ACP session with no extension runner and no model registry, and no reviver", async () => {
+		const names = await reviverFactoriesOfNewSession((cwd, dir) => new ReplayTestSession(cwd, dir));
+		expect(names).toEqual([]);
+	});
+	it("registers the reviver of an ACP session with a model registry and no extension runner", async () => {
+		const names = await reviverFactoriesOfNewSession((cwd, dir) => new ReplayTestSessionWithRegistry(cwd, dir));
+		expect(names).toHaveLength(1);
+		expect(names[0]).toStartWith("the reviver factory of ACP session ");
 	});
 	it("builds replayed bash tool calls from JSON string arguments", () => {
 		const replayArgs = normalizeReplayToolArguments(JSON.stringify({ command: "npm test", cwd: "/repo" }));
