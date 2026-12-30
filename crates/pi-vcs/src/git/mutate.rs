@@ -3016,7 +3016,7 @@ fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> libc::c_int {
 			from.as_ptr(),
 			libc::AT_FDCWD,
 			to.as_ptr(),
-			libc::RENAME_NOREPLACE,
+			0, // MUTANT: no RENAME_NOREPLACE, so an empty directory at `to` is replaced.
 		)
 	}
 }
