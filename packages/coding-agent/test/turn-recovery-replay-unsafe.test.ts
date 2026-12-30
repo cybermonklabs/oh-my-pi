@@ -15,6 +15,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
 
@@ -107,7 +108,9 @@ function codexQuota(content: Block[] = []): AssistantMessage {
 }
 
 function reminderText(message: AgentMessage | undefined): string {
-	if (message?.role !== "developer") throw new Error("expected developer reminder");
+	if (message?.role !== "custom" || message.customType !== CONTINUE_REMINDER_MESSAGE_TYPE) {
+		throw new Error("expected the continue reminder");
+	}
 	return typeof message.content === "string"
 		? message.content
 		: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
@@ -170,6 +173,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		scheduleAgentContinue: () => {},
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
+		persistAppendedMessage: () => {},
+		messagesStored: async () => {},
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",

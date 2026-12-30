@@ -9,6 +9,7 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -123,6 +124,32 @@ describe("AgentSession per-turn prune persistence", () => {
 		// Rewinding to before the prune delta restores the original tool result on the new branch.
 		reloaded.branch(prePruneLeafId);
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
+	});
+
+	it("keeps a turn that fails as its prune rebuilds the context, live and after a reopen", async () => {
+		const { session, sessionManager } = setup();
+		const failed: AssistantMessage = {
+			...grepCall("call-failed", "FIXME"),
+			stopReason: "error",
+			errorMessage: "400 invalid_request_error: bad thing in stream",
+		};
+		const unrun: ToolResultMessage = {
+			...toolResult("call-failed", "grep", "Tool call was not executed."),
+			details: { __synthetic: true, source: "assistant_stop_error", executed: false },
+			isError: true,
+		};
+		await commitTurn(session, [failed, unrun]);
+		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+
+		await sessionManager.flush();
+		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
+		const nextRequest = (messages: AgentMessage[]) => convertToLlm([...messages, user("Go on.")]);
+		const live = nextRequest(session.agent.state.messages);
+		expect(live.slice(-3).map(message => message.role)).toEqual(["assistant", "toolResult", "user"]);
+		expect(nextRequest(reloaded.buildSessionContext().messages).map(message => message.role)).toEqual(
+			live.map(message => message.role),
+		);
+		expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "error" });
 	});
 
 	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {

@@ -70,7 +70,9 @@ Beyond `isRetryableError(...)`, empty generic aborts may enter the same retry en
 
 Non-retryable hard errors may consult a configured fallback chain when switching models is the recovery; without a successful switch they do not back off and retry the same failing model. `retry.fallbackOn` narrows which errors consult a chain: `usage-limit` keeps every other error on the current model (retryable ones back off and retry until the budget runs out, hard errors surface), and `except-usage-limit` keeps usage limits off the chain. Fireworks Fast-to-base degradation is an intrinsic one-shot safety net and can run even when `retry.enabled` is false.
 
-Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective developer reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.
+Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.
+
+These reminders (`stream-stall-continue.md`; `malformed-function-call-retry.md` or `schema-enforcement-retry.md`) are hidden `continue-reminder` custom messages, stored right after the turn they continue. The model reads them as developer messages.
 
 Retry state is owned by `TurnRecovery`:
 
@@ -277,6 +279,24 @@ ACP delivers retry progress through JSON-RPC extension notifications.
 
 Error messages omit local HTTP request diagnostics. The agent buffers these live notifications until the client knows the session. Session replay reads the stored transcript.
 
+## Failed turns across rebuilds
+
+The live context keeps a failed or aborted turn until something drops it, and each request meanwhile sends that turn, its tool calls with their results, and its effort and tool changes. A context rebuilt from the session file (reopen, `/resume`, compaction) sends the same:
+
+- **A turn nothing dropped** does not stand in the rebuilt context, which must neither end on it nor continue from it. The message before it carries the turn and its paired tool results (`left-out-turns.ts`). They go back into the request, before extension `context` hooks run, once a later conversation turn follows. An `excludeFromContext` row, an eval snapshot or a custom message that started no turn does not count as one, and a later assistant turn means a retry replaced the carried one.
+- **A turn that was continued** stays in place: one an automatic retry preserved with its tool results (marked `continued: true`, live too, so a later attempt of the chain leaves it alone), and one a `continue-reminder` follows. A reminder whose turn a compaction cut off is left out.
+- **A turn that was dropped** stays out with its tool results. A `retry-replaced-turn` entry names it: `{ entryId }` when Retry or a bare resume replaced it, `{ entryId, dropped: true }` when an automatic retry, a dead end (a payload no compaction can shrink, a terminal request-body timeout) or a `discard`-mode rule interrupt took it out. The mark stands behind the turn's results and any hook context after them; what follows the mark belongs to no dropped turn. It sits on the branch, so a branch that leaves the tree before it has the turn again.
+
+A mark that cannot be stored is logged as a warning, and the retry goes on.
+
+A running session rebuilds its context too (a superseded tool result pruned, a compaction, a model switch), so a turn that just failed can already ride on the message before it. Recovery looks a turn up with the carried ones in their places (`expandLeftOutTurns`).
+
+A manual Retry decides from the live context with the carried turns in their places. It removes only the turn it selects and that turn's paired results; earlier failures and the rows between them stay. When a later failure was dropped from the context (a request too large), Retry selects that one and leaves the failed turn the context ends in. So it selects the same turn before and after a reopen, except after a refusal: a refused request leaves only a `provider_refusal` entry and no turn, so a reopened session's Retry selects the failed turn the context ends in, or finds nothing to retry. When the context holds no failed turn at its end, Retry looks for one in the stored transcript: a turn that was only dropped can still be selected, one that Retry or a recovered automatic retry replaced cannot. A context that ends in a `continue-reminder` keeps both the reminder and its turn.
+
+Custom messages are stored with `startedTurn: true` when a run takes them as input. That is how a rebuild tells a turn-starting message from a note. In a session written before the field existed, no custom message ends a failed turn by itself.
+
+Restored failed replies are matched to their entries by entry id, since the context can hold other text than the file (unmasked secrets).
+
 ## Permanent stop conditions
 
 Retry stops and will not auto-continue when any of these occur:
@@ -294,7 +314,7 @@ A new retry chain can still start later on a future retryable error after counte
 ## Operational caveats
 
 - Classification uses normalized `AIError` flags/status plus provider-aware text fallback; it is not limited to structured errors or to regex matching alone.
-- Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps that error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). The terminal transcript and session tree show a dim note with a preview of the error. For model fallback, it names the successful request's provider/model route, not the upstream model chosen by that provider. This display works both live (via the success event's `retryErrors`) and after reopening the session. The error entries remain excluded from rebuilt LLM context.
+- Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps that error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). The terminal transcript and session tree show a dim note with a preview of the error. For model fallback, it names the successful request's provider/model route, not the upstream model chosen by that provider. This display works both live (via the success event's `retryErrors`) and after reopening the session. The error entries remain excluded from rebuilt LLM context, except a turn the retry preserved and continued from (`continued: true`).
 - `RpcSessionState` currently exposes `autoCompactionEnabled` but not an `autoRetryEnabled` field; RPC callers must track their own toggle state or query settings through other APIs.
 - Model fallback changes append temporary `model_change` entries and may later restore the primary model when its cooldown expires, depending on `retry.fallbackRevertPolicy`.
 - A same-provider Anthropic fallback candidate is skipped while the latest assistant turn carries signed or redacted thinking from a different model and another attempt on the signing model follows; a classifier refusal, account-policy denial, non-retryable error, wait past `retry.maxDelayMs`, spent retry budget, or (only when `retry.rateLimitWalksChain` is `true`) a rate limit on the signing model moves to that candidate, and Anthropic drops the earlier thinking blocks the new model cannot read. The exception is a usage-limit wait past `retry.maxDelayMs` that the authoritative usage-reset opt-in (`retry.waitForUsageReset`) waits out: the signing model is retried after the reset, so the candidate stays skipped. While a classifier refusal's fallback credit can still be redeemed, only the credit's target models pass.

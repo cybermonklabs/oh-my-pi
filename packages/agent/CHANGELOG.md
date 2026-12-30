@@ -11,6 +11,7 @@
 ### Fixed
 
 - `Tokenizer.countsAlike` now also compares the model's identity (API, provider and id), which decides which turns a model that filters reasoning history takes for its own, and its deployment (an Anthropic `officialEndpoint` or prefix-bound thinking), which decides whether another Claude model's signed thinking can be replayed natively (the request may still drop it, for example after a history rewrite). Two identities never compare equal unless all three fields are equal, whatever characters a provider or id holds. `Agent.setModel` and every caller that keeps a Tokenizer while `countsAlike` holds counted a model that differs only there with the rules of the model before it
+- Added `CustomMessage.startedTurn`, set on a custom message that a run took as its input.
 
 ## [19.8.16] - 2026-12-29
 

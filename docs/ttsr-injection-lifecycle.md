@@ -139,14 +139,14 @@ Abort is not blocked on extension callbacks.
 
 ## 4. Retry scheduling, context mode, and reminder injection
 
-After the 50ms timeout, the scheduled task first verifies that its retry token, prompt generation, abort-pending state, and target assistant message are still current. If any check fails, it clears pending TTSR state and resolves the resume gate without retrying. Otherwise it:
+After the 50ms timeout, the scheduled task waits for the interrupted run to settle and, with `contextMode === "discard"`, for its messages to be stored. It then verifies that its retry token, prompt generation, abort-pending state, and target assistant message are still current. If any check fails, it clears pending TTSR state and resolves the resume gate without retrying. Otherwise it:
 
 1. clears the abort-pending flag and per-tool reminder buckets
 2. reads `ttsrManager.getSettings().contextMode`
-3. if `contextMode === "discard"`, drops the targeted partial assistant output with `agent.replaceMessages(...slice(0, targetAssistantIndex))`
+3. if `contextMode === "discard"`, records the targeted partial assistant turn and an empty aborted tail, each with a `retry-replaced-turn` entry (`dropped: true`), and then takes them, the turn's tool results and the hook context after those out of the agent's messages; a rebuilt context leaves the same out
 4. builds injection content from pending rules using `ttsr-interrupt.md` — this is the abort/retry path, where the rule did interrupt the output, so the interrupting template is the truthful one
-5. appends a hidden runtime custom message and persists a matching `custom_message` entry with `customType: "ttsr-injection"` and `details.rules`
-6. marks/persists those rule names through a `ttsr_injection` entry and schedules a continuation with the session's agent-continue scheduler. If the interrupted run is still busy, the scheduler waits for it to settle and retries; skipped or failed continuations release the resume gate.
+5. appends a hidden runtime custom message and stores it, after the entries of the interrupted turn, as a `custom_message` entry with `customType: "ttsr-injection"`, `details.rules` and `startedTurn: true`
+6. marks/persists those rule names through a `ttsr_injection` entry and schedules a continuation with the session's agent-continue scheduler. If the interrupted run is still busy, the scheduler waits for it to settle and retries; a continuation that is skipped, fails, or ends without a reply (a cost cap or another gate stopped it before its request, or the run's deadline had passed) releases the resume gate, so the prompt returns.
 
 Template payload is:
 
@@ -161,7 +161,7 @@ Pending injections are cleared after content generation.
 
 ### `contextMode` behavior on partial output
 
-- `discard`: partial/aborted assistant message is removed before retry.
+- `discard`: the partial/aborted assistant turn is removed before retry, live and in every rebuilt context. Messages that arrived after it stay.
 - `keep`: partial assistant output remains in conversation state; reminder is appended after it.
 
 ### Non-interrupting matches

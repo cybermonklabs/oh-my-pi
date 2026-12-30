@@ -11845,6 +11845,7 @@ export class SessionManager {
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model
 	 * @param tag Caller correlation id of the input the message came from
+	 * @param startedTurn A run took the message as its input
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -11905,6 +11906,7 @@ export class SessionManager {
 			message.excludeFromContext,
 			message.promptPrelude,
 			message.tag,
+			message.startedTurn,
 		);
 	}
 

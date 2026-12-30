@@ -692,7 +692,10 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	promptPrelude?: boolean;
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
-	/** True only when this custom message was an actual input to a model turn, not a stored note. */
+	/**
+	 * A run took this message as its input. Absent on a message recorded without a turn, and on every entry written
+	 * before the field existed.
+	 */
 	startedTurn?: boolean;
 }
 

@@ -1041,7 +1041,9 @@ export class SessionMaintenance {
 	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
 		const compaction = getReadableCompactionEntry(entries, this.#model);
 		const compactionIndex = compaction ? entries.lastIndexOf(compaction) : -1;
-		const resetIndex = entries.findLastIndex(entry => entry.type === "reset_boundary");
+		// Every turn asks: a compaction ends the search, since only a reset behind it bounds the history.
+		let resetIndex = entries.length - 1;
+		while (resetIndex > compactionIndex && entries[resetIndex]!.type !== "reset_boundary") resetIndex--;
 		// After a reset with nothing behind it, the reset itself bounds an empty history.
 		if (resetIndex > compactionIndex) return entries[Math.min(resetIndex + 1, entries.length - 1)]!.id;
 		return compaction?.firstKeptEntryId || compaction?.providerReplayThroughEntryId || compaction?.id;

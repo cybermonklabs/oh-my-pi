@@ -1940,6 +1940,11 @@ export interface AssistantMessage {
 	credentialId?: number;
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
+	/**
+	 * An automatic retry continued from this failed turn and its tool results instead of replacing it, so the live
+	 * context keeps the turn, and one rebuilt from the session does too.
+	 */
+	continued?: true;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;

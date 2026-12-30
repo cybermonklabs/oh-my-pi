@@ -33,6 +33,7 @@ export interface CustomMessageEntryLike extends Pick<Message, "shakeRewriteAt"> 
 	details?: unknown;
 	display: boolean;
 	attribution?: MessageAttribution;
+	startedTurn?: boolean;
 	excludeFromContext?: boolean;
 	tag?: string;
 }
@@ -56,6 +57,7 @@ export function customMessageEntryMessage(
 		attribution,
 		normalized.excludeFromContext,
 	);
+	if (entry.startedTurn === true) message.startedTurn = true;
 	if (entry.shakeRewriteAt !== undefined) message.shakeRewriteAt = entry.shakeRewriteAt;
 	if (entry.tag !== undefined) message.tag = entry.tag;
 	return message;

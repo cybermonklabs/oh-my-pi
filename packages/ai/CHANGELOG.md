@@ -11,6 +11,7 @@
 ### Fixed
 
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
+- Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
 
 ## [19.9.0] - 2026-12-29
 

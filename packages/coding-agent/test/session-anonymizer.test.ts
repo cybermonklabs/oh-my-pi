@@ -49,6 +49,19 @@ describe("SessionAnonymizer", () => {
 		expect(JSON.stringify(output)).not.toContain("launch codes");
 	});
 
+	test("keeps the marks a rebuilt context reads: a kept failed turn and a run's input", () => {
+		const failed = msg({ role: "assistant", content: [], stopReason: "error", continued: true, timestamp: 1 });
+		expect(at(failed, "message", "continued")).toBe(true);
+		const input = anonymizer.entry({
+			type: "custom_message",
+			customType: "card",
+			content: "acme",
+			startedTurn: true,
+		});
+		expect(at(input, "startedTurn")).toBe(true);
+		expectAbsent(json(failed, input), SECRET_WORDS);
+	});
+
 	test("redacts turn content, keeps metadata, and maps tool args consistently across copies", () => {
 		const usage = { input: 120, output: 30, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { total: 0.01 } };
 		const grepId = "toolu_01MNY3aqvM6YV4Bg";

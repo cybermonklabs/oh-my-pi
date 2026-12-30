@@ -813,6 +813,43 @@ describe("what the cut leaves whole", () => {
 		}).toEqual({ whole: 0, decided: 1, cold: true });
 	});
 
+	// The pass runs after every turn: looking through a long session's summarized part would delay each reply's end.
+	it("finds where a turn's stale-result pass starts without looking behind the newest compaction", async () => {
+		const manager = SessionManager.inMemory();
+		for (let turn = 1; turn <= 500; turn++) {
+			manager.appendMessage(user(`u${turn}`));
+			manager.appendMessage(assistant(`a${turn}`));
+		}
+		manager.appendCompaction("summary", undefined, manager.getBranch().at(-1)!.id, 1000);
+		const last = assistant("after the compaction");
+		manager.appendMessage(last);
+		const boundary = manager.getBranch().findIndex(entry => entry.type === "compaction");
+		const view = manager.getModelBranchView();
+		const read = new Set<number>();
+		vi.spyOn(manager, "getModelBranchView").mockReturnValue(
+			new Proxy(view, {
+				get(target, key) {
+					if (typeof key === "string" && /^\d+$/.test(key)) read.add(Number(key));
+					return Reflect.get(target, key);
+				},
+			}),
+		);
+		const host = {
+			agent: new Agent({ initialState: { model: claude, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			model: () => claude,
+			promptGeneration: () => 0,
+			planReferencePath: () => undefined,
+			sessionManager: manager,
+		} as unknown as SessionMaintenanceHost;
+
+		await new SessionMaintenance(host).checkCompaction(last);
+
+		expect(read.has(boundary)).toBe(true);
+		// The entry the compaction kept is where the pass starts, right before the compaction itself.
+		expect([...read].filter(index => index < boundary - 1)).toEqual([]);
+	});
+
 	// A warning stamped on the newest compaction moves no cut: the next re-cool and build must not decide every entry.
 	it("decides only the entries a compaction patch touched when it changes no input of the cold policy", async () => {
 		using dir = TempDir.createSync("@omp-cold-boundary-");
