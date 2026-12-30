@@ -137,10 +137,6 @@ class JobFeedMirror implements JobWidgetInputs {
 	}
 }
 
-/** Each worker registration's row identity, independent of its display id. */
-const registrationIds = new WeakMap<AsyncJob, number>();
-let nextRegistrationId = 1;
-
 /** Cloneable projection of a main job row. */
 export function toJobWire(job: AsyncJob): AsyncJobWire {
 	const process = job.process;
@@ -189,7 +185,6 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 				}
 			: undefined,
 		hasWidgetInputs: job.widgetInputs !== undefined,
-		registrationId: registrationIds.get(job),
 	};
 }
 
@@ -300,14 +295,8 @@ function serveManager(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
-		onDeliverySettled: (manager, listener) =>
-			subscriptions.track(
-				threadId,
-				manager.onDeliverySettled(() => ignoreSettle(listener())),
-			),
 		register: (manager, type, label, run, options) => {
 			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
-<<<<<<< HEAD
 			const opts = mainRegisterOptions(options, feed);
 			const release = options?.outputs && peer.retain?.();
 			const stop = release && subscriptions.track(threadId, release);
@@ -324,15 +313,13 @@ function serveManager(
 				const id = manager.register(
 					type,
 					label,
-					ctx => {
-						const wire: WireRunContext = {
-							jobId: ctx.jobId,
-							signal: toWireSignal(ctx.signal),
-							reportProgress: ctx.reportProgress,
-							markRunning: ctx.markRunning,
-							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-						};
-						return run(wire);
+					async ctx => {
+						const context = workerRunContext(ctx, feed);
+						try {
+							return await run(context.wire);
+						} finally {
+							context.revoke();
+						}
 					},
 					opts,
 				);
@@ -341,45 +328,6 @@ function serveManager(
 				stop?.();
 				throw error;
 			}
-||||||| 571236a1085b
-			return manager.register(
-				type,
-				label,
-				ctx => {
-					const wire: WireRunContext = {
-						jobId: ctx.jobId,
-						signal: toWireSignal(ctx.signal),
-						reportProgress: ctx.reportProgress,
-						markRunning: ctx.markRunning,
-						pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-					};
-					return run(wire);
-				},
-				mainRegisterOptions(options, feed),
-			);
-=======
-			const id = manager.register(
-				type,
-				label,
-				async ctx => {
-					const context = workerRunContext(ctx, feed);
-					try {
-						return await run(context.wire);
-					} finally {
-						context.revoke();
-					}
-				},
-				mainRegisterOptions(options, feed),
-			);
-			const registrationId = nextRegistrationId++;
-			const job = manager.getJob(id);
-			if (job) {
-				registrationIds.set(job, registrationId);
-				const onDiscard = options?.onDiscard;
-				if (onDiscard) manager.onForegroundDiscard(job, () => ignoreSettle(onDiscard(id, registrationId)));
-			}
-			return { id, registrationId };
->>>>>>> 899836acd5f0
 		},
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),

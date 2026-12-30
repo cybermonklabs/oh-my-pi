@@ -81,8 +81,6 @@ export interface AsyncJobWire {
 	};
 	/** Whether the job offers widget inputs on the root's thread. */
 	readonly hasWidgetInputs: boolean;
-	/** Identity of this worker registration on main; no later row carries the same identity. */
-	readonly registrationId?: number;
 }
 
 /** New text of one widget source since the previous delta. */
@@ -141,8 +139,6 @@ export interface WireRegisterOptions {
 	readonly intent?: string;
 	readonly toolCallId?: string;
 	readonly feed?: WireJobFeed;
-	/** Main discarded this released foreground row; never called after promotion. */
-	readonly onDiscard?: WireCallback<[jobId: string, registrationId: number]>;
 }
 
 /** The run context main hands a worker job body. */
@@ -183,16 +179,9 @@ export type AsyncJobManagerProtocol = {
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
-	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
-<<<<<<< HEAD
 		Pick<AsyncJob, "id" | "generation">
-||||||| 571236a1085b
-		string
-=======
-		{ id: string; registrationId: number }
->>>>>>> 899836acd5f0
 	>;
 	publishCompleted: RpcMethod<
 		[
@@ -217,15 +206,9 @@ export type AsyncJobManagerProtocol = {
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getAllJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
-<<<<<<< HEAD
 	/** `computeOwnerWake` on main; `registry` arrives as main's own registry. */
 	ownerWake: RpcMethod<[registry: AgentRegistryApi | undefined, agentId: string | undefined], OwnerWake>;
-	backgroundJob: RpcMethod<[jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">], boolean>;
-||||||| 571236a1085b
-	backgroundJob: RpcMethod<[jobId: string], boolean>;
-=======
 	backgroundJob: RpcMethod<[jobId: string, options?: AsyncJobBackgroundOptions], boolean>;
->>>>>>> 899836acd5f0
 	releaseForegroundJob: RpcMethod<[jobId: string], void>;
 	setForegroundWindowSpent: RpcMethod<[jobId: string, generation: number, spent: boolean | undefined], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined, holdingOnly?: boolean], AsyncJobDeliveryState>;
