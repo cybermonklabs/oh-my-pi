@@ -154,6 +154,11 @@
 - Under `session.storage: sql`, a launch that ends by an exit of its own after it took its session's lease (an unknown flag, no usable model, an `@file` that does not exist, a usage error found after startup, `--api-key` without a model, a cancelled startup picker) gives the lease back before it exits, and so do RPC mode's exits after it disposes its session and shutdown through the fallback command context of a session built without an extension runner; they left the row for 30 s before. An `OMP_SESSION_EXCLUSIVE=1` stop gives back the claims its store still holds before it exits.
 - On Linux, the shared daemon keeps its `omp daemon` process name during startup, and CLI worker threads preserve their host's process title ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar))
 - The agent no longer skips a rate-limit retry when an earlier reply's `message_end` handlers finish after the retry begins ([#25021](https://github.com/can1357/oh-my-pi/pull/25021) by [@sjawhar](https://github.com/sjawhar))
+- Without a session file, a subagent launch refused because another agent already holds its id no longer leaves its temporary directory behind, and an adopted subagent that an SDK host disposes itself now releases what it held (its temporary transcript and output, or a retained worktree).
+- Without a session file, a kept-alive subagent whose adoption the lifecycle refuses (another agent took its id) no longer keeps its temporary directory for the life of the process.
+- An isolated kept-alive subagent whose release starts before its run's end capture (its session disposed itself before or during that capture) now captures the run's patch first; the release removed the worktree that capture reads.
+- Without a session file, evicting a kept-alive subagent's delivered result while a release of the subagent (or a park whose session a host then removed) still disposes its session no longer deletes the transcript that dispose writes; the temporary directory goes once that release has finished.
+- A subagent whose session cleanup outlived its run and then failed (the link to its worker closed) no longer leaves its temporary directory or its isolated worktree behind.
 
 ## [19.9.0] - 2026-12-29
 
