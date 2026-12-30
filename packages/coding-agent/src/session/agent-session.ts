@@ -151,11 +151,13 @@ import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import { type LoadAdvisorTranscriptCostsOptions, loadAdvisorTranscriptCosts } from "../advisor";
 import {
+	type AsyncJobDeliveryOutcome,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
 	type AsyncJobManagerView,
 	type AsyncJobRegistrationRef,
 	type AsyncJobView,
+	DELIVERY_REFUSED,
 } from "../async";
 import { holdsAnAsk } from "../irc/owner-report";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
@@ -7245,14 +7247,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (spilling oversized output to an artifact), enqueue it as an async-result
 	 * follow-up, and settle only after the yield queue injects or discards it.
 	 * This keeps the job body recoverable through `proc://` while injection is pending.
+	 *
+	 * A message's failure notice this session did not put in its transcript is
+	 * refused ({@link DELIVERY_REFUSED}), never settled as taken: the session is
+	 * disposing, or a transition (`/new`, a switch, a branch, a context reset)
+	 * began another conversation, before the notice reached the transcript. The
+	 * manager then counts no delivery and sends the notice on to the next owner
+	 * captured with it. A result of any other kind goes with the conversation it
+	 * belonged to: its registration is retired with it.
 	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerView,
 		jobId: string,
 		text: string,
 		job?: AsyncJobView,
-	): Promise<void> {
-		if (this.#isDisposed) return;
+	): Promise<AsyncJobDeliveryOutcome> {
+		const refused = job?.type === "message" ? DELIVERY_REFUSED : undefined;
+		if (this.#isDisposed) return refused;
 		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
 		// A job of a transcript a switch committed away from: retired with it.
 		if (manager.isRegistrationRetired(job?.registration)) return;
@@ -7262,18 +7273,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch) return;
+		if (this.#isDisposed) return refused;
+		if (epoch !== this.#asyncDeliveryEpoch) return refused;
 		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
-			jobId,
-			result: formatted,
-			job,
-			durationMs,
-			epoch,
-		});
+		try {
+			await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
+				jobId,
+				result: formatted,
+				job,
+				durationMs,
+				epoch,
+			});
+		} catch (error) {
+			// The queue discarded the entry before it reached the transcript, as the session closed or left this
+			// conversation: a message's notice goes on.
+			if (refused !== undefined && (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch)) return refused;
+			throw error;
+		}
 	}
 
 	/**

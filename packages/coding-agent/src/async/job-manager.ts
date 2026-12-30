@@ -315,7 +315,9 @@ export interface AsyncJobProcess {
  * result that is no message, that sink has sent it to the owner's name by IRC, marked
  * ({@link reportUndeliveredOwnerResult}), under the result's claim, as the job manager sends a result it refuses
  * itself. The job manager neither counts it delivered nor tries the sink again. A message's failure notice it
- * refuses goes on to the next owner captured with it.
+ * refuses goes on to the next owner captured with it. A session's sink also refuses a message's notice it did not
+ * put in its transcript because the session closed, or began another conversation, first; a claim its injection
+ * took on the notice goes back with the refusal.
  */
 export const DELIVERY_REFUSED = "refused";
 
@@ -3370,14 +3372,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#deliveryRow(delivery) ?? delivery.evicted?.row ?? this.#reconstructEvictedJob(delivery),
 				);
 				// A sink that refused the result sent it on: a message's notice goes on to the next owner captured with
-				// it, and any other result by the sink's marked owner report, under the result's claim.
-				if (outcome === DELIVERY_REFUSED) this.#refuseDelivery(delivery, sink);
+				// it, and any other result by the sink's marked owner report, under the result's claim. A session's sink
+				// that refused after its injection took the claim (the session closed, or left the conversation, before
+				// the notice reached its transcript) hands that claim back first, as a failed injection does.
+				if (outcome === DELIVERY_REFUSED) {
+					this.#handBackInjectionClaim(ref, delivery);
+					this.#refuseDelivery(delivery, sink);
+				}
 			} catch (error) {
 				// An injection that took the claim and then failed hands it back with the attempt.
-				const claim = this.#claimOf(ref);
-				if (claim?.holder === "delivered" && claim.registration === delivery.registration) {
-					this.#setClaim(ref, undefined);
-				}
+				this.#handBackInjectionClaim(ref, delivery);
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
@@ -3405,9 +3409,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// A refused result went on in `#refuseDelivery`: it takes no claim here and keeps the row's full retention.
 			const delivered = outcome !== "failed" && outcome !== DELIVERY_REFUSED;
 			if (delivered && row) {
-				// A sink that took the result without the claim (one that is not a session's, or a session that dropped it
-				// as it closed) holds it now. Either way the claim holds for good once the attempt left
-				// #inFlightDeliveries, so it can arm the short eviction grace; a later job that took the id keeps its own.
+				// A sink that took the result without the claim (one that is not a session's, or a session that dropped a
+				// result of another kind than a message as it closed, retired with its conversation) holds it now. Either
+				// way the claim holds for good once the attempt left #inFlightDeliveries, so it can arm the short eviction
+				// grace; a later job that took the id keeps its own.
 				if (!this.#claims.has(delivery.jobId)) this.#takeClaim(row, "delivered", undefined);
 				else if (this.isJobResultConsumed(delivery.jobId)) {
 					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
@@ -3421,14 +3426,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return promise;
 	}
 
+	/** Hand back the claim an attempt's injection took on `delivery`'s result (`delivered`), when it took no result. */
+	#handBackInjectionClaim(ref: AsyncJobResultRef, delivery: AsyncJobDelivery): void {
+		const claim = this.#claimOf(ref);
+		if (claim?.holder === "delivered" && claim.registration === delivery.registration) this.#setClaim(ref, undefined);
+	}
+
 	/**
-	 * `sink` found on its own thread that its name delivers into another conversation than the one this result is
-	 * for. A message's notice goes on to the next owner captured with it, at once, also once its row was evicted (the
-	 * route is the delivery's own), unless its id is acknowledged or its registration retired. Any other result went
-	 * by the sink's marked owner report, under the result's claim.
+	 * `sink` did not take the result: it found on its own thread that its name delivers into another conversation than
+	 * the one this result is for, or its session closed, or left that conversation, before a message's notice reached
+	 * the transcript. A message's notice goes on to the next owner captured with it, at once, also once its row was
+	 * evicted (the route is the delivery's own), unless its id is acknowledged or its registration retired. Any other
+	 * result went by the sink's marked owner report, under the result's claim.
 	 */
 	#refuseDelivery(delivery: AsyncJobDelivery, sink: AsyncJobDeliverySink): void {
-		logger.warn("Async job delivery refused by its sink: the owner's name holds another session instance", {
+		logger.warn("Async job delivery refused by its sink: the owner's name holds another conversation, or closed", {
 			jobId: delivery.jobId,
 			ownerId: delivery.ownerId,
 		});
