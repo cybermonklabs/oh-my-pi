@@ -210,7 +210,10 @@ async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_
 /// close of part one's writer before `after-cat`). A record without
 /// `after-cat` or `after-wait`, without an open of part two's FIFO after
 /// `after-wait`, or that lost events, cannot tell: the row panics with
-/// `UNKNOWN`. Off Linux there is no record, and no row.
+/// `UNKNOWN`. A record without an open of `fifo` before `after-cat`, which
+/// every run makes, comes from an inotify that reports no FIFO open
+/// (gVisor's): there the row checks nothing, prints `UNKNOWN` and returns
+/// (a skip). Off Linux there is no record, and no row.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_of_the_dev_fd_test() {
@@ -225,7 +228,7 @@ async fn a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_of_the_dev
 /// the test keeps, and `cat` gets end of file: the run ends as it should,
 /// so only the record shows that part two opened part one's FIFO. Where no
 /// thread's system call can be read, `late` comes 500 ms after `after-wait`,
-/// and the row prints that it did not see the order.
+/// and the report of a failed check says that the order was not seen.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_when_its_cat_opens_first() {
@@ -310,8 +313,17 @@ async fn dev_fd_run(stray: Option<Schedule>) {
 			"UNKNOWN: the test's reader of part one's FIFO failed ({error}): {output:?}\n{report}"
 		);
 	}
-	if !schedule.is_empty() {
-		println!("{schedule}");
+	if stray.is_some() && !fifo_watch::sees_fifo_opens(&events) {
+		// Part one opens `fifo` (its command, and `cat`) before `after-cat`
+		// on every run. A record without that open comes from an inotify that
+		// reports no FIFO open (gVisor's), which cannot see part two's either:
+		// the row checks nothing, and says so (a skip, as rust-test.sh and
+		// sami-checks read it).
+		println!(
+			"UNKNOWN: the record has no open of fifo before after-cat, so this kernel's inotify \
+			 reports no FIFO open and cannot tell whether part two opened part one's FIFO"
+		);
+		return;
 	}
 	drop(reader);
 	let verdict = stray.map(|_| fifo_watch::verdict(&events, two));
@@ -780,6 +792,17 @@ mod fifo_watch {
 		Ok(())
 	}
 
+	/// Whether the record `events` has an open of `fifo` before `after-cat`,
+	/// as every run makes (part one's command and `cat` open it there):
+	/// without it, the record's kernel reports no FIFO open, and
+	/// [`verdict`] could not see one.
+	pub(super) fn sees_fifo_opens(events: &[(String, u32)]) -> bool {
+		events
+			.iter()
+			.take_while(|(n, m)| !(n == "after-cat" && m & libc::IN_CREATE != 0))
+			.any(|(n, m)| n == "fifo" && m & libc::IN_OPEN != 0)
+	}
+
 	/// The access an fdinfo `flags` value gives: `path`, `r`, `w` or `rw`.
 	const fn access(flags: Option<u32>) -> &'static str {
 		match flags {
@@ -927,5 +950,10 @@ mod fifo_watch {
 	/// No record to read.
 	pub(super) fn verdict(_events: &[(String, u32)], _two: &str) -> Result<(), String> {
 		Err("UNKNOWN: no record off Linux".to_owned())
+	}
+
+	/// No record: no open seen.
+	pub(super) const fn sees_fifo_opens(_events: &[(String, u32)]) -> bool {
+		false
 	}
 }
