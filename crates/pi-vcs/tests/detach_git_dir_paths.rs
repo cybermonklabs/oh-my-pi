@@ -6,6 +6,10 @@
 //! given and relative where `--relative-paths` asks. A caller may spell the
 //! source through a symlink or a share of the drive. Each row's control shows
 //! the spelling is what the row says.
+#![expect(
+	clippy::unnecessary_debug_formatting,
+	reason = "rows about path spelling show each failing path quoted and escaped"
+)]
 
 use std::{
 	fs,

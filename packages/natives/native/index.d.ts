@@ -2826,17 +2826,19 @@ export interface IsoResolveResult {
 }
 
 /**
- * Run the `post-checkout` hook of the checkout `source` for its new linked
- * worktree `checkout` with `head` checked out, as `git worktree add` run in
- * `source` runs it: the hook file itself, in `checkout`, with the null
- * object id, `head` and `1`, without `GIT_DIR` or `GIT_WORK_TREE`. A
- * relative `core.hooksPath` is read from `source`.
+ * Run the `post-checkout` hook of the checkout `source` for `checkout`.
+ *
+ * `checkout` is its new linked worktree, with `head` checked out. The hook
+ * runs as `git worktree add` run in `source` runs it: the hook file itself,
+ * in `checkout`, with the null object id, `head` and `1`, without `GIT_DIR`
+ * or `GIT_WORK_TREE`. A relative `core.hooksPath` is read from `source`.
  */
 export declare function isoRunPostCheckoutHook(source: string, checkout: string, head: string): Promise<IsoHookOutput>
 
 /**
- * Materialise `merged` as a writable view of `lower` using the requested
- * backend. `kind` defaults to the native backend. An abort of `signal` ends
+ * Materialise `merged` as a writable view of `lower`.
+ *
+ * The backend is `kind`, by default the native one. An abort of `signal` ends
  * a wait for the repository's worktree registration lock (the start then
  * rejects with `WorktreeRegistrationLockCancelled:`), and rejects a start
  * that finished meanwhile: the caller stops the backend either way.
@@ -4370,10 +4372,12 @@ export interface VcsCommitOptions {
 }
 
 /**
- * Detach copied Git metadata. When the copy is a registered worktree of the
- * source, its registration is deleted under the source's worktree
- * registration lock: an abort of `signal` ends a wait for it, and
- * `onNotice` hears what the wait says (see `isoStart`).
+ * Detach copied Git metadata.
+ *
+ * When the copy is a registered worktree of the source, its registration is
+ * deleted under the source's worktree registration lock: an abort of `signal`
+ * ends a wait for it, and `onNotice` hears what the wait says (see
+ * `isoStart`).
  */
 export declare function vcsDetachGitDir(worktreeRoot: string, sourceCommonDir: string, signal?: unknown | undefined | null, onNotice?: ((error: Error | null, notice: string) => void) | undefined | null): Promise<string>
 

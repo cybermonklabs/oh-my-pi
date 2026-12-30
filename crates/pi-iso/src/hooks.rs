@@ -53,10 +53,11 @@ static EXEC_PATH: LazyLock<Option<OsString>> = LazyLock::new(|| {
 /// Separator of `PATH` entries.
 const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
-/// Run the `post-checkout` hook of the checkout `source` for a new linked
-/// worktree of it at `checkout` with `head` checked out, as `git worktree add`
-/// run in `source` runs it. `None` when there is no hook to run; otherwise
-/// its output, exit status included.
+/// Run the `post-checkout` hook of the checkout `source` for `checkout`.
+///
+/// `checkout` is a new linked worktree of `source`, with `head` checked out.
+/// The hook runs as `git worktree add` run in `source` runs it. `None` when
+/// there is no hook to run; otherwise its output, exit status included.
 pub fn run_post_checkout(source: &Path, checkout: &Path, head: &str) -> IsoResult<Option<Output>> {
 	run_post_checkout_hook(&crate::rcopy::post_checkout_hook_path(source)?, checkout, head)
 }
