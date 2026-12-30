@@ -638,6 +638,12 @@ export interface PromptOptions {
 	inputAdmission?: QueuedInputAdmission;
 	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
 	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
+	/**
+	 * Internal: throws once the input may no longer run here, as when `/new` replaced the session
+	 * `sendUserInput` sent it to. Checked when the prompt is admitted, after any wait for a plugin reload or a
+	 * project move.
+	 */
+	assertInputCurrent?: () => void;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */

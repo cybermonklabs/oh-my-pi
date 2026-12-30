@@ -14,7 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
-import type { SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { InputEventResult, SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -113,6 +113,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 			advisorStreamFn?: StreamFn;
 			tools?: AgentTool[];
 			nativeJudge?: boolean;
+			/** Further `input` handlers, registered after `onInput` in this order. */
+			inputHandlers?: Array<(text: string) => Promise<InputEventResult | undefined>>;
 		},
 	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
@@ -140,7 +142,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 		});
 		let extensionRunner: ExtensionRunner | undefined;
 		const beforeCompact = options?.beforeCompact;
-		if (onInput || beforeCompact) {
+		const inputHandlers = options?.inputHandlers ?? [];
+		if (onInput || beforeCompact || inputHandlers.length > 0) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
@@ -150,6 +153,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 							return undefined;
 						});
 					}
+					for (const handler of inputHandlers) pi.on("input", event => handler(event.text));
 					if (beforeCompact) {
 						pi.on("session_before_compact", async ({ preparation }) => {
 							await beforeCompact();
@@ -1225,6 +1229,100 @@ describe("AgentSession tagged queue withdrawal", () => {
 			}
 		},
 	);
+
+	const SESSION_CHANGED = "The session changed while processing extension input.";
+
+	it.each([true, false])(
+		"W21: a send waiting for a plugin reload never runs in the session /new made meanwhile (replaced = %p)",
+		async replace => {
+			const { session, manager, mock } = await createSession([{ content: ["answered"] }]);
+			const reloading = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const reload = session.reloadAll(async () => {
+				reloading.resolve();
+				await release.promise;
+			});
+			let sent: Promise<unknown> | undefined;
+			try {
+				await reloading.promise;
+				sent = sendSessionUserInput(session, "carried over +500k", { tag: TAG }).catch((error: unknown) => error);
+				await Bun.sleep(1);
+				expect(session.isInputBlocked).toBe(true);
+				if (replace) expect(await session.newSession()).toBe(true);
+			} finally {
+				release.resolve();
+				await reload;
+			}
+			const outcome = await sent;
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(replace ? 0 : 1);
+			expect(manager.getTurnBudget().total).toBe(replace ? null : 500_000);
+			expect(session.agent.state.messages.some(message => tagOf(message) === TAG)).toBe(!replace);
+			if (replace) expect((outcome as Error).message).toBe(SESSION_CHANGED);
+			else expect(outcome).toEqual({ handled: "prompt" });
+		},
+	);
+
+	it.each([true, false])(
+		"W22: once /new replaces the session, no later input hook sees a send an earlier one held (replaced = %p)",
+		async replace => {
+			const hookEntered = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			const secondHookSaw: string[] = [];
+			const { session, mock } = await createSession(
+				[{ content: ["answered"] }],
+				async () => {
+					hookEntered.resolve();
+					await releaseHook.promise;
+				},
+				false,
+				{
+					inputHandlers: [
+						async text => {
+							secondHookSaw.push(text);
+							return undefined;
+						},
+					],
+				},
+			);
+			const sent = sendSessionUserInput(session, "held by the first hook").catch((error: unknown) => error);
+			await hookEntered.promise;
+			if (replace) expect(await session.newSession()).toBe(true);
+			releaseHook.resolve();
+			const outcome = await sent;
+			await session.waitForIdle();
+			expect(secondHookSaw).toEqual(replace ? [] : ["held by the first hook"]);
+			expect(mock.calls).toHaveLength(replace ? 0 : 1);
+			if (replace) expect((outcome as Error).message).toBe(SESSION_CHANGED);
+			else expect(outcome).toEqual({ handled: "prompt" });
+		},
+	);
+
+	it.each([true, false])(
+		"W23: a hook that consumes a send after /new replaced its session gets the call rejected (replaced = %p)",
+		async replace => {
+			const hookEntered = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([], undefined, false, {
+				inputHandlers: [
+					async () => {
+						hookEntered.resolve();
+						await releaseHook.promise;
+						return { handled: true };
+					},
+				],
+			});
+			const sent = sendSessionUserInput(session, "consumed by the hook").catch((error: unknown) => error);
+			await hookEntered.promise;
+			if (replace) expect(await session.newSession()).toBe(true);
+			releaseHook.resolve();
+			const outcome = await sent;
+			expect(mock.calls).toHaveLength(0);
+			if (replace) expect((outcome as Error).message).toBe(SESSION_CHANGED);
+			else expect(outcome).toEqual({ handled: "command" });
+		},
+	);
+
 	describe("tagged input effects wait for the transcript", () => {
 		const MENTION = "^anthropic/claude-sonnet-4-5";
 		const EFFECT_TEXT = `budget +500k for ${MENTION}`;

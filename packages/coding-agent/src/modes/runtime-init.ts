@@ -56,6 +56,11 @@ export interface InitializeExtensionsOptions {
 	 * extension.
 	 */
 	slashCommandHost?: SlashCommandHost;
+	/**
+	 * Once aborted, each `sendUserInput` call still pending stops before its next step (no later `input`
+	 * handler, no dispatch, no admission past a plugin reload) and rejects with the signal's reason.
+	 */
+	sendUserInputStop?: AbortSignal;
 }
 
 /**
@@ -80,6 +85,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		filterActiveTools,
 		wrapSessionChange = change => change(),
 		slashCommandHost,
+		sendUserInputStop,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
 
@@ -130,7 +136,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				return sendTask;
 			},
 			sendUserInput: (text, inputOptions) => {
-				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost);
+				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost, sendUserInputStop);
 				trackExtensionSend?.(inputTask);
 				// A submitted prompt or skill starts a turn, and so does a built-in that reports one (`/retry`);
 				// the rest handle the text locally.

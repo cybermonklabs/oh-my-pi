@@ -64,6 +64,8 @@ export interface RpcSkillCommandOptions {
 	origin?: InputOrigin;
 	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal (default: true). */
 	throwOnDrop?: boolean;
+	/** See {@link PromptOptions.assertInputCurrent}. */
+	assertInputCurrent?: PromptOptions["assertInputCurrent"];
 }
 
 /**
@@ -88,6 +90,7 @@ export async function runRpcSkillCommand(
 		origin,
 		prepareInput,
 		throwOnDrop = true,
+		assertInputCurrent,
 	} = options;
 	let inputAdmission = options.inputAdmission;
 	if (inputAdmission?.withdrawn) return false;
@@ -110,5 +113,6 @@ export async function runRpcSkillCommand(
 		throwOnDrop,
 		origin,
 		inputAdmission,
+		assertInputCurrent,
 	});
 }

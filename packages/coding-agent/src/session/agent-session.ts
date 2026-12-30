@@ -1262,6 +1262,7 @@ type CustomPromptOptions = Pick<
 	| "throwOnDrop"
 	| "origin"
 	| "inputAdmission"
+	| "assertInputCurrent"
 > & {
 	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
 	keywordSource?: string;
@@ -11848,6 +11849,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#trackRunSetup(outcome, options?.inputAdmission);
 		}
 		return this.#admitSubmission(async () => {
+			// A `/new` or a switch can complete while the input waits for admission: it must not run in the replacement.
+			options?.assertInputCurrent?.();
 			const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
 			if (cancelledYieldAsk && !options?.streamingBehavior) {
 				await this.#drainAgentEndMaintenance();
@@ -12573,6 +12576,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
+		// As in prompt(): never run input in a session that replaced its own while it waited for admission.
+		options?.assertInputCurrent?.();
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);

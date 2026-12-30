@@ -526,11 +526,13 @@ async function runPrintModeCore(
 
 	// Extensions start only now: a turn a `session_start` handler's send starts reports through the subscription above.
 	// Its sends are awaited before the first prompt, as subagents do: a send that starts a turn would otherwise race
-	// that prompt, which then fails as busy. `--max-time` bounds the wait: a send an `input` handler still holds
-	// past it fails the run.
+	// that prompt, which then fails as busy. `--max-time` bounds extension startup and that wait: past it the run
+	// fails, and a send still pending (held by an `input` handler, say) stops before it dispatches.
+	const startupDeadline = untilDeadline(options.deadline);
+	const startupStop = new AbortController();
 	let startupSends: Promise<unknown>[] | undefined = [];
 	// Set up extensions for print mode (no UI, no command context)
-	await initializeExtensions(session, {
+	const initialized = initializeExtensions(session, {
 		mode: mode === "json" ? "json" : "print",
 		reportSendError: (action, err) => {
 			process.stderr.write(
@@ -544,10 +546,13 @@ async function runPrintModeCore(
 		trackExtensionSend: task => {
 			startupSends?.push(task.catch(() => {}));
 		},
-	});
-	const startupDeadline = untilDeadline(options.deadline);
+		sendUserInputStop: startupStop.signal,
+	}).then(() => false);
+	// Past the deadline, initialization goes on unobserved until teardown disposes the session.
+	initialized.catch(() => {});
 	let startupExpired = false;
 	try {
+		startupExpired = await Promise.race([initialized, startupDeadline.reached]);
 		while (startupSends.length > 0 && !startupExpired) {
 			const sends = Promise.all(startupSends.splice(0)).then(() => false);
 			startupExpired = await Promise.race([sends, startupDeadline.reached]);
@@ -556,7 +561,14 @@ async function runPrintModeCore(
 		startupDeadline.cancel();
 	}
 	startupSends = undefined;
-	if (startupExpired) writeStderrLine("Error: --max-time reached before the extension sends made at startup ended.");
+	if (startupExpired) {
+		startupStop.abort(new Error("--max-time reached before the extension input was sent."));
+		writeStderrLine("Error: --max-time reached before the extension sends made at startup ended.");
+	}
+	// A yield loop a startup turn ran into stopped that turn only: the command-line inputs still run, each owing
+	// its own result.
+	invalidYieldLoop = undefined;
+	consecutiveYieldErrors = 0;
 
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");
@@ -704,8 +716,9 @@ async function runPrintModeCore(
 	let asyncWaitExpired = startupExpired;
 	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
-		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for.
-		if (invalidYieldLoop !== undefined) return;
+		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for. So does a
+		// startup past --max-time, in every output mode: dispose stops a startup turn still running.
+		if (invalidYieldLoop !== undefined || startupExpired) return;
 		if (!printWake) {
 			// A loop the session runs after a terminal yield (a steer) is still the run's turn, not background work.
 			if (schemaRun) await session.waitForIdle();

@@ -452,7 +452,9 @@ from another agent.
 
 A prompt that an abort drops before admission still answers `{ handled: "prompt" }` (or `{ handled: "skill" }`), as typed input that loses its turn does; the session hands the text back to its drop handler as usual.
 
-The input belongs to the session it was sent to. When `/new` or a switch to another session replaces that session while an `input` handler still holds the input, the call rejects and the input runs in neither session.
+The input belongs to the session it was sent to. When `/new` or a switch to another session replaces that session while the input waits (an `input` handler still holds it, or it waits for a plugin reload or a project move), the call rejects with `The session changed while processing extension input.`: no later `input` handler sees the input, and it runs in neither session.
+
+Print mode's `--max-time` also covers extension startup. When it passes before startup and the sends made during it end, the run fails, and a `pi.sendUserInput` call still pending rejects before it runs.
 
 Tagged input waiting in the queue is never handed back as editable text, since the editor and RPC clients carry only text and the tag would be lost. It still shows as a queue chip, but Alt+Up steps over it and RPC `remove_queued_message` does not match it, so it stays queued and is delivered with its tag. When the person interrupts (Esc, or RPC `abort_and_restore_queue`), the abort records it in the transcript without starting a turn, tag included, so the bridge can still match it.
 

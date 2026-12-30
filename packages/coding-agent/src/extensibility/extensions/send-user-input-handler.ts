@@ -72,6 +72,7 @@ export function headlessSlashCommandHost(
 
 type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | "prepareInput" | "images"> & {
 	streamingBehavior: NonNullable<PromptOptions["streamingBehavior"]>;
+	assertInputCurrent: () => void;
 };
 
 /** Whether input sent now waits before it runs: behind a run, or for a plugin reload or a project move. */
@@ -88,16 +89,24 @@ function trackLiveQueue(session: AgentSession, route: UserInputRoute): void {
 /**
  * Run `text` in `session` as typed input; see {@link ExtensionAPI.sendUserInput}. `host` is the
  * {@link SlashCommandHost} the host's own typed input passes to built-ins, so a built-in's output, title
- * and config changes reach the host's client as they do when typed there.
+ * and config changes reach the host's client as they do when typed there. Once `stop` aborts (a host that
+ * is shutting down), the input stops before its next step and the call rejects with the signal's reason.
  */
 export async function sendSessionUserInput(
 	session: AgentSession,
 	text: string,
 	options?: SendUserInputOptions,
 	host?: SlashCommandHost,
+	stop?: AbortSignal,
 ): Promise<SendUserInputResult> {
 	// The input belongs to the session it was sent to; `/new` or a switch to another session replaces that.
+	// It is checked before each `input` handler, before dispatch, and when the prompt is admitted.
 	const sessionId = session.sessionManager.getSessionId();
+	const inputIsCurrent = (): boolean => !stop?.aborted && session.sessionManager.getSessionId() === sessionId;
+	const assertInputCurrent = (): void => {
+		stop?.throwIfAborted();
+		if (!inputIsCurrent()) throw new Error(SESSION_CHANGED_ERROR);
+	};
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const tag = options?.tag;
 	let admission: PromptOptions["inputAdmission"];
@@ -118,8 +127,9 @@ export async function sendSessionUserInput(
 			origin: options?.origin,
 			inputAdmission: admission,
 			prepareInput,
+			assertInputCurrent,
 		};
-		const result = await submitUserInput(session, text, route, host, sessionId);
+		const result = await submitUserInput(session, text, route, host, inputIsCurrent);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
 	} catch (error) {
 		if (admission?.withdrawn) return { handled: "withdrawn" };
@@ -134,18 +144,25 @@ async function submitUserInput(
 	text: string,
 	route: UserInputRoute,
 	host: SlashCommandHost | undefined,
-	sessionId: string,
+	inputIsCurrent: () => boolean,
 ): Promise<SendUserInputResult> {
+	route.assertInputCurrent();
 	// The ingress hook RPC's `prompt` and interactive Enter run before anything else; a handler that
 	// forwards input through `sendUserInput` tells its own calls apart by `source`.
 	const runner = session.extensionRunner;
 	if (runner?.hasHandlers("input")) {
 		const admission = route.inputAdmission;
-		const input = await runner.emitInput(text, undefined, "extension", admission && (() => admission.withdrawn));
+		// Checked before each handler: a handler that outlasts the input's session, or the host, hands it to no other.
+		const input = await runner.emitInput(
+			text,
+			undefined,
+			"extension",
+			() => admission?.withdrawn === true || !inputIsCurrent(),
+		);
 		if (admission?.withdrawn) return { handled: "withdrawn" };
+		// Never answer for, or run the input in, the session that replaced its own.
+		route.assertInputCurrent();
 		if (input.handled) return { handled: "command" };
-		// A hook can outlast the session the input was sent to: never run it in the one that replaced it.
-		if (session.sessionManager.getSessionId() !== sessionId) throw new Error(SESSION_CHANGED_ERROR);
 		if (input.text !== undefined) text = input.text;
 		route.images = input.images;
 	}
