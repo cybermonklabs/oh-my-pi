@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
