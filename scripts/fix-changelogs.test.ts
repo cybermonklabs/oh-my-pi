@@ -3769,12 +3769,17 @@ describe("--verify-compose fetches no object", () => {
 			// A repository that carries the release scripts under test, so that steps 2-4 write only inside it.
 			const scripts = ["scripts/release.ts", "scripts/fix-changelogs.ts", "scripts/gen-nix-bun.ts"];
 			const utils = ["version.ts", "which.ts", "path.ts"].map(name => `packages/utils/src/${name}`);
+			// release.ts checks the signed manifest of a release that may become the install scripts' floor.
+			const manifest = ["packages/coding-agent/src/cli/build-manifest.ts"];
 			const root = path.join(import.meta.dir, "..");
-			for (const file of [...scripts, ...utils]) await fs.cp(path.join(root, file), path.join(origin, file));
+			for (const file of [...scripts, ...utils, ...manifest])
+				await fs.cp(path.join(root, file), path.join(origin, file));
 			await Bun.write(path.join(origin, "package.json"), '{ "name": "root", "private": true }\n');
 			await Bun.write(path.join(origin, "bun.lock"), '{\n  "lockfileVersion": 1,\n  "workspaces": {}\n}\n');
 			await Bun.write(path.join(origin, "Cargo.toml"), '[workspace.package]\nversion = "1.1.0"\n');
 			await Bun.write(path.join(origin, "packages/foo/package.json"), '{ "name": "foo", "version": "1.1.0" }\n');
+			// Step 5's floor raise stops at v1.0.0, which is not newer than this floor, so it fetches no manifest.
+			await Bun.write(path.join(origin, "scripts/install.sh"), 'OMP_VERSION_FLOOR="1.0.0"\n');
 			// v1.0.0, then v1.1.0 adds `- Late.` to the released [1.0.0] section, then one more commit. From v1.1.0 the
 			// CHANGELOG step changes nothing; from v1.0.0 it moves `- Late.` into the new release's section.
 			const released = fooChangelog();
