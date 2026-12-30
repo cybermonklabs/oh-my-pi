@@ -132,6 +132,10 @@
 
 ### Fixed
 
+- `gh` and `glab` get the environment of the moment omp runs them, so a variable a session sets after start-up, such as `OMP_SESSION_ID` or `GH_CONFIG_DIR`, reaches them; before, they got the copy of the environment taken when omp loaded (INFRA-3663)
+- omp no longer lowers the schema version a newer omp wrote to the shared `github-cache.db`; the newer omp dropped every session's cached rows when it found the lower version (INFRA-3663)
+- A pull request diff too large for `gh pr diff` stays cached through a push or a `gh pr` change in any session: while the pull request's base and head commits and the GitHub account gh reads as stay the same, a reread costs the refused `gh pr diff` and one GraphQL read instead of the pull request read and every file page, for no longer than `github.cache.hardTtlSec`. A diff whose file pages name two head commits (a push landed between them) is refused instead of returned (INFRA-3663)
+- The per-file diff fallback refuses a pull request whose changed-file count GitHub did not report, instead of returning a diff that may stop at the 3000-file cap (INFRA-3663)
 - Handoff compaction now keeps the parent conversation's session header on Anthropic gateways so it can reach the same prompt cache.
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
