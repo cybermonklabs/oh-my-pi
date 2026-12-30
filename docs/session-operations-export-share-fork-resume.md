@@ -507,9 +507,11 @@ lifecycle teardown does for a revived agent's turn.
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
-   transcript stops. A batch holding a `task` call whose subagents went on in step 1
+   abort ends it. That turn is then retried as `/retry` does: a tool batch runs
+   again only when every result proves that its call never ran, and not once any
+   call started. A failed or "outcome unknown" result is no such proof: the
+   operation can commit before its reply is lost. Otherwise the model sees the
+   saved results and answers from where the transcript stops. A batch holding a `task` call whose subagents went on in step 1
    (matched through the `parentToolCallId` in their `session_init`) never runs
    again, which would spawn them twice: a hidden `restored-subagents` notice names
    them, and the model answers from the cut-off results. Restored subagents get the

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/retry` and `omp --restore` no longer run a tool batch again unless every result confirms that its tool never ran: a failed or "outcome unknown" result does not prove the call had no effect.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
