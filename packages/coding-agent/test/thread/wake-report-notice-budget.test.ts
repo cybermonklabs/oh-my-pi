@@ -1,7 +1,8 @@
 /**
  * What a lost report's notice promises, and what it costs, where the owner is slow. Reading the notice never takes
  * the result it names: the read gives the row a retention window of its own, whichever way the window the hold
- * passed over ended. The promises of one manager hold 100 results at once, counted from the moment each is held,
+ * passed over ended. The promises of one manager hold 99 results at once, the mailbox cap less the slot its withdrawals keep,
+ * counted from the moment each is held,
  * so notices still waiting for a session to admit them cost the same as notices in a mailbox; over that, the result
  * held longest goes and its owner is told that it no longer waits. The notice goes to the owner of the row as it
  * stands when the notice is sent, so a row handed to another owner takes its notice with it.

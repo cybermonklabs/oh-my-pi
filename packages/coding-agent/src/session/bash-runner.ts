@@ -14,8 +14,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
-import { SessionEntryRefusedError, type SessionManager } from "./session-manager";
-import type { SessionJournalView } from "./session-manager";
+import { SessionEntryRefusedError, type SessionJournalView } from "./session-manager";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
 
@@ -46,6 +45,19 @@ export interface LostBashResult {
 	/** The append's error message. */
 	error: string;
 }
+
+/** A queued Bash result a flush appended to a session's journal: the manager and the entry that hold it. */
+export interface WrittenBashResult {
+	command: string;
+	manager: SessionJournalView;
+	entryId: string;
+}
+
+/** The manager and the entry that hold an appended Bash result. */
+type AppendedEntry = Omit<WrittenBashResult, "command">;
+
+/** What an owned append did: the store refused it before writing any of it, or it appended it (to `appended`). */
+type AppendOutcome = { refusal: SessionEntryRefusedError } | { appended: AppendedEntry | undefined };
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -263,8 +275,13 @@ export class BashRunner {
 	 * - any other failure may have written it, so it is not appended again: it is logged at error level as lost,
 	 *   handed to `onLost`, which a caller that will not throw the error (an aborted navigation) reports, and the
 	 *   flush throws an error that names its command ({@link describeLostBashResult}), the append's error its cause.
+	 * Each result appended to a journal that stays open is handed to `onWritten` with the entry that holds it.
 	 */
-	async flushPending(stop?: () => boolean, onLost?: (lost: LostBashResult) => void): Promise<void> {
+	async flushPending(
+		stop?: () => boolean,
+		onLost?: (lost: LostBashResult) => void,
+		onWritten?: (written: WrittenBashResult) => void,
+	): Promise<void> {
 		if (this.#pendingMessages.length === 0) return;
 		const pending = this.#pendingMessages;
 		this.#pendingMessages = [];
@@ -274,9 +291,9 @@ export class BashRunner {
 				return;
 			}
 			const queued = pending[index];
-			let refusal: SessionEntryRefusedError | undefined;
+			let outcome: AppendOutcome;
 			try {
-				refusal = await this.#appendOwnedMessage(queued.target, queued.message, queued.refused !== true);
+				outcome = await this.#appendOwnedMessage(queued.target, queued.message, queued.refused !== true);
 			} catch (error) {
 				this.#pendingMessages = [...pending.slice(index + 1), ...this.#pendingMessages];
 				const lost = { command: queued.message.command, error: errorText(error) };
@@ -284,7 +301,8 @@ export class BashRunner {
 				onLost?.(lost);
 				throw new Error(describeLostBashResult(lost), { cause: error });
 			}
-			if (refusal) {
+			if ("refusal" in outcome) {
+				const { refusal } = outcome;
 				this.#pendingMessages = [
 					{ ...queued, refused: true },
 					...pending.slice(index + 1),
@@ -296,6 +314,7 @@ export class BashRunner {
 				});
 				throw refusal;
 			}
+			if (outcome.appended) onWritten?.({ command: queued.message.command, ...outcome.appended });
 		}
 	}
 
@@ -304,8 +323,19 @@ export class BashRunner {
 	 * result the store refused gets its one more try here too. Each result that cannot be written is logged at error
 	 * level and handed to `onLost`, so a close drops none unnamed. A result fails at most twice (a refusal, then any
 	 * failure), so the flushes end; a queue that outgrows that bound is named rather than left behind.
+	 *
+	 * A journal can take an append that its storage then fails to hold (a full disk under the file writer): its
+	 * manager keeps that failure and reports it only from a later flush or from its close, which comes after the
+	 * session's listeners are gone. So the close then flushes each journal it wrote a result to, and each result that
+	 * journal's storage still does not hold is logged at error level and handed to `onLost` with that flush's error.
 	 */
 	async flushPendingForClose(onLost: (lost: LostBashResult) => void): Promise<void> {
+		const written = new Map<SessionJournalView, WrittenBashResult[]>();
+		const onWritten = (result: WrittenBashResult) => {
+			const results = written.get(result.manager);
+			if (results) results.push(result);
+			else written.set(result.manager, [result]);
+		};
 		for (let flushes = 2 * this.#pendingMessages.length + 1; this.#pendingMessages.length > 0; flushes--) {
 			if (flushes === 0) {
 				for (const queued of this.#pendingMessages.splice(0)) {
@@ -314,10 +344,23 @@ export class BashRunner {
 					onLost(lost);
 					await this.#releaseSessionTarget(queued.target);
 				}
-				return;
+				break;
 			}
 			// A failed flush has already queued its refused result again, or logged and handed over its lost one.
-			await this.flushPending(undefined, onLost).catch(() => {});
+			await this.flushPending(undefined, onLost, onWritten).catch(() => {});
+		}
+		for (const [manager, results] of written) {
+			const failure = await manager.flush().then(
+				() => undefined,
+				(error: unknown) => ({ error }),
+			);
+			if (!failure) continue;
+			for (const result of results) {
+				if (manager.isEntryStored(result.entryId)) continue;
+				const lost = { command: result.command, error: errorText(failure.error) };
+				logger.error("Bash result lost: its journal could not store it", lost);
+				onLost(lost);
+			}
 		}
 	}
 
@@ -454,19 +497,27 @@ export class BashRunner {
 		if (target.refs === 0 && target.destination?.kind === "detached") await target.destination.manager.close();
 	}
 
-	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
+	/**
+	 * Appends `message` to `destination`, and answers the entry that holds it in a journal that stays open. A
+	 * detached journal answers nothing: it reports a write it could not store from its own close, when the last result
+	 * it owns releases it.
+	 */
+	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): AppendedEntry | undefined {
 		switch (destination.kind) {
-			case "current":
+			case "current": {
 				// The store first: a refusal it raises before writing leaves the agent's context without the result too.
-				destination.manager.appendMessage(message);
+				const entryId = destination.manager.appendMessage(message);
 				this.#host.agent.appendMessage(message);
-				break;
+				return { manager: destination.manager, entryId };
+			}
 			case "detached":
 				destination.manager.appendMessage(message);
-				break;
-			case "branch":
-				destination.parentId = destination.manager.appendMessageKeepingLeaf(message, destination.parentId);
-				break;
+				return undefined;
+			case "branch": {
+				const entryId = destination.manager.appendMessageKeepingLeaf(message, destination.parentId);
+				destination.parentId = entryId;
+				return { manager: destination.manager, entryId };
+			}
 		}
 	}
 
@@ -479,19 +530,20 @@ export class BashRunner {
 		target: BashSessionTarget,
 		message: BashExecutionMessage,
 		keepIfRefused = false,
-	): Promise<SessionEntryRefusedError | undefined> {
+	): Promise<AppendOutcome> {
 		let refusal: SessionEntryRefusedError | undefined;
+		let appended: AppendedEntry | undefined;
 		try {
 			const destination = target.destination ?? (await target.pending);
 			if (!destination) throw new Error("Bash session target has no append destination");
-			this.#appendMessage(destination, message);
+			appended = this.#appendMessage(destination, message);
 		} catch (error) {
 			if (!keepIfRefused || !(error instanceof SessionEntryRefusedError)) throw error;
 			refusal = error;
 		} finally {
 			if (!refusal) await this.#releaseSessionTarget(target);
 		}
-		return refusal;
+		return refusal ? { refusal } : { appended };
 	}
 
 	async #recordResultForTarget(

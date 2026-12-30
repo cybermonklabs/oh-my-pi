@@ -13,9 +13,12 @@
  *   read the guards and handed it the request. Past the cap crossed while it waits there, the hold's read refuses it,
  *   held, and the worker is asked for nothing.
  * - Codex live steering (`CodexSteerPump`): its frame step reads the model's guards after the hold, so the hold leaves
- *   the cap to that read. Past the cap crossed while a steer waits out /pause, the frame is held, the steering stays
- *   with the caller (its claim is rejected, nothing was submitted), and the response it steers goes on. A held steer
- *   ends no reply, so there is no held mark to read there.
+ *   the cap to that read. Past the cap crossed while a steer waits out /pause, the frame is held, its claim is
+ *   rejected and the cap is reported once; the response it steers keeps its request signal and ends as its transport
+ *   ends it, with no held mark (the steer is held, not the request). With a cooldown recorded in the same wait, the
+ *   cooldown's guard holds the frame first and the cap is not reported. Without the frame step's declaration the hold
+ *   reads the cap itself: its refusal aborts the response's request signal, the caller gets a held cap refusal in
+ *   place of the response's own end, and a cooldown in the same wait no longer keeps the cap notice away.
  *
  * Each table has a control below the cap: the request, or the steer, goes out once.
  */
@@ -32,11 +35,13 @@ import {
 	unregisterCustomApis,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { modelCallHoldReason } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type CodexSteerSocket, CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession, initializeExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CostCapError, CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
@@ -320,14 +325,17 @@ it.each([
 );
 
 it.each([
-	["control: below the cap, the steer goes out once", false],
-	["past the cap crossed while a steer waits out /pause: its frame is held and the response goes on", true],
+	["control: below the cap, the steer goes out once", false, false],
+	["control: a cooldown recorded while the steer waits out /pause holds its frame, with no cap notice", false, true],
+	["past the cap crossed while a steer waits out /pause: held and reported once; the response goes on", true, false],
+	["past the cap and a cooldown recorded in that wait: the cooldown's guard holds it, with no cap notice", true, true],
 ] as const)(
 	"Codex live steering, whose frame step reads the model's guards after the hold: %s",
-	async (_label, crossCap) => {
+	async (_label, crossCap, cooldown) => {
+		using dir = TempDir.createSync("@pi-cost-cap-after-wait-");
 		const model = buildModel({
 			api: STEER_API,
-			provider: "openai",
+			provider: "openai-codex",
 			id: "steer-row",
 			name: "Steer row",
 			baseUrl: "http://127.0.0.1:9/v1",
@@ -337,57 +345,98 @@ it.each([
 			contextWindow: 4096,
 			maxTokens: 1024,
 		});
-		const { gate, scope, reads, remove } = cappedScope();
-		const frames: string[] = [];
-		const settled: string[] = [];
-		const claimSettled = Promise.withResolvers<void>();
-		const queued = Promise.withResolvers<void>();
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("openai-codex", "unused");
+		const settings = Settings.isolated({ "session.maxCost": 1, "providers.cacheWarming": "off" });
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"), { settings });
+		const { session } = await createAgentSession({
+			cwd: dir.path(),
+			agentDir: dir.path(),
+			sessionManager: SessionManager.inMemory(dir.path()),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			cacheWarming: false,
+			toolNames: [],
+			authStorage,
+			modelRegistry,
+			settings,
+			model,
+		});
+		let capNotices = 0;
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "cost-gate" && event.level === "error") capNotices++;
+		});
+		const claimSettled = Promise.withResolvers<"accepted" | "rejected">();
+		// The response's own end: the test ends it, or an abort of its request signal does.
+		const responseEnds = Promise.withResolvers<void>();
+		const transportError = "Codex transport closed after the original request";
+		let frames = 0;
+		let converted = 0;
+		let requestAborted = false;
+		let submitted: boolean | undefined;
 		let claimed = false;
 		const source: LiveSteering = {
-			wait: signal => (claimed ? untilAborted(signal) : Promise.race([queued.promise, untilAborted(signal)])),
+			wait: signal => (claimed && !signal.aborted ? untilAborted(signal) : Promise.resolve()),
 			claim: async () => {
-				if (claimed) return undefined;
 				claimed = true;
 				// The caller's preparation of the input, which /pause can outlast: the frame then waits in the hold.
 				agentPauseGate.pause();
-				const settle = (outcome: string) => {
-					settled.push(outcome);
-					claimSettled.resolve();
-				};
 				return {
 					messages: [{ role: "user", content: "Steer", timestamp: 2 }],
-					accept: () => settle("accepted"),
-					reject: () => settle("rejected"),
+					accept: () => claimSettled.resolve("accepted"),
+					reject: () => claimSettled.resolve("rejected"),
 				};
 			},
 		};
 		const socket: CodexSteerSocket = {
-			steer: (responseId, _input, onSent) => {
-				frames.push(responseId);
+			steer: async (_responseId, _input, onSent) => {
+				frames++;
 				onSent();
-				return Promise.resolve({ accepted: true, id: "steer-1" });
+				return { accepted: true, id: "steer-1" };
 			},
 		};
-		const responding = Promise.withResolvers<"responding">();
-		const responseEnds = Promise.withResolvers<void>();
-		let submitted: boolean | undefined;
 		registerCustomApi(
 			STEER_API,
 			(activeModel, _context, options) => {
 				const events = new AssistantMessageEventStream();
-				void (async () => {
-					// As the Codex provider steers a response it streams: the request's hold, signal and model.
-					const pump = new CodexSteerPump(source, socket, () => [], {
-						hold: options?.beforeDispatch,
-						signal: options?.signal,
-						model: activeModel,
-					});
-					pump.start("response-1");
-					responding.resolve("responding");
-					await responseEnds.promise;
-					submitted = (await pump.finish()).submitted;
-					events.push({ type: "done", reason: "stop", message: createAssistantMessage("ok") });
-				})();
+				// As the Codex provider does, one request signal serves the response's reader and the pump.
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						requestAborted = true;
+						responseEnds.resolve();
+					},
+					{ once: true },
+				);
+				const pump = new CodexSteerPump(
+					source,
+					socket,
+					() => {
+						converted++;
+						return modelCallHoldReason(activeModel) === undefined ? [] : undefined;
+					},
+					{ hold: options?.beforeDispatch, signal: options?.signal, model: activeModel },
+				);
+				pump.start("response-1");
+				void responseEnds.promise
+					.then(async () => {
+						submitted = (await pump.finish()).submitted;
+						const reply = {
+							...createAssistantMessage("partial reply"),
+							provider: activeModel.provider,
+							model: activeModel.id,
+							stopReason: "error" as const,
+							errorMessage: transportError,
+						};
+						events.push({ type: "error", reason: "error", error: reply });
+					})
+					.catch(error => events.fail(error));
 				return events;
 			},
 			STEER_API,
@@ -395,43 +444,47 @@ it.each([
 			{ readsDispatchHoldAtWire: true },
 		);
 		try {
-			const sent = outcomeOf(
-				runInModelCallScope(scope, () =>
-					sendStream(model, { messages: [] }, { apiKey: "unused" }, noConversation("skill-description")).result(),
-				),
-			);
-			expect(await Promise.race([responding.promise, sent])).toBe("responding");
 			const parked = parkedOnPause();
-			queued.resolve();
+			const sent = runInModelCallScope(session.agent.modelCallScope, () =>
+				sendStream(model, { messages: [] }, { apiKey: "unused" }, noConversation("skill-description")).result(),
+			).then(
+				reply => ({ held: reply.heldByModelCallGuard === true, error: reply.errorMessage }),
+				(error: unknown) => ({
+					held: AIError.isHeldModelCall(error),
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			);
 			expect(await Promise.race([parked, sent])).toBe("parked");
-			expect(frames).toEqual([]);
-			if (crossCap) gate.record(2);
-			reads.atWire = true;
-			agentPauseGate.resume();
-			await claimSettled.promise;
-			responseEnds.resolve();
-
-			const { stop } = await sent;
-			if (crossCap) {
-				expect({ frames, settled, submitted, stop, readAtWire: reads.count > 0 }).toEqual({
-					frames: [],
-					settled: ["rejected"],
-					submitted: false,
-					stop: "stop",
-					readAtWire: true,
-				});
-			} else {
-				expect({ frames, settled, submitted, stop }).toEqual({
-					frames: ["response-1"],
-					settled: ["accepted"],
-					submitted: true,
-					stop: "stop",
-				});
+			expect({ frames, converted }).toEqual({ frames: 0, converted: 1 });
+			if (cooldown) {
+				modelRegistry.suppressSelector(
+					formatModelStringWithRouting(model),
+					Date.now() + 120_000,
+					"parallel call failed",
+				);
 			}
-		} finally {
+			if (crossCap) session.costGate.record(2);
+			agentPauseGate.resume();
+			const claim = await claimSettled.promise;
 			responseEnds.resolve();
-			remove();
+			const outcome = await sent;
+			const steerOut = !crossCap && !cooldown;
+			// The steer is held, not the request: the response keeps its signal and ends as its transport ends it.
+			expect({ claim, frames, submitted, capNotices, requestAborted, ...outcome }).toEqual({
+				claim: steerOut ? "accepted" : "rejected",
+				frames: steerOut ? 1 : 0,
+				submitted: steerOut,
+				capNotices: crossCap && !cooldown ? 1 : 0,
+				requestAborted: false,
+				held: false,
+				error: transportError,
+			});
+		} finally {
+			agentPauseGate.resume();
+			responseEnds.resolve();
 			unregisterCustomApis(STEER_API);
+			await session.dispose();
+			authStorage.close();
 		}
 	},
 );

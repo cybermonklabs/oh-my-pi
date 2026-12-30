@@ -11,7 +11,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
-import { $ } from "bun";
 
 const { IsoBackendKind } = natives;
 
@@ -35,6 +34,17 @@ export interface IsolationOwner {
 	 * sandbox again, and the token tells its launches apart. Absent from markers written before it existed.
 	 */
 	launch?: string;
+}
+
+/**
+ * The command that reads the start time of `pid` where `/proc` is not there, with the environment the text must
+ * not depend on. Apple's `ps` takes its locale from the environment and prints `lstart` as local time, so the same
+ * live process reads as two different strings to two omp processes whose `TZ` or locale differ — and each would
+ * then take the other's slot as a recycled pid and remove its checkout. `LC_ALL=C TZ=UTC0` makes the text the same
+ * for every reader.
+ */
+export function startTokenCommand(pid: number): string[] {
+	return ["env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "lstart=", "-p", String(pid)];
 }
 
 /**
@@ -63,9 +73,17 @@ async function processStartToken(pid: number): Promise<string | null> {
 		const starttime = stat.slice(commEnd + 2).split(" ")[19];
 		return starttime && starttime.length > 0 ? starttime : null;
 	}
-	const res = await $`ps -o lstart= -p ${pid}`.quiet().nothrow();
-	if (res.exitCode !== 0) return null;
-	const started = res.text().trim();
+	let out: string;
+	try {
+		const read = Bun.spawn(startTokenCommand(pid), { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+		const [text, code] = await Promise.all([new Response(read.stdout).text(), read.exited]);
+		if (code !== 0) return null;
+		out = text;
+	} catch {
+		// No `ps` on this host: liveness falls back to the pid alone, as it does on Windows.
+		return null;
+	}
+	const started = out.trim();
 	return started.length > 0 ? started : null;
 }
 
@@ -96,7 +114,9 @@ function sameProcess(a: Pick<IsolationOwner, "pid" | "startToken">, b: Pick<Isol
 export async function writeIsolationOwner(baseDir: string, id: string): Promise<void> {
 	const { pid, startToken } = await ownProcess();
 	const owner: IsolationOwner = { pid, id, ...(startToken ? { startToken } : {}), launch: crypto.randomUUID() };
-	await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner));
+	// The marker is the claim: a slot already marked belongs to the run that marked it, and this write says so
+	// rather than taking it over. Every caller makes the dir itself, so a marker here is another run's.
+	await fs.writeFile(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner), { flag: "wx" });
 }
 
 /**

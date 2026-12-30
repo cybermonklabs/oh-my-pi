@@ -1557,8 +1557,12 @@ export class TurnRecovery {
 				: undefined;
 		if (!taken && this.#keptTurns.length === 0) return pending;
 		const marking = [...(taken ?? this.#keptTurns)];
-		// `#continuedStamps` forgets the kept turns before its first await.
+		// `#continuedStamps` forgets the kept turns before its first await. A preparation that threw before the
+		// write carries its own name, as it does where an end of a saga prepares them: nothing was refused.
 		const written = this.#continuedStamps(taken)
+			.catch(error => {
+				throw new KeptTurnMarksUnpreparedError(error);
+			})
 			.then(stamps => this.#writeRecoveryStamps(stamps))
 			.catch(error => {
 				this.#keepUnmarkedTurns(marking);
@@ -2194,9 +2198,13 @@ export class TurnRecovery {
 	markKeptTurnsAtRunEnd(): Promise<void> | undefined {
 		if (this.#retryAttempt !== 0 || this.#keptTurns.length === 0) return undefined;
 		// `#continuedStamps` forgets the kept turns before its first await, and a write that did not land leaves
-		// them to the next mark ({@link #keepUnmarkedTurns}), as the end of a saga does.
+		// them to the next mark ({@link #keepUnmarkedTurns}), as the end of a saga does. A preparation that threw
+		// before the write carries its own name there too.
 		const marking = [...this.#keptTurns];
 		return this.#continuedStamps()
+			.catch(error => {
+				throw new KeptTurnMarksUnpreparedError(error);
+			})
 			.then(stamps => this.#writeRecoveryStamps(stamps))
 			.catch(error => {
 				this.#keepUnmarkedTurns(marking);
@@ -2782,6 +2790,16 @@ export class TurnRecovery {
 				// A record write that throws still lets the end go out: its error is thrown after the publication.
 				let recordFailure: { error: unknown } | undefined;
 				let stopFailure: { error: unknown } | undefined;
+				// The turns this end takes, read before its first await: both branches below forget them before
+				// their own first await ({@link #continuedStamps}), the answered close through
+				// {@link #pendingRetryErrorUpdates}. A failure anywhere here keeps exactly these, so a close that
+				// took the turns kept now (`keptTurns` undefined) loses no mark where a read or a write failed.
+				const marking = [...(keptTurns ?? this.#keptTurns)];
+				// The turns kept while the records below are written, which `marking` was read too early to
+				// hold: a close that took the turns kept now hands them to `#continuedStamps` with the rest,
+				// which forgets them all, so a failure after them must keep these back as well. A close given
+				// its turns ({@link noteReplyEnd}) leaves whatever is kept now where it is.
+				let lateMarking: AssistantMessage[] = [];
 				try {
 					// A cancellation's records (the failed attempt and the abort that ends it) are the user's stop,
 					// which is durable: they end the turn for `omp --restore` too, so a read of the branch end that
@@ -2819,6 +2837,7 @@ export class TurnRecovery {
 						// lands outside the session's message writes), and a session that refused the end refuses them.
 						unwritten.push(terminalTurn);
 					}
+					lateMarking = keptTurns ? [] : this.#keptTurns.filter(turn => !marking.includes(turn));
 					if (close.record?.retryErrors) {
 						const updates = await this.#pendingRetryErrorUpdates(
 							saga.pendingRetryErrors,
@@ -2826,21 +2845,19 @@ export class TurnRecovery {
 							keptTurns,
 						);
 						retryErrors = updates.retryErrors;
-						const marking = [...(keptTurns ?? [])];
-						stampsWritten = updates.write();
 						// Awaited below, after the publication; a write that failed leaves its turns to a later mark.
-						stampsWritten.catch(() => this.#keepUnmarkedTurns(marking));
+						stampsWritten = updates.write();
+						stampsWritten.catch(() => this.#keepUnmarkedTurns([...marking, ...lateMarking]));
 					} else {
 						// An end that records no attempts (a cancelled wait, a refusal or cap it ends on) leaves its kept
 						// turns, and the reminders after them, in the live context too: every later request sends them.
-						const marking = [...(keptTurns ?? this.#keptTurns)];
 						stampsWritten = this.#writeRecoveryStamps(await this.#continuedStamps(keptTurns));
-						stampsWritten.catch(() => this.#keepUnmarkedTurns(marking));
+						stampsWritten.catch(() => this.#keepUnmarkedTurns([...marking, ...lateMarking]));
 					}
 				} catch (error) {
 					recordFailure = { error };
 					// The write never started: its turns are the next mark's, as a failed write's are.
-					if (!stampsWritten) this.#keepUnmarkedTurns(keptTurns ?? []);
+					if (!stampsWritten) this.#keepUnmarkedTurns([...marking, ...lateMarking]);
 				} finally {
 					// Before the publication below, and whatever the records did: a rebuild awaiting these marks
 					// waits for their write, never for an `auto_retry_end` its own run may hold up. A preparation
@@ -3237,14 +3254,19 @@ export class TurnRecovery {
 		if (stamps.length === 0) return;
 		const manager = this.#host.sessionManager;
 		// A store that refuses the write latches the failure and resolves the call (`SessionManager.patchEntries`
-		// keeps the entries in memory alone), so a mark is written only where no new failure was latched by it.
-		const before = manager.getPersistenceFailure?.();
+		// keeps the entries in memory alone). The latched error does not say which write failed: an indeterminate
+		// one stays latched over every refusal after it, so the mark is read from the store's count of failures,
+		// which moves for each one, and never from the error being another object than the one before.
+		const before = manager.getPersistenceFailureCount();
 		await manager.patchEntries(
 			stamps.map(({ entryId, retryRecovery, continued }) => ({ entryId, message: { retryRecovery, continued } })),
 		);
-		const failure = manager.getPersistenceFailure?.();
-		if (failure && failure !== before) {
-			throw new Error(`The marks of the kept turns were not written: ${failure.message}`, { cause: failure });
+		if (manager.getPersistenceFailureCount() !== before) {
+			const failure = manager.getPersistenceFailure();
+			throw new Error(
+				`The marks of the kept turns were not written: ${failure?.message ?? "the write did not land"}`,
+				{ cause: failure },
+			);
 		}
 	}
 

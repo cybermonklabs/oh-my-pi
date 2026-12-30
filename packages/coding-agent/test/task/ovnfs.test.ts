@@ -8,7 +8,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
-import { setWorktreesDir, TempDir } from "@oh-my-pi/pi-utils";
+import { logger, setWorktreesDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as client from "../../src/ovnfs/client";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as daemon from "../../src/ovnfs/daemon";
@@ -31,6 +31,8 @@ interface CheckoutRecord {
 	start?: string;
 	/** The `new` request the record was written for; a planted record of an older version carries none. */
 	token?: string;
+	/** Set on a record whose name no daemon judged, which no run may remove by name. */
+	unjudged?: boolean;
 }
 
 interface DaemonOp {
@@ -248,6 +250,95 @@ describe("ovnfs checkout recovery", () => {
 		expect((await readRecord(baseDir)).checkout).toBe(path.basename(second.dir));
 	});
 
+	it("keeps the name of a checkout request that lost its reply", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(`${op.op} ${op.checkout ?? op.name ?? ""}`);
+			// The daemon read the request and the connection broke: no answer says whose the name is.
+			if (op.op === "new") throw new Error("ovnfs closed the connection");
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "lostreply");
+		await fs.mkdir(repo);
+		const baseDir = taskIsolationBaseDir(repo, "LostReply");
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "LostReply")).rejects.toThrow(/closed the connection/);
+
+		expect(ops.filter(op => op.startsWith("rm"))).toEqual([]);
+		const kept = await retainedDirs(baseDir);
+		expect(kept).toHaveLength(1);
+		expect((await readRecord(kept[0] ?? "")).command).toBe(COMMAND);
+		expect(await Bun.file(path.join(baseDir, OVNFS_CHECKOUT_FILE)).exists()).toBe(false);
+	});
+
+	it("refuses the slot by name when a lost reply's record cannot be moved aside", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(op.op);
+			if (op.op === "new") throw new Error("ovnfs closed the connection");
+			throw new Error(op.op);
+		});
+		vi.spyOn(isolationRunner, "vacateIsolationSlot").mockResolvedValue(undefined);
+		const repo = path.join(root, "unjudged");
+		await fs.mkdir(repo);
+		const baseDir = taskIsolationBaseDir(repo, "Unjudged");
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Unjudged")).rejects.toThrow(/closed the connection/);
+		const left = await readRecord(baseDir);
+		expect(left.unjudged).toBe(true);
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Unjudged")).rejects.toThrow(/no run may remove it by name/);
+
+		expect(ops).not.toContain("rm");
+		expect(await readRecord(baseDir)).toEqual(left);
+	});
+
+	it("refuses a slot whose record names no owner yet", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(op.op);
+			if (op.op === "rm") return {};
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "unmarked");
+		await fs.mkdir(repo);
+		// A claim another process is in the middle of: its dir and record are there, its marker is not yet.
+		const baseDir = taskIsolationBaseDir(repo, "Unmarked");
+		await fs.mkdir(baseDir, { recursive: true });
+		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout: STALE }));
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Unmarked")).rejects.toThrow(/records a checkout and names no owner/);
+
+		expect(ops).toEqual([]);
+		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout: STALE });
+		expect(await retainedDirs(baseDir)).toEqual([]);
+	});
+
+	it("reports the checkout of a slot it reclaims from a run that is gone", async () => {
+		const removed: string[] = [];
+		mockDaemon(op => {
+			if (op.op === "rm") {
+				removed.push(op.checkout ?? "");
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const reported: unknown[] = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+			if (message.startsWith("reclaiming an isolation slot")) reported.push(fields);
+		});
+		const repo = path.join(root, "reclaim");
+		await fs.mkdir(repo);
+		const baseDir = await plant(repo, "Reclaim", STALE, await deadPid());
+
+		const workspace = await ovnfsWorkspace(COMMAND)(repo, "Reclaim");
+
+		expect(removed).toEqual([STALE]);
+		expect(reported).toEqual([{ dir: baseDir, checkout: STALE, ownerId: "Reclaim", ownerPid: expect.any(Number) }]);
+		expect(workspace.dir).toBe(`/mnt/ovnfs/${(await readRecord(baseDir)).checkout}`);
+	});
+
 	it("keeps the checkout record when it cannot be moved out of the slot", async () => {
 		const ops: string[] = [];
 		mockDaemon(op => {
@@ -290,14 +381,18 @@ describe("ovnfs checkout recovery", () => {
 
 		await expect(ovnfsWorkspace(COMMAND)(repo, agentId)).rejects.toThrow(/socket hang up/);
 
+		// The name no answer judged leaves the slot whole, beside it, for `omp worktree clear`.
 		const baseDir = taskIsolationBaseDir(repo, agentId);
-		const record = await readRecord(baseDir);
+		const kept = await retainedDirs(baseDir);
+		expect(kept).toHaveLength(1);
+		const record = await readRecord(kept[0] ?? "");
 		expect(requested).toMatch(/^omp-lostreply-[0-9a-f]{6}$/);
 		expect(record).toEqual({ command: COMMAND, checkout: requested, token: expect.any(String) });
-		expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()).toBe(true);
-		expect(removed).toContain(requested);
-		await expect(releaseOvnfsCheckout(baseDir)).rejects.toThrow(/connection refused/);
-		expect(await readRecord(baseDir)).toEqual(record);
+		expect(await Bun.file(path.join(kept[0] ?? "", ISOLATION_OWNER_FILE)).exists()).toBe(true);
+		// No removal was sent for a name no answer judged; `omp worktree clear` still reads it where it stands.
+		expect(removed).toEqual([]);
+		await expect(releaseOvnfsCheckout(kept[0] ?? "")).rejects.toThrow(/connection refused/);
+		expect(await readRecord(kept[0] ?? "")).toEqual(record);
 	});
 
 	it("deletes the checkout record when creation fails and removal is confirmed", async () => {
@@ -745,21 +840,27 @@ describe("the cleanup after a cancelled checkout request", () => {
 			| "retried"
 			| "refused-and-retried"
 			| "unanswered-and-retried"
-			| "unanswered-before-retry",
+			| "unanswered-before-retry"
+			| "waiter-while-held",
 	): Promise<void> {
 		/** The daemon refuses the first request: the name it was given is an older run's checkout. */
 		const refuses = mode === "refused" || mode === "refused-and-retried";
 		/** The first request's connection breaks before any answer, so what it made stays unknown. */
 		const afterSettlement = mode === "unanswered-before-retry";
-		const unanswered = mode === "unanswered-and-retried" || afterSettlement;
+		/** A second run of the same agent id waits while the retry's own request is held at the daemon. */
+		const heldRetry = mode === "waiter-while-held";
+		const unanswered = mode === "unanswered-and-retried" || afterSettlement || heldRetry;
 		/** A retry of the same agent id opens while the first request is still held at the daemon. */
-		const retries = mode === "retried" || mode === "refused-and-retried" || unanswered;
+		const retries = (mode === "retried" || mode === "refused-and-retried" || unanswered) && !heldRetry;
 		using tmp = TempDir.createSync("@omp-ovnfs-late-reply-");
 		const root = tmp.path();
 		const socketPath = path.join(root, "admin.sock");
 		const agentId = "LateReply";
 		const first = Promise.withResolvers<string>();
 		const answerFirst = Promise.withResolvers<void>();
+		/** The retry's request, held at the daemon while another run of the same id waits for it. */
+		const second = Promise.withResolvers<string>();
+		const answerSecond = Promise.withResolvers<void>();
 		const sockets = new Set<net.Socket>();
 		/** Checkouts the daemon has made and nothing has removed. */
 		const made = new Set<string>();
@@ -804,6 +905,9 @@ describe("the cleanup after a cancelled checkout request", () => {
 							first.resolve(name);
 							// Held until the row lets it go: the daemon reads the cancel too late.
 							void answerFirst.promise.then(answer);
+						} else if (heldRetry && attempt === 2) {
+							second.resolve(name);
+							void answerSecond.promise.then(answer);
 						} else {
 							answer();
 						}
@@ -910,6 +1014,27 @@ describe("the cleanup after a cancelled checkout request", () => {
 				expect(events.filter(event => event.startsWith("rm"))).toEqual([]);
 				opening = open(root, agentId);
 			}
+			/** How the run that waited for the retry's own request ended. */
+			let waiter: string | undefined;
+			if (heldRetry) {
+				// The first request ended with no answer, so its record is out of the slot. The retry takes the
+				// slot and its own request waits at the daemon, which is when a second run of this id asks for it.
+				await whenLateCleanupSettled();
+				opening = open(root, agentId);
+				await second.promise;
+				const waiting = open(root, agentId).then(
+					workspace => {
+						void workspace.cleanup().catch(() => {});
+						return "opened";
+					},
+					(err: unknown) => (err instanceof Error ? err.message : String(err)),
+				);
+				// Round trips to the daemon, so the waiting run has read the slot's record and waits for the
+				// request that wrote it before the daemon answers that request.
+				for (let turn = 0; turn < 3; turn++) await client.callSocket(socketPath, "ping", {});
+				answerSecond.resolve();
+				waiter = await waiting;
+			}
 			if (opening) {
 				retry = await opening;
 				fresh = path.basename(retry.dir);
@@ -928,6 +1053,22 @@ describe("the cleanup after a cancelled checkout request", () => {
 				expect({ left: [...made], record: (await readRecord())?.checkout }).toEqual({
 					left: [fresh!],
 					record: fresh,
+				});
+			} else if (heldRetry) {
+				// The retry's own request wrote the record in the slot. The run that waited for that request may
+				// not move its record: the retry has the workspace it made, and the waiting run is told so.
+				expect({
+					left: [...made],
+					record: (await readRecord())?.checkout,
+					kept: await keptCheckouts(),
+					removals: events.filter(event => event.startsWith("rm")),
+					waiter,
+				}).toEqual({
+					left: [fresh!],
+					record: fresh,
+					kept: [old],
+					removals: [],
+					waiter: expect.stringContaining(`belongs to the run of agent id ${JSON.stringify(agentId)}`),
 				});
 			} else if (unanswered) {
 				// The request ended with no answer, so what it made is unknown: its record keeps the name for
@@ -951,6 +1092,7 @@ describe("the cleanup after a cancelled checkout request", () => {
 			}
 		} finally {
 			answerFirst.resolve();
+			answerSecond.resolve();
 			await retry?.cleanup().catch(() => {});
 			vi.restoreAllMocks();
 			setWorktreesDir(undefined);
@@ -977,6 +1119,11 @@ describe("the cleanup after a cancelled checkout request", () => {
 	it(
 		"leaves an older checkout alone when the same-ID retry starts after the unknown outcome settles",
 		() => check("unanswered-before-retry"),
+		20_000,
+	);
+	it(
+		"leaves the retry's record for the retry when a second run of that id waited for its request",
+		() => check("waiter-while-held"),
 		20_000,
 	);
 });

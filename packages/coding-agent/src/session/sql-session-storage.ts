@@ -5109,7 +5109,7 @@ class SqlBlobTier implements SessionBlobTier {
 	readonly #landed = new Map<string, string | undefined>();
 	readonly #queued = new Map<string, { data: Buffer; mimeType: string | undefined }>();
 	/** The last error of each queued blob whose write failed. */
-	readonly #failed = new Map<string, Error>();
+	readonly #failed = new Map<string, StoreError>();
 	/** The last land of each order ({@link land}): a session's key, or `""` for the lands of no session's. */
 	readonly #tails = new Map<string, Promise<void>>();
 	/** The write of each blob that a land has in flight: a land naming that blob waits for it rather than write it again. */

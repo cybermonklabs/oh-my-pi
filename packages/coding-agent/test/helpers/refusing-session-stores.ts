@@ -40,12 +40,19 @@ export interface FullDisk {
 	refused: number;
 }
 
+/** Takes the install of {@link installFullDisk} that is on the storage prototype now, if any, off it. */
+let removeFullDisk: (() => void) | undefined;
+
 /**
  * Make every `FileSessionStorage` (the one a test builds and the one the code under test builds) refuse,
  * while `disk.full` is set, the directories and writes under the paths `watches` accepts: directory
  * creation, synchronous and atomic rewrites, and appends. `vi.restoreAllMocks()` removes it.
+ *
+ * One install at a time: an install left on by an earlier row is taken off first, as `vi.spyOn` of a method
+ * already replaced hands back that replacement, which the new one would then call itself through.
  */
 export function installFullDisk(watches: (fpath: string) => boolean, full = true): FullDisk {
+	removeFullDisk?.();
 	const disk: FullDisk = {
 		full,
 		dirs: true,
@@ -62,6 +69,17 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 	};
 	const proto = FileSessionStorage.prototype;
 	const { ensureDirSync, writeTextSync, writeLinesSync, writeTextAtomic, writeLinesAtomic, openWriter } = proto;
+	removeFullDisk = () => {
+		Object.assign(proto, {
+			ensureDirSync,
+			writeTextSync,
+			writeLinesSync,
+			writeTextAtomic,
+			writeLinesAtomic,
+			openWriter,
+		});
+		removeFullDisk = undefined;
+	};
 	vi.spyOn(proto, "ensureDirSync").mockImplementation(function (this: FileSessionStorage, dir: string) {
 		if (disk.full && disk.dirs && watches(path.join(dir, "_"))) {
 			disk.refused++;

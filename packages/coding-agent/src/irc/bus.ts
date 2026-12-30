@@ -231,7 +231,9 @@ const MAILBOX_CAP = 100;
  */
 const ANSWER_MARK_CAP = 1_000;
 
+/** A send names its own message where its sender must be able to take it back later ({@link IrcBus.retract}). */
 export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	id?: string;
 	sequence?: number;
 	run?: IrcSendRun;
 	/**
@@ -534,7 +536,7 @@ export interface IrcBusApi {
 	 * for a sender that replaces what it said. Its fate is the fate of any copy nobody read, and the answer says
 	 * whether one went.
 	 */
-	retract(agentId: string, from: string, bodyIncludes: string): boolean;
+	retract(agentId: string, messageId: string): boolean;
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number;
 	/**
@@ -809,7 +811,7 @@ export class IrcBus implements IrcBusApi {
 				// Read here from whatever holds the sender's name, not stamped where the send started: it names
 				// no conversation for sure (`IrcMessage.fromInstanceGuessed`).
 				...(msg.fromInstance === undefined && fromInstance !== undefined ? { fromInstanceGuessed: true } : {}),
-				id: Snowflake.next(),
+				id: msg.id ?? Snowflake.next(),
 				ts: queued?.at ?? Date.now(),
 			};
 			const mark: SendMark = {
@@ -2009,10 +2011,15 @@ export class IrcBus implements IrcBusApi {
 		);
 	}
 
-	retract(agentId: string, from: string, bodyIncludes: string): boolean {
+	/**
+	 * Take back the unread message `messageId` of `agentId`'s, and answer whether one was there. The sender names
+	 * the message it sent ({@link IrcSend.id}), so it takes back its own and nothing else: text of its own words
+	 * reaches other senders and other messages of its own.
+	 */
+	retract(agentId: string, messageId: string): boolean {
 		const mailbox = this.#mailboxes.get(agentId);
 		if (!mailbox) return false;
-		const index = mailbox.findIndex(message => message.from === from && message.body.includes(bodyIncludes));
+		const index = mailbox.findIndex(message => message.id === messageId);
 		if (index === -1) return false;
 		const [message] = mailbox.splice(index, 1);
 		if (mailbox.length === 0) this.#mailboxes.delete(agentId);

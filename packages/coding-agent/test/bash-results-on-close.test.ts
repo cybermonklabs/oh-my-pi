@@ -1,18 +1,21 @@
 /**
  * A session that closes with Bash results still queued (one the store refused once, and the ones after it) writes
  * them to its journal in order, as an explicit flush does, and names each one it cannot write in an error notice
- * before the close returns. The session, its Bash queue and its file-backed journal are real; only the store's
- * refusal is injected.
+ * before the close returns: also one the journal took but its storage could not hold. The session, its Bash queue
+ * and its file-backed journal are real; only the store's refusal, or the storage's failed write, is injected.
  */
 import { expect, it, vi } from "bun:test";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { logger } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 const FIRST = "first queued Bash command";
 const SECOND = "second queued Bash command";
 const REFUSAL = "Entry close-missing-entry not found";
+const WRITE_ERROR = "No space left on device (injected journal write failure)";
 
 function bashResult(text: string): BashResult {
 	return {
@@ -159,4 +162,103 @@ it("a close names the Bash results still queued when its flushes run out", async
 	expect(arrivals, "UNKNOWN: the arrivals ran out before the close's flushes did").toBeLessThan(50);
 	expect([...row.saved, ...named]).toEqual([...row.recorded, ...recorded]);
 	expect(row.named).toHaveLength(named.length);
+});
+
+/**
+ * Seeds a session whose journal is a real file under a real file storage, queues the two Bash results, has the
+ * storage fail each write that holds a result `fails` picks (an append or a whole-file rewrite, each time it is
+ * tried), closes the session, and reads what the journal holds and what the session's error notices named.
+ */
+async function closeWithAJournalThatCannotStore(fails: (command: string) => boolean) {
+	const dir = TempDir.createSync("@pi-bash-close-journal-");
+	const storage = new FileSessionStorage();
+	const sessionManager = SessionManager.create(dir.path(), dir.path(), storage);
+	const fixture = await createTestSession({ sessionManager });
+	const { session } = fixture;
+	const tried = new Set<string>();
+	const write = (text: string) => {
+		const commands = [FIRST, SECOND].filter(command => text.includes(command));
+		for (const command of commands) tried.add(command);
+		if (commands.some(fails)) throw Object.assign(new Error(WRITE_ERROR), { code: "ENOSPC" });
+	};
+	try {
+		const openWriter = storage.openWriter.bind(storage);
+		vi.spyOn(storage, "openWriter").mockImplementation((...args) => {
+			const writer = openWriter(...args);
+			const append = writer.append.bind(writer);
+			writer.append = async (line, spend) => {
+				write(line);
+				await append(line, spend);
+			};
+			const appendSync = writer.appendSync?.bind(writer);
+			if (appendSync) {
+				writer.appendSync = (line, spend) => {
+					write(line);
+					appendSync(line, spend);
+				};
+			}
+			return writer;
+		});
+		const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+		vi.spyOn(storage, "writeTextAtomic").mockImplementation(async (file, content, options) => {
+			write(content);
+			await writeTextAtomic(file, content, options);
+		});
+		const writeTextSync = storage.writeTextSync.bind(storage);
+		vi.spyOn(storage, "writeTextSync").mockImplementation((file, content, options) => {
+			write(content);
+			writeTextSync(file, content, options);
+		});
+		sessionManager.appendMessage(userMsg("seed"));
+		const seeded = sessionManager.appendMessage(assistantMsg("seed answer"));
+		await session.flushToDisk();
+		const file = sessionManager.getSessionFile();
+		if (!file || !(await Bun.file(file).exists())) throw new Error("UNKNOWN: the session has no journal file");
+		for (const command of [FIRST, SECOND]) queueBashResult(session, command);
+		expect(session.hasPendingBashMessages, "UNKNOWN: no Bash result was queued").toBe(true);
+		const named: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error" && event.source === "bash") named.push(event.message);
+		});
+		const close = await session.dispose().then(
+			() => "closed",
+			(error: unknown) => String(error),
+		);
+		expect([...tried], "UNKNOWN: the storage was not asked to write both Bash results").toEqual([FIRST, SECOND]);
+		const journal = (await Bun.file(file).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		expect(
+			journal.some(entry => entry.type === "message" && entry.id === seeded),
+			"UNKNOWN: the journal read holds no seeded entry",
+		).toBe(true);
+		const saved = journal.flatMap(entry =>
+			entry.type === "message" && entry.message?.role === "bashExecution" ? [entry.message.command] : [],
+		);
+		return { close, saved, named };
+	} finally {
+		vi.restoreAllMocks();
+		await fixture.cleanup().catch(() => {});
+		dir.removeSync();
+	}
+}
+
+it("control: a journal whose storage holds both queued Bash results saves them in order and names none", async () => {
+	const row = await closeWithAJournalThatCannotStore(() => false);
+	expect(row).toMatchObject({ close: "closed", saved: [FIRST, SECOND], named: [] });
+});
+
+it("a close names each queued Bash result its journal's storage could not hold", async () => {
+	const row = await closeWithAJournalThatCannotStore(() => true);
+	expect(row.saved).toEqual([]);
+	expect(row.named).toEqual([expect.stringContaining(FIRST), expect.stringContaining(SECOND)]);
+	for (const message of row.named) expect(message).toContain(WRITE_ERROR);
+});
+
+it("a close names only the queued Bash result its journal's storage could not hold, not the one it holds", async () => {
+	const row = await closeWithAJournalThatCannotStore(command => command === SECOND);
+	expect(row.saved).toEqual([FIRST]);
+	expect(row.named).toEqual([expect.stringContaining(SECOND)]);
+	expect(row.named[0]).toContain(WRITE_ERROR);
 });

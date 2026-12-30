@@ -82,6 +82,9 @@ interface ProbeResult {
 	bufferOverhead: number;
 	byteCopyWitnessAtCompaction: string[];
 	byteCopyWitnessAfterNextRequest: string[];
+	heldBufferWitnessAtCompaction: string[];
+	heldBufferWitnessAfterNextRequest: string[];
+	heldBufferWitnessBytes: number;
 	bodyBytes: Record<string, number>;
 	bufferWitnessBytes: number;
 }
@@ -110,6 +113,8 @@ const LIST_FIELDS = [
 	"bufferBaselineOfBodySize",
 	"byteCopyWitnessAtCompaction",
 	"byteCopyWitnessAfterNextRequest",
+	"heldBufferWitnessAtCompaction",
+	"heldBufferWitnessAfterNextRequest",
 ];
 
 function isProbeResult(value: unknown): value is ProbeResult {
@@ -130,6 +135,7 @@ function isProbeResult(value: unknown): value is ProbeResult {
 		typeof fields.bufferWitnessAtCompaction === "number" &&
 		typeof fields.bufferWitnessAfterNextRequest === "number" &&
 		typeof fields.bufferWitnessBytes === "number" &&
+		typeof fields.heldBufferWitnessBytes === "number" &&
 		typeof fields.bufferOverhead === "number" &&
 		typeof fields.bodyBytes === "object"
 	);
@@ -233,6 +239,14 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 		expect(result.bufferBaseline, output).toContain(`Uint8Array ${65_536 + result.bufferOverhead}`);
 		expect(result.byteCopyWitnessAtCompaction, output).toEqual([witness]);
 		expect(result.byteCopyWitnessAfterNextRequest, output).toEqual([witness]);
+		// What made a view says nothing about the bytes behind it: a view of a kind no maker of a copy
+		// returns holds a body as well as one of a kind they all return. Every reading reads the bytes of
+		// the buffers themselves, and the probe writes the first prompt into one of its own through such a
+		// view and holds it to the end. A reading that does not name it read no buffer's bytes at all.
+		const heldBuffer = `ArrayBuffer ${result.heldBufferWitnessBytes} PROMPT-0`;
+		expect(result.heldBufferWitnessBytes, output).toBeGreaterThan(0);
+		expect(result.heldBufferWitnessAtCompaction, output).toEqual([heldBuffer]);
+		expect(result.heldBufferWitnessAfterNextRequest, output).toEqual([heldBuffer]);
 		return run;
 	})();
 	return probed;

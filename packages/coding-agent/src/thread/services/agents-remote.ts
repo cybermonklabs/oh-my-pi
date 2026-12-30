@@ -465,8 +465,8 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("take", agentId, from, instanceId);
 	}
 
-	retract(agentId: string, from: string, bodyIncludes: string): boolean {
-		return this.#remote.callSync("retract", agentId, from, bodyIncludes);
+	retract(agentId: string, messageId: string): boolean {
+		return this.#remote.callSync("retract", agentId, messageId);
 	}
 
 	unreadCount(agentId: string): number {

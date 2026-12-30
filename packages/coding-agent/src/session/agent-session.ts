@@ -13888,8 +13888,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
 		// Bash results still queued (one the store refused once, and the ones after it) go to the journal before it
-		// closes, in order, as an explicit flush writes them. A result the close cannot write is named before close
-		// returns, while the listeners are still attached: an error notice, which the terminal and an RPC client show.
+		// closes, in order, as an explicit flush writes them. A result the close cannot write, or that the journal's
+		// storage then does not hold, is named before close returns, while the listeners are still attached: an error
+		// notice, which the terminal and an RPC client show.
 		await this.#bash
 			.flushPendingForClose(lost => this.emitNotice("error", describeLostBashResult(lost), "bash"))
 			.catch(error =>

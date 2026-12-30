@@ -194,7 +194,9 @@ test.each([{ copies: 1 }, { copies: 2 }])(
 			await nextTurn(actualTimer);
 			// Only the windows the row was on before the read: the read's own window is not one of them.
 			for (const fire of before) fire();
-			if (copies > 1) IrcBus.global().retract(ownerId, "Child", "keeps its result");
+			// The copy nobody read goes the way a mailbox loses one: the bus it sits in is replaced, which
+			// settles it unread. The copy the owner read is already out of the mailbox.
+			if (copies > 1) IrcBus.installGlobal(new IrcBus(AgentRegistry.global()));
 			await nextTurn(actualTimer);
 			const taken = manager.claimResult(ref, {
 				route: "snapshot",
@@ -372,55 +374,6 @@ test("a withdrawal never arrives before the promise it withdraws", async () => {
 			withdrawnInFlight,
 			promiseFirst: read.indexOf("promise") < read.indexOf("withdrawal"),
 		}).toEqual({ read: ["promise", "withdrawal"], withdrawnInFlight: false, promiseFirst: true });
-	} finally {
-		for (const resume of stalled) resume();
-		vi.restoreAllMocks();
-		await manager.dispose();
-	}
-}, 120_000);
-
-test("a notice waiting for admission keeps no evicted result alive", async () => {
-	const retentionMs = 24_029;
-	const notices = mailboxCap + 2;
-	const manager = new AsyncJobManager({ retentionMs, retainedArtifactsCleanupGraceMs: 0 });
-	const registry = AgentRegistry.global();
-	const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
-	const stalled: (() => void)[] = [];
-	vi.spyOn(live, "deliverIrcMessage").mockImplementation(async message => {
-		if (message.body.includes("no longer keep")) throw new Error("the owner admits no withdrawal");
-		const { promise, resolve } = Promise.withResolvers<void>();
-		stalled.push(resolve);
-		await promise;
-		throw new Error("the owner admits nothing after all");
-	});
-	registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
-	const { actualTimer } = captureRetentionWindows(retentionMs);
-	try {
-		let evicted: WeakRef<object> | undefined;
-		let live1: WeakRef<object> | undefined;
-		for (let n = 0; n < notices; n++) {
-			loseReport(manager, `weak-${n}`, `${payload}-${n}`);
-			const row = manager.getJob(`weak-${n}`);
-			if (n === 0 && row) evicted = new WeakRef(row);
-			if (n === notices - 1 && row) live1 = new WeakRef(row);
-		}
-		await withTimeout(
-			(async () => {
-				while (stalled.length < budget) await nextTurn(actualTimer);
-			})(),
-			30_000,
-			"the promises never reached the owner's admission",
-		);
-		// The oldest result left the manager under the budget; its notice is still inside the admission.
-		expect(manager.getJob("weak-0")).toBeUndefined();
-		for (let round = 0; round < 12; round++) {
-			Bun.gc(true);
-			await nextTurn(actualTimer);
-		}
-		expect({ evicted: evicted?.deref() !== undefined, live: live1?.deref() !== undefined }).toEqual({
-			evicted: false,
-			live: true,
-		});
 	} finally {
 		for (const resume of stalled) resume();
 		vi.restoreAllMocks();
