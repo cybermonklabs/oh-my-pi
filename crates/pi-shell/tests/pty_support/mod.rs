@@ -1130,12 +1130,12 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// blocks does not wait so ([`wait_until_it_waits`]). Bounded as every
 /// wait ([`TIMEOUT`]): then it fails, naming the processes still running.
 ///
-/// Blocked is read per platform ([`running_below`]): on Linux the state in
-/// `/proc/PID/stat`, on macOS the threads `proc_pidinfo` counts as
-/// running. A wait that returns at once is no wait: where a caller gets
-/// the promise on one platform and nothing on another, a signal lands at
-/// an arbitrary point of the command there, and a command that polls (a
-/// loop around `/bin/sleep 0.01`) takes an `INT` as its own child's
+/// Blocked is read per platform ([`running_below`]): on Linux the state of
+/// each thread in `/proc/PID/task/TID/stat`, on macOS the threads
+/// `proc_pidinfo` counts as running. A wait that returns at once is no wait:
+/// where a caller gets the promise on one platform and nothing on another, a
+/// signal lands at an arbitrary point of the command there, and a command that
+/// polls (a loop around `/bin/sleep 0.01`) takes an `INT` as its own child's
 /// business — the macOS failures of `process_signals`'
 /// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`, 10 of
 /// 40 runs at Cut18 where the Linux legs of the same trees showed none.
@@ -1150,7 +1150,8 @@ pub fn wait_blocked(pid: i32) {
 		}
 		assert!(
 			Instant::now() < deadline,
-			"after {TIMEOUT:?}, still running below {pid} (pid, state, name): {running:?}"
+			"after {TIMEOUT:?}, still running below {pid} (pid or thread id, state, name): \
+			 {running:?}"
 		);
 		std::thread::sleep(Duration::from_millis(5));
 	}
@@ -1245,8 +1246,8 @@ pub fn wait_shell_blocked(pid: i32) {
 /// The threads of `pid` running now (`pti_numrunning` of `proc_pidinfo`'s
 /// `PROC_PIDTASKINFO`); `None` where that cannot be read: a process that
 /// has gone, a zombie whose task is gone, and anything else that refuses
-/// the read. macOS's reading of blocked, which `/proc/PID/stat` gives on
-/// Linux.
+/// the read. macOS's reading of blocked, which each thread's
+/// `/proc/PID/task/TID/stat` gives on Linux.
 #[cfg(target_os = "macos")]
 fn running_threads(pid: i32) -> Option<i32> {
 	let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
@@ -1262,9 +1263,9 @@ fn running_threads(pid: i32) -> Option<i32> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const fn wait_shell_blocked(_pid: i32) {}
 
-/// Each of `pid` and the processes below it that is running or in an
-/// uninterruptible wait (state `R` or `D`), into `out` with its state and
-/// name ([`wait_blocked`]); one gone is none.
+/// Each of `pid` and the processes below it that has a thread running or
+/// in an uninterruptible wait (state `R` or `D`), into `out` with that
+/// thread's id, state and name ([`wait_blocked`]); one gone is none.
 #[cfg(target_os = "linux")]
 fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	if running_itself(pid, out) {
@@ -1274,22 +1275,61 @@ fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	}
 }
 
-/// `pid`, into `out` with its state and name, if it is running or in an
-/// uninterruptible wait (state `R` or `D`); whether it is there at all
-/// ([`wait_until_it_waits`], [`running_below`]).
+/// Each thread of `pid` that is running or in an uninterruptible wait
+/// (state `R` or `D`), into `out` with its id, state and name; whether
+/// `pid` is there at all ([`wait_until_it_waits`], [`running_below`]).
+/// `/proc/PID/stat` gives the state of the first thread alone. obash hands
+/// each spawn to a launcher thread and waits on a futex until the program
+/// has exec'd, so while the launcher is runnable and has not yet cloned a
+/// pipeline's next stage, the first thread sleeps and that stage does not
+/// exist: a signal sent then reaches every process of the pipeline but that
+/// one (`process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`: the `cat`
+/// of `{ … } | cat` lived to print what its first stage wrote after the
+/// `INT`). A process none of whose threads can be read while it is still
+/// there counts as running, so a wait does not pass blind: bounded, it
+/// fails naming the process.
 #[cfg(target_os = "linux")]
 fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
-	let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+	let Some((name, _)) = task_state(&format!("/proc/{pid}/stat")) else {
 		return false;
 	};
-	let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-		return false;
-	};
-	let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
-	if matches!(state, "R" | "D") {
-		out.push((pid, state.to_owned(), stat[open + 1..close].to_owned()));
+	let mut read = 0;
+	for task in fs::read_dir(format!("/proc/{pid}/task"))
+		.into_iter()
+		.flatten()
+		.flatten()
+	{
+		let Some(tid) = task
+			.file_name()
+			.to_str()
+			.and_then(|t| t.parse::<i32>().ok())
+		else {
+			continue;
+		};
+		// A thread that ended since the listing is none.
+		let Some((thread, state)) = task_state(&format!("/proc/{pid}/task/{tid}/stat")) else {
+			continue;
+		};
+		read += 1;
+		if matches!(state.as_str(), "R" | "D") {
+			out.push((tid, state, thread));
+		}
+	}
+	if read == 0 && fs::metadata(format!("/proc/{pid}/stat")).is_ok() {
+		out.push((pid, "no thread state readable".to_owned(), name));
 	}
 	true
+}
+
+/// The name and state a `stat` file of `/proc` gives (`ID (COMM) STATE …`;
+/// COMM may hold spaces); `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+fn task_state(path: &str) -> Option<(String, String)> {
+	let stat = fs::read_to_string(path).ok()?;
+	let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+	let state = stat[close + 1..].split_whitespace().next()?.to_owned();
+	Some((stat[open + 1..close].to_owned(), state))
 }
 
 /// The children of `pid`: each of its threads' `children` file, or, where
