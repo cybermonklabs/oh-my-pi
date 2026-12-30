@@ -1965,6 +1965,199 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
+	/** Once the reloads ended, the subagent still waits for its assignment: a parent message waits for it. */
+	async function expectAssignmentWaits(session: AgentSession, mock: MockModel): Promise<void> {
+		await session.waitForIdle();
+		const from = mock.calls.length;
+		await session.deliverIrcMessage({ id: "irc-a", from: "Main", to: "Sub", body: "FROM_PARENT_A", ts: Date.now() });
+		await session.waitForIdle();
+		await session.prompt("client task");
+		const requests = mock.calls.slice(from).map(call => JSON.stringify(call.context.messages));
+		const assignment = requests.findIndex(request => request.includes("client task"));
+		expect(assignment).toBeGreaterThanOrEqual(0);
+		expect(requests.slice(0, assignment).some(request => request.includes("FROM_PARENT_A"))).toBe(false);
+		expect(occurrences(requests[assignment], "FROM_PARENT_A")).toBe(1);
+	}
+
+	it("hands the IRC assignment wait back when a reload's hook starts two reloads, the first committing before it and the second after", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const gate = Promise.withResolvers<void>();
+			let outer: Promise<void> | undefined;
+			let first: Promise<unknown> | undefined;
+			let second: Promise<unknown> | undefined;
+			let hookRuns = 0;
+			const { session, sessionManager, mock, dropped } = await createSession({
+				persisted: true,
+				config: { awaitingAssignment: true },
+				on: pi =>
+					pi.on("session_switch", async () => {
+						hookRuns++;
+						if (hookRuns === 1) {
+							first = session.reload().then(
+								() => "committed",
+								(error: Error) => error.message,
+							);
+							second = session.reload().then(
+								() => "committed",
+								(error: Error) => error.message,
+							);
+							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => gate.promise);
+						} else if (hookRuns === 3) {
+							gate.resolve();
+							await outer;
+						}
+					}),
+			});
+			await sessionManager.ensureOnDisk();
+			const setup = hold();
+			vi.spyOn(PrewalkCoordinator.prototype, "armPlanYoloIfNeeded").mockImplementationOnce(async () => {
+				await setup.pass();
+			});
+			const client = session.prompt("assignment task");
+			await setup.reached;
+			outer = session.reload();
+			setup.open();
+			await outer;
+			expect(await first).toBe("committed");
+			expect(await second).toBe("committed");
+			await client;
+			expect(hookRuns).toBe(3);
+			expect(dropped).toEqual(["assignment task"]);
+			await expectAssignmentWaits(session, mock);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it("keeps a pooled worker's peer wake when a reload commits while a reload its hook started is past its own commit", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const gate1 = Promise.withResolvers<void>();
+			const gate2 = Promise.withResolvers<void>();
+			let outer: Promise<void> | undefined;
+			let second: Promise<unknown> | undefined;
+			let third: Promise<unknown> | undefined;
+			let armed = false;
+			let hookRuns = 0;
+			const { session, sessionManager, mock } = await createSession({
+				persisted: true,
+				on: pi =>
+					pi.on("session_switch", async () => {
+						if (!armed) return;
+						hookRuns++;
+						if (hookRuns === 1) {
+							second = session.reload().then(
+								() => "committed",
+								(error: Error) => error.message,
+							);
+							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => gate1.promise);
+						} else if (hookRuns === 2) {
+							third = session.reload().then(
+								() => "committed",
+								(error: Error) => error.message,
+							);
+							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => gate2.promise);
+						} else if (hookRuns === 3) {
+							// The second reload's commit lets the first one go on: it reaches its commit before the
+							// second one returns.
+							const commit = sessionManager.commitSessionClaim.bind(sessionManager);
+							vi.spyOn(sessionManager, "commitSessionClaim").mockImplementationOnce(claim => {
+								gate1.resolve();
+								return commit(claim);
+							});
+							gate2.resolve();
+							await outer;
+						}
+					}),
+			});
+			await sessionManager.ensureOnDisk();
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			await session.deliverIrcMessage({
+				id: "irc-pooled",
+				from: "Peer",
+				to: "Sub",
+				body: "FROM_PEER_POOLED",
+				ts: Date.now(),
+			});
+			await session.waitForIdle();
+			const from = mock.calls.length;
+			armed = true;
+			outer = session.reload();
+			await outer;
+			expect(await second).toBe("committed");
+			expect(await third).toBe("committed");
+			expect(hookRuns).toBe(3);
+			await session.setWorkPoolYieldItems([]);
+			await session.waitForIdle();
+			expect(
+				mock.calls.slice(from).filter(call => JSON.stringify(call.context.messages).includes("FROM_PEER_POOLED")),
+			).toHaveLength(1);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it("hands the IRC assignment wait back when a reload's hook starts a reload that commits after it", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const nestedInHook = Promise.withResolvers<void>();
+			let outer: Promise<void> | undefined;
+			let nested: Promise<void> | undefined;
+			let hookRuns = 0;
+			const { session, sessionManager, mock, dropped } = await createSession({
+				persisted: true,
+				config: { awaitingAssignment: true },
+				on: pi =>
+					pi.on("session_switch", async () => {
+						hookRuns++;
+						if (hookRuns === 1) {
+							// Not awaited: the second reload runs beside the end of the first.
+							nested = session.reload();
+							// The first reload reaches its end only once the second has opened its generation.
+							vi.spyOn(session, "proposeHeadRefresh").mockImplementationOnce(() => nestedInHook.promise);
+						} else if (hookRuns === 2) {
+							nestedInHook.resolve();
+							// The second reload commits only after the first one has ended.
+							await outer;
+						}
+					}),
+			});
+			await sessionManager.ensureOnDisk();
+			const setup = hold();
+			vi.spyOn(PrewalkCoordinator.prototype, "armPlanYoloIfNeeded").mockImplementationOnce(async () => {
+				await setup.pass();
+			});
+			const client = session.prompt("assignment task");
+			await setup.reached;
+			outer = session.reload();
+			setup.open();
+			await outer;
+			await nested;
+			await client;
+			expect(hookRuns).toBe(2);
+			expect(dropped).toEqual(["assignment task"]);
+			await session.waitForIdle();
+			const from = mock.calls.length;
+			await session.deliverIrcMessage({
+				id: "irc-a",
+				from: "Main",
+				to: "Sub",
+				body: "FROM_PARENT_A",
+				ts: Date.now(),
+			});
+			await session.waitForIdle();
+			await session.prompt("client task");
+			const requests = mock.calls.slice(from).map(call => JSON.stringify(call.context.messages));
+			const assignment = requests.findIndex(request => request.includes("client task"));
+			expect(assignment).toBeGreaterThanOrEqual(0);
+			expect(requests.slice(0, assignment).some(request => request.includes("FROM_PARENT_A"))).toBe(false);
+			expect(occurrences(requests[assignment], "FROM_PARENT_A")).toBe(1);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("keeps a pooled worker's peer wake parked before a reload whose hook reloads again", async () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {
