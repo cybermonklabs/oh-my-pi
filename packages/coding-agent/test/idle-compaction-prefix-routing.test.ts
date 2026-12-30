@@ -631,6 +631,113 @@ describe("prefix-aware idle compaction routing", () => {
 	});
 
 	it.each([
+		{ dispose: false, ranks: 1 },
+		{ dispose: true, ranks: 0 },
+	])(
+		"ranks with Spotlight on cold resumption only for a setup still current (dispose: $dispose)",
+		async expected => {
+			// The submission waits for the Spotlight access probe; a dispose held at its drain, after its abort point, runs
+			// meanwhile. The probe then grants access.
+			const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
+			const sessionManager = SessionManager.inMemory(harness.cwd);
+			sessionManager.appendMessage({ ...userMessage("old task"), timestamp: twoHoursAgo });
+			sessionManager.appendMessage(
+				assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
+					timestamp: twoHoursAgo + 500,
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: "bash",
+				content: [{ type: "text", text: "old noisy log line ".repeat(600) }],
+				isError: false,
+				timestamp: twoHoursAgo + 1_000,
+			});
+			sessionManager.appendMessage(assistantMessage("done with old task", { timestamp: twoHoursAgo + 2_000 }));
+			sessionManager.appendMessage({
+				...userMessage("protected tail ".repeat(3_000)),
+				timestamp: twoHoursAgo + 3_000,
+			});
+			const { session } = harness.create({
+				sessionManager,
+				settings: {
+					"spotlight.experiment.enabled": true,
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["spotlight", "shake"],
+					"compaction.idleThresholdTokens": 500,
+					"compaction.spotlightTargetTokens": 200,
+					"compaction.idleTimeoutSeconds": 300,
+				},
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
+			session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+			let access: SpotlightSessionAccess = "unknown";
+			vi.spyOn(spotlightAccess, "spotlightSessionAccess").mockImplementation(() => access);
+			const probing = Promise.withResolvers<void>();
+			const releaseProbe = Promise.withResolvers<void>();
+			vi.spyOn(SpotlightClient.prototype, "probeAccess").mockImplementation(() => {
+				probing.resolve();
+				return releaseProbe.promise;
+			});
+			session.agent.getApiKey = () => "test-key";
+			session.agent.streamFn = () => {
+				throw new Error("stop-before-network");
+			};
+			const rank = vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
+				scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
+				inputTokens: 100,
+				costUsd: 0,
+				ms: 1,
+				requestId: "cold-resume",
+			}));
+			vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+				state: "cold",
+				reason: { kind: "expired", at: Date.now() - 60_000 },
+				inferred: false,
+				tier: "long",
+				touchedAt: twoHoursAgo,
+				ttlMs: 3_600_000,
+				cachedTokens: 250_000,
+				nextTokens: 250_000,
+			});
+			const disposeDraining = Promise.withResolvers<void>();
+			const releaseDispose = Promise.withResolvers<void>();
+			const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+			vi.spyOn(session.agent, "waitForIdle").mockImplementation(async () => {
+				if (session.isDisposed) {
+					disposeDraining.resolve();
+					await releaseDispose.promise;
+				}
+				return waitForIdle();
+			});
+			const prompting = session.prompt("cold followup").catch(error => {
+				if (!(error instanceof Error) || !error.message.includes("stop-before-network")) throw error;
+			});
+			let ending: Promise<void> | undefined;
+			try {
+				await withTimeout(probing.promise, 5000, "the submission never probed Spotlight access");
+				if (expected.dispose) {
+					ending = session.dispose();
+					await withTimeout(disposeDraining.promise, 5000, "the dispose never reached its drain");
+				}
+				access = "granted";
+				releaseProbe.resolve();
+				await prompting;
+				expect(rank).toHaveBeenCalledTimes(expected.ranks);
+			} finally {
+				releaseProbe.resolve();
+				releaseDispose.resolve();
+				await prompting;
+				await ending;
+			}
+		},
+		15_000,
+	);
+
+	it.each([
 		{
 			name: "leaves history alone when a cold shake would free a sliver of the context",
 			contextTokens: 60_000,
