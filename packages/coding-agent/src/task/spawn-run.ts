@@ -24,6 +24,8 @@ export interface SpawnLaunchTiming {
 export interface SpawnPermit {
 	acquire(signal: AbortSignal): Promise<void>;
 	release(): void;
+	/** Permits free now (the semaphore's `available`); without it a run is never known to wait for one. */
+	available?(): number;
 }
 
 /** Everything the run body needs from its `SpawnRun`. */
@@ -51,6 +53,9 @@ export interface SpawnRunOwner {
 
 export class SpawnRun {
 	readonly #controller = new AbortController();
+	#waitingForSlot: boolean;
+	/** Set by {@link attach}. Only {@link discard} aborts a run no owner adopted. */
+	#attached = false;
 	#onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined;
 	#lastUpdate: AgentToolResult<TaskToolDetails> | undefined;
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
@@ -66,6 +71,11 @@ export class SpawnRun {
 	/** The run's payload; rejects only when `started` does. */
 	readonly result: Promise<AgentToolResult<TaskToolDetails>>;
 
+	/** Whether the run waits for a permit: none was free when it asked, and it neither got one nor stopped asking since. */
+	get waitingForSlot(): boolean {
+		return this.#waitingForSlot;
+	}
+
 	/** Acquire a permit, then run `body` and release the permit when it settles. */
 	constructor(
 		permit: SpawnPermit,
@@ -73,9 +83,22 @@ export class SpawnRun {
 		readonly identity: SpawnIdentity,
 	) {
 		const invokedAt = Date.now();
-		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
+		this.#waitingForSlot = (permit.available?.() ?? 1) <= 0;
+		this.started = permit.acquire(this.#controller.signal).then(
+			() => {
+				this.#waitingForSlot = false;
+				return { invokedAt, acquiredAt: Date.now() };
+			},
+			error => {
+				this.#waitingForSlot = false;
+				throw error;
+			},
+		);
 		this.result = this.started.then(async timing => {
 			try {
+				// A run discarded after it got its slot but before its body starts (its job never registered, its call
+				// ended) does no work: its body would set up a subagent, and an isolated workspace, only to stop.
+				if (!this.#attached && this.#controller.signal.aborted) throw this.#controller.signal.reason;
 				return await body({
 					signal: this.#controller.signal,
 					timing,
@@ -104,6 +127,7 @@ export class SpawnRun {
 	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
 	attach(owner: SpawnRunOwner): void {
 		const signal = owner.signal;
+		this.#attached = true;
 		if (signal?.aborted) this.#controller.abort(signal.reason);
 		else if (signal) {
 			const onAbort = () => this.#controller.abort(signal.reason);

@@ -132,6 +132,7 @@
 
 ### Fixed
 
+- A background subagent that has to wait because every `task.maxConcurrency` slot is held is now marked queued in the spawn reply, and its job's progress says it waits for a slot; before, the reply said only "Spawned" and the job showed nothing until a slot freed.
 - Handoff compaction now keeps the parent conversation's session header on Anthropic gateways so it can reach the same prompt cache.
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
