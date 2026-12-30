@@ -563,7 +563,9 @@ function answer(
 		return reply(size === undefined ? [] : [{ byte_len: size }]);
 	}
 	if (CHUNKS_START.test(sql)) {
-		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row.
+		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row. Its row, and
+		// beside it its first part's (the reads here ask for no head), each with its path, as the statement projects
+		// them.
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
@@ -578,6 +580,7 @@ function answer(
 				first_id: size > 0 ? "1" : null,
 				path: session,
 			},
+			...(size > 0 ? [{ lead_at: 1, lead_row: null, path: session }] : []),
 		]);
 	}
 	if (COVER_READ.test(sql)) {

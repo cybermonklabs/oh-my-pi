@@ -530,10 +530,15 @@ interface DialectQueries {
 	 * (`lead_row`), and, after that row, one row per part that starts before
 	 * `@lead` (from where the row's content ends), whose `lead_at` is 1 plus
 	 * its start and whose `lead_row` is its bytes before `@lead`: a prefix that
-	 * appends wrote holds as many parts as appends. The session's row comes
-	 * first, with `lead_at` 0; the parts follow in `start_offset` order,
-	 * read only beside the session row. Every row says the path it is stored
-	 * under (`path`, {@link PathRow}).
+	 * appends wrote holds as many parts as appends. When the session's first
+	 * part starts at or past `@lead` (with `@lead` 0, whenever it has parts),
+	 * one row for that part instead, its `lead_at` 1 plus its start and every
+	 * other column but its path null: so an answer that holds a part of the
+	 * file without its session row is the client's (see
+	 * {@link ChunksStartRow}). The session's row comes first, with `lead_at`
+	 * 0; the parts follow in `start_offset` order, read only beside the
+	 * session row. Every row says the path it is stored under (`path`,
+	 * {@link PathRow}).
 	 */
 	readChunksStart: Statement;
 	/**
@@ -1314,7 +1319,8 @@ interface RangeRow extends PathRow {
  * and `first_id` that part's row identity (a rowid on SQLite, as text past
  * 2^53, which a JavaScript number does not hold exactly; `xmin` as text on
  * PostgreSQL), null on MySQL or when there is no such part; the title
- * columns are the row's.
+ * columns are the row's. A part's row past `@lead`, the session's first
+ * part when the lead holds none, says only its start and its path.
  */
 interface ChunksStartRow extends TitleColumns, PathRow {
 	byte_len: number | bigint | string | null;
@@ -1328,7 +1334,7 @@ interface ChunksStartRow extends TitleColumns, PathRow {
 	tail_digest?: string | null;
 	/**
 	 * The session's first `@lead` bytes that the row's own content holds (empty when none are asked for); on a part's
-	 * row, that part's bytes before `@lead`.
+	 * row, that part's bytes before `@lead`; null on the row of a first part that starts at or past `@lead`.
 	 */
 	lead_row: Uint8Array | null;
 	/** 0 on the session's row; on a part's row, 1 plus the part's start (see `DialectQueries.readChunksStart`). */
@@ -1848,7 +1854,10 @@ const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
  * where the last one stopped up to this many further. A part longer than a
  * page (a line appended alone is one part of its own length) comes back cut
  * at the page's end, so a part of any length comes back in slices over the
- * pages its bytes span.
+ * pages its bytes span. Each row of a page also says its path
+ * ({@link PathRow}): a chunked read's page returns the path once per part
+ * beside those bytes, and a cover page counts it within
+ * {@link COVER_PAGE_BYTES}.
  */
 const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
 /**
@@ -3601,7 +3610,17 @@ function buildQueries(
 				`substr(${bytesOf("l.content")}, 1, ${position(`${bigint("@lead")} - l.start_offset`)}), NULL, NULL` +
 				(mysql ? ", NULL, NULL" : "") +
 				`, l.path FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} AND l.start_offset >= ` +
-				`(SELECT ${byteLengthOf("s.content")} FROM ${table} AS s WHERE s.path = @path) ORDER BY 1`,
+				`(SELECT ${byteLengthOf("s.content")} FROM ${table} AS s WHERE s.path = @path)` +
+				// The session's first part when it starts at or past `@lead`, so that no row above holds it: beside the
+				// session row and only there (`ownSession`), with no byte of it, only its start and its path. So an answer
+				// of a file with parts that leaves the session row out still holds a part, which the read refuses rather
+				// than read as a file that is not there; a file whose row a delete removed and whose parts are left reads
+				// as not there.
+				` UNION ALL SELECT 1 + q.start_offset, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL` +
+				(mysql ? ", NULL, NULL" : "") +
+				`, q.path FROM ${parts} AS q WHERE q.path = @path AND ${ownSession} ` +
+				`AND q.start_offset >= ${bigint("@lead")} AND q.start_offset = ` +
+				`(SELECT min(m.start_offset) FROM ${parts} AS m WHERE m.path = @path) ORDER BY 1`,
 		),
 		readCover: sql(
 			`SELECT 's' AS k, ${adapter === "sqlite" ? coverStartPart : "0"} AS o, r.byte_len, r.mtime_ms, r.title, ` +
@@ -9807,10 +9826,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take, lead });
 		})) as ChunksStartRow[];
 		// Every row is this file's own ({@link rowOfPath}). The statement reads a part only beside the session row,
-		// which it puts first (`lead_at` 0): an answer whose first row is a part holds parts without that row, the
-		// client's, and is refused rather than read as a file that is not there ({@link refuseOrphanParts}).
+		// which it puts first (`lead_at` 0), and reads one there whenever the file has parts (its first part, when no
+		// part is in the lead): an answer whose first row is a part holds parts without that row, the client's, and is
+		// refused rather than read as a file that is not there ({@link refuseOrphanParts}).
 		for (const each of rows) rowOfPath(each.path, path, "readChunksStart.path");
-		const [row, ...leadParts] = rows;
+		const [row, ...partRows] = rows;
 		if (!row) throw enoent(path);
 		if (rowCount(row.lead_at, "readChunksStart.lead_at") !== 0) {
 			refuseOrphanParts(rows.length, path, "readChunksStart.lead_at");
@@ -9819,6 +9839,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		pass.title = rowTitle(row);
 		// Where each lead part begins: its `lead_at` is its start plus one, the session row's own bytes being 0.
 		const leadAt = (part: ChunksStartRow): number => rowCount(part.lead_at, "readChunksStart.lead_at") - 1;
+		// The parts in the lead; past them at most one row, the session's first part when the lead holds none, which
+		// says only where it starts and its path.
+		const leadEnd = pass.leadBytes ?? 0;
+		const leadParts = partRows.filter(part => leadAt(part) < leadEnd);
+		if (partRows.length - leadParts.length > 1) columnRefused(CLIENT_ROWS_OVERLAP, "readChunksStart.lead_at");
 		if (pass.leadBytes !== undefined) {
 			// The row's own bytes, then each part the lead reaches, whole: one statement's answer, so they tile the
 			// session's first bytes from byte 0 ({@link tiledWindow}), and a part the client left out, answered twice
