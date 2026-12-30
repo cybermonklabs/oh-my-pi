@@ -10208,9 +10208,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#wakeQueueDrainWaiters();
 		try {
-			// A session that could not be left keeps its queue unsent, as the abort left it.
-			if (generation === this.#resetWindowOpenGeneration) this.#resumeStrandedIrcAsides();
-			else this.#drainStrandedQueuedMessages();
+			// A session that could not be left keeps a person's queue unsent, as the abort left it. Nobody is there to
+			// send an agent's input, so a queue that holds one runs on.
+			const runsOn =
+				generation !== this.#resetWindowOpenGeneration ||
+				[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].some(
+					message => !isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message),
+				);
+			if (runsOn) this.#drainStrandedQueuedMessages();
+			else this.#resumeStrandedIrcAsides();
 		} catch (error) {
 			logger.warn("Reset window queue drain failed", { error: String(error) });
 		}

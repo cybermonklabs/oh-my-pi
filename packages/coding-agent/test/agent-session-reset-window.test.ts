@@ -768,6 +768,51 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	it.each([
+		{ name: "/new: an agent's follow-up runs", action: "/new", senders: ["agent"], runsOn: true },
+		{ name: "switch: an agent's follow-up runs", action: "switch", senders: ["agent"], runsOn: true },
+		{ name: "switch: both follow-ups run", action: "switch", senders: ["user", "agent"], runsOn: true },
+		{ name: "/new: a person's follow-up stays unsent", action: "/new", senders: ["user"], runsOn: false },
+		{ name: "switch: a person's follow-up stays unsent", action: "switch", senders: ["user"], runsOn: false },
+	] as const)(
+		"goes on with the restored queue of a session that could not be left, $name",
+		async ({ action, senders, runsOn }) => {
+			const streaming = Promise.withResolvers<void>();
+			const { session, sessionManager, mock } = await createSession({
+				persisted: true,
+				responses: [callUntilAborted(streaming)],
+			});
+			const running = session.prompt("running task");
+			await streaming.promise;
+			const queued = senders.map(sender => `follow-up of ${sender}`);
+			for (const attribution of senders) {
+				await session.sendUserMessage(`follow-up of ${attribution}`, { deliverAs: "followUp", attribution });
+			}
+			if (action === "/new") {
+				const { starting, held } = newSessionHeldBeforeReset(session, true);
+				held.open();
+				await expect(starting).rejects.toThrow("recorder drain failed");
+			} else {
+				const other = SessionManager.create(harness.cwd, `${harness.cwd}/sessions`);
+				other.appendMessage(userMessage("other task"));
+				await other.ensureOnDisk();
+				await other.close();
+				vi.spyOn(sessionManager, "commitSessionClaim").mockImplementationOnce(() => {
+					throw new Error("claim lost");
+				});
+				await expect(session.switchSession(other.getSessionFile()!, { keepModel: true })).rejects.toThrow(
+					"claim lost",
+				);
+			}
+			await running;
+			await session.waitForIdle();
+
+			expect(userTexts(session.agent.peekFollowUpQueue())).toEqual(runsOn ? [] : queued);
+			expect(userTexts(session.agent.state.messages)).toEqual(["running task", ...(runsOn ? queued : [])]);
+			expect(mock.calls.length > 1).toBe(runsOn);
+		},
+	);
+
 	it("runs a prompt a session_clear handler sends after the boundary", async () => {
 		const failures: unknown[] = [];
 		const handler: { session?: AgentSession } = {};
