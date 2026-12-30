@@ -5,6 +5,7 @@
  * whole current prompt, also after a restart, and is told once: a later request carries the earlier notice from its
  * history and no second copy.
  */
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -469,5 +470,115 @@ describe("notices of a changed system prompt", () => {
 		expect(notices[0]).toContain(PRAGMATIC);
 		// Told once: the next turn carries it from the history, and the second render prepared no copy.
 		expect(promptChangeNotices(after)).toEqual(notices);
+	}, 60_000);
+
+	/** The first process runs with `make`; the resumed one, on the same file, with `ninja` and runs `steps`. */
+	async function restartWithNewRules(
+		steps: (session: AgentSession) => Promise<void>,
+	): Promise<{ stored: MessagesRequest; resumed: MessagesRequest[] }> {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			send("first"),
+		);
+		const resumed = await runProcess(
+			dir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			live.sessionFile,
+			steps,
+		);
+		const [stored] = live.requests;
+		if (!stored) throw new Error("Expected the first process's request");
+		return { stored, resumed: resumed.requests };
+	}
+
+	/** The resumed requests tell the new rules in the first one, and the later ones carry that notice, not a copy. */
+	function expectToldOnce(stored: MessagesRequest, resumed: MessagesRequest[], count: number): void {
+		// Each request's count of notices: one in the first, the same one carried by the later ones.
+		expect(resumed.map(request => promptChangeNotices(request).length)).toEqual(Array(count).fill(1));
+		const [first, ...later] = resumed;
+		if (!first) throw new Error("Expected a request after the restart");
+		expect(continuesCachedPrompt(stored, first)).toBe(true);
+		const notices = promptChangeNotices(first);
+		expect(notices[0]).toContain("Build with ninja.");
+		expect(notices[0]).not.toContain("Build with make.");
+		for (const request of later) expect(promptChangeNotices(request)).toEqual(notices);
+	}
+
+	it("tells a context file changed while no process ran in the first turn another agent's message starts", async () => {
+		const { stored, resumed } = await restartWithNewRules(async session => {
+			for (const [id, body] of [
+				["m1", "second"],
+				["m2", "third"],
+			] as const) {
+				// The wake turn starts once the idle delivery window closes, after the delivery returns.
+				const ended = Promise.withResolvers<void>();
+				const unsubscribe = session.subscribe(event => {
+					if (event.type === "agent_end") ended.resolve();
+				});
+				try {
+					await session.deliverIrcMessage({ id, from: "Peer", to: "Main", body, ts: Date.now() });
+					await ended.promise;
+				} finally {
+					unsubscribe();
+				}
+				await session.waitForIdle();
+			}
+		});
+		expectToldOnce(stored, resumed, 2);
+	}, 60_000);
+
+	it("tells a context file changed while no process ran in the first turn a background result starts", async () => {
+		const { stored, resumed } = await restartWithNewRules(async session => {
+			const remove = session.yieldQueue.register<string>("test-job-result", {
+				build: results => ({
+					role: "custom",
+					customType: "test-job-result",
+					content: results.join("\n"),
+					display: true,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			try {
+				await session.yieldQueue.enqueueWithReceipt("test-job-result", "The build finished.");
+				await session.waitForIdle();
+			} finally {
+				remove();
+			}
+			await session.prompt("third");
+		});
+		expectToldOnce(stored, resumed, 2);
+	}, 60_000);
+
+	it("tells the next turn a held prompt change that a turn which never started took", async () => {
+		const { stored, resumed } = await restartWithNewRules(async session => {
+			vi.spyOn(session.agent, "prompt").mockImplementationOnce(async () => {
+				throw new AgentBusyError();
+			});
+			const woken = session.sendCustomMessage(
+				{ customType: "extension-message", content: "second", display: true, attribution: "agent" },
+				{ triggerTurn: true },
+			);
+			await expect(woken).rejects.toThrow(AgentBusyError);
+			await session.waitForIdle();
+			await session.prompt("third");
+		});
+		expectToldOnce(stored, resumed, 1);
+	}, 60_000);
+
+	it("tells the next prompt a held prompt change that a prompt which never claimed its run took", async () => {
+		const { stored, resumed } = await restartWithNewRules(async session => {
+			vi.spyOn(session.agent, "prompt").mockImplementationOnce(async () => {
+				throw new Error("provider rejected the request");
+			});
+			await session.prompt("second").catch(() => undefined);
+			await session.waitForIdle();
+			await session.prompt("third");
+		});
+		expectToldOnce(stored, resumed, 1);
 	}, 60_000);
 });
