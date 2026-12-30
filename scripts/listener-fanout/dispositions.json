@@ -3592,16 +3592,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1770,
-			"fingerprint": "74a610279820ae7ae777feb1c75d3123edf172d8107a721ad24b4b8976d37082",
+			"line": 1768,
+			"fingerprint": "dc1ba60ed18968abb67c9d541d7141f21a074848910b4ee6d2040f30c1d444e4",
 			"row": 62,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Permit other registered extension-UI handlers to respond; an observer failure cannot affect RPC request ownership."
+			"siteRule": "Permit other registered extension-UI handlers to respond; an observer failure cannot affect RPC request ownership.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3609,15 +3610,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1782,
-			"fingerprint": "088365aa687ed7f7530698f3e4724f100107a550ccccd50090ea113be05e2b0f",
+			"line": 1778,
+			"fingerprint": "2e690c64d09c5a78b81c0de9ff1de39d6478de0fcaf172adf6fe9fb00aa29084",
 			"row": 63,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3625,15 +3627,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1789,
-			"fingerprint": "8020691007126eb3c3b2536e5f8ba67dee9466f7c2df7461303e4414962e3b8f",
+			"line": 1787,
+			"fingerprint": "4b9910c7d38bb1b57c8d7d3815cbfc465ddbfd2511cdd79052518b326453d12d",
 			"row": 64,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3642,14 +3645,15 @@
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
 			"line": 1796,
-			"fingerprint": "9018573b2e13e0b85ea46365ef6a3501cdef7a0d791c8223d78e42f714c6a73d",
+			"fingerprint": "b991e4784edf911f3789c39bd852b0e42614e3035e57f13b9381820a556eb229",
 			"row": 65,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3657,15 +3661,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1803,
-			"fingerprint": "0893357a253d7c2aac066d070ebcbd7c0240fd5928de1c79973e3215bdcaaed0",
+			"line": 1805,
+			"fingerprint": "4bbf45d77e2443c33fd17401162b1fed0a1566202f819a7b6d0d341fb93b999e",
 			"row": 66,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3674,14 +3679,15 @@
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
 			"line": 1810,
-			"fingerprint": "92f340966934fe12add236b1869221becfaec09658e56b707366af397b3375de",
+			"fingerprint": "7c447c51358641cbec63e7e29321296b172027c3e2c9684a52fea60965d654e5",
 			"row": 67,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3689,16 +3695,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1817,
-			"fingerprint": "6f8e1437918711cd49ce25e611af1348e4a20ff64bfbdd854a8415308041574e",
+			"line": 1815,
+			"fingerprint": "162b7e78b20d9bc891629fae92083f920465b48975600008dd3c460417c0c58b",
 			"row": 68,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Reach waitForSettled and later observers on the same frame; later get_state keeps its own response."
+			"siteRule": "Reach waitForSettled and later observers on the same frame; later get_state keeps its own response.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3706,16 +3713,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1825,
-			"fingerprint": "0d595f56c9321951b629c479e42c3b0daf09692fcfc2bb134380a0472a04f299",
+			"line": 1821,
+			"fingerprint": "3bf2c16df0f77aba9a84ce0b012385c861e086eccef3df9015408c50a9e0345f",
 			"row": 69,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Keep the matching prompt result waiter before the general observers."
+			"siteRule": "Keep the matching prompt result waiter before the general observers.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3723,15 +3731,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1832,
-			"fingerprint": "769c81f81ec26a7d02042a9ad798d6a7ff58e8537f0ff3b2ab3d2d7c82c2568e",
+			"line": 1826,
+			"fingerprint": "061b0510652833baccaafb19ce38b817cad25288ca1311c8a0aa5630b2b79c7a",
 			"row": 70,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3739,15 +3748,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1839,
-			"fingerprint": "704012b0af5deaf5caf101eeb65b55514370f7d6ad2de794d4b2451c23976a3a",
+			"line": 1835,
+			"fingerprint": "d4f5850ce465645e7fe15c1ad6c5f3e90318d31d59324e43020da7139ee306c0",
 			"row": 71,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3756,14 +3766,15 @@
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
 			"line": 1844,
-			"fingerprint": "69728ee137882661ee080a40e3eee0f974000f515462e4fab51f8ce9491e15a3",
+			"fingerprint": "eb864fff70c378df3257ca8f50b45ec4d32da325b912f1e7546bc65d7e2f5f35",
 			"row": 72,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3771,16 +3782,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1850,
-			"fingerprint": "5bf9a5f7a224bc80cb4d1ab0c6f837aaa1e899e2af847f293c7494fb6ae20f83",
+			"line": 1855,
+			"fingerprint": "486bada32410602c024a465db236dc49dcd9229f64866d510bc50dcf7966cf3a",
 			"row": 73,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Deliver the session listeners and then the agent listeners if this is also an agent event."
+			"siteRule": "Deliver the session listeners and then the agent listeners if this is also an agent event.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3788,16 +3800,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/modes/rpc/rpc-client.ts",
-			"line": 1856,
-			"fingerprint": "88d959dde5b04de066aceffbf16cc7771aecfea85163c3a989bd9f78abacf0dc",
+			"line": 1861,
+			"fingerprint": "2c518764b59eb233830dc0a1238df97376269225dc09ae120b0322cd24dd14f9",
 			"row": 74,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing the reader or waiter outcome.",
 			"commit": 1,
 			"treeCBehavior": "The first throwing observer skips later delivery. The client output reader treats the throw as a stream failure and ends the connection.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Run after session-level listeners for an agent event even when a preceding observer failed."
+			"siteRule": "Run after session-level listeners for an agent event even when a preceding observer failed.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
