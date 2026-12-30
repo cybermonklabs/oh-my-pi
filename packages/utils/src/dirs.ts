@@ -912,6 +912,12 @@ const PID_NAMESPACE = (() => {
 	} catch {}
 	return process.platform === "linux" ? undefined : "0";
 })();
+/**
+ * The file a `bun test` process puts in its plugin state directory when it first names that
+ * directory ({@link testPluginStatePath}). The cleanup removes only a directory that holds it, so a
+ * directory that only has the name form, which another program may have made, stays.
+ */
+const TEST_PLUGIN_STATE_MARKER = ".omp-test-plugin-state";
 let testPluginStateRoot: string | undefined;
 
 /**
@@ -919,8 +925,9 @@ let testPluginStateRoot: string | undefined;
  * names (`omp-test-plugins-<pid>-<pidns>-<uuid>`) tell. A `bun test` process emits no `exit`, also
  * after a timeout, so it cannot remove its own directory; the next test process that makes one does.
  * The OS temp dir is shared, so only a real directory in that name form ({@link
- * TEST_PLUGIN_STATE_DIR_NAME}) goes, and where the platform has user ids only one this user owns:
- * another entry with the prefix, a file, a link, or another user's directory stays. A directory
+ * TEST_PLUGIN_STATE_DIR_NAME}) that holds the {@link TEST_PLUGIN_STATE_MARKER} file goes, and where
+ * the platform has user ids only one this user owns: another entry with the prefix, a file, a link,
+ * a directory without the marker, or another user's directory stays. A directory
  * from another pid namespace stays too: its pid may belong to a live process this one cannot see.
  * A later test process of that namespace removes it, and when the namespace has gone, the OS temp
  * dir's own cleanup does. When this process cannot tell its own namespace, it removes nothing.
@@ -943,6 +950,7 @@ function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 		try {
 			const stat = fs.lstatSync(dir);
 			if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) continue;
+			if (!fs.lstatSync(path.join(dir, TEST_PLUGIN_STATE_MARKER)).isFile()) continue;
 			fs.rmSync(dir, { recursive: true, force: true });
 		} catch {}
 	}
@@ -999,27 +1007,72 @@ function isDeveloperPluginState(resolved: string, subpath: string): boolean {
 }
 
 /**
+ * Whether an entry of the plugins directory `dir`, or of its `node_modules`, is a link that
+ * resolves into the developer's plugin state ({@link isDeveloperPluginState}). A temp home whose
+ * `plugins/node_modules` links to the developer's would have an install or `link` replace the
+ * developer's packages, though the plugins directory itself is the temp home's. The link's own
+ * target counts too: a link to a developer file that does not exist yet resolves to the link
+ * itself, and a write through it would create the developer's file.
+ */
+function hasEntryLinkedToDeveloperPluginState(dir: string): boolean {
+	for (const parent of [dir, path.join(dir, "node_modules")]) {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(parent, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (!entry.isSymbolicLink()) continue;
+			const link = path.join(parent, entry.name);
+			if (isDeveloperPluginState(link, "plugins")) return true;
+			let target: string;
+			try {
+				target = path.resolve(parent, fs.readlinkSync(link));
+			} catch {
+				continue;
+			}
+			if (isDeveloperPluginState(target, "plugins")) return true;
+		}
+	}
+	return false;
+}
+
+/**
  * Keeps `bun test` processes out of the developer's plugin state. Plugin tests point
  * PluginManager at a temp directory by spying on the getters below; a test body that outlives
  * its test (a timeout) runs on after `afterEach` restored the spies, and its next install wrote
  * the developer's `~/.omp/plugins`. So in a process Bun's test runner runs test files in
  * ({@link isBunTestRunner}), a plugin path that names the developer's state
  * ({@link isDeveloperPluginState}) becomes `subpath` in a directory of the process's own under
- * the OS temp dir. Nothing creates that directory unless something writes plugin state there
- * unmocked; a later test process removes it once this one has stopped
- * ({@link removeStoppedTestPluginStateDirs}).
+ * the OS temp dir ({@link ownTestPluginStatePath}).
  * Paths under a home or XDG directory the test made itself are left as they are, unless the
  * developer's profiles cannot be determined ({@link developerPluginStatePaths}), and so are a
  * spawned child's: a test that marks a child with `PI_TEST_RUNTIME` chooses that child's HOME.
  */
 function testPluginStatePath(resolved: string, subpath: string): string {
 	if (!isBunTestRunner() || !isDeveloperPluginState(resolved, subpath)) return resolved;
+	return ownTestPluginStatePath(subpath);
+}
+
+/**
+ * `subpath` in the plugin state directory of this `bun test` process, under the OS temp dir. The
+ * process makes that directory, with the {@link TEST_PLUGIN_STATE_MARKER} file, the first time it
+ * names it; a later test process removes it once this one has stopped
+ * ({@link removeStoppedTestPluginStateDirs}).
+ */
+function ownTestPluginStatePath(subpath: string): string {
 	if (testPluginStateRoot === undefined) {
 		removeStoppedTestPluginStateDirs(os.tmpdir());
-		testPluginStateRoot = path.join(
+		const root = path.join(
 			os.tmpdir(),
 			`${TEST_PLUGIN_STATE_DIR_PREFIX}${process.pid}-${PID_NAMESPACE ?? "0"}-${crypto.randomUUID()}`,
 		);
+		try {
+			fs.mkdirSync(root, { mode: 0o700 });
+			fs.writeFileSync(path.join(root, TEST_PLUGIN_STATE_MARKER), "");
+		} catch {}
+		testPluginStateRoot = root;
 	}
 	return path.join(testPluginStateRoot, subpath);
 }
@@ -1033,14 +1086,30 @@ function testPluginStatePath(resolved: string, subpath: string): string {
  * and returns `<home>/<configDir>/plugins` so tests with a temp HOME get a
  * deterministic path. Passing `os.homedir()` explicitly is identical to the
  * no-arg form — XDG semantics are preserved. A `bun test` process gets a
- * directory of its own in place of the developer's (see testPluginStatePath).
+ * directory of its own in place of the developer's (see testPluginStatePath),
+ * and in place of one with an entry that links into the developer's
+ * (see hasEntryLinkedToDeveloperPluginState).
  */
 export function getPluginsDir(home?: string): string {
 	const resolved =
 		home !== undefined && home !== RESOLVER_HOME
 			? path.join(home, getConfigDirName(), "plugins")
 			: dirs.rootSubdir("plugins", "data");
-	return testPluginStatePath(resolved, "plugins");
+	const pluginsDir = testPluginStatePath(resolved, "plugins");
+	if (pluginsDir !== resolved || !isBunTestRunner() || !hasEntryLinkedToDeveloperPluginState(resolved)) {
+		return pluginsDir;
+	}
+	return ownTestPluginStatePath("plugins");
+}
+
+/**
+ * The plugins directory the no-arg {@link getPluginsDir} names before a `bun test` process puts a
+ * directory of its own in place of the developer's (see testPluginStatePath). For checks that ask
+ * whether a path is the user's own root, which must see that root in a test too; never write here.
+ * @internal
+ */
+export function getResolvedPluginsDir(): string {
+	return dirs.rootSubdir("plugins", "data");
 }
 
 /** Where npm installs packages (~/.omp/plugins/node_modules). */

@@ -221,6 +221,31 @@ test("resolves the plugin paths", () => {
 		expect(result.paths.filter(candidate => pathIsWithin(home, candidate))).toEqual([]);
 	}, 30_000);
 
+	// A `PI_CONFIG_DIR` set in OMP's `.env` moves the developer's plugin state as well. Here it is
+	// the `.env` of an agent dir the child names, and it moves the config dir within the home.
+	it("resolves no plugin path inside a config dir that only OMP's .env sets", async () => {
+		const home = path.join(scratch, "developer-home");
+		const agentDir = path.join(scratch, "agent-root", "agent");
+		fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.writeFileSync(path.join(agentDir, ".env"), "PI_CONFIG_DIR=.omp-moved\n");
+		const result = await runChildTest<{ configDir: string; paths: string[] }>(
+			scratch,
+			home,
+			`import { test } from "bun:test";
+import { getMarketplacesRegistryPath, getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const paths = [getPluginsLockfile(), getMarketplacesRegistryPath()];
+	console.log("RESULT " + JSON.stringify({ configDir: process.env.PI_CONFIG_DIR, paths }));
+});
+`,
+			{ PI_CODING_AGENT_DIR: agentDir },
+		);
+		expect(result.configDir).toBe(".omp-moved");
+		expect(result.paths.filter(candidate => pathIsWithin(home, candidate))).toEqual([]);
+	}, 30_000);
+
 	// Bun refuses a hook registration inside a `test.concurrent` body, so a process whose first
 	// import of pi-utils runs there must still know the runner runs it. The child imports inside
 	// the concurrent test on purpose: a static import would load the module while collecting.
@@ -311,6 +336,49 @@ test("resolves the plugin paths", () => {
 		expect(result.linked).toBe(result.isolated);
 	}, 30_000);
 
+	// A temp home's plugins directory may be its own while an entry in it, or in its node_modules,
+	// links to the developer's: a test that reuses the developer's installed packages. An install or
+	// `link` there would replace the developer's packages, so the whole plugins directory is
+	// isolated, also where the link's target does not exist yet: a write through it would create the
+	// developer's file. A link to a directory outside the developer's state keeps the temp home's.
+	it.each([
+		["its node_modules", "node_modules", "node_modules", true],
+		["a scope in its node_modules", "node_modules/@scope", "node_modules/@scope", true],
+		["its package.json", "package.json", "package.json", true],
+		["its package.json, to a developer file that does not exist yet", "package.json", "missing.json", true],
+		["a directory outside the developer's state", "node_modules", null, false],
+	] as const)(
+		"resolves a temp home's plugins directory with a link from %s accordingly",
+		async (_label, entry, developerEntry, isolated) => {
+			const home = path.join(scratch, "developer-home");
+			const developerPlugins = path.join(home, ".omp", "plugins");
+			const elsewhere = path.join(scratch, "elsewhere");
+			const tempPlugins = path.join(scratch, "temp-home", ".omp", "plugins");
+			fs.mkdirSync(path.join(developerPlugins, "node_modules", "@scope"), { recursive: true });
+			fs.writeFileSync(path.join(developerPlugins, "package.json"), "{}");
+			fs.mkdirSync(elsewhere);
+			fs.mkdirSync(path.dirname(path.join(tempPlugins, entry)), { recursive: true });
+			const target = developerEntry === null ? elsewhere : path.join(developerPlugins, developerEntry);
+			const type = fs.existsSync(target) && fs.statSync(target).isDirectory() ? "junction" : "file";
+			fs.symlinkSync(target, path.join(tempPlugins, entry), type);
+			const tempHome = path.join(scratch, "temp-home");
+			const result = await runChildTest<{ linked: string; own: string }>(
+				scratch,
+				home,
+				`import { test } from "bun:test";
+import { getPluginsNodeModules } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const linked = getPluginsNodeModules(${JSON.stringify(tempHome)});
+	console.log("RESULT " + JSON.stringify({ linked, own: getPluginsNodeModules() }));
+});
+`,
+			);
+			expect(result.linked).toBe(isolated ? result.own : path.join(tempPlugins, "node_modules"));
+		},
+		30_000,
+	);
+
 	// A profile's plugins directory is the developer's too, whether the profile is active when
 	// pi-utils loads or is chosen later (or never), and also where it links into a dotfiles
 	// checkout, so a temp home whose plugins directory links to one names the developer's files.
@@ -395,8 +463,9 @@ test("resolves the plugin paths", () => {
 	// made outlives it; the next test process that makes one removes those of stopped processes.
 	// The OS temp dir is shared, so only a directory in the generated name form goes: not another
 	// entry with that prefix, not a name the generator cannot make (a zero-padded pid, a UUID that
-	// is not version 4), not a file, and not a link (whose target must survive). A directory named
-	// for another pid namespace stays too: there its pid may name a live process. A Linux process
+	// is not version 4), not a file, not a link (whose target must survive), and not a directory
+	// without the marker file a test process puts in its own. A directory named for another pid
+	// namespace stays too: there its pid may name a live process. A Linux process
 	// that cannot read its own namespace removes nothing; the next test covers that.
 	it.skipIf(OWN_PID_NAMESPACE === undefined)(
 		"removes the plugin state directories of stopped test processes and nothing else",
@@ -421,10 +490,13 @@ test("resolves the plugin paths", () => {
 			);
 			const namedFile = named(stopped.pid);
 			const namedLink = named(stopped.pid);
+			const unmarkedDir = named(stopped.pid);
 			const linkTarget = path.join(scratch, "link-target");
 			for (const dir of [stoppedDir, liveDir, otherNamespaceDir, otherDir, paddedPidDir, nilUuidDir, linkTarget]) {
 				fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+				fs.writeFileSync(path.join(dir, ".omp-test-plugin-state"), "");
 			}
+			fs.mkdirSync(path.join(unmarkedDir, "plugins"), { recursive: true });
 			fs.writeFileSync(namedFile, "");
 			fs.symlinkSync(linkTarget, namedLink, "junction");
 			await runChildTest(
@@ -445,6 +517,7 @@ test("resolves the plugin paths", () => {
 				otherDir,
 				paddedPidDir,
 				nilUuidDir,
+				unmarkedDir,
 				namedFile,
 				namedLink,
 				path.join(linkTarget, "plugins"),
@@ -453,6 +526,36 @@ test("resolves the plugin paths", () => {
 				stopped: false,
 				lost: [],
 			});
+		},
+		30_000,
+	);
+
+	// The cleanup removes only a directory with the marker, so the directory a test process makes
+	// must carry it: the next test process then removes it once the first has stopped.
+	it.skipIf(OWN_PID_NAMESPACE === undefined)(
+		"removes the plugin state directory a stopped test process made",
+		async () => {
+			const home = path.join(scratch, "developer-home");
+			const tmp = path.join(scratch, "tmp");
+			fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+			fs.mkdirSync(tmp);
+			const source = `import { test } from "bun:test";
+import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
+});
+`;
+			const env = { TMPDIR: tmp, TMP: tmp, TEMP: tmp };
+			const first = await runChildTest<{ lockfile: string }>(scratch, home, source, env);
+			const firstRoot = path.dirname(path.dirname(first.lockfile));
+			const marked = fs.existsSync(path.join(firstRoot, ".omp-test-plugin-state"));
+			const second = await runChildTest<{ lockfile: string }>(scratch, home, source, env);
+			expect({
+				marked,
+				firstRemoved: !fs.existsSync(firstRoot),
+				secondKept: fs.existsSync(path.dirname(path.dirname(second.lockfile))),
+			}).toEqual({ marked: true, firstRemoved: true, secondKept: true });
 		},
 		30_000,
 	);
@@ -472,29 +575,29 @@ test("resolves the plugin paths", () => {
 				path.join(tmp, `omp-test-plugins-${stopped.pid}-${OWN_PID_NAMESPACE ?? "0"}-${crypto.randomUUID()}`);
 			const ownDir = named();
 			const otherUserDir = named();
-			for (const dir of [ownDir, otherUserDir]) fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+			for (const dir of [ownDir, otherUserDir]) {
+				fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+				fs.writeFileSync(path.join(dir, ".omp-test-plugin-state"), "");
+			}
 			await runChildTest(
 				scratch,
 				home,
-				`import { mock, test } from "bun:test";
+				`import { spyOn, test } from "bun:test";
 import * as realFs from "node:fs";
 
 test("resolves the plugin paths", async () => {
 	const lstatSync = realFs.lstatSync as (...args: unknown[]) => realFs.Stats;
-	mock.module("node:fs", () => ({
-		...realFs,
-		lstatSync: (target: string, ...rest: unknown[]) => {
-			const stat = lstatSync(target, ...rest);
-			if (target !== ${JSON.stringify(otherUserDir)}) return stat;
-			return new Proxy(stat, {
-				get: (real, key) => {
-					const value = Reflect.get(real, key, real);
-					if (key === "uid") return value + 1;
-					return typeof value === "function" ? value.bind(real) : value;
-				},
-			});
-		},
-	}));
+	spyOn(realFs, "lstatSync").mockImplementation(((target: string, ...rest: unknown[]) => {
+		const stat = lstatSync(target, ...rest);
+		if (target !== ${JSON.stringify(otherUserDir)}) return stat;
+		return new Proxy(stat, {
+			get: (real, key) => {
+				const value = Reflect.get(real, key, real);
+				if (key === "uid") return value + 1;
+				return typeof value === "function" ? value.bind(real) : value;
+			},
+		});
+	}) as typeof realFs.lstatSync);
 	const { getPluginsLockfile } = await import(${JSON.stringify(utilsUrl)});
 	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
 });
@@ -522,22 +625,22 @@ test("resolves the plugin paths", async () => {
 			const kept = [namespace, "0"].map(ns =>
 				path.join(tmp, `omp-test-plugins-${stopped.pid}-${ns}-${crypto.randomUUID()}`),
 			);
-			for (const dir of kept) fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+			for (const dir of kept) {
+				fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+				fs.writeFileSync(path.join(dir, ".omp-test-plugin-state"), "");
+			}
 			const result = await runChildTest<{ lockfile: string }>(
 				scratch,
 				home,
-				`import { mock, test } from "bun:test";
+				`import { spyOn, test } from "bun:test";
 import * as realFs from "node:fs";
 
 test("resolves the plugin paths", async () => {
-	const readlinkSync = realFs.readlinkSync;
-	mock.module("node:fs", () => ({
-		...realFs,
-		readlinkSync: (target: string, ...rest: unknown[]) => {
-			if (target === "/proc/self/ns/pid") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-			return (readlinkSync as (...args: unknown[]) => unknown)(target, ...rest);
-		},
-	}));
+	const readlinkSync = realFs.readlinkSync as (...args: unknown[]) => unknown;
+	spyOn(realFs, "readlinkSync").mockImplementation(((target: string, ...rest: unknown[]) => {
+		if (target === "/proc/self/ns/pid") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+		return readlinkSync(target, ...rest);
+	}) as typeof realFs.readlinkSync);
 	const { getPluginsLockfile } = await import(${JSON.stringify(utilsUrl)});
 	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
 });
