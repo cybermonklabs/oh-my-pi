@@ -60,12 +60,16 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
+import { publishedAgentDiscovery } from "../task/discovery-snapshots";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
+import { perCallModelEnabled } from "../task/settings";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
+import perCallModelNoticePrompt from "../prompts/system/per-call-model-notice.md" with { type: "text" };
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
 import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "text" };
+import taskAgentNoticePrompt from "../prompts/system/task-agent-notice.md" with { type: "text" };
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
@@ -402,6 +406,8 @@ const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
+const TASK_AGENT_NOTICE_MESSAGE_TYPE = "task-agent-notice";
+const PER_CALL_MODEL_NOTICE_MESSAGE_TYPE = "per-call-model-notice";
 
 /**
  * Least time between two rediscoveries started by `skill://` names no loaded skill owns, so a typo
@@ -509,6 +515,30 @@ interface SessionAgentNoticeDetails {
 }
 
 /**
+ * Discovered agents one hidden {@link TASK_AGENT_NOTICE_MESSAGE_TYPE} message listed as available, new or with an
+ * edited description, and the ones it withdrew.
+ */
+interface TaskAgentNoticeDetails {
+	added: string[];
+	removed: string[];
+	/** The description the notice gave each `added` agent. */
+	descriptions: Record<string, string>;
+}
+
+/** Whether `value` is the approvals a {@link PER_CALL_MODEL_NOTICE_MESSAGE_TYPE} message restated. */
+function isPerCallModelAdvertisement(value: unknown): value is PerCallModelAdvertisement {
+	const isStringList = (list: unknown): list is string[] =>
+		Array.isArray(list) && list.every(entry => typeof entry === "string");
+	return (
+		isRecord(value) &&
+		Array.isArray(value.roles) &&
+		value.roles.every(entry => isRecord(entry) && typeof entry.role === "string" && isStringList(entry.patterns)) &&
+		isStringList(value.allowlist) &&
+		typeof value.parentModelWithheld === "boolean"
+	);
+}
+
+/**
  * Prompt-affecting state committed with each head. Tools render their
  * provider-visible text from this snapshot instead of live settings, so
  * mid-session toggles leave the cached prefix byte-stable and ride hidden
@@ -529,6 +559,11 @@ interface PromptSurface {
 	evalToolNames: readonly string[];
 	/** Per-call model roles the task/eval descriptions advertise (mid-session role edits). */
 	perCallModelAdvertisement: PerCallModelAdvertisement;
+	/**
+	 * Discovered agents the task description lists: the latest discovery scan published for the
+	 * session's cwd and extension roots; undefined when no task tool scanned them.
+	 */
+	discoveredAgents: readonly AgentDefinition[] | undefined;
 	/** MCP server instructions the system prompt's instructions section renders, by server. */
 	mcpInstructions: ReadonlyMap<string, string>;
 	/** Signature of the mounted MCP route guidance the system prompt renders. */
@@ -1313,6 +1348,10 @@ export class SessionTools {
 				this.#host.settings,
 				this.#host.model(),
 				this.#host.modelRegistry,
+			),
+			discoveredAgents: publishedAgentDiscovery(
+				this.#host.sessionManager.getCwd(),
+				this.#host.effectiveExtensionRoots(),
 			),
 			// A copy: the committed snapshot must not follow a source that mutates its map.
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
@@ -2959,6 +2998,110 @@ export class SessionTools {
 				removed,
 			}),
 			details: { added: added.map(agent => agent.name), removed },
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * Builds the hidden notice reconciling the discovered agents the task
+	 * description lists with the latest discovery scan. Spawning reads its own
+	 * fresh scan, so a new agent works before and after the notice.
+	 *
+	 * Only an append-only model ({@link isAppendOnlyModel}) is told: it keeps the
+	 * task description it was sent until a compaction, so a rescan mid-session
+	 * (an agent file added through the agents hub, a plugin reload) would not
+	 * reach it otherwise. Other models take the new list at their next fold.
+	 *
+	 * Known agents are the committed base snapshot, then every such notice still
+	 * in context, applied in order, as in {@link takeSessionAgentNotice}. An
+	 * agent whose description changed is listed again with the new one.
+	 */
+	takeTaskAgentNotice(): CustomMessage<TaskAgentNoticeDetails> | undefined {
+		if (!isAppendOnlyModel(this.#host.model())) return undefined;
+		// Only the task description lists them.
+		if (!this.getEnabledToolNames().includes("task")) return undefined;
+		const committed = this.#promptSurface.discoveredAgents;
+		const live = publishedAgentDiscovery(this.#host.sessionManager.getCwd(), this.#host.effectiveExtensionRoots());
+		// Without a committed scan the description lists the latest one itself.
+		if (!committed || !live) return undefined;
+		// Each agent the model knows, with the description it was given: undefined when a notice did not say.
+		const known = new Map<string, string | undefined>(committed.map(agent => [agent.name, agent.description]));
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "custom" || message.customType !== TASK_AGENT_NOTICE_MESSAGE_TYPE) continue;
+			const details = message.details;
+			if (!isRecord(details) || !Array.isArray(details.added) || !Array.isArray(details.removed)) continue;
+			const descriptions: Record<string, unknown> = isRecord(details.descriptions) ? details.descriptions : {};
+			for (const name of details.added) {
+				if (typeof name !== "string") continue;
+				const description = descriptions[name];
+				known.set(name, typeof description === "string" ? description : known.get(name));
+			}
+			for (const name of details.removed) if (typeof name === "string") known.delete(name);
+		}
+		const liveNames = new Set(live.map(agent => agent.name));
+		const added = live.filter(agent => !known.has(agent.name));
+		// The model picks agents by their descriptions, so an edited one is listed again.
+		const updated = live.filter(agent => {
+			const description = known.get(agent.name);
+			return description !== undefined && description !== agent.description;
+		});
+		const removed = [...known.keys()].filter(name => !liveNames.has(name));
+		if (added.length === 0 && updated.length === 0 && removed.length === 0) return undefined;
+		const announced = [...added, ...updated];
+		return {
+			role: "custom",
+			customType: TASK_AGENT_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(taskAgentNoticePrompt, {
+				added: added.map(agent => ({ name: agent.name, description: agent.description })),
+				updated: updated.map(agent => ({ name: agent.name, description: agent.description })),
+				removed,
+			}),
+			details: {
+				added: announced.map(agent => agent.name),
+				removed,
+				descriptions: Object.fromEntries(announced.map(agent => [agent.name, agent.description])),
+			},
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * Builds the hidden notice restating the per-call models the task and eval
+	 * descriptions approve, when the live approvals differ from the ones the
+	 * model last read: the committed base snapshot, or the newest such notice
+	 * still in context. The list is restated whole because roles, allowlist and
+	 * the own-model clause change together. Approval itself follows the live
+	 * settings at once.
+	 *
+	 * Only an append-only model ({@link isAppendOnlyModel}) is told, as in
+	 * {@link takeTaskAgentNotice}: it keeps the descriptions it was sent until a
+	 * compaction, so an operator's role or allowlist edit mid-session would not
+	 * reach it otherwise.
+	 */
+	takePerCallModelNotice(): CustomMessage<PerCallModelAdvertisement> | undefined {
+		if (!isAppendOnlyModel(this.#host.model())) return undefined;
+		const settings = this.#host.settings;
+		const enabled = this.getEnabledToolNames();
+		const listed =
+			(enabled.includes("task") && perCallModelEnabled(settings, "task")) ||
+			(enabled.includes("eval") && perCallModelEnabled(settings, "eval"));
+		if (!listed) return undefined;
+		let known = this.#promptSurface.perCallModelAdvertisement;
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "custom" || message.customType !== PER_CALL_MODEL_NOTICE_MESSAGE_TYPE) continue;
+			if (isPerCallModelAdvertisement(message.details)) known = message.details;
+		}
+		const live = getPerCallModelAdvertisement(settings, this.#host.model(), this.#host.modelRegistry);
+		if (Bun.deepEquals(live, known)) return undefined;
+		return {
+			role: "custom",
+			customType: PER_CALL_MODEL_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(perCallModelNoticePrompt, { ...live }),
+			details: live,
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),

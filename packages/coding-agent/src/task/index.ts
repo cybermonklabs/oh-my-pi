@@ -49,6 +49,12 @@ import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
+import {
+	clearPublishedAgentDiscovery,
+	discoveryCacheKey,
+	publishAgentDiscovery,
+	publishedAgentDiscovery,
+} from "./discovery-snapshots";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
@@ -144,7 +150,7 @@ export {
 } from "./types";
 
 interface TaskDescriptionOptions {
-	agents: AgentDefinition[];
+	agents: readonly AgentDefinition[];
 	sessionAgents: readonly AgentDefinition[];
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
@@ -671,8 +677,10 @@ export function composeSpawnAdvisory(args: {
 class TaskJobError extends AsyncJobError {}
 
 /**
- * Process-level create-time discovery memo and published reload snapshots,
- * keyed by resolved cwd, effective extension roots and discovery providers.
+ * Process-level create-time discovery memo, keyed by resolved cwd, effective
+ * extension roots and discovery providers; each settled scan is published to
+ * `./discovery-snapshots` under the same key, where the task descriptions and
+ * the session's prompt surface read it.
  *
  * Startup can begin the scan before a ToolSession exists. `TaskTool.create`
  * looks up the session's current identity so it shares that work only if the
@@ -682,16 +690,7 @@ class TaskJobError extends AsyncJobError {}
  * both caches automatically.
  */
 const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
-const discoverySnapshots = new Map<string, AgentDefinition[]>();
 let discoveryMemoFn: typeof discoverAgents | undefined;
-
-function discoveryCacheKey(
-	cwd: string,
-	extensionRoots?: EffectiveExtensionRoots,
-	sources = getAgentDiscoverySources(),
-): string {
-	return `${path.resolve(cwd)}\0${sources}\0${JSON.stringify(extensionRoots ?? null)}`;
-}
 
 function discoverAgentsForCreate(
 	cwd: string,
@@ -702,23 +701,24 @@ function discoverAgentsForCreate(
 	if (discoveryMemoFn !== fn) {
 		discoveryMemoFn = fn;
 		discoveryMemo.clear();
-		discoverySnapshots.clear();
+		clearPublishedAgentDiscovery();
 	}
 	const sources = getAgentDiscoverySources();
 	const key = discoveryCacheKey(cwd, extensionRoots, sources);
-	let pending = refresh ? undefined : discoveryMemo.get(key);
-	if (!pending) {
-		pending = fn(cwd, undefined, extensionRoots, sources);
-		discoveryMemo.set(key, pending);
-		pending.catch(() => {
+	const memoized = refresh ? undefined : discoveryMemo.get(key);
+	if (memoized) return memoized;
+	const pending = fn(cwd, undefined, extensionRoots, sources);
+	discoveryMemo.set(key, pending);
+	// Registered before any caller awaits `pending`, so a creation or rescan sees its scan published.
+	pending.then(
+		({ agents }) => {
+			if (discoveryMemo.get(key) === pending) publishAgentDiscovery(key, agents);
+		},
+		() => {
 			if (discoveryMemo.get(key) === pending) discoveryMemo.delete(key);
-		});
-	}
-	if (!refresh) return pending;
-	return pending.then(result => {
-		if (discoveryMemo.get(key) === pending) discoverySnapshots.set(key, result.agents);
-		return result;
-	});
+		},
+	);
+	return pending;
 }
 
 /** Rescan one cwd and publish its definitions to existing and future task tools. */
@@ -933,8 +933,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	get description(): string {
 		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
 		const agents =
-			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
-			this.#discoveredAgents;
+			publishedAgentDiscovery(this.session.cwd, this.session.effectiveExtensionRoots?.()) ?? this.#discoveredAgents;
 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
