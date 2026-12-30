@@ -3,16 +3,27 @@
  * names through ../oauth.ts, with the token endpoint at the loopback origin given as its first argument, and prints
  * `{ access }` or `{ error }` as JSON. It tells the parent `resolving` over IPC just before it asks for the login.
  *
- * With a second argument other than `refresh`, it stops inside the first write to the auth file, or to a file beside
- * it whose name begins with the auth file's (where a writer that replaces the file whole writes first). `after-truncate`
- * first leaves part of a file at the path it was writing, `before-write` writes nothing; both tell the parent `ready for
- * kill` over IPC and wait to be killed. `pause-in-write` tells the parent `paused`, waits for a `resume` message, and
- * then writes and goes on: a writer that still runs while another wants the file. `hold-lock` asks for no login: it
- * takes the auth file's lock (`tryAcquireFileLock`, as ../oauth.ts takes it), tells the parent `held` (or `busy`), and
- * holds it until it is killed.
+ * With a second argument of `before-write`, `after-truncate` or `pause-in-write`, it stops inside the first write to
+ * the auth file, or to a file beside it whose name begins with the auth file's (where a writer that replaces the file
+ * whole writes first). `after-truncate` first leaves part of a file at the path it was writing, `before-write` writes
+ * nothing; both tell the parent `ready for kill` over IPC and wait to be killed. `pause-in-write` tells the parent
+ * `paused`, waits for a `resume` message, and then writes and goes on: a writer that still runs while another wants the
+ * file. `hold-lock` asks for no login: it takes the auth file's lock (`tryAcquireFileLock`, as ../oauth.ts takes it),
+ * tells the parent `held` (or `busy`), and holds it until it is killed.
+ *
+ * `save-at-swap` and `save-at-swap-stop`: when the helper swaps its new file in over the auth file
+ * (../helpers/swap-file.ts), a writer that takes no lock first saves a login of its own over the file (refresh token
+ * `lockless-refresh`), after the helper's last read. `save-at-swap-stop` then stops for good at the first step the
+ * helper takes once the auth file holds the helper's own login: a file rename, or the swap giving back its answer,
+ * whichever comes first, so right after the swap whatever the helper does next. It tells the parent the refresh token
+ * the auth file then holds and the names of the files beside it that hold the lockless login, and waits to be killed.
  */
+import { spyOn } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import { fileSwap } from "../helpers/swap-file";
 import { resolveApiKey } from "../oauth";
 
 const [origin, mode] = Bun.argv.slice(2);
@@ -37,7 +48,51 @@ globalThis.fetch = Object.assign(
 	},
 	{ preconnect: originalFetch.preconnect },
 );
-if (mode !== "refresh") {
+if (mode === "save-at-swap" || mode === "save-at-swap-stop") {
+	if (!authFile) throw new Error("OMP_TEST_AUTH_DB is not set");
+	const lockless = "lockless-refresh";
+	const directory = dirname(authFile);
+	/** The refresh token the auth file holds for openai-codex now. */
+	const heldRefresh = (): unknown => JSON.parse(readFileSync(authFile, "utf8"))["openai-codex"]?.refresh;
+	const before = heldRefresh();
+	const realRename = fs.rename.bind(fs);
+	const realSwap = fileSwap.swapInto.bind(fileSwap);
+	let swapping = false;
+	const stopIfSwapped = async (): Promise<void> => {
+		if (mode !== "save-at-swap-stop" || !swapping) return;
+		const held = heldRefresh();
+		if (held === before || held === lockless) return;
+		const aside = readdirSync(directory).filter(
+			name => name !== basename(authFile) && readFileSync(join(directory, name), "utf8").includes(lockless),
+		);
+		process.send?.({ held, lockless: aside });
+		// The IPC listener keeps the process alive until the test kills it.
+		process.on("message", () => {});
+		await Promise.withResolvers<never>().promise;
+	};
+	spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		await stopIfSwapped();
+		return realRename(from, to);
+	});
+	spyOn(fileSwap, "swapInto").mockImplementation(async (replacement, target, old) => {
+		if (target !== authFile) return realSwap(replacement, target, old);
+		const saved = JSON.parse(readFileSync(authFile, "utf8"));
+		saved["openai-codex"] = {
+			type: "oauth",
+			access: "lockless-access",
+			refresh: lockless,
+			expires: Date.now() + 600_000,
+		};
+		await Bun.write(`${authFile}.lockless`, JSON.stringify(saved));
+		await realRename(`${authFile}.lockless`, authFile);
+		swapping = true;
+		const outcome = await realSwap(replacement, target, old);
+		await stopIfSwapped();
+		swapping = false;
+		return outcome;
+	});
+}
+if (mode === "before-write" || mode === "after-truncate" || mode === "pause-in-write") {
 	const originalWrite = Bun.write;
 	let paused = false;
 	Bun.write = (async (target: unknown, ...rest: unknown[]) => {

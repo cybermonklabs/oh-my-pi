@@ -15,7 +15,7 @@ import { coworkFetch } from "@oh-my-pi/pi-ai/providers/cowork-fetch";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { stream } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -498,8 +498,8 @@ describe("a secret e2eApiKey gave out", () => {
 			try {
 				await withEnv({ E2E: "1", OMP_TEST_OPENAI_API_KEY: key }, async () => {
 					expect(oauth.e2eApiKey("OPENAI_API_KEY") === key).toBe(true);
-					const model = {
-						...getBundledModel("openai", "gpt-5-mini"),
+					const model: Model<"openai-responses"> = {
+						...(getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">),
 						baseUrl: `http://127.0.0.1:${wire.server.port}/v1`,
 					};
 					const outcomes = [];
@@ -725,7 +725,7 @@ describe("cowork-fetch's rejection log", () => {
 				},
 				async (port, cert) => {
 					for (const index of ids.keys()) {
-						const response = await coworkFetch(`https://127.0.0.1:${port}/${index}`, {
+						const init: RequestInit & { tls: { ca: string; serverName: string } } = {
 							method: "POST",
 							headers: {
 								authorization: `Bearer ${sent.token}`,
@@ -736,7 +736,8 @@ describe("cowork-fetch's rejection log", () => {
 								"x-app": "cli",
 							},
 							tls: { ca: cert, serverName: "localhost" },
-						});
+						};
+						const response = await coworkFetch(`https://127.0.0.1:${port}/${index}`, init);
 						expect(response.status).toBe(401);
 						await response.text();
 					}
@@ -802,11 +803,12 @@ describe("cowork-fetch's rejection log", () => {
 					response.end("denied");
 				},
 				async (port, cert) => {
-					const response = await coworkFetch(`https://127.0.0.1:${port}${target}`, {
+					const init: RequestInit & { tls: { ca: string; serverName: string } } = {
 						method: "POST",
 						headers,
 						tls: { ca: cert, serverName: "localhost" },
-					});
+					};
+					const response = await coworkFetch(`https://127.0.0.1:${port}${target}`, init);
 					expect(response.status).toBe(401);
 					await response.text();
 				},
@@ -1155,18 +1157,58 @@ describe("cowork-fetch's rejection log", () => {
 		});
 	});
 
-	it("withholds a logged header that still holds a percent escape after 4 decodes (control: an ordinary request-id with an escape)", async () => {
+	it("redacts a sent credential a server repeats percent-encoded 5 or 9 times over: it decodes until no escape is left (control: an ordinary request-id with an escape)", async () => {
 		const sent = `hy key/${opaqueValue()}+=`;
-		// Outside the key mask: the row reads what cowork-fetch logs of the header the server sent.
-		const fiveTimes = await withoutMasking(() =>
-			rejectedAt({ "x-api-key": sent }, "x-api-key", "/v1/messages", () => `req ${encodedTimes(sent, 5)} end`),
-		);
-		const ordinary = await withoutMasking(() =>
-			rejectedAt({ "x-api-key": sent }, "x-api-key", "/v1/messages", () => "req%2Fordinary"),
-		);
-		expect({ ids: [fiveTimes.id, ordinary.id], received: [fiveTimes.received, ordinary.received] }).toEqual({
-			ids: ["[withheld: percent escapes left after 4 decodes]", "req%2Fordinary"],
-			received: [sent, sent],
+		const echoes = {
+			fiveTimes: `req ${encodedTimes(sent, 5)} end`,
+			nineTimes: `req ${encodedTimes(sent, 9)} end`,
+			ordinary: "req%2Fordinary",
+		};
+		const ids: Record<string, unknown> = {};
+		const received: unknown[] = [];
+		for (const [arm, echoed] of Object.entries(echoes)) {
+			// Outside the key mask: the row reads what cowork-fetch logs of the header the server sent.
+			const seen = await withoutMasking(() =>
+				rejectedAt({ "x-api-key": sent }, "x-api-key", "/v1/messages", () => echoed),
+			);
+			ids[arm] = seen.id;
+			received.push(seen.received);
+		}
+		expect({ ids, received }).toEqual({
+			ids: { fiveTimes: "req [redacted] end", nineTimes: "req [redacted] end", ordinary: "req%2Fordinary" },
+			received: [sent, sent, sent],
+		});
+	});
+
+	it("redacts a sent credential a server repeats as a form value that wraps part-percent-encoded text, where a + stands for a space in one layer and for itself in another (control: an ordinary request-id)", async () => {
+		const sent = `cowork alpha+${opaqueValue()}/end`;
+		// The inner text keeps its space and its "+" and escapes the slash; a form encoder then writes the space as "+"
+		// and the "+" as %2B.
+		const mixed = new URLSearchParams({ v: sent.replace("/", "%2F") }).toString().slice(2);
+		const echoes = {
+			mixed: `req ${mixed} end`,
+			mixedTwice: `req ${encodeURIComponent(mixed)} end`,
+			ordinary: "req+ordinary%2Bid%2Fend",
+		};
+		const ids: Record<string, unknown> = {};
+		const received: unknown[] = [];
+		for (const [arm, echoed] of Object.entries(echoes)) {
+			// Outside the key mask: the row reads what cowork-fetch logs of the header the server sent.
+			const seen = await withoutMasking(() =>
+				rejectedAt({ "x-api-key": sent }, "x-api-key", "/v1/messages", () => echoed),
+			);
+			ids[arm] = seen.id;
+			received.push(seen.received);
+		}
+		expect({
+			// The instrument: the echo reads, form-decoded and then percent-decoded, as the value sent.
+			decodes: decodeURIComponent(new URLSearchParams(`v=${mixed}`).get("v") ?? "") === sent,
+			ids,
+			received,
+		}).toEqual({
+			decodes: true,
+			ids: { mixed: "req [redacted] end", mixedTwice: "req [redacted] end", ordinary: "req+ordinary%2Bid%2Fend" },
+			received: [sent, sent, sent],
 		});
 	});
 });
@@ -1877,23 +1919,148 @@ describe("the events of a provider stream", () => {
 		expect(seen).toEqual({ raw: masked, once: masked, lowerHex: masked, fourTimes: masked, form: masked });
 	});
 
-	it("withholds a text that still holds a percent escape after 4 decodes, and keeps ordinary text with escapes as it came", async () => {
-		const token = `1//stream withheld+${crypto.randomUUID()}=`;
-		maskKey(token, "STREAM_WITHHELD");
+	it("masks a secret an error repeats percent-encoded 5 or 9 times over: it decodes until no escape is left, and keeps ordinary text with escapes as it came", async () => {
+		const token = `1//stream deep+${crypto.randomUUID()}=`;
+		maskKey(token, "STREAM_DEEP");
 		const texts = {
 			fiveTimes: `endpoint refused refresh_token=${encodedTimes(token, 5)}`,
-			// Controls: ordinary text with escapes in it, once and 4 times over.
+			nineTimes: `endpoint refused refresh_token=${encodedTimes(token, 9)}`,
+			// Controls: ordinary text with escapes in it, once and 9 times over.
 			ordinary: "ordinary%2fid+%20 text",
-			ordinaryFourTimes: `ordinary ${encodedTimes("a/b c", 4)}`,
+			ordinaryNineTimes: `ordinary ${encodedTimes("a/b c", 9)}`,
 		};
 		const seen: Record<string, unknown[]> = {};
 		for (const [arm, text] of Object.entries(texts)) {
 			seen[arm] = (await failureCopies(new Error(text))).map(copy => (copy as Error).message);
 		}
+		const masked = Array(2).fill("endpoint refused refresh_token=[STREAM_DEEP]");
 		expect(seen).toEqual({
-			fiveTimes: Array(2).fill("[withheld by the key mask: percent escapes left after 4 decodes]"),
+			fiveTimes: masked,
+			nineTimes: masked,
 			ordinary: Array(2).fill(texts.ordinary),
-			ordinaryFourTimes: Array(2).fill(texts.ordinaryFourTimes),
+			ordinaryNineTimes: Array(2).fill(texts.ordinaryNineTimes),
+		});
+	});
+
+	it("masks a secret an error repeats as a form value that wraps part-percent-encoded text, for result() and a waiting reader: a + stands for a space in one layer and for itself in another", async () => {
+		const token = `stream alpha+${crypto.randomUUID()}/end`;
+		maskKey(token, "STREAM_MIXED");
+		// The inner text keeps its space and its "+" and escapes the slash; a form encoder then writes the space as "+"
+		// and the "+" as %2B.
+		const mixed = new URLSearchParams({ v: token.replace("/", "%2F") }).toString().slice(2);
+		const texts = {
+			// Control: the token as it came.
+			raw: `refused ${token}`,
+			mixed: `refused ${mixed}`,
+			mixedTwice: `refused ${encodeURIComponent(mixed)}`,
+			// Control: ordinary text with a "+", a %2B and a %2F.
+			ordinary: "refused stream+alpha%2Bordinary%2Fend",
+		};
+		const seen: Record<string, unknown[]> = {};
+		for (const [arm, text] of Object.entries(texts)) {
+			seen[arm] = (await failureCopies(new Error(text))).map(copy => (copy as Error).message);
+		}
+		const masked = Array(2).fill("refused [STREAM_MIXED]");
+		expect({
+			// The instrument: the echo reads, form-decoded and then percent-decoded, as the token.
+			decodes: decodeURIComponent(new URLSearchParams(`v=${mixed}`).get("v") ?? "") === token,
+			seen,
+		}).toEqual({
+			decodes: true,
+			seen: { raw: masked, mixed: masked, mixedTwice: masked, ordinary: Array(2).fill(texts.ordinary) },
+		});
+	});
+
+	it("masks a secret in the description of an Error's symbol property name and of a symbol it holds, and keeps an ordinary symbol and its value", async () => {
+		const named = Symbol(`echo ${secret}`);
+		const ordinary = Symbol("ordinary");
+		const plain = Symbol("plain");
+		const original = Object.assign(new Error("fixture failure"), {
+			[named]: "value kept",
+			held: Symbol(`held ${secret}`),
+			// Controls: an ordinary symbol name and an ordinary symbol value stay the same symbols.
+			[ordinary]: "control",
+			plainHeld: plain,
+		});
+		const shown = (copy: unknown) => {
+			if (!(copy instanceof Error)) return "not an Error";
+			const held: unknown = Reflect.get(copy, "held");
+			return {
+				names: Object.getOwnPropertySymbols(copy).map(symbol => [symbol.description, Reflect.get(copy, symbol)]),
+				held: typeof held === "symbol" ? held.description : held,
+				ordinaryKept: Reflect.get(copy, ordinary) === "control",
+				plainKept: Reflect.get(copy, "plainHeld") === plain,
+				leaks: Bun.inspect(copy).includes(secret),
+			};
+		};
+		const copies = await failureCopies(original);
+		expect({
+			copies: copies.map(shown),
+			untouched: Reflect.get(original, named) === "value kept" && original.held.description === `held ${secret}`,
+		}).toEqual({
+			copies: Array(2).fill({
+				names: [
+					["echo [STREAM_KEY]", "value kept"],
+					["ordinary", "control"],
+				],
+				held: "held [STREAM_KEY]",
+				ordinaryKept: true,
+				plainKept: true,
+				leaks: false,
+			}),
+			untouched: true,
+		});
+	});
+
+	it("masks a secret in the text an Error's number, bigint and function values convert to, and keeps values whose text holds none", async () => {
+		const pin = "73519046288153";
+		maskKey(pin, "STREAM_PIN");
+		function echoPin() {
+			return "73519046288153";
+		}
+		const named = () => "ordinary body";
+		Object.defineProperty(named, "name", { value: `named ${secret}` });
+		const callback = () => "ordinary body";
+		const original = Object.assign(new Error("fixture failure"), {
+			number: Number(pin),
+			bigint: BigInt(pin),
+			source: echoPin,
+			named,
+			// Controls: values whose text holds no secret stay what they are.
+			count: 42,
+			flag: true,
+			callback,
+		});
+		const shown = (copy: unknown) => {
+			if (!(copy instanceof Error)) return "not an Error";
+			const source: unknown = Reflect.get(copy, "source");
+			return {
+				number: Reflect.get(copy, "number"),
+				bigint: Reflect.get(copy, "bigint"),
+				sourceMasked: typeof source === "string" && source.includes("[STREAM_PIN]") && !source.includes(pin),
+				namedIsText: typeof Reflect.get(copy, "named") === "string",
+				count: Reflect.get(copy, "count"),
+				flag: Reflect.get(copy, "flag"),
+				callbackKept: Reflect.get(copy, "callback") === callback,
+				leaks: [pin, secret].some(text => Bun.inspect(copy).includes(text)),
+			};
+		};
+		const copies = await failureCopies(original);
+		expect({
+			copies: copies.map(shown),
+			untouched: original.number === Number(pin) && original.named === named,
+		}).toEqual({
+			copies: Array(2).fill({
+				number: "[STREAM_PIN]",
+				bigint: "[STREAM_PIN]",
+				sourceMasked: true,
+				namedIsText: true,
+				count: 42,
+				flag: true,
+				callbackKept: true,
+				leaks: false,
+			}),
+			untouched: true,
 		});
 	});
 });
@@ -1913,7 +2080,7 @@ describe("fetch", () => {
 			});
 			try {
 				maskKey(key, "FETCH_KEY");
-				const request = new Request(server.url, { method: override ? "HEAD" : "GET" });
+				const request = new Request(server.url.href, { method: override ? "HEAD" : "GET" });
 				const response = await fetch(request, { method: "GET" });
 				expect({ methods, status: response.status, body: await response.text() }).toEqual({
 					methods: ["GET"],

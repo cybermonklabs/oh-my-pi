@@ -20,7 +20,9 @@
  *   names of a tool call's argument properties as well as their values (a masked name another property already has
  *   gets a suffix, `[KEY]#2`, so no value is lost), and the final message or error, however the stream ends; an error
  *   reaches the reader as a masked copy (`maskedError`), along its whole cause chain, with its own property names, a
- *   `name` its class gives it and the kind a placeholder names masked too, and keeps its class.
+ *   symbol's description among them, every value that is not an object by the text it converts to (a symbol's
+ *   description, a number, a function's source and name), a `name` its class gives it and the kind a placeholder names
+ *   masked too, and keeps its class.
  * Header names are masked as header values are, with the secret's name written as a valid header token. Every header
  * is masked whatever its name, so a secret a request sent under a name a log treats as public (the SDK's
  * `x-stainless-*` telemetry) and a server repeats is masked as well.
@@ -30,20 +32,19 @@
  *
  * A secret is found as it came, and in each text masked whole (`maskKeys`: a header's value, a reason phrase, a
  * response's URL, a WebSocket text frame or close reason, each string and property name an event, a message or an
- * error holds) percent-encoded too: the text's percent escapes are decoded (a `+` read both as itself and as a
- * space), then that decoded again, until a decode changes nothing or after 4 decodes, and the run of the text each
- * secret was decoded from is masked. A text that still holds a percent escape after the 4th decode is shown whole as
- * `[withheld by the key mask: percent escapes left after 4 decodes]`: a secret encoded once more could be in it. The
- * limit: a body, a binary frame, a header's name and a stream's deltas (with the text each partial message shows from
- * them) are matched as they came only, so a secret percent-encoded there reaches the reader encoded; an error a
- * provider builds from such a body, and the text of the message a stream ends with, are masked whole.
+ * error holds) percent-encoded or form-encoded too, in any mix of the two, any number of times over: the text's percent
+ * escapes are decoded, then that decoded again, until no escape is left, and in the text as it came and in each decode
+ * a `+` stands for itself or for a space (a form encoder's), each `+` on its own. The run of the text each secret was
+ * decoded from is masked. The limit: a body, a binary frame, a header's name and a stream's deltas (with the text each
+ * partial message shows from them) are matched as they came only, so a secret percent-encoded there reaches the reader
+ * encoded; an error a provider builds from such a body, and the text of the message a stream ends with, are masked
+ * whole.
  *
  * A body is masked as it streams: each chunk reaches the reader when it arrives, less a tail that may begin a secret
  * the next chunk completes. The deltas of one stream are masked the same way: a delta that ends in the start of a
  * secret holds that end until the next delta of the same kind, in the same content block or a later one. Only the
- * secrets change, and a text withheld as above; every other byte arrives as it came, settings that are not secret (a
- * region, a project) included. A response with no body (HEAD, 204, 304) keeps its headers and is not decoded.
- * Requests still carry the secrets.
+ * secrets change; every other byte arrives as it came, settings that are not secret (a region, a project) included. A
+ * response with no body (HEAD, 204, 304) keeps its headers and is not decoded. Requests still carry the secrets.
  *
  * Code that runs inside `withoutMasking` reads every response as it came: the OAuth exchange and the auth-file write
  * (../oauth.ts) must store the credentials the endpoint sent, never a mask.
@@ -102,16 +103,6 @@ function coveredInText(text: string, more: readonly Covered[] = []): Covered[] {
 	);
 }
 
-/**
- * How many times `maskKeys` decodes a text's percent escapes, each decode of the bytes the one before gave: a secret
- * a provider repeats percent-encoded up to 4 times over is found. A text that still holds an escape after the 4th
- * decode can hold a secret encoded once more, which no decode here reaches, so it is shown as `WITHHELD`.
- */
-const DECODE_LIMIT = 4;
-
-/** What `maskKeys` shows for a text that still holds a percent escape after `DECODE_LIMIT` decodes. */
-const WITHHELD = `[withheld by the key mask: percent escapes left after ${DECODE_LIMIT} decodes]`;
-
 /** A percent escape: `%` and any two hexadecimal digits, in either letter case. */
 const PERCENT_ESCAPE = /%[0-9A-Fa-f]{2}/;
 
@@ -142,21 +133,17 @@ function textBytes(text: string): Decoded {
 
 /**
  * `text` decoded once: each percent escape (`%` and any two hexadecimal digits, in either letter case) is the byte it
- * stands for, with `plus` each `+` is a space (as a form encoder writes one), and each other byte is itself. Each byte
- * comes from the place in the masked text of the bytes it was decoded from.
+ * stands for, and each other byte, a `+` too, is itself. Each byte comes from the place in the masked text of the bytes
+ * it was decoded from.
  */
-function percentDecoded(text: Decoded, plus: boolean): Decoded {
+function percentDecoded(text: Decoded): Decoded {
 	let bytes = "";
 	const start: number[] = [];
 	const end: number[] = [];
 	for (let at = 0; at < text.bytes.length;) {
 		const escape = text.bytes[at] === "%" && /^[0-9A-Fa-f]{2}$/.test(text.bytes.slice(at + 1, at + 3));
 		const width = escape ? 3 : 1;
-		bytes += escape
-			? String.fromCharCode(Number.parseInt(text.bytes.slice(at + 1, at + 3), 16))
-			: plus && text.bytes[at] === "+"
-				? " "
-				: text.bytes[at];
+		bytes += escape ? String.fromCharCode(Number.parseInt(text.bytes.slice(at + 1, at + 3), 16)) : text.bytes[at];
 		start.push(text.start[at]);
 		end.push(text.end[at + width - 1]);
 		at += width;
@@ -165,43 +152,56 @@ function percentDecoded(text: Decoded, plus: boolean): Decoded {
 }
 
 /**
- * Every place in `text` a secret given out occurs percent-encoded: each secret's UTF-8 bytes found in each decode of
- * `text` (`percentDecoded`, a `+` read both as itself and as a space), then that decoded again, until a decode changes
- * nothing or after `DECODE_LIMIT` (4) decodes; each place is the run of `text` the secret's bytes were decoded from.
- * `undefined` when a percent escape is left after the 4th decode.
+ * Each place `needle`, a secret's bytes, occurs in `bytes`, a text or a decode of it, where a `+` of `bytes` stands for
+ * a `+` or a space of `needle`: a form encoder writes a space as `+`, and a text can mix form and percent encoding,
+ * layer on layer, so each `+` can be either. A space of `bytes` stands for a space only.
  */
-function encodedPlaces(text: string): Covered[] | undefined {
-	const places: Covered[] = [];
-	// No decode changes a text with neither an escape nor a `+`.
-	if (!text.includes("%") && !text.includes("+")) return places;
-	for (const plus of [false, true]) {
-		let decoded = textBytes(text);
-		for (let decodes = 0; decodes < DECODE_LIMIT; decodes++) {
-			const next = percentDecoded(decoded, plus);
-			if (next.bytes === decoded.bytes) break;
-			decoded = next;
-			const { bytes, start, end } = decoded;
-			for (const [given, name] of givenKeys) {
-				const needle = asBytes(given);
-				for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1))
-					places.push({ start: start[at], end: end[at + needle.length - 1], name });
-			}
-		}
-		if (PERCENT_ESCAPE.test(decoded.bytes)) return undefined;
+function placesOf(bytes: string, needle: string): number[] {
+	const places: number[] = [];
+	if (!needle) return places;
+	if (!needle.includes(" ")) {
+		for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1)) places.push(at);
+		return places;
+	}
+	const spaced = needle.replaceAll(" ", "+");
+	const plain = bytes.replaceAll(" ", "+");
+	for (let at = plain.indexOf(spaced); at >= 0; at = plain.indexOf(spaced, at + 1)) {
+		// Each `+` of the needle is a `+` of `bytes` too, not a space.
+		if ([...needle].every((byte, index) => byte !== "+" || bytes[at + index] === "+")) places.push(at);
 	}
 	return places;
 }
 
 /**
- * `text` with each run that secrets given out cover, as they came or percent-encoded (`encodedPlaces`), replaced by
- * their names in brackets; `WITHHELD` for a text that still holds a percent escape after `DECODE_LIMIT` decodes.
+ * Every place in `text` a secret given out occurs encoded: each secret's UTF-8 bytes found (`placesOf`, each `+` a `+`
+ * or a space) in `text` and in each decode of it (`percentDecoded`), then that decoded again, until no percent escape
+ * is left; each place is the run of `text` the secret's bytes were decoded from. Each decode is shorter than the one
+ * before it, so the decodes end.
+ */
+function encodedPlaces(text: string): Covered[] {
+	const places: Covered[] = [];
+	// A text with neither an escape nor a `+` decodes to itself, and `coveredInText` finds each secret in it.
+	if (!text.includes("%") && !text.includes("+")) return places;
+	for (let decoded = textBytes(text); ; decoded = percentDecoded(decoded)) {
+		const { bytes, start, end } = decoded;
+		for (const [given, name] of givenKeys) {
+			const needle = asBytes(given);
+			for (const at of placesOf(bytes, needle)) {
+				places.push({ start: start[at], end: end[at + needle.length - 1], name });
+			}
+		}
+		if (!PERCENT_ESCAPE.test(bytes)) return places;
+	}
+}
+
+/**
+ * `text` with each run that secrets given out cover, as they came or encoded (`encodedPlaces`), replaced by their names
+ * in brackets.
  */
 export function maskKeys(text: string): string {
-	const encoded = encodedPlaces(text);
-	if (encoded === undefined) return WITHHELD;
 	let shown = "";
 	let from = 0;
-	for (const run of coveredInText(text, encoded)) {
+	for (const run of coveredInText(text, encodedPlaces(text))) {
 		shown += `${text.slice(from, run.start)}[${run.name}]`;
 		from = run.end;
 	}
@@ -657,13 +657,23 @@ function maskInPlace(value: unknown, seen: Set<object>, plainOnly = false): void
 	}
 }
 
+/** `symbol`, or a new symbol with its description masked when the description holds a secret. */
+function maskedSymbol(symbol: symbol): symbol {
+	const described = symbol.description;
+	if (described === undefined) return symbol;
+	const shown = maskKeys(described);
+	return shown === described ? symbol : Symbol(shown);
+}
+
 /**
- * The names `keys` show once each secret in them is masked, each distinct: a name that holds no secret keeps it, and a
- * masked name that another name already has, or that an earlier masked name took, gets a suffix (`[KEY]#2`, `[KEY]#3`)
- * until no other name has it, so no value is dropped.
+ * The names `keys` show once each secret in them is masked (a symbol's description, `maskedSymbol`), each distinct: a
+ * name that holds no secret keeps it, and a masked name that another name already has, or that an earlier masked name
+ * took, gets a suffix (`[KEY]#2`, `[KEY]#3`) until no other name has it, so no value is dropped.
  */
 function distinctMaskedNames(keys: readonly PropertyKey[]): PropertyKey[] {
-	const masked = keys.map(key => (typeof key === "string" ? maskKeys(key) : key));
+	const masked = keys.map(key =>
+		typeof key === "string" ? maskKeys(key) : typeof key === "symbol" ? maskedSymbol(key) : key,
+	);
 	const taken = new Set<PropertyKey>(keys.filter((key, index) => masked[index] === key));
 	return masked.map((name, index) => {
 		if (name === keys[index]) return name;
@@ -717,20 +727,31 @@ function readProperty(value: object, key: PropertyKey, own?: PropertyDescriptor)
 
 /**
  * `error` as a reader may see it: a copy with each secret it holds masked, however deep, never the error itself, and
- * nothing in `error` is changed. A string is masked. An `Error` becomes a new object with the same prototype, so it keeps
- * its class, and every own property copied this way: its message, stack, `cause` and an AggregateError's `errors`,
- * among them, each property's name masked (`distinctMaskedNames`). Its name, message, stack and code are read through
- * its prototype as well, and each that the copy would not show masked through the prototype becomes the copy's own:
- * a DOMException, which keeps them off its own properties, shows them masked, and so does a class whose prototype gives
- * a `name` that holds a secret (an ordinary `Error` still reads `name` "Error" from its prototype). An array and a
- * literal object are copied this way, a literal object's property names masked too. Any other object (a Response, a
- * Map, a class instance that is not an Error), and any part more than `ERROR_COPY_DEPTH` levels deep, is a placeholder
- * that names its kind, each secret in that name masked: `[Response not copied by the key mask]`. `copies` maps each
- * object met to its copy, so a shared or circular reference is copied once.
+ * nothing in `error` is changed. A string is masked, and so is a symbol's description (`maskedSymbol`). Any other value
+ * that is not an object (a number, a bigint, a boolean, a function) whose text holds a secret becomes that text masked:
+ * the text `String` gives, and a function's `name` too. An `Error` becomes a new object with the same prototype, so it
+ * keeps its class, and every own property copied this way: its message, stack, `cause` and an AggregateError's
+ * `errors`, among them, each property's name masked (`distinctMaskedNames`), a symbol's too. Its name, message, stack
+ * and code are read through its prototype as well, and each that the copy would not show masked through the prototype
+ * becomes the copy's own: a DOMException, which keeps them off its own properties, shows them masked, and so does a
+ * class whose prototype gives a `name` that holds a secret (an ordinary `Error` still reads `name` "Error" from its
+ * prototype). An array and a literal object are copied this way, a literal object's property names masked too. Any
+ * other object (a Response, a Map, a class instance that is not an Error), and any part more than `ERROR_COPY_DEPTH`
+ * levels deep, is a placeholder that names its kind, each secret in that name masked:
+ * `[Response not copied by the key mask]`. `copies` maps each object met to its copy, so a shared or circular reference
+ * is copied once.
  */
 export function maskedError(error: unknown, depth = 0, copies = new Map<object, unknown>()): unknown {
 	if (typeof error === "string") return maskKeys(error);
-	if (typeof error !== "object" || error === null) return error;
+	if (typeof error === "symbol") return maskedSymbol(error);
+	if (typeof error !== "object" || error === null) {
+		try {
+			const texts = typeof error === "function" ? [String(error), String(error.name)] : [String(error)];
+			return texts.every(text => maskKeys(text) === text) ? error : maskKeys(texts[0]);
+		} catch {
+			return `[${typeof error} not copied by the key mask]`;
+		}
+	}
 	if (copies.has(error)) return copies.get(error);
 	if (depth > ERROR_COPY_DEPTH) {
 		return `[${kindOf(error)} deeper than ${ERROR_COPY_DEPTH} levels, not copied by the key mask]`;

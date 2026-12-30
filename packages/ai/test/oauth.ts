@@ -28,14 +28,18 @@
  * the lock when its holder ends, killed or not: there is nothing to take back and no process id to trust. A writer
  * that cannot take the lock within `LOCK_WAIT_MS` reads, refreshes and saves nothing.
  *
- * The file is replaced whole: a new file, flushed to the disk, is swapped in by one call that leaves the file it
- * replaced at a private name (./helpers/swap-file.ts), and the next writer removes the new files a killed writer left.
- * A writer that takes no lock (a person, another tool) can still change the file. A refresh saves its login as a compare
- * and swap: only while the file still holds the login this process read, byte for byte; a login that writer saved
- * during the exchange is kept and used, and the refresh says on stderr that its own is not saved. When that writer
- * changes the file after the last read and before the swap, the replaced file is kept beside it
- * (`<file>.replaced-<uuid>`). Where the filesystem cannot swap, the helper hard-links the file to that private name and
- * then renames the new file over it: a change that lands between the link and the rename is replaced unseen.
+ * The file is replaced whole: a new file, flushed to the disk, is swapped in by one call that puts the file it replaced
+ * at a name of its own beside it, `<file>.replaced-<uuid>`, in the swap itself (./helpers/swap-file.ts). A writer
+ * removes that file only when it holds what the writer read, and no writer removes one another left: a writer killed at
+ * any step of its save leaves the file it replaced at one of the two names, and one killed after the swap tells no one.
+ * The next writer removes the new files (`<file>.<pid>.<uuid>.tmp`) a killed writer left, a name that never holds a
+ * replaced file. A writer that takes no lock (a person, another tool) can still change the file. A refresh saves its
+ * login as a compare and swap: only while the file still holds the login this process read, byte for byte; a login
+ * that writer saved during the exchange is kept and used, and the refresh says on stderr that its own is not saved.
+ * When that writer changes the file after the last read and before the swap, the replaced file is kept beside it and
+ * the loss told. Where the filesystem cannot swap, the helper hard-links the file to that name and then renames the new
+ * file over it: a change that lands between the link and the rename is replaced unseen, and so is one in the same
+ * window of the Windows swap's recovery from `ReplaceFileW` error 1177.
  *
  * Every loss is told on stderr and, while `bun test` still loads the file that asked for the login, as a failing test
  * of that file named for it, so a run's summary names it: a save that replaced a login another writer saved, a save
@@ -144,9 +148,9 @@ function canonical(value: unknown): string {
 
 /**
  * The new files a writer of `file` left beside it when it was killed: `<file>.<pid>.<uuid>.tmp`, the name
- * `saveAuthStorage` writes first. Runs under the auth file's lock, so no writer that takes it is writing one now. The
- * file a killed writer had swapped out (`<file>.<pid>.<uuid>.old`) stays: it can hold a login a writer that takes no
- * lock saved, and nothing here can tell.
+ * `saveAuthStorage` writes first. Runs under the auth file's lock, so no writer that takes it is writing one now. That
+ * name only ever holds a writer's new file: a file a swap replaced takes its `<file>.replaced-<uuid>` name in the swap
+ * itself, and nothing here removes one.
  */
 async function removeLeftoverWrites(file: string): Promise<void> {
 	const directory = path.dirname(file);
@@ -158,13 +162,13 @@ async function removeLeftoverWrites(file: string): Promise<void> {
 }
 
 /**
- * Where the filesystem cannot swap: a hard link of `file` to `old`, then the rename of `temporary` over `file`. A file
+ * Where the filesystem cannot swap: a hard link of `file` to `kept`, then the rename of `temporary` over `file`. A file
  * a writer that takes no lock puts at `file` between the link and the rename is replaced unseen: that window stays
- * open here, and only here.
+ * open here, and in the Windows swap's recovery from `ReplaceFileW` error 1177 (./helpers/swap-file.ts).
  */
-async function linkThenRename(temporary: string, file: string, old: string): Promise<"swapped" | "missing"> {
+async function linkThenRename(temporary: string, file: string, kept: string): Promise<"swapped" | "missing"> {
 	try {
-		await fs.link(file, old);
+		await fs.link(file, kept);
 	} catch (error) {
 		if (isEnoent(error)) return "missing";
 		throw error;
@@ -175,12 +179,13 @@ async function linkThenRename(temporary: string, file: string, old: string): Pro
 
 /**
  * Write `storage` to `file`, under the auth file's lock, whole or not at all, over the text `expected`: into a new file
- * beside it (mode 0600 from the start), flushed to the disk, then swapped in by one call that leaves the file it
- * replaced at a private name (fileSwap; linkThenRename where the filesystem cannot swap). When the replaced file is not
- * `expected`, a writer that takes no lock changed it after it was read: it is kept beside the auth file, and the loss
- * is told with its name and `provider`'s. Gives back false, and changes nothing, when the file is gone: the caller
- * reads it again. A reader never sees part of a file, and a writer killed on the way leaves `file` as it was; the next
- * write removes the new file it left.
+ * beside it (mode 0600 from the start), flushed to the disk, then swapped in by one call that puts the file it replaced
+ * at `<file>.replaced-<uuid>` (fileSwap; linkThenRename where the filesystem cannot swap). That file is removed when it
+ * holds `expected`. Else a writer that takes no lock changed the file after it was read: the file stays, and the loss
+ * is told with its name and `provider`'s. A writer killed before the swap leaves `file` as it was, and the next write
+ * removes the new file it left; one killed inside the swap, between the rename and the exchange, leaves its new file at
+ * the kept name; one killed after the swap leaves the replaced file there, untold. Gives back false, and changes
+ * nothing, when the file is gone: the caller reads it again. A reader never sees part of a file.
  */
 async function saveAuthStorage(
 	file: string,
@@ -189,11 +194,9 @@ async function saveAuthStorage(
 	provider: string,
 ): Promise<boolean> {
 	await removeLeftoverWrites(file);
-	const writer = `${process.pid}.${crypto.randomUUID()}`;
-	const temporary = `${file}.${writer}.tmp`;
-	const old = `${file}.${writer}.old`;
+	const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+	const kept = `${file}.replaced-${crypto.randomUUID()}`;
 	await fs.writeFile(temporary, "", { flag: "wx", mode: 0o600 });
-	const ours = (await fs.stat(temporary)).ino;
 	try {
 		await Bun.write(temporary, JSON.stringify(storage, null, 2));
 		const written = await fs.open(temporary, "r+");
@@ -202,23 +205,20 @@ async function saveAuthStorage(
 		} finally {
 			await written.close();
 		}
-		let swapped = await fileSwap.swapInto(temporary, file, old);
-		if (swapped === "unsupported") swapped = await linkThenRename(temporary, file, old);
+		let swapped = await fileSwap.swapInto(temporary, file, kept);
+		if (swapped === "unsupported") swapped = await linkThenRename(temporary, file, kept);
 		if (swapped === "missing") return false;
-		if ((await readAuthText(old)) === expected) {
-			await fs.rm(old, { force: true });
+		if ((await readAuthText(kept)) === expected) {
+			await fs.rm(kept, { force: true });
 			return true;
 		}
-		const kept = `${file}.replaced-${crypto.randomUUID()}`;
-		await fs.rename(old, kept);
 		await tellLoss(
 			`a writer that takes no lock changed ${file} after this process read it: this save of the ${provider} login replaced what that writer saved, which is kept at ${kept}`,
 		);
 		return true;
 	} finally {
-		// Only the new file this writer made: after a swap that stopped half way, the name can hold the replaced file.
-		const left = await fs.stat(temporary).catch(() => undefined);
-		if (left?.ino === ours) await fs.rm(temporary, { force: true });
+		// The new file, where nothing swapped it in: the name only ever holds this writer's own.
+		await fs.rm(temporary, { force: true });
 	}
 }
 

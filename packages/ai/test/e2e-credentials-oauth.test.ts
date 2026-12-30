@@ -7,9 +7,10 @@
  * helper's process id) holds nothing. A lock another process holds is never taken: the login is not read, refreshed or
  * saved, and the loss names the lock. A login a writer that takes no lock saved during the exchange is kept and used;
  * one it saved after the last read is kept beside the file and the loss is told, by the one-call swap and by the
- * link-then-rename where a filesystem cannot swap. A loss reaches a run's summary as a failing test of the file that
- * asked for the login; a newer login used is a stderr note. A refresh the endpoint refuses is reported without the
- * refresh token. A reader never sees part of the file, and the new file of a writer that was killed is removed.
+ * link-then-rename where a filesystem cannot swap; a writer killed right after its swap leaves that login on disk, and
+ * the next save keeps it. A loss reaches a run's summary as a failing test of the file that asked for the login; a
+ * newer login used is a stderr note. A refresh the endpoint refuses is reported without the refresh token. A reader
+ * never sees part of the file, and the new file of a writer that was killed is removed.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -931,6 +932,73 @@ for (const afterRead of [false, true]) {
 				release.resolve();
 				warnSpy.mockRestore();
 				write.restore();
+				await server.stop(true);
+			}
+		},
+		30_000,
+	);
+}
+
+/** The names of the files in `directory`, the auth file `auth.json` aside, that hold the refresh token `refresh`. */
+async function holding(directory: string, refresh: string): Promise<string[]> {
+	const names: string[] = [];
+	for (const name of await fs.readdir(directory)) {
+		if (name !== "auth.json" && (await Bun.file(join(directory, name)).text()).includes(refresh)) names.push(name);
+	}
+	return names;
+}
+
+for (const killed of [false, true]) {
+	it(
+		killed
+			? "keeps on disk, through the next save, a login a writer that takes no lock saved after the last read, when the refresh that replaced it is killed right after its swap"
+			: "keeps on disk, through the next save, a login a writer that takes no lock saved after the last read, and tells the loss (control: the refresh that replaced it is not killed)",
+		async () => {
+			using scratch = TempDir.createSync("e2e-credentials-oauth-");
+			const directory = scratch.path();
+			const file = join(directory, "auth.json");
+			await seedExpiredLogin(file);
+			const { server, sentTokens } = tokenEndpoint(false);
+			const first = resolveInAnotherProcess(file, server.url.origin, killed ? "save-at-swap-stop" : "save-at-swap");
+			let next: OAuthWorker | undefined;
+			try {
+				// Killed: where the first stopped, right after its swap: the login the auth file held then, and the files
+				// beside it that held the lockless login (the instrument: the swap had replaced it).
+				const stopped = killed ? await first.stoppedInWrite() : undefined;
+				if (killed) await first.kill();
+				const firstResult = killed ? "killed" : await first.result();
+				const firstSaid = await first.said();
+				const keptByFirst = await holding(directory, "lockless-refresh");
+				// The next save: the login the first saved, made expired by a write while no writer runs.
+				const stored = await Bun.file(file).json();
+				stored["openai-codex"].expires = Date.now() - 600_000;
+				await Bun.write(`${file}.expire`, JSON.stringify(stored));
+				await fs.rename(`${file}.expire`, file);
+				next = resolveInAnotherProcess(file, server.url.origin);
+				const nextResult = await next.result();
+				const kept = await holding(directory, "lockless-refresh");
+				expect({
+					stopped,
+					firstResult,
+					firstTold: keptByFirst.some(name => firstSaid.includes(`which is kept at ${join(directory, name)}`)),
+					nextResult,
+					saved: (await savedLogins(file))["openai-codex"].refresh,
+					sentTokens,
+					kept: kept.length,
+					keptAsFirstLeftIt: kept.length === 1 && keptByFirst.length === 1 && kept[0] === keptByFirst[0],
+				}).toEqual({
+					stopped: killed ? { held: "fixture-refresh-1", lockless: [expect.any(String)] } : undefined,
+					firstResult: killed ? "killed" : { access: "fixture-access-1" },
+					firstTold: !killed,
+					nextResult: { access: "fixture-access-2" },
+					saved: "fixture-refresh-2",
+					sentTokens: [initialRefresh, "fixture-refresh-1"],
+					kept: 1,
+					keptAsFirstLeftIt: true,
+				});
+			} finally {
+				await first.kill();
+				await next?.kill();
 				await server.stop(true);
 			}
 		},
