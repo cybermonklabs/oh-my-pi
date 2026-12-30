@@ -336,6 +336,7 @@ impl GitRepo {
 			None
 		};
 		let mut refreshed = false;
+		let mut deferred = false;
 		let deadline = Instant::now() + super::cli::COMMAND_TIMEOUT;
 		let output = self.status_guard(deadline).and_then(|guard| {
 			if guard.ignore_submodules {
@@ -350,17 +351,21 @@ impl GitRepo {
 				.into_checked(&args)?
 				.stdout;
 			if repair.is_some() {
-				refreshed = refresh_index_stat_cache(
-					self.root(),
-					&guard.overrides,
-					super::cli::COMMAND_TIMEOUT,
-				)
-				.is_ok();
+				if self.refresh_drops_fsmonitor_cache(&guard.overrides) {
+					deferred = true;
+				} else {
+					refreshed = refresh_index_stat_cache(
+						self.root(),
+						&guard.overrides,
+						super::cli::COMMAND_TIMEOUT,
+					)
+					.is_ok();
+				}
 			}
 			Ok(stdout)
 		});
 		if let Some(repair) = repair {
-			if refreshed {
+			if refreshed || deferred {
 				self.settle_stat_cache_repair(repair);
 			} else {
 				Self::abandon_stat_cache_repair(&repair);
@@ -372,6 +377,26 @@ impl GitRepo {
 			},
 			result => result,
 		}
+	}
+
+	/// Whether the stat-cache refresh under `overrides` would drop the index's
+	/// fsmonitor extension (`FSMN`). The status guard switches a repository's
+	/// fsmonitor hook off (`core.fsmonitor=`) so no program the repository names
+	/// runs, and git removes a switched-off monitor's extension from any index
+	/// it writes. The user's own `git status` built that extension by running
+	/// the hook, and refreshes the stat data itself when it next writes the
+	/// index, so this status leaves such an index as it is: the repair is
+	/// settled as one that could fill nothing in. An index that cannot be read
+	/// counts as one that carries the extension.
+	fn refresh_drops_fsmonitor_cache(&self, overrides: &[String]) -> bool {
+		overrides
+			.iter()
+			.any(|value| value == super::cli::FSMONITOR_OFF)
+			&& self
+				.gix()
+				.ok()
+				.and_then(|repo| repo.open_index().ok())
+				.is_none_or(|index| index.fs_monitor().is_some())
 	}
 
 	/// Whether this whole-worktree status should repair the index stat cache.
@@ -3781,13 +3806,58 @@ PATH="${PATH#*:}" exec git "$@"
 	/// git drops the untracked-cache (`UNTR`) and fsmonitor (`FSMN`) extensions
 	/// to honour it and writes the removal back, so every repair would undo
 	/// what the user's own `git status` built.
+	///
+	/// This fixture's monitor is a hook, a program the repository names, which
+	/// the status guard switches off ([`passive`](super::super::passive)). A
+	/// refresh under that switch would drop `FSMN`, so the status leaves the
+	/// stat-less entry to the user's own `git status`, which runs the hook,
+	/// refreshes the entry and keeps both caches.
 	#[cfg(unix)]
 	#[test]
 	fn cli_status_porcelain_keeps_index_cache_extensions() -> TestResult {
 		let (dir, repo) = repo_with_index_cache_extensions()?;
 		let root = dir.path();
 		// `update-index --cacheinfo` leaves the entry stat-less and keeps both
-		// extensions, so the next status is the one that repairs and writes.
+		// extensions, so the next status is the one that would repair and write.
+		let blob = git(root, &["rev-parse", ":tracked"])?;
+		git(root, &["update-index", "--cacheinfo", &format!("100644,{},tracked", blob.trim())])?;
+		assert_eq!(entries_missing_stat(root)?, 1, "fixture must start stat-less");
+		assert_eq!(repo.status_porcelain(&StatusOptions::default())?, "?? untracked\n");
+		assert_eq!(
+			index_cache_extensions(root)?,
+			[true, true],
+			"status_porcelain must keep the untracked-cache and fsmonitor extensions",
+		);
+		assert_eq!(
+			entries_missing_stat(root)?,
+			1,
+			"a refresh with the hook switched off would drop FSMN, so the index stays as it is",
+		);
+		assert_eq!(repo.status_porcelain(&StatusOptions::default())?, "?? untracked\n");
+		assert_eq!(index_cache_extensions(root)?, [true, true], "a later poll keeps both caches");
+		git(root, &["status", "--porcelain"])?;
+		assert_eq!(entries_missing_stat(root)?, 0, "the user's own git status repairs the entry");
+		assert_eq!(index_cache_extensions(root)?, [true, true], "and keeps both caches");
+		Ok(())
+	}
+
+	/// Where the repository's fsmonitor is no hook, the status repairs the stat
+	/// cache, and the refresh keeps the untracked cache the user's own `git
+	/// status` built: it runs under the repository's own config.
+	#[cfg(unix)]
+	#[test]
+	fn cli_status_porcelain_repairs_and_keeps_the_untracked_cache() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		commit(root, "tracked", "tracked\n", "seed")?;
+		fs::write(root.join("untracked"), "untracked\n")?;
+		git(root, &["config", "core.untrackedCache", "true"])?;
+		git(root, &["status", "--porcelain"])?;
+		assert_eq!(
+			index_cache_extensions(root)?,
+			[true, false],
+			"the user's own git status builds UNTR"
+		);
 		let blob = git(root, &["rev-parse", ":tracked"])?;
 		git(root, &["update-index", "--cacheinfo", &format!("100644,{},tracked", blob.trim())])?;
 		assert_eq!(entries_missing_stat(root)?, 1, "fixture must start stat-less");
@@ -3795,8 +3865,8 @@ PATH="${PATH#*:}" exec git "$@"
 		assert_eq!(entries_missing_stat(root)?, 0, "the status must repair the stat cache");
 		assert_eq!(
 			index_cache_extensions(root)?,
-			[true, true],
-			"status_porcelain must keep the untracked-cache and fsmonitor extensions",
+			[true, false],
+			"status_porcelain must keep the untracked-cache extension",
 		);
 		Ok(())
 	}
