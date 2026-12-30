@@ -2360,6 +2360,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * dispose is under way ({@link #disposeEndedTurns}).
 	 */
 	#disposeAbortPoint: { reason: unknown } | undefined;
+	/** Ends the session's side requests ({@link runEphemeralTurn}) when it starts to close. */
+	readonly #sideTurnsAbortController = new AbortController();
 	/**
 	 * The turn end of the input whose submission runs ({@link #admitSubmission}), which the dispose's abort point
 	 * aborts while the input is on its way. A callback the submission leaves behind still sees it once the submission
@@ -7811,7 +7813,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// a short backoff without touching the credential pool. Model-policy 403s
 			// (plan, model policy, org restriction) also preserve the credential: the
 			// token is valid, and wiping it hides the provider from `/model` (#11275).
-			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
+			// So does an error without a status: no provider answered, as when a lookup found no key, so none
+			// rejected the token.
+			if (msg.stopReason === "error" && msg.provider === "github-copilot" && msg.errorStatus !== undefined) {
 				const errorId = AIError.classifyMessage(msg);
 				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
 				if (
@@ -10587,6 +10591,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
+		this.#sideTurnsAbortController.abort(new Error("Session disposed during ephemeral turn."));
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#detachUsageBeforeQueueDequeue?.();
@@ -10968,7 +10973,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeStateListeners.clear();
 		this.#beforeSessionSwitchListeners.clear();
 		this.#sessionChangeCallbacks.clear();
-		// A turn still in its setup would go out after this with the values that the secrets mask.
 		this.#promptSetupAbortController?.abort();
 		this.#secrets.dispose();
 
@@ -16354,6 +16358,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
 		if (this.#holdSendForReset(message, options, sessionGeneration, outcome)) return false;
+		const turnRequested = options?.turnRequested !== false;
 		const inFlightEpoch = this.#beginInFlight();
 		const setupAbort = this.#beginTurnSetup();
 		let claimed = false;
@@ -16363,35 +16368,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// The usage check ({@link #admitRun}, in {@link #prepareUserAuthoredWake}) takes the setup's signal: the
 			// dispose's abort point ends it, and a setup begun cancelled ({@link #beginTurnSetup}) sends none.
-			const promptGeneration = this.#promptGeneration;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
-			if (!prepared) {
-				// One the dispose ended keeps the message without a turn, as below; one an abort() ended (abort() moves the
-				// prompt generation on) drops it, as before. A user-authored message's preparation keeps it itself, and an
-				// open reset window holds it ({@link #holdSendForReset}).
-				if (
-					setupAbort.signal.aborted &&
-					this.#promptGeneration === promptGeneration &&
-					this.#resetWindowDepth === 0 &&
-					!isUserAuthoredQueuedMessage(message)
-				) {
-					if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
-				}
-				return false;
-			}
+			// An open reset window holds the message ({@link #holdSendForReset}).
 			if (this.#resetWindowDepth > 0) return false;
-			// The dispose ended the session's turns while this one was prepared: the message stays without a turn.
-			if (setupAbort.signal.aborted) {
-				if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
+			if (!prepared || setupAbort.signal.aborted) {
+				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
 				return false;
 			}
 			// An aside that starts a turn only because the session was idle gets none once a dispose began.
-			if (options?.turnRequested === false && this.#disposeInProgress()) return false;
+			if (!turnRequested && this.#disposeInProgress()) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
 			// A pooled turn owns the worker's yield contract.
@@ -16410,6 +16400,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} catch (error) {
 			turnError = error;
+			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
 			throw error;
 		} finally {
 			// A transition stopped the preparation, or began during it.
@@ -21186,8 +21177,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const sessionGeneration = this.#sessionGeneration;
+		const closing = this.#sideTurnsAbortController.signal;
+		const signal = args.signal ? AbortSignal.any([args.signal, closing]) : closing;
 		const assertEphemeralTurnReady = () => {
-			args.signal?.throwIfAborted();
+			signal.throwIfAborted();
 			// The side request must use the exact model snapshot captured above.
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
@@ -21269,9 +21262,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			args.conversationKey,
 			reminder,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
+		const llmMessages = await this.convertMessagesToLlm(snapshot, signal, model);
 		assertEphemeralTurnReady();
-		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, signal);
 		const builtContext = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
 		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
 		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
@@ -21293,7 +21286,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// default thinking budget. A side turn's cap is a hard resource boundary.
 				disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
 				maxTokens: args.maxTokens,
-				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
+				signal: AbortSignal.any([signal, streamAbort.signal]),
 			}),
 		);
 		const toolHistory = sideContext.messages.some(
@@ -21394,7 +21387,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const results = await Promise.all(
 					calls.map((call, index) =>
 						round < toolRounds
-							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+							? this.#runSideTool(call, sideTools, model, streamAbort, signal, {
 									batchId: batch.batchId,
 									index,
 									total: batch.total,

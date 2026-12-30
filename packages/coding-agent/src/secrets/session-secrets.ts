@@ -173,11 +173,13 @@ export class SessionSecrets {
 		});
 	}
 
-	/** Close the lazily opened connection, even if opening was still in flight. */
+	/**
+	 * Close the lazily opened connection, even if opening was still in flight. The registry stays: what outlasts the
+	 * session, or uses it again, still sends its values masked.
+	 */
 	dispose(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#obfuscator = undefined;
 		void this.#store?.then(
 			store => store.close(),
 			() => {},

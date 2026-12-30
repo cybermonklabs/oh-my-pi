@@ -1330,6 +1330,34 @@ describe("AgentSession retry fallback", () => {
 		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
 	});
 
+	it.each(["a refusal", "an Esc"] as const)(
+		"keeps a message that asked for a turn when %s ends its usage check",
+		async stop => {
+			const checking = Promise.withResolvers<void>();
+			const checked = Promise.withResolvers<void>();
+			spyReserveForModel(h, bundled(SONNET).id, async () => {
+				checking.resolve();
+				await checked.promise;
+			});
+			const { session, requested } = h.fallback({ settings: FAIL_CLOSED });
+			const sent = session
+				.sendCustomMessage(
+					{ customType: "test-wake", content: "The build finished.", display: true, attribution: "agent" },
+					{ triggerTurn: true },
+				)
+				.catch(() => false);
+			await checking.promise;
+			if (stop === "an Esc") await session.abort();
+			checked.resolve();
+			await sent;
+
+			const kept = session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "test-wake");
+			expect({ requested, kept: kept.length }).toEqual({ requested: [], kept: 1 });
+		},
+	);
+
 	it("does not degrade Fireworks Fast or retry a chain after queued fail-closed preflight", async () => {
 		const fast = "fireworks/kimi-k3-fast";
 		let useReserve = false;
