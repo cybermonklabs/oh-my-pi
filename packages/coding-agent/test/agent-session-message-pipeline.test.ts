@@ -69,6 +69,7 @@ function createModelRegistryStub(key = "key") {
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
 		hasLazyRuntimeMetadata: vi.fn(() => false),
 		find: vi.fn(() => undefined),
+		selectorSuppression: vi.fn(() => undefined),
 	};
 }
 

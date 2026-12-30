@@ -2720,8 +2720,7 @@ describe("AgentSession retry fallback", () => {
 		const declined = "Classifier declined this fallback turn.";
 		const { session, requested, events } = h.fallback({
 			chains: [MINI, GPT4O],
-			// The primary still cools when the last fallback declines: past this bound the turn ends rather than wait.
-			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 },
+			settings: { "retry.maxRetries": 1 },
 			respond: {
 				[SONNET]: { throw: "overloaded_error: provider returned error 503" },
 				[MINI]: cyberRefusal(declined),
@@ -2739,13 +2738,11 @@ describe("AgentSession retry fallback", () => {
 			`${MINI} -> ${GPT4O}`,
 		]);
 		const ends = events("auto_retry_end");
-		expect(ends).toMatchObject([
-			{ success: false, attempt: 2, finalError: expect.stringContaining(`${SONNET} (error:`) },
-		]);
-		// Every superseded attempt is aggregated onto the one terminal event, so the transcript
+		expect(ends).toMatchObject([{ success: false, attempt: 1, finalError: `Refusal (cyber): ${declined}` }]);
+		// Both superseded attempts are aggregated onto the one terminal event, so the transcript
 		// renders a single error rather than a row per model the walk tried.
 		const superseded = expect.objectContaining({ kind: "auto-retry", recovery: "model", status: "superseded" });
-		expect(ends[0].retryErrors?.map(error => error.retryRecovery)).toEqual([superseded, superseded, superseded]);
+		expect(ends[0].retryErrors?.map(error => error.retryRecovery)).toEqual([superseded, superseded]);
 	});
 
 	it.each([{ thinkingLevel: undefined }, { thinkingLevel: Effort.High }])(
@@ -4207,8 +4204,7 @@ describe("AgentSession retry fallback", () => {
 	it("withholds the fallback selector until the target has served a turn", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
-			// The primary still cools when its fallback fails: past this bound the turn ends rather than wait.
-			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 },
+			settings: { "retry.maxRetries": 1 },
 			respond: (model, { attempt }) =>
 				sel(model) === SONNET && attempt === 0 ? { content: ["primary did the work"] } : { throw: OVERLOADED_503 },
 		});
@@ -4272,8 +4268,7 @@ describe("AgentSession retry fallback", () => {
 	it("keeps attribution on a served fallback while the next candidate is unproven", async () => {
 		const { session } = h.fallback({
 			chains: [MINI, FLASH],
-			// Every model cools once the last candidate fails: past this bound the turn ends rather than wait.
-			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 },
+			settings: { "retry.maxRetries": 1 },
 			respond: (model, { attempt }) =>
 				sel(model) === MINI && attempt === 0
 					? { content: ["candidate A did the work"] }

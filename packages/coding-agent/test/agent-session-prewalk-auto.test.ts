@@ -993,18 +993,22 @@ describe("AgentSession auto-prewalk", () => {
 			const calls = stubJudge([DIRECT, PREWALK]);
 			const f = escalating([done("first"), ...cycle()]);
 			followUpOnce(f.session, TASK);
-			let plannerSwitches = 0;
+			// The follow-up is prepared inside the first run, so the planner is asked for at once and serves the next run;
+			// `model_changed` tells both.
+			const asks: Array<string | undefined> = [];
 			f.session.subscribe(event => {
-				if (event.type !== "model_changed" || f.session.model?.id !== planner.id) return;
+				const id = f.session.requestedModel?.id;
+				if (event.type !== "model_changed" || asks.at(-1) === id) return;
+				asks.push(id);
 				// A queue edit right after the switch drops the claimed preparation, so the follow-up is prepared again.
-				if (plannerSwitches++ === 0) f.session.agent.replaceQueue("followUp", f.session.agent.peekFollowUpQueue());
+				if (id === planner.id) f.session.agent.replaceQueue("followUp", f.session.agent.peekFollowUpQueue());
 			});
 
 			await f.session.prompt("explain the sync engine");
 			await f.session.waitForIdle();
 
 			expect(asked(calls)).toHaveLength(2);
-			expect(plannerSwitches).toBe(1);
+			expect(asks).toEqual([planner.id, f.target.id]);
 			expect(f.requested).toEqual([f.primary.id, planner.id, planner.id, f.target.id]);
 			expect(f.nudges[2]).toContain("prewalk-plan");
 		});

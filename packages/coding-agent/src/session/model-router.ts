@@ -91,7 +91,7 @@ export interface RouteCandidate {
 	thinkingLevel?: ThinkingLevel;
 	/** The spelling names `:auto`: the route runs at the level auto thinking starts that model on. */
 	autoThinking?: boolean;
-	/** The requested model itself: a host's test may hold it apart (the session's context-fit test asks it first). */
+	/** The requested model itself: a host's test may hold it apart (the session's context-fit test lets it pass). */
 	requested?: boolean;
 	/**
 	 * The asker serves on a fallback of this, its requested model, so taking it is a return to it: a walk-only

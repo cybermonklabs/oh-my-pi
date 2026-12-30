@@ -260,7 +260,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 	});
 
 	describe("model switch mid-run", () => {
-		it("retires provider sessions at a model switch but closes them only after the streaming run ends", async () => {
+		it("retires provider sessions once the next turn serves the switched model, never under a streaming response", async () => {
 			const session = await start(tmp(), SessionManager.inMemory());
 			const retired = seedState(session, OPENAI_KEY);
 			const opened = { close: vi.fn() } satisfies ProviderSessionState;
@@ -277,18 +277,21 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				stream.push({ type: "done", reason: "stop", message: reply(model) });
 				return stream;
 			};
+			// A side request (`/btw`) on the new model opens its own session before that model's first turn.
+			session.agent.addBeforeModelCallHook(() => {
+				if (session.model?.id === alternateOpenaiModel.id) session.providerSessionState.set(OPENAI_KEY, opened);
+			});
 
 			const run = session.agent.prompt("First request");
 			try {
 				await started.promise;
 				await session.setModel(alternateOpenaiModel);
-				// A side request (`/btw`) on the new model opens its own session before the first response ends.
-				session.providerSessionState.set(OPENAI_KEY, opened);
 				session.agent.followUp({ role: "user", content: "Follow-up request", timestamp: Date.now() });
 				expect(retired).not.toHaveBeenCalled();
 			} finally {
 				firstStream.push({ type: "done", reason: "stop", message: reply(openaiModel) });
 				await run;
+				await session.waitForIdle();
 			}
 
 			expect(dispatches.map(dispatch => dispatch.model)).toEqual([openaiModel.id, alternateOpenaiModel.id]);
@@ -316,14 +319,24 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			try {
 				await gate.started;
 				await session.setModel(codexModel);
-				const codexClose = seedState(session, CODEX_KEY);
-				session.setVibeModeState(undefined);
-				expect(codexClose).toHaveBeenCalledTimes(1);
-				// The first response still streams over the session the switch retired.
 				expect(retired).not.toHaveBeenCalled();
 			} finally {
 				gate.finish();
 				await run;
+			}
+
+			const codexGate = gateFirstStream(session);
+			const codexRun = session.agent.prompt("Second request");
+			try {
+				await codexGate.started;
+				const codexClose = seedState(session, CODEX_KEY);
+				session.setVibeModeState(undefined);
+				expect(codexClose).toHaveBeenCalledTimes(1);
+				// The session the switch retired waits for the run that follows the switch to end.
+				expect(retired).not.toHaveBeenCalled();
+			} finally {
+				codexGate.finish();
+				await codexRun;
 			}
 
 			// The rewrite commits the switch: the session served the old history and closes with the run.

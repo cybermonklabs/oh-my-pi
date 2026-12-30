@@ -990,22 +990,34 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: `ok:${GO_FLASH}` });
 	});
 
-	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback", async () => {
+	const CYBER_REFUSAL: MockResponse = {
+		content: [{ type: "thinking", thinking: "Classifier refusal." }],
+		errorMessage: "Refusal (cyber): Declined.",
+		stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
+		stopReason: "error",
+	};
+
+	it.each([
+		{
+			name: "an earlier cross-provider fallback whose cooldown ends first",
+			earlier: { throw: "503 service unavailable: overloaded_error retry-after-ms=1000" },
+			next: GPT55,
+		},
+		{
+			name: "the requested model when the earlier cross-provider fallback refused the turn",
+			earlier: CYBER_REFUSAL,
+			next: SONNET,
+		},
+	])("goes on from a long OpenCode Go usage limit with $name", async ({ earlier, next }) => {
 		authStorage.keys.setRuntime("opencode-go", "opencode-go-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
-		const refusal: MockResponse = {
-			content: [{ type: "thinking", thinking: "Classifier refusal." }],
-			errorMessage: "Refusal (cyber): Declined.",
-			stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
-			stopReason: "error",
-		};
 		const { session, requested, events, waits } = await run({
 			replies: [
 				{ throw: "503 service unavailable: overloaded_error retry-after-ms=60000" },
-				refusal,
-				refusal,
+				CYBER_REFUSAL,
+				earlier,
 				{ throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000" },
-				{ content: ["recovered on cross-provider fallback"] },
+				{ content: ["recovered"] },
 			],
 			settings: {
 				"retry.maxDelayMs": 300_000,
@@ -1015,15 +1027,14 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 
-		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, GPT55]);
-		expect(events("retry_fallback_applied")).toContainEqual(
-			applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
-		);
+		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, next]);
+		if (next === GPT55) {
+			expect(events("retry_fallback_applied")).toContainEqual(
+				applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
+			);
+		}
 		expect(Math.max(0, ...waits())).toBeLessThan(300_000);
-		expect(lastAssistant(session).content).toContainEqual({
-			type: "text",
-			text: "recovered on cross-provider fallback",
-		});
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered" });
 	});
 
 	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {

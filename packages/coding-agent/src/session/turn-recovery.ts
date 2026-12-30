@@ -379,10 +379,10 @@ export interface TurnRecoveryHost {
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
 	textOutput(): TextOutputSink;
-	/** The requested model's thinking level (the resolved level when `auto`). */
+	/** The effort the serving route runs at. */
 	thinkingLevel(): ThinkingLevel | undefined;
-	/** The effort the serving route runs at: the agent's, `off` when its reasoning is off. */
-	servingThinkingLevel(): ThinkingLevel | undefined;
+	/** The requested model's thinking level (the resolved level when `auto`). */
+	requestedThinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(model: Model): Effort | undefined;
@@ -590,8 +590,8 @@ export class TurnRecovery {
 	#retryContinuation = 0;
 	#closingRetry: { settled: Promise<void>; releaseExtensionWait: () => void } | undefined;
 	/**
-	 * Fallbacks the router passed over for context fit in the current retry saga because another candidate that can
-	 * serve fit ({@link routeRequest}), since the saga's latest walk ({@link #routeAfterFailure}) chose again.
+	 * Fallbacks the current retry saga passed over because their window cannot hold the context
+	 * ({@link routeRequest}), since its latest failure.
 	 */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
@@ -602,12 +602,17 @@ export class TurnRecovery {
 	 */
 	readonly #refusalWalkTried = new Set<string>();
 	/**
-	 * Routes the saga's walk left or held back ({@link #routeAfterFailure}): each fallback it walked away from, the
-	 * requested model until the next walk (which may go back to it once its cooldown ends), and each route it held for
-	 * a signer retry or a refusal credit. Every run of the saga passes over them, so chains that name each other
-	 * (`A -> B -> A`) end even when a cooldown expires between hops. Cleared in `resolveRetry()`.
+	 * Routes the saga's walk left or held back ({@link #routeAfterFailure}): each route it walked away from, the
+	 * requested model included, and each route it held for a signer retry or a refusal credit. Every run of the saga
+	 * passes over them, so chains that name each other (`A -> B -> A`) end even when a cooldown expires between hops.
+	 * Cleared in `resolveRetry()`, and by a long usage limit ({@link #walkStartedOver}).
 	 */
 	readonly #heldRoutes = new Set<string>();
+	/**
+	 * Whether a long usage limit started the saga's walk over: as the last resort, it may then go back to the models
+	 * the saga left and to the requested model. Their cooldowns keep that walk finite. Cleared in `resolveRetry()`.
+	 */
+	#walkStartedOver = false;
 	/**
 	 * The provider whose quota a long usage limit spent, until the session returns to its requested model: its other
 	 * priced models are passed over, and the chain wraps around to the entries before the model.
@@ -787,7 +792,7 @@ export class TurnRecovery {
 		if (!model) return undefined;
 		// Polled per streaming event and per render, so the pre-first-turn window
 		// must not format a selector on every call.
-		const level = this.#host.servingThinkingLevel();
+		const level = this.#host.thinkingLevel();
 		const routed = this.#fallbackRouted || this.#currentRunFallback() !== undefined;
 		const cached = this.#bootstrapCache;
 		if (cached && cached.model === model && cached.level === level && cached.routed === routed) {
@@ -831,10 +836,11 @@ export class TurnRecovery {
 	 */
 	#withPick(base: ServingModel): ServingModel {
 		const picked = this.#picked;
+		if (!picked || picked.sessionId !== this.#host.sessionManager.getSessionId()) return base;
 		const model = this.#host.requestedModel();
-		if (!picked || !model || picked.sessionId !== this.#host.sessionManager.getSessionId()) return base;
+		if (!model) return base;
 		// Polled per streaming event and per render: format only when an input changed.
-		const level = this.#host.thinkingLevel();
+		const level = this.#host.requestedThinkingLevel();
 		const cached = this.#pickedCache;
 		if (cached && cached.base === base && cached.model === model && cached.level === level) return cached.value;
 		const identity = formatModelStringWithRouting(model);
@@ -970,7 +976,7 @@ export class TurnRecovery {
 		// A run that kept its fallback past a change of the requested model served this turn on that fallback.
 		const runFallback = this.#currentRunFallback();
 		if (model) {
-			const level = this.#host.servingThinkingLevel();
+			const level = this.#host.thinkingLevel();
 			this.#lastServed = {
 				attribution: {
 					selector: formatRetryFallbackSelector(model, level),
@@ -996,8 +1002,7 @@ export class TurnRecovery {
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
 				model:
-					this.#lastServed?.attribution.selector ??
-					formatRetryFallbackSelector(model, this.#host.servingThinkingLevel()),
+					this.#lastServed?.attribution.selector ?? formatRetryFallbackSelector(model, this.#host.thinkingLevel()),
 				role: routedFallback.role,
 			});
 		}
@@ -1351,6 +1356,7 @@ export class TurnRecovery {
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
 		this.#heldRoutes.clear();
+		this.#walkStartedOver = false;
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -2748,7 +2754,7 @@ export class TurnRecovery {
 	routeCandidates(requested: Model): RouteCandidate[] {
 		const { settings, modelRegistry: registry } = this.#host;
 		const requestedRoute = formatModelStringWithRouting(requested);
-		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
+		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.requestedThinkingLevel());
 		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
 		const primary = this.#fallbackRouted ? this.retryFallbackPrimary() : undefined;
 		if (primary && formatModelStringWithRouting(primary) === requestedRoute) first.returning = true;
@@ -2771,7 +2777,13 @@ export class TurnRecovery {
 				add({ model: standard, spelling: formatModelStringWithRouting(standard), role: FIREWORKS_FAST_ROLE });
 			}
 		}
-		if (!cfgRetryModelFallback.get(settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		if (
+			!cfgRetryModelFallback.get(settings) ||
+			this.#host.modelFallbackDisabled?.() ||
+			Object.keys(this.#getRetryFallbackChains()).length === 0
+		) {
+			return candidates;
+		}
 		const usable = (model: Model | undefined): model is Model =>
 			model !== undefined && !disabled.has(model.provider) && registry.hasConfiguredAuth(model);
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
@@ -2807,6 +2819,12 @@ export class TurnRecovery {
 		}
 	}
 
+	/** Whether a fallback serves and the session stays on it ({@link #staysOnFallback}). */
+	get staysOnFallback(): boolean {
+		const requested = this.#host.requestedModel();
+		return requested !== undefined && this.#staysOnFallback(requested);
+	}
+
 	/**
 	 * The one decision whether a session on a fallback goes back to `requested`: not under the revert policy
 	 * `never`, nor to a model it left for its usage once nothing reads that usage. {@link routeRequest} then passes
@@ -2830,10 +2848,10 @@ export class TurnRecovery {
 	 */
 	routeRequest(requested: Model, failed?: AssistantMessage): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const candidates = this.routeCandidates(requested);
+		const serving = this.#host.model();
+		const servingRoute = serving && formatModelStringWithRouting(serving);
 		const left = new Set<RouteCandidate>();
 		if (this.#staysOnFallback(requested)) {
-			const serving = this.#host.model();
-			const servingRoute = serving && formatModelStringWithRouting(serving);
 			const at = candidates.findIndex(candidate => formatModelStringWithRouting(candidate.model) === servingRoute);
 			for (const candidate of candidates.slice(0, Math.max(0, at))) left.add(candidate);
 		}
@@ -2842,8 +2860,10 @@ export class TurnRecovery {
 			const route = formatModelStringWithRouting(model);
 			return (
 				left.has(candidate) ||
-				this.#refusalWalkTried.has(this.#refusalWalkKey(route)) ||
+				(this.#refusalWalkTried.size > 0 && this.#refusalWalkTried.has(this.#refusalWalkKey(route))) ||
 				this.#heldRoutes.has(route) ||
+				// The retries of a turn are that turn, and a return belongs to the next one.
+				(candidate.returning === true && this.isRetrying && !this.#walkStartedOver) ||
 				// A provider quota bills only priced models; OpenCode Go's free models keep
 				// answering once its usage limit is reached (issue #23359).
 				(this.#spentQuotaProvider === model.provider &&
@@ -2851,39 +2871,26 @@ export class TurnRecovery {
 					getModelPricingStatus(model) === "fixed")
 			);
 		};
-		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
-		// holds it (issue #8065); when none does, each stays a candidate and the run compacts to fit its route.
-		const router = this.#host.modelRouter();
+		// A fallback whose window cannot hold the context is never moved to (issue #8065). The requested model and the
+		// route that serves are asked whatever their occupancy: a context over their window compacts for them.
 		const fitting = new Map<RouteCandidate, boolean>();
-		const fits = (candidate: RouteCandidate): boolean => {
-			let fit = fitting.get(candidate);
-			if (fit === undefined) {
-				fit = this.#host.contextFitsModel(candidate.model, failed);
-				fitting.set(candidate, fit);
-			}
-			return fit;
-		};
-		let anotherFits: boolean | undefined;
 		const unfit = (candidate: RouteCandidate): boolean => {
-			if (fits(candidate)) return false;
-			anotherFits ??= candidates.some(
-				other =>
-					!turnExcludes(other) &&
-					(failed === undefined || other.model.provider !== failed.provider || other.model.id !== failed.model) &&
-					router.cooldownOf(other) === undefined &&
-					fits(other),
-			);
-			if (anotherFits && this.#retryAttempt > 0) {
+			if (candidate.requested || formatModelStringWithRouting(candidate.model) === servingRoute) return false;
+			let fits = fitting.get(candidate);
+			if (fits === undefined) {
+				fits = this.#host.contextFitsModel(candidate.model, failed);
+				fitting.set(candidate, fits);
+			}
+			if (!fits && this.#retryAttempt > 0) {
 				const skipped = `${candidate.model.provider}/${candidate.model.id}`;
 				if (!this.#contextFitRejections.includes(skipped)) this.#contextFitRejections.push(skipped);
 			}
-			return anotherFits;
+			return !fits;
 		};
 		return {
 			candidates,
 			ceiling: model => (model ? this.#host.thinkingLevelCeiling(model) : undefined),
-			// The requested model is asked first whatever its occupancy: a context over its window compacts for it.
-			excludes: candidate => turnExcludes(candidate) || (candidate.requested !== true && unfit(candidate)),
+			excludes: candidate => turnExcludes(candidate) || unfit(candidate),
 			admits: cfgRetryUsageAwareFallback.get(this.#host.settings)
 				? (candidate, signal) => this.#admitsUsage(candidate, signal)
 				: undefined,
@@ -3238,7 +3245,7 @@ export class TurnRecovery {
 		const left =
 			this.#fallbackRouted || routedModelsAreEqual(from, requested)
 				? fromSelector
-				: formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
+				: formatRetryFallbackSelector(requested, this.#host.requestedThinkingLevel());
 		const cause = failure ?? (passedOver ? passedOverCause(passedOver) : undefined);
 		const role = candidate.role ?? "fallback";
 		const recorded = this.#routedFallback?.recorded === true || cause !== undefined;
@@ -3354,9 +3361,9 @@ export class TurnRecovery {
 	 *   policy ends the turn;
 	 * - `cancelled`: an abort stopped the key reads.
 	 *
-	 * The route the walk leaves is held back (`#heldRoutes`): a fallback for the rest of the saga, so a turn whose
-	 * fallbacks keep failing ends; the requested model only until the next walk, which goes back to it once its
-	 * cooldown ends. While the signer of the latest reply's thinking is retried, or a live refusal credit can be
+	 * The route the walk leaves, the requested model included, is held back for the rest of the saga (`#heldRoutes`),
+	 * so a turn whose routes keep failing ends; after a long usage limit alone the walk starts over, on what is left
+	 * once it cools down. While the signer of the latest reply's thinking is retried, or a live refusal credit can be
 	 * redeemed, a same-provider Anthropic model that cannot read that thinking is held back too, and a switch to a
 	 * credit target queues the credit's redemption.
 	 */
@@ -3376,7 +3383,6 @@ export class TurnRecovery {
 		const router = this.#host.modelRouter();
 		const failedRoute = formatModelStringWithRouting(serving);
 		const requested = this.#host.requestedModel() ?? serving;
-		this.#heldRoutes.delete(formatModelStringWithRouting(requested));
 		const request = this.routeRequest(requested, options.preserveFailedTurn ? undefined : failed);
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
@@ -4102,7 +4108,7 @@ export class TurnRecovery {
 			// to spend an attempt. The walk is bounded here instead — a refusal visits any
 			// one model at most once per turn, so A -> B -> A terminates whatever the
 			// chains say. Outside refusals `#heldRoutes` bounds the same walk, so an
-			// expired cooldown cannot route back to a fallback the saga left
+			// expired cooldown cannot route back to a model the saga left
 			// once its switch has reset the retry budget.
 			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
@@ -4138,7 +4144,11 @@ export class TurnRecovery {
 					!this.#isFirstAttemptMidStreamTransportDrop(message, id, retryBudgetExhausted)) ||
 					options?.fireworksFastFallback === true);
 			if (walks) {
-				if (longUsageLimitFallback) this.#spentQuotaProvider = currentModel.provider;
+				if (longUsageLimitFallback) {
+					this.#spentQuotaProvider = currentModel.provider;
+					this.#heldRoutes.clear();
+					this.#walkStartedOver = true;
+				}
 				// A usage-limit wait already knows when this provider can serve
 				// the session again (report reset, merged credential block,
 				// sibling unblock); cooling down for less sends the return back

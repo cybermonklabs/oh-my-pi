@@ -38,12 +38,13 @@ This is not context-overflow or payload-rejection handling and does not establis
 
 ## The model that serves a run
 
-A session holds two models. The **requested model** is the one a person, a setting, an extension, prewalk, a context promotion or a resume chose, with its thinking level. The **serving model** (`session.model`) is the one a run's requests go to: the requested model, or a fallback of it. Only the router (`ModelRouter`) puts a fallback there, so a fallback is never saved as the session's choice.
+A session holds two models. The **requested model** is the one a person, a setting, an extension, prewalk, a context promotion or a resume chose, with its thinking level; a host that writes the agent's model itself (`session.agent.setModel`) asks for that one. The **serving model** (`session.model`) is the one a run's requests go to: the requested model, or a fallback of it. Only the router (`ModelRouter`) puts a fallback there, so a fallback is never saved as the session's choice.
 
 The agent asks the session once per run, before the run sends or records anything, which model serves it (`Agent.setRouteHook`), and every request of the run goes there. The router takes the requested model, then the entries of its `retry.fallbackChains` chain and of those models' own chains, and answers with the first that:
 
-- the turn has not left already (a failed fallback, a model that refused the content, a provider whose quota a long usage limit spent),
-- has a thinking level within the session's ceiling, and a context window that holds the conversation when another candidate's does,
+- the turn has not left already (a model whose retries failed, the requested one included; a model that refused the content; a provider whose quota a long usage limit spent),
+- has a thinking level within the session's ceiling,
+- holds the conversation in its context window, for a fallback that does not serve the session yet,
 - is not cooling,
 - passes `retry.usageAwareFallback`, and
 - has a credential.
@@ -53,6 +54,8 @@ When every candidate cools, the run waits for the soonest cooldown if it ends wi
 ### Return to the requested model
 
 A session on a fallback goes back as soon as the requested model can serve again: at the next prompt, or inside a run at the next turn. The run that served the fallback ends at that turn boundary, with its tool results recorded and no new request, and the session goes on in a new run on the requested model. Hosts see one prompt: the first run ends with `agent_pause` (on the RPC and JSON wires `agent_end` with `isTerminal: false` and `yielded: false`; for extensions `agent_end` with `willContinue: true`), and `prompt_result` comes once, at the end. A reply that is still open (after `pause_turn`, or cut at the output limit) is finished on the model that began it. A model picked during a run takes effect the same way, at the next turn.
+
+The retries of a failed turn are that same turn, so none of them goes back, even when the requested model's cooldown ends between two of them: a chain whose models all fail ends the turn instead of starting over. After a long usage limit alone, when the chain has no model left, the turn goes on with the first of the models it left that stops cooling, within `retry.maxDelayMs`.
 
 `retry.fallbackRevertPolicy: never` keeps the session on the fallback that serves.
 
@@ -115,7 +118,7 @@ Flow (`#handleRetryableError`):
 4. Classify the error, parse retry timing, and compute capped jittered backoff: `min(retry.baseDelayMs * 2^(attempt-1), 8000ms) * (75–100% jitter)`. Stale OpenAI Responses replay errors reset the provider session and use delay `0`.
 5. For usage limits, apply a successful credential switch or banked Claude/Codex reset immediately when the corresponding reset policy permits it; otherwise wait for the earlier of the provider hint and the next temporarily blocked sibling credential.
 6. A `reasoning_extraction` refusal gets a same-model retry if the request carried demoted reasoning (omit it) or stopped mid-stream with replay-safe output (resample). If the same model refuses that retry, the configured fallback chain gets the next attempt. If no fallback takes over, only a refusal that streamed reasoning alone qualifies for one further request at a lower supported effort, within `retry.maxRetries`. No user instructions or tool results are rewritten or sent to an auxiliary model. The effort change is for one inference, not the rest of the session; an unchanged minimum effort or a further refusal ends recovery.
-7. When allowed, consult configured model fallback chains. `retry.fallbackOn` decides whether this error class may (`any`, `usage-limit`, `except-usage-limit`). A walk leaves the failed model for the next run's choice, with delay `0`; when the other candidates cool too and no same-model retry is left, that run waits for the soonest of them. Classifier refusals and account-policy denials otherwise only continue when a credential or model switch succeeds. Thinking-loop redirects stay on the same model; a temporarily blocked sibling credential within the wait cap is preferred over model fallback.
+7. When allowed, consult configured model fallback chains. `retry.fallbackOn` decides whether this error class may (`any`, `usage-limit`, `except-usage-limit`). A walk leaves the failed model for the rest of the turn's retries, with delay `0`, and the next run's choice serves the turn; when the other candidates cool too and no same-model retry is left, that run waits for the soonest of them. Classifier refusals and account-policy denials otherwise only continue when a credential or model switch succeeds. Thinking-loop redirects stay on the same model; a temporarily blocked sibling credential within the wait cap is preferred over model fallback.
 8. If the current model's retry budget is exhausted, stop unless a model switch or confirmed credential reset permits continuation. A fallback model receives a fresh retry budget; credential recovery keeps the cumulative count. Known thinking-only stream-close routes have a one-retry cap rather than the full configured budget.
 9. If the final delay exceeds `retry.maxDelayMs` and no credential/model switch happened, emit final failure without sleeping, except an authoritative usage-reset wait explicitly allowed by `retry.waitForUsageReset`.
 10. Record the recoverable error, emit `auto_retry_start`, and remove the failed assistant from active context unless preserving a resolved interrupted tool turn or proven-unexecuted tool-call/result pairs.

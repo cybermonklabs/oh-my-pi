@@ -236,6 +236,25 @@ describe("a return to the requested model inside a run", () => {
 		expect(lastAssistant(session).content).toMatchObject([{ type: "text", text: "done" }]);
 	});
 
+	it("waits for the next turn when a turn on the fallback fails, however long ago the cooldown ended", async () => {
+		const advance = frozenClock();
+		const { session, requested } = h.fallback({
+			chains: [MINI, FLASH],
+			settings: NO_RETRY,
+			respond: (model, { attempt }) => {
+				if (sel(model) === SONNET && attempt === 0) return LONG_LIMIT;
+				if (sel(model) !== MINI || attempt === 0) return { content: ["ok"] };
+				advance(HOUR);
+				return { throw: "502 Bad Gateway" };
+			},
+		});
+		await turn(session, "Fall back");
+		await turn(session, "Fail on the fallback");
+		expect(requested).toEqual([SONNET, MINI, MINI, FLASH]);
+		await turn(session, "Return");
+		expect(requested.slice(4)).toEqual([SONNET]);
+	});
+
 	it("does not happen past the session's cost cap", async () => {
 		const advance = frozenClock();
 		const box: { session?: AgentSession } = {};
@@ -408,6 +427,42 @@ describe("the requested model and the route that serves", () => {
 		expect(sessionManager.getEntries().filter(entry => entry.type === "model_change")).toMatchObject([
 			{ model: MINI, fallback: { trigger: "effort-cap", reason: expect.stringContaining("effort cap low") } },
 		]);
+	});
+
+	it("a session started on a fallback returns to the model asked for within its effort cap", async () => {
+		const { session, agent, requested } = h.fallback({
+			model: HAIKU,
+			roles: { default: `${SONNET}:high` },
+			chains: [HAIKU],
+			session: {
+				thinkingLevel: Effort.Low,
+				thinkingLevelCeiling: Effort.Low,
+				initialRetryFallback: {
+					role: "default",
+					originalSelector: `${SONNET}:high`,
+					originalThinkingLevel: Effort.High,
+				},
+			},
+		});
+		await turn(session);
+		expect(requested).toEqual([SONNET]);
+		expect([session.thinkingLevel, agent.state.thinkingLevel]).toEqual([Effort.Low, Effort.Low]);
+	});
+
+	it("a model a host writes to the agent itself is the one the session asks for", async () => {
+		const advance = frozenClock();
+		const { session, agent, requested } = h.fallback({
+			chains: [MINI],
+			settings: NO_RETRY,
+			respond: { [SONNET]: [LONG_LIMIT] },
+		});
+		await turn(session, "Fall back");
+		agent.setModel(bundled(GPT4O));
+		expect(selected(session)).toBe(GPT4O);
+		advance(HOUR);
+		await turn(session, "Go on");
+		expect(requested).toEqual([SONNET, MINI, GPT4O]);
+		expect(session.servingModel).toMatchObject({ selector: GPT4O, isFallback: false });
 	});
 });
 

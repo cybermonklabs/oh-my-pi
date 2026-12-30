@@ -41,7 +41,7 @@ function harness(
 	// Real ModelControls: the selector list under test is the production one.
 	const controls = new ModelControls(
 		{
-			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+			applyThinkingLevel: () => {},
 			model: () => model,
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },

@@ -13,6 +13,8 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 describe("advisor auto thinking level", () => {
 	let modelRegistry: ModelRegistry;
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	/** Not the primary's model: a cooldown holds for every session, the advisor's own primary included. */
+	const failingModel = getBundledModel("anthropic", "claude-haiku-4-5")!;
 
 	beforeAll(() => {
 		const authStorage = createInMemoryAuthStorage();
@@ -26,6 +28,7 @@ describe("advisor auto thinking level", () => {
 		vi.restoreAllMocks();
 		await session?.dispose();
 		session = undefined;
+		modelRegistry.clearSuppressedSelectors();
 	});
 
 	function newSession(
@@ -108,7 +111,7 @@ describe("advisor auto thinking level", () => {
 			},
 			(m, context, options) => {
 				wire.push(`${m.id}:${options?.reasoning}`);
-				if (m.id === model.id && !failed) {
+				if (m.id === failingModel.id && !failed) {
 					failed = true;
 					mock.push({
 						throw: "Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 60s.",
@@ -119,6 +122,7 @@ describe("advisor auto thinking level", () => {
 				return mock.stream(m, context, options);
 			},
 		);
+		s.settings.setModelRole("advisor", `${failingModel.provider}/${failingModel.id}:${AUTO_THINKING}`);
 		vi.spyOn(modelRegistry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const fellBack = Promise.withResolvers<void>();
 		s.subscribe(event => {
@@ -132,13 +136,13 @@ describe("advisor auto thinking level", () => {
 		const advisor = enable(s, Effort.Low);
 		await s.agent.prompt("quota failover");
 		await fellBack;
-		expect(wire).toEqual([`${model.id}:low`, "gemini-2.5-flash:minimal"]);
+		expect(wire).toEqual([`${failingModel.id}:low`, "gemini-2.5-flash:minimal"]);
 		s.setThinkingLevel(Effort.High);
 		await review(s);
 		expect(wire.at(-1)).toBe("gemini-2.5-flash:minimal");
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
 		await review(s, "cooldown expired");
-		expect(wire.at(-1)).toBe(`${model.id}:high`);
+		expect(wire.at(-1)).toBe(`${failingModel.id}:high`);
 		expect(s.getAdvisorAgent()).toBe(advisor);
 	});
 
@@ -167,11 +171,11 @@ describe("advisor auto thinking level", () => {
 				],
 			});
 			const { s, wire, fellBack } = retryingAdvisor(`${provider}/fallback:auto`, revertPolicy);
-			s.settings.setModelRole("advisor", `${model.provider}/${model.id}:low`);
+			s.settings.setModelRole("advisor", `${failingModel.provider}/${failingModel.id}:low`);
 			const advisor = enable(s, Effort.High);
 			await s.agent.prompt("fall back from fixed effort to auto");
 			await fellBack;
-			expect(wire).toEqual([`${model.id}:low`, "fallback:high"]);
+			expect(wire).toEqual([`${failingModel.id}:low`, "fallback:high"]);
 
 			s.setThinkingLevel(Effort.Medium);
 			await review(s);
@@ -181,7 +185,7 @@ describe("advisor auto thinking level", () => {
 			if (revertPolicy === "cooldown-expiry") {
 				vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
 				await review(s, "cooldown expired");
-				expect(wire.at(-1)).toBe(`${model.id}:low`);
+				expect(wire.at(-1)).toBe(`${failingModel.id}:low`);
 			}
 		});
 	}
