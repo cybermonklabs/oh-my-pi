@@ -23,25 +23,6 @@ const DEFAULT_RETENTION_MS = 5 * 60 * 1000;
  * nobody polled) keep the full {@link DEFAULT_RETENTION_MS} window.
  */
 const CONSUMED_RESULT_EVICTION_MS = 30_000;
-/**
- * Extra delay after an `async-result` delivery settles (its `ASIDE_MESSAGE_COMMIT`
- * hook fires, resolving `enqueueWithReceipt()`) before retained artifacts are
- * removed. The commit hook fires when the follow-up is inserted into the
- * transcript, not after the model's next provider call has actually read it —
- * this window gives that round trip time to complete before the backing
- * `<id>.md`/`.json` files disappear out from under an advertised `agent://` URL.
- */
-const RETAINED_ARTIFACTS_CLEANUP_GRACE_MS = 60_000;
-/**
- * Upper bound on how long retained-artifacts cleanup waits for a hung
- * delivery sink before giving up and running cleanup anyway. Without this,
- * a sink that never settles (e.g. a yield-queue receipt whose owning
- * session is gone) would leak the temp directory for the process lifetime
- * (PR #10625 review). Matches {@link DEFAULT_RETENTION_MS}: by the time a
- * job would have been evicted anyway, there is no realistic path left for
- * the model to still read the advertised `agent://` pointer.
- */
-const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
 const DEFAULT_MAX_RUNNING_JOBS = 15;
 /**
  * Abort reason of a shutdown: the owning session shutting down the entire manager, or a
@@ -180,15 +161,6 @@ export interface AsyncJob {
 	 * the foreground hands it to {@link AsyncJobManager.releaseForegroundJob}.
 	 */
 	foreground?: boolean;
-	/**
-	 * Disposal closure for a detached spawn's temporary artifacts directory
-	 * that `runStructuredSubagent()` retained past completion (so a
-	 * delayed `agent://<id>` handle in an `async-result` delivery still
-	 * resolves). The manager invokes and clears this exactly once — on
-	 * eviction or manager disposal — so the retained directory does not
-	 * outlive the job row it was kept alive for.
-	 */
-	retainedArtifactsCleanup?: () => Promise<void>;
 }
 
 /**
@@ -225,21 +197,6 @@ export interface AsyncJobManagerOptions {
 	 */
 	maxRunningJobs?: number | (() => number);
 	retentionMs?: number;
-	/**
-	 * Delay after a job's `async-result` delivery settles before its retained
-	 * artifacts are removed (see {@link RETAINED_ARTIFACTS_CLEANUP_GRACE_MS}).
-	 * Defaults to that constant; tests override to `0` to assert cleanup
-	 * without a real-time wait.
-	 */
-	retainedArtifactsCleanupGraceMs?: number;
-	/**
-	 * Upper bound on how long retained-artifacts cleanup waits for a job's
-	 * delivery to settle before giving up and running cleanup anyway (see
-	 * {@link RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS}). Defaults to that
-	 * constant; tests override to a small value to assert the bound without
-	 * a real-time wait.
-	 */
-	retainedArtifactsCleanupMaxWaitMs?: number;
 	/**
 	 * Delay before a settled job row is evicted once its result has been
 	 * consumed (delivered to a sink or recovered by a foreground snapshot).
@@ -457,8 +414,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
 	readonly #retentionMs: number;
-	readonly #retainedArtifactsCleanupGraceMs: number;
-	readonly #retainedArtifactsCleanupMaxWaitMs: number;
 	readonly #consumedResultEvictionMs: number;
 	#deliveryLoop: Promise<void> | undefined;
 	#deliveryQueueChanged = Promise.withResolvers<void>();
@@ -504,14 +459,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#onJobComplete = options.onJobComplete;
 		this.#maxRunningJobsOption = options.maxRunningJobs;
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
-		this.#retainedArtifactsCleanupGraceMs = Math.max(
-			0,
-			Math.floor(options.retainedArtifactsCleanupGraceMs ?? RETAINED_ARTIFACTS_CLEANUP_GRACE_MS),
-		);
-		this.#retainedArtifactsCleanupMaxWaitMs = Math.max(
-			0,
-			Math.floor(options.retainedArtifactsCleanupMaxWaitMs ?? RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS),
-		);
 		this.#consumedResultEvictionMs = Math.max(
 			0,
 			Math.floor(options.consumedResultEvictionMs ?? CONSUMED_RESULT_EVICTION_MS),
@@ -1112,13 +1059,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const drained = await this.drainDeliveries({ timeoutMs: Math.max(deadline - Date.now(), 0) });
 		this.#clearEvictionTimers();
 		const agentIds = new Set<string>();
-		// Bypass the grace-period sleep: dispose has already drained/cancelled
-		// deliveries above, so there is nothing left for the model to read via
-		// `agent://<id>` — sleeping the retention window here would only leak
-		// temp dirs for up to `retainedArtifactsCleanupGraceMs` (or past
-		// process exit, since dispose does not await these cleanups).
 		for (const job of this.#jobs.values()) {
-			this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
 			if (job.agentId !== undefined) agentIds.add(job.agentId);
 		}
 		this.#jobs.clear();
@@ -1217,99 +1158,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return candidate;
 	}
 
-	/**
-	 * Fire a retained temporary artifacts cleanup exactly once, deferred
-	 * until this job's `async-result` delivery has settled (delivered,
-	 * dead-lettered, or given up retrying) plus a grace period. Job-row
-	 * eviction happens on its own timer independent of delivery — a still-
-	 * streaming owner session can leave a delivery in flight (its sink
-	 * awaits `yieldQueue.enqueueWithReceipt()`) well past the retention
-	 * window, and deleting the retained directory before that receipt
-	 * settles would advertise an `agent://` URL whose backing files are
-	 * already gone.
-	 * The receipt itself resolves at `ASIDE_MESSAGE_COMMIT` — when the
-	 * follow-up is inserted into the transcript, but *before* the next
-	 * provider call that actually shows it to the model (agent-loop fires
-	 * the commit hook, then starts the call). Running cleanup immediately
-	 * on settlement would delete the artifacts before the model's very next
-	 * turn has any chance to read the pointer via a tool call, so a grace
-	 * period covers that round trip.
-	 * Errors are logged, not thrown — a failed disposal must not block job
-	 * eviction or manager teardown.
-	 */
-	#runRetainedArtifactsCleanup(job: AsyncJob, options?: { bypassGrace?: boolean }): void {
-		const cleanup = job.retainedArtifactsCleanup;
-		if (!cleanup) return;
-		job.retainedArtifactsCleanup = undefined;
-		const jobId = job.id;
-		const bypassGrace = options?.bypassGrace === true;
-		void this.#waitForJobDeliverySettledBounded(jobId)
-			.then(() =>
-				!bypassGrace && this.#retainedArtifactsCleanupGraceMs > 0
-					? Bun.sleep(this.#retainedArtifactsCleanupGraceMs)
-					: undefined,
-			)
-			.then(cleanup)
-			.catch(error => {
-				logger.warn("Async job retained artifacts cleanup failed", {
-					jobId,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			});
-	}
-
-	/**
-	 * Bounded variant of {@link #waitForJobDeliverySettled}: gives up and
-	 * resolves after {@link #retainedArtifactsCleanupMaxWaitMs} even if the
-	 * delivery sink never settles (e.g. a yield-queue receipt whose owning
-	 * session is gone) so a hung sink cannot leak the retained temp
-	 * directory for the process lifetime (PR #10625 review). The unbounded
-	 * wait keeps running in the background after the bound trips; it is
-	 * harmless once orphaned since cleanup no longer depends on it.
-	 */
-	async #waitForJobDeliverySettledBounded(jobId: string): Promise<void> {
-		const timedOut = Promise.withResolvers<true>();
-		const timer = setTimeout(() => timedOut.resolve(true), this.#retainedArtifactsCleanupMaxWaitMs);
-		timer.unref();
-		try {
-			const timedOutFirst = await Promise.race([
-				this.#waitForJobDeliverySettled(jobId).then(() => false as const),
-				timedOut.promise,
-			]);
-			if (timedOutFirst) {
-				logger.warn(
-					"Async job delivery did not settle before the retained artifacts cleanup bound; running cleanup anyway",
-					{
-						jobId,
-						maxWaitMs: this.#retainedArtifactsCleanupMaxWaitMs,
-					},
-				);
-			}
-		} finally {
-			clearTimeout(timer);
-		}
-	}
-
-	/**
-	 * Resolve once no delivery for `jobId` is queued or in flight. Loops
-	 * because a failed in-flight attempt may requeue itself for retry;
-	 * terminates once the delivery succeeds, is dead-lettered (no live
-	 * sink), or stops retrying (job already evicted from `#jobs`).
-	 */
-	async #waitForJobDeliverySettled(jobId: string): Promise<void> {
-		for (;;) {
-			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId);
-			if (inFlight) {
-				await inFlight.promise?.catch(() => {});
-				continue;
-			}
-			const queued = this.#deliveries.find(delivery => delivery.jobId === jobId);
-			if (!queued) return;
-			this.#ensureDeliveryLoop();
-			await this.#waitForDeliveryQueueChange(Math.max(50, queued.nextAttemptAt - Date.now()));
-		}
-	}
-
 	#evictJob(jobId: string): boolean {
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
@@ -1318,10 +1166,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#watchedJobs.delete(jobId);
 		this.#consumedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
-		if (job) {
-			this.#runRetainedArtifactsCleanup(job);
-			this.#discardListeners.delete(job);
-		}
+		if (job) this.#discardListeners.delete(job);
 		this.widgets?.forget(jobId);
 		const evicted = this.#jobs.delete(jobId);
 		if (job?.agentId !== undefined) this.#forgetAgentWithoutJobs(job.agentId);

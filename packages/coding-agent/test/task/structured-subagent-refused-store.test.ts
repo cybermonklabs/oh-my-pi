@@ -77,7 +77,6 @@ async function launch(sessionFile: string, beforeRun: () => Promise<void>) {
 		invocationKind: "task",
 		assignment: "Inspect the target.",
 		agent: "worker",
-		retainArtifacts: true,
 	});
 	return { settled, dispatched };
 }

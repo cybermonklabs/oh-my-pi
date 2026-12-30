@@ -2906,16 +2906,51 @@ export function setDefaultSessionStorage(storage: SessionStorage): void {
 
 /**
  * The storage holding a session's transcript tree: where its subagents' and
- * advisors' transcripts are written, read, and revived. A session that
- * persists keeps them in its own manager's storage; one without a session file
- * (in-memory) hands its children a temporary directory, which the default
- * session storage holds.
+ * advisors' transcripts are read and revived from, and where those of a
+ * session that persists are written, in its own manager's storage. A session
+ * without a session file (in-memory) hands its children a temporary lease,
+ * whose transcripts are files ({@link temporaryLeaseStorage}); a read of a path
+ * in one goes there ({@link transcriptStorageFor}).
  */
 export function sessionTreeStorage(session: {
 	getSessionFile(): string | null;
 	sessionManager?: { getStorage?(): SessionStorage };
 }): SessionStorage {
 	return (session.getSessionFile() ? session.sessionManager?.getStorage?.() : undefined) ?? defaultSessionStorage();
+}
+
+/** A temporary subagent lease's name: `omp-task-<sf>`, `omp-eval-agent-<sf>`, `omp-vibe-<sf>` (`task/temporary-leases.ts`). */
+const TEMPORARY_LEASE_NAME = new RegExp(
+	`^(?:omp-task|omp-eval-agent|omp-vibe)-${Snowflake.PATTERN.source.slice(1, -1)}$`,
+);
+
+let temporaryLeaseFileStorage: FileSessionStorage | undefined;
+
+/** Whether `name` is a temporary subagent lease's directory name. */
+export function isTemporaryLeaseName(name: string): boolean {
+	return TEMPORARY_LEASE_NAME.test(name);
+}
+
+/** Whether `file` is a temporary subagent lease or sits below one, by the names of its directories. */
+export function isInTemporaryLease(file: string): boolean {
+	return path.resolve(file).split(path.sep).some(isTemporaryLeaseName);
+}
+
+/**
+ * The store of every transcript in a temporary subagent lease: files in the lease folder, under every configured
+ * session store, so whatever cleans the host's temporary directory reclaims them with the folder. The configured
+ * store when it is plain file storage, else one file store this thread shares.
+ */
+export function temporaryLeaseStorage(): SessionStorage {
+	const configured = defaultSessionStorage();
+	if (Object.getPrototypeOf(configured) === FileSessionStorage.prototype) return configured;
+	temporaryLeaseFileStorage ??= new FileSessionStorage();
+	return temporaryLeaseFileStorage;
+}
+
+/** The store to read `file` from: {@link temporaryLeaseStorage} for a path in a temporary lease, else `storage`. */
+export function transcriptStorageFor(file: string, storage: SessionStorage): SessionStorage {
+	return isInTemporaryLease(file) ? temporaryLeaseStorage() : storage;
 }
 
 /**

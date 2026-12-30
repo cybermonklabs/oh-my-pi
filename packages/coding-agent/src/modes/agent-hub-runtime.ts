@@ -9,30 +9,52 @@ import { getRoleInfo } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	MAIN_AGENT_ID,
+	refTranscriptStorage,
+} from "../registry/agent-registry";
 import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
-import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	readSessionLinesFrom,
+	type SessionStorage,
+	transcriptStorageFor,
+} from "../session/session-storage";
 
 /**
  * Transcript reads and parser used by local and host-backed transcript viewers.
  * Reads go through `storage()`, the session storage holding the transcripts:
  * under `session.storage: sql` a transcript is a row with no file behind it.
+ * A transcript in a temporary subagent lease is read in the store its agent's
+ * ref names, the lease's file store ({@link refTranscriptStorage}).
  * Each read is a window of at most 8 MiB, which the viewer reads on from. The
  * parser applies a window's `entry_patch` records to its entries and returns
  * the records too, for the viewer to apply to entries of earlier windows.
  */
-function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
+function transcriptSource(
+	storage: () => SessionStorage,
+	registry: () => AgentRegistryApi = () => AgentRegistry.global(),
+): AgentTranscriptSource {
+	const storageOf = (file: string): SessionStorage => {
+		const ref = registry()
+			.list()
+			.find(candidate => candidate.sessionFile === file);
+		return ref ? refTranscriptStorage(ref, storage()) : transcriptStorageFor(file, storage());
+	};
 	return {
 		stat: file => {
-			const current = storage();
+			const current = storageOf(file);
 			// The viewer polls, and a stat that throws reads as no transcript yet: a key-indexed store that has not
 			// loaded `file` reads it by its key now, so the next poll's stat answers.
 			if (current.isLoaded?.(file) === false) void current.load?.({ paths: [file] }).catch(() => undefined);
 			return current.statSync(file);
 		},
-		readFrom: async (file, offset) => (await readSessionLinesFrom(storage(), file, offset)).text,
+		readFrom: async (file, offset) => (await readSessionLinesFrom(storageOf(file), file, offset)).text,
 		parseEntries: text => {
 			const parsed = parseSessionEntries(text);
 			applyEntryPatches(parsed, WINDOW_ENTRY_PATCH_HOOKS);
@@ -94,7 +116,12 @@ export function createAgentHubRuntime(
 		irc: options.irc ?? IrcBus.global(),
 		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote, storage }),
 		manageActivityLive: !options.activity,
-		transcript: storage ? transcriptSource(() => storage) : agentTranscriptSource,
+		transcript: storage
+			? transcriptSource(
+					() => storage,
+					() => registry,
+				)
+			: agentTranscriptSource,
 		loadPersisted: shouldContinue =>
 			registerPersistedSubagents(registry, options.sessionFile, {
 				shouldContinue,

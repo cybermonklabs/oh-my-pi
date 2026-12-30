@@ -4,7 +4,7 @@
  * The task tool starts every spawn through a `SpawnRun`: during dispatch, or
  * speculatively while the call's `tasks[]` still streams (see
  * `./speculative-launch`). The run executes detached from any owner; the
- * owner that adopts it binds its abort signal and progress/artifact sinks via
+ * owner that adopts it binds its abort signal and progress sink via
  * {@link SpawnRun.attach}, and the latest progress update replays on attach so
  * a run that advanced before adoption is not rendered as pending.
  */
@@ -31,7 +31,6 @@ export interface SpawnRunBody {
 	signal: AbortSignal;
 	timing: SpawnLaunchTiming;
 	onUpdate: AgentToolUpdateCallback<TaskToolDetails>;
-	onArtifactsRetained: (cleanup: () => Promise<void>) => void;
 	/** The run's {@link SpawnRun.tools} tap. */
 	tools: TextTap;
 }
@@ -46,16 +45,12 @@ export interface SpawnIdentity {
 export interface SpawnRunOwner {
 	signal?: AbortSignal;
 	onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
-	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
 }
 
 export class SpawnRun {
 	readonly #controller = new AbortController();
 	#onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined;
 	#lastUpdate: AgentToolResult<TaskToolDetails> | undefined;
-	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
-	#retainedCleanup: (() => Promise<void>) | undefined;
-	#discarded = false;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
@@ -83,11 +78,6 @@ export class SpawnRun {
 						this.#lastUpdate = update;
 						return this.#onUpdate?.(update);
 					},
-					onArtifactsRetained: cleanup => {
-						if (this.#onArtifactsRetained) this.#onArtifactsRetained(cleanup);
-						else if (this.#discarded) void cleanup();
-						else this.#retainedCleanup = cleanup;
-					},
 					tools: this.tools,
 				});
 			} finally {
@@ -101,7 +91,7 @@ export class SpawnRun {
 		void this.result.then(closeTools, closeTools);
 	}
 
-	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
+	/** Bind the adopting owner: its abort cancels the run, and buffered progress flushes to it. */
 	attach(owner: SpawnRunOwner): void {
 		const signal = owner.signal;
 		if (signal?.aborted) this.#controller.abort(signal.reason);
@@ -115,26 +105,15 @@ export class SpawnRun {
 		}
 		this.#onUpdate = owner.onUpdate;
 		if (this.#lastUpdate) void owner.onUpdate?.(this.#lastUpdate);
-		this.#onArtifactsRetained = owner.onArtifactsRetained;
-		const retained = this.#retainedCleanup;
-		this.#retainedCleanup = undefined;
-		if (retained) {
-			if (owner.onArtifactsRetained) owner.onArtifactsRetained(retained);
-			else void retained();
-		}
 	}
 
 	/**
-	 * Abort an unadopted run and drop anything it retained; nothing ever consumes its result.
+	 * Abort an unadopted run; nothing ever consumes its result.
 	 * The run aborts with `abortReason`: by default an error naming `reason`, which stops a
 	 * sync run's turn; a discard caused by the call's own abort passes that abort's reason,
 	 * so the run stops or is cut off with it, as its parent's turn is.
 	 */
 	discard(reason: string, abortReason: unknown = new Error(reason)): void {
-		this.#discarded = true;
 		this.#controller.abort(abortReason);
-		const retained = this.#retainedCleanup;
-		this.#retainedCleanup = undefined;
-		if (retained) void retained();
 	}
 }

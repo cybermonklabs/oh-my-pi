@@ -22,27 +22,31 @@ import {
  * `vibe_wait` can block on the first settling turn with `hub`-wait semantics.
  */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
 import { spawnedSubagentSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
-import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	sessionTreeStorage,
+	temporaryLeaseStorage,
+} from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
 import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
 import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
+import { createTemporaryLease } from "../task/temporary-leases";
 import { type AgentDefinition } from "../task/types";
 import { type AgentProgress, oneLineLabel, type SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
@@ -146,7 +150,10 @@ interface VibeRecord {
 	parentSessionId: string;
 	parentSessionFile: string | null;
 	childSessionFile?: string;
-	/** Storage {@link childSessionFile} lives in: the parent session's (see {@link sessionTreeStorage}). */
+	/**
+	 * Storage the worker's transcript lives in: the parent session's (see {@link sessionTreeStorage}), or, for a
+	 * parent without a session file, the files of the worker's temporary lease ({@link temporaryLeaseStorage}).
+	 */
 	childStorage: SessionStorage;
 	agent: AgentDefinition;
 	modelOverride?: string | string[];
@@ -863,7 +870,8 @@ export class VibeSessionRegistry {
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
 			childSessionFile,
-			childStorage: sessionTreeStorage(session),
+			// Without a parent transcript, the worker's transcript goes to the files of its temporary lease.
+			childStorage: parentSessionFile ? sessionTreeStorage(session) : temporaryLeaseStorage(),
 			agent,
 			modelOverride,
 			modelRole,
@@ -1318,9 +1326,16 @@ export class VibeSessionRegistry {
 	): Promise<ExecutorOptions> {
 		const sessionFile = session.getSessionFile();
 		const sessionArtifactsDir = sessionFile ? sessionFile.slice(0, -6) : null;
-		const artifactsDir = sessionArtifactsDir ?? path.join(os.tmpdir(), `omp-vibe-${Snowflake.next()}`);
-		await fs.mkdir(artifactsDir, { recursive: true });
-		if (!sessionArtifactsDir) registerArtifactsDir(artifactsDir);
+		let artifactsDir: string;
+		if (sessionArtifactsDir) {
+			artifactsDir = sessionArtifactsDir;
+			await fs.mkdir(artifactsDir, { recursive: true });
+		} else {
+			// Nothing in omp removes it, like a task's temporary lease.
+			artifactsDir = createTemporaryLease("omp-vibe", {
+				ownerSessionId: session.sessionManager?.getSessionId?.() ?? session.getSessionId?.() ?? undefined,
+			});
+		}
 		const localProtocolOptions = sessionLocalProtocolOptions(session);
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.

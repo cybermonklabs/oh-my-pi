@@ -17,11 +17,12 @@
  * - history://<agentId> - Concise markdown transcript of that agent
  * - history://current/full - Full, caller-bound current branch history (experimental)
  */
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, refTranscriptStorage } from "../registry/agent-registry";
 import {
 	ensurePersistedRoster,
 	isCurrentSessionRosterRef,
@@ -44,12 +45,15 @@ import {
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import {
 	defaultSessionStorage,
+	isInTemporaryLease,
 	type SessionStorage,
 	type TranscriptDirectorySnapshot,
+	transcriptStorageFor,
 	transcriptStorageKey,
 } from "../session/session-storage";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
+import { callerTemporaryLeases } from "../task/temporary-leases";
 import { artifactsDirsFromRegistry, sessionFilesFromDisk } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -135,6 +139,28 @@ async function callerDiskFiles(
 	return files;
 }
 
+/**
+ * Transcripts in the caller's temporary leases, keyed by id; an earlier lease wins a duplicate id. Each lease is
+ * read in its file store ({@link transcriptStorageFor}), whatever `storage` is.
+ */
+async function leaseDiskFiles(
+	registry: AgentRegistryApi,
+	leaseDirs: readonly string[],
+	storage: SessionStorage,
+): Promise<Map<string, string>> {
+	const files = new Map<string, string>();
+	for (const dir of leaseDirs) {
+		const store = transcriptStorageFor(dir, storage);
+		for (const [id, file] of await callerDiskFiles(registry, dir, store)) if (!files.has(id)) files.set(id, file);
+	}
+	return files;
+}
+
+function isWithinAny(file: string, dirs: readonly string[]): boolean {
+	const resolved = path.resolve(file);
+	return dirs.some(dir => resolved.startsWith(`${path.resolve(dir)}${path.sep}`));
+}
+
 interface HistoryScope {
 	/** Caller root's artifact dir, scanned first by on-disk fallbacks. */
 	preferredArtifactDir?: string;
@@ -142,6 +168,8 @@ interface HistoryScope {
 	onlyPreferred?: boolean;
 	/** Storage holding the caller's transcript tree ({@link ResolveContext.storage}). */
 	storage: SessionStorage;
+	/** The caller's temporary leases ({@link callerTemporaryLeases}), scanned next. */
+	leaseDirs: readonly string[];
 }
 
 interface DiskTranscript {
@@ -149,14 +177,30 @@ interface DiskTranscript {
 	file: string;
 }
 
+/**
+ * `agentId`'s transcript among `files`: the exact id, else (unless `exactOnly`) the last id that matches it
+ * without regard to case. With `ownedDirs`, the caller's own transcripts (under its tree's artifacts dir and its
+ * temporary leases) answer first, the exact id and then the first case-insensitive match in their scan order, so
+ * another caller's transcript whose id differs only in case never answers for the caller's own. A caller with no
+ * owned dir keeps the plain search.
+ */
 function matchDiskTranscript(
 	files: Map<string, string>,
 	agentId: string,
-	exactOnly = false,
+	options: { exactOnly?: boolean; ownedDirs?: readonly string[] } = {},
 ): DiskTranscript | undefined {
+	const ownedDirs = options.ownedDirs ?? [];
+	if (ownedDirs.length > 0) {
+		const owned = [...files].filter(([, file]) => isWithinAny(file, ownedDirs));
+		const lower = agentId.toLowerCase();
+		const match =
+			owned.find(([id]) => id === agentId) ??
+			(options.exactOnly ? undefined : owned.find(([id]) => id.toLowerCase() === lower));
+		if (match) return { id: match[0], file: match[1] };
+	}
 	const exact = files.get(agentId);
 	if (exact) return { id: agentId, file: exact };
-	if (exactOnly) return undefined;
+	if (options.exactOnly) return undefined;
 	const lower = agentId.toLowerCase();
 	let match: DiskTranscript | undefined;
 	for (const [id, file] of files) {
@@ -428,28 +472,63 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (!agentId) return null;
 		const lookup = await this.#lookup(agentId, context);
 		if ("disk" in lookup) return lookup.disk.file;
-		const { ref, preferredArtifactDir, onlyPreferred, storage } = lookup;
+		const { ref, preferredArtifactDir, onlyPreferred, storage, leaseDirs } = lookup;
 		if (ref?.sessionFile) return ref.sessionFile;
 		if (ref?.session) return null;
-		return (await this.#findOnDisk(ref?.id ?? agentId, storage, preferredArtifactDir, onlyPreferred))?.file ?? null;
+		return (
+			(await this.#findOnDisk(ref?.id ?? agentId, storage, preferredArtifactDir, onlyPreferred, leaseDirs))?.file ??
+			null
+		);
 	}
 
 	/**
 	 * An exact live ref or parked ref in the caller's tree can answer without
 	 * restoring the roster. A foreign parked ref needs a settled caller
 	 * roster and a check for a caller-tree transcript before it can answer.
+	 * Any ref outside the caller's temporary leases yields to a transcript of
+	 * the same id in them: another caller's agents share the registry with the
+	 * caller's, and both live as long as the process.
 	 * Exact ids take precedence over case-insensitive matches.
 	 * Seance reads bypass the registry and search only the consulted tree.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
-		const storage = context?.storage ?? defaultSessionStorage();
+		const sessionFile = context?.sessionFile;
+		// A caller whose own transcript is in a temporary lease has its whole tree there, in the lease's file store.
+		const callerStorage = context?.storage ?? defaultSessionStorage();
+		const storage = sessionFile ? transcriptStorageFor(sessionFile, callerStorage) : callerStorage;
 		const seanceDir = context?.session?.seanceSourceArtifactsDir ?? context?.seanceSourceArtifactsDir;
-		if (seanceDir) return { visible: [], preferredArtifactDir: seanceDir, onlyPreferred: true, storage };
+		if (seanceDir) {
+			// A seance whose own transcript is in a temporary lease consults a tree where its parent found it: in a
+			// lease, else in the configured store, the tree store of a parent with no session file.
+			const consulted =
+				sessionFile && isInTemporaryLease(sessionFile)
+					? transcriptStorageFor(seanceDir, defaultSessionStorage())
+					: storage;
+			return {
+				visible: [],
+				preferredArtifactDir: seanceDir,
+				onlyPreferred: true,
+				storage: consulted,
+				leaseDirs: [],
+			};
+		}
 
 		const registry = AgentRegistry.global();
-		const sessionFile = context?.sessionFile;
 		const rootSessionFile = sessionFile ? await resolveRosterRoot(registry, sessionFile, storage) : undefined;
 		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
+		const leaseDirs = callerTemporaryLeases({
+			sessionId: sessionFile ? undefined : context?.sessionId,
+			rootSessionFile,
+		});
+		const scope = { preferredArtifactDir, storage, leaseDirs };
+		const answer = async (ref: AgentRef): Promise<RefLookup> => {
+			if (leaseDirs.length === 0 || (ref.sessionFile && isWithinAny(ref.sessionFile, leaseDirs))) {
+				return { ref, ...scope };
+			}
+			const files = await leaseDiskFiles(registry, leaseDirs, storage);
+			const disk = matchDiskTranscript(files, agentId, { exactOnly: ref.id === agentId, ownedDirs: leaseDirs });
+			return disk ? { disk, ...scope } : { ref, ...scope };
+		};
 		const exact = await lookOnceMore(
 			registry,
 			() => {
@@ -470,7 +549,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			},
 			{ sessionFile, storage },
 		);
-		if (exact) return { ref: exact, preferredArtifactDir, storage };
+		if (exact) return answer(exact);
 
 		let fallback = registry.get(agentId);
 		if (!fallback || fallback.kind === "advisor") {
@@ -479,24 +558,22 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			fallback = undefined;
 			for (const candidate of visible) {
 				if (candidate.id.toLowerCase() !== lower) continue;
-				if (isCurrentSessionRosterRef(candidate, rootSessionFile)) {
-					return { ref: candidate, preferredArtifactDir, storage };
-				}
+				if (isCurrentSessionRosterRef(candidate, rootSessionFile)) return answer(candidate);
 				fallback ??= candidate;
 			}
-			if (!fallback) return { visible, preferredArtifactDir, storage };
+			if (!fallback) return { visible, ...scope };
 		}
 
 		// Discovery can leave a caller transcript unregistered, for example if it
 		// has only a header. Check the caller's tree before serving a foreign ref.
 		if (preferredArtifactDir && rootSessionFile && !isCurrentSessionRosterRef(fallback, rootSessionFile)) {
 			const files = await callerDiskFiles(registry, preferredArtifactDir, storage);
-			const disk = matchDiskTranscript(files, agentId, fallback.id === agentId);
+			const disk = matchDiskTranscript(files, agentId, { exactOnly: fallback.id === agentId });
 			if (disk) {
-				return { disk, preferredArtifactDir, storage };
+				return { disk, ...scope };
 			}
 		}
-		return { ref: fallback, preferredArtifactDir, storage };
+		return answer(fallback);
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
@@ -533,11 +610,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 
 		const lookup = await this.#lookup(agentId, context);
 		if ("disk" in lookup) return this.#renderDiskTranscript(url.href, lookup.disk, lookup.storage);
-		const { ref, preferredArtifactDir, onlyPreferred, storage } = lookup;
+		const { ref, preferredArtifactDir, onlyPreferred, storage, leaseDirs } = lookup;
 		if (!ref) {
 			// Registry miss — the agent may have been unregistered or lost on resume.
 			// Serve its transcript straight from disk if the session file persists.
-			const disk = await this.#findOnDisk(agentId, storage, preferredArtifactDir, onlyPreferred);
+			const disk = await this.#findOnDisk(agentId, storage, preferredArtifactDir, onlyPreferred, leaseDirs);
 			if (disk) return this.#renderDiskTranscript(url.href, disk, storage);
 
 			const known = lookup.visible.map(candidate => candidate.id);
@@ -551,12 +628,12 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			messages = ref.session.messages;
 			notes.push("Source: live session");
 		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
+			messages = await loadSessionMessagesReadOnly(ref.sessionFile, refTranscriptStorage(ref, storage));
 			notes.push(`Source: session file (read-only, ${ref.status})`);
 		} else {
 			// No live session and no retained sessionFile — try the disk scan before
 			// giving up, in case the transcript lingers under an artifacts dir.
-			const disk = await this.#findOnDisk(ref.id, storage, preferredArtifactDir, onlyPreferred);
+			const disk = await this.#findOnDisk(ref.id, storage, preferredArtifactDir, onlyPreferred, leaseDirs);
 			if (disk) return this.#renderDiskTranscript(url.href, disk, storage);
 			if (ref.status === "running") {
 				// Registered before its session or JSONL exists: the worker is alive,
@@ -591,7 +668,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	async #renderDiskTranscript(url: string, match: DiskTranscript, storage: SessionStorage): Promise<InternalResource> {
-		const messages = await loadSessionMessagesReadOnly(match.file, storage);
+		const messages = await loadSessionMessagesReadOnly(match.file, transcriptStorageFor(match.file, storage));
 		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
 		return {
 			url,
@@ -603,17 +680,22 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	/** On-disk `<id>.jsonl` for `agentId`: exact id wins, else the last case-insensitive match. */
+	/**
+	 * On-disk `<id>.jsonl` for `agentId`: the caller's own first (its tree's artifacts dir and its temporary leases,
+	 * {@link matchDiskTranscript}), then the exact id, else the last case-insensitive match.
+	 */
 	async #findOnDisk(
 		agentId: string,
 		storage: SessionStorage,
 		preferredArtifactDir?: string,
 		onlyPreferred = false,
+		leaseDirs: readonly string[] = [],
 	): Promise<DiskTranscript | undefined> {
 		const files = onlyPreferred
 			? await sessionFilesFromDisk(preferredArtifactDir, { onlyPreferred: true, storage })
-			: await sessionFilesFromDisk(preferredArtifactDir, { storage });
-		return matchDiskTranscript(files, agentId);
+			: await sessionFilesFromDisk(preferredArtifactDir, { storage, leaseDirs });
+		const ownedDirs = onlyPreferred ? [] : [...(preferredArtifactDir ? [preferredArtifactDir] : []), ...leaseDirs];
+		return matchDiskTranscript(files, agentId, { ownedDirs });
 	}
 
 	async #renderIndex(context: ResolveContext | undefined): Promise<string> {

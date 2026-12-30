@@ -27,6 +27,7 @@ import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { resetTemporaryLeasesForTests, temporaryLeasesForTests } from "@oh-my-pi/pi-coding-agent/task/temporary-leases";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -34,6 +35,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as lateCleanupModule from "@oh-my-pi/pi-coding-agent/utils/late-cleanup";
 
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -189,8 +191,19 @@ async function seanceSource(
 	};
 }
 
-afterEach(() => {
+beforeEach(() => {
+	// Other files in the same run leave their leases in this thread's table, artifacts dirs in the registered set and
+	// agents in the registry (whose session files `artifactsDirsFromRegistry` lists); rows here read only their own.
+	resetTemporaryLeasesForTests();
+	resetRegisteredArtifactDirsForTests();
+	AgentRegistry.resetGlobalForTests();
+});
+
+afterEach(async () => {
 	vi.restoreAllMocks();
+	// Nothing in omp removes a temporary lease: these rows remove the ones they made.
+	for (const dir of temporaryLeasesForTests()) await fs.rm(dir, { recursive: true, force: true });
+	resetTemporaryLeasesForTests();
 	resetRegisteredArtifactDirsForTests();
 });
 
@@ -499,7 +512,7 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const settled = await runStructuredSubagent(request({ session: parentSession, retainArtifacts: true }));
+		const settled = await runStructuredSubagent(request({ session: parentSession }));
 
 		expect(dispatched[0]?.inheritedSessionAgents).toEqual([inheritedAgent]);
 		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
@@ -590,8 +603,8 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const inline = await runStructuredSubagent(request({ detached: false, retainArtifacts: true }));
-		const detached = await runStructuredSubagent(request({ detached: true, retainArtifacts: true }));
+		const inline = await runStructuredSubagent(request({ detached: false }));
+		const detached = await runStructuredSubagent(request({ detached: true }));
 
 		expect(heldDuringRun).toEqual([true, false]);
 		expect(awaits.blocksOn("Main", childIds[0]!, 0)).toBe(false);
@@ -608,9 +621,7 @@ describe("structured subagent primitive", () => {
 			return { ...result(), modelRole: options.modelRole };
 		});
 
-		const settled = await runStructuredSubagent(
-			request({ session: childSession, agent: "worker", retainArtifacts: true }),
-		);
+		const settled = await runStructuredSubagent(request({ session: childSession, agent: "worker" }));
 
 		expect(settled.policy.modelRole).toBe("reviewer");
 		expect(dispatched[0]?.modelRole).toBe("reviewer");
@@ -625,9 +636,7 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const handleOnly = await runStructuredSubagent(
-			request({ identity: { id: "AuthLoader", label: "AuthLoader" }, retainArtifacts: true }),
-		);
+		const handleOnly = await runStructuredSubagent(request({ identity: { id: "AuthLoader", label: "AuthLoader" } }));
 		expect(dispatched[0]?.description).toBeUndefined();
 		expect(dispatched[0]?.id).toBe("AuthLoader");
 		await fs.rm(handleOnly.artifactsDir, { recursive: true, force: true });
@@ -637,7 +646,6 @@ describe("structured subagent primitive", () => {
 			request({
 				invocationKind: "eval",
 				identity: { label: "Refactor the auth flow" },
-				retainArtifacts: true,
 			}),
 		);
 		expect(dispatched[0]?.description).toBe("Refactor the auth flow");
@@ -731,7 +739,7 @@ describe("structured subagent primitive", () => {
 		await resolveEffectiveSubagentPolicy(request({ session: childSession }));
 		expect(events).toEqual([]);
 
-		const settled = await runStructuredSubagent(request({ session: childSession, retainArtifacts: true }));
+		const settled = await runStructuredSubagent(request({ session: childSession }));
 		expect(dispatched[0]).toMatchObject({
 			modelOverride: ["openai/gpt-4o"],
 			modelRole: "definition",
@@ -770,9 +778,7 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const settled = await runStructuredSubagent(
-			request({ session: childSession, model: "openai/gpt-4o", retainArtifacts: true }),
-		);
+		const settled = await runStructuredSubagent(request({ session: childSession, model: "openai/gpt-4o" }));
 
 		expect(settled.policy.modelRole).toBeUndefined();
 		expect(dispatched[0]?.modelRole).toBeUndefined();
@@ -780,7 +786,7 @@ describe("structured subagent primitive", () => {
 		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
 	});
 
-	it("leases temporary artifacts for a retained invocation and registers them for agent URLs", async () => {
+	it("leases temporary artifacts and registers them for agent URLs", async () => {
 		mockDiscovery();
 		let artifactsDir: string | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -789,8 +795,7 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true }));
-		expect(settled.temporaryArtifacts).toBe(true);
+		const settled = await runStructuredSubagent(request());
 		expect(artifactsDir).toBe(settled.artifactsDir);
 		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		expect(settled.result.structuredOutput).toMatchObject({
@@ -819,50 +824,52 @@ describe("structured subagent primitive", () => {
 			};
 		});
 
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true }));
+		const settled = await runStructuredSubagent(request());
 		expect(settled.result.exitCode).toBe(1);
 		expect(settled.result.structuredOutput?.status).toBe("valid");
 		await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
 		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
 	});
 
-	it("hands a detached run's owner a disposal of its temporary artifacts that waits for the cleanup the run left going on", async () => {
-		// If this regresses, the job manager removes a background subagent's temporary artifacts directory as it evicts
-		// the job's row while the cleanup the run deferred still goes on (owner jobs, a failed isolated run's late
-		// release), and the late release's patch then creates the directory again, with nothing left to remove it.
+	it("keeps a temporary lease after a late write the run left going on", async () => {
+		// If this regresses, the run's end removes the lease once the cleanup it left going on (owner jobs, a failed
+		// isolated run's late release) is over, and anything that cleanup wrote, with the result and transcript, is gone
+		// while the agent can still be read or revived.
 		mockDiscovery();
-		const lateCleanup = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		let lateWrite: Promise<void> | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			options.onCleanupDeferred?.(lateCleanup.promise);
+			const dir = options.artifactsDir ?? "";
+			lateWrite = late.promise.then(() => Bun.write(path.join(dir, "late.txt"), "late").then(() => undefined));
+			options.onCleanupDeferred?.(lateWrite);
 			return result();
 		});
-		let dispose: (() => Promise<void>) | undefined;
-		const settled = await runStructuredSubagent(
-			request({
-				detached: true,
-				retainArtifacts: true,
-				onArtifactsRetained: cleanup => {
-					dispose = cleanup;
-				},
-			}),
-		);
-		try {
-			expect(settled.temporaryArtifacts).toBe(true);
-			const removals = vi.spyOn(fs, "rm");
-			// The job's row is evicted, and the disposal starts, while the run's deferred cleanup still goes on.
-			const disposed = dispose?.();
-			expect(removals.mock.calls.some(([target]) => target === settled.artifactsDir)).toBe(false);
-
-			lateCleanup.resolve();
-			await disposed;
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-		} finally {
-			lateCleanup.resolve();
-			await fs.rm(settled.artifactsDir, { recursive: true, force: true });
-		}
+		// Wait on the removals themselves, not on turns: a removal handed to the late-cleanup tracker, and any
+		// `fs.rm` already started on the lease when the late write is over.
+		const handedOff: Promise<void>[] = [];
+		const trackLateCleanup = lateCleanupModule.trackLateCleanup;
+		vi.spyOn(lateCleanupModule, "trackLateCleanup").mockImplementation((work, context) => {
+			handedOff.push(work.catch(() => undefined));
+			trackLateCleanup(work, context);
+		});
+		const realRm = fs.rm;
+		const removals: { target: string; done: Promise<void> }[] = [];
+		vi.spyOn(fs, "rm").mockImplementation((target, options) => {
+			const done = realRm(target, options);
+			removals.push({ target: String(target), done: done.catch(() => undefined) });
+			return done;
+		});
+		const settled = await runStructuredSubagent(request());
+		late.resolve();
+		await lateWrite;
+		await Promise.all(handedOff);
+		await Promise.all(removals.map(removal => removal.done));
+		expect(removals.map(removal => removal.target).filter(target => target === settled.artifactsDir)).toEqual([]);
+		expect(await fs.readFile(path.join(settled.artifactsDir, "late.txt"), "utf8")).toBe("late");
+		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 	});
 
-	it("removes a seance's temporary artifacts only after its run published its result, when a release ends it as it finishes", async () => {
+	it("keeps a seance's temporary lease and published result when a release ends it as it finishes", async () => {
 		// If this regresses, the adoption the release refuses runs the seance's release hook at once: the temporary
 		// artifacts directory is gone when the run's end publishes its result there, or a directory is left behind.
 		const { caller, sourceFile, dispose } = await seanceSource("released-seance-source", [SAVED_DEFAULT_MODEL], {
@@ -874,7 +881,6 @@ describe("structured subagent primitive", () => {
 			...createSessionDefaults(),
 			dispose: () => disposing.promise,
 		} as unknown as AgentSession;
-		const onArtifactsRetained = vi.fn();
 		let artifactsDir: string | undefined;
 		let presentAtPublish: boolean | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -924,17 +930,14 @@ describe("structured subagent primitive", () => {
 					agent: "seance",
 					sourceSession: sourceFile,
 					identity: { id: "ReleasedSeance" },
-					onArtifactsRetained,
 				}),
 			);
 
 			expect(settled.policy.preparedSession).toBeDefined();
-			expect(settled.temporaryArtifacts).toBe(true);
 			expect(presentAtPublish).toBe(true);
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
-			// The release removed the artifacts: no one is handed a cleanup of a directory that is gone.
-			expect(onArtifactsRetained).not.toHaveBeenCalled();
+			// The release leaves the lease and the result the run published there.
+			expect(await fs.readFile(path.join(settled.artifactsDir, "ReleasedSeance.md"), "utf8")).toBe('{"ok":true}');
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		} finally {
 			await dispose();
 			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
@@ -1123,7 +1126,7 @@ describe("structured subagent primitive", () => {
 			return completed;
 		});
 
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true }));
+		const settled = await runStructuredSubagent(request());
 
 		expect(settled.result).not.toHaveProperty("structuredOutput");
 		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
@@ -1179,7 +1182,7 @@ describe("structured subagent primitive", () => {
 		await fs.rm(parent, { recursive: true, force: true });
 	});
 
-	it("cleans ephemeral artifacts when isolation setup fails without recovery", async () => {
+	it("keeps the temporary lease registered when isolation setup fails without recovery", async () => {
 		mockDiscovery();
 		vi.spyOn(isolationRunner, "prepareIsolationContext").mockRejectedValue(new Error("not a repository"));
 
@@ -1188,7 +1191,9 @@ describe("structured subagent primitive", () => {
 				request({ session: session({ isolationEnabled: true }), isolation: { requested: true } }),
 			),
 		).rejects.toThrow("Isolated subagent execution could not be prepared: not a repository");
-		expect(artifactsDirsFromRegistry()).toEqual([]);
+		const [lease] = temporaryLeasesForTests();
+		expect(artifactsDirsFromRegistry()).toEqual([lease]);
+		await expect(fs.stat(lease ?? "")).resolves.toBeDefined();
 	});
 
 	it("reuses a cached output manager across concurrent allocations and sanitizes artifact ids", async () => {
@@ -1201,12 +1206,8 @@ describe("structured subagent primitive", () => {
 		});
 
 		const settled = await Promise.all([
-			runStructuredSubagent(
-				request({ session: sharedSession, identity: { label: "../../Worker" }, retainArtifacts: true }),
-			),
-			runStructuredSubagent(
-				request({ session: sharedSession, identity: { label: "../../Worker" }, retainArtifacts: true }),
-			),
+			runStructuredSubagent(request({ session: sharedSession, identity: { label: "../../Worker" } })),
+			runStructuredSubagent(request({ session: sharedSession, identity: { label: "../../Worker" } })),
 		]);
 
 		expect(ids.sort()).toEqual(["Worker", "Worker-2"]);
@@ -1265,12 +1266,10 @@ describe("structured subagent primitive", () => {
 			return result();
 		});
 
-		const planRun = await runStructuredSubagent(request({ session: planSession, retainArtifacts: true }));
-		const nonPlanRun = await runStructuredSubagent(request({ session: nonPlanSession, retainArtifacts: true }));
-		const mcpDisabledRun = await runStructuredSubagent(
-			request({ session: mcpDisabledSession, retainArtifacts: true }),
-		);
-		const restrictedRun = await runStructuredSubagent(request({ session: restrictedSession, retainArtifacts: true }));
+		const planRun = await runStructuredSubagent(request({ session: planSession }));
+		const nonPlanRun = await runStructuredSubagent(request({ session: nonPlanSession }));
+		const mcpDisabledRun = await runStructuredSubagent(request({ session: mcpDisabledSession }));
+		const restrictedRun = await runStructuredSubagent(request({ session: restrictedSession }));
 
 		expect(options[0]).toMatchObject({
 			enableMCP: false,
@@ -1359,7 +1358,7 @@ describe("structured subagent primitive", () => {
 		expect(outcome.remaining).toBe(3);
 	}, 30_000);
 
-	it("unregisters and removes a temporary lease when output ID allocation fails", async () => {
+	it("keeps the temporary lease registered when output ID allocation fails", async () => {
 		mockDiscovery();
 		const failingSession = session();
 		failingSession.agentOutputManager = {
@@ -1367,32 +1366,30 @@ describe("structured subagent primitive", () => {
 				throw new Error("allocate failed");
 			},
 		} as unknown as ToolSession["agentOutputManager"];
-		const remove = vi.spyOn(fs, "rm");
 
 		await expect(runStructuredSubagent(request({ session: failingSession }))).rejects.toThrow(
 			"Subagent execution failed: allocate failed",
 		);
 
-		const artifactsDir = remove.mock.calls[0]?.[0];
-		expect(typeof artifactsDir).toBe("string");
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-		await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
+		const [lease] = temporaryLeasesForTests();
+		expect(artifactsDirsFromRegistry()).toEqual([lease]);
+		await expect(fs.stat(lease ?? "")).resolves.toBeDefined();
 	});
 
-	it("unregisters and removes a temporary lease when plan reference loading fails", async () => {
+	it("keeps the temporary lease registered when plan reference loading fails", async () => {
 		mockDiscovery();
 		vi.spyOn(planHandoff, "loadOverallPlanReference").mockRejectedValue(new Error("plan unavailable"));
-		const remove = vi.spyOn(fs, "rm");
 
 		await expect(runStructuredSubagent(request())).rejects.toThrow("Subagent execution failed: plan unavailable");
 
-		const artifactsDir = remove.mock.calls[0]?.[0];
-		expect(typeof artifactsDir).toBe("string");
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-		await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
+		const [lease] = temporaryLeasesForTests();
+		expect(artifactsDirsFromRegistry()).toEqual([lease]);
+		await expect(fs.stat(lease ?? "")).resolves.toBeDefined();
 	});
 
-	it("cleans failed nonisolated handle artifacts", async () => {
+	it("keeps the temporary lease of a failed one-shot run", async () => {
+		// If this regresses, a failed run's end removes its lease, and its transcript (`history://<id>`) and any
+		// output (`agent://<id>`) go with it while the agent can still be read or revived.
 		mockDiscovery();
 		let artifactsDir: string | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -1400,10 +1397,12 @@ describe("structured subagent primitive", () => {
 			return { ...result(), exitCode: 1, error: "agent failed" };
 		});
 
-		await runStructuredSubagent(request({ invocationKind: "eval", retainArtifacts: true }));
+		const settled = await runStructuredSubagent(request({ invocationKind: "eval" }));
 
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-		await expect(fs.stat(artifactsDir ?? "")).rejects.toThrow();
+		expect(settled.result.exitCode).toBe(1);
+		expect(artifactsDir).toBe(settled.artifactsDir);
+		expect(artifactsDirsFromRegistry()).toEqual([settled.artifactsDir]);
+		await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
 	});
 
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
@@ -1447,7 +1446,7 @@ describe("structured subagent primitive", () => {
 			return { ...result(), exitCode: 1, error: "agent failed" };
 		});
 
-		const settled = await runStructuredSubagent(request({ retainArtifacts: true, detached: true }));
+		const settled = await runStructuredSubagent(request({ detached: true }));
 
 		expect(settled.result.exitCode).toBe(1);
 		expect(settled.result.structuredOutput?.status).toBe("unavailable");

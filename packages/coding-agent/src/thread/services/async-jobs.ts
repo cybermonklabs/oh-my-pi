@@ -327,10 +327,6 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 			const job = manager.getJob(jobId);
 			return job ? toWireSignal(job.abortController.signal) : undefined;
 		},
-		setRetainedArtifactsCleanup: (manager, jobId, cleanup) => {
-			const job = manager.getJob(jobId);
-			if (job) job.retainedArtifactsCleanup = cleanup;
-		},
 		widgetView: (manager, jobId) => {
 			const job = manager.getJob(jobId);
 			return job ? manager.widgets?.view(job) : undefined;

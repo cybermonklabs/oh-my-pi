@@ -4,10 +4,8 @@
  * The two public frontends deliberately retain their presentation concerns, but
  * every decision that affects what a child may run lives here.
  */
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import path from "node:path";
-import { $env, isEnoent, logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, prompt } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -29,7 +27,6 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import { spawnedSubagentSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
@@ -37,13 +34,11 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
-import { listTranscriptTree } from "../session/session-transcript-tree";
+import { type SessionStorage, sessionTreeStorage, temporaryLeaseStorage } from "../session/session-storage";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { AcceptedModelAlias, ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
-import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { type ExecutorOptions, runSubprocess, type SubagentToolResult } from "./executor";
 import { liveAgentAccountPools, type SubagentSpawnerLiveInputs } from "./subagent-session-options";
@@ -63,10 +58,10 @@ import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { resolveSpawnPolicy } from "./spawn-policy";
-import { releaseAfterRunEnd } from "./run-end-release";
 import { spawnRootSessionId } from "./root-session";
 import { isBundledSeance, prepareSeance, type PreparedSeanceSession } from "./seance";
 import { SEANCE_AGENT_NAME } from "./seance-policy";
+import { createTemporaryLease } from "./temporary-leases";
 import { type AgentDefinition, canSpawnAtDepth } from "./types";
 import type {
 	AgentProgress,
@@ -183,18 +178,6 @@ export interface StructuredSubagentRequest {
 	isolation?: StructuredSubagentIsolationControls;
 	/** The parent agent name forbidden from recursively spawning itself. */
 	blockedAgent?: string;
-	/** Preserve a completed temporary artifacts directory for an agent:// handle. */
-	retainArtifacts?: boolean;
-	/**
-	 * Invoked instead of immediate cleanup when a temporary artifacts
-	 * directory is retained (`retainArtifacts`). Callers that outlive this
-	 * call — e.g. an async job body — take ownership of the returned
-	 * disposal closure and MUST eventually run it once the retained handle
-	 * is no longer needed, or the directory leaks for the process lifetime.
-	 * The closure removes the directory only once the cleanup the run left
-	 * going on (`ExecutorOptions.onCleanupDeferred`) is done.
-	 */
-	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
 	keepAlive?: boolean;
 	/** Task frontends may inherit LSP; eval frontends normally set this false. */
@@ -259,7 +242,6 @@ export interface StructuredSubagentResult {
 	mergeSummary: string;
 	changesApplied: boolean | null;
 	artifactsDir: string;
-	temporaryArtifacts: boolean;
 }
 
 /** Machine-readable failure category so adapters can retain their native errors. */
@@ -782,10 +764,10 @@ export async function reserveStructuredSubagentId(
 interface ArtifactLease {
 	sessionFile: string | null;
 	artifactsDir: string;
-	/** Where the leased subagents' transcripts are written: see {@link sessionTreeStorage}. */
+	/** Where the leased subagents' transcripts are written: the parent's ({@link sessionTreeStorage}), or files in a temporary lease ({@link temporaryLeaseStorage}). */
 	storage: SessionStorage;
+	/** A temporary lease ({@link createTemporaryLease}) that nothing in omp removes. */
 	temporary: boolean;
-	unregister: (() => void) | undefined;
 }
 
 async function leaseArtifacts(
@@ -793,45 +775,23 @@ async function leaseArtifacts(
 	invocationKind: StructuredSubagentRequest["invocationKind"],
 ): Promise<ArtifactLease> {
 	const sessionFile = session.getSessionFile();
-	const storage = sessionTreeStorage(session);
 	if (sessionFile) {
+		const storage = sessionTreeStorage(session);
 		// Beside the parent's transcript, on the parent's store. The first write
 		// that needs it makes it: the subagent's transcript, whose refused
 		// writes its session keeps and sends again, or an output file, whose
 		// failure is logged. A store that refuses writes never fails the launch
 		// here.
 		const artifactsDir = sessionFile.slice(0, -6);
-		return { sessionFile, artifactsDir, storage, temporary: false, unregister: undefined };
+		return { sessionFile, artifactsDir, storage, temporary: false };
 	}
-	const artifactsDir = path.join(
-		os.tmpdir(),
-		`${invocationKind === "eval" ? "omp-eval-agent" : "omp-task"}-${Snowflake.next()}`,
-	);
-	await fs.mkdir(artifactsDir, { recursive: true });
-	return { sessionFile: null, artifactsDir, storage, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
-}
-
-/**
- * Remove a temporary lease: the transcripts of the subagents it held, then the
- * directory with their tool artifacts. The task executor writes those
- * transcripts (`<lease>/<Id>.jsonl`, `<lease>/<Id>/<Id.Sub>.jsonl`) through
- * the lease's storage, which keeps them as rows rather than files under
- * `session.storage: sql`, so removing the directory alone would leave them in
- * the database.
- */
-async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
-	const { storage } = lease;
-	// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
-	await storage.load?.({ dirs: [lease.artifactsDir] });
-	for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
-		try {
-			await storage.unlink(transcript);
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-		}
-	}
-	await fs.rm(lease.artifactsDir, { recursive: true, force: true });
-	lease.unregister?.();
+	// No transcript of the parent to sit beside. Nothing in omp removes the lease: a parked agent, the
+	// published result, a late write or a reader can still need it. Its transcripts are files in it, whatever
+	// store is configured, so the host's cleanup of the folder reclaims them.
+	const artifactsDir = createTemporaryLease(invocationKind === "eval" ? "omp-eval-agent" : "omp-task", {
+		ownerSessionId: session.sessionManager?.getSessionId?.() ?? session.getSessionId?.() ?? undefined,
+	});
+	return { sessionFile: null, artifactsDir, storage: temporaryLeaseStorage(), temporary: true };
 }
 
 /**
@@ -1139,25 +1099,14 @@ function describeSalvagedWork(result: SingleResult): string {
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
-	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
-	// A seance's temporary artifacts end with its agent, but this run's end
-	// still publishes its result there: a release of the agent as its run
-	// finishes removes them only once this run has ended.
-	const artifactsRelease =
-		policy.preparedSession !== undefined && lease.temporary ? releaseAfterRunEnd(cleanupArtifacts) : undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
-	let requiresRecoveryArtifacts = false;
-	let completedSuccessfully = false;
-	let hasValidStructuredOutput = false;
-	let deferredCleanup: Promise<void> | undefined;
 	/** An isolated run's IRC wake hold, kept until its merge is over (the `finally`). */
 	let releaseIrcWakes: (() => void) | undefined;
 	// Set once the child returns: every later step (structured-output
 	// metadata, isolation merge, nested patch apply) can still throw, and the
 	// failure must carry the exit status and artifact the child produced.
 	let settled: SingleResult | undefined;
-	let retainSalvagedArtifact = false;
 	const onSubprocessResult =
 		request.invocationKind === "eval"
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
@@ -1169,10 +1118,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		});
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
-		baseOptions.onCleanupDeferred = completion => {
-			deferredCleanup = completion;
-		};
-		baseOptions.onRelease = artifactsRelease?.onRelease;
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1225,11 +1170,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		}
 		settled = result;
 		attachStructuredOutputMetadata(result, policy.schema);
-		hasValidStructuredOutput = result.structuredOutput?.status === "valid";
-		requiresRecoveryArtifacts =
-			policy.isIsolated &&
-			(result.exitCode !== 0 || result.error !== undefined || result.aborted === true) &&
-			(result.patchPath !== undefined || result.branchName !== undefined || (result.nestedPatches?.length ?? 0) > 0);
 
 		if (
 			policy.isIsolated &&
@@ -1256,8 +1196,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					commitMessage: makeIsolationCommitMessage(request.session)(),
 				});
 				mergeSummary += nestedPatchSummary;
-				requiresRecoveryArtifacts ||=
-					nestedPatchSummary.includes("<system-notification>") && (result.nestedPatches?.length ?? 0) > 0;
 			}
 		} else if (policy.isIsolated && isolationContext && result.exitCode === 0 && result.error && !result.aborted) {
 			// The agent finished but the runner could not capture, persist, or
@@ -1274,20 +1212,15 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			mergeSummary = describeCapturedChanges(result);
 		}
 
-		completedSuccessfully = result.exitCode === 0 && !result.error && !result.aborted;
 		return {
 			result,
 			policy,
 			mergeSummary,
 			changesApplied,
 			artifactsDir: lease.artifactsDir,
-			temporaryArtifacts: lease.temporary,
 		};
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw error;
-		// The failure message points the parent at the artifact, so it must
-		// survive the cleanup below.
-		retainSalvagedArtifact = settled?.outputPath !== undefined;
 		throw new StructuredSubagentError(
 			"execution",
 			`Subagent execution failed: ${error instanceof Error ? error.message : String(error)}${settled ? describeSalvagedWork(settled) : ""}`,
@@ -1297,42 +1230,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		// The merge and the nested-patch apply are over: a held peer message may
 		// now wake a turn in the worktree.
 		releaseIrcWakes?.();
-		// This run's end is done with its artifacts: a release of its seance
-		// asked for before now removes them from here, and that removal is the
-		// only one.
-		const released = artifactsRelease?.end();
-		if (released) {
-			await released.catch(error => {
-				logger.warn("Seance artifacts release failed", {
-					artifactsDir: lease.artifactsDir,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			});
-		} else {
-			// The cleanup the run left going on may still write here (a failed
-			// isolated run's late release), so the artifacts go only after it.
-			const lateCleanup = deferredCleanup;
-			const removeArtifacts = lateCleanup ? () => lateCleanup.then(cleanupArtifacts) : cleanupArtifacts;
-			const shouldRetainArtifacts =
-				request.detached === true ||
-				retainSalvagedArtifact ||
-				((request.retainArtifacts || policy.preparedSession !== undefined) &&
-					(completedSuccessfully || hasValidStructuredOutput)) ||
-				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
-			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
-			if (shouldCleanup) {
-				if (lateCleanup) {
-					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
-				} else {
-					await removeArtifacts();
-				}
-			} else if (lease.temporary && request.onArtifactsRetained) {
-				// Retained rather than cleaned up now: the caller (e.g. an async
-				// job body) owns disposing it once the retained handle is no
-				// longer needed, instead of it leaking for the process lifetime.
-				request.onArtifactsRetained(removeArtifacts);
-			}
-		}
 	}
 }
 

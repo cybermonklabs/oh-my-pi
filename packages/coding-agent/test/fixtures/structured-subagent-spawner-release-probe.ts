@@ -101,7 +101,6 @@ async function spawn(): Promise<void> {
 		assignment: "Inspect the target.",
 		agent: "worker",
 		customTools,
-		retainArtifacts: true,
 	});
 	await fs.rm(run.artifactsDir, { recursive: true, force: true });
 }

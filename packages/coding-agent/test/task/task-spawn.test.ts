@@ -13,6 +13,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -28,6 +29,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { defaultSessionStorage, FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -638,11 +640,10 @@ describe("task spawn routing", () => {
 
 	it("retains the temporary artifacts directory for a completed async spawn (in-memory session)", async () => {
 		// Regression: with no session file (in-memory session), leaseArtifacts()
-		// allocates a temporary directory that runStructuredSubagent() deletes
-		// on completion unless retainArtifacts is requested. Detached (async)
-		// spawns advertise `agent://<id>` handles in the eventual async-result
-		// delivery, so the directory must survive past this call returning
-		// (PR #10625 review).
+		// allocates a temporary lease. Detached (async) spawns advertise
+		// `agent://<id>` handles in the eventual async-result delivery, so the
+		// directory must survive past this call returning (PR #10625 review);
+		// nothing in omp removes it.
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent],
 			projectAgentsDir: null,
@@ -673,12 +674,9 @@ describe("task spawn routing", () => {
 		await fs.rm(capturedArtifactsDir!, { recursive: true, force: true });
 	});
 
-	it("cleans up the retained artifacts directory once the job is evicted", async () => {
-		// Regression: retainArtifacts kept the temp directory alive past
-		// completion, but nothing ever deleted it afterward — a long-running
-		// SDK process accumulated every detached task's transcript forever.
-		// Cleanup must run once the job actually leaves the manager (eviction
-		// or disposal), not never (PR #10625 review).
+	it("keeps a detached task's temporary lease and published result after its job row is evicted and its manager disposed", async () => {
+		// If this regresses, the job manager removes the lease with the job's row, and `agent://<id>` and
+		// `history://<id>` lose a result whose agent can still be parked and revived.
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent],
 			projectAgentsDir: null,
@@ -686,28 +684,17 @@ describe("task spawn routing", () => {
 		let capturedArtifactsDir: string | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			capturedArtifactsDir = options.artifactsDir;
+			await Bun.write(path.join(options.artifactsDir ?? "", `${options.id}.md`), "result");
 			return makeResult(options.id ?? "?");
 		});
-
-		// Cleanup runs fire-and-forget off the job's own settle chain; spy on
-		// the real `fs.rm` call to await its actual completion instead of
-		// guessing a wait duration.
-		const rmCalled = deferred();
-		const realRm = fs.rm.bind(fs);
-		vi.spyOn(fs, "rm").mockImplementation(async (target, opts) => {
-			const outcome = await realRm(target as Parameters<typeof fs.rm>[0], opts as Parameters<typeof fs.rm>[1]);
-			if (capturedArtifactsDir && target === capturedArtifactsDir) rmCalled.resolve();
-			return outcome;
-		});
-
-		// retentionMs: 0 evicts synchronously once the job settles so the
-		// test does not have to wait out the real 5-minute default
-		// retention window.
-		const manager = new AsyncJobManager({
-			onJobComplete: () => {},
-			retentionMs: 0,
-			retainedArtifactsCleanupGraceMs: 0,
-		});
+		// A wait the eviction or disposal starts before a removal ends at once, so the removal runs in this row.
+		const realSleep = Bun.sleep.bind(Bun);
+		vi.spyOn(Bun, "sleep").mockImplementation((duration?: number | Date) =>
+			typeof duration === "number" && duration > 0 ? Promise.resolve() : realSleep(duration ?? 0),
+		);
+		const removals = vi.spyOn(fs, "rm");
+		// retentionMs: 0 evicts the job's row as soon as the job settles.
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 0 });
 		managers.push(manager);
 		const tool = await TaskTool.create(createSession({ manager }));
 
@@ -716,70 +703,82 @@ describe("task spawn routing", () => {
 			name: "Evictling",
 			task: "Do the thing.",
 		} as TaskParams);
-
 		const jobId = result.details?.async?.jobId;
-		const job = manager.getJob(jobId!);
-		await job!.promise;
-
-		expect(capturedArtifactsDir).toBeTruthy();
+		await manager.getJob(jobId!)!.promise;
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
 		expect(manager.getJob(jobId!)).toBeUndefined();
-		await rmCalled.promise;
-		await expect(fs.stat(capturedArtifactsDir!)).rejects.toThrow();
+		await manager.dispose();
+		// A removal the eviction or the disposal started gets its turn.
+		await new Promise<void>(resolve => setImmediate(resolve));
+
+		const lease = capturedArtifactsDir!;
+		expect(removals.mock.calls.filter(([target]) => String(target).startsWith(lease))).toEqual([]);
+		expect(await fs.readFile(path.join(lease, "Evictling.md"), "utf8")).toBe("result");
+		await fs.rm(lease, { recursive: true, force: true });
 	});
 
-	it("attaches retained-artifacts cleanup to the collision-suffixed job, not the pre-existing row", async () => {
-		// Regression: `AsyncJobManager.register()` suffixes the requested job
-		// id when it collides with another live job (e.g. a task id reusing a
-		// vibe turn's job id). The cleanup wiring looked the job back up by
-		// the *requested* id, which — after a collision — resolves to the
-		// unrelated pre-existing row instead of the newly registered task, so
-		// cleanup attached to (and could later delete artifacts alongside)
-		// the wrong job (PR #10625 review).
+	it("keeps a detached task's temporary lease, result and transcript when its manager is disposed with its job row still resident", async () => {
+		// If this regresses, disposing the job manager removes the lease of each job row it still holds, and
+		// `agent://<id>` and `history://<id>` lose the result and transcript of an agent that can still be parked and
+		// revived. The eviction row above cannot see such a removal: its job row is gone before the disposal.
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent],
 			projectAgentsDir: null,
 		});
-		let capturedArtifactsDir: string | undefined;
+		const transcript = '{"type":"session","id":"resident"}\n';
+		let lease = "";
+		let storage = defaultSessionStorage();
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			capturedArtifactsDir = options.artifactsDir;
+			lease = options.artifactsDir ?? "";
+			// The run's output and, through the session storage the executor writes it with, its transcript.
+			storage = options.sessionStorage ?? defaultSessionStorage();
+			await Bun.write(path.join(lease, `${options.id}.md`), "result");
+			await storage.writeText(path.join(lease, `${options.id}.jsonl`), transcript);
 			return makeResult(options.id ?? "?");
 		});
-
-		const manager = createManager();
-		// Placeholder job occupying "Foo", the id the fresh task would
-		// otherwise be allocated — its own agent output id is unique per
-		// AgentOutputManager, independent of the job manager's id map, so
-		// this simulates the collision without needing a second spawn.
-		const placeholderGate = deferred();
-		manager.register(
-			"bash",
-			"placeholder",
-			async () => {
-				await placeholderGate.promise;
-				return "placeholder done";
-			},
-			{ id: "Foo" },
-		);
-
+		// Each removal started on the lease: a directory removal or a transcript unlink, as a promise to wait for.
+		const started: Promise<unknown>[] = [];
+		const removals: string[] = [];
+		const record = <T>(target: unknown, done: Promise<T>): Promise<T> => {
+			if (lease && String(target).startsWith(lease)) {
+				removals.push(String(target));
+				started.push(done.catch(() => undefined));
+			}
+			return done;
+		};
+		const realRm = fs.rm;
+		vi.spyOn(fs, "rm").mockImplementation((target, options) => record(target, realRm(target, options)));
+		const realUnlink = FileSessionStorage.prototype.unlink;
+		vi.spyOn(FileSessionStorage.prototype, "unlink").mockImplementation(function (this: FileSessionStorage, file) {
+			return record(file, realUnlink.call(this, file));
+		});
+		// A retention of an hour keeps the job's row in the manager until its disposal.
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 60 * 60_000 });
+		managers.push(manager);
 		const tool = await TaskTool.create(createSession({ manager }));
-		const result = await tool.execute("tc-collide", {
+
+		const result = await tool.execute("tc-resident", {
 			agent: "task",
-			name: "Foo",
+			name: "Resident",
 			task: "Do the thing.",
 		} as TaskParams);
-
 		const jobId = result.details?.async?.jobId;
-		expect(jobId).toBe("Foo-2");
-		const job = manager.getJob(jobId!);
-		await job!.promise;
+		await manager.getJob(jobId!)!.promise;
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(manager.getJob(jobId!)?.status).toBe("completed");
+		await manager.dispose();
+		// Wait for every removal the disposal started: a removal goes on from the last one's end.
+		for (let seen = -1; seen !== started.length;) {
+			seen = started.length;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			await Promise.all(started);
+		}
 
-		expect(job!.status).toBe("completed");
-		expect(job!.retainedArtifactsCleanup).toBeDefined();
-		const placeholder = manager.getJob("Foo");
-		expect(placeholder!.retainedArtifactsCleanup).toBeUndefined();
-
-		placeholderGate.resolve();
-		if (capturedArtifactsDir) await fs.rm(capturedArtifactsDir, { recursive: true, force: true });
+		expect(path.basename(lease)).toStartWith("omp-task-");
+		expect(removals).toEqual([]);
+		expect(await fs.readFile(path.join(lease, "Resident.md"), "utf8")).toBe("result");
+		expect(await storage.readText(path.join(lease, "Resident.jsonl"))).toBe(transcript);
+		await fs.rm(lease, { recursive: true, force: true });
 	});
 
 	it("bounds concurrent job bodies with the session spawn semaphore", async () => {

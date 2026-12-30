@@ -1273,7 +1273,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.index,
 					spawn.detached,
 					run.timing,
-					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					spawn.spawnCallId,
 					spawn.acceptedModelAlias,
@@ -1891,7 +1890,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return manager.register(
 			"task",
 			agentId,
-			async ({ jobId, signal: runSignal, reportProgress, markRunning }) => {
+			async ({ signal: runSignal, reportProgress, markRunning }) => {
 				const startedAt = Date.now();
 				const forwardSyncProgress: AgentToolUpdateCallback<TaskToolDetails> = async update => {
 					const nextProgress = update.details?.progress?.[0];
@@ -1943,22 +1942,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					detached: true,
 					acceptedModelAlias,
 				}));
-				activeRun.attach({
-					signal: runSignal,
-					onUpdate: forwardSyncProgress,
-					onArtifactsRetained: cleanup => {
-						// Tie the retained temp directory's lifetime to this job
-						// row: the manager runs `cleanup` exactly once, on
-						// eviction or manager disposal, instead of it leaking
-						// for the process lifetime. Look up by the resolved
-						// `jobId`, not the requested `agentId` — `register()`
-						// suffixes `jobId` on collision, and looking up the
-						// requested id would hit an unrelated pre-existing row.
-						const job = manager.getJob(jobId);
-						if (job) job.retainedArtifactsCleanup = cleanup;
-						else void cleanup();
-					},
-				});
+				activeRun.attach({ signal: runSignal, onUpdate: forwardSyncProgress });
 				// An acquire-time abort and a post-acquire abort take the same
 				// path: progress + onSettled have to fire even when the spawn
 				// never reached the executor, otherwise the batch aggregate state
@@ -2231,7 +2215,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		spawnIndex = 0,
 		detached = false,
 		launchTiming?: { invokedAt: number; acquiredAt: number },
-		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		spawnCallId: string = toolCallId,
 		acceptedModelAlias?: AcceptedModelAlias,
@@ -2271,13 +2254,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				parentToolCallId: toolCallId,
 				spawnCallId,
 				detached,
-				// Detached (async) spawns advertise `agent://<id>` handles in the
-				// eventual async-result delivery, which can land well after this
-				// call returns. Without this, a temporary (in-memory session)
-				// artifacts directory is deleted immediately on completion and the
-				// advertised URL 404s by the time delivery happens.
-				retainArtifacts: detached,
-				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
 				...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),

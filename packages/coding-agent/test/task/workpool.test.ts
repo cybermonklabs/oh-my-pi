@@ -101,7 +101,6 @@ function execution(id: string, output?: string): StructuredSubagentResult {
 		mergeSummary: "",
 		changesApplied: null,
 		artifactsDir: "/tmp",
-		temporaryArtifacts: true,
 	};
 }
 
