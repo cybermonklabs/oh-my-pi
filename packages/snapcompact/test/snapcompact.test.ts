@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import * as natives from "@oh-my-pi/pi-natives";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	type Archive,
@@ -60,6 +61,11 @@ import {
 	viewWithoutThinking,
 	wrap,
 } from "../src";
+import { hideUncoveredGlyph, UNCOVERED_GLYPH } from "./helpers/uncovered-glyph";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 // Small frames keep render time negligible. Legacy 5x8 shape: 320px → 64 cols
 // x 40 rows = 2560 chars. Default (anthropic 8x8r-bw): 40 cols x 20 rows = 800.
@@ -251,11 +257,12 @@ describe("scanRenderability", () => {
 		expect(await scanRenderability(text)).toMatchObject({ isSafe, unrenderableRatio: isSafe ? 0 : 1 });
 	});
 
-	// U+0378 is unassigned: no face has a glyph for it, so it prints as ? up to 5% of the transcript.
+	// A glyph no face covers prints as ? up to 5% of the transcript.
 	it.each([
-		[`${"a".repeat(200)}\u{378}`, true, 1 / 201],
-		[`${"a".repeat(10)}${"\u{378}".repeat(5)}`, false, 5 / 15],
+		[`${"a".repeat(200)}${UNCOVERED_GLYPH}`, true, 1 / 201],
+		[`${"a".repeat(10)}${UNCOVERED_GLYPH.repeat(5)}`, false, 5 / 15],
 	])("counts the glyphs %j prints as ?", async (text, isSafe, ratio) => {
+		hideUncoveredGlyph();
 		const res = await scanRenderability(text);
 		expect(res.isSafe).toBe(isSafe);
 		expect(res.unrenderableRatio).toBeCloseTo(ratio, 5);
@@ -968,7 +975,8 @@ describe("compact", () => {
 	});
 
 	it("keeps the entire transcript as text when too many characters cannot be covered", async () => {
-		const text = `${"readable history ".repeat(100)}${"\u{378}".repeat(200)}`;
+		hideUncoveredGlyph();
+		const text = `${"readable history ".repeat(100)}${UNCOVERED_GLYPH.repeat(200)}`;
 		const options = { shape: SHAPES.openai, frameSize: 64, maxFrames: 1 };
 		expect(await frames(text, options)).toBe(0);
 		expect(await renderMany(text, options)).toEqual([]);
@@ -988,11 +996,19 @@ describe("compact", () => {
 		expect(archive.text).not.toMatch(/\p{Co}/u);
 	});
 	it("frames a history whose few uncoverable characters print as ? without rewriting its text", async () => {
-		const archive = archiveOf(await compactWith([user(`${"readable history ".repeat(200)}\u{378} tail`)]))!;
+		hideUncoveredGlyph();
+		const rasterize = vi.spyOn(natives, "renderSnapcompactPng");
+		const half = "readable history ".repeat(100);
+		const archive = archiveOf(await compactWith([user(`${half}${UNCOVERED_GLYPH}${half}${UNCOVERED_GLYPH} tail`)]))!;
 		expect(archive.frames.length).toBeGreaterThan(0);
+		// The first character sits mid-history, in the imaged middle: its frame prints it as ?.
+		expect(archive.textHead).not.toContain(UNCOVERED_GLYPH);
+		const framed = rasterize.mock.calls.map(([text]) => text).join("");
+		expect(framed).not.toContain(UNCOVERED_GLYPH);
+		expect(framed.split("?")).toHaveLength(2);
 		// The stored source and the plain-text edge keep the character; only frame pixels fall back.
-		expect(archive.text).toContain("\u{378} tail");
-		expect(archive.textTail).toContain("\u{378} tail");
+		expect(archive.text).toContain(`${half}${UNCOVERED_GLYPH}${half}${UNCOVERED_GLYPH} tail`);
+		expect(archive.textTail).toContain(`${UNCOVERED_GLYPH} tail`);
 	});
 
 	it("re-renders later compactions from the kept source text, keeping the original head", async () => {

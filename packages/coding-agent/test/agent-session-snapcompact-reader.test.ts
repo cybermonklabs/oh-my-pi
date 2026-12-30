@@ -24,6 +24,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { rejectionOf } from "./helpers/rejection";
 import * as harness from "./helpers/t-agent-session-7";
 import { toolSession } from "./helpers/ucodingagen7";
+import { hideUncoveredGlyph, UNCOVERED_GLYPH } from "./helpers/uncovered-glyph";
 
 const REASONING = "PRIVATE-REASONING";
 const NO_REASONING = ["¶think:", REASONING];
@@ -501,15 +502,16 @@ describe("snapcompact archive read by another model", () => {
 	});
 
 	it.each([
-		["no installed font covers it", (capacity: number) => "abcd0123\u0378".repeat(4 * capacity)],
+		["no installed font covers it", (capacity: number) => `abcd0123${UNCOVERED_GLYPH}`.repeat(4 * capacity)],
 		[
 			"its frames would hold the glyphs no font covers",
 			(capacity: number) =>
-				`${"abcd0123".repeat((35 * capacity) / 8)}${"\u0378".repeat(capacity / 2)}${"abcd0123".repeat(capacity / 8)}`,
+				`${"abcd0123".repeat((35 * capacity) / 8)}${UNCOVERED_GLYPH.repeat(capacity / 2)}${"abcd0123".repeat(capacity / 8)}`,
 		],
 	])(
 		"sends a model that reads another frame shape the archive as text within its window share when %s",
 		async (_, source) => {
+			hideUncoveredGlyph();
 			const reader = await setup(gpt);
 			// Two frames of this shape fit the archive share (0.6 of the compaction threshold, less the text edges) of
 			// either window, so both readers share one render, and the smaller reads after the larger warmed it.
