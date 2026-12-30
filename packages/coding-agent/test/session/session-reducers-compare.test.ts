@@ -20,9 +20,10 @@
  *   between two reads counts as well;
  * - after a full collection at every 25th seed and after the last, the resume records still reachable
  *   (`reachableRecords`) stay within `RETAINED_RECORD_LIMIT`. The count follows each record's reducer states
- *   (`resume.reducers`), not what they hold: a store that keeps copies of records is bounded by `RSS_BUDGET` alone,
- *   and one that keeps the records themselves passes while it keeps 40 or fewer (the limit, less the 24 that a clean
- *   run leaves reachable).
+ *   (`resume.reducers`), not what they hold: a store that keeps copies of records is bounded by `RSS_BUDGET` alone.
+ *   A store that keeps the records themselves surely passes while it keeps 40 or fewer (the limit, less the most that a
+ *   clean run leaves reachable, 24), but 40 is not where it fails: it fails at a collection where it keeps more than
+ *   the limit less what a clean run leaves reachable there (8 to 24 in the clean runs), so more than 40 to 56.
  */
 import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -195,14 +196,16 @@ if (inComparisonProcess) {
 			await Bun.write(process.env.REDUCER_REPORT, `${JSON.stringify(summary, null, 2)}\n`);
 		// The timers the comparison left behind run here (`TIMER_DRAIN_MS`); no condition to await can say when.
 		await Bun.sleep(TIMER_DRAIN_MS);
-		// The process's high-water mark over its whole life: what the hook and those timers took counts too. A mark no
-		// higher than the cases' highest reading (`peakRss`) is one that a case has already checked and named.
+		// The process's high-water mark over its whole life: what the hook and those timers took counts too. A case that
+		// read a mark over the budget has failed and named it, and a later read of that same mark can be up to
+		// `OWN_PEAK_SLACK` higher (the counters' lag), so only a mark above that is one that no case named.
 		const lifeMaxRss = maxRss();
 		const lifeVmHwm = vmHwm();
 		const lifePeak = Math.max(lifeMaxRss, lifeVmHwm ?? 0);
-		if (lifePeak > RSS_BUDGET && lifePeak > peakRss) {
+		const namedPeak = peakRss > RSS_BUDGET ? peakRss + OWN_PEAK_SLACK : RSS_BUDGET;
+		if (lifePeak > namedPeak) {
 			throw new Error(
-				`Reducer comparison process's RSS high-water mark was ${lifePeak} B (maxRSS ${lifeMaxRss} B; VmHWM ${lifeVmHwm ?? "unread"} B) at the end of its afterAll, over its budget of ${RSS_BUDGET} B`,
+				`Reducer comparison process's RSS high-water mark was ${lifePeak} B (maxRSS ${lifeMaxRss} B; VmHWM ${lifeVmHwm ?? "unread"} B) at the end of its afterAll, over its budget of ${RSS_BUDGET} B (the cases read at most ${peakRss} B)`,
 			);
 		}
 	});
@@ -366,15 +369,25 @@ async function compareSeeds(generator: Generator, name: string): Promise<void> {
 }
 
 /**
- * What the comparison process left: its exit, whether its deadline killed it, its output, its JUnit rows by name (the
- * failure, or `undefined` for a row that passed) and the summary its `afterAll` printed.
+ * One testcase of the comparison process's JUnit report: its name, its `classname` (the describe block or file it ran
+ * in) and its failure, or `undefined` when it passed.
+ */
+interface JunitRow {
+	name: string;
+	classname: string | undefined;
+	failure: string | undefined;
+}
+/**
+ * What the comparison process left: its exit, whether its deadline killed it, its output, every testcase of its JUnit
+ * report in the report's order (bun names each hook that throws `(unnamed)`, so one name can hold several failures)
+ * and the summary its `afterAll` printed.
  */
 interface ComparisonRun {
 	exitCode: number;
 	signalCode: string | null;
 	timedOut: boolean;
 	output: string;
-	rows: Map<string, string | undefined>;
+	rows: JunitRow[];
 	summary: { cases?: Record<string, { peakReads?: number; records?: number; collections?: number }> } | undefined;
 }
 /** One comparison process for both rows, so its RSS covers both generators, as this file's one process did before. */
@@ -435,10 +448,16 @@ async function runComparison(): Promise<ComparisonRun> {
 	for (const line of lines) if (line.startsWith('{"generator":') || line.startsWith('{"first":')) console.log(line);
 	const summary = lines.findLast(line => line.startsWith('{"first":'));
 	const xml = (await Bun.file(report).exists()) ? await Bun.file(report).text() : "";
-	const rows = new Map<string, string | undefined>();
+	const rows: JunitRow[] = [];
 	for (const [, attributes, body = ""] of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>(.*?)<\/testcase>)/gs)) {
 		const name = /\bname="([^"]*)"/.exec(attributes)?.[1];
-		if (name !== undefined) rows.set(name, junitFailure(body));
+		const classname = /\bclassname="([^"]*)"/.exec(attributes)?.[1];
+		if (name === undefined) continue;
+		rows.push({
+			name: unescapeXml(name),
+			classname: classname && unescapeXml(classname),
+			failure: junitFailure(body),
+		});
 	}
 	return {
 		exitCode,
@@ -454,24 +473,30 @@ async function runComparison(): Promise<ComparisonRun> {
 function junitFailure(body: string): string | undefined {
 	if (!/<(?:failure|error)\b/.test(body)) return undefined;
 	const message = /\bmessage="([^"]*)"/.exec(body)?.[1];
-	const text = body.replace(/<[^>]*>/g, "").trim() || message || "a failure with no text";
+	return unescapeXml(body.replace(/<[^>]*>/g, "").trim() || message || "a failure with no text");
+}
+
+/** Text from the JUnit report's XML: its numeric and five named escapes decoded (bun writes `&apos;` for `'`). */
+function unescapeXml(text: string): string {
 	return text
 		.replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code)))
 		.replace(/&quot;/g, '"')
+		.replace(/&apos;/g, "'")
 		.replace(/&lt;/g, "<")
 		.replace(/&gt;/g, ">")
 		.replace(/&amp;/g, "&");
 }
 
 /**
- * The comparison process's failures outside its named rows: its failed JUnit rows of other names (bun writes a hook
- * that throws as `(unnamed)`), and the errors thrown while no test ran (a timer the cases left behind), which bun
- * writes as no testcase, only in its output under "# Unhandled error between tests" and in its count of errors.
+ * The comparison process's failures outside its named rows: each of its failed JUnit testcases of other names, those
+ * that share a name too (bun names every hook that throws `(unnamed)`, a describe block's and the file's alike), and
+ * the errors thrown while no test ran (a timer the cases left behind), which bun writes as no testcase, only in its
+ * output under "# Unhandled error between tests" and in its count of errors.
  */
 function failuresOutsideRows(run: ComparisonRun): string[] {
-	const rows = [...run.rows]
-		.filter(([name, text]) => text !== undefined && !CASES.some(named => named.row === name))
-		.map(([name, text]) => `"${name}": ${text?.slice(0, 2000)}`);
+	const rows = run.rows
+		.filter(({ name, failure }) => failure !== undefined && !CASES.some(named => named.row === name))
+		.map(({ name, classname, failure }) => `"${name}" in "${classname ?? "unread"}": ${failure?.slice(0, 2000)}`);
 	const unhandled = run.output
 		.split(/^# Unhandled error between tests$/m)
 		.slice(1)
@@ -501,10 +526,10 @@ async function expectComparisonRow(row: string, generator: string): Promise<void
 		const end = run.timedOut ? `its deadline of ${COMPARISON_DEADLINE_MS} ms` : run.signalCode;
 		throw new Error(`The comparison process ended on ${end}: ${tail}`);
 	}
-	if (!run.rows.has(row)) {
+	if (!run.rows.some(({ name }) => name === row)) {
 		throw new Error(`UNKNOWN: the comparison process's report holds no row "${row}" (exit ${run.exitCode}): ${tail}`);
 	}
-	const failure = run.rows.get(row);
+	const failure = rowFailure(run, row);
 	const outside = failuresOutsideRows(run);
 	const alsoOutside = outside.length > 0 ? `; it also failed outside the named rows: ${outside.join("; ")}` : "";
 	if (failure !== undefined) {
@@ -513,7 +538,7 @@ async function expectComparisonRow(row: string, generator: string): Promise<void
 	if (outside.length > 0) {
 		throw new Error(`The comparison process failed outside the named rows: ${outside.join("; ")}: ${tail}`);
 	}
-	if (run.exitCode !== 0 && CASES.every(named => run.rows.get(named.row) === undefined)) {
+	if (run.exitCode !== 0 && CASES.every(named => rowFailure(run, named.row) === undefined)) {
 		throw new Error(
 			`The comparison process exited ${run.exitCode} with neither named row failed and no other failure found: ${tail}`,
 		);
@@ -524,6 +549,11 @@ async function expectComparisonRow(row: string, generator: string): Promise<void
 			`UNKNOWN: the comparison process's summary shows no high-water mark read, resume record or full collection in the ${generator} case: ${tail}`,
 		);
 	}
+}
+
+/** The failure of the comparison process's row `row`: its first failed testcase of that name, if any. */
+function rowFailure(run: ComparisonRun, row: string): string | undefined {
+	return run.rows.find(({ name, failure }) => name === row && failure !== undefined)?.failure;
 }
 
 const CASES = [
