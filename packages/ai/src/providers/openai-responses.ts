@@ -34,7 +34,7 @@ import { createAbortSourceTracker } from "../utils/abort";
 import { sendsAdditionalTools } from "../utils/tool-carry";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import type { RawHttpRequestDump } from "../utils/http-inspector";
+import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
@@ -1273,11 +1273,13 @@ const streamOpenAIResponsesOnce = (
 								strictRetryAvailable &&
 								!requestSignal.aborted &&
 								(compiledGrammarTooLarge ||
-									shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
+									(shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
 										model,
 										strictToolsApplied: activeStrictToolsApplied,
 										tools: context.tools,
-									}));
+									}) &&
+										(!isAppendOnlyModel(model) ||
+											refusesKeptStrictTool(error, capturedErrorResponse, activeParams.tools))));
 							if (canRetryWithoutStrictTools) {
 								strictRetryAvailable = false;
 								forceDisableStrictTools = true;
@@ -2084,14 +2086,18 @@ export function buildParams(
 	let wireToolNames: ReadonlyMap<string, string> | undefined;
 	if (context.tools) {
 		const emittedTools: Tool[] = [];
-		const tools = convertTools(
+		// An append-only model's strict fallback drops only `strict` and keeps each declaration's bytes: the
+		// declared tools are part of the prefix its reasoning is bound to.
+		const keepStrictSchemas = appendOnly && disableStrictTools && model.compat.supportsStrictMode !== false;
+		const converted = convertTools(
 			context.tools,
-			strictMode,
+			strictMode || keepStrictSchemas,
 			model,
 			undefined,
 			emittedTools,
 			hasResponsesVideoItems(messages),
 		);
+		const tools = keepStrictSchemas ? converted.map(withoutToolStrict) : converted;
 		params.tools = tools;
 		strictToolsApplied ||= tools.some(t => (t as { strict?: boolean }).strict === true);
 		if (toolNaming) {
@@ -2316,6 +2322,35 @@ export function mapOpenAIResponsesToolChoiceForTools(
 function withoutSchemaPatterns(tool: OpenAITool): OpenAITool {
 	if (tool.type !== "function" || !tool.parameters) return tool;
 	return { ...tool, parameters: stripSchemaPatterns(tool.parameters) };
+}
+
+/** `tool` without its `strict` flag. */
+function withoutToolStrict(tool: OpenAITool): OpenAITool {
+	if (tool.type !== "function" || !("strict" in tool)) return tool;
+	const { strict: _strict, ...declaration } = tool;
+	// The wire type lists `strict` as required, but the API takes a declaration without it, as `convertTools` sends.
+	return declaration as OpenAITool;
+}
+
+/**
+ * Whether a strict-schema refusal may take an append-only model's strict fallback: it names no function,
+ * or a function the refused request declared top-level with `strict: true`. A refusal that names a tool an
+ * `additional_tools` item carries, or one the request never declared, changes no declaration.
+ */
+function refusesKeptStrictTool(
+	error: unknown,
+	captured: CapturedHttpErrorResponse | undefined,
+	tools: readonly OpenAITool[] | undefined,
+): boolean {
+	const text = [error instanceof Error ? error.message : undefined, captured?.bodyText]
+		.filter((part): part is string => typeof part === "string")
+		.join("\n");
+	const name =
+		/\b(?:invalid schema for function|invalid tool parameters schema for(?: function)?)\s+(['"`])([^'"`\r\n]+)\1/i.exec(
+			text,
+		)?.[2];
+	if (name === undefined) return true;
+	return tools?.some(tool => tool.type === "function" && tool.strict === true && tool.name === name) ?? false;
 }
 
 /** @internal Exported for tests. */
