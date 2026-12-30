@@ -302,6 +302,31 @@ describe("a return to the requested model inside a run", () => {
 		expect(requested.slice(4)).toEqual([SONNET]);
 	});
 
+	it.each([
+		{ until: "the next prompt", picked: undefined, asked: [MINI, SONNET, SONNET] },
+		{ until: "a person picks a model", picked: GPT4O, asked: [MINI, SONNET, GPT4O] },
+	])("does not send a model of OpenAI the content it refused with cyber_policy, until $until", async setup => {
+		const box: { session?: AgentSession } = {};
+		const { call, ...tools } = stepTool(async () => {
+			if (setup.picked) await box.session!.setModel(bundled(setup.picked));
+		});
+		const refused = { throw: "This content was flagged for possible cybersecurity risk. (code=cyber_policy)" };
+		const { session, requested } = h.fallback({
+			model: MINI,
+			chains: [SONNET],
+			...tools,
+			respond: {
+				[MINI]: [refused, { content: ["ok"] }],
+				[SONNET]: [{ content: [call("one")] }, { content: ["ok"] }],
+			},
+		});
+		box.session = session;
+		await turn(session, "Work");
+		expect(requested).toEqual(setup.asked);
+		await turn(session, "Go on");
+		expect(requested.slice(setup.asked.length)).toEqual([setup.picked ?? MINI]);
+	});
+
 	it("does not happen past the session's cost cap", async () => {
 		const advance = frozenClock();
 		const box: { session?: AgentSession } = {};

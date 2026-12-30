@@ -653,6 +653,11 @@ export interface SessionMaintenanceHost {
 	modelFallbackDisabled?(): boolean;
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
+	/**
+	 * The fallback a session held by `retry.fallbackReturn: compaction` stays on; undefined when nothing holds it. Its
+	 * compaction goes there first, not to the requested model, which the hold keeps from the whole context.
+	 */
+	heldFallback?(): Model | undefined;
 	isStreaming(): boolean;
 	/** The agent streams a run that `abort()` already stopped: it ends for good. */
 	activeRunStopped(): boolean;
@@ -1026,7 +1031,9 @@ export class SessionMaintenance {
 	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
 	 * compaction, the remote method is left out (soft summarization when it was the only one): the
 	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
-	 * everything after it.
+	 * everything after it. It is left out too while the requested model serves a session that
+	 * `retry.fallbackReturn: compaction` holds on a fallback (a resumed session before its first run):
+	 * a native compaction runs on the model that serves, and would send it the whole context.
 	 */
 	get #compactionSettings(): CompactionSettings {
 		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
@@ -1034,7 +1041,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model || !order.includes("remote")) return settings;
 		const primary = this.#host.retryFallbackPrimary?.();
-		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
+		if (primary ? canReplayRemoteCompactionFrom(model, primary) : !this.#host.heldFallback?.()) return settings;
 		const methodOrder = order.filter(method => method !== "remote");
 		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
 	}
@@ -2314,7 +2321,8 @@ export class SessionMaintenance {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
 				const document = await this.#host.generateHandoffDocument(options?.internalGuidance ?? customInstructions, {
-					model: activeModel,
+					// A held session's handoff is written by its fallback, as its summary is.
+					model: this.#host.heldFallback?.() ?? activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
 				});
@@ -5268,8 +5276,12 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
+	/**
+	 * The models a summary goes to, in order. A session held on its fallback
+	 * ({@link SessionMaintenanceHost.heldFallback}) starts there, not on the requested model.
+	 */
 	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
-		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
+		return this.resolveCompactionModelCandidates(this.#host.heldFallback?.() ?? this.#model, availableModels, filter);
 	}
 
 	resolveCompactionModelCandidates(
@@ -7939,7 +7951,8 @@ export class SessionMaintenance {
 			// configured preference.
 			let handoffDocument: string | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
-				const model = this.#model;
+				// A held session's handoff is written by its fallback, as its summary is.
+				const model = this.#host.heldFallback?.() ?? this.#model;
 				if (!model) throw new Error("No model selected for handoff");
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,
