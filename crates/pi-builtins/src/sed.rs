@@ -10032,6 +10032,60 @@ mod tests {
 	}
 
 	#[test]
+	fn n_and_c_rows_match_gnu_sed_4_9() {
+		// One row for each behaviour of the backported `n` and `c` fixes. Each
+		// expected value is what GNU sed 4.9 printed for the same arguments,
+		// input and files. Every row runs, and the test lists each mismatch.
+		type Files = &'static [(&'static str, &'static str)];
+		let (six, five) = ("1\n2\n3\n4\n5\n6\n", "1\n2\n3\n4\n5\n");
+		let rows: [(&str, &[&str], &str, Files, &str, Files); 7] = [
+			("n goes on with the next command", &["n;d"], six, &[], "1\n3\n5\n", &[]),
+			("n under -n prints the line it read", &["-n", "n;p"], six, &[], "2\n4\n6\n", &[]),
+			("n at the last line ends the script", &["n;s/^/X/"], "a\nb\nc\n", &[], "a\nXb\nc\n", &[]),
+			(
+				"-i implies -s",
+				&["-i", "1s/^/>/", "f1", "f2"],
+				"",
+				&[("f1", "a\n"), ("f2", "b\nc\n")],
+				"",
+				&[("f1", ">a\n"), ("f2", ">b\nc\n")],
+			),
+			("negated c writes on each line", &["/2/,/3/!c\\\nX"], five, &[], "X\n2\n3\nX\nX\n", &[]),
+			("first~step c writes on each line", &["0~2c\\\nX"], five, &[], "1\nX\n3\nX\n5\n", &[]),
+			(
+				"a range end resets in each file",
+				&["-s", "1,$c\\\nCH", "f1", "f2"],
+				"",
+				&[("f1", "a\nb\nc\n"), ("f2", "p\nq")],
+				"CH\nCH\n",
+				&[],
+			),
+		];
+		let mut failed = Vec::new();
+		for (name, args, stdin, files, stdout, after) in rows {
+			let dir = tempfile::tempdir().unwrap();
+			for (file, content) in files {
+				std::fs::write(dir.path().join(file), content).unwrap();
+			}
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+			let got: Vec<String> = after.iter().map(|(file, _)| read(file)).collect();
+			let want: Vec<&str> = after.iter().map(|(_, content)| *content).collect();
+			let ok = code == 0 && capture.out() == stdout && got == want;
+			println!(
+				"{} {name}: {args:?} exit {code} stdout {:?} files {got:?} stderr {:?}",
+				if ok { "PASS" } else { "FAIL" },
+				capture.out(),
+				capture.err(),
+			);
+			if !ok {
+				failed.push(name);
+			}
+		}
+		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:?}");
+	}
+
+	#[test]
 	fn builtin_matches_word_boundaries_in_regexes() {
 		// `\b` is a word boundary in substitutions and addresses, BRE and ERE alike.
 		let (code, capture) =
