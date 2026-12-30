@@ -3453,8 +3453,11 @@ export class TurnRecovery {
 		// The newest failed reply of `requested`: it has the whole error text, which the cooldown's record does not keep.
 		let failed: AssistantMessage | undefined;
 		let switchChecked = false;
-		// The trigger of the router's newest move to a fallback: `null` when that move records none.
+		// The trigger of the router's newest move to a fallback: `null` when that move records none. A move writes its
+		// own cause first, then one entry for each candidate the effort cap passed over on the way (`#moveToFallback`),
+		// all adjacent and naming the same model: the trigger is the first entry's. `moveAt` is the entry read last.
 		let moveTrigger: string | null | undefined;
+		let moveAt: { index: number; model: string } | undefined;
 		let answer: AssistantMessage | undefined;
 		let answerIndex = 0;
 		const added: AgentMessage[] = [];
@@ -3476,8 +3479,12 @@ export class TurnRecovery {
 			if (entry.type === "model_change") {
 				// The router's move to a fallback, or its return, is the route serving the session, not a choice.
 				if (isRouterModelChange(entry)) {
-					if (entry.resolvedModelIsFallback === true && moveTrigger === undefined) {
+					if (
+						entry.resolvedModelIsFallback === true &&
+						(moveAt === undefined || (moveAt.index === index + 1 && moveAt.model === entry.model))
+					) {
 						moveTrigger = entry.fallback?.trigger ?? null;
+						moveAt = { index, model: entry.model };
 					}
 					continue;
 				}

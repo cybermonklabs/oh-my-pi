@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -848,6 +849,35 @@ describe("retry.fallbackReturn", () => {
 				.getBranch()
 				.filter(entry => entry.type === "custom" && entry.customType === "model-cooldown");
 			expect(local).toEqual([]);
+			pastCooldown(OPUS_ROUTE);
+			await turn(live, "third");
+			expect(routesOf(requests)).toEqual([OPUS_ROUTE, GPT_ROUTE, want]);
+		},
+	);
+
+	it.each([
+		{ fallbackReturn: "cooldown", want: OPUS_ROUTE },
+		{ fallbackReturn: "compaction", want: GPT_ROUTE },
+	])(
+		"$fallbackReturn: a model the effort cap passed over on the way to the fallback does not hide why the session left Opus ($want)",
+		async ({ fallbackReturn, want }) => {
+			// The move to GPT records its own cause (Opus cooling), then one entry for the capped model it passed over.
+			const capped = "openrouter/deepseek/deepseek-v4-pro";
+			const { live, requests } = detour(RATE_LIMITED, {
+				chains: { [OPUS_ROUTE]: [capped, GPT_ROUTE] },
+				settings: { "retry.fallbackReturn": fallbackReturn },
+				answer: () => ({ content: ["ok"] }),
+				extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+			});
+			await turn(live, "first, on Opus");
+			rows.registry.suppressSelector(OPUS_ROUTE, Date.now() + MINUTE_MS, { cause: "rate limit" });
+			await turn(live, "second, while another session's cooldown holds Opus");
+			const moves = live.sessionManager
+				.getBranch()
+				.flatMap(entry =>
+					entry.type === "model_change" && entry.resolvedModelIsFallback === true ? [entry.fallback?.trigger] : [],
+				);
+			expect(moves).toEqual(["request-error", "effort-cap"]);
 			pastCooldown(OPUS_ROUTE);
 			await turn(live, "third");
 			expect(routesOf(requests)).toEqual([OPUS_ROUTE, GPT_ROUTE, want]);
