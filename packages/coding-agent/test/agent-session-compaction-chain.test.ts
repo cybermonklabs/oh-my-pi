@@ -41,6 +41,9 @@ describe("automatic compaction method chain", () => {
 		const extensionRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
 			pi.on("session_stop", () => {
 				state.stopHooks++;
+				const answer = state.stopAnswer;
+				state.stopAnswer = undefined;
+				return answer;
 			});
 			if (!hookSummarizes) return;
 			pi.on("session_before_compact", event => ({ compaction: compactionResult(event.preparation) }));
@@ -74,6 +77,8 @@ describe("automatic compaction method chain", () => {
 			methods: [] as string[],
 			passesBefore: [] as number[],
 			stopHooks: 0,
+			/** The next stop pass's answer, given once. */
+			stopAnswer: undefined as { decision: "block"; reason: string } | undefined,
 		};
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "warning") state.notices.push(event.message);
@@ -131,14 +136,23 @@ describe("automatic compaction method chain", () => {
 	});
 
 	it.each([
-		{ name: "blocks follow-up turns while over the ceiling", input: 190_000, stops: 0 },
-		{ name: "allows follow-up turns under it", input: 1_000, stops: 1 },
-	])("$name", async ({ input, stops }) => {
-		const state = await start(["shake"], [{ content: ["done"], usage: { input } }]);
+		{ name: "blocks follow-up turns while over the ceiling", input: 190_000, stops: 1, calls: 1 },
+		{ name: "allows follow-up turns under it", input: 1_000, stops: 2, calls: 2 },
+	])("$name", async ({ input, stops, calls }) => {
+		const state = await start(
+			["shake"],
+			[
+				{ content: ["done"], usage: { input } },
+				{ content: ["more"], usage: { input } },
+			],
+		);
+		// A stop hook asks once for another turn: only a run under the ceiling takes it. Over the ceiling the stop
+		// hooks still hear of the end, which cannot continue.
+		state.stopAnswer = { decision: "block", reason: "Keep going." };
 
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
-		expect(state.stopHooks).toBe(stops);
+		expect({ stopHooks: state.stopHooks, calls: state.mock.calls.length }).toEqual({ stopHooks: stops, calls });
 	});
 
 	it("sends a prompt that takes context over the ceiling", async () => {

@@ -275,7 +275,8 @@ describe("SDK provider-directed recovery", () => {
 		expect(session.getLastAssistantMessage()?.errorMessage).toBe(seedError(503));
 		await expectPersistedFailure(sessionManager, 503);
 		expect(providerFailures(session.agent.state.messages)).toEqual([]);
-		expect(stopErrors).toEqual([]);
+		// The stop hooks hear of the end once; their answer starts no request (above).
+		expect(stopErrors).toEqual([seedError(503)]);
 		expect(notices).toEqual([expect.stringContaining("2 attempts")]);
 	});
 
@@ -379,7 +380,8 @@ describe("SDK provider-directed recovery", () => {
 		expect(session.getLastAssistantMessage()?.errorMessage).toBe(seedError(500));
 		await expectPersistedFailure(sessionManager, 500);
 		expect(providerFailures(session.agent.state.messages)).toEqual([]);
-		expect(stopErrors).toEqual([]);
+		// The stop hooks hear of the end once; their answer starts no request (above).
+		expect(stopErrors).toEqual([seedError(500)]);
 		expect(notices).toHaveLength(1);
 	});
 
@@ -398,7 +400,8 @@ describe("SDK provider-directed recovery", () => {
 		expect(session.getLastAssistantMessage()?.errorMessage).toBe(seedError(429));
 		await expectPersistedFailure(sessionManager, 429);
 		expect(providerFailures(session.agent.state.messages)).toEqual([]);
-		expect(stopErrors).toEqual([]);
+		// The stop hooks hear of the end once; their answer starts no request (above).
+		expect(stopErrors).toEqual([seedError(429)]);
 		expect(notices).toHaveLength(1);
 	});
 
@@ -419,7 +422,8 @@ describe("SDK provider-directed recovery", () => {
 		expect(continueCall.mock.calls.map(([, options]) => options?.queuedOnly)).toEqual([true]);
 		await expectPersistedFailure(sessionManager, 429);
 		expect(providerFailures(session.agent.state.messages)).toEqual([]);
-		expect(stopErrors).toEqual([]);
+		// The stop hooks hear of the end once; their answer starts no request (above).
+		expect(stopErrors).toEqual([seedError(429)]);
 		expect(notices).toHaveLength(1);
 	});
 
