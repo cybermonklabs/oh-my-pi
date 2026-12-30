@@ -98,8 +98,10 @@ export interface TtsrCoordinatorHost {
 	sessionGeneration(): number;
 	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
 	persistAppendedMessage(message: CustomMessage): void;
-	/** Records that the live context dropped a stored failed turn, so a rebuild drops it too; never rejects. */
-	recordDroppedTurn(message: AssistantMessage): Promise<void>;
+	/** Resolves once every message that ended so far is stored, or its write failed. */
+	messagesStored(): Promise<void>;
+	/** Records that a stored turn leaves the live context, so a rebuild leaves it out too. */
+	recordDroppedTurn(message: AssistantMessage): void;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -848,6 +850,9 @@ export class TtsrCoordinator {
 				// tool execution and appends its aborted assistant later. Appending first would leave that
 				// assistant as the tail and the continuation would have nothing to resume from.
 				await this.#host.agent.waitForIdle();
+				// Discard mode records what it drops, by the entries of the stored turns.
+				const discard = this.#manager?.getSettings().contextMode === "discard";
+				if (discard) await this.#host.messagesStored();
 				if (this.#retryToken !== retryToken) {
 					this.resolveResume();
 					return;
@@ -862,8 +867,9 @@ export class TtsrCoordinator {
 					this.#cancelRetry();
 					return;
 				}
+				this.#abortPending = false;
 				this.#dropLoopToolBuckets();
-				if (this.#manager?.getSettings().contextMode === "discard") {
+				if (discard) {
 					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
 					// provider 400), the hook context the loop appends right after them, and the empty aborted
 					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
@@ -875,44 +881,32 @@ export class TtsrCoordinator {
 					if (target.role === "assistant") {
 						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
 					}
+					const isDropped = (message: AgentMessage, index: number): message is AssistantMessage =>
+						message.role === "assistant" &&
+						(index === targetAssistantIndex ||
+							(index > targetAssistantIndex &&
+								message.stopReason === "aborted" &&
+								message.content.length === 0));
+					// Recorded first: a crash before the live context changes must not bring the discarded text back.
+					for (const [index, message] of messages.entries()) {
+						if (isDropped(message, index)) this.#host.recordDroppedTurn(message);
+					}
 					let followsDroppedResult = false;
-					const droppedTurns: AssistantMessage[] = [];
 					this.#host.agent.replaceMessages(
 						messages.filter((message, index) => {
-							if (index === targetAssistantIndex) {
-								if (message.role === "assistant") droppedTurns.push(message);
-								return false;
-							}
+							if (isDropped(message, index)) return false;
 							if (message.role === "toolResult") {
-								followsDroppedResult = toolCallIds.has(message.toolCallId);
+								// An earlier turn may have used the same call id.
+								followsDroppedResult = index > targetAssistantIndex && toolCallIds.has(message.toolCallId);
 								return !followsDroppedResult;
 							}
 							const hookContext =
 								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
 							followsDroppedResult = false;
-							if (hookContext) return false;
-							const emptyAborted =
-								index > targetAssistantIndex &&
-								message.role === "assistant" &&
-								message.stopReason === "aborted" &&
-								message.content.length === 0;
-							if (emptyAborted) droppedTurns.push(message);
-							return !emptyAborted;
+							return !hookContext;
 						}),
 					);
-					await Promise.all(droppedTurns.map(turn => this.#host.recordDroppedTurn(turn)));
-					if (this.#retryToken !== retryToken) {
-						this.resolveResume();
-						return;
-					}
-					if (signal.aborted || this.#host.promptGeneration() !== generation) {
-						this.#cancelRetry();
-						return;
-					}
 				}
-				// Held until here: the interrupted reply's `message_end` can reach `onAssistantMessageEnd` this late,
-				// where only the latch keeps it from clearing the injection and opening the resume gate.
-				this.#abortPending = false;
 				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };

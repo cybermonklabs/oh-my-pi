@@ -716,7 +716,8 @@ export function buildBranchContext(
 
 	const replacedEntryIds = new Set<string>();
 	const replacedToolCallIds = new Set<string>();
-	// Hook context right after the results of a dropped turn left the live context with them.
+	// Hook context right after the results of a dropped turn left the live context with them. The turn's mark follows all
+	// of these, so a message behind it is none.
 	let afterReplacedResult = false;
 	if (!options?.transcript) {
 		for (const entry of path) {
@@ -733,11 +734,14 @@ export function buildBranchContext(
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		const followsReplacedResult = afterReplacedResult;
-		if (entry.type === "message" || entry.type === "custom_message") afterReplacedResult = false;
+		if (entry.type === "message" || entry.type === "custom_message" || retryReplacedTurn(entry)) {
+			afterReplacedResult = false;
+		}
 		if (entry.type === "message") {
 			if (options?.transcript) {
 				pushMessage(entry.message);
 			} else if (entry.message.role === "assistant") {
+				replacedToolCallIds.clear();
 				const { retryRecovery, continued, stopReason, errorRequiresCompaction } = entry.message;
 				if (
 					(retryRecovery && continued !== true) ||
@@ -1190,7 +1194,9 @@ export function buildBranchContext(
 			messages.splice(i, 1);
 			const removed: LeftOutTurn[] = [message];
 			if (droppedToolCallIds.size > 0) {
-				for (let j = messages.length - 1; j >= i; j--) {
+				// A provider may use a call id again: the results of a later turn are not this one's.
+				const nextTurn = messages.findIndex((later, index) => index >= i && later.role === "assistant");
+				for (let j = (nextTurn < 0 ? messages.length : nextTurn) - 1; j >= i; j--) {
 					const candidate = messages[j];
 					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
 						messages.splice(j, 1);

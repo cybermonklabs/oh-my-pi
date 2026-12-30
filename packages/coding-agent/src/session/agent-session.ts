@@ -585,6 +585,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { expandLeftOutTurns } from "./left-out-turns";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
@@ -3237,6 +3238,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			appendSessionMessage: message => this.#appendSessionMessage(message),
 			persistAppendedMessage: message => this.#persistAppendedMessage(message),
+			messagesStored: () => this.#messageEndPersistenceTail,
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			setModelWithProviderSessionReset: model => this.#setModelWithProviderSessionReset(model),
@@ -3647,10 +3649,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
 			persistAppendedMessage: message => this.#persistAppendedMessage(message),
-			recordDroppedTurn: message =>
-				this.#recovery
-					.recordDroppedTurn(message)
-					.catch(error => logger.warn("Recording a dropped turn failed", { error: String(error) })),
+			messagesStored: () => this.#messageEndPersistenceTail,
+			recordDroppedTurn: message => this.#recovery.recordDroppedTurn(message),
 		};
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
 		this.#extensionRunner?.setApprovalModeReader?.(() => this.#tools.getApprovalMode());
@@ -3728,12 +3728,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const streamGuardsHost: StreamGuardsHost = {
 			agent: this.agent,
 			settings: this.settings,
-			sessionManager: this.sessionManager,
 			isDisposed: () => this.#isDisposed,
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
+			persistAppendedMessage: message => this.#persistAppendedMessage(message),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
@@ -5882,9 +5882,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Stores the input a continuation takes, appended to the context without a `message_end`, as that event would. */
 	#persistAppendedMessage(message: CustomMessage): void {
 		message.startedTurn = true;
-		this.#queueMessageEndPersistence(message, this.#promptGeneration).catch(error =>
-			logger.warn("Persisting an appended message failed", { error: String(error) }),
-		);
+		this.#messageEndPersistenceTail = this.#messageEndPersistenceTail
+			.then(async () => {
+				// An abort ends the prompt, not the context that holds the message. Another session replaces that context.
+				if (!this.agent.state.messages.includes(message)) return;
+				await this.#persistMessageEnd(message, this.#promptGeneration);
+			})
+			.catch(error => logger.warn("Persisting an appended message failed", { error: String(error) }));
 	}
 
 	async #waitForSessionMessagePersistence(message: AgentMessage): Promise<void> {
@@ -6895,7 +6899,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					) {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
-					if (msg.stopReason === "error") await this.#recovery.recordDroppedTurn(msg);
+					if (msg.stopReason === "error") await this.#recovery.recordTurnIfDropped(msg);
 					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
@@ -7029,7 +7033,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			if (msg.stopReason === "error") await this.#recovery.recordDroppedTurn(msg);
+			if (msg.stopReason === "error") await this.#recovery.recordTurnIfDropped(msg);
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
 			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
@@ -7616,7 +7620,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Find the last assistant message in agent state (including aborted ones) */
 	#findLastAssistantMessage(): AssistantMessage | undefined {
-		const messages = this.agent.state.messages;
+		const messages = expandLeftOutTurns(this.agent.state.messages);
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i];
 			if (msg.role === "assistant") {

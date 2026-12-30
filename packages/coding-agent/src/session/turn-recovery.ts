@@ -97,6 +97,7 @@ import {
 	indexBeforeExpansion,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	retryReplacedTurn,
+	withFailedTurnInPlace,
 	withoutFailedTurn,
 } from "./left-out-turns";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "./session-context";
@@ -434,6 +435,8 @@ export interface TurnRecoveryHost {
 	appendSessionMessage(message: AssistantMessage): void;
 	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
 	persistAppendedMessage(message: CustomMessage): void;
+	/** Resolves once every message that ended so far is stored, or its write failed. */
+	messagesStored(): Promise<void>;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
 	setModelWithProviderSessionReset(model: Model): Promise<void>;
@@ -1999,16 +2002,16 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		reason = "assistant-context-cleanup",
 	): void {
-		const messages = this.#host.agent.state.messages;
+		const { messages } = this.#host.agent.state;
+		const conversation = expandLeftOutTurns(messages);
 		// Rows kept out of context may trail the failed turn; they stay, the turn goes.
-		const index = lastContextIndex(messages);
-		const lastMessage = messages[index];
+		const index = lastContextIndex(conversation);
+		const lastMessage = conversation[index];
 		// Synthetic results for its unrun tool calls trail the turn; drop them with it.
-		const start = failedTurnStart(messages, index);
-		const candidate = messages[start];
+		const candidate = conversation[failedTurnStart(conversation, index)];
 		const lastAssistant: AssistantMessage | undefined = candidate?.role === "assistant" ? candidate : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.toSpliced(start, index - start + 1));
+			this.#host.agent.replaceMessages(withoutFailedTurn(messages, lastAssistant));
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -2397,7 +2400,7 @@ export class TurnRecovery {
 		// The errored assistant message is NOT the tail of state: the agent loop
 		// appends the synthetic results after it before the turn ends, so locate it
 		// by walking backwards exactly as `classifyResolvedInterruptedToolTurn` does.
-		const messages = this.#host.agent.state.messages;
+		const messages = expandLeftOutTurns(this.#host.agent.state.messages);
 		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return false;
 
@@ -2446,7 +2449,7 @@ export class TurnRecovery {
 		}
 		if (resolvedToolCallIds.length === 0) return undefined;
 
-		const messages = this.#host.agent.state.messages;
+		const messages = expandLeftOutTurns(this.#host.agent.state.messages);
 		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return undefined;
 
@@ -4274,9 +4277,7 @@ export class TurnRecovery {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 			// A retry that ends without an answer records nothing on the turn, so the drop is recorded now. It waits
 			// for the turn to be stored, which must not delay the backoff.
-			droppedTurnRecorded = this.recordDroppedTurn(message).catch(error =>
-				logger.debug("Recording a turn auto-retry dropped failed", { error: String(error) }),
-			);
+			droppedTurnRecorded = this.recordTurnIfDropped(message);
 		}
 
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
@@ -4390,7 +4391,8 @@ export class TurnRecovery {
 		const index = lastContextIndex(messages);
 		const start = failedTurnStart(messages, index);
 		const tail = messages[start];
-		if (tail?.role !== "assistant") return;
+		// A turn an earlier attempt kept to continue from is no leftover of the attempt that failed now.
+		if (tail?.role !== "assistant" || tail.continued) return;
 		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
 		logger.debug("agent active context failed assistant tail stripped positionally", {
 			stopReason: tail.stopReason,
@@ -4600,7 +4602,8 @@ export class TurnRecovery {
 				await this.#stripForToolReplay(messages, decision.replayStart);
 			} else if (decision.replaced) {
 				this.#host.agent.replaceMessages(withoutFailedTurn(messages, decision.replaced));
-				await this.#recordRetryReplacedTurn(decision.replaced);
+				await this.#host.messagesStored();
+				this.#appendRetryReplacedEntry(decision.replaced);
 			}
 		}
 
@@ -4619,7 +4622,7 @@ export class TurnRecovery {
 	 */
 	#retryDecision(replayTools: boolean): { replayStart?: number; replaced?: AssistantMessage } | undefined {
 		const messages = this.#host.agent.state.messages;
-		const conversation = expandLeftOutTurns(messages) ?? messages;
+		const conversation = expandLeftOutTurns(messages);
 		const turnEnd = retryableAssistantTurnEnd(conversation);
 		if (turnEnd !== undefined) {
 			const replayStart = replayTools ? toolReplayStart(conversation) : undefined;
@@ -4652,7 +4655,7 @@ export class TurnRecovery {
 	prepareResume(): AgentMessage | undefined {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return undefined;
 		const messages = this.#host.agent.state.messages;
-		const conversation = expandLeftOutTurns(messages) ?? messages;
+		const conversation = expandLeftOutTurns(messages);
 		const end = conversationEnd(conversation);
 		let tail = end;
 		while (tail > 0 && isCutOffAssistant(conversation[tail - 1])) tail--;
@@ -4687,41 +4690,52 @@ export class TurnRecovery {
 		this.#host.persistAppendedMessage(message);
 	}
 
-	/** Marks the stored `turn`, which an automatic retry continues from, so a rebuilt context keeps it too. */
+	/** Marks `turn`, which an automatic retry continues from, in the live context and where it is stored. */
 	async #recordKeptTurn(turn: AssistantMessage): Promise<void> {
+		const { messages } = this.#host.agent.state;
+		const conversation = expandLeftOutTurns(messages);
+		const live = conversation[this.#assistantIndex(conversation, turn)];
+		if (live?.role === "assistant") {
+			live.continued = true;
+			const placed = withFailedTurnInPlace(messages, live);
+			if (placed !== messages) this.#host.agent.replaceMessages(placed);
+		}
 		const entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), turn);
 		if (entry?.type !== "message" || entry.message.role !== "assistant") return;
 		entry.message.continued = true;
-		await this.#host.sessionManager.rewriteEntries();
+		try {
+			await this.#host.sessionManager.rewriteEntries();
+		} catch (error) {
+			logger.warn("Storing the mark of a kept turn failed", { entryId: entry.id, error: String(error) });
+		}
 	}
 
 	/**
-	 * Records that the live context dropped `message`, a stored turn no retry answers, so a rebuild leaves it out too
-	 * while a manual Retry may still select it. A no-op while the live context holds the turn, for a turn the session
-	 * never stored, and for one already marked.
+	 * Records that `message`, a turn the live context drops without a retry that answers it, stays out of every rebuilt
+	 * context too, while a manual Retry may still select it. The turn and its results must be stored by now.
 	 */
-	async recordDroppedTurn(message: AssistantMessage): Promise<void> {
-		if (this.#assistantIndex(this.#host.agent.state.messages, message) >= 0) return;
-		await this.#recordRetryReplacedTurn(message, { dropped: true });
+	recordDroppedTurn(message: AssistantMessage): void {
+		this.#appendRetryReplacedEntry(message, { dropped: true });
 	}
 
-	async #recordRetryReplacedTurn(message: AssistantMessage, options?: { dropped: true }): Promise<void> {
-		try {
-			await this.#host.waitForSessionMessagePersistence(message);
-		} catch (err) {
-			logger.debug("Retry replaced-turn persistence wait failed", {
-				error: err instanceof Error ? err.message : String(err),
-			});
-		}
-		this.#appendRetryReplacedEntry(message, options);
+	/** {@link recordDroppedTurn}, unless the live context still holds `message`. */
+	async recordTurnIfDropped(message: AssistantMessage): Promise<void> {
+		if (this.#assistantIndex(expandLeftOutTurns(this.#host.agent.state.messages), message) >= 0) return;
+		await this.#host.messagesStored();
+		this.recordDroppedTurn(message);
 	}
 
+	/** A mark that cannot be stored costs the rebuilt context its accuracy, never the retry that wrote it. */
 	#appendRetryReplacedEntry(message: AssistantMessage, options?: { dropped: true }): void {
 		const branch = this.#host.sessionManager.getBranchView();
 		const entry = this.#assistantBranchEntry(branch, message);
 		if (!entry) return;
 		if (options?.dropped && branch.some(candidate => retryReplacedTurn(candidate)?.entryId === entry.id)) return;
-		this.#host.sessionManager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: entry.id, ...options });
+		try {
+			this.#host.sessionManager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: entry.id, ...options });
+		} catch (error) {
+			logger.warn("Storing the mark of a replaced turn failed", { entryId: entry.id, error: String(error) });
+		}
 	}
 
 	/** The failed turn `transcript` ends in, unless an automatic retry or an earlier Retry already replaced it. */

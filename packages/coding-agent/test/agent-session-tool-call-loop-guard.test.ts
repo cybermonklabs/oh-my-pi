@@ -58,7 +58,7 @@ describe("AgentSession tool-call loop guard", () => {
 	it("injects a hidden redirect before the next model call", async () => {
 		const bash = mockTool("bash", "1263 passed, 4 skipped");
 		const call: [string, Record<string, unknown>] = ["bash", { command: "pytest -q" }];
-		const { mock, redirects } = await run(bash, [call, call], ["wait"]);
+		const { mock, session, redirects } = await run(bash, [call, call], ["wait"]);
 
 		expect(mock.calls).toHaveLength(3);
 		const lastContext = JSON.stringify(mock.calls[2]!.context.messages);
@@ -66,6 +66,12 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(lastContext).toContain("1263 passed, 4 skipped");
 		expect(redirects).toHaveLength(1);
 		expect(redirects[0]!.display).toBe(false);
+		const stored = session.sessionManager.getBranch().slice(-3);
+		expect(stored).toMatchObject([
+			{ message: { role: "toolResult" } },
+			{ customType: "tool-call-loop-redirect", startedTurn: true },
+			{ message: { role: "assistant" } },
+		]);
 	});
 
 	it.each([

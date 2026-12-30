@@ -92,6 +92,10 @@ describe("AgentSession streaming edit preview recovery", () => {
 		expect(JSON.stringify(placeholder)).toContain("Tool execution was aborted");
 		const recoveryEntry = messages.find(m => m.role === "custom" && m.customType === "streaming-edit-recovery");
 		expect(recoveryEntry).toMatchObject({ display: false });
+		// A rebuilt context keeps the aborted turn in front of the message that answered it.
+		expect(session.sessionManager.getBranch()).toContainEqual(
+			expect.objectContaining({ customType: "streaming-edit-recovery", startedTurn: true }),
+		);
 		expect(messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "stop",

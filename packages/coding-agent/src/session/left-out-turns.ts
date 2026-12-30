@@ -140,11 +140,12 @@ export function restoreLeftOutTurns(messages: AgentMessage[]): AgentMessage[] {
 }
 
 /**
- * `messages` with every left-out turn in its place, also one at the end, as the live context held them: what Retry and
- * a bare resume decide from. Undefined when no message carries any.
+ * `messages` with every left-out turn in its place, also one at the end, as the context held them before a rebuild.
+ * Any rebuild of a running session (a tool result pruned, a compaction, a model switch) can make the message before a
+ * turn carry it, so whoever looks a failed turn up in the live context looks here.
  */
-export function expandLeftOutTurns(messages: readonly AgentMessage[]): AgentMessage[] | undefined {
-	if (!messages.some(message => getLeftOutTurns(message)?.length)) return undefined;
+export function expandLeftOutTurns(messages: readonly AgentMessage[]): readonly AgentMessage[] {
+	if (!messages.some(message => getLeftOutTurns(message)?.length)) return messages;
 	return messages.flatMap(message => [message, ...(getLeftOutTurns(message) ?? [])]);
 }
 
@@ -209,10 +210,34 @@ export function withoutFailedTurn(messages: AgentMessage[], turn: AssistantMessa
 				index < at || (index > at && (message.role !== "toolResult" || !callIds.has(message.toolCallId))),
 		);
 	}
+	const carried = findCarried(messages, turn);
+	if (!carried) return messages;
+	const { carrier, turns, start, end } = carried;
+	return messages.with(carrier, withLeftOutTurns(messages[carrier], [...turns.slice(0, start), ...turns.slice(end)]));
+}
+
+/** `messages` with the carried failed turn `turn` and its results back in their place; `messages` itself for any other. */
+export function withFailedTurnInPlace(messages: AgentMessage[], turn: AssistantMessage): AgentMessage[] {
+	const carried = findCarried(messages, turn);
+	if (!carried) return messages;
+	const { carrier, turns, start, end } = carried;
+	return messages.toSpliced(
+		carrier,
+		1,
+		withLeftOutTurns(messages[carrier], turns.slice(0, start)),
+		...turns.slice(start, end - 1),
+		withLeftOutTurns(turns[end - 1], turns.slice(end)),
+	);
+}
+
+/** Where a message carries `turn`: the index of that message, its turns, and the range `turn` and its results take there. */
+function findCarried(
+	messages: readonly AgentMessage[],
+	turn: AssistantMessage,
+): { carrier: number; turns: readonly LeftOutTurn[]; start: number; end: number } | undefined {
 	const carrier = messages.findIndex(message => getLeftOutTurns(message)?.includes(turn));
-	if (carrier < 0) return messages;
+	if (carrier < 0) return undefined;
 	const turns = getLeftOutTurns(messages[carrier]) ?? [];
 	const start = turns.indexOf(turn);
-	const kept = [...turns.slice(0, start), ...turns.slice(leftOutTurnEnd(turns, start))];
-	return messages.with(carrier, withLeftOutTurns(messages[carrier], kept));
+	return { carrier, turns, start, end: leftOutTurnEnd(turns, start) };
 }

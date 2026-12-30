@@ -2,24 +2,23 @@ import { describe, expect, test } from "bun:test";
 import type { Agent, AgentEvent } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool, getEditStore } from "@oh-my-pi/pi-coding-agent/edit";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { StreamingEditGuard } from "@oh-my-pi/pi-coding-agent/session/stream-guards";
 import { formatHashlineHeader } from "@oh-my-pi/pi-coding-agent/tools/hashline-format";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
 const id = "call-edit-1";
-function createGuard(settings = Settings.isolated({ "edit.streamingAbort": true }), cwd = process.cwd()) {
+function createGuard(settings = Settings.isolated({ "edit.streamingAbort": true })) {
 	const aborts: unknown[] = [];
 	const guard = new StreamingEditGuard({
 		agent: { abort: (reason?: unknown) => aborts.push(reason) } as unknown as Agent,
 		settings,
-		sessionManager: { getCwd: () => cwd } as SessionManager,
 		isDisposed: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
+		persistAppendedMessage() {},
 	});
 	return { guard, aborts };
 }
@@ -108,7 +107,7 @@ describe("streaming edits", () => {
 			const path = "sample.txt";
 			await Bun.write(temp.join(path), "alpha\n");
 			const settings = Settings.isolated({ "edit.mode": mode, "edit.streamingAbort": true });
-			const { guard, aborts } = createGuard(settings, temp.path());
+			const { guard, aborts } = createGuard(settings);
 			const tool = new EditTool(fileToolSession(temp.path(), settings), mode);
 			const args =
 				mode === "patch"

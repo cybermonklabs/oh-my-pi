@@ -174,6 +174,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
 		persistAppendedMessage: () => {},
+		messagesStored: async () => {},
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",

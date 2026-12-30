@@ -3,7 +3,7 @@
  * session on a gateway, disposes it, opens another one from the same file, and compares the requests they send.
  */
 import { type } from "@oh-my-pi/omptype";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -245,6 +245,19 @@ function failsAfter(
 	error = { type: "overloaded_error", message: "Overloaded" },
 ): Response {
 	return eventStream(turn, [...textBlock(text), { type: "error", error }]);
+}
+
+/** A reply that streams the probe call `toolUseId` whole and then fails, so the call never runs. */
+function failsAtTool(turn: number, toolUseId: string): Response {
+	return eventStream(turn, [
+		...toolBlock(0, toolUseId, PROBE),
+		{
+			type: "message_delta",
+			delta: { stop_reason: "tool_use", stop_sequence: null },
+			usage: { output_tokens: 3 },
+		},
+		{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+	]);
 }
 
 /** A 429 before any output. */
@@ -711,22 +724,29 @@ describe("a failed turn a later turn continued from", () => {
 	);
 
 	it(
-		"stays with its results after an automatic retry kept it, and shows as retried",
+		"stays with its results when the attempt after the one it was kept for fails too",
 		async () => {
 			await run({
 				settings: retrying,
 				reply: turn =>
-					turn === 1
-						? eventStream(turn, [
-								...toolBlock(0, "toolu_kept", PROBE),
-								{
-									type: "message_delta",
-									delta: { stop_reason: "tool_use", stop_sequence: null },
-									usage: { output_tokens: 3 },
-								},
-								{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
-							])
-						: undefined,
+					turn === 1 ? failsAtTool(turn, "toolu_kept") : turn === 2 ? failsAfter(turn, "   ") : undefined,
+				live: async (session, requests) => {
+					await session.prompt("Prompt whose tool turn fails");
+					expect(requests).toHaveLength(3);
+					for (const request of requests.slice(1)) expect(toolResultOf(request, "toolu_kept")).toBeDefined();
+				},
+				reopened: continuesLive(request => expect(toolResultOf(request, "toolu_kept")).toBeDefined()),
+			});
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"stays with its results after an automatic retry kept it, and shows as retried",
+		async () => {
+			await run({
+				settings: retrying,
+				reply: turn => (turn === 1 ? failsAtTool(turn, "toolu_kept") : undefined),
 				live: async (session, requests) => {
 					await session.prompt("Prompt whose tool turn fails");
 					await session.waitForIdle();
@@ -801,6 +821,38 @@ describe("a failed turn the live context dropped", () => {
 					await session.waitForIdle();
 					expect(repliesOf(requests[1]!)).not.toContain(RULE_BREAKING);
 					await session.prompt("Next prompt after the interrupt");
+				},
+				reopened: continuesLive(request => {
+					expect(repliesOf(request)).not.toContain(RULE_BREAKING);
+					expect(textOf(request.messages)).toContain("violated user-defined rule");
+				}),
+			});
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"leaves the rule's reminder in place when an abort follows it at once",
+		async () => {
+			await run({
+				settings: ruleSettings("discard"),
+				rules: [NO_FORBIDDEN],
+				reply: breaksRule,
+				live: async (session, requests) => {
+					const append = session.agent.appendMessage.bind(session.agent);
+					let aborted: Promise<void> | undefined;
+					const appends = vi.spyOn(session.agent, "appendMessage").mockImplementation(message => {
+						append(message);
+						if (message.role !== "custom" || message.customType !== "ttsr-injection") return;
+						queueMicrotask(() => {
+							aborted = session.abort();
+						});
+					});
+					await session.prompt("Prompt whose answer breaks a rule");
+					await aborted;
+					appends.mockRestore();
+					expect(requests).toHaveLength(1);
+					await session.prompt("Next prompt after the abort");
 				},
 				reopened: continuesLive(request => {
 					expect(repliesOf(request)).not.toContain(RULE_BREAKING);
@@ -934,6 +986,119 @@ describe("a failed turn the live context dropped", () => {
 			});
 			expect(live.request.messages.map(message => message.role)).toEqual(["user", "assistant", "user"]);
 			expect(reopened.body).toEqual(live.body);
+		},
+		TIMEOUT,
+	);
+});
+
+describe("a retry whose mark cannot be stored", () => {
+	it.each<[string, (turn: number) => Response, (session: AgentSession) => { mockRestore(): void }]>([
+		[
+			"of the turn it keeps",
+			turn => failsAtTool(turn, "toolu_kept"),
+			session => vi.spyOn(session.sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("disk full")),
+		],
+		["of the turn it drops", turn => failsAfter(turn, "   "), refuseMark],
+	])(
+		"still asks the model again: the mark %s",
+		async (_label, fails, refuse) => {
+			await run({
+				settings: { "retry.enabled": true, "retry.baseDelayMs": 1 },
+				reply: turn => (turn === 1 ? fails(turn) : undefined),
+				live: async (session, requests) => {
+					const ends: boolean[] = [];
+					session.subscribe(event => {
+						if (event.type === "auto_retry_end") ends.push(event.success);
+					});
+					const refused = refuse(session);
+					await session.prompt("Prompt whose first reply fails");
+					await session.waitForIdle();
+					refused.mockRestore();
+					expect(requests).toHaveLength(2);
+					expect(ends).toEqual([true]);
+				},
+			});
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"still asks the model again on a manual Retry",
+		async () => {
+			await run({
+				reply: turn => (turn === 1 ? failsAfter(turn) : undefined),
+				live: async (session, requests) => {
+					await session.prompt("Prompt whose reply fails");
+					const refused = refuseMark(session);
+					await retry(session, requests);
+					refused.mockRestore();
+					expect(requests).toHaveLength(2);
+					expect(repliesOf(requests[1]!)).not.toContain(PARTIAL);
+				},
+			});
+		},
+		TIMEOUT,
+	);
+
+	/** Refuses the next `retry-replaced-turn` entry, as a full disk would. */
+	function refuseMark(session: AgentSession): { mockRestore(): void } {
+		const append = session.sessionManager.appendCustomEntry.bind(session.sessionManager);
+		return vi.spyOn(session.sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
+			if (customType === "retry-replaced-turn") throw new Error("disk full");
+			return append(customType, data);
+		});
+	}
+});
+
+describe("a failed turn in a session whose context is rebuilt while it runs", () => {
+	/** Rebuilds the live context from the session as an automatic retry is announced, as a model switch would. */
+	const rebuildAtRetry = (session: AgentSession) =>
+		session.subscribe(event => {
+			if (event.type !== "auto_retry_start") return;
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		});
+	it(
+		"still leaves the context when its automatic retry starts",
+		async () => {
+			const { live, reopened } = await liveAndReopened(
+				{
+					settings: { "retry.enabled": true, "retry.baseDelayMs": 5_000 },
+					reply: turn => (turn === 1 ? failsAfter(turn, "   ") : undefined),
+					live: async session => {
+						session.setThinkingLevel(ThinkingLevel.Low);
+						rebuildAtRetry(session);
+						session.subscribe(event => {
+							if (event.type === "auto_retry_start") setTimeout(() => session.abortRetry(), 50);
+						});
+						await session.prompt("Prompt that fails at low effort");
+						expect(marks(session)).toEqual([{ entryId: expect.any(String), dropped: true }]);
+					},
+				},
+				async session => {
+					session.setThinkingLevel(ThinkingLevel.High);
+					await session.prompt("Prompt after the cancelled retry");
+				},
+			);
+			expect(JSON.stringify(live.request.messages)).not.toContain('"effort":"low"');
+			expect(reopened.body).toEqual(live.body);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"goes out with its results when its automatic retry keeps it",
+		async () => {
+			await run({
+				settings: { "retry.enabled": true, "retry.baseDelayMs": 1 },
+				reply: turn => (turn === 1 ? failsAtTool(turn, "toolu_failed") : undefined),
+				live: async (session, requests) => {
+					rebuildAtRetry(session);
+					await session.prompt("Prompt whose tool turn fails");
+					expect(requests).toHaveLength(2);
+					expect(toolResultOf(requests[1]!, "toolu_failed")).toBeDefined();
+				},
+				reopened: continuesLive(),
+			});
 		},
 		TIMEOUT,
 	);

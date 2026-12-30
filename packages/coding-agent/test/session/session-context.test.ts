@@ -455,6 +455,60 @@ describe("failed turns a session stored without a mark", () => {
 	});
 });
 
+describe("messages of other turns around a failed tool turn", () => {
+	const text = (t: string) => [{ type: "text" as const, text: t }];
+	const failed = assistant("error", [toolCall("call_0")]);
+	const mark = { entry: { type: "custom", customType: "retry-replaced-turn", data: { entryId: "e1" } } };
+	const developer = (content: string) =>
+		({ role: "developer", content, attribution: "agent", timestamp: 4 }) as AgentMessage;
+	/** A later turn whose provider gave its call the failed turn's id. */
+	const laterTurn = [
+		assistant("toolUse", [toolCall("call_0")]),
+		syntheticResult("call_0"),
+		assistant("stop", text("done")),
+	];
+	const later = ["assistant:toolUse", "toolResult", "assistant:stop"];
+
+	it("keeps the result of a later call with the id of a replaced one", () => {
+		const entries = chain(user("go"), failed, syntheticResult("call_0"), mark, ...laterTurn);
+		expect(shape(buildSessionContext(entries).messages)).toEqual(["user:go", ...later]);
+	});
+
+	it("keeps the result of a later call with the id of one that is left out", () => {
+		const entries = chain(user("go"), failed, syntheticResult("call_0"), user("next"), ...laterTurn);
+		const { messages } = buildSessionContext(entries);
+		expect(shape(messages)).toEqual(["user:go", "user:next", ...later]);
+		expect(convertToLlm(messages).map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+		]);
+	});
+
+	it("drops a hook's text with a replaced turn, and keeps a message for the model behind the turn's mark", () => {
+		const entries = chain(
+			user("go"),
+			failed,
+			syntheticResult("call_0"),
+			developer("hook text"),
+			mark,
+			developer("go on with this"),
+		);
+		expect(
+			buildSessionContext(entries).messages.map(message => ("content" in message ? message.content : "")),
+		).toEqual(["go", "go on with this"]);
+	});
+
+	it("keeps a message for the model right behind the mark when no hook spoke", () => {
+		const entries = chain(user("go"), failed, syntheticResult("call_0"), mark, developer("go on with this"));
+		expect(shape(buildSessionContext(entries).messages)).toEqual(["user:go", "developer"]);
+	});
+});
+
 describe("buildSessionContext continue reminders", () => {
 	const text = (t: string) => [{ type: "text" as const, text: t }];
 	const kept = assistant("error", text("Here is the first part"));
