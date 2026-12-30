@@ -16,6 +16,7 @@ import {
 	type InstallationKind,
 	type InstallationSource,
 	type IntentPrevious,
+	type MoveRecord,
 	moveRedirectOf,
 	newId,
 	readDecision,
@@ -960,14 +961,40 @@ export interface RecoverExpectation {
 	/**
 	 * The committed move this receipt belongs to: the operation ID of the move record its decision carries. A move's
 	 * replay names it with the incarnation, so a later incarnation, or another move, at the same name with the same
-	 * bytes is refused by name instead of answering for the one the caller means.
+	 * bytes is refused by name instead of answering for the one the caller means. The receipt is the move's
+	 * destination, and only a committed move's: a cancelled move's read-only snapshot is refused by name, and a move
+	 * whose records decide neither is `needs-recovery`.
 	 */
 	readonly move?: string;
 }
 
 type RecoverStep =
 	| { readonly kind: "settle"; readonly pinned: PinnedCandidate }
-	| { readonly kind: "verify"; readonly pinned: PinnedCandidate };
+	| { readonly kind: "verify"; readonly pinned: PinnedCandidate }
+	| { readonly kind: "widen"; readonly targets: readonly FamilyRef[] };
+
+/**
+ * Whether the move a destination record carries committed, under the gates of both slots. The source record is the
+ * move's commit point (design M.3): `destination-active` on either record is committed (the destination is marked so
+ * only after the source), `source-active` on either is cancelled with the source left the writable journal, and a
+ * source still `prepared`, or no longer carrying this move, decides nothing.
+ */
+function moveOutcomeUnderGate(
+	gates: GateToken,
+	move: MoveRecord,
+): "committed" | "cancelled" | "undecided" | Extract<RecoverStep, { readonly kind: "widen" }> {
+	if (move.phase === "destination-active") return "committed";
+	if (move.phase === "source-active") return "cancelled";
+	const source = resolveFamily(move.source.path, "mutate");
+	if (isRefusal(source)) return "undecided";
+	if (!gateCovers(gates, source)) return { kind: "widen", targets: [source] };
+	const found = decisionUnderGate(gates, source);
+	const atSource = found === undefined || isRefusal(found) ? undefined : found.record.move;
+	if (atSource?.operationId !== move.operationId || atSource.role !== "source") return "undecided";
+	if (atSource.phase === "destination-active") return "committed";
+	if (atSource.phase === "source-active") return "cancelled";
+	return "undecided";
+}
 
 /** Under the gate: settle a pending create first, else check the installation record and pin the installed file. */
 function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverExpectation): RecoverStep | NsRefusal {
@@ -1007,8 +1034,24 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
 	if (expect.incarnation !== undefined && record.incarnation !== expect.incarnation) {
 		return changed(target.path, "a later incarnation owns this slot");
 	}
-	if (expect.move !== undefined && record.move?.operationId !== expect.move) {
-		return changed(target.path, "another operation's move record owns this slot");
+	if (expect.move !== undefined) {
+		const move = record.move;
+		if (move?.operationId !== expect.move) {
+			return changed(target.path, "another operation's move record owns this slot");
+		}
+		if (move.role !== "destination")
+			return changed(target.path, "this slot is the move's source, not its destination");
+		const outcome = moveOutcomeUnderGate(gates, move);
+		if (typeof outcome === "object") return outcome;
+		if (outcome === "cancelled") {
+			return changed(target.path, "the move was cancelled: the source stayed the writable journal");
+		}
+		if (outcome === "undecided") {
+			return needsRecovery(target.path, "the move's records show it neither committed nor cancelled", [
+				target.path,
+				move.source.path,
+			]);
+		}
 	}
 	const pinned = pinCandidate(target.path, installed.identity, installed.proof.length, record);
 	return isRefusal(pinned) ? pinned : { kind: "verify", pinned };
@@ -1019,16 +1062,25 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
  * republishing. A pending create is first completed as W1 recovery completes it. The installed bytes are streamed
  * from a pinned descriptor outside the gate and must equal the recorded proof; the record and name are revalidated
  * under the gate. A name with no installation record is `needs-recovery` (never adopted); a different identity or
- * proof is `changed`, and so is evidence of an incarnation, or of a move, that no longer owns the slot.
+ * proof is `changed`, and so is evidence of an incarnation, or of a move, that no longer owns the slot. Evidence of a
+ * move answers only for its committed destination: the source record, its commit point, is read under its own gate too.
  */
 export async function recoverPublishReceipt(
 	target: FamilyRef,
 	expect: RecoverExpectation,
 ): Promise<PublishReceipt | NsRefusal> {
 	for (let round = 0; round < 2; round++) {
-		const step = await withGatesRetrying([target], gates => recoverUnderGate(gates, target, expect));
-		if (isRefusal(step)) return step;
-		if (step.kind === "unknown") return unknownAsRecovery(step, target.path);
+		let gated = await withGatesRetrying([target], gates => recoverUnderGate(gates, target, expect));
+		if (!isRefusal(gated) && gated.kind === "widen") {
+			const targets = [target, ...gated.targets];
+			gated = await withGatesRetrying(targets, gates => recoverUnderGate(gates, target, expect));
+		}
+		if (isRefusal(gated)) return gated;
+		if (gated.kind === "unknown") return unknownAsRecovery(gated, target.path);
+		if (gated.kind === "widen") {
+			return needsRecovery(target.path, "the move's source moved while its record was read", [target.path]);
+		}
+		const step = gated;
 		const { pinned } = step;
 		try {
 			const proof = await proveCandidate(pinned);

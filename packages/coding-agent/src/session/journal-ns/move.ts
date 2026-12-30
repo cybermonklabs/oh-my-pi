@@ -84,10 +84,12 @@ function changed(file: string, reason: string): NsRefusal {
 	return { kind: "changed", path: file, reason };
 }
 
+/** A refusal as a diagnostic line: its kind, its path, its reason, and an I/O error's code and message. */
 function describe(refusal: NsRefusal | Unknown): string {
 	const reason = "reason" in refusal ? `: ${refusal.reason}` : "";
 	const at = "path" in refusal ? ` at ${refusal.path}` : "";
-	return `${refusal.kind}${at}${reason}`;
+	const io = refusal.kind === "io" ? `: ${refusal.code} ${refusal.message}` : "";
+	return `${refusal.kind}${at}${reason}${io}`;
 }
 
 /** The writer's receipt follows a record the move rewrote (same incarnation, a later revision). */
@@ -118,8 +120,9 @@ function prepareUnderGate(
 	}
 	const lease = acquireSlotLease(gates, destination);
 	if (isRefusal(lease)) return lease;
-	// A refusal after the source's prepared record is installed clears both records, as the drain refusal path does:
-	// an intent no operation will finish leaves the source directory reading busy to every later operation.
+	// A refusal once the source's prepared record may be installed cancels, as the drain refusal path does: each record
+	// is read back and loses this move where it carries it, since an intent no operation will finish leaves the source
+	// directory reading busy to every later operation. A record that cannot be read or rewritten keeps the intent.
 	const refuse = (refusal: NsRefusal, prepared = false): NsRefusal => {
 		if (prepared) cancelUnderGate(gates, state, destination, moveId);
 		lease.release();
@@ -156,7 +159,9 @@ function prepareUnderGate(
 		{ ...bodyOf(checked.record), move: record },
 		moveId,
 	);
-	if (isRefusal(recorded)) return refuse(recorded);
+	// The write renames and then flushes, so a refusal can come after the prepared record is installed: the clearing
+	// reads the source record back and removes this move from it only when it carries this move.
+	if (isRefusal(recorded)) return refuse(recorded, true);
 	refreshReceipt(state, recorded);
 	const reserved = writeDecision(
 		domainUnderGate(gates, destination),
@@ -342,7 +347,9 @@ function commitUnderGate(
 				refusal: {
 					kind: "needs-recovery",
 					path: source.path,
-					reason: "outcome unknown: the source decision could not be read back after its write",
+					reason:
+						"outcome unknown: the source decision could not be read back after its write " +
+						`(${describe(committed)}; ${describe(installed)})`,
 					evidence: [describe(committed), describe(installed)],
 				},
 				receipt: published.receipt,

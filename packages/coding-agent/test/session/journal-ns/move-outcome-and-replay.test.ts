@@ -6,8 +6,11 @@
  *   record on disk, read back, whatever the flush reported: the phases are never put back, and no path ends with no
  *   writable binding and nothing said. A read-back that fails names the outcome unknown, stops the old writer and
  *   leaves the record for the next open.
- * - A refusal after the source's prepared record is installed clears the intent, so the directory reads idle.
- * - Evidence of one incarnation, or of one move, authenticates nothing in a later one at the same name.
+ * - A refusal once the source's prepared record may be installed clears the intent, so the directory reads idle: also
+ *   when the record renamed and the flush after it failed.
+ * - Evidence of one incarnation, or of one move, authenticates nothing in a later one at the same name, and evidence
+ *   of a move answers only for its committed destination: a cancelled move's snapshot is refused by name.
+ * - The move's diagnostics keep an I/O error's code and message.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -32,6 +35,7 @@ import {
 	type WriterBinding,
 } from "../../../src/session/journal-ns";
 import * as domainModule from "../../../src/session/journal-ns/domain";
+import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import {
 	decisionRecordOf,
 	mutableFamily,
@@ -57,10 +61,13 @@ function line(n: number) {
 	return Buffer.from(`${JSON.stringify({ type: "message", n })}\n`);
 }
 
-/** The error a fault injection raises, as the file system raises one. */
+/** The error a fault injection raises, as the file system raises one. Its message does not name its code. */
 function eio() {
-	return Object.assign(new Error("the fixture's write returned EIO"), { code: "EIO" });
+	return Object.assign(new Error("the fixture's write failed"), { code: "EIO" });
 }
+
+/** How a diagnostic names `eio()`: its code, then its message. */
+const EIO_SAID = ": EIO the fixture's write failed";
 
 /** A published journal at `a.jsonl` with an owner binding, and a second domain to move it into. */
 async function moveFixture(
@@ -172,6 +179,8 @@ for (const phase of ["before-rename", "after-rename"] as const) {
 							disposition: "moved",
 						});
 						expect(moved.diagnostics.join(" | ")).toContain("durability is not confirmed");
+						// The diagnostic keeps the failed flush's code and message, not only its kind and path.
+						expect(moved.diagnostics.join(" | ")).toContain(EIO_SAID);
 					}
 				} finally {
 					if (moved.binding !== "unresolved" && moved.binding !== writer) releaseWriter(moved.binding);
@@ -228,6 +237,8 @@ it("a source decision that cannot be read back after a failed flush names the ou
 			disposition: moved.disposition,
 			binding: moved.binding === "unresolved" ? "unresolved" : "a binding",
 			named: moved.diagnostics.some(said => said.includes("outcome unknown")),
+			// Both causes, with their codes: the failed flush and the failed read-back.
+			causes: [EIO_SAID, "unreadable (EIO)"].map(cause => moved.diagnostics.join(" | ").includes(cause)),
 			oldWriter: writer.state,
 			oldAppend: isRefusal(appendOwned(writer, line(2))) ? "refused" : "appended",
 			onDisk: onDisk.move?.phase,
@@ -245,6 +256,7 @@ it("a source decision that cannot be read back after a failed flush names the ou
 			disposition: "needs-recovery",
 			binding: "unresolved",
 			named: true,
+			causes: [true, true],
 			oldWriter: "revoked",
 			oldAppend: "refused",
 			onDisk: "destination-active",
@@ -299,6 +311,101 @@ for (const reservationFails of [false, true]) {
 				} finally {
 					rename.mockRestore();
 				}
+			});
+		},
+	);
+}
+
+/** `dir` as `probeLiveEntries` reads it: `idle`, or each live entry's name and why. */
+function liveness(dir: string): string {
+	const directory = ok(resolveDirectory(dir, "read"));
+	const probed = tryWithGates([directory], gates => probeLiveEntries(gates, directory.path));
+	if (isRefusal(probed)) return `UNKNOWN ${probed.kind}`;
+	if (probed.kind === "idle") return "idle";
+	return `live ${probed.entries.map(entry => `${path.basename(entry.path)}:${entry.why}`).join(",")}`;
+}
+
+/** A decision record's disposition and move phase, read from disk. */
+function phaseOf(file: string): string {
+	const record = JSON.parse(fs.readFileSync(file, "utf8")) as { disposition?: string; move?: { phase?: string } };
+	return `${record.disposition}/${record.move?.phase ?? "no move"}`;
+}
+
+for (const renamed of [false, true]) {
+	it(
+		renamed
+			? "a prepared record that renamed before its flush failed is cleared: the source directory reads idle"
+			: "a prepared record whose rename failed leaves nothing to clear (control)",
+		async () => {
+			await moveFixture(async ({ source, destination, writer, held, initial }) => {
+				const sourceDecision = decisionRecordOf(path.dirname(source), mutableFamily(source).slotKey).file;
+				const sourceDecisions = path.resolve(path.dirname(sourceDecision));
+				const realRename = fs.renameSync.bind(fs);
+				const realFlush = domainModule.fsyncDirectory;
+				let faults = 0;
+				let installed = false;
+				// The source's prepared record, the move's first write in the source directory: its rename fails, or it
+				// renames and the flush of its directory fails.
+				const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+					if (faults === 0 && to.toString() === sourceDecision) {
+						const staged = JSON.parse(fs.readFileSync(from, "utf8")) as { move?: { phase?: string } };
+						if (staged.move?.phase === "prepared") {
+							if (!renamed) {
+								faults++;
+								throw eio();
+							}
+							realRename(from, to);
+							installed = true;
+							return;
+						}
+					}
+					return realRename(from, to);
+				});
+				const sync = spyOn(domainModule, "fsyncDirectory").mockImplementation(dir => {
+					if (installed && faults === 0 && path.resolve(dir) === sourceDecisions) {
+						faults++;
+						throw eio();
+					}
+					realFlush(dir);
+				});
+				let moved: MoveSettlement;
+				try {
+					moved = await moveOwnedNoReplace({
+						writer,
+						reservation: held,
+						destination,
+						drainAtSource: async () => {},
+					});
+				} finally {
+					sync.mockRestore();
+					rename.mockRestore();
+				}
+				const appended = isRefusal(appendOwned(writer, line(2))) ? "refused" : "appended";
+				releaseWriter(writer);
+				expect({
+					faults,
+					installed,
+					disposition: moved.disposition,
+					said: moved.diagnostics.map(said => said.startsWith("io at ")),
+					appended,
+					sourceRecord: phaseOf(sourceDecision),
+					destination: fs.existsSync(destination),
+					sourceDir: liveness(path.dirname(source)),
+					destinationDir: liveness(path.dirname(destination)),
+				}).toEqual({
+					faults: 1,
+					installed: renamed,
+					disposition: "refused",
+					said: [true],
+					appended: "appended",
+					sourceRecord: "active/no move",
+					destination: false,
+					sourceDir: "idle",
+					destinationDir: "idle",
+				});
+				expect(fs.readFileSync(source, "utf8")).toBe(initial + line(2).toString());
+				// The refusal keeps the failed flush's code and message.
+				if (renamed) expect(moved.diagnostics.join(" | ")).toContain(EIO_SAID);
 			});
 		},
 	);
@@ -407,5 +514,160 @@ it("a replay that names another move is refused although the incarnation still o
 		expect(
 			await recoverPublishReceipt(target, { kind: "journal", sessionId: id, installedProof: first.proof }),
 		).toMatchObject({ incarnation: first.incarnation });
+	});
+});
+
+/** A replay's answer: the refusal's kind and reason, or `receipt`. */
+function replayRead(value: Awaited<ReturnType<typeof recoverPublishReceipt>>): string {
+	return isRefusal(value) ? `${value.kind}: ${"reason" in value ? value.reason : ""}` : "receipt";
+}
+
+/**
+ * How a move ends when decision writes after its publication fail (each named `role:phase` of the record whose rename
+ * fails), and what a replay that names the move reads at its destination. The source record is the commit point; the
+ * destination's record follows it, so a failed write there leaves the destination `prepared` and the source decides.
+ */
+const ENDINGS = [
+	{
+		ending: "cancelled",
+		fail: ["source:destination-active"],
+		disposition: "published-read-only",
+		records: { source: "active/source-active", destination: "read-only/source-active" },
+		oldWriter: "appended",
+		withMove: "changed: the move was cancelled: the source stayed the writable journal",
+	},
+	{
+		ending: "cancelled, its destination record not marked",
+		fail: ["source:destination-active", "destination:source-active"],
+		disposition: "published-read-only",
+		records: { source: "active/source-active", destination: "read-only/prepared" },
+		oldWriter: "appended",
+		withMove: "changed: the move was cancelled: the source stayed the writable journal",
+	},
+	{
+		ending: "neither committed nor marked cancelled",
+		fail: ["source:destination-active", "destination:source-active", "source:source-active"],
+		disposition: "published-read-only",
+		records: { source: "active/prepared", destination: "read-only/prepared" },
+		oldWriter: "appended",
+		withMove: "needs-recovery: the move's records show it neither committed nor cancelled",
+	},
+	{
+		ending: "committed, its destination record not activated (control)",
+		fail: ["destination:destination-active"],
+		disposition: "needs-recovery",
+		records: { source: "read-only/destination-active", destination: "read-only/prepared" },
+		oldWriter: "refused",
+		withMove: "receipt",
+	},
+] as const;
+
+for (const row of ENDINGS) {
+	it(`a replay that names a move ${row.ending} reads what its records decide`, async () => {
+		await moveFixture(async ({ source, destination, id, held, writer }) => {
+			const sourceDecision = decisionRecordOf(path.dirname(source), mutableFamily(source).slotKey).file;
+			const decisionDirs = {
+				[path.resolve(path.dirname(sourceDecision))]: "source",
+				[path.resolve(path.dirname(destination), ".omp-ns", "decisions")]: "destination",
+			};
+			const realRename = fs.renameSync.bind(fs);
+			const fail: readonly string[] = row.fail;
+			const fired: string[] = [];
+			let armed = false;
+			const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+				const side = decisionDirs[path.resolve(path.dirname(to.toString()))];
+				if (armed && side) {
+					const staged = JSON.parse(fs.readFileSync(from, "utf8")) as { move?: { role?: string; phase?: string } };
+					const write = `${staged.move?.role}:${staged.move?.phase}`;
+					if (side === staged.move?.role && fail.includes(write) && !fired.includes(write)) {
+						fired.push(write);
+						throw eio();
+					}
+				}
+				return realRename(from, to);
+			});
+			let moved: MoveSettlement;
+			try {
+				moved = await moveOwnedNoReplace({
+					writer,
+					reservation: held,
+					destination,
+					drainAtSource: async () => {},
+					hooks: {
+						beforeActivate: () => {
+							armed = true;
+						},
+					},
+				});
+			} finally {
+				rename.mockRestore();
+			}
+			const receipt = moved.destinationReceipt;
+			if (!receipt?.incarnation) throw new Error("UNKNOWN: the move reported no destination receipt");
+			const destinationDecision = decisionRecordOf(
+				path.dirname(destination),
+				mutableFamily(destination).slotKey,
+			).file;
+			const records = { source: phaseOf(sourceDecision), destination: phaseOf(destinationDecision) };
+			const target = mutableFamily(destination);
+			// The caller's exact evidence: the destination's incarnation and installed bytes, and the move.
+			const expectation = {
+				kind: "journal",
+				sessionId: id,
+				installedProof: receipt.proof,
+				incarnation: receipt.incarnation,
+			} as const;
+			const withMove = replayRead(await recoverPublishReceipt(target, { ...expectation, move: moved.moveId }));
+			// Control: the installation alone is still this snapshot's, whatever the move's outcome.
+			const installationOnly = replayRead(await recoverPublishReceipt(target, expectation));
+			const oldWriter = isRefusal(appendOwned(writer, line(2))) ? "refused" : "appended";
+			if (moved.binding !== "unresolved" && moved.binding !== writer) releaseWriter(moved.binding);
+			expect({ fired, disposition: moved.disposition, records, oldWriter, withMove, installationOnly }).toEqual({
+				fired: [...row.fail],
+				disposition: row.disposition,
+				records: row.records,
+				oldWriter: row.oldWriter,
+				withMove: row.withMove,
+				installationOnly: "receipt",
+			});
+		});
+	});
+}
+
+it("a replay that names the move at its retained source is refused: the move's receipt is its destination's", async () => {
+	await moveFixture(async ({ source, destination, id, held, writer }) => {
+		__setJournalNsHooksForTests({
+			retireUnlink: target => {
+				if (target === source) throw Object.assign(new Error("the fixture's unlink was denied"), { code: "EPERM" });
+			},
+		});
+		let moved: MoveSettlement;
+		try {
+			moved = await moveOwnedNoReplace({ writer, reservation: held, destination, drainAtSource: async () => {} });
+		} finally {
+			__setJournalNsHooksForTests(undefined);
+		}
+		expect(moved.disposition).toBe("moved-source-retained");
+		if (moved.binding === "unresolved" || !moved.destinationReceipt?.incarnation) {
+			throw new Error("UNKNOWN: the move reported no destination receipt");
+		}
+		const first = moved.destinationReceipt;
+		releaseWriter(moved.binding);
+		const atDestination = replayRead(
+			await recoverPublishReceipt(mutableFamily(destination), {
+				kind: "journal",
+				sessionId: id,
+				installedProof: first.proof,
+				incarnation: first.incarnation!,
+				move: moved.moveId,
+			}),
+		);
+		const atSource = replayRead(
+			await recoverPublishReceipt(mutableFamily(source), { kind: "journal", sessionId: id, move: moved.moveId }),
+		);
+		expect({ atDestination, atSource }).toEqual({
+			atDestination: "receipt",
+			atSource: "changed: this slot is the move's source, not its destination",
+		});
 	});
 });
