@@ -2596,7 +2596,7 @@ export interface ExtensionAPI {
 	 * else is sent as a user prompt. Resolves once the input is handled or submitted, with how it was handled.
 	 * `tag` is recorded on the message the input submits, so a bridge can match it on
 	 * `message_start`/`message_end`. See {@link SendUserInputResult}.
-	 * Rejects with `PromptDroppedError` when the prompt was not admitted.
+	 * A prompt or skill that an abort drops before admission still answers `prompt` or `skill`.
 	 */
 	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult>;
 

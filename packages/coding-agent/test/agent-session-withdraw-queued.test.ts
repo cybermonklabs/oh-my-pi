@@ -15,7 +15,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	cfgCompactionEnabled,
@@ -607,8 +607,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			const aborting = session.abort(interrupt);
 			release.resolve();
 			await aborting;
-			if (skill) expect(await sending).toBe(false);
-			else await expect(sending).rejects.toBeInstanceOf(PromptDroppedError);
+			expect(await sending).toEqual(skill ? false : { handled: "prompt" });
 			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
 			expect(persistedTranscript(manager)).toEqual([]);
 			expect(mock.calls).toEqual([]);

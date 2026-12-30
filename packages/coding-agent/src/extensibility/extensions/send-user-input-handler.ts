@@ -142,7 +142,7 @@ async function submitUserInput(
 	const skill = resolveRpcSkillInvocation(session, text);
 	if (skill) {
 		trackLiveQueue(session, route);
-		await runRpcSkillCommand(session, skill, route);
+		await runRpcSkillCommand(session, skill, { ...route, throwOnDrop: false });
 		return { handled: "skill" };
 	}
 
@@ -185,7 +185,8 @@ async function submitUserInput(
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
 			trackLiveQueue(session, route);
-			await session.prompt(result.prompt, { ...route, typedText: text, throwOnDrop: true });
+			// An abort that drops the prompt still answers `prompt`, as a typed prompt that loses its turn does.
+			await session.prompt(result.prompt, { ...route, typedText: text });
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.
@@ -194,7 +195,7 @@ async function submitUserInput(
 	}
 
 	trackLiveQueue(session, route);
-	const submitted = await session.prompt(text, { ...route, throwOnDrop: true });
+	const submitted = await session.prompt(text, route);
 	// The outer admission converts a withdrawn prompt separately from locally handled commands.
 	return { handled: submitted ? "prompt" : "command" };
 }

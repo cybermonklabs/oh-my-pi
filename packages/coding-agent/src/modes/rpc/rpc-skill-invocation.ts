@@ -62,6 +62,8 @@ export interface RpcSkillCommandOptions {
 	prepareInput?: PromptOptions["prepareInput"];
 	/** Marks input from a person or a client. */
 	origin?: InputOrigin;
+	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal (default: true). */
+	throwOnDrop?: boolean;
 }
 
 /**
@@ -85,6 +87,7 @@ export async function runRpcSkillCommand(
 		tag,
 		origin,
 		prepareInput,
+		throwOnDrop = true,
 	} = options;
 	let inputAdmission = options.inputAdmission;
 	if (inputAdmission?.withdrawn) return false;
@@ -104,7 +107,7 @@ export async function runRpcSkillCommand(
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
 		onPromptQueued,
-		throwOnDrop: true,
+		throwOnDrop,
 		origin,
 		inputAdmission,
 	});
