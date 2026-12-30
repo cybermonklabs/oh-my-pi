@@ -540,6 +540,10 @@ async function runPrintModeCore(
 	// fails, and a send still pending (held by an `input` handler, say) stops before it dispatches.
 	// The clock decides, not only the timer: a handler that holds the event loop past the deadline goes on
 	// before the timer can fire. Once seen, the stop holds, whatever the clock reads later.
+	// A session with no extension runner (one built without `createAgentSession`, which always makes one) has no
+	// extension startup, so none to cut. Its command-line inputs then run also past `--max-time`: only the agent's
+	// own deadline and the checks after the inputs bound the run.
+	const extensionStartup = session.extensionRunner !== undefined;
 	const startupDeadline = untilDeadline(options.deadline);
 	const startupStopped = new Error("--max-time reached before the extension input was sent.");
 	let startupStop: Error | undefined;
@@ -571,10 +575,13 @@ async function runPrintModeCore(
 	initialized.catch(() => {});
 	let startupExpired = false;
 	try {
-		startupExpired = (await Promise.race([initialized, startupDeadline.reached])) || stopStartupInput() !== undefined;
-		while (startupSends.length > 0 && !startupExpired) {
-			const sends = Promise.all(startupSends.splice(0)).then(() => false);
-			startupExpired = (await Promise.race([sends, startupDeadline.reached])) || stopStartupInput() !== undefined;
+		if (extensionStartup) {
+			startupExpired =
+				(await Promise.race([initialized, startupDeadline.reached])) || stopStartupInput() !== undefined;
+			while (startupSends.length > 0 && !startupExpired) {
+				const sends = Promise.all(startupSends.splice(0)).then(() => false);
+				startupExpired = (await Promise.race([sends, startupDeadline.reached])) || stopStartupInput() !== undefined;
+			}
 		}
 	} finally {
 		startupDeadline.cancel();
@@ -712,8 +719,8 @@ async function runPrintModeCore(
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
-	// (see dispatchCliMessage): it always prompts the model with its text. A run already past
-	// --max-time runs none of them.
+	// (see dispatchCliMessage): it always prompts the model with its text. A run whose extension
+	// startup --max-time cut runs none of them.
 	if (initialMessage !== undefined && !startupExpired) {
 		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
 	}
