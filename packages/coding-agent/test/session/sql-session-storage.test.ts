@@ -1084,6 +1084,11 @@ function capturingClient(
 				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 					return [{ setting: server.setting, reset_val: server.resetVal }];
 				}
+				// The server's max_allowed_packet, which every MySQL write's size is checked against: MySQL 8's
+				// default, for a new connection and for the reading one.
+				if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet")) {
+					return [{ max_packet: 64 * 1024 * 1024, session_packet: 64 * 1024 * 1024 }];
+				}
 				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
 				// as docs/session.md gives them.
 				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
