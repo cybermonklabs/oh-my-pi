@@ -403,7 +403,10 @@ own_default() {
 # rust-test-known-raw-output.txt to use in place of KNOWN_RAW's),
 # SANCTIONED_LINE (a line written as it is after SANCTIONED's), NOT_MSG (a
 # regex the output must not match), FLAKY (known-failure lines whose reason
-# is `flaky: a race`), MAIN_MUST_FLAKY (targets the main invocation must
+# is `flaky: a race`), FLAKY_RAW (a known-failure line written as it is after
+# FLAKY's), LINK_LIST (`1`: the known-failure list is a link to a file
+# outside the repository, as a tested commit whose list is no regular file
+# would hold), MAIN_MUST_FLAKY (targets the main invocation must
 # give --flaky_test_attempts=^<target>$@3), IGNORED_OPT (rust-test-ignored.txt
 # lines whose reason is `opt: a sweep`), IGN_OPT_BODY (the stub's answer to
 # such a test's -c opt bazel test, which must come after a -c opt bazel build
@@ -425,6 +428,8 @@ run() {
 	}
 	if [ "$entries" != MISSING ]; then list rust-test-known-failures.txt "$entries" "owner fix: reason"; fi
 	if [ -n "${FLAKY:-}" ]; then printf '%s\n' "$FLAKY" | while read -r a b; do printf '%s %s  flaky: a race\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-known-failures.txt"; fi
+	if [ -n "${FLAKY_RAW:-}" ]; then printf '%s\n' "$FLAKY_RAW" >>"$w/repo/.github/sami/rust-test-known-failures.txt"; fi
+	if [ "${LINK_LIST:-}" = 1 ]; then mv "$w/repo/.github/sami/rust-test-known-failures.txt" "$w/outside-list.txt"; ln -s "$w/outside-list.txt" "$w/repo/.github/sami/rust-test-known-failures.txt"; fi
 	list rust-test-root-targets.txt "${ROOTS:+$ROOTS ${ROOT_COUNT:-2}}" "why"
 	list rust-test-known-skips.txt "${KNOWN_SKIPS:-}" "reason"
 	list rust-test-known-output.txt "${KNOWN_OUTPUT:-}" "prints a summary; no skip"
@@ -792,7 +797,10 @@ run J07d-bazel-tool-error 1 'bazel test exited 2' '' 'exit 2'
 run J08-bep-missing 1 'wrote no build event log' "$B x::k1" 'exit 3'
 run J09-rc3-no-failed-target 1 'logs name no target that did not pass' "$B x::k1" "{ $P; rt $B PASSED lt_pass x::a; } >\"\$bep\"; exit 3"
 run J10-timeout 1 'pi-builtins_test is TIMEOUT' '' "{ $P; rt $B TIMEOUT lt_partial; } >\"\$bep\"; exit 3"
-run J11-list-missing 1 '' MISSING "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+# A list the tested commit does not hold is missing, not malformed (J11), and
+# one reached through a link is no list of that commit (J11b).
+NOT_MSG='has a malformed line' run J11-list-missing 1 'rust-test-known-failures.txt is not there, so the tested commit has no such list' MISSING "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+LINK_LIST=1 run J11b-list-through-a-link 1 'rust-test-known-failures.txt is a link, so it is not the list the tested commit holds' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run J12-same-name-other-target 1 'pi-diff:pi-diff_test x::k1 failed and is not in' "$B x::k1" "{ $P; rt $B FAILED lt_fail x::k1; rt $D FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
 run J13-failed-to-build-no-log 1 'FAILED_TO_BUILD and Bazel names no test log' '' "{ $P; cfg $B 'rust_test rule'; summary $B FAILED_TO_BUILD; } >\"\$bep\"; exit 3"
 run J14-passed-binary-exited-early 1 'pi-diff_test is PASSED' '' "{ $P; rt $D PASSED lt_partial; } >\"\$bep\"; exit 0"
@@ -1278,6 +1286,11 @@ NOT_MSG='bazel test exited|reported \[' IGNORED_RUN="//crates/pi-vcs:gone_test x
 FLAKY="$B x::f" MAIN_MUST_FLAKY="$B" run J156-flaky-listed-failed-then-passed 0 "Known flaky test, failed on 1 of 2 attempts and passed on another: $B x::f" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FLAKY \"\$a\" \"\$f\"; } >\"\$bep\"; exit 0"
 NOT_MSG='Known flaky test, failed on' FLAKY="$B x::f" run J157-flaky-listed-failed-every-attempt 1 "$B x::f is listed flaky in .github/sami/rust-test-known-failures.txt, but failed on every attempt \\(2 of 2\\): NEW" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_fail x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FAILED \"\$a \$f\"; } >\"\$bep\"; exit 3"
 NOT_MSG='Known failure did not happen|failed and is not in' FLAKY="$B x::f" run J158-flaky-listed-passed-first 0 "$B x::f is listed flaky in .github/sami/rust-test-known-failures.txt and did not fail" '' "f=\"\$(tpath $B)\"; mkdir -p \"\$(dirname \"\$f\")\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B PASSED '' \"\$f\"; } >\"\$bep\"; exit 0"
+# The same entry with a tab between the two spaces and the marker: one reader
+# of a `flaky: ` line (rust-test-lists.sh's list_marked) serves the gate and
+# rust-test-results-compare.sh, so the gate retries that target too, as the
+# comparison lets its attempts differ (J156b).
+FLAKY_RAW="$B x::f  "$'\t'"flaky: a race" MAIN_MUST_FLAKY="$B" run J156b-flaky-listed-with-a-tab-before-the-marker 0 "Known flaky test, failed on 1 of 2 attempts and passed on another: $B x::f" '' "f=\"\$(tpath $B)\"; a=\"\$(dirname \"\$f\")/test_attempts/attempt_1.log\"; mkdir -p \"\$(dirname \"\$a\")\"; lt_fail x::f >\"\$a\"; lt_pass x::passes x::f >\"\$f\"; fakebin $B x::passes x::f; { $P; cfg $B 'rust_test rule'; summary $B FLAKY \"\$a\" \"\$f\"; } >\"\$bep\"; exit 0"
 
 # A child entry names the tests that start it (`<parent>[ and <parent>...]:
 # <reason>`), and each must be a test of the binary: a valid pair passes
