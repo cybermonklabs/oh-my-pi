@@ -1,0 +1,52 @@
+# The gate on input held in memory (INFRA-3570). The utilities run inside
+# the host process, so a read that keeps input with no limit (`/dev/zero`,
+# `yes`, a line with no end) grows until the host is killed. These readers
+# keep input with no limit; `pi_builtins::held` is the bounded path. A site
+# that holds no command input (a /proc file of a few bytes, a test's own
+# fixture) states why with `#[expect(clippy::disallowed_methods, reason = ...)]`.
+# `allow-invalid` marks a path that may not resolve in every build (a crate
+# that is not linked, a method a version lacks).
+disallowed-methods = [
+  { path = "std::io::Read::read_to_end", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::Read::read_to_string", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::BufRead::read_until", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::BufRead::read_line", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::BufRead::lines", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::BufRead::split", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::read_to_string", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::Stdin::read_line", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::io::Stdin::lines", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::fs::read", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::fs::read_to_string", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::process::Command::output", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "std::process::Child::wait_with_output", reason = "holds input with no limit: use pi_builtins::held" },
+  { path = "tokio::io::AsyncReadExt::read_to_end", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::io::AsyncReadExt::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::io::AsyncBufReadExt::read_until", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::io::AsyncBufReadExt::read_line", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::io::AsyncBufReadExt::lines", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::io::AsyncBufReadExt::split", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::fs::read", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::fs::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::process::Command::output", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "tokio::process::Child::wait_with_output", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "futures_util::io::AsyncReadExt::read_to_end", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "futures_util::io::AsyncReadExt::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "futures_util::io::AsyncBufReadExt::read_until", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "futures_util::io::AsyncBufReadExt::read_line", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "futures_util::io::AsyncBufReadExt::lines", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "bstr::io::BufReadExt::byte_lines", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "bstr::io::BufReadExt::byte_records", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "bstr::io::BufReadExt::for_byte_line", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "bstr::io::BufReadExt::for_byte_record", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "bstr::io::BufReadExt::for_byte_line_with_terminator", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "bstr::io::BufReadExt::for_byte_record_with_terminator", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "uucore::lines::lines", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::Fs::read", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::Fs::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::BlockingFs::read", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::BlockingFs::read_to_string", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::File::read_to_end_async", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::File::read_to_string_async", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+  { path = "pi_vfs::FileSystem::read", reason = "holds input with no limit: use pi_builtins::held", allow-invalid = true },
+]

@@ -366,10 +366,12 @@ export class BashExecutionComponent extends Container {
 			minimized?: MinimizedMeta;
 			images?: readonly ImageContent[];
 			showImages?: boolean;
+			/** Cancelled, but the run had not ended within the bound (`cancelled` is then false). */
+			stopUnconfirmed?: boolean;
 		},
 	): void {
 		this.#exitCode = exitCode;
-		this.#status = resolveExecutionStatus(exitCode, cancelled);
+		this.#status = resolveExecutionStatus(exitCode, cancelled, options?.stopUnconfirmed);
 		this.#endedAt ??= performance.now();
 		this.#truncation = options?.truncation;
 		this.#artifactError = options?.artifactError;

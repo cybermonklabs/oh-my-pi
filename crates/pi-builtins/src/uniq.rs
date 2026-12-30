@@ -19,6 +19,7 @@ use uucore::{
 };
 
 use crate::{
+	held,
 	host::{Host, StreamWriter, Utility, format_usage, matches_parser, strip_errno},
 	locale::shell_locale,
 };
@@ -61,6 +62,8 @@ struct UniqState {
 	ignore_case:     bool,
 	zero_terminated: bool,
 	is_c_locale:     bool,
+	/// The input's name in an error: its operand, or `-`.
+	input_name:      String,
 }
 
 #[derive(Default)]
@@ -94,7 +97,7 @@ impl UniqState {
 		let writer = &mut writer;
 
 		let mut current_buf = Vec::with_capacity(1024);
-		if !Self::read_line(&mut reader, &mut current_buf, line_terminator)? {
+		if !self.read_line(&mut reader, &mut current_buf, 0, line_terminator)? {
 			return Ok(());
 		}
 		let mut current_meta = LineMeta::default();
@@ -104,7 +107,7 @@ impl UniqState {
 		let mut next_meta = LineMeta::default();
 
 		loop {
-			if !Self::read_line(&mut reader, &mut next_buf, line_terminator)? {
+			if !self.read_line(&mut reader, &mut next_buf, current_buf.len(), line_terminator)? {
 				break;
 			}
 
@@ -239,15 +242,31 @@ impl UniqState {
 		meta.key_end = key_end;
 	}
 
+	/// Reads the next line into `buffer`, without its terminator; `false` at
+	/// the end of the input. The line and the `beside` bytes held with it (the
+	/// previous line) are input held: past [`held::input_max`] the read fails
+	/// with `NAME: input longer than ...`.
 	fn read_line(
+		&self,
 		reader: &mut impl BufRead,
 		buffer: &mut Vec<u8>,
+		beside: usize,
 		line_terminator: u8,
 	) -> PortResult<bool> {
 		buffer.clear();
-		let bytes_read = reader
-			.read_until(line_terminator, buffer)
-			.map_err(|error| io_error("read error", error))?;
+		let mut line = held::Held::from_vec(std::mem::take(buffer)).expect("an empty line is within the limit");
+		let read = line
+			.charge(beside)
+			.map_err(std::io::Error::from)
+			.and_then(|()| line.read_until(reader, line_terminator));
+		*buffer = line.into_vec();
+		let bytes_read = read.map_err(|error| {
+			if held::is_too_long(&error) {
+				format!("{}: {error}", self.input_name)
+			} else {
+				io_error("read error", error)
+			}
+		})?;
 		if bytes_read == 0 {
 			return Ok(false);
 		}
@@ -772,7 +791,7 @@ impl Utility for Uniq {
 fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 	let files = matches.get_many::<OsString>(ARG_FILES);
 	let (in_file_name, out_file_name) = files
-		.map(|fi| fi.map(AsRef::as_ref))
+		.map(|fi| fi.map(OsString::as_os_str))
 		.map_or_default(|mut fi| (fi.next(), fi.next()));
 
 	let uniq = UniqState {
@@ -789,6 +808,7 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 		ignore_case:     matches.get_flag(options::IGNORE_CASE),
 		zero_terminated: matches.get_flag(options::ZERO_TERMINATED),
 		is_c_locale:     is_c_locale(host),
+		input_name:      in_file_name.map_or_else(|| "-".to_owned(), |name| name.to_string_lossy().into_owned()),
 	};
 
 	if uniq.show_counts && uniq.all_repeated {
@@ -994,6 +1014,7 @@ fn get_delimiter(matches: &ArgMatches) -> Delimiters {
 
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::fs;
 
@@ -1078,5 +1099,21 @@ mod tests {
 			"uniq: --group is mutually exclusive with -c/-d/-D/-u\nTry 'uniq --help' for more \
 			 information.\n"
 		);
+	}
+
+	/// Contract: uniq holds the previous line and the next one; a line past
+	/// the limit fails with the named error and status 1, while short lines
+	/// far past it in all pass. Status 1 is GNU uniq's for a failed read: GNU
+	/// coreutils 9.5 src/uniq.c:449-451 `error (EXIT_FAILURE, errno,
+	/// _("error reading %s"), quoteaf (infile))`.
+	#[test]
+	fn a_line_past_the_limit_fails_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(9);
+		assert_eq!(uniq(&[], "0123456789\n"), (1, String::new(), "uniq: -: input longer than 9 bytes\n".to_owned()));
+		let many = "aaaa\n".repeat(10) + "bbbb\n";
+		assert_eq!(uniq(&[], &many), (0, "aaaa\nbbbb\n".to_owned(), String::new()));
+		// The previous line counts: 4 bytes held beside a next line of 6.
+		let (code, out, err) = uniq(&[], "aaaa\nbbbbb\n");
+		assert_eq!((code, out.as_str(), err.as_str()), (1, "", "uniq: -: input longer than 9 bytes\n"));
 	}
 }

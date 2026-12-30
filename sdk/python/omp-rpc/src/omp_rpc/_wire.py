@@ -351,6 +351,8 @@ class BashExecutionMessage(TypedDict):
     truncated: bool
     timestamp: float
     exitCode: NotRequired[int]
+    stopUnconfirmed: NotRequired[bool]
+    """Cancelled, but the run had not ended 5 seconds after the cancel: its stop is not confirmed (`cancelled` is false)."""
     images: NotRequired[list[ImageContent]]
     meta: NotRequired[JsonObject]
     excludeFromContext: NotRequired[bool]
@@ -691,6 +693,7 @@ class SessionState:
 class BashResult:
     output: str
     cancelled: bool
+    """False for a cancel whose stop is not confirmed: see `stopUnconfirmed`."""
     truncated: bool
     total_lines: int
     total_bytes: int
@@ -698,6 +701,8 @@ class BashResult:
     output_bytes: int
     exit_code: int | None = None
     timed_out: bool | None = None
+    stop_unconfirmed: bool | None = None
+    """The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then)."""
     artifact_id: str | None = None
     artifact_elided_bytes: int | None = None
     elided_bytes: int | None = None
@@ -2125,6 +2130,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         output_bytes=required(payload, "outputBytes", decode_int, path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
+        stop_unconfirmed=optional(payload, "stopUnconfirmed", decode_bool, path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
         elided_bytes=optional(payload, "elidedBytes", decode_int, path),
@@ -3707,7 +3713,7 @@ class WireClient:
         return parse_bash_result(self._command("bash", params), "bash")
 
     def abort_bash(self) -> None:
-        """Abort the running shell command."""
+        """Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel."""
         params: dict[str, object] = {}
         self._command("abort_bash", params)
 

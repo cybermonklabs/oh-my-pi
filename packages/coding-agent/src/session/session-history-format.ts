@@ -387,9 +387,11 @@ function executionLine(
 ): string {
 	const status = msg.cancelled
 		? "cancelled"
-		: msg.exitCode !== undefined && msg.exitCode !== 0
-			? `error · exit ${msg.exitCode}`
-			: "ok";
+		: "stopUnconfirmed" in msg && msg.stopUnconfirmed
+			? "cancelled · stop not confirmed"
+			: msg.exitCode !== undefined && msg.exitCode !== 0
+				? `error · exit ${msg.exitCode}`
+				: "ok";
 	const lines = lineCount(msg.output);
 	const sourcePreview = formatExecutionSourcePreview(source, transform);
 	return `→ user-${kind}! ${sourcePreview} ⇒ ${status} · ${lines} ${lines === 1 ? "line" : "lines"}`;

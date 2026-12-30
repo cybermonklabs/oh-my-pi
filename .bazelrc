@@ -73,6 +73,17 @@ build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::pedantic
 build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::nursery
 build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::cargo
 build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aunfulfilled_lint_expectations
+# The read-limit gate (INFRA-3570): clippy.toml's disallowed-methods lists the
+# readers that hold input with no limit. Cargo reads the clippy.toml beside each
+# crate's manifest; the aspect reads one file for every crate it lints
+# (@rules_rust//rust/settings:clippy.toml), so each config names the list of
+# the crate that sets the gate. clippy-strict: pi-shell's list; every strict
+# crate allows the lint (the workspace's level), so it bites only where pi-shell
+# denies it, as under cargo. clippy-ported: pi-builtins' list, and its
+# Cargo.toml's `disallowed_methods = "deny"` after the -Aclippy::all above.
+build:clippy-strict --@rules_rust//rust/settings:clippy.toml=//crates/pi-shell:clippy.toml
+build:clippy-ported --@rules_rust//rust/settings:clippy.toml=//crates/pi-builtins:clippy.toml
+build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Dclippy::disallowed_methods
 import %workspace%/bazel/clippy.bazelrc
 # rustfmt check via aspect, against the workspace rustfmt.toml.
 build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect

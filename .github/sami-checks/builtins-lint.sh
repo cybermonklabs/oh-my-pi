@@ -4,11 +4,15 @@
 # clippy row's run of it reads rustc's warnings only, and the root rustfmt.toml ignores it. Both
 # opt-outs are lifted for the check, in this job's checkout only (sc.py builtins-lint-lift): the
 # crate's [lints] becomes `[lints] workspace = true`, the levels every other crate of the workspace
-# takes, and rustfmt.toml's `ignore` drops the patterns that hold the crate. Two units:
+# takes, and rustfmt.toml's `ignore` drops the patterns that hold the crate. A lint the crate's own
+# [lints] sets above allow is a gate, not an opt-out (`disallowed_methods = "deny"`: the readers its
+# clippy.toml lists hold input with no limit, INFRA-3570), and the workspace allows it; cargo takes
+# no other key beside `workspace = true`, so each such lint is read from the manifest before the
+# lift and passed at its own level on clippy's command line, after the levels cargo passes. Two units:
 #   - clippy: `cargo clippy --all-targets --no-deps --keep-going --message-format=json -- --cap-lints
-#     warn` of the crate. Capped at warn, a deny-level finding does not stop the build of pi-shell,
-#     which depends on the crate and which the crate's tests need, so its tests are linted too;
-#     rustc's dep-info of each compiled target names the files clippy read.
+#     warn <the crate's gates>` of the crate. Capped at warn, a deny-level finding does not stop the
+#     build of pi-shell, which depends on the crate and which the crate's tests need, so its tests are
+#     linted too; rustc's dep-info of each compiled target names the files clippy read.
 #   - rustfmt: `cargo fmt --check -v -- -v` of the crate, which the rustfmt row's reader reads.
 # Both run from the workspace's root with --manifest-path, on the tree's toolchain, cold (the
 # workflow's cache-mode none).
@@ -64,11 +68,26 @@ dir=$(cut -f2 "$SC/builtins-crate.tsv") ||
 echo "CRATE $crate: ${dir:--}"
 dir=${dir:--}
 
+# The crate's gates: each lint its own [lints.clippy] or [lints.rust] sets above allow, as the
+# command-line flags of its level (-W, -D or -F, then the lint), one word a line.
+gates() { # <manifest>
+	python3 -c 'import sys, tomllib
+lints = tomllib.load(open(sys.argv[1], "rb")).get("lints", {})
+flag = {"warn": "-W", "deny": "-D", "forbid": "-F"}
+for tool, prefix in (("rust", ""), ("clippy", "clippy::")):
+    for name, v in sorted(lints.get(tool, {}).items()):
+        level = v.get("level") if isinstance(v, dict) else v
+        if level in flag:
+            print(flag[level])
+            print(prefix + name)' "$1"
+}
+gate=()
+
 clippy() { # <tree> <log>: prints "<exit> <seconds>"
 	local s r
 	s=$(date +%s)
 	(cd "$1" && timeout -k 30 2700 cargo clippy --manifest-path "$dir/Cargo.toml" --all-targets --no-deps --keep-going \
-		--message-format=json -- --cap-lints warn) > "$2" 2>&1 < /dev/null
+		--message-format=json -- --cap-lints warn "${gate[@]}") > "$2" 2>&1 < /dev/null
 	r=$?
 	echo "$r $(($(date +%s) - s))"
 }
@@ -92,6 +111,10 @@ if [ "$dir" != - ]; then
 		python3 "$tool/sc.py" plant builtins-lint "$SC_TREE" ||
 			unknown "the plant could not be put in the tree, so the control could not run"
 	fi
+	g=$(gates "$SC_TREE/$dir/Cargo.toml") ||
+		unknown "the crate's own lint levels could not be read from its Cargo.toml, so its gates could not be kept"
+	if [ -n "$g" ]; then mapfile -t gate <<< "$g"; fi
+	echo "GATES kept from $dir/Cargo.toml: ${gate[*]:-none}"
 	python3 "$tool/sc.py" builtins-lint-lift "$SC_TREE" "$dir" ||
 		unknown "the crate's lint opt-outs could not be lifted, so it could not be checked at the row's levels"
 	read -r crc csecs < <(clippy "$SC_TREE" "$clog")

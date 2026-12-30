@@ -694,54 +694,69 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		ctx.out(&out);
 		return done(0);
 	}
-	let mut returnval = 0;
-	for arg in args {
-		if ops.isset(b'm') {
-			let Some(pat) = pattern_arg(ctx, arg)? else {
-				returnval = 1;
-				continue;
-			};
-			for (n, p) in hashed(ctx)? {
-				if pat.matches(&n) {
-					print_cmd(ctx, &n, &p, true, flags, &mut out)?;
+	// Each name may ask a PATH search: a run that stopped for one continues
+	// at that name ([`Ctx::operands_start`]).
+	let (start, mut returnval) = ctx.operands_start();
+	for (i, arg) in args.iter().enumerate().skip(start) {
+		let mark = ctx.operand_mark(&mut out);
+		// `Ok(false)`: no operand after this one runs.
+		let step = (|| -> Result<bool, Need> {
+			if ops.isset(b'm') {
+				let Some(pat) = pattern_arg(ctx, arg)? else {
+					returnval = 1;
+					return Ok(true);
+				};
+				for (n, p) in hashed(ctx)? {
+					if pat.matches(&n) {
+						print_cmd(ctx, &n, &p, true, flags, &mut out)?;
+					}
 				}
+				return Ok(true);
 			}
-			continue;
-		}
-		if arg.first() == Some(&b'=') {
-			ctx.usage("bad assignment");
-			returnval = 1;
-			break;
-		}
-		if let Some(eq) = arg.find_byte(b'=') {
-			let (name, path) = (head(arg, eq), tail(arg, eq + 1));
-			if isset(ctx, ZshOpt::Restricted)? {
-				ctx.usage(format!("restricted: {}", path.as_bstr()));
+			if arg.first() == Some(&b'=') {
+				ctx.usage("bad assignment");
 				returnval = 1;
-				continue;
+				return Ok(false);
 			}
-			ctx.store_record(
-				KeyBuf::CmdHash(name.into()),
-				Some(Record::CmdHash { path: path.into(), hits: 0 }),
-			);
-			if ops.isset(b'v') {
-				print_cmd(ctx, name, path, true, 0, &mut out)?;
+			if let Some(eq) = arg.find_byte(b'=') {
+				let (name, path) = (head(arg, eq), tail(arg, eq + 1));
+				if isset(ctx, ZshOpt::Restricted)? {
+					ctx.usage(format!("restricted: {}", path.as_bstr()));
+					returnval = 1;
+					return Ok(true);
+				}
+				ctx.store_record(
+					KeyBuf::CmdHash(name.into()),
+					Some(Record::CmdHash { path: path.into(), hits: 0 }),
+				);
+				if ops.isset(b'v') {
+					print_cmd(ctx, name, path, true, 0, &mut out)?;
+				}
+			} else if let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(arg)))? {
+				if ops.isset(b'v') {
+					print_cmd(ctx, arg, &path, true, 0, &mut out)?;
+				}
+			} else if let Some(p) = findcmd(ctx, arg, false)? {
+				ctx.store_record(
+					KeyBuf::CmdHash(arg.clone()),
+					Some(Record::CmdHash { path: p.clone(), hits: 0 }),
+				);
+				if ops.isset(b'v') {
+					print_cmd(ctx, arg, &p, true, 0, &mut out)?;
+				}
+			} else {
+				ctx.usage(format!("no such command: {}", arg.as_bstr()));
+				returnval = 1;
 			}
-		} else if let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(arg)))? {
-			if ops.isset(b'v') {
-				print_cmd(ctx, arg, &path, true, 0, &mut out)?;
-			}
-		} else if let Some(p) = findcmd(ctx, arg, false)? {
-			ctx.store_record(
-				KeyBuf::CmdHash(arg.clone()),
-				Some(Record::CmdHash { path: p.clone(), hits: 0 }),
-			);
-			if ops.isset(b'v') {
-				print_cmd(ctx, arg, &p, true, 0, &mut out)?;
-			}
-		} else {
-			ctx.usage(format!("no such command: {}", arg.as_bstr()));
-			returnval = 1;
+			Ok(true)
+		})();
+		match step {
+			Ok(true) => {},
+			Ok(false) => break,
+			Err(need) => {
+				out.clear();
+				return Err(ctx.operands_stop(i, mark, returnval, need));
+			},
 		}
 	}
 	ctx.out(&out);
@@ -1831,7 +1846,8 @@ pub fn whence(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	let mut out = Vec::new();
 	let mut returnval = 0;
 	let mut informed = false;
-	let names: Vec<BString> = if ops.isset(b'm') {
+	// Borrowed when not `-m`: each part of a resumed run would copy them all.
+	let names: std::borrow::Cow<'_, [BString]> = if ops.isset(b'm') {
 		let mut names = Vec::new();
 		for p in args {
 			let Some(pat) = pattern_arg(ctx, p)? else {
@@ -1853,15 +1869,29 @@ pub fn whence(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 			cands.dedup();
 			names.extend(cands.into_iter().filter(|n| pat.matches(n)));
 		}
-		names
+		std::borrow::Cow::Owned(names)
 	} else {
-		args.to_vec()
+		std::borrow::Cow::Borrowed(args)
 	};
-	for n in &names {
-		if whence_one(ctx, ops, n, how, &mut out)? {
-			informed = true;
-		} else {
-			returnval = 1;
+	// Each name may ask probes: a run that stopped for one continues at that
+	// name ([`Ctx::operands_start`]). The status it leaves holds `returnval`
+	// (bit 0) and `informed` (bit 1).
+	let resuming = ctx.resuming_operands();
+	let (start, so_far) = ctx.operands_start();
+	if resuming {
+		returnval = so_far & 1;
+		informed = so_far & 2 != 0;
+	}
+	for (i, n) in names.iter().enumerate().skip(start) {
+		let mark = ctx.operand_mark(&mut out);
+		match whence_one(ctx, ops, n, how, &mut out) {
+			Ok(true) => informed = true,
+			Ok(false) => returnval = 1,
+			Err(need) => {
+				out.clear();
+				let so_far = i32::from(returnval != 0) | (i32::from(informed) << 1);
+				return Err(ctx.operands_stop(i, mark, so_far, need));
+			},
 		}
 	}
 	ctx.out(&out);

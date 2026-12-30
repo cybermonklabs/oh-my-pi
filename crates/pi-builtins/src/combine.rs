@@ -169,7 +169,7 @@ fn operate(
 	match op {
 		Op::And | Op::Not => {
 			// Membership side must be fully loaded before streaming FILE1.
-			let lines2 = read_lines(&mut input2, file2, cancel)?;
+			let lines2 = read_lines(&mut input2, file2, cancel, &mut 0)?;
 			let set2: HashSet<&[u8]> = lines2.iter().map(|line| key(line)).collect();
 			let keep_member = op == Op::And;
 			each_line(&mut input1, file1, cancel, |line| {
@@ -184,8 +184,9 @@ fn operate(
 			each_line(&mut input2, file2, cancel, |line| write_line(out, line))?;
 		},
 		Op::Xor => {
-			let lines1 = read_lines(&mut input1, file1, cancel)?;
-			let lines2 = read_lines(&mut input2, file2, cancel)?;
+			let mut held = 0;
+			let lines1 = read_lines(&mut input1, file1, cancel, &mut held)?;
+			let lines2 = read_lines(&mut input2, file2, cancel, &mut held)?;
 			let set1: HashSet<&[u8]> = lines1.iter().map(|line| key(line)).collect();
 			let set2: HashSet<&[u8]> = lines2.iter().map(|line| key(line)).collect();
 			for line in &lines1 {
@@ -227,9 +228,8 @@ fn each_line(
 			return Err(Error::Cancelled);
 		}
 		line.clear();
-		let n = reader
-			.read_until(b'\n', &mut line)
-			.map_err(|err| input_failure(name, &err))?;
+		// One line is input held: past the limit the read fails.
+		let n = crate::held::read_until(reader, b'\n', &mut line).map_err(|err| input_failure(name, &err))?;
 		if n == 0 {
 			return Ok(());
 		}
@@ -237,13 +237,24 @@ fn each_line(
 	}
 }
 
+/// Memory a line kept by [`read_lines`] takes beside its bytes: its `Vec`
+/// and its entry in a membership set.
+const LINE_OVERHEAD: usize = size_of::<Vec<u8>>() + 2 * size_of::<&[u8]>();
+
+/// Reads every line of `reader`. The lines are input held, counted in
+/// `held` (with [`LINE_OVERHEAD`] each) across the inputs one operation
+/// keeps: past [`crate::held::input_max`] the read fails.
 fn read_lines(
 	reader: &mut dyn BufRead,
 	name: &OsStr,
 	cancel: &AtomicBool,
+	held: &mut usize,
 ) -> Result<Vec<Vec<u8>>, Error> {
+	let limit = crate::held::input_max();
 	let mut lines = Vec::new();
 	each_line(reader, name, cancel, |line| {
+		*held += line.len() + LINE_OVERHEAD;
+		crate::held::check_limit(*held, limit).map_err(|err| input_failure(name, &err.into()))?;
 		lines.push(line.to_vec());
 		Ok(())
 	})?;
@@ -384,5 +395,28 @@ mod tests {
 		fs::write(dir.path().join("two"), b"b\n").unwrap();
 		let (code, stdout, stderr) = run_in(dir.path(), "", &["one", "and", "two"]);
 		assert_eq!((code, stdout.as_slice(), stderr.as_str()), (0, b"b".as_slice(), ""));
+	}
+
+	/// Contract: the membership side is held whole and each line streamed
+	/// is held: past the limit the named error and status 1; a streamed side
+	/// far past it passes. The status is moreutils combine's for an input it
+	/// cannot hold: combine 0.69 lines 82-87 read each file with
+	/// `while (<IN>)`, and Perl 5.38.2 util.c:1973-1984 `Perl_croak_no_mem`
+	/// prints "Out of memory!" and calls `my_exit(1)`.
+	#[test]
+	fn held_input_past_the_limit_fails_with_the_named_error() {
+		let limit = 4 * super::LINE_OVERHEAD;
+		let _limit = crate::held::TestLimit::set(limit);
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("many"), "a\n".repeat(10)).unwrap();
+		fs::write(dir.path().join("long"), "x".repeat(limit + 1)).unwrap();
+		fs::write(dir.path().join("two"), b"a\n").unwrap();
+		let (code, stdout, stderr) = run_in(dir.path(), "", &["many", "and", "two"]);
+		assert_eq!((code, stdout, stderr.as_str()), (0, "a\n".repeat(10).into_bytes(), ""));
+		for args in [&["two", "and", "many"][..], &["long", "or", "two"]] {
+			let (code, _, stderr) = run_in(dir.path(), "", args);
+			assert_eq!(code, 1, "{args:?}: {stderr}");
+			assert!(stderr.contains(&format!("input longer than {limit} bytes")), "{args:?}: {stderr}");
+		}
 	}
 }

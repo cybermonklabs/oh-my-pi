@@ -11,6 +11,11 @@
 //! a pipe holds at most [`PIPE_CAPACITY`] bytes) and restore rebuilds it
 //! ([`MemObj`]) and hands out the ends the restored fds held.
 
+#![deny(
+	clippy::disallowed_methods,
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+)]
+
 use std::{
 	collections::VecDeque,
 	io,
@@ -310,19 +315,61 @@ impl File for MemBuf {
 	}
 }
 
-/// A write-only growing buffer: the stdout of a command substitution.
+/// A write-only growing buffer: the stdout of a command substitution. It
+/// holds at most the limit of held input ([`pi_builtins::held`]): the write
+/// that would pass it drops what it holds, fails, and so does every later
+/// write (`EPIPE`: the writer stops, as at a closed pipe), and the
+/// substitution reports the limit ([`Capture::passed_limit`]).
 #[derive(Clone, Default)]
-pub struct Capture(Arc<Mutex<Vec<u8>>>);
+pub struct Capture(Arc<Mutex<CaptureBuf>>);
+
+/// What a [`Capture`] holds.
+#[derive(Default)]
+pub struct CaptureBuf {
+	held:   pi_builtins::held::Held,
+	/// A write passed the limit.
+	passed: bool,
+}
+
+impl CaptureBuf {
+	fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+		if !self.passed && self.held.extend_from_slice(bytes).is_ok() {
+			return Ok(());
+		}
+		self.passed = true;
+		drop(self.held.take());
+		Err(io::Error::from(io::ErrorKind::BrokenPipe))
+	}
+}
 
 impl Capture {
-	/// Take everything written so far.
+	/// Take everything written so far (nothing once a write passed the
+	/// limit).
 	pub fn take(&self) -> Vec<u8> {
-		std::mem::take(&mut *self.0.lock())
+		self.0.lock().held.take()
+	}
+
+	/// Whether a write passed the limit of held input: the substitution
+	/// fails with [`pi_builtins::held::TooLong`].
+	pub fn passed_limit(&self) -> bool {
+		self.0.lock().passed
+	}
+
+	/// The input passed the limit before it was written (`$(< file)`).
+	pub fn pass_limit(&self) {
+		let mut buf = self.0.lock();
+		buf.passed = true;
+		drop(buf.held.take());
 	}
 
 	/// Append `bytes`, as a write to it does.
-	pub fn append(&self, bytes: &[u8]) {
-		self.0.lock().extend_from_slice(bytes);
+	///
+	/// # Errors
+	///
+	/// [`io::ErrorKind::BrokenPipe`] once the bytes held would pass the
+	/// limit.
+	pub fn append(&self, bytes: &[u8]) -> io::Result<()> {
+		self.0.lock().write(bytes)
 	}
 
 	/// Identity of the shared buffer.
@@ -340,7 +387,7 @@ impl Capture {
 
 	/// Image of the shared buffer.
 	pub fn image(&self) -> MemImage {
-		MemImage::Capture { data: self.0.lock().clone() }
+		MemImage::Capture { data: self.0.lock().held.to_vec() }
 	}
 }
 
@@ -566,7 +613,11 @@ impl MemObj {
 			MemImage::Buf { data, pos } => {
 				Self::Buf(MemBuf { data: data.into(), pos: Arc::new(Mutex::new(pos)) })
 			},
-			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(Mutex::new(data)))),
+			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(Mutex::new(CaptureBuf {
+				// An image holds at most the limit (a write past it drops all).
+				held:   pi_builtins::held::Held::from_vec(data).unwrap_or_default(),
+				passed: false,
+			})))),
 		}
 	}
 
@@ -604,8 +655,7 @@ impl File for Capture {
 	}
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		self.0.lock().extend_from_slice(buf);
-		Poll::Ready(Ok(buf.len()))
+		Poll::Ready(self.0.lock().write(buf).map(|()| buf.len()))
 	}
 
 	fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

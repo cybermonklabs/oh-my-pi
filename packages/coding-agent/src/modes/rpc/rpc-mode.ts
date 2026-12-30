@@ -20,6 +20,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { $env, isRecord, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { formatModelStringWithRouting } from "../../config/model-resolver";
+import { ABORT_STOP_WAIT_MS } from "../../exec/bash-executor";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -479,7 +480,9 @@ const LIVE_STARTUP_TYPES: ReadonlySet<RpcCommand["type"]> = new Set<RpcCommand["
  * (`prompt`, `steer`, `dictation_start`, `follow_up` and `steer_subagent` are also backgrounded
  * there, but start through the serial tail.) `btw_cancel` is synchronous and must overtake a `btw`
  * still starting or a long serial command; `abort_branch_summary` likewise overtakes the
- * `navigate_tree` whose summary it stops. The four {@link LIVE_STARTUP_TYPES} are spread in, so each
+ * `navigate_tree` whose summary it stops. `abort_bash` waits up to 5 s for the runs it stops, so it
+ * runs beside the tail: two aborts do not wait in series, and serial frames do not wait behind it.
+ * The four {@link LIVE_STARTUP_TYPES} are spread in, so each
  * reaches `handleCommand` as it is read and the four start their startup wait in read order (see
  * {@link waitsForStartup}).
  * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
@@ -490,6 +493,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	...LIVE_STARTUP_TYPES,
 	"btw_cancel",
 	"abort_branch_summary",
+	"abort_bash",
 ]);
 
 /**
@@ -3227,7 +3231,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_bash": {
-				session.abortBash();
+				// A client reads this answer as "the command stopped", so it comes once the runs have ended.
+				if (!(await session.stopBash())) {
+					return error(
+						id,
+						"abort_bash",
+						`The shell command had not stopped ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel: its stop is not confirmed`,
+						"stop_unconfirmed",
+					);
+				}
 				return success(id, "abort_bash");
 			}
 

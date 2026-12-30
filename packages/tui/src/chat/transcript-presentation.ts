@@ -430,6 +430,7 @@ function blockHead(block: WrappedTranscriptBlock): BlockHead {
 		const color = message.excludeFromContext ? "dim" : bash ? "bashMode" : "pythonMode";
 		let terminal = theme.fg(color, theme.bold(`${bash ? "$" : ">>>"} ${source}`));
 		if (message.cancelled) terminal += theme.fg("muted", " cancelled");
+		else if (bash && message.stopUnconfirmed) terminal += theme.fg("warning", " stop not confirmed");
 		else if (message.exitCode !== undefined && message.exitCode !== 0) {
 			terminal += theme.fg("error", ` exit ${message.exitCode}`);
 		}

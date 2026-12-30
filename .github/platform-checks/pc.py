@@ -18,6 +18,11 @@
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
                            OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
+  pc.py clippy LOG CRATES OUT
+                           the build record's clippy lines (build.sh) from one `cargo clippy
+                           --message-format=json` log of CRATES (comma list): its
+                           clippy::disallowed_methods findings (also written to OUT, one a
+                           line) and the units it linted and did not
 
 Verdicts follow the PP109 classifier (scratch-pp109-run.sh), read from nextest's test list
 and JUnit report instead of libtest's text. Per tree, platform and user, over every repeat:
@@ -424,6 +429,11 @@ def leg_line(line, notes):
     return line
 
 
+def read_lines(path):
+    """The lines of a text file, or none when it is absent."""
+    return path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
+
+
 def leg_results(d, offset, count, shapes=None):
     """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
     runnable is None when the leg left no usable test list. SHAPES, when given, gets each
@@ -564,8 +574,12 @@ def report(results_dir, builds_dir, out_dir):
     md.append("")
     md.append("| platform | tree | result | cargo cache | build s | plant build s | image | rustc |")
     md.append("|---|---|---|---|---|---|---|---|")
+    clippy_rows = []
     for b in builds:
-        kv = read_kv(Path(builds_dir) / f"pc-build-{b['platform']}-{b['tree']}" / "build.env")
+        where = Path(builds_dir) / f"pc-build-{b['platform']}-{b['tree']}"
+        kv = read_kv(where / "build.env")
+        findings = [l for l in read_lines(where / f"clippy-{b['tree']}.txt") if l]
+        clippy_rows.append((b["platform"], b["tree"], clippy_line(kv, findings), findings))
         if not kv:
             ok = False
             md.append(f"| {b['platform']} | {b['tree']} | UNKNOWN (no build record: the job failed early, "
@@ -595,10 +609,30 @@ def report(results_dir, builds_dir, out_dir):
                   f"{kv.get('plant_seconds', '-')} | {kv.get('image', '?')} | {kv.get('rustc', '?')} |")
     md.append("")
 
+    # The read-limit gate on each platform's own code (build.sh, clippy_line): a row of its own
+    # per platform and tree, user `clippy`, in verdicts.tsv too. A tree that does not read PASS
+    # fails the run as a test verdict does.
+    md.append(f"## Clippy ({CLIPPY_LINT} in {', '.join(CLIPPY_CRATES)}, built for each platform)")
+    md.append("")
+    md.append("| platform | tree | verdict |")
+    md.append("|---|---|---|")
+    for platform, tree, line, _ in clippy_rows:
+        md.append(f"| {platform} | {tree} | {line} |")
+        if not line.startswith("PASS"):
+            ok = False
+    named = [(p, t, f) for p, t, _, fs in clippy_rows for f in fs]
+    if named:
+        md.append("")
+        md.extend(f"- {p} {t}: `{f}`" for p, t, f in named[:100])
+        if len(named) > 100:
+            md.append(f"- and {len(named) - 100} more (clippy-<tree>.txt in each pc-build artifact)")
+    md.append("")
+
     groups = defaultdict(list)
     for leg in legs:
         groups[(leg["platform"], leg["tree"], leg["who"])].append(leg)
     verdict_rows, test_rows, group_tests, group_lines = [], [], {}, {}
+    verdict_rows += [(platform, tree, "clippy", line) for platform, tree, line, _ in clippy_rows]
     md.append("## Verdicts")
     md.append("")
     md.append("| platform | tree | user | verdict |")
@@ -696,6 +730,165 @@ def report(results_dir, builds_dir, out_dir):
     (out_dir / "summary.md").write_text(text, encoding="utf-8")
     sys.stdout.write(text)
     return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- clippy
+
+# The read-limit gate (INFRA-3570) on each platform's own code. pi-builtins and pi-shell list in
+# their clippy.toml the readers that hold input with no limit (clippy::disallowed_methods), and a
+# Linux row lints only Linux code: code built only for macOS or Windows is linted here, where it
+# is built. build.sh runs `cargo clippy -p <each crate> --lib --bins --tests --no-deps --keep-going
+# --message-format=json -- --cap-lints warn` on the head and base trees after their archives, at
+# the crates' own lint levels, and `pc.py clippy` reads its log into the build record. Only the
+# gate's lint is judged: the platforms have no baseline of the other lints.
+CLIPPY_CRATES = ("pi-builtins", "pi-shell")
+CLIPPY_LINT = "clippy::disallowed_methods"
+LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+
+
+def package_name(pid):
+    """The package name in a cargo package id: `name ver (source)`, or a package id spec
+    (`path+file:///x/crates/pi-shell#18.15.0`, `...#name@ver`), whose name defaults to the
+    last component of its path."""
+    if " (" in pid:
+        return pid.split(" ", 1)[0]
+    url, _, frag = pid.partition("#")
+    if "@" in frag:
+        return frag.split("@", 1)[0]
+    return url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def clippy_read(log, crates):
+    """(findings, linted, unlinted) of one `cargo clippy --message-format=json` log of CRATES.
+    findings: sorted "file:line:col: lint: message" of each CLIPPY_LINT finding in those crates
+    (a place reported by the lib and its test build once); linted: "crate kind[ test]" of each
+    unit of theirs cargo finished; unlinted: what was not linted (a unit stopped by an error, a
+    crate whose library was not linted, or no log)."""
+    try:
+        lines = Path(log).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return [], [], ["no clippy log"]
+    found, linted, errors, libs = set(), set(), set(), set()
+    for line in lines:
+        if not line.startswith("{"):
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        name = package_name(m.get("package_id", ""))
+        if name not in crates:
+            continue
+        target = m.get("target") or {}
+        kinds = target.get("kind") or ["?"]
+        unit = f"{name} {'/'.join(kinds)}" + ("" if set(kinds) & LIB_KINDS else f" {target.get('name')}")
+        if m.get("reason") == "compiler-artifact":
+            test = bool((m.get("profile") or {}).get("test"))
+            linted.add(unit + (" test" if test else ""))
+            if set(kinds) & LIB_KINDS and not test:
+                libs.add(name)
+        elif m.get("reason") == "compiler-message":
+            msg = m.get("message") or {}
+            code = (msg.get("code") or {}).get("code")
+            # Every lint is capped at warn, so an error is the compiler's own: its unit stopped.
+            if msg.get("level") == "error":
+                errors.add(unit)
+            if code == CLIPPY_LINT:
+                span = next((s for s in msg.get("spans") or [] if s.get("is_primary")), None)
+                if span:
+                    place = f"{span['file_name'].replace(chr(92), '/')}:{span['line_start']}:{span['column_start']}"
+                    found.add(f"{place}: {code}: {msg.get('message', '')}")
+    unlinted = [f"{u} (stopped by an error)" for u in sorted(errors)]
+    unlinted += [f"{c} lib (no lint of it in the log)" for c in crates if c not in libs]
+    return sorted(found), sorted(linted), unlinted
+
+
+def clippy_record(log, crates, out):
+    """The build record's clippy lines (clippy_findings, clippy_linted, clippy_unlinted) for one
+    log, with each finding written to OUT, one a line."""
+    found, linted, unlinted = clippy_read(log, crates)
+    Path(out).write_text("".join(f + "\n" for f in found), encoding="utf-8")
+    print(f"clippy_findings={len(found)}")
+    print(f"clippy_linted={'; '.join(linted)}")
+    print(f"clippy_unlinted={'; '.join(unlinted)}")
+    for f in found:
+        print(f"::error title=clippy {CLIPPY_LINT}::{f}", file=sys.stderr)
+
+
+def clippy_line(kv, findings):
+    """One tree's clippy verdict on one platform from its build record (KV) and the findings it
+    named (FINDINGS). FAIL on a finding, even beside a unit that was not linted; UNKNOWN when
+    clippy did not run, did not end normally (cargo exits 0, or 101 when a unit failed), or did
+    not lint every unit; PASS only when every unit was linted with no finding."""
+    if not kv:
+        return "UNKNOWN (no build record)"
+    if "clippy_exit" not in kv:
+        return "UNKNOWN (no clippy record: clippy did not run)"
+    if "clippy_findings" not in kv:
+        return f"UNKNOWN (clippy exit {kv['clippy_exit']}, but its log was not read)"
+    n = int(kv["clippy_findings"]) if kv["clippy_findings"].isdigit() else -1
+    if n != len(findings):
+        return f"UNKNOWN (the record counts {kv['clippy_findings']} {CLIPPY_LINT} findings and its list holds {len(findings)})"
+    if findings:
+        return f"FAIL ({n} {CLIPPY_LINT}: {', '.join(findings[:5])}{', ...' if n > 5 else ''})"
+    if kv["clippy_exit"] not in ("0", "101"):
+        return f"UNKNOWN (clippy exit {kv['clippy_exit']}: it did not end normally)"
+    if kv.get("clippy_unlinted"):
+        return f"UNKNOWN (not linted: {kv['clippy_unlinted']})"
+    if not kv.get("clippy_linted"):
+        return "UNKNOWN (no unit linted)"
+    return f"PASS (no {CLIPPY_LINT}; linted: {kv['clippy_linted']})"
+
+
+def clippy_selftest():
+    """The clippy reader on hand-made cargo messages: a finding fails, a unit an error stopped or
+    a log with nothing linted is UNKNOWN, and a clean log of both crates passes."""
+    def art(pid, kind, test=False, name="x"):
+        return json.dumps({"reason": "compiler-artifact", "package_id": pid, "target": {"kind": [kind], "name": name},
+                           "profile": {"test": test}})
+
+    def msg(pid, code, level="warning", file="crates\\pi-shell\\src\\sys\\windows.rs", text="use of a disallowed method"):
+        return json.dumps({"reason": "compiler-message", "package_id": pid, "target": {"kind": ["lib"], "name": "pi_shell"},
+                           "message": {"level": level, "message": text, "code": {"code": code} if code else None,
+                                       "spans": [{"file_name": file, "line_start": 12, "column_start": 5, "is_primary": True}]}})
+
+    shell, builtins = "path+file:///t/crates/pi-shell#18.15.0", "path+file:///t/crates/pi-builtins#pi-builtins@0.2.0"
+    clean = [art(shell, "lib"), art(shell, "lib", True), art(builtins, "lib"), art(builtins, "lib", True)]
+    rows = []
+    with tempfile.TemporaryDirectory() as d:
+        def line(lines, exit_code="0"):
+            log = Path(d) / "clippy.log"
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            found, linted, unlinted = clippy_read(log, CLIPPY_CRATES)
+            kv = {"clippy_exit": exit_code, "clippy_findings": str(len(found)), "clippy_linted": "; ".join(linted),
+                  "clippy_unlinted": "; ".join(unlinted)}
+            return clippy_line(kv, found)
+
+        rows.append(("a clean log of both crates", "PASS (no clippy::disallowed_methods", line(clean)))
+        rows.append(("another lint's warning is not judged", "PASS", line(clean + [msg(shell, "clippy::pedantic_x")])))
+        two = [msg(shell, CLIPPY_LINT), msg(shell, CLIPPY_LINT)]
+        rows.append(("a finding, its lib and test builds once, named by its place", "FAIL (1 clippy::disallowed_methods: "
+                     "crates/pi-shell/src/sys/windows.rs:12:5: clippy::disallowed_methods: use of a disallowed method)", line(clean + two)))
+        rows.append(("a finding of an old-form package id", "FAIL (1",
+                     line(clean + [msg("pi-builtins 0.2.0 (path+file:///t/crates/pi-builtins)", CLIPPY_LINT)])))
+        rows.append(("a finding in another crate is not these crates'", "PASS",
+                     line(clean + [msg("path+file:///t/crates/pi-vcs#0.1.0", CLIPPY_LINT)])))
+        rows.append(("a finding beside a unit an error stopped still fails", "FAIL (1",
+                     line(clean + two + [msg(builtins, "E0425", "error")], "101")))
+        rows.append(("a unit an error stopped", "UNKNOWN (not linted: pi-builtins lib (stopped by an error))",
+                     line(clean + [msg(builtins, "E0425", "error")], "101")))
+        rows.append(("a crate whose library was not linted", "UNKNOWN (not linted: pi-builtins lib (no lint of it in the log))",
+                     line(clean[:2])))
+        rows.append(("clippy did not end normally", "UNKNOWN (clippy exit 124", line(clean, "124")))
+        rows.append(("no log", "UNKNOWN (not linted: no clippy log)",
+                     clippy_line({"clippy_exit": "0", "clippy_findings": "0", "clippy_unlinted": "; ".join(clippy_read(Path(d) / "none", CLIPPY_CRATES)[2])}, [])))
+        rows.append(("no clippy record", "UNKNOWN (no clippy record", clippy_line({"exit": "0"}, [])))
+        rows.append(("a record whose list was lost", "UNKNOWN (the record counts 2", clippy_line({"clippy_exit": "0", "clippy_findings": "2"}, [])))
+    bad = 0
+    for name, want, got in rows:
+        print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} clippy: {name}: {got}")
+        bad |= not got.startswith(want)
+    return int(bad)
 
 
 # ---------------------------------------------------------------- scan
@@ -1297,7 +1490,7 @@ def scope_selftest():
 
 
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest() | shapes_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | shapes_selftest() | clippy_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
@@ -1323,6 +1516,9 @@ def main(argv):
         return 0
     if cmd == "report" and len(argv) == 5:
         return report(argv[2], argv[3], argv[4])
+    if cmd == "clippy" and len(argv) == 5:
+        clippy_record(argv[2], tuple(argv[3].split(",")), argv[4])
+        return 0
     print(__doc__, file=sys.stderr)
     return 2
 

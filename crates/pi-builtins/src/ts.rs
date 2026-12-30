@@ -10,7 +10,7 @@
 //! append microseconds to the seconds field.
 
 use std::{
-	io::{self, BufRead, BufReader, Write},
+	io::{self, BufReader, Write},
 	sync::atomic::Ordering,
 	time::Instant,
 };
@@ -151,7 +151,8 @@ fn timestamp_lines(matches: &ArgMatches, host: &mut Host) -> io::Result<i32> {
 			return Ok(130);
 		}
 		buf.clear();
-		let n = reader.read_until(b'\n', &mut buf)?;
+		// One line is input held: past the limit the read fails.
+		let n = crate::held::read_until(&mut reader, b'\n', &mut buf)?;
 		if n == 0 {
 			break;
 		}

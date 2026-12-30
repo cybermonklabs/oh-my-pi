@@ -105,8 +105,11 @@ impl<'a> LineReader<'a> {
 		Self { input, line_ending: line_ending.into() }
 	}
 
-	fn read_line(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-		let result = self.input.read_until(self.line_ending, buf)?;
+	/// Reads the next line into `buf`. It is input held, beside the `beside`
+	/// bytes comm holds with it (the other file's line, the last line of each
+	/// file kept for the order check): past the limit together the read fails.
+	fn read_line(&mut self, buf: &mut Vec<u8>, beside: usize) -> io::Result<usize> {
+		let result = crate::held::read_until_beside(&mut *self.input, self.line_ending, buf, beside)?;
 		if result != 0 && !buf.ends_with(&[self.line_ending]) {
 			buf.push(self.line_ending);
 		}
@@ -151,8 +154,13 @@ fn write_delimited(writer: &mut impl Write, delim: &[u8], line: &[u8]) -> io::Re
 	writer.write_all(line)
 }
 
-fn read_context(reader: &mut LineReader<'_>, buf: &mut Vec<u8>, name: &OsStr) -> Result<usize, String> {
-	reader.read_line(buf).map_err(|e| format!("{}: {e}", name.maybe_quote()))
+fn read_context(
+	reader: &mut LineReader<'_>,
+	buf: &mut Vec<u8>,
+	beside: usize,
+	name: &OsStr,
+) -> Result<usize, String> {
+	reader.read_line(buf, beside).map_err(|e| format!("{}: {e}", name.maybe_quote()))
 }
 
 fn compare(
@@ -173,15 +181,18 @@ fn compare(
 			+ usize::from(!opts.get_flag(options::COLUMN_2)),
 	);
 	let (mut ra, mut rb) = (Vec::new(), Vec::new());
-	let mut na = read_context(a, &mut ra, name1)?;
-	let mut nb = read_context(b, &mut rb, name2)?;
-	let (mut n1, mut n2, mut n3) = (0usize, 0usize, 0usize);
 	let explicit = opts.get_flag(options::CHECK_ORDER);
 	let should_check = !opts.get_flag(options::NO_CHECK_ORDER) && (explicit || !identical);
 	let (mut c1, mut c2) = (
 		OrderChecker::new(FileNumber::One, explicit),
 		OrderChecker::new(FileNumber::Two, explicit),
 	);
+	// All comm holds at one time counts against one limit: both current
+	// lines and the last line of each file kept for the order check.
+	let kept = |c1: &OrderChecker, c2: &OrderChecker| c1.last_line.len() + c2.last_line.len();
+	let mut na = read_context(a, &mut ra, 0, name1)?;
+	let mut nb = read_context(b, &mut rb, ra.len(), name2)?;
+	let (mut n1, mut n2, mut n3) = (0usize, 0usize, 0usize);
 	let mut delayed_error = false;
 	while na != 0 || nb != 0 {
 		let ord = match (na, nb) {
@@ -198,7 +209,7 @@ fn compare(
 					stdout.write_all(&ra).map_err(|e| format!("write error: {e}"))?;
 				}
 				ra.clear();
-				na = read_context(a, &mut ra, name1)?;
+				na = read_context(a, &mut ra, rb.len() + kept(&c1, &c2), name1)?;
 				n1 += 1;
 			},
 			Ordering::Greater => {
@@ -210,7 +221,7 @@ fn compare(
 						.map_err(|e| format!("write error: {e}"))?;
 				}
 				rb.clear();
-				nb = read_context(b, &mut rb, name2)?;
+				nb = read_context(b, &mut rb, ra.len() + kept(&c1, &c2), name2)?;
 				n2 += 1;
 			},
 			Ordering::Equal => {
@@ -225,8 +236,8 @@ fn compare(
 				}
 				ra.clear();
 				rb.clear();
-				na = read_context(a, &mut ra, name1)?;
-				nb = read_context(b, &mut rb, name2)?;
+				na = read_context(a, &mut ra, rb.len() + kept(&c1, &c2), name1)?;
+				nb = read_context(b, &mut rb, ra.len() + kept(&c1, &c2), name2)?;
 				n3 += 1;
 			},
 		}
@@ -387,6 +398,34 @@ mod tests {
 
 	use super::Comm;
 	use crate::host::run_util;
+
+	/// Contract: comm holds the current line of both files, and the last line
+	/// of each kept for the order check, at one time; they count together
+	/// against one limit: lines each within the limit that together pass it
+	/// fail with the named error and status 1, GNU comm's for a failed read:
+	/// GNU coreutils 9.5 src/comm.c:296-297 `if (ferror (streams[i]))` /
+	/// `error (EXIT_FAILURE, errno, "%s", quotef (infiles[i]))`, and a buffer
+	/// it cannot grow is `xalloc_die`, `exit_failure` = `EXIT_FAILURE`
+	/// (lib/xalloc-die.c:34, lib/exitfail.c:24).
+	#[test]
+	fn lines_held_together_past_the_limit_fail_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(10);
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "aaaaaa\n").unwrap();
+		fs::write(dir.path().join("b"), "bbbbbb\n").unwrap();
+		let (code, capture) = run_util::<Comm>(&["a", "b"], "", dir.path());
+		assert_eq!((code, capture.out().as_str()), (1, ""));
+		assert_eq!(capture.err(), "comm: b: input longer than 10 bytes\n");
+		// The last line of `c`, kept for the order check, is held beside the
+		// next one and `d`'s line: 5 + 5 + 3 bytes.
+		fs::write(dir.path().join("c"), "aaaa\nbbbb\n").unwrap();
+		fs::write(dir.path().join("d"), "zz\n").unwrap();
+		let (code, capture) = run_util::<Comm>(&["c", "d"], "", dir.path());
+		assert_eq!(code, 1);
+		assert_eq!(capture.err(), "comm: c: input longer than 10 bytes\n");
+		let (code, capture) = run_util::<Comm>(&["--nocheck-order", "c", "d"], "", dir.path());
+		assert_eq!((code, capture.out(), capture.err()), (0, "aaaa\nbbbb\n\tzz\n".to_owned(), String::new()));
+	}
 
 	#[test]
 	fn compares_three_columns_and_resolves_relative_paths() {

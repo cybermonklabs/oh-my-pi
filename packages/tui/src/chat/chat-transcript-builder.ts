@@ -370,6 +370,7 @@ export class ChatTranscriptBuilder {
 					minimized: message.meta?.minimized,
 					images: message.images,
 					showImages: displayPreferences.showImages,
+					stopUnconfirmed: message.stopUnconfirmed,
 				});
 				this.container.addChild(component);
 				break;
