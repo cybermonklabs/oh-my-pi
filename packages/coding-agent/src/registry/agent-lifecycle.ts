@@ -107,6 +107,14 @@ export class WarmReviveInputsMissingError extends Error {
 	}
 }
 
+/** The worker's retirement deadline expired while it could still own the transcript. */
+export class WorkerRetirementPendingError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "WorkerRetirementPendingError";
+	}
+}
+
 const AGENT_RELEASE_GRACE_MS = 5000;
 
 async function persistAgentTombstone(sessionFile: string, storage: SessionStorage): Promise<void> {
@@ -249,6 +257,7 @@ interface ParkInFlight {
 	ref: AgentRef;
 	/** Resolves when the park attempt finishes (success, cancel, or dispose error). */
 	promise: Promise<void>;
+	retirementDeadline?: AbortSignal;
 	/** Cancel before the session is detached. Returns true if cancel took effect. */
 	cancel: () => boolean;
 	/** True once cancel() succeeded (ensureLive kept the live session). */
@@ -492,10 +501,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * {@link forgetReviver} for every adoption held by the plain-data `reviver` whose state `matches`: the warm
 	 * revivers of a host thread that died, all at once. Main-thread bridging only.
 	 */
-	forgetRevivers<S>(reviver: AgentReviveState<S>["reviver"], matches: (state: S) => boolean): void {
+	forgetRevivers<S>(
+		reviver: AgentReviveState<S>["reviver"],
+		matches: (state: S) => boolean,
+		retirement?: { ended: Promise<void>; deadline: AbortSignal },
+	): void {
 		for (const adopted of this.#adopted.values()) {
 			// The reviver is the state's own: an adoption holds the two together.
-			if (adopted.reviver === reviver && matches(adopted.reviveState as S)) forgetAdoptedReviver(adopted);
+			if (adopted.reviver !== reviver || !matches(adopted.reviveState as S)) continue;
+			if (retirement) this.parkUntil(adopted.ref.id, adopted.ref, retirement.ended, retirement.deadline);
+			forgetAdoptedReviver(adopted);
 		}
 	}
 
@@ -691,11 +706,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * probe would refuse the transcript as another process's live session, and
 	 * the claim would move the revived session to a new file. A park already in
 	 * flight for `id` ends first. Main thread only.
+	 * A revive arriving before native end can wait only through the worker's retirement deadline.
 	 */
-	parkUntil(id: string, ref: AgentRef, ended: Promise<void>): void {
+	parkUntil(id: string, ref: AgentRef, ended: Promise<void>, retirementDeadline?: AbortSignal): void {
 		const prior = this.#parks.get(id);
 		const park: ParkInFlight = {
 			ref,
+			retirementDeadline,
 			promise: Promise.all([prior?.promise, ended]).then(
 				() => {},
 				() => {},
@@ -705,6 +722,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			detached: true,
 		};
 		this.#parks.set(id, park);
+		if (retirementDeadline) {
+			const clearDeadline = () => {
+				park.retirementDeadline = undefined;
+			};
+			void ended.then(clearDeadline, clearDeadline);
+		}
 		void park.promise.then(() => {
 			if (this.#parks.get(id) === park) this.#parks.delete(id);
 		});
@@ -759,7 +782,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			} else {
 				// Already committed to detach (or no live session): wait for park,
 				// then fall through to the revive path.
-				await park.promise;
+				const deadline = park.retirementDeadline;
+				await untilAborted(deadline, park.promise).catch(error => {
+					if (deadline?.aborted) {
+						throw new WorkerRetirementPendingError(`Agent "${id}" is still waiting for its worker to stop.`);
+					}
+					throw error;
+				});
 			}
 		}
 

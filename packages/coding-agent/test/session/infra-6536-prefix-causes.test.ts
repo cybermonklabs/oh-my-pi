@@ -10350,7 +10350,7 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 		discovery.mockRestore();
 		subagents.mockRestore();
 		setSubagentWorkerPoolForTests(undefined);
-		pool.dispose();
+		await pool.dispose();
 	}
 }, 60_000);
 // On a turn that takes no tool call, the model can still stream an `edit` call whose patch does not apply. Its

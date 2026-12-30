@@ -41,6 +41,7 @@ import type { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { HomedLaunchProbe, HomedLaunchProbeGlobals } from "../fixtures/homed-launch-worker";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
+import { stopTestWorker } from "../thread/worker-test-helpers";
 import { createInMemoryAuthStorage } from "./agent-session-setup";
 import type { Cleanups } from "./cleanup";
 import { FakeChatServer } from "./fake-chat-server";
@@ -434,10 +435,7 @@ export async function startHomedParentWorker(cleanups: Cleanups): Promise<HomedL
 		services: [identityThreadService, agentsThreadService, probeService],
 		initTimeoutMs: 60_000,
 	});
-	cleanups.add(async () => {
-		worker.terminate("test end");
-		await worker.ended;
-	});
+	cleanups.add(() => stopTestWorker(worker));
 	await worker.ready;
 	return homedParent.promise;
 }
@@ -465,7 +463,7 @@ export async function onWorkerPool(cleanups: Cleanups, agentDir: string) {
 	setSubagentWorkerPoolForTests(pool);
 	cleanups.add(() => {
 		setSubagentWorkerPoolForTests(undefined);
-		pool.dispose();
+		return pool.dispose();
 	});
 	const launch: Pick<ExecutorOptions, "agent" | "modelOverride" | "settings"> = {
 		agent: {

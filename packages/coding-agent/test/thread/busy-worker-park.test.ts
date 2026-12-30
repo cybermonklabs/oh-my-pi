@@ -56,6 +56,7 @@ import {
 	takeV8HeapSnapshot,
 	type V8HeapSnapshot,
 } from "../helpers/heap-snapshot";
+import { holdStallableWorker } from "./worker-test-helpers";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -1205,6 +1206,49 @@ describe("a worker-homed adoption across its worker's life", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	it.each(["during explicit retirement", "during idle retirement", "after native exit"] as const)(
+		"revives a parked child on follow-up %s",
+		async when => {
+			const idle = when === "during idle retirement";
+			usePool(workerPool("subagent-stall-worker.ts", idle ? IDLE_EXIT_MS : 600_000));
+			const placement = idle ? pool.place() : undefined;
+			try {
+				installColdReviver();
+				const worker = await runAndPark("Raced");
+				const sessionFile = AgentRegistry.global().get("Raced")?.sessionFile;
+				expect(sessionFile).toBeString();
+				const release = await holdStallableWorker();
+				try {
+					if (idle) {
+						placement?.release();
+						await waitFor(() => !worker.alive, 2_000);
+						expect(worker.exitReason).toBe("idle");
+					} else {
+						worker.terminate("idle");
+					}
+					if (when === "after native exit") {
+						release();
+						await worker.ended;
+					}
+					const followUpResult = followUp("Raced");
+					release();
+					const answer = await followUpResult;
+					expect({
+						answer,
+						movedOff: mirrorOf("Raced").home !== worker.threadId,
+						sessionFile: AgentRegistry.global().get("Raced")?.sessionFile,
+					}).toEqual({ answer: "remembered Raced", movedOff: true, sessionFile });
+				} finally {
+					release();
+					await worker.ended;
+				}
+			} finally {
+				placement?.release();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it(
 		"revives cold when the worker exited before the revive reached it",
 		async () => {
@@ -1241,6 +1285,7 @@ describe("a worker-homed adoption across its worker's life", () => {
 			const [worker] = workers;
 			if (!worker) throw new Error("no worker hosted the subagents");
 			worker.terminate("worker crashed: boom");
+			await worker.ended;
 			// No warm revive is left: without a cold reviver, neither subagent can be revived.
 			const lifecycle = AgentLifecycleManager.global();
 			const refusals = await Promise.all(

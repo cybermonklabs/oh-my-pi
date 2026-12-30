@@ -42,6 +42,7 @@ import * as runStatus from "../../src/utils/run-status";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { stopTestWorker } from "./worker-test-helpers";
 
 const cleanups: Array<() => unknown> = [];
 let settingsState: SettingsTestState | undefined;
@@ -89,7 +90,7 @@ async function startWorker(): Promise<FocusProbe> {
 		services: [identityThreadService, agentsThreadService, authService, probeService],
 		initTimeoutMs: 60_000,
 	});
-	cleanups.push(() => worker.terminate("test end"));
+	cleanups.push(() => stopTestWorker(worker));
 	await worker.ready;
 	return probe.promise;
 }
