@@ -1190,12 +1190,21 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         res["note"] = "; ".join(n for n in (res["note"], "bun ended without its summary line (`Ran N tests across M files.`), "
                                             "so the files after its last output never ran") if n)
         return res
-    # bun's own counts must agree with what the JUnit reader counted.
+    # bun's own counts must agree with what the JUnit reader counted. A case that failed and then passed on its own
+    # `{ retry: N }` (bun 1.5.0 writes a <flakyFailure> for each failed attempt; bun 1.4.5 wrote none) reads as nextest's
+    # flaky case does (parse_junit: a failure the known-failure list's `flaky: ` rule reads, never a pass): bun counted
+    # it passed, so it is among bun's passes and not among its fails.
+    try:
+        flaky = sum(1 for c in junit_cases(junit, []) if c[1] == "flaky")
+    except (ET.ParseError, OSError):
+        flaky = 0
     own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
-    if res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != (res["passed"] + len(res["self_skipped"]), res["failed"]):
+    counted = (res["passed"] + len(res["self_skipped"]) + flaky, res["failed"] - flaky)
+    if res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != counted:
         res["status"] = "UNKNOWN"
         res["note"] = "; ".join(n for n in (res["note"], f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the "
-                                            f"JUnit report {res['passed'] + len(res['self_skipped'])} and {res['failed']}") if n)
+                                            f"JUnit report {counted[0]} and {counted[1]}"
+                                            + (f" ({flaky} flaky case(s) among the passes)" if flaky else "")) if n)
     if row in NO_SKIP_ROWS and res["ignored"]:
         why = f"{res['ignored']} case(s) skipped, and each case of this row must run"
         res["incomplete"] = res["incomplete"] or why
@@ -8302,6 +8311,21 @@ def selftest_in(d):
     r, out = bun_read("0")
     check("bun 1.4.5: retry-joined-col1-other with a line number of 4,301 digits",
           (isinstance(r, dict), f"{ts_row} **UNKNOWN**" in out), (True, True))
+    # Real bun 1.5.0 output, recorded as ts.sh's bunrun runs bun (bun-1.5.0/<case>: source.txt, u.junit.xml, u.log.txt).
+    # bun 1.5.0 writes a <flakyFailure> for each failed attempt of a case that passed on its own `{ retry: N }` and counts
+    # the case passed: it reads FAIL, a flaky failure as nextest's is (parse_bun's counts take it as bun does), where the
+    # count check read UNKNOWN before. A plain pass and a plain fail read as bun 1.4.5's do.
+    real150 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bun-1.5.0")
+    for case, code, want, flaky_text, failures in (
+            ("retry-pass", "0", "**FAIL**", True, ["case.test.ts::reads the rows on attempt 2"]),
+            ("pass", "0", "**PASS**", False, []),
+            ("fail", "1", "**FAIL**", False, ["case.test.ts::reads the rows"])):
+        shutil.copyfile(os.path.join(real150, case, "u.junit.xml"), bj)
+        shutil.copyfile(os.path.join(real150, case, "u.log.txt"), bl)
+        r, out = bun_read(code)
+        check(f"bun 1.5.0: {case}", (f"{ts_row} {want}" in out, "flaky, and not on the known-failure list" in out,
+                                     r.get("failures") if isinstance(r, dict) else r, r.get("note") if isinstance(r, dict) else r),
+              (True, flaky_text, failures, ""))
     # skip-lines reads each bun log's console output too (9ae88b95 read a bun log as a libtest log, which holds no record):
     # a line SKIP_WORD selects that no reader reads fails it; bun's own lines (a file whose path says skip, the skipped
     # list and count) are bound to the report; a bun log whose report is missing is not read.

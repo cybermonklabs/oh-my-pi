@@ -1,0 +1,19 @@
+bun test v1.5.0 (9749a871a)
+
+case.test.ts:
+1 | import {test, expect} from "bun:test";
+2 | test("reads the rows", () => {
+3 | 	expect(1 + 1).toBe(3);
+                   ^
+error: expect(received).toBe(expected)
+
+Expected: 3
+Received: 2
+
+      at <anonymous> (/work/scratch/run/session-tmp/bun150/fail/case.test.ts:3:16)
+(fail) reads the rows [0.81ms]
+
+ 0 pass
+ 1 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [20.00ms]
