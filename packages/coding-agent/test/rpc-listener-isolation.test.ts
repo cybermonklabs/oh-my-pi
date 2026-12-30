@@ -233,7 +233,7 @@ test("RPC prompt waiter resolves before an observer stops the client", async () 
 	}
 });
 
-test("RPC diagnostics contain throws, rejections, hostile then getters and a throwing log sink", async () => {
+test("RPC diagnostics contain throws and rejections even with a throwing log sink", async () => {
 	const agent = fakeRpcAgent();
 	const client = new RpcClient({ spawn: () => agent.proc });
 	const diagnostics: unknown[] = [];
@@ -258,8 +258,10 @@ test("RPC diagnostics contain throws, rejections, hostile then getters and a thr
 		client.onSessionSettled(async () => {
 			throw new Error("rejected observer sentinel");
 		});
+		let thenGetterCalls = 0;
 		client.onSessionSettled(() => ({
 			get then() {
+				thenGetterCalls++;
 				throw new Error("then getter sentinel");
 			},
 		}));
@@ -270,17 +272,35 @@ test("RPC diagnostics contain throws, rejections, hostile then getters and a thr
 		expect(await state).toEqual(expect.objectContaining({ isSettled: true }));
 		await setImmediate();
 		expect(sibling).toBe(1);
-		expect(diagnostics).toEqual([
-			"observer sentinel",
-			"<unprintable thrown value>",
-			"rejected observer sentinel",
-			"then getter sentinel",
-		]);
+		expect(diagnostics).toEqual(["observer sentinel", "<unprintable thrown value>", "rejected observer sentinel"]);
+		expect(thenGetterCalls).toBe(0);
 		expect(unhandled).toEqual([]);
 	} finally {
 		process.off("unhandledRejection", onUnhandled);
 		dispose();
 		disposeBroken();
+		await client.stop();
+	}
+});
+
+test("RPC leaves a listener's lazy thenable untouched", async () => {
+	const agent = fakeRpcAgent();
+	const client = new RpcClient({ spawn: () => agent.proc });
+	let thenCalls = 0;
+	const lazyThenable = {
+		// oxlint-disable-next-line unicorn/no-thenable -- exercise a return value with a callable then
+		then(resolve: () => void) {
+			thenCalls++;
+			resolve();
+		},
+	};
+	try {
+		await client.start();
+		client.onSessionSettled(() => lazyThenable);
+		agent.emit({ type: "session_settled" });
+		await setImmediate();
+		expect(thenCalls).toBe(0);
+	} finally {
 		await client.stop();
 	}
 });
