@@ -1856,6 +1856,11 @@ def platform_results(pc_dir, commit):
             # either, so a crate that would read PASS with one reads UNKNOWN, naming it.
             unplaced_c = [n for n in unplaced if platform_crate(n) == c]
             unplaced_failed_c = [n for n in unplaced_failed if platform_crate(n) == c]
+            # The crate's tests the report's line names as unselected that no leg report read here
+            # holds (above): one read as anything but a pass is among its failures; one read as
+            # passed is no pass either, so a crate that would read PASS with one reads UNKNOWN.
+            unaccounted_c = [n for n in unaccounted if platform_crate(n) == c]
+            unaccounted_failed_c = [n for n in unaccounted_failed if platform_crate(n) == c]
             # The tests of this crate whose outcome no row names: under a verdict it could read, the
             # crate reads UNKNOWN for them unless a failure of the crate can be read, which outranks
             # them (the unit then fails, naming them), as the platform's verdict weighs them above.
@@ -1883,19 +1888,27 @@ def platform_results(pc_dir, commit):
                         f"{os.path.basename(__file__)}: the platform report's test list holds no test of this platform, so "
                         f"this reader places none of the {counted_c} tests of {c} its leg's JUnit report reads as passed "
                         "(results.json's `unreadable` names each)"] if counted_c else []))
+                if unaccounted_c:
+                    status_c = "UNKNOWN" if status_c == "PASS" else status_c
+                    note_c = "; ".join(([note_c] if note_c else []) + [
+                        f"{os.path.basename(__file__)}: the report's line names tests its list did not select that no "
+                        "leg report read here holds: " + "; ".join(f"{n}: {unreadable[n]}" for n in unaccounted_c)])
             if orphans:
                 status_c = "UNKNOWN" if status_c == "PASS" else status_c
                 note_c = "; ".join(([note_c] if note_c else []) + [orphan_note])
-            res = result(p, c, "runner", status_c, exit_code, secs, len(mine_c) - len(bad_c) + len(unplaced_failed_c) - len(unchecked_c),
+            # The passed column counts every test of the crate a leg's JUnit report read as passed,
+            # placed or not; a test no leg read here holds is in none.
+            res = result(p, c, "runner", status_c, exit_code, secs,
+                         len(mine_c) - len(bad_c) + len(unplaced_c) + len(unaccounted_failed_c) - len(unchecked_c),
                          len(bad_c),
                          len(ignored.get(c, ())), bad_c, [x for x in times if platform_crate(x[0]) == c], note_c,
                          self_skipped=unchecked_c,
                          skip_lines={n: unknown_said.get(n) or [f"UNKNOWN: (the platform report reads {n} UNCHECKED)"] for n in unchecked_c},
                          retries={f: retries[named[f]] for f in bad_c if retries.get(named[f])},
                          unreadable=dict({f: unreadable[named[f]] for f in bad_c if unreadable.get(named[f])},
-                                         **{n: unreadable[n] for n in unplaced_c if n not in unplaced_failed}),
+                                         **{n: unreadable[n] for n in unplaced_c + unaccounted_c if n not in bad}),
                          unchecked=unchecked_c)
-            contradicted_c = [n for n in contradicted + unplaced_unnamed if platform_crate(n) == c]
+            contradicted_c = [n for n in contradicted + unplaced_unnamed + unaccounted_failed if platform_crate(n) == c]
             if contradicted_c:
                 res["contradicted"] = contradicted_c
             out.append(skip_verdict(res))
@@ -6733,7 +6746,8 @@ def selftest():
     r, (rc, out) = platform_run("pcf-no-list-passed", no_list, "FAIL", "0/1", [plain_fail], extra=[("unlisted", "")],
                                 listed=False)
     check("with no test list, the passed column counts the leg's passes", (r["passed"], r["failed"],
-          "| macOS: pi-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 | 2 / 1 / 0 / 0 |" in out), (2, 1, True))
+          "| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **UNKNOWN** | 2 / 0 / 0 / 1 | 4 / 1 / 0 / 0 |" in out),
+          (2, 1, True))
     # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
     # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
