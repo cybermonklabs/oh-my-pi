@@ -134,6 +134,40 @@ export function countHeapStringsMatching(snapshot: V8HeapSnapshot, predicate: (t
 	return count;
 }
 
+/**
+ * Make JSC forget its last regular-expression match. The global object keeps the input of the last successful match,
+ * for the legacy `RegExp.input` and `RegExp.lastMatch`, until another successful match in the same JavaScript realm
+ * replaces it, and an input cut from a longer string (a path part from `split`) keeps that whole string alive. No wait,
+ * collection or failed match releases it, so a heap count of what the code under test still holds runs this first.
+ */
+export function forgetLastRegExpMatch(): void {
+	/(?:)/.exec("");
+}
+
+/**
+ * `count` of a fresh heap snapshot, taken after {@link forgetLastRegExpMatch} and full collections, until `settled`
+ * accepts one or one that began `settleMs` after the first has been taken. A holder that lets go of a string on its
+ * own schedule (a database client keeps its last query's parameters until its next query) so gets the whole window
+ * however long one snapshot takes: a snapshot reads the heap as it was when it began, so a snapshot that began inside
+ * the window says nothing about what outlived it.
+ */
+export async function settledHeapCount<T>(
+	settleMs: number,
+	count: (snapshot: V8HeapSnapshot) => T,
+	settled: (value: T) => boolean,
+): Promise<T> {
+	// A monotonic clock: a wall-clock step would end the window early or never.
+	for (const deadline = performance.now() + settleMs; ;) {
+		const began = performance.now();
+		forgetLastRegExpMatch();
+		await collectGarbage();
+		const value = count(takeV8HeapSnapshot());
+		if (settled(value) || began >= deadline) return value;
+		// A real wait: a transient holder lets go on its own schedule, which no fake timer drives.
+		await Bun.sleep(100);
+	}
+}
+
 /** An edge of a {@link HeapGraph}: its kind, its name (a property, a variable, or an index) and its target. */
 export interface HeapEdge {
 	readonly type: string;
