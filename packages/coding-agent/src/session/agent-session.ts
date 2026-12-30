@@ -9226,13 +9226,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * When the current model's prompt cache stops holding this branch's prefix (see
-	 * {@link #promptCacheExpiryFor}): `Infinity` for a persistent cache, `undefined` when no
-	 * model is set or the cache holds nothing the next request can read. Side requests that
-	 * pay only while the cache is warm (the subagent completion probe) read it.
+	 * {@link #promptCacheExpiryFor}), or the prompt of the request whose reply still streams (see
+	 * {@link #streamingPromptCacheExpiry}), whichever ends later: `Infinity` for a persistent cache,
+	 * `undefined` when no model is set or the cache holds nothing the next request can read. Side
+	 * requests that pay only while the cache is warm (the subagent completion probe) read it.
 	 */
 	promptCacheExpiresAt(): number | undefined {
 		const model = this.model;
-		return model ? this.#promptCacheExpiryFor(cacheModelKey(model.provider, model.id)) : undefined;
+		if (!model) return undefined;
+		const branch = this.#promptCacheExpiryFor(cacheModelKey(model.provider, model.id));
+		const streaming = this.#streamingPromptCacheExpiry(model);
+		if (branch === undefined || streaming === undefined) return branch ?? streaming;
+		return Math.max(branch, streaming);
+	}
+
+	/**
+	 * When the entry left by the request whose reply still streams stops holding that request's prompt:
+	 * the request's send time plus the cache lifetime. The branch records the request only when its reply
+	 * ends, but it already holds every message on the branch. `undefined` unless the reply answers `model`
+	 * itself and its usage reports cache use (Anthropic reports it as the stream starts; a provider that
+	 * reports usage only at the end gives nothing until then).
+	 */
+	#streamingPromptCacheExpiry(model: Model): number | undefined {
+		const streaming = this.agent.state.streamMessage;
+		if (streaming?.role !== "assistant") return undefined;
+		if (streaming.provider !== model.provider || streaming.model !== model.id) return undefined;
+		// A server-side fallback reports the served model's cache, which says nothing about this one.
+		if (streaming.content.some(block => block.type === "fallback")) return undefined;
+		if (streaming.usage.cacheRead + streaming.usage.cacheWrite <= 0) return undefined;
+		if (isPromptCachePersistent(model)) return Number.POSITIVE_INFINITY;
+		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
+		const tier = observedPromptCacheTier(streaming.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
+		return tier === undefined ? undefined : streaming.timestamp + promptCacheTtlMs(model, tier);
 	}
 
 	/**
