@@ -1077,6 +1077,12 @@ export function createAcpExtensionUiContext(
 	};
 }
 
+/** How `omp acp` was started. */
+export interface AcpAgentOptions {
+	/** `--session-dir`: the one directory that holds the sessions of every cwd, in place of a directory for each cwd. */
+	sessionDir?: string;
+}
+
 export class AcpAgent implements Agent {
 	#connection: AgentSideConnection;
 	#initialSession: AgentSession | undefined;
@@ -1085,15 +1091,22 @@ export class AcpAgent implements Agent {
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
+	readonly #sessionDir: string | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
-	constructor(connection: AgentSideConnection, createSession: CreateAcpSession, initialSession?: AgentSession) {
+	constructor(
+		connection: AgentSideConnection,
+		createSession: CreateAcpSession,
+		initialSession?: AgentSession,
+		options: AcpAgentOptions = {},
+	) {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
+		this.#sessionDir = options.sessionDir;
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -1839,7 +1852,7 @@ export class AcpAgent implements Agent {
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
+				const sessions = await this.#listStoredSessions();
 				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
 				return {
 					sessions: sorted.map(s => this.#toSessionInfo(s)),
@@ -1847,7 +1860,7 @@ export class AcpAgent implements Agent {
 				};
 			}
 			case "_omp/projects/list": {
-				const sessions = await SessionManager.listAll();
+				const sessions = await this.#listStoredSessions();
 				const buckets = new Map<
 					string,
 					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
@@ -1878,7 +1891,7 @@ export class AcpAgent implements Agent {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(500, params.limit as number)) : 100;
-				const sessions = await SessionManager.list(cwd);
+				const sessions = await this.#listStoredSessions(cwd);
 				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
 				return { sessions: sorted.map(s => this.#toSessionInfo(s)) };
 			}
@@ -2086,14 +2099,15 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
-		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
 		try {
-			const success = await session.switchSession(sourcePath);
+			// The fork is a new session of the request's cwd, also when the source was recorded in another.
+			const success = await session.switchSession(sourcePath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
@@ -2121,7 +2135,8 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			const success = await session.switchSession(sessionPath);
+			// The ACP client names the cwd of the session; one recorded in another cwd still opens here.
+			const success = await session.switchSession(sessionPath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
@@ -2326,7 +2341,7 @@ export class AcpAgent implements Agent {
 		);
 	}
 
-	async #resolveForkSourceSessionPath(sessionId: string): Promise<string> {
+	async #resolveForkSourceSessionPath(sessionId: string, cwd: string): Promise<string> {
 		const loaded = this.#sessions.get(sessionId);
 		if (loaded) {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
@@ -2340,7 +2355,7 @@ export class AcpAgent implements Agent {
 			return sessionPath;
 		}
 
-		const storedSession = await this.#findStoredSessionById(sessionId);
+		const storedSession = await this.#findStoredSession(sessionId, cwd);
 		if (!storedSession) {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
@@ -3372,13 +3387,32 @@ export class AcpAgent implements Agent {
 		return usage;
 	}
 
+	/**
+	 * The stored sessions that ACP lists, newest first: those recorded in `cwd`, or all of them. Under
+	 * `--session-dir`, these are the sessions in that directory, which holds the sessions of every cwd; else
+	 * those in the default store.
+	 */
 	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+		let sessions: StoredSessionInfo[];
+		if (this.#sessionDir) {
+			// With a session dir, `list` reads only that directory, whatever the cwd.
+			const stored = await SessionManager.list(cwd ?? this.#sessionDir, this.#sessionDir);
+			const recordedIn = cwd === undefined ? undefined : normalizePathForComparison(cwd);
+			sessions =
+				recordedIn === undefined
+					? stored
+					: stored.filter(session => session.cwd && normalizePathForComparison(session.cwd) === recordedIn);
+		} else {
+			sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+		}
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
 	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions(cwd);
+		// Under `--session-dir`, that one directory holds the sessions of every cwd.
+		const sessions = this.#sessionDir
+			? await SessionManager.list(cwd, this.#sessionDir)
+			: await this.#listStoredSessions(cwd);
 		const scoped = sessions.find(session => session.id === sessionId);
 		if (scoped) {
 			return scoped;
@@ -3392,7 +3426,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions();
+		const sessions = await SessionManager.listAll();
 		return sessions.find(session => session.id === sessionId);
 	}
 

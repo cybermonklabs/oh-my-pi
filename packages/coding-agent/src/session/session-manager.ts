@@ -1127,6 +1127,7 @@ interface SessionManagerStateSnapshot {
 	needsRewrite: boolean;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
+	fallbackSessionDir: string | undefined;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
@@ -1329,6 +1330,8 @@ export class SessionManager {
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
+	/** Where a new session goes once a fallback ends; unset, the default directory of the runtime cwd. */
+	#fallbackSessionDir: string | undefined;
 	#sessionDir: string;
 	/** See {@link getLaunchSessionDir}. */
 	#launchSessionDir: string;
@@ -3042,6 +3045,7 @@ export class SessionManager {
 			needsRewrite: this.#rewriteRequired,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
+			fallbackSessionDir: this.#fallbackSessionDir,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
 			// Entries are snapshotted by reference (switch/reload replaces the
 			// array wholesale). The header is cloned: moveTo mutates it in place
@@ -3089,6 +3093,7 @@ export class SessionManager {
 		this.#forceFileCreation = snapshot.onDisk;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
+		this.#fallbackSessionDir = snapshot.fallbackSessionDir;
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
@@ -3346,6 +3351,7 @@ export class SessionManager {
 		// directory: keep the runtime spelling so later cwd checks still match it (#23311).
 		const movesCwd =
 			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
+		this.#fallbackSessionDir = undefined;
 		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
@@ -4201,8 +4207,14 @@ export class SessionManager {
 		return this.#header?.cwd;
 	}
 
-	setCwdWithoutRelocation(newCwd: string): void {
+	/**
+	 * Run in `newCwd` and leave the transcript where it is, with its recorded cwd; workspace changes stay
+	 * runtime-only. A new session (a fork, a new conversation) goes to `newSessionDir` when given, else to the
+	 * default directory of `newCwd`.
+	 */
+	setCwdWithoutRelocation(newCwd: string, newSessionDir?: string): void {
 		this.#moveWriter.assertWritable();
+		this.#fallbackSessionDir = newSessionDir === undefined ? undefined : path.resolve(newSessionDir);
 		const resolvedCwd = path.resolve(newCwd);
 		if (resolvedCwd === path.resolve(this.#cwd)) {
 			this.#fallbackRuntimeOnly = true;
@@ -4229,7 +4241,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Re-anchor the session bucket to the runtime cwd after a fallback.
+	 * Re-anchor the session bucket to the runtime cwd after a fallback, or to
+	 * the session dir that {@link setCwdWithoutRelocation} was given.
 	 * The fallback flag keeps the transcript at its recorded path (stale
 	 * bucket) while runtime cwd is the launch dir; only a true relocation
 	 * should recompute sessionDir. Workspace-dir mutations must not clear
@@ -4237,8 +4250,9 @@ export class SessionManager {
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
-			this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
+			this.#sessionDir = this.#fallbackSessionDir ?? computeDefaultSessionDir(this.#cwd, this.#storage);
 			this.#fallbackRuntimeOnly = false;
+			this.#fallbackSessionDir = undefined;
 		}
 	}
 

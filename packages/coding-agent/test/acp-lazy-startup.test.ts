@@ -212,10 +212,13 @@ async function acpLaunch(launchSelector: string | undefined, keys: Record<string
 	const authStorage = createInMemoryAuthStorage();
 	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]);
 	const sessions: LazyFakeSession[] = [];
+	const sessionDir = launch.join("sessions");
 	return {
 		settings,
 		authStorage,
 		sessions,
+		/** The launch's `--session-dir`. */
+		sessionDir,
 		/** A workspace dir, scoped to `selector` when given. */
 		async workspace(selector?: string): Promise<string> {
 			const dir = TempDir.createSync("omp-acp-workspace-");
@@ -234,7 +237,7 @@ async function acpLaunch(launchSelector: string | undefined, keys: Record<string
 			deps: Pick<RunRootCommandDependencies, "createAgentSession" | "runAcpMode">,
 		): Promise<void> {
 			const args = { ...parseArgs(rawArgs), mode: "acp" as const, offline: true, noExtensions: true };
-			return runRootCommand({ ...args, sessionDir: launch.join("sessions") }, rawArgs, {
+			return runRootCommand({ ...args, sessionDir }, rawArgs, {
 				discoverAuthStorage: async () => authStorage,
 				settings,
 				...deps,
@@ -392,6 +395,21 @@ describe("ACP lazy startup", () => {
 			}),
 		).rejects.toThrow(STOP);
 		expect(thinkingLevel).toBe(expected);
+	});
+
+	it("gives ACP mode the --session-dir, so it can find the sessions kept there", async () => {
+		await using acp = await acpLaunch(undefined, { openrouter: "test-key" });
+		let acpOptions: unknown;
+		await expect(
+			acp.run([], {
+				createAgentSession: async () => acp.fake(await acp.workspace()),
+				runAcpMode: async (_createSession, _initialSession, options) => {
+					acpOptions = options;
+					throw new Error(STOP);
+				},
+			}),
+		).rejects.toThrow(STOP);
+		expect(acpOptions).toEqual({ sessionDir: acp.sessionDir });
 	});
 
 	it("picks a workspace session's model through that workspace's model preset", async () => {

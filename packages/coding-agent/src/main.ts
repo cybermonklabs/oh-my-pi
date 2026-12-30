@@ -218,7 +218,12 @@ import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
-type RunAcpMode = (createSession: AcpSessionFactory) => Promise<never>;
+type RunAcpMode = (
+	createSession: AcpSessionFactory,
+	initialSession?: AgentSession,
+	/** `sessionDir`: `--session-dir`, where ACP mode finds stored sessions (AcpAgentOptions in modes/acp/acp-agent.ts). */
+	options?: { sessionDir?: string },
+) => Promise<never>;
 
 type SessionPicker = (
 	sessions: SessionInfo[],
@@ -2337,7 +2342,7 @@ export async function runRootCommand(
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
-			await runAcpMode(createAcpSession);
+			await runAcpMode(createAcpSession, undefined, { sessionDir: parsedArgs.sessionDir });
 			return;
 		}
 

@@ -18419,6 +18419,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
 			preserveLocalCwd?: boolean;
 			/**
+			 * Stay in the current cwd when the target was recorded in another: the target's file and recorded cwd
+			 * stay as they are, and a new session (a fork) goes to the current session dir. A target recorded in
+			 * the current cwd opens as without this option.
+			 */
+			keepCwd?: boolean;
+			/**
 			 * Use this model instead of the target's saved one, like an explicit
 			 * `--model` at startup, and record it in the session when it differs.
 			 */
@@ -18558,6 +18564,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
+			} else if (options?.keepCwd) {
+				if (normalizePathForComparison(recordedCwd) !== normalizePathForComparison(previousSessionState.cwd)) {
+					this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd, previousSessionState.sessionDir);
+				}
 			} else {
 				// Compared through the filesystem: a symlink spelling of the same directory is no move (#23311).
 				const previousCwd = normalizePathForComparison(previousSessionState.cwd);
