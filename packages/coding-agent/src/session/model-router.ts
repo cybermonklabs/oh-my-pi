@@ -158,6 +158,13 @@ export type RouteAnswer<T extends RouteCandidate> =
 	| { kind: "none"; keyless?: readonly T[]; passedOver?: string; capped?: readonly CappedRoute[] }
 	| { kind: "aborted" };
 
+/**
+ * The host's answer for a candidate: `false` passes it over, `"spent"` passes it over as a candidate whose usage is
+ * spent, `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve), and
+ * `{ reserve }` keeps it so with `reserve` as the reason it was passed over.
+ */
+export type RouteAdmission = boolean | "reserve" | "spent" | { readonly reserve: string };
+
 /** What a run asks the router: see the module's doc comment. */
 export interface RouteRequest<T extends RouteCandidate> {
 	/** The candidates, in order. */
@@ -168,15 +175,8 @@ export interface RouteRequest<T extends RouteCandidate> {
 	ceiling?: ThinkingLevelCeiling;
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
-	/**
-	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
-	 * `"spent"` passes it over as a candidate whose usage is spent, `"reserve"` keeps it for when no candidate after it
-	 * can serve (a coding plan at its usage reserve).
-	 */
-	admits?(
-		candidate: T,
-		signal: AbortSignal | undefined,
-	): boolean | "reserve" | "spent" | Promise<boolean | "reserve" | "spent">;
+	/** The host's own test of a candidate that is not cooling, before its key is read ({@link RouteAdmission}). */
+	admits?(candidate: T, signal: AbortSignal | undefined): RouteAdmission | Promise<RouteAdmission>;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
 	/**
@@ -201,6 +201,13 @@ export interface RecordedCooldown {
 
 /** A cooldown the session's router recorded, kept in its transcript so a resume in a new process keeps it. */
 export const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
+
+/**
+ * Written when a turn of a session held on its fallback (`retry.fallbackReturn: compaction`) ended with an error no
+ * retry or wait clears: the hold is over until a fallback serves again. Kept in the transcript, so a resume and a
+ * revived subagent do not go back to the failing fallback.
+ */
+export const FALLBACK_HOLD_ENDED_ENTRY_TYPE = "fallback-hold-ended";
 
 export interface ModelCooldownEntryData {
 	/** The cooling route (`provider/id` with its `@upstream`), if present. */
@@ -482,8 +489,12 @@ export class ModelRouter {
 				if (admitted === "spent") throwOnKeyError = false;
 				continue;
 			}
-			if (admitted === "reserve") {
-				passOver(`usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`);
+			if (admitted === "reserve" || typeof admitted === "object") {
+				passOver(
+					typeof admitted === "object"
+						? admitted.reserve
+						: `usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`,
+				);
 				reserved.push(candidate);
 				continue;
 			}

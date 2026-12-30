@@ -169,12 +169,13 @@ export type AgentRouteChoice = { model: Model } | { wait: number } | { blocked: 
 /** A host's choice of the route that serves each run. */
 export interface AgentRouteHook {
 	/**
-	 * Asked once per run, before its first request, with the run's abort signal. A
+	 * Asked once per run, before its first request, with the run's abort signal and the run's input no history holds
+	 * yet (its prompts or the queued batch it took), which its first request sends. A
 	 * host whose state follows the model (provider sessions, prompt, history) switches it here: the run goes on
 	 * from the messages the agent holds when the hook answers another model than the one the run started on. An answer
 	 * given at once (not a `Promise`) adds no asynchronous step before that request.
 	 */
-	choose(signal: AbortSignal): AgentRouteChoice | Promise<AgentRouteChoice>;
+	choose(signal: AbortSignal, pending: readonly AgentMessage[]): AgentRouteChoice | Promise<AgentRouteChoice>;
 	/** Whether the run leaves its route before the request that opens its next turn ({@link AgentLoopConfig.leavesRoute}). */
 	leaves?(signal: AbortSignal): boolean | Promise<boolean>;
 }

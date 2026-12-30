@@ -1721,11 +1721,14 @@ export class Agent {
 	 *
 	 * A run that resumes a tail of unpaired tool calls runs them on the new route too: when the rebuilt history no
 	 * longer ends in that tail (a compaction for the route folded it in), the tail goes back at its end.
+	 *
+	 * `pending` is the run's input no history holds yet: its prompts or the queued batch it took.
 	 */
 	#chooseRunRoute(
 		hook: AgentRouteHook,
 		run: AgentRunState,
 		signal: AbortSignal,
+		pending: readonly AgentMessage[],
 	): AgentRunRoute | Promise<AgentRunRoute> {
 		const resumedTail = unpairedToolCallTail(this.#state.messages);
 		const take = (choice: AgentRouteChoice): AgentRunRoute => {
@@ -1736,7 +1739,7 @@ export class Agent {
 			if (resumedTail && !unpairedToolCallTail(this.#state.messages)) this.#state.messages.push(resumedTail);
 			return { history: this.#state.messages.slice() };
 		};
-		const choice = hook.choose(signal);
+		const choice = hook.choose(signal, pending);
 		return isPromise(choice) ? choice.then(take) : take(choice);
 	}
 
@@ -2731,7 +2734,8 @@ export class Agent {
 							}
 							return route;
 						};
-						const route = this.#chooseRunRoute(routeHook, run, signal ?? loopSignal);
+						// Asked before the loop records anything: the run's prompts or the queued batch it took are still its own.
+						const route = this.#chooseRunRoute(routeHook, run, signal ?? loopSignal, messages ?? []);
 						return isPromise(route) ? route.then(follow) : follow(route);
 					}
 				: undefined,

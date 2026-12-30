@@ -1064,6 +1064,42 @@ export const cfgRetryFallbackRevertPolicy = register({
 	},
 });
 
+export const cfgRetryFallbackReturn = register({
+	id: "retry.fallbackReturn",
+	type: "enum",
+	values: ["cooldown", "compaction"] as const,
+	default: "cooldown",
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Return From Fallback",
+		description:
+			"When a session that a rate limit or an overload moved to a fallback model goes back to its own model",
+		options: [
+			{ value: "cooldown", label: "After the cooldown", description: "At the first turn after the cooldown ends" },
+			{
+				value: "compaction",
+				label: "After the next compaction",
+				description:
+					"Stay on the fallback until a compaction the session's own model can read, a /clear or a model choice; the own model serves meanwhile only when no later model can. Needs compaction on",
+			},
+		],
+	},
+});
+
+export const cfgRetryFallbackReturnMaxTokens = register({
+	id: "retry.fallbackReturnMaxTokens",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Early Return Limit",
+		description:
+			"With retry.fallbackReturn at compaction: return before the compaction while the own model's prompt cache still holds its last prompt, unchanged, and what was added since, the next input included, is at most this many tokens. 0 turns this early return off.",
+	},
+});
+
 /** Retry/backoff and usage-aware fallback policy (`retry.*` except fallback chains/revert policy). */
 export const cfgRetry = combine({
 	enabled: cfgRetryEnabled,
