@@ -1155,7 +1155,8 @@ export class CacheWarmer {
 				// settings choose for a request that leaves `deltaTunnel` unset, as the request it refreshes did. A
 				// caller's fetch that is already built gets the check added to its own transport, after its dump.
 				beforeDispatch: () => {
-					options.beforeDispatch?.();
+					const held = options.beforeDispatch?.();
+					if (held) return held.then(refuseLateSend);
 					refuseLateSend();
 				},
 				beforeHttpAttempt: () => {
