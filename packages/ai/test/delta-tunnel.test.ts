@@ -1372,6 +1372,55 @@ describe("delta tunnel client", () => {
 		},
 	);
 
+	// The client closes an idle socket at min(5 min, idle_ms - 5 s) after a turn: 300 ms here. The close
+	// is a real socket event after the client's real idle timer, so the test waits for it with a bound.
+	for (const kind of ["served", "refused"] as const) {
+		itTunnel(`closes the socket once it idles after a ${kind} request`, async () => {
+			const closed = Promise.withResolvers<"closed">();
+			const server = startScripted((ws, seq) => answer(ws, seq, "ok"), {
+				hello: { idle_ms: 5_300 },
+				onClose: () => closed.resolve("closed"),
+			});
+			const sessions = new DeltaTunnelSessions();
+			cleanups.push(() => sessions.close());
+			const port = new URL(server.url).port;
+			const scope = {
+				url: `ws://127.0.0.1:${port}/v1/tunnel`,
+				sessionId: "s",
+				headers: {},
+				connectTimeoutMs: 10_000,
+			};
+			if (kind === "served") {
+				const response = await sessions.fetch(scope, {
+					path: "/v1/messages",
+					headers: {},
+					body: ENCODER.encode("{}"),
+				});
+				expect(await new Response(response?.body).text()).toBe("ok");
+			} else {
+				const controller = new AbortController();
+				const refusal = new Error("late");
+				const refused = sessions.fetch(scope, {
+					path: "/v1/messages",
+					headers: {},
+					body: ENCODER.encode("{}"),
+					signal: controller.signal,
+					beforeSend: () => {
+						controller.abort(refusal);
+						controller.signal.throwIfAborted();
+					},
+				});
+				await expect(refused).rejects.toBe(refusal);
+			}
+			const outcome = await Promise.race([closed.promise, Bun.sleep(2_000).then(() => "open after 2 s")]);
+			expect({ outcome, upgrades: server.upgrades, requests: server.requests.length }).toEqual({
+				outcome: "closed",
+				upgrades: 1,
+				requests: kind === "served" ? 1 : 0,
+			});
+		});
+	}
+
 	itTunnel("fails without a resend when a refusal does not say the request was unstarted", async () => {
 		const server = startScripted((ws, seq) => {
 			// `started` omitted, as a nonconforming peer might send it.
