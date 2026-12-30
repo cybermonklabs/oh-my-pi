@@ -3150,6 +3150,24 @@ def selftest():
     r = lt([s0, a_s, dict(a_ok, stdout=ab_out), end_ok], 0)
     check("a printed absence line is in printed_absent, and is a self-skip too",
           (r["printed_absent"], r["self_skipped"]), (["a"], ["a"]))
+    # A NOT-RUN line (the test's own line on stderr, past libtest's capture) that holds the absence
+    # mark puts its test in printed_absent too: the test said it left something out, and nothing
+    # recorded it. The control: a NOT-RUN line without the mark leaves printed_absent empty and
+    # reads as it does today, a self-skip and UNKNOWN.
+    nr_ab_t = "sys::spawn::unix::tests::a_probe_finds_no_core_dumps"
+    nr_ab_events = [{"type": "suite", "event": "started", "test_count": 1},
+                    {"type": "test", "event": "started", "name": nr_ab_t},
+                    {"type": "test", "event": "ok", "name": nr_ab_t, "exec_time": 0.1},
+                    {"type": "suite", "event": "ok", "passed": 1, "failed": 0}]
+    nr_ab_got = {}
+    for nr_ab_label, nr_ab_line in (
+            ("with the mark", "NOT-RUN a_probe_finds_no_core_dumps: ABSENT: core dumps: the control left no core\n"),
+            ("without it (the control)", "NOT-RUN a_probe_finds_no_core_dumps: this kernel writes no core here\n")):
+        r = lt(nr_ab_events, 0, nr_ab_line)
+        nr_ab_got[nr_ab_label] = (r["status"], r["self_skipped"], r["printed_absent"])
+    check("a NOT-RUN line that holds the absence mark puts its test in printed_absent; one without it does not",
+          nr_ab_got, {"with the mark": ("UNKNOWN", [nr_ab_t], [nr_ab_t]),
+                      "without it (the control)": ("UNKNOWN", [nr_ab_t], [])})
     r = lt([s0, a_s, dict(a_ok, stdout="the probe said " + ab_out), end_ok], 0)
     check("a printed absence line with text before it is in printed_absent, and is no self-skip",
           (r["printed_absent"], r["self_skipped"], r["status"]), (["a"], [], "PASS"))
