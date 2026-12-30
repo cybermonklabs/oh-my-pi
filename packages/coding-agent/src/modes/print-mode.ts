@@ -530,8 +530,9 @@ async function runPrintModeCore(
 	// fails, and a send still pending (held by an `input` handler, say) stops before it dispatches.
 	// The clock decides, not only the timer: a handler that holds the event loop past the deadline goes on
 	// before the timer can fire. Once seen, the stop holds, whatever the clock reads later.
-	// A session with no extension runner has no extension startup, so none to cut: its command-line inputs meet
-	// `--max-time` as print mode's own. Every session `createAgentSession` builds has a runner.
+	// A session with no extension runner (one built without `createAgentSession`, which always makes one) has no
+	// extension startup, so none to cut. Its command-line inputs then run also past `--max-time`: only the agent's
+	// own deadline and the checks after the inputs bound the run.
 	const extensionStartup = session.extensionRunner !== undefined;
 	const startupDeadline = untilDeadline(options.deadline);
 	const startupStopped = new Error("--max-time reached before the extension input was sent.");
