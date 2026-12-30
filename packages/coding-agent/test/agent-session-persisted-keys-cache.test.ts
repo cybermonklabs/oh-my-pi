@@ -133,3 +133,78 @@ it("reflects the NEW branch after a rewind (stale cache would wrongly skip)", as
 	// A cache not invalidated on rewind would remember msg2 and skip it.
 	expect((await persist(msg2)).map(e => e.message.role)).toEqual(["assistant", "user"]);
 });
+
+// If this regresses, the first message after a write off the branch (a late usage record, a message written under
+// an earlier entry) walks the whole branch: the write leaves the leaf where it was but drops the branch view, and the
+// persistence check builds the view again from the leaf back to the root (each entry's `parentId`) and, keyed on the
+// view it reads, indexes the new view's messages again.
+it.each(["message", "usage"] as const)(
+	"covers the next message after a write off the branch (%s) without walking the branch",
+	async kind => {
+		const { session, sessionManager, persist } = setup();
+		const root = sessionManager.appendMessage(user("Root", 100));
+		for (let i = 0; i < 64; i++) sessionManager.appendCustomEntry("older-record", i);
+		await persist(user("Warm", 200));
+		const view = sessionManager.getBranchView();
+		const older = view.slice(0, -1);
+		let parentReads = 0;
+		for (const entry of older) {
+			const parentId = entry.parentId;
+			Object.defineProperty(entry, "parentId", {
+				configurable: true,
+				enumerable: true,
+				get: () => {
+					parentReads++;
+					return parentId;
+				},
+			});
+		}
+		let measured = -1;
+		try {
+			const leaf = sessionManager.getLeafId();
+			let written: string | undefined;
+			if (kind === "message") written = sessionManager.appendMessageToBranch(user("Off the branch", 250), root);
+			else {
+				const late = createAssistantMessage("Late");
+				written = sessionManager.appendModelUsage(
+					{
+						purpose: "test",
+						role: "assistant",
+						api: late.api,
+						provider: late.provider,
+						model: late.model,
+						usage: late.usage,
+						stopReason: late.stopReason,
+					},
+					{ sessionId: sessionManager.getSessionId(), parentId: root },
+				);
+			}
+			expect(written).toBeDefined();
+			expect(sessionManager.getEntry(written!)).toMatchObject({
+				type: kind === "message" ? "message" : "model_usage",
+				parentId: root,
+			});
+			expect(sessionManager.getLeafId()).toBe(leaf);
+			parentReads = 0;
+			session.agent.emitExternalEvent({ type: "message_end", message: user("Next", 300) });
+			await session.waitForIdle();
+			// Read the count before anything here reads the branch.
+			measured = parentReads;
+		} finally {
+			for (const entry of older) {
+				const parentId = entry.parentId;
+				Object.defineProperty(entry, "parentId", {
+					configurable: true,
+					enumerable: true,
+					writable: true,
+					value: parentId,
+				});
+			}
+		}
+		expect(measured).toBe(0);
+		// The check reads the same view, extended in place by the new message.
+		expect(sessionManager.getBranchView()).toBe(view);
+		const messages = sessionManager.getBranch().filter(entry => entry.type === "message");
+		expect(messages.map(entry => entry.message.timestamp)).toEqual([100, 200, 300]);
+	},
+);

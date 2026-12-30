@@ -701,9 +701,11 @@ export class SessionEntryIndex {
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
 	// An insert that extends the current leaf appends to the memo in place
-	// (O(1)) instead of discarding it. `branchView()` hands the memo out
-	// read-only and live: it grows when such an insert lands, while a leaf
-	// change or rebuild starts a fresh array (the old one is never mutated).
+	// (O(1)) instead of discarding it, and one written off the branch that
+	// restores the active leaf keeps it unchanged. `branchView()` hands the
+	// memo out read-only and live: it grows when an extending insert lands,
+	// while a leaf change or rebuild starts a fresh array (the old one is
+	// never mutated).
 	#generation = 0;
 	#branchCache:
 		| {
@@ -769,6 +771,19 @@ export class SessionEntryIndex {
 		) {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
+			cache.generation = this.#generation;
+		} else if (
+			isNew &&
+			nextLeaf === previousLeaf &&
+			nextLeaf !== entry.id &&
+			cache !== undefined &&
+			cache.generation === this.#generation - 1 &&
+			cache.leaf === previousLeaf &&
+			cache.branch[0]?.parentId !== entry.id
+		) {
+			// An entry that restores the active leaf (late usage, an off-branch message) leaves
+			// the branch as it was, unless it is the missing parent of the branch's first entry.
+			// Keep the memo: rebuilding it walks the whole branch.
 			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
@@ -838,9 +853,10 @@ export class SessionEntryIndex {
 	}
 
 	/**
-	 * Stop extending the issued branch view in place: the next insert starts a
-	 * fresh memo. For inserts whose leaf move is undone right after, which must
-	 * not grow a view held by callers.
+	 * Drop the branch memo: the next read walks the branch again, and a view
+	 * already handed out no longer grows. For an insert whose leaf move may be
+	 * undone right after, and for in-place entry edits, which can change what
+	 * the memo and the counters scanned from it were built from.
 	 */
 	detachBranchView(): void {
 		this.#branchCache = undefined;
@@ -4840,10 +4856,10 @@ export class SessionManager {
 			message,
 			...(options?.preserveActiveLeaf === false ? {} : { activeLeafId }),
 		};
-		// The entry never joins the active branch; keep it out of any branch view
-		// already handed out. Recording `activeLeafId` leaves the index's leaf on
-		// the active branch, as the in-memory contract requires.
-		this.#index.detachBranchView();
+		// An entry that records `activeLeafId` never joins the active branch, and the
+		// index keeps the branch view as it was. An entry that becomes the leaf instead
+		// may be undone right after; keep it out of any branch view already handed out.
+		if (options?.preserveActiveLeaf === false) this.#index.detachBranchView();
 		this.#recordEntry(entry);
 		return entry.id;
 	}
@@ -5035,6 +5051,8 @@ export class SessionManager {
 	async rewriteEntries(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		this.#bodyRevision++;
+		// In-place edits may have changed parents or bodies the branch memo was built from.
+		this.#index.detachBranchView();
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
 		// Readers that edited the journal in place may have loaded stowed fields.
