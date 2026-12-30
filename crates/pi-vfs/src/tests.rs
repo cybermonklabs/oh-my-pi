@@ -2163,10 +2163,21 @@ mod refused_mask {
 		old
 	}
 
+	/// How a FIFO open's wait for its result ended.
+	#[derive(Debug, PartialEq, Eq)]
+	enum Ended {
+		/// No result within the wait.
+		Pending,
+		/// The open gave a file.
+		Opened,
+		/// The open failed, with this errno where the error has one.
+		Failed(Option<i32>),
+	}
+
 	/// What a FIFO open started under the filter showed.
 	struct Started {
-		/// The errno of the open's result.
-		errno:  Option<Option<i32>>,
+		/// How the wait for the open's result ended.
+		ended:  Ended,
 		/// The starting thread's mask after the start.
 		mask:   u64,
 		/// `Ok` where the helper ran the open, `Disconnected` where it
@@ -2185,7 +2196,7 @@ mod refused_mask {
 			.unwrap();
 		let meta = std::fs::metadata(&fifo).unwrap();
 		let (ran, opened) = mpsc::channel::<()>();
-		let (errno, mask) = std::thread::scope(|scope| {
+		let (ended, mask) = std::thread::scope(|scope| {
 			scope
 				.spawn(|| {
 					kernel_mask(libc::SIG_SETMASK, Some(THREAD_MASK));
@@ -2194,17 +2205,19 @@ mod refused_mask {
 						let _ = ran.send(());
 						Err::<std::fs::File, _>(io::Error::from_raw_os_error(OPENED))
 					});
-					let errno = open
-						.wait_for(SETTLE)
-						.map(|r| r.err().and_then(|e| e.raw_os_error()));
+					let ended = match open.wait_for(SETTLE) {
+						None => Ended::Pending,
+						Some(Ok(_)) => Ended::Opened,
+						Some(Err(e)) => Ended::Failed(e.raw_os_error()),
+					};
 					let mask = kernel_mask(libc::SIG_BLOCK, None);
 					drop(open);
-					(errno, mask)
+					(ended, mask)
 				})
 				.join()
 				.unwrap()
 		});
-		Started { errno, mask, opened: opened.recv_timeout(SETTLE) }
+		Started { ended, mask, opened: opened.recv_timeout(SETTLE) }
 	}
 
 	/// Failure mode: the start of a FIFO open's helper thread cannot give
@@ -2222,9 +2235,9 @@ mod refused_mask {
 			"UNKNOWN: the filter refused no return of the mask"
 		);
 		assert_eq!(
-			(started.errno, started.opened),
-			(Some(Some(libc::EPERM)), Err(RecvTimeoutError::Disconnected)),
-			"the open's errno, then whether its helper ran the open"
+			(started.ended, started.opened),
+			(Ended::Failed(Some(libc::EPERM)), Err(RecvTimeoutError::Disconnected)),
+			"how the open ended, then whether its helper ran the open"
 		);
 	}
 
@@ -2235,9 +2248,9 @@ mod refused_mask {
 	fn a_fifo_open_whose_mask_comes_back_runs_its_open() {
 		let started = start_under(|| 0..4096);
 		assert_eq!(
-			(started.errno, started.opened, started.mask),
-			(Some(Some(OPENED)), Ok(()), THREAD_MASK),
-			"the open's errno, whether its helper ran the open, and the thread's mask"
+			(started.ended, started.opened, started.mask),
+			(Ended::Failed(Some(OPENED)), Ok(()), THREAD_MASK),
+			"how the open ended, whether its helper ran the open, and the thread's mask"
 		);
 	}
 }

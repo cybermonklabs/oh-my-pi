@@ -92,15 +92,11 @@ where
 				f();
 			}
 		});
-		match crate::sys::restore_mask(&old) {
-			// `open` goes unsent: the thread, if made, ends.
-			Err(refused) => Err(HelperError::MaskNotRestored(refused)),
-			Ok(()) => {
-				// Fails only where no thread was made, to take it.
-				let _ = open.send(());
-				spawned.map(drop).map_err(HelperError::NotStarted)
-			},
-		}
+		// Refused: `open` goes unsent, so the thread, if made, ends.
+		crate::sys::restore_mask(&old).map_err(HelperError::MaskNotRestored)?;
+		// Fails only where no thread was made, to take it.
+		let _ = open.send(());
+		spawned.map(drop).map_err(HelperError::NotStarted)
 	}
 	#[cfg(not(unix))]
 	{
