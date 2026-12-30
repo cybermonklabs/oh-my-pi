@@ -22,6 +22,7 @@ import {
 	gatewayModelsYml,
 	gatewaySessionOptions,
 	type MessagesRequest,
+	toolCallAnswer,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -83,20 +84,25 @@ describe("notices of a changed system prompt", () => {
 		return dir;
 	}
 
-	/** One process on the session file (a new session without one): runs `steps`, then exits. */
+	/**
+	 * One process on the session file (a new session without one): runs `steps`, then exits. `reply` answers the
+	 * gateway's `turn`th request; each default reply writes the one-hour cache entry, so a reopened transcript's entry
+	 * is warm.
+	 */
 	async function runProcess(
 		dir: TempDir,
 		inputs: ProcessInputs,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession, settings: Settings) => Promise<void>,
+		reply: (turn: number) => Response | Promise<Response> = turn =>
+			answer(turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" }),
 	): Promise<ProcessRun> {
 		const bodies: string[] = [];
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async (input, init) => {
 				if (String(input) !== `${GATEWAY}/v1/messages`) throw new Error(`Unexpected request to ${String(input)}`);
 				bodies.push(requestBodyText(init) ?? "");
-				// Each reply writes the one-hour cache entry, so a reopened transcript's entry is warm.
-				return answer(bodies.length, { cacheWriteTokens: 100, cacheWriteTtl: "1h" });
+				return reply(bodies.length);
 			}),
 		);
 		const authStorage = createInMemoryAuthStorage();
@@ -315,5 +321,43 @@ describe("notices of a changed system prompt", () => {
 		expect(notices[0]).toContain(ROLE);
 		// Told once.
 		expect(promptChangeNotices(third)).toEqual(notices);
+	}, 60_000);
+
+	it("tells a settings change held during a run before the run's next model call", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const cached = { cacheWriteTokens: 100, cacheWriteTtl: "1h" } as const;
+		let changeSetting: (() => Promise<void>) | undefined;
+		const run = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			async (session, settings) => {
+				await session.prompt("first");
+				changeSetting = async () => {
+					cfgPersonality.set(settings, "pragmatic");
+					await session.proposeHeadRefresh();
+				};
+				await session.prompt("read the notes");
+			},
+			async turn => {
+				if (turn !== 2) return answer(turn, cached);
+				// The setting changes while the run waits for this reply, which calls a tool: the run goes on.
+				await changeSetting?.();
+				return toolCallAnswer(turn, "read", { i: "read the notes", path: "notes.md" }, cached);
+			},
+		);
+
+		const [first, asked, step] = run.requests;
+		if (!first || !asked || !step) throw new Error("Expected three requests");
+		// Precondition: the change is held for the warm cache entry, through the run's next step.
+		expect(withoutCacheControl(step.system)).toBe(withoutCacheControl(first.system));
+		expect(withoutCacheControl(first.system)).not.toContain(PRAGMATIC);
+		expect(promptChangeNotices(asked)).toEqual([]);
+		const notices = promptChangeNotices(step);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(PRAGMATIC);
+		expect(notices[0]).toContain(ROLE);
+		expect(continuesCachedPrompt(asked, step)).toBe(true);
 	}, 60_000);
 });

@@ -2727,7 +2727,8 @@ export class SessionTools {
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
 	 * the next user prompt. Same message types as the user-prompt path, so nothing is
-	 * announced twice. Empty when no tool-surface apply ran since the last call.
+	 * announced twice. A prompt change held during the run goes first. Empty when no
+	 * tool-surface apply or held prompt change happened since the last call.
 	 */
 	takeStepNotices(): CustomMessage[] {
 		if (!this.#stepNoticesDue) return [];
@@ -2736,6 +2737,7 @@ export class SessionTools {
 		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
 		if (mount) this.#consumeToolCommandMountProjection(mount);
 		const notices: Array<CustomMessage | undefined> = [
+			this.takePromptChangeNotice(),
 			mount?.notice,
 			this.takePendingToolRosterNotice(),
 			this.takeEvalPreludeNotice(),
@@ -2869,28 +2871,58 @@ export class SessionTools {
 	}
 
 	/**
-	 * Renders the live instructions with the tools and surface the current head's prompt was rendered with, where
-	 * the head may hold a prompt change its model was not told (held drift, or a notice told over the head that may
-	 * no longer hold), and prepares the notice of it.
+	 * Prepares the notice the next turn start takes ({@link takePromptChangeNotice}) for a turn that runs no
+	 * `before_agent_start` preparation, such as a wake that an agent or an extension message starts.
 	 */
+	preparePromptChangeNotice(): Promise<void> {
+		return this.#preparePromptChangeNotice();
+	}
+
+	/** Whether the current head may hold a prompt change its model was not told: preparing a notice may find one. */
+	get promptChangeNoticeMayBeDue(): boolean {
+		return this.#untoldPromptChangeHead() !== undefined;
+	}
+
+	/** {@link #renderPromptChangeNotice} under the tool registry's mutation lock, where a notice may be due. */
 	async #preparePromptChangeNotice(): Promise<void> {
 		this.#promptChangeNotice = undefined;
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (
-			!head ||
-			(!this.#headDrift && !hasSystemPromptChangeNotice(head.promptHash, this.#host.agent.state.messages))
-		) {
-			return;
-		}
+		if (!this.#untoldPromptChangeHead()) return;
 		try {
-			await this.runToolRegistryMutation(async () => {
-				const rendered = await this.#renderHead([...head.promptToolNames], head.surface, head.signature ?? "");
-				if (!rendered) return;
-				const mask = this.#host.sessionManager.storeMask();
-				const messages = this.#host.agent.state.messages;
-				const notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, messages, mask);
-				this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
-			});
+			await this.runToolRegistryMutation(() => this.#renderPromptChangeNotice());
+		} catch (error) {
+			logger.debug("Prompt render for the change notice failed", { error: String(error) });
+		}
+	}
+
+	/**
+	 * The current head where it may hold a prompt change its model was not told: held drift, or a notice told over
+	 * the head that may no longer hold.
+	 */
+	#untoldPromptChangeHead(): CommittedHead | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head) return undefined;
+		if (!this.#headDrift && !hasSystemPromptChangeNotice(head.promptHash, this.#host.agent.state.messages)) {
+			return undefined;
+		}
+		return head;
+	}
+
+	/**
+	 * Renders the live instructions with the tools and surface the current head's prompt was rendered with, where
+	 * the head may hold a prompt change its model was not told, and prepares the notice of it. The caller holds the
+	 * tool registry's mutation lock.
+	 */
+	async #renderPromptChangeNotice(): Promise<void> {
+		this.#promptChangeNotice = undefined;
+		const head = this.#untoldPromptChangeHead();
+		if (!head) return;
+		try {
+			const rendered = await this.#renderHead([...head.promptToolNames], head.surface, head.signature ?? "");
+			if (!rendered) return;
+			const mask = this.#host.sessionManager.storeMask();
+			const messages = this.#host.agent.state.messages;
+			const notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, messages, mask);
+			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 		} catch (error) {
 			logger.debug("Prompt render for the change notice failed", { error: String(error) });
 		}
@@ -3405,8 +3437,12 @@ export class SessionTools {
 				// Held only when it would change what the head sends: a theme or keybinding change
 				// renders the same bytes, and reverting a setting clears what it held.
 				this.#headDrift = await this.#liveHeadDiffers();
-				// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
-				if (this.#headDrift) this.#stepNoticesDue = true;
+				// A held input change can reshape declared tools (e.g. a setting rewrites a schema), and a
+				// run in progress tells a held prompt change at its next step (see `takeStepNotices`).
+				if (this.#headDrift) {
+					this.#stepNoticesDue = true;
+					await this.#renderPromptChangeNotice();
+				}
 				return;
 			}
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
