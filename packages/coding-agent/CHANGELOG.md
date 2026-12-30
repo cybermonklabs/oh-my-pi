@@ -200,6 +200,7 @@
 - A prompt no longer hangs when the cost cap or the run's deadline stops omp right after a rule interrupted the reply.
 - `retry.usageAwareFallback` checks the model a `before_agent_start` handler switched to instead of the one before it, for prompts and for custom messages that start a turn. A prompt the check refuses no longer loses the context queued for it.
 - When the connection breaks while a model answers, omp asks the same model up to two more times before it goes to a fallback model, which would read the whole conversation again. The waits are random, so sessions that a restarted gateway cut together do not come back together.
+- When an account reaches its usage limit and the only other account may not serve the model, omp no longer asks the spent account again up to ten times without a wait. It goes on to the fallback model after one retry.
 - A rate limit without a stated wait no longer ends the turn when `retry.maxDelayMs` is shorter than the wait that omp guesses. The guess is cut to `retry.maxDelayMs`.
 - A prompt no longer hangs when the cost cap stops an automatic retry before its request, or `--max-time` passes while omp waits to retry. The retry ends as failed, with the provider's error.
 - A `discard` rule interrupt also removes the reply when omp prunes an outdated tool result at the same moment, and omp goes on with the rule's reminder.

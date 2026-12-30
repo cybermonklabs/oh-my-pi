@@ -679,6 +679,12 @@ export class TurnRecovery {
 	#spentQuotaProvider: string | undefined;
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
+	/**
+	 * Stored accounts that failed with a usage limit in the current retry saga. A claimed account switch counts only
+	 * when the failure came from an account not in this set. Cleared when the saga ends (`resolveRetry()`), when it
+	 * moves to another model, and when a new prompt starts. An account whose quota a saved reset restored is removed.
+	 */
+	readonly #usageLimitFailedCredentialIds = new Set<number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
@@ -961,6 +967,7 @@ export class TurnRecovery {
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
+		this.#usageLimitFailedCredentialIds.clear();
 	}
 
 	/** Resets precise-mode auto-correction tracking (on abort or mode exit). */
@@ -1434,6 +1441,7 @@ export class TurnRecovery {
 		this.#walkStartedOver = false;
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
+		this.#usageLimitFailedCredentialIds.clear();
 		if (this.#retryResolve) {
 			this.#retryResolve();
 			this.#retryResolve = undefined;
@@ -3989,7 +3997,14 @@ export class TurnRecovery {
 		// hits its quota. Past the budget only a confirmed reset may continue: a
 		// rotation that keeps claiming a usable sibling would otherwise retry forever.
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
-			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
+			// A second failure of the same account means that the switch claimed before never left it: selection can
+			// refuse a sibling that the rotation check calls free (a plan gate, which writes no block) and serve this
+			// account again. To trust the claim again would ask it without a wait until the budget is spent.
+			const failedCredentialId = message.credentialId;
+			const repeatedCredential =
+				failedCredentialId !== undefined && this.#usageLimitFailedCredentialIds.has(failedCredentialId);
+			if (failedCredentialId !== undefined) this.#usageLimitFailedCredentialIds.add(failedCredentialId);
+			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted && !repeatedCredential;
 			let restored = false;
 			if (!rotated) {
 				const resetAbortController = this.#armRetryWait();
@@ -4026,6 +4041,8 @@ export class TurnRecovery {
 			if (rotated || restored) {
 				switchedCredential = true;
 				delayMs = 0;
+				if (restored && failedCredentialId !== undefined)
+					this.#usageLimitFailedCredentialIds.delete(failedCredentialId);
 			} else {
 				// No sibling credential is usable right now. Wait for whichever
 				// comes first: the current account's actual unblock deadline, or
@@ -4390,6 +4407,7 @@ export class TurnRecovery {
 				switchedModel = routeAfterFailure === "switch" || routeAfterFailure === "await";
 			}
 			if (switchedModel) {
+				this.#usageLimitFailedCredentialIds.clear();
 				delayMs = 0;
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
