@@ -2991,8 +2991,16 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 	if let Err(err) = &published
 		&& err.kind() == io::ErrorKind::Unsupported
 	{
-		let _ = fs::remove_dir_all(&staged);
-		published = make_registration_in_place(admin, locked);
+		published = if fs::symlink_metadata(admin).is_ok() {
+			Err(io::ErrorKind::AlreadyExists.into())
+		} else {
+			#[cfg(test)]
+			test_hooks::before_fallback_publish(admin);
+			fs::rename(&staged, admin)
+		};
+		if published.is_err() {
+			let _ = fs::remove_dir_all(&staged);
+		}
 	} else if published.is_err() {
 		let _ = fs::remove_dir_all(&staged);
 	}
