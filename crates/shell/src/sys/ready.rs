@@ -51,9 +51,68 @@ pub const WRITE_CHUNK: usize = libc::PIPE_BUF;
 #[cfg(not(target_os = "linux"))]
 pub const WRITE_CHUNK: usize = 512;
 
+/// Bytes a write to `fd` may carry without waiting once [`now`] reported
+/// `WRITE`: at most [`WRITE_CHUNK`], and for a pipe no more than it has free
+/// (its capacity less what it holds). A pipe can poll writable with less than
+/// `PIPE_BUF` free: gVisor reports `POLLOUT` with one byte free, and a write
+/// of more than that on a blocking description then waits until all of it
+/// fits. 0 when a pipe that still has a reader is full. The capacity is read
+/// on every call: `F_SETPIPE_SZ` can change it at any time.
+#[cfg(target_os = "linux")]
+pub fn write_room(fd: RawFd) -> usize {
+	// SAFETY: `F_GETPIPE_SZ` takes no argument; `fd` is the caller's open
+	// descriptor.
+	let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+	let mut queued: libc::c_int = 0;
+	// SAFETY: `FIONREAD` writes one `c_int` through the pointer, which is
+	// valid for the call; `fd` is the caller's open descriptor.
+	let status = unsafe { libc::ioctl(fd, libc::FIONREAD as _, &raw mut queued) };
+	if capacity < 0 || status < 0 {
+		// Not a pipe (a socket or a terminal).
+		return WRITE_CHUNK;
+	}
+	match usize::try_from(capacity.saturating_sub(queued)).unwrap_or(0) {
+		// A pipe whose reader left fails a write at once (`EPIPE`).
+		0 if failed(fd) => WRITE_CHUNK,
+		free => free.min(WRITE_CHUNK),
+	}
+}
+
+/// Bytes a write to `fd` may carry without waiting once [`now`] reported
+/// `WRITE`: [`WRITE_CHUNK`], which POSIX lets a pipe that polls writable
+/// take.
+#[cfg(not(target_os = "linux"))]
+pub const fn write_room(_fd: RawFd) -> usize {
+	WRITE_CHUNK
+}
+
+/// Whether `fd` reports an error or a hang-up now (a pipe's write end whose
+/// reader closed).
+#[cfg(target_os = "linux")]
+fn failed(fd: RawFd) -> bool {
+	let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+	// SAFETY: one valid pollfd; a zero timeout never waits.
+	let n = unsafe { libc::poll(&raw mut p, 1, 0) };
+	n > 0 && (p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+}
+
+#[cfg(test)]
+thread_local! {
+	/// Test only: descriptors this thread's [`now`] reports ready to write
+	/// whatever `poll(2)` says. It gives a pipe gVisor's answer: gVisor
+	/// reports a pipe writable with one byte free, Linux only with a free
+	/// page, which holds `PIPE_BUF` bytes.
+	pub(crate) static WRITABLE: std::cell::RefCell<Vec<RawFd>> =
+		const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Whether `fd` is ready for `events` right now (also when it hung up or
 /// failed: the I/O then reports end of file or the error without waiting).
 pub fn now(fd: RawFd, events: i16) -> io::Result<bool> {
+	#[cfg(test)]
+	if events == WRITE && WRITABLE.with_borrow(|fds| fds.contains(&fd)) {
+		return Ok(true);
+	}
 	#[cfg(target_os = "macos")]
 	if selectable(fd) {
 		return select_now(fd, events);
