@@ -1176,7 +1176,6 @@ interface RunningCommand {
 const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
 
 /**
-<<<<<<< HEAD
  * Run a server command for an agent. The server makes the command's edits by sending
  * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
  */
@@ -1202,15 +1201,10 @@ export async function executeCommand(
 /**
  * Handle workspace/applyEdit requests from the server. The request does not name the command it
  * belongs to, so its edits are journaled only while a single command runs on the client.
-||||||| 571236a1085b
- * Handle workspace/applyEdit requests from the server.
-=======
- * Handle workspace/applyEdit requests from the server. A command of ours that is running
- * (see {@link collectServerEdits}) gets this edit's applied lines once its files are written,
- * or once it has failed (with the changes it made and the failure), before the open
- * documents are brought up to date: that reconcile has no bound, and the command's call
- * must not wait for it.
->>>>>>> 899836acd5f0
+ * A command of ours that is running (see {@link collectServerEdits}) gets this edit's applied
+ * lines once its files are written, or once it has failed (with the changes it made and the
+ * failure), before the open documents are brought up to date: that reconcile has no bound,
+ * and the command's call must not wait for it.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1228,26 +1222,23 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	const landed = Promise.withResolvers<void>();
 	for (const watcher of watchers) watcher.landing.add(landed.promise);
 	try {
-<<<<<<< HEAD
 		const [command, ...others] = runningCommands.get(client) ?? [];
 		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
-||||||| 571236a1085b
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
-=======
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd, undefined, (applied, failure) => {
-			// An edit that failed partway still changed files: the running command reports them.
-			const lines =
-				failure !== undefined && applied.length > 0
-					? [
-							...applied,
-							`The rest of the server's edit failed: ${failure instanceof Error ? failure.message : String(failure)}`,
-						]
-					: applied;
-			for (const watcher of watchers) watcher.edits.push(...lines);
-			landed.resolve();
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd, {
+			recordFileChange,
+			onApplied: (applied, failure) => {
+				// An edit that failed partway still changed files: the running command reports them.
+				const lines =
+					failure !== undefined && applied.length > 0
+						? [
+								...applied,
+								`The rest of the server's edit failed: ${failure instanceof Error ? failure.message : String(failure)}`,
+							]
+						: applied;
+				for (const watcher of watchers) watcher.edits.push(...lines);
+				landed.resolve();
+			},
 		});
->>>>>>> 899836acd5f0
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1411,10 +1402,7 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
-<<<<<<< HEAD
  * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
-||||||| 571236a1085b
-=======
  *
  * A `signal` already aborted when the call starts stops it before it changes anything;
  * the edit itself watches the signal only while a recursive delete lists its tree, before
@@ -1426,48 +1414,30 @@ async function reconcileExecutedChanges(
  * before the reconcile.
  * An edit that fails after it changed files rejects with an {@link LspOutcomeError} that
  * names those changes (they stay), with or without an abort.
->>>>>>> 899836acd5f0
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-<<<<<<< HEAD
-	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
-||||||| 571236a1085b
-	signal?: AbortSignal,
-=======
-	signal?: AbortSignal,
-	onApplied?: (applied: string[], failure?: unknown) => void,
->>>>>>> 899836acd5f0
+	options: {
+		signal?: AbortSignal;
+		recordFileChange?: RecordFileChange;
+		onApplied?: (applied: string[], failure?: unknown) => void;
+	} = {},
 ): Promise<string[]> {
-<<<<<<< HEAD
-	const { signal, recordFileChange } = options;
-||||||| 571236a1085b
-=======
+	const { signal, recordFileChange, onApplied } = options;
 	throwIfAborted(signal);
->>>>>>> 899836acd5f0
 	const executed: ExecutedWorkspaceChange[] = [];
 	const appliedSoFar: string[] = [];
 	let applied: string[];
 	try {
-<<<<<<< HEAD
 		({ applied } = await applyWorkspaceEdit(edit, cwd, {
-			onExecuted: change => executed.push(change),
-			recordFileChange,
-		}));
-||||||| 571236a1085b
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
-=======
-		({ applied } = await applyWorkspaceEdit(
-			edit,
-			cwd,
-			(change, line) => {
+			onExecuted: (change, line) => {
 				executed.push(change);
 				if (line !== undefined) appliedSoFar.push(line);
 			},
+			recordFileChange,
 			signal,
-		));
->>>>>>> 899836acd5f0
+		}));
 	} catch (err) {
 		onApplied?.([...appliedSoFar], err);
 		const notes = await reconcileExecutedChanges(executed, cwd, signal);

@@ -53,14 +53,8 @@ import {
 import { clearLinterClientCache, runLinterRequest } from "./clients";
 import { NoBiomeProjectError } from "./clients/biome-project";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
-<<<<<<< HEAD
 import { describeMissingServers, getConfig, getServersForFile, refreshConfig, resolvedServerConfigs } from "./config";
-||||||| 571236a1085b
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
-=======
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
 import { deferredDiagnosticsVersion, supersedeDeferredDiagnostics } from "./deferred-diagnostics";
->>>>>>> 899836acd5f0
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -625,12 +619,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			const allServerNames = new Set<string>();
 			let totalServerAttempts = 0;
 			let totalServerFailures = 0;
-<<<<<<< HEAD
 			let targetsWithoutServer = 0;
-||||||| 571236a1085b
-=======
 			const incomplete: IncompleteDiagnostics[] = [];
->>>>>>> 899836acd5f0
 			if (truncatedGlobTargets) {
 				results.push(
 					`${statusSymbol("warning")} Pattern matched more than ${MAX_GLOB_DIAGNOSTIC_TARGETS} files; showing first ${MAX_GLOB_DIAGNOSTIC_TARGETS}. Narrow the glob or use workspace diagnostics.`,
@@ -868,14 +858,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				details: {
 					action,
 					serverName: Array.from(allServerNames).join(", "),
-<<<<<<< HEAD
 					success: !allServersFailed && !nothingToCheckWith,
-||||||| 571236a1085b
-				details: { action, serverName: Array.from(allServerNames).join(", "), success: !allServersFailed },
-=======
-					success: !allServersFailed,
 					...(incomplete.length > 0 ? { incomplete } : {}),
->>>>>>> 899836acd5f0
 				},
 			};
 		}
@@ -1571,80 +1555,27 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-<<<<<<< HEAD
 		// File routing can discover a project absent from the workspace config.
 		// Resolve it before deciding which client identities are stale.
 		const candidates = resolvedFile ? getLspServersForFile(config, resolvedFile) : [];
 		let stopped: string[] | undefined;
 		if (action === "reload") {
-||||||| 571236a1085b
-		if (action === "reload" && (isWorkspace || !resolvedFile)) {
-			// `reload *` is the user's explicit request to re-read config from
-			// disk. Drop the per-cwd cache entry so `.omp/lsp.json`, root markers,
-			// and plugin configs added after the first LSP call become visible —
-			// otherwise `getConfig` returns the first observation for the rest of
-			// the process lifetime (#3546).
-			configCache.delete(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
-=======
-		if (action === "reload" && (isWorkspace || !resolvedFile)) {
-			// `reload *` is the user's explicit request to re-read config from
-			// disk. Drop the per-cwd cache entry so `.omp/lsp.json`, root markers,
-			// and plugin configs added after the first LSP call become visible —
-			// otherwise `getConfig` returns the first observation for the rest of
-			// the process lifetime (#3546).
-			configCache.delete(this.session.cwd);
-			await clearLinterClientCache(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
->>>>>>> 899836acd5f0
 			reconcileIdleChecker();
-<<<<<<< HEAD
 			stopped = await shutdownStaleClients(this.session.cwd, resolvedServerConfigs(config), signal);
 		}
 		if (stopped && !resolvedFile) {
-			const servers = getLspServers(config);
-			if (servers.length === 0 && stopped.length === 0) {
-||||||| 571236a1085b
-			const servers = getLspServers(refreshedConfig);
-			// Identity-aware client keys make a changed server resolve to a fresh
-			// client below, but the process spawned from the superseded config
-			// would stay registered and running otherwise (#8384). This also
-			// clears every old client when the refreshed config removes all servers.
-			const stopped = await shutdownStaleClients(
-				this.session.cwd,
-				servers.map(([, serverConfig]) => serverConfig),
-				signal,
-			);
-			if (servers.length === 0) {
-=======
-			const { lspServers: servers, customLinterServers: linters } = splitServers(
-				Object.entries(refreshedConfig.servers),
-			);
-			// Identity-aware client keys make a changed server resolve to a fresh
-			// client below, but the process spawned from the superseded config
-			// would stay registered and running otherwise (#8384). This also
-			// clears every old client when the refreshed config removes all servers.
-			const stopped = await shutdownStaleClients(
-				this.session.cwd,
-				servers.map(([, serverConfig]) => serverConfig),
-				signal,
-			);
-			if (servers.length === 0 && linters.length === 0) {
->>>>>>> 899836acd5f0
+			// A workspace reload also drops this checkout's linter clients, so a changed linter config is used.
+			await clearLinterClientCache(this.session.cwd);
+			const { lspServers: servers, customLinterServers: linters } = splitServers(Object.entries(config.servers));
+			if (servers.length === 0 && linters.length === 0 && stopped.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
 					details: { action, success: false, request: params },
 				};
 			}
-<<<<<<< HEAD
-			const outputs: string[] = [];
+			const outputs: string[] = linters.map(([name]) => `Reloaded ${name}`);
 			// With no server left in the config, stopping the old ones was the whole reload.
 			let reloaded = servers.length === 0;
-||||||| 571236a1085b
-			const outputs: string[] = [];
-=======
-			const outputs: string[] = linters.map(([name]) => `Reloaded ${name}`);
->>>>>>> 899836acd5f0
 			if (stopped.length > 0) {
 				outputs.push(`Stopped ${stopped.length} server(s) with superseded configuration: ${stopped.join(", ")}`);
 			}
@@ -1672,15 +1603,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				content: [{ type: "text", text: outputs.join("\n") }],
 				details: {
 					action,
-<<<<<<< HEAD
-					serverName: servers.map(([name]) => name).join(", "),
-					success: reloaded,
-||||||| 571236a1085b
-				details: { action, serverName: servers.map(([name]) => name).join(", "), success: true, request: params },
-=======
 					serverName: [...servers, ...linters].map(([name]) => name).join(", "),
-					success: true,
->>>>>>> 899836acd5f0
+					success: reloaded,
 					request: params,
 				},
 			};
@@ -2075,38 +1999,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 									recordFileChange: this.session.recordFileChange,
 								});
 							},
-<<<<<<< HEAD
-							executeCommand: async commandItem => {
-								await executeCommand(
-									client,
-									{
-										command: commandItem.command,
-										arguments: commandItem.arguments ?? [],
-									},
-									{ signal, recordFileChange: this.session.recordFileChange },
-||||||| 571236a1085b
-							executeCommand: async commandItem => {
-								await sendRequest(
-									client,
-									"workspace/executeCommand",
-									{
-										command: commandItem.command,
-										arguments: commandItem.arguments ?? [],
-									},
-									signal,
-=======
 							executeCommand: async (commandItem, serverEdits) => {
 								await collectServerEdits(client, serverEdits, () =>
-									sendRequest(
+									executeCommand(
 										client,
-										"workspace/executeCommand",
 										{
 											command: commandItem.command,
 											arguments: commandItem.arguments ?? [],
 										},
-										signal,
+										{ signal, recordFileChange: this.session.recordFileChange },
 									),
->>>>>>> 899836acd5f0
 								);
 							},
 							signal,

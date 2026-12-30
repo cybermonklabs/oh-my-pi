@@ -4,14 +4,8 @@ import * as path from "node:path";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
-<<<<<<< HEAD
 import type { FileChangeReport } from "../tools/registry";
-import { ToolError } from "../tools/tool-errors";
-||||||| 571236a1085b
-import { ToolError } from "../tools/tool-errors";
-=======
 import { ToolError, throwIfAborted } from "../tools/tool-errors";
->>>>>>> 899836acd5f0
 import type {
 	CreateFile,
 	CreateFileOptions,
@@ -318,13 +312,18 @@ export type ExecutedWorkspaceChange =
 
 /** Observers of the writes {@link applyWorkspaceEdit} performs. */
 export interface WorkspaceEditHooks {
-	/** Fires after each filesystem mutation, including those of an edit that later throws. */
-	onExecuted?: (change: ExecutedWorkspaceChange) => void;
+	/**
+	 * Fires after each filesystem mutation, including those of an edit that later throws, with the
+	 * line `applied` gets for it.
+	 */
+	onExecuted?: (change: ExecutedWorkspaceChange, applied?: string) => void;
 	/**
 	 * Journals the contents of each file an operation changed, before and after it (`tool: "lsp"`), so
 	 * `commit.draft()` attributes the change to the calling agent. A move is a deletion and a creation.
 	 */
 	recordFileChange?: RecordFileChange;
+	/** Stops a recursive delete while it lists its tree, before the edit's first change (see {@link applyWorkspaceEdit}). */
+	signal?: AbortSignal;
 }
 
 /** The session's journal hook, `ToolSession.recordFileChange`. */
@@ -552,58 +551,33 @@ async function recordGoneAfterFailure(
  * All text-edit batches are overlap-validated before anything is written so a
  * conflict throws without leaving the workspace half-applied.
  *
-<<<<<<< HEAD
- * `hooks.onExecuted` fires after each filesystem mutation. When a later op throws,
- * the callback has already reported the executed prefix — callers that must
- * reconcile external state (e.g. LSP overlays) rely on this because the
- * returned {@link WorkspaceEditResult} is lost on failure. `hooks.recordFileChange`
- * likewise journals each operation as it lands.
-||||||| 571236a1085b
- * `onExecuted` fires after each filesystem mutation. When a later op throws,
- * the callback has already reported the executed prefix — callers that must
- * reconcile external state (e.g. LSP overlays) rely on this because the
- * returned {@link WorkspaceEditResult} is lost on failure.
-=======
- * `onExecuted` fires after each filesystem mutation, with the line `applied` gets for it;
+ * `hooks.onExecuted` fires after each filesystem mutation, with the line `applied` gets for it;
  * a path a recursive delete removed past the ones it names has no line of its own (see
  * {@link recordGoneAfterFailure}).
  * When a later op throws, the callback has already reported the executed prefix —
  * callers that must reconcile external state (e.g. LSP overlays) or report what changed
  * rely on this because the returned {@link WorkspaceEditResult} is lost on failure. A
  * recursive delete that throws after removing part of its tree reports each path its
- * listing found that is gone before it throws.
+ * listing found that is gone before it throws. `hooks.recordFileChange` likewise journals
+ * each operation as it lands.
  *
- * Only a recursive delete watches `signal`, while it lists the tree, before it removes
+ * Only a recursive delete watches `hooks.signal`, while it lists the tree, before it removes
  * anything (see {@link listTree}), and only while the edit has changed nothing: an abort
  * either stops the edit before its first change or lets it run to its end. The other ops
  * do not watch it.
->>>>>>> 899836acd5f0
  */
 export async function applyWorkspaceEdit(
 	edit: WorkspaceEdit,
 	cwd: string,
-<<<<<<< HEAD
 	hooks: WorkspaceEditHooks = {},
-||||||| 571236a1085b
-	onExecuted?: (change: ExecutedWorkspaceChange) => void,
-=======
-	onExecuted?: (change: ExecutedWorkspaceChange, applied?: string) => void,
-	signal?: AbortSignal,
->>>>>>> 899836acd5f0
 ): Promise<WorkspaceEditResult> {
-	const { recordFileChange } = hooks;
+	const { recordFileChange, signal } = hooks;
 	const applied: string[] = [];
 	const executed: ExecutedWorkspaceChange[] = [];
 	const record = (change: ExecutedWorkspaceChange, line?: string) => {
 		if (line !== undefined) applied.push(line);
 		executed.push(change);
-<<<<<<< HEAD
-		hooks.onExecuted?.(change);
-||||||| 571236a1085b
-		onExecuted?.(change);
-=======
-		onExecuted?.(change, line);
->>>>>>> 899836acd5f0
+		hooks.onExecuted?.(change, line);
 	};
 
 	if (edit.documentChanges) {
@@ -614,21 +588,11 @@ export async function applyWorkspaceEdit(
 		for (const op of ops) {
 			if (op.kind === "text") {
 				const filePath = uriToFile(op.uri);
-<<<<<<< HEAD
 				await applyJournaledTextEdits(filePath, op.edits, recordFileChange);
-				applied.push(`Applied ${op.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "edit", uri: op.uri });
-||||||| 571236a1085b
-				await applyTextEdits(filePath, op.edits);
-				applied.push(`Applied ${op.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "edit", uri: op.uri });
-=======
-				await applyTextEdits(filePath, op.edits);
 				record(
 					{ kind: "edit", uri: op.uri },
 					`Applied ${op.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`,
 				);
->>>>>>> 899836acd5f0
 			} else if (op.kind === "create") {
 				const filePath = uriToFile(op.uri);
 				await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -647,16 +611,8 @@ export async function applyWorkspaceEdit(
 					}
 					continue;
 				}
-<<<<<<< HEAD
 				if (before) recordFileChange?.({ path: filePath, tool: "lsp", before: before.text, after: "" });
-				applied.push(`Created ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "create", uri: op.uri });
-||||||| 571236a1085b
-				applied.push(`Created ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "create", uri: op.uri });
-=======
 				record({ kind: "create", uri: op.uri }, `Created ${formatPathRelativeToCwd(filePath, cwd)}`);
->>>>>>> 899836acd5f0
 			} else if (op.kind === "rename") {
 				const oldPath = uriToFile(op.oldUri);
 				const newPath = uriToFile(op.newUri);
@@ -704,17 +660,11 @@ export async function applyWorkspaceEdit(
 							} catch {
 								// Restoration failed: the destination really is gone, so
 								// report it to reconciliation as an executed delete.
-<<<<<<< HEAD
 								if (recordFileChange) journalDelete(overwritten, recordFileChange);
-								record({ kind: "delete", uri: op.newUri });
-||||||| 571236a1085b
-								record({ kind: "delete", uri: op.newUri });
-=======
 								record(
 									{ kind: "delete", uri: op.newUri },
 									`Deleted ${formatPathRelativeToCwd(newPath, cwd)} (a rename onto it failed)`,
 								);
->>>>>>> 899836acd5f0
 							}
 							await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
 						}
@@ -736,17 +686,13 @@ export async function applyWorkspaceEdit(
 				);
 			} else {
 				const filePath = uriToFile(op.uri);
-<<<<<<< HEAD
 				const deleted = recordFileChange ? await snapshotFiles(filePath) : [];
-||||||| 571236a1085b
-=======
 				// A recursive delete can remove part of a tree and then fail: what it held is
 				// listed first, never through a link, so the paths it did remove can be named.
 				let listed: ListedPath[] = [];
 				// With `ignoreIfNotExists`, only the target itself missing skips the delete.
 				let found = false;
 				let removing = false;
->>>>>>> 899836acd5f0
 				try {
 					const stat = await fs.lstat(filePath);
 					found = true;
@@ -768,16 +714,8 @@ export async function applyWorkspaceEdit(
 					if (!(op.options?.ignoreIfNotExists && !found && isEnoent(error))) throw error;
 					continue;
 				}
-<<<<<<< HEAD
 				if (recordFileChange) journalDelete(deleted, recordFileChange);
-				applied.push(`Deleted ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "delete", uri: op.uri });
-||||||| 571236a1085b
-				applied.push(`Deleted ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "delete", uri: op.uri });
-=======
 				record({ kind: "delete", uri: op.uri }, `Deleted ${formatPathRelativeToCwd(filePath, cwd)}`);
->>>>>>> 899836acd5f0
 			}
 		}
 	} else if (edit.changes) {
@@ -790,21 +728,11 @@ export async function applyWorkspaceEdit(
 			const textEdits = changes[uri];
 			if (textEdits.length === 0) continue;
 			const filePath = uriToFile(uri);
-<<<<<<< HEAD
 			await applyJournaledTextEdits(filePath, textEdits, recordFileChange);
-			applied.push(`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
-			record({ kind: "edit", uri });
-||||||| 571236a1085b
-			await applyTextEdits(filePath, textEdits);
-			applied.push(`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
-			record({ kind: "edit", uri });
-=======
-			await applyTextEdits(filePath, textEdits);
 			record(
 				{ kind: "edit", uri },
 				`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`,
 			);
->>>>>>> 899836acd5f0
 		}
 	}
 
