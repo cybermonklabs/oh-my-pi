@@ -55,19 +55,22 @@ pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its
 	# be absent. One still there (a removal that did not take) would be read as this attempt's, whatever
 	# its time, so nextest does not run, the log names the path, and the attempt reads UNKNOWN (`nothing`,
 	# sc.py ran-nothing). Without this, a retry that wrote no report (nextest exit 94 or 4) was read from
-	# the report left at its path. A pass that ran no test (exit 94 or 4) sets `nothing` to its exit.
+	# the report left at its path. A pass that ran no test (exit 94 or 4) sets `nothing` to its exit, and a
+	# path not cleared sets it to not-cleared over that exit: the path is what stopped the attempt. A pass
+	# that runs adds its copy to `own` (unit()'s), the reports its attempt wrote.
 	local p rc j
 	sudo rm -f "${junits[@]}" "$3"
 	for p in "${junits[@]}" "$3"; do
 		if sudo test -e "$p" || sudo test -L "$p"; then
 			echo "::error::nextest.sh: $p is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
 			echo "sami-checks: not cleared: $p" >> "$4"
-			nothing=${nothing:-not-cleared}
+			nothing=not-cleared
 			return 1
 		fi
 	done
 	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
 	echo "nextest filterset: $2" >> "$4"
+	own+=("$3")
 	"${run[@]}" "${envv[@]}" TMPDIR="$1" PATH="$SC_TEST_PATH:$(dirname "$nx")" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1 \
 		PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux CARGO_TERM_COLOR=never \
 		"$nx" nextest run "${args[@]}" -E "$2" >> "$4" 2>&1 < /dev/null
@@ -84,25 +87,33 @@ pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its
 	return "$rc"
 }
 unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED; returns its exit
-	local out=$1 lg=$2 rc rc1 rc2 c
+	local out=$1 lg=$2 rc rc1 rc2 c own=()
 	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
 	if [ -z "$folded" ]; then
 		pass "$tmp" "$filter" "$out" "$lg"
 		return
 	fi
-	# The two passes' merged report is the attempt's report too: it is removed, and must then be absent,
-	# before either pass runs (pass()'s rule). One still there would be read as this attempt's.
-	sudo rm -f "$out"
-	if sudo test -e "$out" || sudo test -L "$out"; then
-		echo "::error::nextest.sh: $out is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
-		echo "sami-checks: not cleared: $out" >> "$lg"
-		nothing=not-cleared
-		return 1
-	fi
+	# The attempt's reports, the two passes' merged one and each pass's copy, are removed, and must then be
+	# absent, before either pass runs (pass()'s rule): one still there would be read as this attempt's, and
+	# found here it stops the attempt before nextest runs at all.
+	sudo rm -f "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"
+	for c in "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"; do
+		if sudo test -e "$c" || sudo test -L "$c"; then
+			echo "::error::nextest.sh: $c is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $c" >> "$lg"
+			nothing=not-cleared
+			return 1
+		fi
+	done
 	pass "$tmp" "($filter) - ($folded)" "${out%.xml}.pass1.xml" "$lg"
 	rc1=$?
+	# A pass 1 that did not run leaves the attempt no report of its own, and pass 2 does not run.
+	[ "$nothing" = not-cleared ] && return 1
 	pass "$fold" "($filter) & ($folded)" "${out%.xml}.pass2.xml" "$lg"
 	rc2=$?
+	# A pass 2 that did not run after pass 1 ran: pass 1's report is this attempt's own, and it alone is
+	# merged, so its failures stay in the unit (UNKNOWN, by name).
+	[ "$nothing" = not-cleared ] && nothing=later-pass-not-cleared
 	# A pass that did not end normally (nextest 0 or 100) gives the unit its exit; else 100 if
 	# either pass had a failure.
 	rc=0
@@ -114,7 +125,7 @@ unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED;
 		esac
 	done
 	echo "PASSES $row $unit $who: exit $rc1 in $tmp, exit $rc2 in $fold (SC_FOLDED: $folded)"
-	python3 "$tool/sc.py" junit-merge "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml" ||
+	python3 "$tool/sc.py" junit-merge "$out" "${own[@]}" ||
 		echo "::error::the two passes' JUnit reports do not merge; the unit reads UNKNOWN"
 	return "$rc"
 }

@@ -133,19 +133,21 @@ pass() {
 	# attempt left at JUNIT and the producer's reports below are removed before this one runs, and each
 	# must then be absent, whatever its time; one still there stops the attempt before nextest runs, and
 	# it reads UNKNOWN (`nothing`, sc.py ran-nothing). A pass that ran no test (exit 94 or 4) sets
-	# `nothing` to its exit.
+	# `nothing` to its exit, and a path not cleared sets it to not-cleared over that exit (nextest.sh's
+	# rule). A pass that runs adds its copy to `own` (unit()'s), the reports its attempt wrote.
 	local p
 	rm -f "$3" "${junits[@]}"
 	for p in "$3" "${junits[@]}"; do
 		if [ -e "$p" ] || [ -L "$p" ]; then
 			echo "::error::gvisor-run.sh: $p is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
 			echo "sami-checks: not cleared: $p" >> "$log"
-			nothing=${nothing:-not-cleared}
+			nothing=not-cleared
 			return 1
 		fi
 	done
 	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
 	echo "nextest filterset: $2" >> "$log"
+	own+=("$3")
 	rm -f "${junits[@]}"
 	(cd "$SC_TREE" && "${as[@]}" env -i "${envv[@]}" TMPDIR="$1" CARGO_TERM_COLOR=never \
 		cargo-nextest nextest run --binaries-metadata /sc/meta/binaries-metadata.json --cargo-metadata /sc/meta/cargo-metadata.json \
@@ -174,7 +176,7 @@ fi
 echo "FOLD $who: names fold in $fold under gVisor: $folds (SC_FOLDED: ${SC_FOLDED:-none})"
 # unit JUNIT: the unit's run, one pass or two where names fold; returns its exit.
 unit() {
-	local out=$1 rc rc1 rc2 c
+	local out=$1 rc rc1 rc2 c own=()
 	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
 	# Every attempt writes to one log: sc.py ran-nothing reads only this attempt's part (attempt_part).
 	echo "sami-checks attempt: $out" >> "$log"
@@ -182,19 +184,26 @@ unit() {
 		pass "$tmp" 'package(pi-builtins)' "$out"
 		return
 	fi
-	# The two passes' merged report is the attempt's report too: it is removed, and must then be absent,
-	# before either pass runs (pass()'s rule). One still there would be read as this attempt's.
-	rm -f "$out"
-	if [ -e "$out" ] || [ -L "$out" ]; then
-		echo "::error::gvisor-run.sh: $out is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
-		echo "sami-checks: not cleared: $out" >> "$log"
-		nothing=not-cleared
-		return 1
-	fi
+	# The attempt's reports, the two passes' merged one and each pass's copy, are removed, and must then be
+	# absent, before either pass runs (pass()'s rule): one still there would be read as this attempt's, and
+	# found here it stops the attempt before nextest runs at all.
+	rm -f "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"
+	for c in "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"; do
+		if [ -e "$c" ] || [ -L "$c" ]; then
+			echo "::error::gvisor-run.sh: $c is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $c" >> "$log"
+			nothing=not-cleared
+			return 1
+		fi
+	done
 	pass "$tmp" "package(pi-builtins) - ($SC_FOLDED)" "${out%.xml}.pass1.xml"
 	rc1=$?
+	# nextest.sh's rule: a pass 1 that did not run leaves the attempt no report of its own, and pass 2
+	# does not run; after a pass 2 that did not run, pass 1's report alone is merged, and its failures stay.
+	[ "$nothing" = not-cleared ] && return 1
 	pass "$fold" "package(pi-builtins) & ($SC_FOLDED)" "${out%.xml}.pass2.xml"
 	rc2=$?
+	[ "$nothing" = not-cleared ] && nothing=later-pass-not-cleared
 	# nextest.sh's rule: a pass that did not end normally (0 or 100) gives the unit its exit; else
 	# 100 if either pass had a failure.
 	rc=0
@@ -206,7 +215,7 @@ unit() {
 		esac
 	done
 	echo "PASSES gv-builtins-$who: exit $rc1 in $tmp, exit $rc2 in $fold"
-	python3 "$tool/sc.py" junit-merge "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml" ||
+	python3 "$tool/sc.py" junit-merge "$out" "${own[@]}" ||
 		echo "::error::the two passes' JUnit reports do not merge; the unit reads UNKNOWN"
 	return "$rc"
 }
@@ -218,7 +227,9 @@ secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$junit" "$rc" "$secs" "gv-builtins-$who" pi-builtins "$who" > "$res/gv-builtins.json"
 mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$res/gv-builtins.json" "$tool/known-failures.txt")
 for try in 1 2; do
-	[ "${#flaky[@]}" -gt 0 ] || break
+	# A run that did not run (not-cleared) was read from a report that is not its own: it chooses no retry,
+	# and its failures go when it is read below (nextest.sh reads it before it chooses).
+	[ "${#flaky[@]}" -gt 0 ] && [ "$ran0" != not-cleared ] || break
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
 	unit "$rj"
 	rrc=$?
