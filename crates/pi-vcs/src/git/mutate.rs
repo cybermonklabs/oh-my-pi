@@ -1,7 +1,6 @@
 //! In-process local Git mutations.
 
 use std::{
-	borrow::Cow,
 	collections::{BTreeMap, BTreeSet},
 	ffi::OsStr,
 	fs, io,
@@ -634,12 +633,9 @@ impl GitRepo {
 		let mut notes = self.worktree_reclaim_abandoned(path)?;
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, ref_name)?;
-		if path.exists() && fs::read_dir(path)?.next().is_some() {
-			return Err(Error::backend(
-				"git worktree add",
-				"destination already exists and is not empty",
-			));
-		}
+		// Read before the branch is made, so a refused destination leaves the
+		// repository as it was too; the registration reads it again.
+		worktree_destination(path)?;
 		if options.keep_changes {
 			let source_head = repo
 				.head_id()
@@ -692,7 +688,12 @@ impl GitRepo {
 		let lock = options.lock.as_deref();
 		let mut pending = PendingWorktree::begin(path, &self.info().common_dir, &head, lock)?;
 		let mut clone_error = None;
-		if let Some(preferred) = preferred {
+		// A directory that was there before the add is filled by the checkout
+		// below, never by a clone: a clone backend that fails partway removes
+		// its destination, and this one is the caller's.
+		if let Some(preferred) = preferred
+			&& pending.made
+		{
 			for kind in pi_iso::clone_candidates(preferred) {
 				match self.worktree_add_cloned(&pending, id, kind, options.keep_changes) {
 					Ok(()) => {
@@ -1101,11 +1102,14 @@ fn worktree_entry_is_dead(entry: &Path) -> bool {
 	if !is_not_found(fs::symlink_metadata(entry.join("locked"))) {
 		return false;
 	}
-	let back = match fs::read_to_string(entry.join("gitdir")) {
+	let back = match fs::read(entry.join("gitdir")) {
 		Ok(back) => back,
 		Err(err) => return err.kind() == io::ErrorKind::NotFound,
 	};
-	let back = Path::new(back.trim());
+	// A pointer that names no path here is kept: nothing says it is gone.
+	let Some(back) = super::git_file_path(&back) else {
+		return false;
+	};
 	if back.as_os_str().is_empty() {
 		return true;
 	}
@@ -1285,6 +1289,9 @@ pub fn detach_git_dir(
 	} else {
 		None
 	};
+	// Read before anything is removed, so a path git cannot be given stops
+	// the detach with the linked tree as it was.
+	let alternates = detached_alternates(&source_common)?;
 	if meta.is_dir() {
 		fs::remove_dir_all(&git_entry)?;
 	} else {
@@ -1296,28 +1303,7 @@ pub fn detach_git_dir(
 	gix::init(worktree_root).map_err(|e| Error::backend("git init", e))?;
 	let objects_info = git_entry.join("objects/info");
 	fs::create_dir_all(&objects_info)?;
-	let mut alternates = vec![source_common.join("objects")];
-	if let Ok(chained) = fs::read_to_string(source_common.join("objects/info/alternates")) {
-		for line in chained
-			.lines()
-			.map(str::trim)
-			.filter(|line| !line.is_empty())
-		{
-			let path = Path::new(line);
-			alternates.push(if path.is_absolute() {
-				path.to_owned()
-			} else {
-				source_common.join("objects").join(path)
-			});
-		}
-	}
-	let alternate_text = alternates
-		.iter()
-		.map(|p| p.to_string_lossy())
-		.collect::<Vec<_>>()
-		.join("\n")
-		+ "\n";
-	fs::write(objects_info.join("alternates"), alternate_text)?;
+	fs::write(objects_info.join("alternates"), alternates)?;
 	for (name, id) in refs {
 		write_loose_ref(&git_entry, &name, id)?;
 	}
@@ -1345,6 +1331,84 @@ pub fn detach_git_dir(
 		detached.read_tree("HEAD", None)?;
 	}
 	Ok(DetachGitDirResult::Detached)
+}
+
+/// The `objects/info/alternates` file of a tree detached from
+/// `source_common`: the source's object directory and each directory the
+/// source's own alternates name, one to a line. A path is written as
+/// itself, never as a lossy rendering, which names another directory: on
+/// Unix its bytes; on Windows its text as it is, the verbatim spelling
+/// included, which git reads in this file (platform-checks run
+/// 52697787451). Git for Windows reads the file as UTF-8, so a line that
+/// is not, or a path that is not Unicode text, is refused.
+#[cfg_attr(
+	unix,
+	allow(
+		clippy::unnecessary_wraps,
+		reason = "the Result carries the Windows refusal of a path that is not Unicode text; one \
+		          signature serves every platform"
+	)
+)]
+#[cfg_attr(
+	windows,
+	allow(
+		clippy::unnecessary_debug_formatting,
+		reason = "Debug writes an unpaired surrogate as an escape; Display would write U+FFFD, \
+		          which names another path"
+	)
+)]
+fn detached_alternates(source_common: &Path) -> Result<Vec<u8>> {
+	let objects = source_common.join("objects");
+	let mut alternates = vec![objects.clone()];
+	if let Ok(chained) = fs::read(objects.join("info/alternates")) {
+		for line in chained
+			.split(|byte| *byte == b'\n')
+			.map(<[u8]>::trim_ascii)
+			.filter(|line| !line.is_empty())
+		{
+			#[cfg(unix)]
+			let path =
+				PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(line));
+			#[cfg(not(unix))]
+			let path = PathBuf::from(std::str::from_utf8(line).map_err(|_| {
+				Error::backend(
+					"git detach",
+					format!(
+						"the source's alternates line {:?} is not UTF-8 text, so git cannot read it",
+						String::from_utf8_lossy(line)
+					),
+				)
+			})?);
+			alternates.push(if path.is_absolute() {
+				path
+			} else {
+				objects.join(path)
+			});
+		}
+	}
+	let mut text = Vec::new();
+	for path in &alternates {
+		#[cfg(unix)]
+		text.extend(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::as_bytes(path.as_os_str()));
+		#[cfg(not(unix))]
+		text.extend(
+			path
+				.to_str()
+				.ok_or_else(|| {
+					Error::backend(
+						"git detach",
+						format!(
+							"{path:?} is not Unicode text: it holds a UTF-16 surrogate without its pair, \
+							 and git reads an alternates file as UTF-8, so this path cannot be given to \
+							 git"
+						),
+					)
+				})?
+				.as_bytes(),
+		);
+		text.push(b'\n');
+	}
+	Ok(text)
 }
 
 /// Author signature for an explicit [`CommitAuthor`]; a missing date means now.
@@ -2131,12 +2195,39 @@ fn behind_link(root: &Path, relative: &Path) -> std::io::Result<bool> {
 	Ok(false)
 }
 
-fn git_metadata_path(path: &Path) -> Cow<'_, str> {
-	let display = path.to_string_lossy();
-	if cfg!(windows) {
-		Cow::Owned(display.replace('\\', "/"))
-	} else {
-		display
+/// `path` as git reads it in a registration it opens later: the path's own
+/// bytes on Unix; on Windows its UTF-8 text with forward slashes, and a
+/// verbatim spelling written in the plain one that names the same
+/// directory, or refused by name where there is none
+/// ([`super::git_path_bytes`]).
+fn git_metadata_path(path: &Path) -> Result<Vec<u8>> {
+	super::git_path_bytes("git worktree add", path)
+}
+
+/// What is at the worktree destination `path` before an add makes
+/// anything: `None` where nothing is, or the mode of the empty directory
+/// that is there (one a symbolic link names included, as `git worktree
+/// add` takes it). Everything that refuses the destination is read here,
+/// before anything is made, so a refusal leaves what is there as it was:
+/// a spelling git cannot be given for the tree or its `.git`, and, as git
+/// refuses them, a file, a directory that holds anything, and a symbolic
+/// link to anything but an empty directory, a dangling one included.
+fn worktree_destination(path: &Path) -> Result<Option<fs::Permissions>> {
+	git_metadata_path(path)?;
+	git_metadata_path(&path.join(".git"))?;
+	match fs::symlink_metadata(path) {
+		Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(err.into()),
+		Ok(_) => {},
+	}
+	match fs::metadata(path) {
+		Ok(meta) if meta.is_dir() && fs::read_dir(path)?.next().is_none() => {
+			Ok(Some(meta.permissions()))
+		},
+		_ => Err(Error::backend(
+			"git worktree add",
+			format!("{} already exists and is not an empty directory", path.display()),
+		)),
 	}
 }
 
@@ -2158,8 +2249,10 @@ const LOCK_WHILE_ADDING: &str = "initializing\n";
 /// [`GitRepo::worktree_add`] finishes. It is locked from the start, as git
 /// locks it (with the caller's reason, or git's `initializing`), and holds
 /// [`ADD_IN_PROGRESS`] locked by this process where the filesystem can lock
-/// it. Dropped before [`Self::finish`], it removes the tree and the
-/// registration.
+/// it. Dropped before [`Self::finish`], it removes what the add made: the
+/// registration, and the tree where the add made it. An empty directory
+/// that was there is emptied and keeps its mode, and is never removed or
+/// made again.
 struct PendingWorktree {
 	path:     PathBuf,
 	admin:    PathBuf,
@@ -2167,13 +2260,17 @@ struct PendingWorktree {
 	locked:   String,
 	/// What the registration's `HEAD` holds, without its final newline.
 	head:     String,
+	/// What the tree's `.git` holds: `gitdir: ` and the registration's path.
+	gitfile:  Vec<u8>,
 	/// The locked marker; `None` where the filesystem cannot lock, so no later
 	/// add can take this registration for an abandoned one.
 	marker:   Option<fs::File>,
-	/// The mode of the empty directory that was at `path` before the add,
-	/// which is left there, empty, with that mode; `None` when the add made
-	/// the directory.
+	/// The mode of the empty directory that was at `path` before the add
+	/// (or that a symbolic link at `path` names), which is left there,
+	/// empty, with that mode; `None` when nothing was there.
 	existed:  Option<fs::Permissions>,
+	/// Whether this add made the tree directory: only then does it go.
+	made:     bool,
 	finished: bool,
 }
 
@@ -2184,12 +2281,21 @@ impl PendingWorktree {
 	/// `write_file` completes non-empty content that lacks a final newline
 	/// with one, and writes an empty reason as an empty file.
 	fn begin(path: &Path, common: &Path, head: &str, lock: Option<&str>) -> Result<Self> {
+		// Everything that can refuse the path is read before anything is
+		// made, so a refusal leaves what is there as it was, and the guard
+		// below only ever removes what this add made.
+		let existed = worktree_destination(path)?;
+		let mut gitdir = git_metadata_path(&path.join(".git"))?;
+		gitdir.push(b'\n');
 		let root = common.join("worktrees");
 		fs::create_dir_all(&root)?;
-		let admin = loop {
+		let (admin, gitfile) = loop {
 			let admin = root.join(worktree_admin_name(common, path));
+			let mut gitfile = b"gitdir: ".to_vec();
+			gitfile.extend(git_metadata_path(&admin)?);
+			gitfile.push(b'\n');
 			match fs::create_dir(&admin) {
-				Ok(()) => break admin,
+				Ok(()) => break (admin, gitfile),
 				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
 				Err(err) => return Err(err.into()),
 			}
@@ -2204,23 +2310,28 @@ impl PendingWorktree {
 			admin,
 			locked,
 			head: head.to_owned(),
+			gitfile,
 			marker: None,
-			existed: fs::symlink_metadata(path)
-				.ok()
-				.filter(fs::Metadata::is_dir)
-				.map(|meta| meta.permissions()),
+			existed,
+			made: false,
 			finished: false,
 		};
 		// The lock comes first, as in git's own add, so `git worktree prune`
 		// never takes the registration while it is being written.
 		fs::write(pending.admin.join("locked"), &pending.locked)?;
 		pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
-		fs::write(
-			pending.admin.join("gitdir"),
-			format!("{}\n", git_metadata_path(&path.join(".git"))),
-		)?;
+		fs::write(pending.admin.join("gitdir"), gitdir)?;
 		fs::write(pending.admin.join("commondir"), "../..\n")?;
 		fs::write(pending.admin.join("HEAD"), format!("{head}\n"))?;
+		if pending.existed.is_none() {
+			if let Some(parent) = path.parent() {
+				fs::create_dir_all(parent)?;
+			}
+			// Made here, by this add, or not at all: a directory or a link
+			// someone put at the path since it was read is left to them.
+			fs::create_dir(path)?;
+			pending.made = true;
+		}
 		pending.make_tree()?;
 		Ok(pending)
 	}
@@ -2234,12 +2345,14 @@ impl PendingWorktree {
 		format!("{tree}\nhead {}\n{}", self.head, self.locked)
 	}
 
-	/// Makes the tree directory (an empty one already there is kept), marks
-	/// it and records the mark in the marker before anything is written into
-	/// it, so a later add can tell it from a directory someone made in its
-	/// place.
+	/// Makes the tree directory again where this add made it and a failed
+	/// attempt removed it, marks it and records the mark in the marker
+	/// before anything is written into it, so a later add can tell it from a
+	/// directory someone made in its place.
 	fn make_tree(&self) -> Result<()> {
-		fs::create_dir_all(&self.path)?;
+		if self.made {
+			fs::create_dir_all(&self.path)?;
+		}
 		let Some(marker) = &self.marker else {
 			return Ok(());
 		};
@@ -2253,8 +2366,10 @@ impl PendingWorktree {
 
 	/// Writes the tree's `.git`, which names the registration.
 	fn link(&self) -> Result<()> {
-		fs::create_dir_all(&self.path)?;
-		fs::write(self.path.join(".git"), format!("gitdir: {}\n", git_metadata_path(&self.admin)))?;
+		if self.made {
+			fs::create_dir_all(&self.path)?;
+		}
+		fs::write(self.path.join(".git"), &self.gitfile)?;
 		Ok(())
 	}
 
@@ -2262,27 +2377,31 @@ impl PendingWorktree {
 	/// registration for the next attempt. A clone copies the source root's
 	/// mode onto the tree, which can leave it unwritable. A directory that
 	/// was there before the add (it can be a mount point) stays, emptied,
-	/// and gets the mode it had back where the attempt changed it; one the
-	/// attempt removed is made again with that mode (a new inode). One the
-	/// add made goes, and is made again as the add first made it.
+	/// and gets the mode it had back where the attempt changed it; one that
+	/// is gone is not made again, since a directory made again is not the
+	/// caller's, and the add stops. One the add made goes, and is made again
+	/// as the add first made it.
 	fn reset_tree(&self) -> Result<()> {
-		let is_dir = fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir());
 		match &self.existed {
-			Some(mode) if is_dir => {
+			Some(mode) if fs::metadata(&self.path).is_ok_and(|meta| meta.is_dir()) => {
 				restore_mode(&self.path, mode)?;
 				remove_contents(&self.path)?;
 			},
-			Some(mode) => {
-				remove_existing(&self.path)?;
-				fs::create_dir_all(&self.path)?;
-				restore_mode(&self.path, mode)?;
+			Some(_) => {
+				return Err(Error::backend(
+					"git worktree add",
+					format!(
+						"the directory {} that was there before the add is gone, and is not made again",
+						self.path.display()
+					),
+				));
 			},
 			None => {
 				#[cfg(unix)]
-				if is_dir {
+				if fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir()) {
 					make_owner_writable(&self.path)?;
 				}
-				remove_existing(&self.path)?;
+				remove_made_tree(&self.path)?;
 			},
 		}
 		self.make_tree()
@@ -2325,18 +2444,25 @@ impl PendingWorktree {
 }
 
 impl Drop for PendingWorktree {
-	/// An add that returns before it finished removes what it made: the tree
-	/// (an empty directory again where one was) and the registration. The
+	/// An add that returns before it finished removes what it made: the
+	/// registration, and the tree where the add made it. An empty directory
+	/// that was there is emptied in place and gets its mode back: it is
+	/// never removed or made again, so whatever the caller kept on it (an
+	/// extended attribute, an alternate data stream, its owner) stays. The
 	/// marker is released last, so no reclaim can take the registration
 	/// while it is still there.
 	fn drop(&mut self) {
 		if self.finished {
 			return;
 		}
-		let _ = remove_existing(&self.path);
-		if let Some(mode) = &self.existed {
-			let _ = fs::create_dir_all(&self.path);
+		if self.made {
+			let _ = remove_made_tree(&self.path);
+		} else if let Some(mode) = &self.existed
+			&& fs::metadata(&self.path).is_ok_and(|meta| meta.is_dir())
+		{
 			let _ = restore_mode(&self.path, mode);
+			let _ = remove_contents(&self.path);
+			clear_tree_mark(&self.path);
 		}
 		let _ = fs::remove_dir_all(&self.admin);
 		#[cfg(test)]
@@ -2545,13 +2671,12 @@ fn release(marker: fs::File) {
 /// file's directory, a relative `gitdir` resolved against the entry, as git
 /// resolves it.
 fn registered_tree(admin: &Path) -> Option<PathBuf> {
-	let back = fs::read_to_string(admin.join("gitdir")).ok()?;
-	let back = Path::new(back.trim());
+	let back = super::git_file_path(&fs::read(admin.join("gitdir")).ok()?)?;
 	if back.as_os_str().is_empty() {
 		return None;
 	}
 	let git_entry = if back.is_absolute() {
-		back.to_path_buf()
+		back
 	} else {
 		normalize_path(&admin.join(back))
 	};
@@ -2962,9 +3087,10 @@ fn sweep_moved_registrations(common: &Path) {
 
 /// Gives `dir` the permissions `mode` when it has others. Only the owner (or
 /// root) may change a mode, even to the same value, so a directory someone
-/// else owns that still has its mode is left alone.
+/// else owns that still has its mode is left alone. A symbolic link at
+/// `dir` is read through, as the add that took it wrote through it.
 fn restore_mode(dir: &Path, mode: &fs::Permissions) -> io::Result<()> {
-	if fs::symlink_metadata(dir)?.permissions() != *mode {
+	if fs::metadata(dir)?.permissions() != *mode {
 		fs::set_permissions(dir, mode.clone())?;
 	}
 	Ok(())
@@ -3147,6 +3273,15 @@ fn remove_contents(dir: &Path) -> Result<()> {
 	Ok(())
 }
 
+/// Removes the tree directory an add made at `path`, and nothing else: a
+/// link or a file someone put there in its place stays. Missing is fine.
+fn remove_made_tree(path: &Path) -> Result<()> {
+	if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+		fs::remove_dir_all(path)?;
+	}
+	Ok(())
+}
+
 /// Remove a file, symlink, or directory tree at `path`; missing is fine.
 fn remove_existing(path: &Path) -> Result<()> {
 	match fs::symlink_metadata(path) {
@@ -3287,19 +3422,25 @@ fn copy_named_files(dir: &Path, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> 
 }
 
 fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
-	let text = fs::read_to_string(git_entry)?;
-	let Some(raw) = text.trim().strip_prefix("gitdir:") else {
+	let text = fs::read(git_entry)?;
+	let Some(raw) = text
+		.trim_ascii()
+		.strip_prefix(b"gitdir:")
+		.and_then(super::git_file_path)
+	else {
 		return Ok(None);
 	};
 	let admin = normalize_path(
 		&git_entry
 			.parent()
 			.unwrap_or_else(|| Path::new("."))
-			.join(raw.trim()),
+			.join(raw),
 	);
-	let back = fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
-	let real_back =
-		fs::canonicalize(back.trim()).unwrap_or_else(|_| normalize_path(Path::new(back.trim())));
+	let back = fs::read(admin.join("gitdir"))
+		.ok()
+		.and_then(|bytes| super::git_file_path(&bytes))
+		.unwrap_or_default();
+	let real_back = fs::canonicalize(&back).unwrap_or_else(|_| normalize_path(&back));
 	let real_entry = fs::canonicalize(git_entry).unwrap_or_else(|_| normalize_path(git_entry));
 	Ok((real_back == real_entry).then_some(admin))
 }
@@ -3335,6 +3476,12 @@ mod tests {
 			.to_owned()
 	}
 
+	/// What [`git_metadata_path`] writes for `path`, as text.
+	fn git_metadata_text(path: &Path) -> Result<String> {
+		git_metadata_path(path)
+			.map(|bytes| String::from_utf8(bytes).expect("a registration path that is not UTF-8"))
+	}
+
 	fn fixture() -> (TempDir, GitRepo) {
 		let temp = tempfile::tempdir().unwrap();
 		git(temp.path(), &["init", "-q", "-b", "main"]);
@@ -3347,6 +3494,11 @@ mod tests {
 		// `core.autocrlf=true` would check them out as CRLF. Tests covering
 		// line-ending conversion opt back in explicitly.
 		git(temp.path(), &["config", "core.autocrlf", "false"]);
+		// `git commit` starts a detached auto maintenance whose worktree-prune
+		// task removes a `worktrees/<id>` directory that has neither `locked` nor
+		// `gitdir`, as a worktree add (git's or ours) has for a moment between
+		// its `mkdir` and its lock.
+		git(temp.path(), &["config", "maintenance.auto", "false"]);
 		fs::write(temp.path().join("a"), "one\n").unwrap();
 		fs::write(temp.path().join("b"), "two\n").unwrap();
 		git(temp.path(), &["add", "."]);
@@ -4489,12 +4641,12 @@ mod tests {
 		}
 	}
 
-	/// A directory that was there before the add and that a failed clone
-	/// attempt removed (pi-iso removes a removable destination) is made again
-	/// with the mode it had.
+	/// A directory that was there before the add and is gone is not made
+	/// again: a directory made again is not the caller's, whatever mode it
+	/// gets, so the add stops, naming it.
 	#[cfg(unix)]
 	#[test]
-	fn reset_tree_makes_a_removed_directory_that_was_there_again_with_its_mode() {
+	fn reset_tree_never_makes_a_directory_that_was_there_again() {
 		use std::os::unix::fs::PermissionsExt;
 		let (_temp, repo) = fixture();
 		let trees = tempfile::tempdir().unwrap();
@@ -4504,10 +4656,12 @@ mod tests {
 		fs::set_permissions(&kept, fs::Permissions::from_mode(0o750)).unwrap();
 		let pending = PendingWorktree::begin(&kept, &repo.info().common_dir, &head, None).unwrap();
 		fs::remove_dir_all(&kept).unwrap();
-		pending.reset_tree().unwrap();
-		let mode = fs::metadata(&kept).unwrap().permissions().mode() & 0o777;
-		assert_eq!(mode, 0o750, "made again with mode {mode:o}");
-		assert!(is_empty_dir_any(&kept));
+		let stopped = pending.reset_tree().unwrap_err().to_string();
+		assert!(
+			stopped.contains("is gone, and is not made again") && stopped.contains("kept"),
+			"{stopped}"
+		);
+		assert!(fs::symlink_metadata(&kept).is_err(), "the directory that was there was made again");
 	}
 
 	/// A finished add leaves no token on its tree.
@@ -5519,17 +5673,114 @@ mod tests {
 		let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
 		assert_eq!(
 			fs::read_to_string(linked.join(".git")).unwrap(),
-			format!("gitdir: {}\n", git_metadata_path(&admin))
+			format!("gitdir: {}\n", git_metadata_text(&admin).unwrap())
 		);
 		assert_eq!(
 			fs::read_to_string(admin.join("gitdir")).unwrap(),
-			format!("{}\n", git_metadata_path(&linked.join(".git")))
+			format!("{}\n", git_metadata_text(&linked.join(".git")).unwrap())
 		);
 
 		let listed = git(temp.path(), &["worktree", "list", "--porcelain"]);
-		let expected = format!("worktree {}", git_metadata_path(&linked));
+		let expected = format!("worktree {}", git_metadata_text(&linked).unwrap());
 		assert!(listed.lines().any(|line| line == expected), "{listed}");
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
+	}
+
+	/// A worktree destination spelled verbatim is an ordinary directory with
+	/// a plain spelling: the add must write that spelling into the
+	/// registration git reads, and git must then list and open the tree. End
+	/// to end, with the real binary reading what the add wrote.
+	#[cfg(windows)]
+	#[test]
+	fn worktree_add_takes_an_ordinary_verbatim_destination() {
+		let (_temp, repo) = fixture();
+		let dir = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(dir.path()).unwrap().join("linked");
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"the destination is spelled verbatim: {}",
+			verbatim.display()
+		);
+
+		let _added = repo
+			.worktree_add(&verbatim, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+				lock:         None,
+			})
+			.unwrap();
+		assert!(verbatim.join(".git").is_file(), "the add left no gitfile");
+
+		// What git itself reads back: the registration names the tree in a
+		// spelling git opens, and git runs in it.
+		let plain = crate::git::real_path(&verbatim).unwrap();
+		assert!(
+			!plain.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"an ordinary destination keeps the verbatim prefix: {}",
+			plain.display()
+		);
+		let listed = git(repo.root(), &["worktree", "list", "--porcelain"]);
+		let expected = format!("worktree {}", git_metadata_text(&plain).unwrap());
+		// Windows names files without case, so only the spelling of the
+		// characters is read here.
+		assert!(
+			listed
+				.lines()
+				.any(|line| line.eq_ignore_ascii_case(&expected)),
+			"{expected} missing from {listed}"
+		);
+		let opened = git(&plain, &["rev-parse", "--show-toplevel"]);
+		assert!(
+			opened.eq_ignore_ascii_case(&git_metadata_text(&plain).unwrap()),
+			"git opened another tree from the registration: {opened}"
+		);
+
+		// The control: a destination Win32 reads as another directory is
+		// refused by name, and nothing is registered for it.
+		let dotted = fs::canonicalize(dir.path()).unwrap().join("linked.");
+		let refused = repo
+			.worktree_add(&dotted, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+				lock:         None,
+			})
+			.unwrap_err()
+			.to_string();
+		assert!(refused.contains("cannot be given to git"), "{refused}");
+	}
+
+	/// A path discovery could not give a plain spelling keeps its verbatim
+	/// prefix. Git cannot open it, and the plain spelling it would be written
+	/// as names another directory, so the registration writer refuses it by
+	/// name rather than registering a worktree git later reads as its
+	/// sibling.
+	#[cfg(windows)]
+	#[test]
+	fn a_registration_path_git_cannot_open_is_refused_by_name() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let dotted = root.join("checkout.");
+		let ordinary = root.join("checkout");
+		fs::create_dir(&dotted).unwrap();
+		fs::create_dir(&ordinary).unwrap();
+		// The control: the same name without the dot has a plain spelling,
+		// and is written as one.
+		let written = git_metadata_text(&crate::git::real_path(&ordinary).unwrap()).unwrap();
+		assert!(!written.contains('?'), "{written}");
+
+		let kept = crate::git::real_path(&dotted).unwrap();
+		assert!(
+			kept.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"the literal name keeps its verbatim spelling: {}",
+			kept.display()
+		);
+		let message = git_metadata_text(&kept).unwrap_err().to_string();
+		assert!(
+			message.contains("checkout.") && message.contains("cannot be given to git"),
+			"the refusal must name the path and the reason: {message}"
+		);
 	}
 
 	/// `worktree_prune` drops only an entry whose checkout is known to be
@@ -5834,7 +6085,7 @@ mod tests {
 			.unwrap();
 		assert!(
 			git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_text(&linked).unwrap())
 		);
 		assert!(repo.worktree_remove(&linked, true).unwrap());
 
@@ -5857,10 +6108,74 @@ mod tests {
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), source_head);
 		assert!(
 			!git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_text(&linked).unwrap())
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);
+	}
+
+	/// A detached tree reads the source's objects through its alternates
+	/// file, which names the source's object directory as itself: on Linux
+	/// by the directory's own bytes, where a lossy rendering names a sibling
+	/// that is not there. The add before it reads the tree's `.git`, which
+	/// names a registration under that directory, as bytes too. The control:
+	/// a source whose name is Unicode text.
+	#[test]
+	fn a_detached_tree_reads_its_source_objects_through_alternates_git_opens() {
+		let temp = tempfile::tempdir().unwrap();
+		let unicode = std::ffi::OsString::from("source-\u{e9}");
+		#[cfg(target_os = "linux")]
+		let names = [
+			unicode,
+			<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"source-\xff".to_vec()),
+		];
+		#[cfg(not(target_os = "linux"))]
+		let names = [unicode];
+		for (index, name) in names.iter().enumerate() {
+			let source = temp.path().join(name);
+			fs::create_dir(&source).unwrap();
+			git(&source, &["init", "-q", "-b", "main"]);
+			git(&source, &["config", "user.name", "Test"]);
+			git(&source, &["config", "user.email", "test@example.com"]);
+			git(&source, &["config", "core.hooksPath", ".git/hooks"]);
+			git(&source, &["config", "commit.gpgsign", "false"]);
+			git(&source, &["config", "maintenance.auto", "false"]);
+			fs::write(source.join("a"), "one\n").unwrap();
+			git(&source, &["add", "a"]);
+			git(&source, &["commit", "-qm", "base"]);
+			let repo = GitRepo::require(&source).unwrap();
+			let linked = temp.path().join(format!("linked-{index}"));
+			repo
+				.worktree_add(&linked, "main", WorktreeAddOptions {
+					detach:       true,
+					clone:        WorktreeClone::Off,
+					keep_changes: false,
+					lock:         None,
+				})
+				.unwrap_or_else(|err| panic!("{name:?}: the add failed: {err}"));
+			let common = fs::canonicalize(&repo.info().common_dir).unwrap();
+			assert_eq!(
+				detach_git_dir(&linked, &common).unwrap(),
+				DetachGitDirResult::Detached,
+				"{name:?}"
+			);
+			#[cfg(unix)]
+			{
+				use std::os::unix::ffi::OsStrExt;
+				let mut expected = common.join("objects").as_os_str().as_bytes().to_vec();
+				expected.push(b'\n');
+				assert_eq!(
+					fs::read(linked.join(".git/objects/info/alternates")).unwrap(),
+					expected,
+					"{name:?}: the alternates name another directory than the source's objects"
+				);
+			}
+			assert_eq!(
+				git(&linked, &["cat-file", "-t", "HEAD:a"]),
+				"blob",
+				"{name:?}: git did not read the source's objects through the alternates"
+			);
+		}
 	}
 
 	/// A `working-tree-encoding` gix cannot apply fails the restore and leaves

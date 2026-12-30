@@ -15,7 +15,12 @@
 //! on both the async and sync runners (git releases its lock files from its
 //! SIGTERM handler only).
 
-use std::{ffi::OsStr, path::Path, process::Stdio, time::Duration};
+use std::{
+	ffi::{OsStr, OsString},
+	path::Path,
+	process::Stdio,
+	time::Duration,
+};
 
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -53,12 +58,12 @@ pub(crate) struct CliOutput {
 
 impl CliOutput {
 	/// Convert a non-zero exit into [`Error::Cli`].
-	pub fn into_checked(self, args: &[String]) -> Result<Self> {
+	pub fn into_checked<A: AsRef<OsStr>>(self, args: &[A]) -> Result<Self> {
 		if self.exit_code == 0 {
 			return Ok(self);
 		}
 		Err(Error::Cli {
-			command:   format!("git {}", args.join(" ")),
+			command:   command_line(args),
 			exit_code: self.exit_code,
 			stdout:    self.stdout,
 			stderr:    self.stderr,
@@ -88,9 +93,16 @@ pub(crate) struct RunOptions {
 /// cheaper with both. Writes pin both off so a transient subprocess never
 /// mutates fsmonitor/untracked-cache state in the index.
 fn hardened_args(args: &[String], read_only: bool) -> Vec<String> {
-	let mut out = Vec::with_capacity(args.len() + 4);
+	let mut out = hardened_prefix(args, read_only);
+	out.extend(args.iter().cloned());
+	out
+}
+
+/// What [`hardened_args`] puts before `args`.
+fn hardened_prefix<A: AsRef<OsStr>>(args: &[A], read_only: bool) -> Vec<String> {
+	let mut out = Vec::with_capacity(4);
 	if read_only {
-		if !args.iter().any(|arg| arg == "--no-optional-locks") {
+		if !args.iter().any(|arg| arg.as_ref() == "--no-optional-locks") {
 			out.push("--no-optional-locks".to_owned());
 		}
 	} else {
@@ -99,8 +111,19 @@ fn hardened_args(args: &[String], read_only: bool) -> Vec<String> {
 			out.push(pin.to_owned());
 		}
 	}
-	out.extend(args.iter().cloned());
 	out
+}
+
+/// `git` and `args` as one line for a message. Only a message reads it:
+/// git is given the arguments themselves, so a byte that is not UTF-8
+/// reads as U+FFFD here and nowhere else.
+fn command_line<A: AsRef<OsStr>>(args: &[A]) -> String {
+	let mut line = String::from("git");
+	for arg in args {
+		line.push(' ');
+		line.push_str(&arg.as_ref().to_string_lossy());
+	}
+	line
 }
 
 /// Environment sink for the two command builders. `std::process::Command` and
@@ -205,9 +228,18 @@ pub(crate) fn detach_from_terminal(cmd: &mut std::process::Command) {
 pub(crate) const fn detach_from_terminal(_cmd: &mut std::process::Command) {}
 
 /// Run `git` asynchronously with bounded capture and a deadline.
-/// Non-zero exits are returned in [`CliOutput`], not raised.
-pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Result<CliOutput> {
-	let argv = hardened_args(args, options.read_only);
+/// Non-zero exits are returned in [`CliOutput`], not raised. The arguments
+/// reach git as they are, a path that is not UTF-8 included.
+pub(crate) async fn run<A: AsRef<OsStr> + Sync>(
+	cwd: &Path,
+	args: &[A],
+	options: &RunOptions,
+) -> Result<CliOutput> {
+	let argv: Vec<OsString> = hardened_prefix(args, options.read_only)
+		.into_iter()
+		.map(OsString::from)
+		.chain(args.iter().map(|arg| arg.as_ref().to_owned()))
+		.collect();
 	let mut cmd = tokio::process::Command::new("git");
 	cmd.args(&argv)
 		.current_dir(cwd)
@@ -247,7 +279,7 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 				terminate(&mut child).await;
 				stdout_task.abort();
 				stderr_task.abort();
-				return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
+				return Err(Error::CliTimeout { command: command_line(&argv) });
 			},
 		},
 		() = cancel.cancelled() => {
@@ -268,9 +300,9 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 }
 
 /// Run `git` asynchronously and map a non-zero exit to [`Error::Cli`].
-pub(crate) async fn run_checked(
+pub(crate) async fn run_checked<A: AsRef<OsStr> + Sync>(
 	cwd: &Path,
-	args: &[String],
+	args: &[A],
 	options: &RunOptions,
 ) -> Result<CliOutput> {
 	run(cwd, args, options).await?.into_checked(args)
@@ -664,7 +696,14 @@ impl GitRepo {
 	}
 }
 
-/// Clone `url` into `target_dir`, removing the partial clone on any failure.
+/// Clone `url` into `target_dir`.
+///
+/// A failure removes only what this call made: the target directory where
+/// it was not there before the call, and where the clone went into an empty
+/// directory that was there, what the clone wrote into it. A target that
+/// was there before the call is never removed, and one git refuses (a
+/// directory that holds anything, a file, a symbolic link) is left as it
+/// was.
 ///
 /// Shallow (`--depth 1 --single-branch`) unless a specific SHA is pinned:
 /// a shallow clone only fetches the tip, so checking out a non-tip commit
@@ -676,26 +715,37 @@ pub async fn clone(
 	cancel: Option<CancellationToken>,
 ) -> Result<()> {
 	let absolute = std::path::absolute(target_dir)?;
+	// The target as git reads it, read before anything is made, so a
+	// refusal leaves the filesystem as it was.
+	let target = super::git_path("git clone", &absolute)?;
 	let parent = absolute
 		.parent()
 		.map_or_else(|| absolute.clone(), Path::to_owned);
 	tokio::fs::create_dir_all(&parent).await?;
+	// The target is made here, so the call knows which directory is its
+	// own: git clones into an empty directory that is there as into one it
+	// makes itself, and a target that was there stays whatever git does.
+	let made = match tokio::fs::create_dir(&absolute).await {
+		Ok(()) => true,
+		Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+		Err(err) => return Err(err.into()),
+	};
 
 	let shallow = options.sha.is_none();
-	let mut args = vec!["clone".to_owned()];
+	let mut args: Vec<OsString> = vec!["clone".into()];
 	if shallow {
-		args.push("--depth".to_owned());
-		args.push("1".to_owned());
+		args.push("--depth".into());
+		args.push("1".into());
 	}
 	if let Some(ref_name) = &options.ref_name {
-		args.push("--branch".to_owned());
-		args.push(ref_name.clone());
-		args.push("--single-branch".to_owned());
+		args.push("--branch".into());
+		args.push(ref_name.into());
+		args.push("--single-branch".into());
 	} else if shallow {
-		args.push("--single-branch".to_owned());
+		args.push("--single-branch".into());
 	}
-	args.push(url.to_owned());
-	args.push(absolute.to_string_lossy().into_owned());
+	args.push(url.into());
+	args.push(target);
 
 	let run_options = RunOptions {
 		timeout: Some(options.timeout.unwrap_or(NETWORK_TIMEOUT)),
@@ -704,7 +754,11 @@ pub async fn clone(
 	};
 	let outcome = run_checked(&parent, &args, &run_options).await;
 	if let Err(err) = outcome {
-		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		// What git wrote into an empty directory that was there, git
+		// removes itself; one that held anything, git refused.
+		if made {
+			let _ = tokio::fs::remove_dir_all(&absolute).await;
+		}
 		return Err(err);
 	}
 
@@ -715,11 +769,30 @@ pub async fn clone(
 		})
 		.await;
 		if checkout.is_err() {
-			let _ = tokio::fs::remove_dir_all(&absolute).await;
+			// git cloned into the target only because it was empty, so all
+			// it holds now is the clone's.
+			let _ = if made {
+				tokio::fs::remove_dir_all(&absolute).await
+			} else {
+				remove_contents(&absolute).await
+			};
 			return Err(Error::backend(
 				"git clone",
 				format!("failed to checkout SHA {sha} in cloned repository {url}"),
 			));
+		}
+	}
+	Ok(())
+}
+
+/// Removes everything in the directory `dir`, keeping the directory.
+async fn remove_contents(dir: &Path) -> std::io::Result<()> {
+	let mut entries = tokio::fs::read_dir(dir).await?;
+	while let Some(entry) = entries.next_entry().await? {
+		if entry.file_type().await?.is_dir() {
+			tokio::fs::remove_dir_all(entry.path()).await?;
+		} else {
+			tokio::fs::remove_file(entry.path()).await?;
 		}
 	}
 	Ok(())
@@ -732,6 +805,229 @@ mod tests {
 	/// Set on the re-executed child; carries the fixture repository it should
 	/// probe. Its presence is what tells the test body which side it is on.
 	const ENV_PROBE_REPO: &str = "PI_VCS_TEST_ENV_PROBE_REPO";
+
+	/// A clone target spelled verbatim is an ordinary directory that has a
+	/// plain spelling, and the clone must write that spelling to git rather
+	/// than refuse the path: end to end, a real `git clone` into a
+	/// `\\?\C:\…` target that is not there yet.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn clone_takes_an_ordinary_verbatim_target() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let verbatim = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"canonicalize answers the verbatim spelling: {}",
+			verbatim.display()
+		);
+		let source = crate::git::real_path(temp.path())
+			.expect("plain temporary root")
+			.join("source");
+		std::fs::create_dir(&source).expect("source directory");
+		for args in [
+			vec!["init".to_owned(), "-q".to_owned(), "-b".to_owned(), "main".to_owned()],
+			vec!["config".to_owned(), "user.name".to_owned(), "Test".to_owned()],
+			vec!["config".to_owned(), "user.email".to_owned(), "test@example.com".to_owned()],
+			vec![
+				"commit".to_owned(),
+				"-q".to_owned(),
+				"--allow-empty".to_owned(),
+				"-m".to_owned(),
+				"base".to_owned(),
+			],
+		] {
+			let out = run_sync(&source, &args, SYNC_TIMEOUT).expect("git in the source");
+			assert_eq!(out.exit_code, 0, "git {args:?}: {out:?}");
+		}
+
+		let target = verbatim.join("clone");
+		clone(&source.to_string_lossy().replace('\\', "/"), &target, &CloneOptions::default(), None)
+			.await
+			.expect("clone into an ordinary verbatim target");
+		assert!(target.join(".git").is_dir(), "the clone left no checkout at {}", target.display());
+		let head = run_sync(&target, &["rev-parse".to_owned(), "HEAD".to_owned()], SYNC_TIMEOUT)
+			.expect("git in the clone");
+		assert_eq!(head.exit_code, 0, "git in the clone: {head:?}");
+
+		// The control: a target Win32 reads as another directory is still
+		// refused by name, before any git runs.
+		let dotted = verbatim.join("checkout.");
+		let refused = clone(
+			&source.to_string_lossy().replace('\\', "/"),
+			&dotted,
+			&CloneOptions::default(),
+			None,
+		)
+		.await
+		.expect_err("a target with no plain spelling must be refused")
+		.to_string();
+		assert!(refused.contains("cannot be given to git"), "{refused}");
+		assert!(
+			!verbatim.join("checkout").exists(),
+			"the refused target was cloned into its Win32 sibling"
+		);
+	}
+
+	/// Runs git in `dir` and requires it to succeed.
+	fn git_in(dir: &Path, args: &[&str]) {
+		let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+		let out = run_sync(dir, &args, SYNC_TIMEOUT).expect("git runs");
+		assert_eq!(out.exit_code, 0, "git {args:?}: {out:?}");
+	}
+
+	/// A repository with one commit at `dir/source`, and the URL a clone
+	/// reads it by.
+	fn a_source_repository(dir: &Path) -> String {
+		let source = dir.join("source");
+		std::fs::create_dir(&source).expect("source directory");
+		git_in(&source, &["init", "-q", "-b", "main"]);
+		git_in(&source, &["config", "user.name", "Test"]);
+		git_in(&source, &["config", "user.email", "test@example.com"]);
+		git_in(&source, &["config", "commit.gpgsign", "false"]);
+		git_in(&source, &["commit", "-q", "--allow-empty", "-m", "base"]);
+		source
+			.to_str()
+			.expect("the temporary directory is Unicode text")
+			.replace('\\', "/")
+	}
+
+	/// git refuses a clone into a directory that holds anything. The
+	/// directory was the caller's before the call, so the refusal leaves it,
+	/// and what it holds, as it was. The control, in the same row: a clone
+	/// into a target that is not there succeeds.
+	#[tokio::test]
+	async fn a_refused_clone_leaves_the_destination_that_was_there() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path());
+		let fresh = temp.path().join("fresh");
+		clone(&url, &fresh, &CloneOptions::default(), None)
+			.await
+			.expect("control: a clone into a target that is not there");
+		assert!(fresh.join(".git").is_dir(), "control: the clone left no checkout");
+
+		let occupied = temp.path().join("occupied");
+		std::fs::create_dir(&occupied).unwrap();
+		std::fs::write(occupied.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		let refused = clone(&url, &occupied, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned into a directory that holds a file")
+			.to_string();
+		assert!(refused.contains("already exists"), "git refused for another reason: {refused}");
+		assert_eq!(
+			std::fs::read(occupied.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the refused clone removed what the caller had in the destination"
+		);
+	}
+
+	/// A clone that fails removes what it made and nothing else. Where the
+	/// target was not there, it goes (the control: the cleanup still runs);
+	/// where an empty directory was there, it stays, empty. Two failures: git
+	/// cannot read the source, and the commit pinned is not in the clone.
+	#[tokio::test]
+	async fn a_failed_clone_removes_only_the_directory_it_made() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path());
+		let missing = temp
+			.path()
+			.join("no-such-source")
+			.to_str()
+			.expect("the temporary directory is Unicode text")
+			.replace('\\', "/");
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		for (case, source, options) in [
+			("unreadable-source", missing.as_str(), CloneOptions::default()),
+			("missing-commit", url.as_str(), pinned),
+		] {
+			let made = temp.path().join(format!("made-{case}"));
+			clone(source, &made, &options, None)
+				.await
+				.expect_err(&format!("{case}: the clone succeeded"));
+			assert!(
+				std::fs::symlink_metadata(&made).is_err(),
+				"{case}: the failed clone left the directory it made"
+			);
+
+			let kept = temp.path().join(format!("kept-{case}"));
+			std::fs::create_dir(&kept).unwrap();
+			clone(source, &kept, &options, None)
+				.await
+				.expect_err(&format!("{case}: the clone succeeded"));
+			assert_eq!(
+				std::fs::read_dir(&kept).map(Iterator::count).ok(),
+				Some(0),
+				"{case}: the failed clone removed the directory that was there, or left something in \
+				 it"
+			);
+		}
+	}
+
+	/// A target whose name is not UTF-8 is cloned under that name: git is
+	/// given the path's own bytes, where a lossy rendering would name the
+	/// sibling ending in U+FFFD. The control: a Unicode name, the same way.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_clone_target_that_is_not_utf8_is_cloned_under_its_own_name() {
+		use std::os::unix::ffi::OsStrExt;
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path());
+		let unicode = temp.path().join("clone-\u{e9}");
+		clone(&url, &unicode, &CloneOptions::default(), None)
+			.await
+			.expect("control: a clone into a Unicode name");
+		assert!(unicode.join(".git").is_dir(), "control: nothing was cloned under the Unicode name");
+
+		let raw = temp.path().join(OsStr::from_bytes(b"clone-\xff"));
+		clone(&url, &raw, &CloneOptions::default(), None)
+			.await
+			.expect("a clone into a name that is not UTF-8");
+		assert!(raw.join(".git").is_dir(), "nothing was cloned under the name asked for");
+		assert!(
+			std::fs::symlink_metadata(temp.path().join("clone-\u{fffd}")).is_err(),
+			"the clone went to the sibling a lossy rendering names"
+		);
+	}
+
+	/// Git for Windows reads a path as UTF-8, and a UTF-16 surrogate without
+	/// its pair has no UTF-8 text, so such a target is refused by name before
+	/// anything is made. The control: a character outside the Basic
+	/// Multilingual Plane is a surrogate pair, and is cloned under its name.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_clone_target_with_an_unpaired_surrogate_is_refused_by_name() {
+		use std::os::windows::ffi::OsStringExt;
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path());
+		let paired = temp.path().join("clone-\u{1f600}");
+		clone(&url, &paired, &CloneOptions::default(), None)
+			.await
+			.expect("control: a clone into a name outside the Basic Multilingual Plane");
+		assert!(paired.join(".git").is_dir(), "control: nothing was cloned under that name");
+
+		let mut units: Vec<u16> = "clone-".encode_utf16().collect();
+		units.push(0xd800);
+		let unpaired = temp
+			.path()
+			.join("missing-parent")
+			.join(std::ffi::OsString::from_wide(&units));
+		let refused = clone(&url, &unpaired, &CloneOptions::default(), None)
+			.await
+			.expect_err("a target that is not Unicode text was given to git")
+			.to_string();
+		assert!(
+			refused.contains(r"\u{d800}") && refused.contains("cannot be given to git"),
+			"the refusal must name the surrogate and the reason: {refused}"
+		);
+		assert!(
+			std::fs::symlink_metadata(temp.path().join("missing-parent")).is_err(),
+			"the refused target's parent was made, or the target cloned into its lossy sibling"
+		);
+	}
 
 	/// Asks git to report the ambient variables it was started with. A `!`-alias
 	/// is the only way to make git print its own environment.

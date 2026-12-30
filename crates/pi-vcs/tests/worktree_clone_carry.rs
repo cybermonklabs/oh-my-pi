@@ -73,6 +73,11 @@ fn fixture() -> (TempDir, PathBuf, GitRepo) {
 		("core.autocrlf", "false"),
 		("core.excludesFile", ".git/no-global-excludes"),
 		("core.hooksPath", ".git/hooks"),
+		// `git commit` starts a detached auto maintenance whose worktree-prune
+		// task removes a `worktrees/<id>` directory that has neither `locked` nor
+		// `gitdir`, as a worktree add (git's or ours) has for a moment between
+		// its `mkdir` and its lock.
+		("maintenance.auto", "false"),
 	] {
 		git(&source, &["config", key, value]);
 	}

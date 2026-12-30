@@ -655,10 +655,12 @@ impl GitRepo {
 		admins.sort_by_key(std::fs::DirEntry::file_name);
 		for admin in admins {
 			let dir = admin.path();
-			let Ok(pointer) = std::fs::read_to_string(dir.join("gitdir")) else {
+			let Some(dotgit) = std::fs::read(dir.join("gitdir"))
+				.ok()
+				.and_then(|pointer| super::git_file_path(&pointer))
+			else {
 				continue;
 			};
-			let dotgit = PathBuf::from(pointer.trim());
 			let Some(root) = dotgit.parent().map(Path::to_owned) else {
 				continue;
 			};
@@ -1677,6 +1679,11 @@ mod tests {
 		git(dir.path(), &["init", "-b", "main"])?;
 		git(dir.path(), &["config", "user.name", "Test User"])?;
 		git(dir.path(), &["config", "user.email", "test@example.com"])?;
+		// `git commit` starts a detached auto maintenance whose worktree-prune
+		// task removes a `worktrees/<id>` directory that has neither `locked` nor
+		// `gitdir`, as a worktree add (git's or ours) has for a moment between
+		// its `mkdir` and its lock.
+		git(dir.path(), &["config", "maintenance.auto", "false"])?;
 		let repo = GitRepo::require(dir.path())?;
 		Ok((dir, repo))
 	}

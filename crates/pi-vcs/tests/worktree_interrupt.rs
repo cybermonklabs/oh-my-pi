@@ -81,6 +81,11 @@ fn fixture(count: usize, tracked: bool) -> (TempDir, PathBuf, GitRepo) {
 		// 10,000 loose objects pass `gc.auto`'s threshold, and a background
 		// `git gc --auto` would pack and delete them under a running add.
 		("gc.auto", "0"),
+		// `git commit` starts a detached auto maintenance whose worktree-prune
+		// task removes a `worktrees/<id>` directory that has neither `locked` nor
+		// `gitdir`, as a worktree add (git's or ours) has for a moment between
+		// its `mkdir` and its lock.
+		("maintenance.auto", "false"),
 	] {
 		git(&source, &["config", key, value]);
 	}

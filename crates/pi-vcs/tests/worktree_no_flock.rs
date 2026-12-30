@@ -90,9 +90,16 @@ fn an_add_succeeds_where_the_filesystem_refuses_flock() {
 		let source = temp.path().join("source");
 		fs::create_dir(&source).unwrap();
 		git(&source, &["init", "-q", "-b", "main"]);
-		for (key, value) in
-			[("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
-		{
+		// `git commit` starts a detached auto maintenance whose worktree-prune
+		// task removes a `worktrees/<id>` directory that has neither `locked` nor
+		// `gitdir`, as a worktree add (git's or ours) has for a moment between
+		// its `mkdir` and its lock.
+		for (key, value) in [
+			("user.name", "T"),
+			("user.email", "t@example.com"),
+			("commit.gpgsign", "false"),
+			("maintenance.auto", "false"),
+		] {
 			git(&source, &["config", key, value]);
 		}
 		fs::write(source.join("a.txt"), "tracked\n").unwrap();

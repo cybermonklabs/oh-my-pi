@@ -704,18 +704,19 @@ impl TreeDir {
 		if !entry_of(opened.as_raw_fd()).is_ok_and(|now| now.is_file() && now.id() == entry.id()) {
 			return false;
 		}
-		let mut text = String::new();
+		let mut text = Vec::new();
 		if fs::File::from(opened)
 			.take(GITFILE_MAX)
-			.read_to_string(&mut text)
+			.read_to_end(&mut text)
 			.is_err()
 		{
 			return false;
 		}
 		text
-			.trim()
-			.strip_prefix("gitdir:")
-			.map(|raw| tree.join(raw.trim()))
+			.trim_ascii()
+			.strip_prefix(b"gitdir:")
+			.and_then(crate::git::git_file_path)
+			.map(|raw| tree.join(raw))
 			.is_some_and(|named| resolve_leaf(&named) == resolve_leaf(admin))
 	}
 
