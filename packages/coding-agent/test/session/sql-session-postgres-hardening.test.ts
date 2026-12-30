@@ -106,7 +106,7 @@ interface FakeServer {
 	plantedType?: { table: string; column: string; type: string };
 	/** Objects on the tables the integrity check reads, as `{ kind, name }` rows. */
 	plantedObjects?: Array<{ kind: string; name: string }>;
-	/** The session paths the session table holds, as its index load reads them. */
+	/** The session paths the session table holds, as its index load and a directory delete's row lock read them. */
 	indexed?: string[];
 	/** What holds the lease index's name, as the store's probe of that name reads it. */
 	holderName?: { oid: string; kind: string; name: string; on_table: string | null };
@@ -212,9 +212,15 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
 			return (server.indexed ?? []).map(path => ({ path, mtime_ms: 1, byte_len: 0 }));
 		}
+		// A row lock that reads a directory's range beside the paths it names: those paths, and every indexed path under
+		// the directory (its value that ends with the separator), as the server's range read finds them. A directory
+		// delete names no path under its directory, so only the range brings it the rows it deletes there.
 		if (sql.startsWith("SELECT path FROM") && sql.includes(" OR (")) {
-			return (values ?? [])
-				.filter(value => typeof value === "string" && value.endsWith(".jsonl"))
+			const strings = (values ?? []).filter((value): value is string => typeof value === "string");
+			const dir = sql.includes(' COLLATE "C" >= ') ? strings.find(value => value.endsWith("/")) : undefined;
+			const under = dir === undefined ? [] : (server.indexed ?? []).filter(path => path.startsWith(dir));
+			return [...new Set([...strings.filter(value => value.endsWith(".jsonl")), ...under])]
+				.sort()
 				.map(path => ({ path }));
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
@@ -388,6 +394,8 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT path FROM/,
 			/^SELECT byte_len FROM/,
 			/ON CONFLICT \(path\) DO NOTHING RETURNING path$/,
+			// The directory delete's delete of the rows its lock found under the directory, with their parts, so that the
+			// checks below see it: sent only when the fake answers that lock with a row under the directory.
 			/^WITH gone AS \(DELETE FROM/,
 			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
 		];

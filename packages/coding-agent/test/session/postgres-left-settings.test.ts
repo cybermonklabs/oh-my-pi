@@ -784,12 +784,12 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 		[
 			"blob_sweep",
 			async () => {
-				const counted = await store().blobTier.sweep(new Set(), Date.now() + 60_000, false);
+				const counted = await store().blobTier.sweep(new Set(), -60_000, false);
 				check(
 					Bun.deepEquals(counted, { candidates: 1, deleted: 0, bytes: BLOB_B.length }),
 					`the sweep without apply counted ${JSON.stringify(counted)}`,
 				);
-				const swept = await store().blobTier.sweep(new Set(), Date.now() + 60_000, true);
+				const swept = await store().blobTier.sweep(new Set(), -60_000, true);
 				check(
 					Bun.deepEquals(swept, { candidates: 1, deleted: 1, bytes: BLOB_B.length }),
 					`the sweep with apply deleted ${JSON.stringify(swept)}`,
