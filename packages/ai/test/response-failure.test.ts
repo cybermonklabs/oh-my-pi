@@ -712,7 +712,8 @@ describe("a refusal a gateway wraps, and a code that is no verdict on the conten
 		expect(refuses(body)).toEqual(["cyber_policy", true]);
 	});
 
-	// Controls: the same envelopes over an ordinary failure keep the gateway's own code and refuse nothing.
+	// Controls: the same envelopes over an ordinary failure refuse nothing. A server error anywhere in the body
+	// is its verdict, so the upstream's `server_error` stands beside the gateway's own `upstream_error`.
 	it.each([
 		["a detail object", { detail: { code: "server_error", message: "upstream unavailable" } }, "server_error"],
 		[
@@ -724,7 +725,7 @@ describe("a refusal a gateway wraps, and a code that is no verdict on the conten
 					upstream: { error: { code: "server_error", message: "upstream unavailable" } },
 				},
 			},
-			"upstream_error",
+			"server_error",
 		],
 		[
 			"an OpenRouter raw body",
@@ -824,4 +825,262 @@ describe("a refusal a gateway wraps, and a code that is no verdict on the conten
 		// Four times the text costs about four times the read, not seventeen.
 		expect(unclosed).toBeLessThan(Math.max(50, quarter * 8));
 	}, 30_000);
+});
+
+// Every code a body carries is read, at any depth: a refusal code anywhere decides, then a server-error code
+// anywhere, then the words. Only the depth is bounded, and a body that nests deeper is unknown, never "no refusal".
+// A quotation ends with its line, an unmatched mark quotes nothing, and only an exact code in a text's own words
+// is a code.
+describe("every code a body carries, and a quotation that ends with its line", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+	const WORDS = "flagged for possible cybersecurity risk";
+
+	/** `inner` under `wrappers` codeless `error` wrappers. */
+	function nested(inner: Record<string, unknown>, wrappers: number): { error: Record<string, unknown> } {
+		let error = inner;
+		for (let level = 0; level < wrappers; level++) error = { error };
+		return { error };
+	}
+
+	// The reader follows 31 wrappers to the error under them; a 32nd leaves that error unread, and the body's
+	// refusal unknown. Every transport reads an unknown body as one it may not send again.
+	it("reads a server error under 31 wrappers, and reports one under 32 unread", () => {
+		const inner = { code: "server_error", message: "Temporary gateway failure." };
+		expect(responseFailure(nested(inner, 31))).toStrictEqual({ code: "server_error" });
+		expect(AIError.bodyRefusalVerdict(nested(inner, 31))).toBe("none");
+		expect(responseFailure(nested(inner, 32))).toStrictEqual({ code: undefined, unread: true });
+		expect(AIError.bodyRefusalVerdict(nested(inner, 32))).toBe("unknown");
+		expect(AIError.bodyNamesCyberPolicyRefusal(JSON.stringify(nested(inner, 32)))).toBe(true);
+	});
+
+	// Control: a refusal code in the part the reader reads decides, whatever lies past the bound.
+	it("names a refusal code read above the depth bound (control)", () => {
+		const body = { code: "cyber_policy", ...nested({ code: "server_error" }, 40) };
+		expect(responseFailure(body)).toStrictEqual({ code: "cyber_policy" });
+		expect(AIError.bodyRefusalVerdict(body)).toBe("refusal");
+	});
+
+	// Codex reads the frame's server-error code wherever the shared reader found it, so the retry verdict and the
+	// stream error's flag agree with the code that error carries.
+	it.each([
+		["on response.error (control)", { code: "server_error", message: REFUSAL }, undefined],
+		[
+			"under response.status_details beside a codeless response.error",
+			{ message: REFUSAL },
+			{ code: "server_error", message: REFUSAL },
+		],
+	])("replays a server error %s", (_case, error, statusError) => {
+		const frame = {
+			type: "response.failed",
+			response: { status: "failed", error, ...(statusError ? { status_details: { error: statusError } } : {}) },
+		};
+		const streamError = createCodexProviderStreamError(frame);
+		expect({
+			code: streamError.code,
+			retryable: isRetryableCodexFailureEvent(frame),
+			errorRetryable: streamError.retryable,
+			refused: isCyberPolicyRefusal(streamError),
+		}).toStrictEqual({ code: "server_error", retryable: true, errorRetryable: true, refused: false });
+	});
+
+	// A Codex frame the reader could not read to its end is not replayed, even where its outer message reads as
+	// transient; the same frame one level shallower is, by the server error the reader finds under it. The bound
+	// counts every level from the frame's root, so `response` takes one: 30 wrappers under `response.error` put
+	// the server error at the 32nd level, 31 put it past the bound.
+	it.each([
+		["under 30 wrappers (control)", 30, true],
+		["under 31 wrappers, unread", 31, false],
+	])("replays a server error %s: %p", (_case, wrappers, retryable) => {
+		const error = {
+			...nested({ code: "server_error" }, wrappers).error,
+			message: "Please retry your request shortly",
+		};
+		const frame = { type: "response.failed", response: { status: "failed", error } };
+		expect(isRetryableCodexFailureEvent(frame)).toBe(retryable);
+	});
+
+	// The same order over an error and its causes: a server error a cause names is the failure's verdict.
+	it.each([
+		["a cause that names a server error", new Error(REFUSAL, { cause: { code: "server_error" } }), false],
+		["a cause that names bad_request (control)", new Error(REFUSAL, { cause: { code: "bad_request" } }), true],
+		[
+			"a server error whose cause names the refusal (control)",
+			Object.assign(new Error("Temporary gateway failure."), {
+				code: "server_error",
+				cause: { code: "cyber_policy" },
+			}),
+			true,
+		],
+	])("reads an error over %s", (_case, error, expected) => {
+		expect(isCyberPolicyRefusal(error)).toBe(expected);
+	});
+
+	it.each([
+		["double quotes bound a diagnostic (control)", `Error while reading the "${WORDS}" rule.`, false],
+		[
+			"an unmatched single quote leaves a later double quotation a quotation",
+			`Failed opening 'input. Error while reading the "${WORDS}" rule.`,
+			false,
+		],
+		[
+			"an unmatched single quote stops at the newline (control)",
+			`Rejected 'sample.\nThis content was ${WORDS}.\nCheck the users' settings.`,
+			true,
+		],
+		[
+			"a double quote stops at the newline",
+			`Rejected "sample.\nThis content was ${WORDS}.\nCheck the settings".`,
+			true,
+		],
+		[
+			"a quoted server-error label leaves the words in force",
+			`This content was ${WORDS}. The diagnostic label is "code=server_error".`,
+			true,
+		],
+		[
+			"an unknown code with a known prefix leaves the words in force",
+			`This content was ${WORDS}. (code=server_error-v2)`,
+			true,
+		],
+		[
+			"an unquoted exact server-error code decides (control)",
+			`This content was ${WORDS}. (code=server_error)`,
+			false,
+		],
+	])("reads the text when %s", (_case, message, expected) => {
+		expect({
+			text: isCyberPolicyRefusal(message),
+			body: AIError.bodyNamesCyberPolicyRefusal({ error: { message } }),
+		}).toStrictEqual({ text: expected, body: expected });
+	});
+});
+
+// The whole body is read for a refusal code, whatever key holds it, and a message's own `code=cyber_policy` is
+// that code on the object path as on the text path. A quotation is one only when its closing mark stands on the
+// same line. A gateway's status in `code` reads the same as a string or a number, and a reply that reports
+// completion is no failure because it carries a `detail`.
+describe("a refusal code anywhere in the body, and the same answer on every path", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+	const QUOTED = `Server error while evaluating 'input[0]': the "flagged for possible cybersecurity risk" classifier timed out.`;
+	const UNQUOTED_PARAMETER = `Server error while evaluating input[0]: the "flagged for possible cybersecurity risk" classifier timed out.`;
+	const CODE_IN_MESSAGE = "Upstream rejected the request (code=cyber_policy).";
+
+	/** Thirteen failures that name no verdict, before the entry a row puts after them. */
+	const MANY_FAILURES = Array.from({ length: 13 }, (_, index) => ({
+		code: "other_error",
+		message: `failure ${index}`,
+	}));
+
+	/** OpenAI's own server-error shape: the class in `type`, `code: null`. */
+	const openaiServerError = (message: string) => ({
+		error: { message, type: "server_error", param: null, code: null },
+	});
+
+	it.each([
+		["an errors array", { errors: [{ code: "cyber_policy", message: "Request rejected." }] }],
+		["an error array", { success: false, error: [{ code: "cyber_policy", message: "Request rejected." }] }],
+		[
+			"a root upstream beside a root gateway code",
+			{
+				code: "upstream_error",
+				message: "upstream failed",
+				upstream: { error: { code: "cyber_policy", message: "Request rejected." } },
+			},
+		],
+		[
+			"an innererror",
+			{ error: { code: "upstream_error", message: "upstream failed", innererror: { code: "cyber_policy" } } },
+		],
+		["a server error's message", { error: { code: "server_error", message: CODE_IN_MESSAGE } }],
+		["the 14th entry of an errors array", { errors: [...MANY_FAILURES, { code: "cyber_policy" }] }],
+	])("names the refusal code in %s", (_case, body) => {
+		expect(responseErrorCode(body)).toBe("cyber_policy");
+		expect(AIError.bodyRefusalVerdict(JSON.stringify(body))).toBe("refusal");
+	});
+
+	// Controls: the same shapes over a server error keep it, and refuse nothing.
+	it.each([
+		["an errors array", { errors: [{ code: "server_error", message: "Upstream unavailable." }] }],
+		["an innererror", { error: { code: "upstream_error", innererror: { code: "server_error" } } }],
+	])("keeps a server error in %s (control)", (_case, body) => {
+		expect(responseErrorCode(body)).toBe("server_error");
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	// The object path and the text path read the code in a server error's message alike, and the stream error a
+	// frame builds gives the same answer as the turn text finalize makes from it.
+	it("reads a server error whose message names the refusal code as the refusal, on every path", async () => {
+		expect(isCyberPolicyRefusal({ code: "server_error", message: CODE_IN_MESSAGE })).toBe(true);
+		expect(isCyberPolicyRefusal(`${CODE_IN_MESSAGE} (code=server_error)`)).toBe(true);
+		const error = createCodexProviderStreamError({
+			type: "response.failed",
+			response: { status: "failed", error: { code: "server_error", message: CODE_IN_MESSAGE } },
+		});
+		const final = await AIError.finalize(error, { api: "openai-codex-responses" });
+		expect([
+			isCyberPolicyRefusal(error),
+			isCyberPolicyRefusal({ errorMessage: final.message, errorId: final.id }),
+			error.retryable,
+		]).toStrictEqual([true, true, false]);
+	});
+
+	// A parameter quoted as `'input[0]'` has no closing mark (its `'` follows `]`), so it quotes nothing, and the
+	// double-quoted phrase after it on the line is still a quotation.
+	it("keeps a double-quoted phrase a quotation after an unmatched single quote", () => {
+		expect(isCyberPolicyRefusal(QUOTED)).toBe(false);
+		expect(responseErrorCode(openaiServerError(QUOTED))).toBeUndefined();
+		expect(responseErrorCode({ error: { message: QUOTED, type: null, param: null, code: "500" } })).toBe("500");
+	});
+
+	// Controls: the same text without the single quote is a quotation, and own words after that quote refuse.
+	it("reads the quotation and the own words beside an unmatched single quote (control)", () => {
+		expect(isCyberPolicyRefusal(UNQUOTED_PARAMETER)).toBe(false);
+		expect(isCyberPolicyRefusal(`Rejected 'input[0]': flagged for possible cybersecurity risk.`)).toBe(true);
+	});
+
+	it("reads a refusal on the line after an unclosed double quote", () => {
+		expect(isCyberPolicyRefusal(`Rejected "x.\n${REFUSAL}\nSee the "Usage" page.`)).toBe(true);
+	});
+
+	// Control: a double quotation closed on its own line is a quotation.
+	it("keeps a closed double quotation a quotation (control)", () => {
+		expect(isCyberPolicyRefusal(`Server error while loading "${REFUSAL}" from cache.`)).toBe(false);
+	});
+
+	// A gateway's status in `code` is no verdict as a string or as a number: the server error it relays decides.
+	it("reads the same code under a string and a numeric status over a relayed server error", () => {
+		const wrapped = (code: unknown, inner: Record<string, unknown>) => ({
+			error: { code, message: "Provider returned error", metadata: { raw: JSON.stringify({ error: inner }) } },
+		});
+		const inner = {
+			code: "server_error",
+			message: "The flagged for possible cybersecurity risk check failed to load.",
+		};
+		expect([responseErrorCode(wrapped("502", inner)), responseErrorCode(wrapped(502, inner))]).toStrictEqual([
+			"server_error",
+			"server_error",
+		]);
+		const refused = { code: "cyber_policy", message: "Request rejected." };
+		expect([responseErrorCode(wrapped("502", refused)), responseErrorCode(wrapped(502, refused))]).toStrictEqual([
+			"cyber_policy",
+			"cyber_policy",
+		]);
+	});
+
+	// A reply that reports completion is no failure because it carries a `detail`, as a string or an object.
+	it("reads a completed body with a root detail as no failure", () => {
+		expect(responseFailure({ id: "resp_1", status: "completed", output: [], detail: "high" })).toBeUndefined();
+		expect(
+			responseFailure({ id: "resp_1", status: "completed", output: [], detail: { level: "high" } }),
+		).toBeUndefined();
+	});
+
+	// Control: a body that does not report completion fails on an error-shaped `detail`, and a completed body still
+	// fails on its `error`.
+	it("reads a detail object, and a completed body's error, as a failure (control)", () => {
+		expect(responseFailure({ detail: { message: "upstream unavailable" } })).toEqual({ code: undefined });
+		expect(responseFailure({ status: "completed", error: { code: "server_error" } })).toEqual({
+			code: "server_error",
+		});
+	});
 });

@@ -4862,9 +4862,19 @@ export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>):
 	// one is final, whichever of its messages says so and whatever code its nested error carries. The reader hands
 	// the code on as the provider spells it, so the shared classifier reads it here too: `CYBER_POLICY` is that
 	// same refusal.
-	const readerCode = AIError.responseErrorCode(rawEvent);
+	const failure = AIError.responseFailure(rawEvent);
+	const readerCode = failure?.code;
 	if (readerCode !== undefined && AIError.isCyberPolicyRefusal({ code: readerCode })) {
 		return false;
+	}
+	// A frame the reader could not read to its end may hold a refusal, so it is not replayed.
+	if (failure?.unread) {
+		return false;
+	}
+	// The reader's server-error code is retryable wherever the frame carries it: `response.status_details.error`
+	// as well as `response.error`, so this verdict and the stream error's code describe one failure.
+	if (readerCode !== undefined && AIError.namesRetryableServerError(readerCode)) {
+		return true;
 	}
 	const event = codexFailureEventSchema(rawEvent);
 	if (event instanceof type.errors) {

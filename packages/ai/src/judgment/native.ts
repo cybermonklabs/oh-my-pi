@@ -601,8 +601,15 @@ export class NativeJudge implements Judge {
 			});
 			const transient = response.status === 408 || response.status === 429 || response.status >= 500;
 			// A cyber_policy refusal is never sent again, whatever its status (a gateway relays it as a 5xx): it
-			// ends here, and the model-call guard around `judge` records it.
-			if (!transient || AIError.isCyberPolicyRefusal(error) || attempt + 1 >= MAX_ATTEMPTS) throw error;
+			// ends here, and the model-call guard around `judge` records it. Neither is a body the shared reader
+			// could not read to its end, whose refusal is unknown.
+			if (
+				!transient ||
+				AIError.isCyberPolicyRefusal(error) ||
+				AIError.bodyNamesCyberPolicyRefusal(text) ||
+				attempt + 1 >= MAX_ATTEMPTS
+			)
+				throw error;
 			await Bun.sleep(backoffMs(attempt, response.headers));
 		}
 	}

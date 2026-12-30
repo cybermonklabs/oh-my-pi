@@ -591,3 +591,248 @@ describe("a cyber_policy refusal a gateway wraps", () => {
 		}
 	});
 });
+
+// Every code a body carries is read: a refusal code on the body's root, on a relayed body's root or on any error
+// at any depth ends the call, and a server-error code anywhere is the failure's verdict when no refusal code
+// stands. Only the depth is bounded; a body that nests deeper is unknown and is not sent again.
+describe("every code a refused body carries", () => {
+	const UNAVAILABLE = "Temporary gateway failure.";
+	const request = { state: "s", questions: { q: { type: "noul", instructions: "Question?" } } };
+
+	/** OpenRouter's documented envelope, with `body` relayed as text in `metadata.raw`. */
+	function routerBody(body: object) {
+		return { error: { code: 502, message: "Provider returned error", metadata: { raw: JSON.stringify(body) } } };
+	}
+
+	/** `inner` under `wrappers` codeless `error` wrappers. */
+	function nested(inner: object, wrappers: number) {
+		let error = inner;
+		for (let level = 0; level < wrappers; level++) error = { error };
+		return { error };
+	}
+
+	it.each([
+		[
+			"a refusal code on the body's root over a nested server error",
+			{ code: "cyber_policy", error: { code: "server_error", message: UNAVAILABLE } },
+			"cyber_policy",
+			1,
+		],
+		[
+			"a nested refusal code over a server error on the root (control)",
+			{ code: "server_error", error: { code: "cyber_policy", message: "Request blocked." } },
+			"cyber_policy",
+			1,
+		],
+		[
+			"a refusal code on an OpenRouter relayed body's root over its inner error",
+			routerBody({ code: "cyber_policy", error: { code: "server_error", message: UNAVAILABLE } }),
+			"cyber_policy",
+			1,
+		],
+		[
+			"a refusal code on the relayed inner error (control)",
+			routerBody({ code: "server_error", error: { code: "cyber_policy", message: "Request blocked." } }),
+			"cyber_policy",
+			1,
+		],
+		[
+			"a nested server error under a gateway's own code, with a diagnostic about the refusal",
+			{ error: { code: "upstream_error", upstream: { error: { code: "server_error", message: SENTENCE } } } },
+			"server_error",
+			2,
+		],
+		[
+			"the same nested server error with no gateway code (control)",
+			{ error: { upstream: { error: { code: "server_error", message: SENTENCE } } } },
+			"server_error",
+			2,
+		],
+		[
+			"a nested bad_request under a gateway's own code, whose words refuse (control)",
+			{ error: { code: "upstream_error", upstream: { error: { code: "bad_request", message: SENTENCE } } } },
+			"cyber_policy",
+			1,
+		],
+		[
+			"a refusal code under 11 wrappers (control)",
+			nested({ code: "cyber_policy", message: "Request blocked." }, 11),
+			"cyber_policy",
+			1,
+		],
+		[
+			"a refusal code under 12 wrappers, the 13th error",
+			nested({ code: "cyber_policy", message: "Request blocked." }, 12),
+			"cyber_policy",
+			1,
+		],
+		[
+			"a refusal under a status echoed as a string code (control)",
+			{ error: { code: "503", message: SENTENCE } },
+			"cyber_policy",
+			1,
+		],
+		["a refusal under a numeric code (control)", { error: { code: 503, message: SENTENCE } }, "cyber_policy", 1],
+		[
+			"a refusal under an unknown code (control)",
+			{ error: { code: "gateway-rejected", message: SENTENCE } },
+			"cyber_policy",
+			1,
+		],
+		[
+			"a server error under 31 wrappers (control)",
+			nested({ code: "server_error", message: UNAVAILABLE }, 31),
+			"server_error",
+			2,
+		],
+		[
+			"a server error under 32 wrappers, unread",
+			nested({ code: "server_error", message: UNAVAILABLE }, 32),
+			undefined,
+			1,
+		],
+	])("the OpenAI wire reads %s", async (_label, body, code, sends) => {
+		let attempts = 0;
+		const error = await postOpenAIStream({
+			url: "https://gateway.local/v1/responses",
+			model: MODEL,
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			maxAttempts: 2,
+			fetch: mockFetch(() => {
+				attempts++;
+				return new Response(JSON.stringify(body), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				});
+			}),
+		}).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect(error).toBeInstanceOf(AIError.ProviderHttpError);
+		expect({ code: AIError.responseErrorCode(body), sends: attempts }).toStrictEqual({ code, sends });
+	});
+
+	// A native judgment does not send an unknown body again either; the same body one level shallower it does.
+	it.each([
+		["a server error under 31 wrappers (control)", 31, 3],
+		["a server error under 32 wrappers, unread", 32, 1],
+	])("a native judgment reads %s", async (_label, wrappers, expected) => {
+		let attempts = 0;
+		const judge = new NativeJudge({
+			api: "typesafe",
+			provider: "typesafe",
+			model: "typesafe/jev-latest",
+			baseUrl: "https://gateway.local",
+			apiKey: "test",
+			fetch: async () => {
+				attempts++;
+				return new Response(JSON.stringify(nested({ code: "server_error", message: UNAVAILABLE }, wrappers)), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				});
+			},
+		});
+
+		const error = await judge.judge(request as unknown as JudgmentRequest).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect(attempts).toBe(expected);
+		expect(error).toBeInstanceOf(Error);
+	});
+});
+
+// The wire reads the whole body: a refusal code in any key is sent once, a server error's message that names the
+// refusal code is the refusal, and a quotation ends with its line.
+describe("the wire and a refusal anywhere in the body", () => {
+	const QUOTED = `Server error while evaluating 'input[0]': the "flagged for possible cybersecurity risk" classifier timed out.`;
+	/** Thirteen failures that name no verdict, before the entry a row puts after them. */
+	const MANY_FAILURES = Array.from({ length: 13 }, (_, index) => ({
+		code: "other_error",
+		message: `failure ${index}`,
+	}));
+
+	/** How many requests `postOpenAIStream` sends for a body answered with a 500 every time. */
+	async function sends(body: unknown): Promise<number> {
+		let sent = 0;
+		const fetch = mockFetch(() => {
+			sent++;
+			return new Response(JSON.stringify(body), {
+				status: 500,
+				headers: { "content-type": "application/json", "retry-after-ms": "1" },
+			});
+		});
+		await postOpenAIStream({
+			url: "https://gateway.local/v1/responses",
+			model: MODEL,
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			fetch,
+			maxAttempts: 3,
+		}).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		return sent;
+	}
+
+	it.each([
+		["an errors array", { errors: [{ code: "cyber_policy", message: "Request rejected." }] }, 1],
+		["an error array", { success: false, error: [{ code: "cyber_policy", message: "Request rejected." }] }, 1],
+		[
+			"a refusal code in the 14th entry of an errors array",
+			{ errors: [...MANY_FAILURES, { code: "cyber_policy" }] },
+			1,
+		],
+		["13 failures that name no verdict (control)", { errors: MANY_FAILURES }, 3],
+		[
+			"a root upstream",
+			{
+				code: "upstream_error",
+				message: "upstream failed",
+				upstream: { error: { code: "cyber_policy", message: "Request rejected." } },
+			},
+			1,
+		],
+		[
+			"an innererror",
+			{ error: { code: "upstream_error", message: "upstream failed", innererror: { code: "cyber_policy" } } },
+			1,
+		],
+		[
+			"a server error whose message names the refusal code",
+			{ error: { code: "server_error", message: "Upstream rejected the request (code=cyber_policy)." } },
+			1,
+		],
+		[
+			"a refusal on the line after an unclosed double quote",
+			{
+				error: {
+					message: `Rejected "x.\n${SENTENCE}\nSee the "Usage" page.`,
+					type: "invalid_request_error",
+					code: null,
+				},
+			},
+			1,
+		],
+		[
+			"OpenAI's server-error shape quoting the phrase after an unmatched single quote",
+			{ error: { message: QUOTED, type: "server_error", param: null, code: null } },
+			3,
+		],
+		[
+			"an errors array with a server error (control)",
+			{ errors: [{ code: "server_error", message: "Upstream unavailable." }] },
+			3,
+		],
+		["an ordinary server error (control)", { error: { code: "server_error", message: "Upstream unavailable." } }, 3],
+	])("sends a 500 that carries %s %i time(s)", async (_label, body, expected) => {
+		expect(await sends(body)).toBe(expected);
+	});
+});

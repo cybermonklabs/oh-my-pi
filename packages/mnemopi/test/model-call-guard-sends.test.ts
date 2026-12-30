@@ -242,6 +242,20 @@ describe("Mnemopi's remote completion reports a cyber_policy refusal and does no
 			},
 		],
 		["in a detail object", { detail: { code: "cyber_policy", message: "Synthetic refusal: cyber_policy." } }],
+		["in an errors array", { errors: [{ code: "cyber_policy", message: "Request rejected." }] }],
+		[
+			"as a server error whose message names the refusal code",
+			{ error: { code: "server_error", message: "Upstream rejected the request (code=cyber_policy)." } },
+		],
+		[
+			"on the line after an unclosed double quote",
+			{
+				error: {
+					message:
+						'Rejected "x.\nThis content was flagged for possible cybersecurity risk.\nSee the "Usage" page.',
+				},
+			},
+		],
 	])("sends a refusal a gateway relays %s once", async (_name, body) => {
 		const guard = reportingGuard();
 		removeGuard = guard.remove;
