@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -18,6 +18,7 @@ import {
 	type AsyncResultDetails,
 	ASYNC_RESULT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { recordEvalAgentJobs, recordHandovers } from "@oh-my-pi/pi-coding-agent/eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
@@ -374,32 +375,16 @@ const jobResultRecords: Record<string, (main: SessionManager, id: string, status
 };
 
 describe("restoreSession (omp --restore)", () => {
-	const ids = [
-		"Cut",
-		"Done",
-		"Killed",
-		"Stranded",
-		"Refused",
-		"ClearedHere",
-		"ErrorHere",
-		"Older",
-		"Left",
-		"Current",
-		"Held",
-		"Outer",
-		"Inner",
-		"Awaited",
-		"Started",
-		"Delivered",
-		"FollowedUp",
-		"Unsettled",
-		"Streamed",
-		"Spawned",
-		"PoolWorker",
-		"Replaced",
-		"Vibe-1",
-		"Reused",
-	];
+	/**
+	 * Reset the process-global state a restore writes and another test file reads: the agent registry, where each
+	 * subagent a restore relaunches or scans is registered with its session file (which `artifactsDirsFromRegistry`
+	 * lists), and the registered artifacts dirs. A case starts with neither what an earlier file left nor what an
+	 * earlier case registered, and leaves nothing for the next case or file.
+	 */
+	const resetSharedRegistries = (): void => {
+		AgentRegistry.resetGlobalForTests();
+		resetRegisteredArtifactDirsForTests();
+	};
 	let tempDir: TempDir | undefined;
 	let manager: AsyncJobManager | undefined;
 	/**
@@ -417,15 +402,18 @@ describe("restoreSession (omp --restore)", () => {
 		}
 	}, 30_000);
 
+	beforeEach(resetSharedRegistries);
+
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		setSystemTime();
-		for (const id of ids) AgentRegistry.global().unregister(id);
 		VibeSessionRegistry.resetGlobalForTests();
 		await manager?.dispose({ timeoutMs: 1000 });
 		manager = undefined;
 		tempDir?.removeSync();
 		tempDir = undefined;
+		// Last, so a registration the manager's dispose makes is reset too.
+		resetSharedRegistries();
 	});
 
 	/**

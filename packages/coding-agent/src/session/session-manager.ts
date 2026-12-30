@@ -12323,6 +12323,9 @@ export class SessionManager {
 	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
 	 * The fork is written here, before any session binds the new manager, so it masks by its
 	 * owner's `secrets.maskSessionStore` and agent dir; without it, as an unbound manager does.
+	 *
+	 * `sourceStorage` is the store the source is read from when it is not `storage`, the fork's: a
+	 * fork into a temporary lease, whose transcripts are files, of a session in the configured store.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -12339,6 +12342,7 @@ export class SessionManager {
 			/** @internal `false` holds every entry in memory instead of moving older ones to a cold store. */
 			coldStore?: boolean;
 			storeMasking?: StoreMaskingBinding;
+			sourceStorage?: SessionStorage;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -12349,8 +12353,14 @@ export class SessionManager {
 		// A missing source must fail instead of forking an empty parentless session:
 		// the loader swallows ENOENT by default for fresh-session opens, so fork opts out.
 		let loaded: LoadedTranscript;
+		// The source's own store reads it, as its blob tier draws the blobs it names; the fork then writes it to `storage`.
+		const sourceStorage = options?.sourceStorage;
+		const reader =
+			sourceStorage && sourceStorage !== storage
+				? new SessionManager(cwd, dir, false, sourceStorage, options?.coldStore ?? true)
+				: manager;
 		try {
-			loaded = await manager.#loadTranscript(sourcePath, {
+			loaded = await reader.#loadTranscript(sourcePath, {
 				throwIfMissing: true,
 				fork: { resetInheritedCost: options?.resetInheritedCost, seance: options?.seance },
 			});

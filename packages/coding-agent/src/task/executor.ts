@@ -117,7 +117,13 @@ import {
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
-import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	artifactKey,
+	defaultSessionStorage,
+	isInTemporaryLease,
+	type SessionStorage,
+	transcriptStorageFor,
+} from "../session/session-storage";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -4935,6 +4941,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const sessionStorage = options.sessionStorage ?? defaultSessionStorage();
 			const sessionManagerPromise = fork
 				? SessionManager.forkFrom(fork.sourceFile, effectiveCwd, undefined, sessionStorage, {
+						// A fork into a temporary lease is written to the lease's file store, but its source is where
+						// the parent found it: in a lease, else in the configured store, the tree store of a parent with
+						// no session file.
+						sourceStorage: isInTemporaryLease(subtaskSessionFile!)
+							? transcriptStorageFor(fork.sourceFile, defaultSessionStorage())
+							: undefined,
 						seance: true,
 						suppressBreadcrumb: true,
 						sessionFile: subtaskSessionFile,

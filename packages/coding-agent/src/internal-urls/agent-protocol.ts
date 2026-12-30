@@ -24,7 +24,13 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	isLive,
+	refTranscriptStorage,
+} from "../registry/agent-registry";
 import {
 	lookOnceMore,
 	resolveRosterRoot,
@@ -37,7 +43,13 @@ import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "tex
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	sessionTreeStorage,
+	transcriptStorageFor,
+} from "../session/session-storage";
+import { callerTemporaryLeases } from "../task/temporary-leases";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -136,10 +148,36 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 	return undefined;
 }
 
-/** Whether `<id>`'s published output predates a turn the agent is streaming now. */
-function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
+/**
+ * Whether `outputPath`, `<id>`'s published output, predates a turn its own agent is streaming now. The registry holds
+ * one ref per id for every caller in the process, so a ref counts only when its transcript sits beside the output,
+ * where the executor writes both (`<artifactsDir>/<id>.jsonl`, `<artifactsDir>/<id>.md`): another caller's running
+ * agent of the same id does not supersede the caller's own output. A ref with no known transcript keeps the old
+ * answer.
+ */
+function isSuperseded(registry: AgentRegistryApi, outputId: string, outputPath: string): boolean {
 	const ref = registry.get(outputId);
-	return ref !== undefined && ref.kind !== "advisor" && registry.isRunning(ref);
+	if (ref === undefined || ref.kind === "advisor" || !registry.isRunning(ref)) return false;
+	const transcript = ref.sessionFile ?? ref.session?.sessionManager?.getSessionFile?.();
+	return !transcript || path.resolve(path.dirname(transcript)) === path.resolve(path.dirname(outputPath));
+}
+
+/**
+ * Where the output of the qualified id `A.B.C` sits under `root`: `<root>/A/A.B`, as each agent's children are
+ * written beside its transcript (`task/output-manager.ts`). Undefined for a top-level id or a malformed one.
+ */
+function nestedOutputDir(root: string, id: string): string | undefined {
+	const segments = id.split(".");
+	if (segments.length < 2 || !segments.every(segment => /^[A-Za-z0-9_-]+$/.test(segment))) return undefined;
+	return path.join(root, ...segments.slice(0, -1).map((_, index) => segments.slice(0, index + 1).join(".")));
+}
+
+function isWithinAny(dir: string, roots: readonly string[]): boolean {
+	const resolved = path.resolve(dir);
+	return roots.some(root => {
+		const base = path.resolve(root);
+		return resolved === base || resolved.startsWith(`${base}${path.sep}`);
+	});
 }
 
 /**
@@ -172,8 +210,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const outputId = url.rawHost || url.hostname;
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
-		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		return (await this.#scanFor(context, outputId))?.foundPath ?? null;
+		const foundPath = (await this.#scanFor(context, outputId))?.foundPath;
+		if (!foundPath || isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId, foundPath))
+			return null;
+		return foundPath;
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
@@ -262,7 +302,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// A published file belongs to a finished run. If the agent is streaming
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
-		if (!extraction && isSuperseded(registry, outputId)) {
+		if (!extraction && isSuperseded(registry, outputId, scan.foundPath)) {
 			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
@@ -346,7 +386,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			messages = ref.session.messages;
 			source = "live session";
 		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
+			messages = await loadSessionMessagesReadOnly(ref.sessionFile, refTranscriptStorage(ref, storage));
 			source = "session file (read-only)";
 		}
 		const sections = yieldSections(messages);
@@ -380,25 +420,51 @@ export class AgentProtocolHandler implements ProtocolHandler {
 
 		const globalRegistry = AgentRegistry.global();
 		const registry = context?.agentRegistry ?? globalRegistry;
-		const storage = context?.storage ?? defaultSessionStorage();
+		const callerStorage = context?.storage ?? defaultSessionStorage();
+		// A caller whose own transcript is in a temporary lease has its whole tree there, in the lease's file store.
+		const storage = context?.sessionFile ? transcriptStorageFor(context.sessionFile, callerStorage) : callerStorage;
 		const scope: RosterLookupScope = { sessionFile: context?.sessionFile, storage };
 		const rootSessionFile = scope.sessionFile
 			? await resolveRosterRoot(globalRegistry, scope.sessionFile, scope.storage)
 			: undefined;
 		const preferredDir = rootSessionFile?.slice(0, -".jsonl".length);
+		// The caller's temporary leases, and their registered nested dirs, come before any other caller's.
+		const leaseDirs = callerTemporaryLeases({
+			sessionId: scope.sessionFile ? undefined : context?.sessionId,
+			rootSessionFile,
+		});
 		let scan: OutputScan | undefined;
 		let fallbackDirs: string[] | undefined;
+		const owned = [...(preferredDir ? [preferredDir] : []), ...leaseDirs];
 		await lookOnceMore(
 			globalRegistry,
 			async () => {
-				const dirs = artifactsDirsFromRegistry({ preferredDir });
+				const dirs = artifactsDirsFromRegistry({ preferredDir, leaseDirs });
+				// A nested result keeps its place in the caller's lease after its parent unregisters, when no ref
+				// names the parent's dir any more: it is searched right after the caller's own dirs.
+				const nested = leaseDirs.flatMap(dir => nestedOutputDir(dir, id) ?? []).filter(dir => !dirs.includes(dir));
+				if (nested.length > 0) {
+					let at = 0;
+					while (at < dirs.length && isWithinAny(dirs[at]!, owned)) at++;
+					dirs.splice(at, 0, ...nested);
+				}
 				const ref = registry.get(id);
 				const ownDir = ref?.kind === "sub" && ref.sessionFile ? path.dirname(ref.sessionFile) : undefined;
 				if (ownDir && !dirs.includes(ownDir)) dirs.push(ownDir);
 
-				let searchDirs = dirs;
+				// The caller's own live agent of the id is answered from the caller's dirs alone: until it publishes, its
+				// progress is the answer, not another caller's result of the same name, which lives as long as the process.
+				// A finished (parked) one with no output in the caller's dirs still falls back to the other dirs.
+				const ownRef =
+					ref !== undefined &&
+					isLive(ref) &&
+					ref.kind !== "advisor" &&
+					!!ref.sessionFile &&
+					owned.length > 0 &&
+					isWithinAny(ref.sessionFile, owned);
+				let searchDirs = ownRef ? dirs.filter(dir => isWithinAny(dir, owned)) : dirs;
 				fallbackDirs = undefined;
-				if (preferredDir) {
+				if (preferredDir && !ownRef) {
 					const prefix = `${preferredDir}${path.sep}`;
 					searchDirs = [];
 					for (const dir of dirs) {

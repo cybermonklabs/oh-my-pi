@@ -23,7 +23,14 @@ import type { ExtensionPathEntry, ExtensionScope } from "../extensibility/extens
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import unavailableCustomToolsPrompt from "../prompts/system/unavailable-custom-tools.md" with { type: "text" };
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, agentAncestors, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	agentAncestors,
+	bareAgentId,
+	MAIN_AGENT_ID,
+	refTranscriptStorage,
+} from "../registry/agent-registry";
 import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
@@ -362,7 +369,8 @@ export function createPersistedSubagentReviverFactory(
 	const factory: PersistedSubagentReviverFactory = async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const storage = ctx.storage ?? defaultSessionStorage();
+		// A subagent of a session without a file revives from its temporary lease's file store.
+		const storage = refTranscriptStorage(ref, ctx.storage ?? defaultSessionStorage());
 		const peek = await SessionManager.peekSessionInit(sessionFile, storage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only

@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { SessionStorage } from "../session/session-storage";
+import { isInTemporaryLease, type SessionStorage, temporaryLeaseStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -256,6 +256,16 @@ function recordRefSessionStorage(ref: AgentRef, storage: SessionStorage | undefi
 /** The storage holding `ref`'s transcript, when its session or its registration said. */
 export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
 	return refStorages.get(ref);
+}
+
+/**
+ * The store a reader reads `ref`'s transcript from. A transcript in a temporary subagent lease is in the store its
+ * ref names (that of the session that wrote it, the lease's file store), else in that file store
+ * (`temporaryLeaseStorage`); any other transcript is in `fallback`, the reader's own.
+ */
+export function refTranscriptStorage(ref: AgentRef, fallback: SessionStorage): SessionStorage {
+	if (!ref.sessionFile || !isInTemporaryLease(ref.sessionFile)) return fallback;
+	return refSessionStorage(ref) ?? temporaryLeaseStorage();
 }
 
 /**
