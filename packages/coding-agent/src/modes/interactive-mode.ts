@@ -382,7 +382,11 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
-import { formatLeftTranscriptWriteFailure, formatPersistenceNotice } from "./persistence-failure";
+import {
+	formatLeftTranscriptWriteFailure,
+	formatPersistenceNotice,
+	persistenceFailureDetail,
+} from "./persistence-failure";
 import { resolveComposerHint } from "@oh-my-pi/pi-tui/prompt/composer-hints";
 import { hintUsage } from "../utils/usage-counter";
 import {
@@ -2970,12 +2974,9 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.showWarning(formatLeftTranscriptWriteFailure(error));
 					return;
 				}
-				const detail = truncateToWidth(
-					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
-					TRUNCATE_LENGTHS.LINE,
-				);
+				// The journal's file name stays in front of the cut ({@link persistenceFailureDetail}).
 				this.showWarning(
-					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
+					`Session persistence failed: ${persistenceFailureDetail(error)}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
 				);
 			}),
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),

@@ -32,7 +32,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSessionDelivery } from "../session/session-instance";
+import type { IrcHoldOutcome, IrcSessionDelivery } from "../session/session-instance";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { Rule } from "../capability/rule";
@@ -324,6 +324,7 @@ export type SessionHostProtocol = {
 	/** `AgentSession.holdsEntry` on the session this thread hosts. */
 	holdsEntry: RpcMethod<[entryId: string], boolean>;
 	waitForIrcReplies: RpcMethod<[], void>;
+	holdIrcMessages: RpcMethod<[messages: IrcMessage[], conversation?: string], IrcHoldOutcome>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -438,6 +439,10 @@ export type SessionBridgeProtocol = {
 	/** `AgentSessionHandle.holdsEntry` on a session main holds; one without the check counts the entry held. */
 	holdsEntry: RpcMethod<[session: AgentSessionHandle, entryId: string], boolean>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	holdIrcMessages: RpcMethod<
+		[session: AgentSessionHandle, messages: IrcMessage[], conversation?: string],
+		IrcHoldOutcome
+	>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };

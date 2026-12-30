@@ -212,6 +212,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
 	deleteSessionWithArtifactsIf: true,
+	deleteSessionWithArtifactsIfContent: true,
 	waitForAppendAdmission: true,
 	readSpend: true,
 	pendingWritePaths: true,

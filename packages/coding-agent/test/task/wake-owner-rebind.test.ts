@@ -81,6 +81,10 @@ function serveTestBus(): RpcServe<IrcBus, IrcBusProtocol> {
 		recordReply: (bus, from, to, toInstance) => bus.recordReply(from, to, toInstance),
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
 		holdSentMarks: (bus, agentId) => bus.holdSentMarks(agentId),
+		answered: (bus, from, message) => bus.answered(from, message),
+		holdUndelivered: (bus, to, messages, stop) => bus.holdUndelivered(to, messages, stop),
+		deliverHeld: (bus, to) => bus.deliverHeld(to),
+		heldEpoch: bus => bus.heldEpoch(),
 	};
 }
 

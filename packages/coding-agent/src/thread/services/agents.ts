@@ -377,6 +377,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		waitForIrcAdmission: (_bridge, session) => session.waitForIrcAdmission(),
 		holdsEntry: async (_bridge, session, entryId) =>
 			session.holdsEntry?.(entryId) ?? (await session.readHoldsEntry?.(entryId)) ?? true,
+		holdIrcMessages: (_bridge, session, messages, conversation) => session.holdIrcMessages(messages, conversation),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
@@ -495,6 +496,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
 		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
 			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
+		answered: (bus, from, message) => bus.answered(from, message),
 		unansweredSends: (bus, from, sinceTs, fromInstance) => bus.unansweredSends(from, sinceTs, fromInstance),
 		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
 		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
@@ -518,6 +520,9 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
 		// A hold a dead worker took must not keep its agent's marks for the rest of the session.
 		holdSentMarks: (bus, agentId) => bridge.track(bus.holdSentMarks(agentId)),
+		holdUndelivered: (bus, to, messages, stop) => bus.holdUndelivered(to, messages, stop),
+		deliverHeld: (bus, to) => bus.deliverHeld(to),
+		heldEpoch: bus => bus.heldEpoch(),
 	};
 }
 

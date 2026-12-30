@@ -13,7 +13,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSessionDelivery } from "../session/session-instance";
+import type { IrcHoldOutcome, IrcSessionDelivery } from "../session/session-instance";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type {
 	AgentSessionAdvisorOverview,
@@ -224,6 +224,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	waitForIrcAdmission(): Promise<void> {
 		return mainBridge().remote.call("waitForIrcAdmission", this);
+	}
+
+	holdIrcMessages(messages: readonly IrcMessage[], conversation?: string): Promise<IrcHoldOutcome> {
+		return mainBridge().remote.call("holdIrcMessages", this, [...messages], conversation);
 	}
 
 	waitForIrcReplies(): Promise<void> {

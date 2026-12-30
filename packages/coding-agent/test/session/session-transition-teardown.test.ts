@@ -629,6 +629,58 @@ describe("a transition tears nothing of the outgoing session down before its com
 			},
 		);
 
+		// The copy a rolled-back transition wrote goes through the conditional delete: removed only while it holds the
+		// bytes the transition's own writes left there; kept, with what another writer saved into it, and named in the
+		// failure otherwise.
+		for (const peerSaved of [true, false]) {
+			it.each(copies)(
+				`a %s that fails before the commit ${peerSaved ? "keeps and names its copy, which another writer saved into" : "deletes its copy, which nobody else wrote"}`,
+				async (_shape, transition) => {
+					using tempDir = TempDir.createSync("@omp-teardown-copy-rolled-back-");
+					const { a, session } = await runA(tempDir);
+					let copyFile: string | undefined;
+					let managerWrote = false;
+					spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
+						copyFile = session.sessionManager.getSessionFile();
+						if (copyFile !== undefined && copyFile !== a && fs.existsSync(copyFile)) {
+							managerWrote = fs.readFileSync(copyFile, "utf8").includes('"type":"session"');
+							if (peerSaved) {
+								fs.appendFileSync(
+									copyFile,
+									`${JSON.stringify({ type: "custom", customType: "teardown-peer", data: "MARK_PEER_SAVE" })}\n`,
+								);
+							}
+						}
+						throw new Error("injected failure before the commit");
+					});
+					const outcome = await outcomeOf(transition(session));
+					const stored =
+						copyFile !== undefined && fs.existsSync(copyFile) ? fs.readFileSync(copyFile, "utf8") : null;
+					const facts = { outcome, copyFile, stored: stored === null ? null : stored.length };
+					expect(
+						{
+							movedFirst: copyFile !== undefined && copyFile !== a,
+							managerWrote,
+							manager: session.sessionManager.getSessionFile(),
+							failure: outcome.startsWith("failed: injected failure before the commit"),
+							copyLeft: stored !== null,
+							keptTheSave: stored?.includes("MARK_PEER_SAVE") === true,
+							named: copyFile !== undefined && outcome.includes(copyFile),
+						},
+						JSON.stringify(facts),
+					).toEqual({
+						movedFirst: true,
+						managerWrote: true,
+						manager: a,
+						failure: true,
+						copyLeft: peerSaved,
+						keptTheSave: peerSaved,
+						named: peerSaved,
+					});
+				},
+			);
+		}
+
 		it.each([
 			...copies,
 			["path-only branch at A's later turn", (session: AgentSession) => session.branch(entryOf(session, A_LATER))],

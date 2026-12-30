@@ -37,6 +37,7 @@ import {
 	rosterLookupDeadline,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
+import { ircRecipientId } from "../irc/bus";
 import { enqueueSend, executeSend, isIrcEnabled, type ResolvedRecipient, resolvedRecipient } from "../irc/messaging";
 import { sessionNameOf } from "../irc/owner-report";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
@@ -279,7 +280,20 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			sessionFileHint: session.getSessionFile?.(),
 			storage: sessionTreeStorage(session),
 		};
-		const params = { to, message: content, progress, ...(to === "all" ? {} : { resolved }) };
+		// A direct message answers what the model step making this call had in context from the agent the bus delivers
+		// it to: a live alias names that agent under another id. A call an eval cell bridges is in no reply: it answers
+		// by the step the `eval` call the cell runs under pinned as it started, which may be older than the step running
+		// when it writes.
+		const answers =
+			to === "all" || progress
+				? undefined
+				: session.ircMessagesAnsweredBy?.(
+						context?.toolCall?.id,
+						ircRecipientId(registry, to),
+						context?.toolCall?.context?.spawnCallId,
+						context?.toolCall?.context?.ircStep,
+					);
+		const params = { to, message: content, progress, answers, ...(to === "all" ? {} : { resolved }) };
 		const result = session.asyncJobManager
 			? enqueueSend(session.asyncJobManager, deps, params)
 			: await executeSend(deps, params);

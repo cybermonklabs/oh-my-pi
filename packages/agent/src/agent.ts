@@ -760,6 +760,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelStepContext?: (reply: AssistantMessage, context: readonly AgentMessage[]) => void;
 	#capturePreparedModelCall?: (draft: PreparedModelCall) => (() => void) | undefined;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
@@ -1402,6 +1403,17 @@ export class Agent {
 	set maxRetryDelayMs(value: number | undefined) {
 		this.#maxRetryDelayMs = value;
 	}
+	/** The transform each request's context passes through ({@link AgentOptions.transformContext}). */
+	get transformContext(): ((messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>) | undefined {
+		return this.#transformContext;
+	}
+
+	set transformContext(
+		value: ((messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>) | undefined,
+	) {
+		this.#transformContext = value;
+	}
+
 	get state(): AgentState {
 		return this.#state;
 	}
@@ -2168,6 +2180,14 @@ export class Agent {
 	/** Called with the ordinary system prompt after context sync, before provider preparation. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
+	}
+
+	/**
+	 * Called with each model step's reply and the context its request sent, as the loop's `transformContext` returned
+	 * it, before any of the reply's tool calls runs ({@link AgentLoopConfig.onModelStepContext}).
+	 */
+	setOnModelStepContext(fn: ((reply: AssistantMessage, context: readonly AgentMessage[]) => void) | undefined): void {
+		this.#onModelStepContext = fn;
 	}
 
 	setCapturePreparedModelCall(fn: ((draft: PreparedModelCall) => (() => void) | undefined) | undefined): void {
@@ -3770,6 +3790,7 @@ export class Agent {
 				this.#withdrawnMessages.get(loopAbortController)?.has(input) === true,
 			cancelPreparedInput: () => loopAbortController.abort(),
 			onModelCallSystemPrompt: prompt => this.#onModelCallSystemPrompt?.(prompt),
+			onModelStepContext: (reply, context) => this.#onModelStepContext?.(reply, context),
 			capturePreparedModelCall: this.#capturePreparedModelCall
 				? (model, context, systemPrompt, baseSystemPrompt, inBandTools, sourceTools) =>
 						this.#capturePreparedModelCall?.({

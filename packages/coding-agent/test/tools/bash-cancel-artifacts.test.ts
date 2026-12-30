@@ -20,6 +20,7 @@ import { Shell } from "@oh-my-pi/pi-natives";
 import type { BashToolDetails } from "@oh-my-pi/pi-tui/tools/bash";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { inspectedResult } from "../helpers/job-result";
 
 const TIMEOUT_MS = 60_000;
 const FILLER = "x".repeat(240);
@@ -243,7 +244,7 @@ describe("a bash call that ends without a completed result names the artifacts h
 				expect(fixture.jobs.cancel(jobId)).toBe(true);
 				await job.promise;
 				expect(job.status).toBe("cancelled");
-				const message = job.errorText ?? "";
+				const message = inspectedResult(fixture.jobs, job)?.error ?? "";
 				await expectArtifactsNamed(message, fixture, {
 					raw: `${allOutput()}${SEEN}\n`,
 					traceHas: [line(0), SEEN],

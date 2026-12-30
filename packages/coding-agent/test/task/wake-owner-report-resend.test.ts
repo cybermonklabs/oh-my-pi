@@ -44,7 +44,7 @@ const parent = "WakeParent";
 const child = "WakeChild";
 const marker = "REPORT-SENT-AGAIN-AFTER-THE-TRANSITION-5120";
 const unconfirmed = "It is not a task result of this conversation.";
-const refusal = "is no longer the agent session this message was addressed to";
+const refusal = "is in progress in its session";
 
 afterEach(() => {
 	vi.restoreAllMocks();

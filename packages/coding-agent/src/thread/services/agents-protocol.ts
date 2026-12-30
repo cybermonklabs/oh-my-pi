@@ -4,6 +4,7 @@
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type {
+	HeldStop,
 	IrcSend,
 	IrcWaitFilter,
 	KeptMessageFate,
@@ -128,6 +129,7 @@ export type IrcBusProtocol = {
 		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
 		number[]
 	>;
+	answered: RpcMethod<[from: string, message: IrcMessage], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number, fromInstance?: string], UnansweredSend[]>;
 	trackQueuedSend: RpcMethod<
 		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
@@ -156,4 +158,7 @@ export type IrcBusProtocol = {
 	forgetAgent: RpcMethod<[agentId: string], void>;
 	/** Returns a sync release, which main also runs if the worker dies first. */
 	holdSentMarks: RpcMethod<[agentId: string], () => void>;
+	holdUndelivered: RpcMethod<[to: string, messages: IrcMessage[], stop: HeldStop], void>;
+	deliverHeld: RpcMethod<[to: string], void>;
+	heldEpoch: RpcMethod<[], string>;
 };

@@ -15,5 +15,25 @@ export function mintSessionInstanceId(): string {
 	return crypto.randomUUID();
 }
 
-/** What a recipient session did with a message: queued it into a turn, woke for it, or refused it as addressed to another instance. */
-export type IrcSessionDelivery = "injected" | "woken" | "refused";
+/**
+ * What a recipient session did with a message: queued it into a turn, woke for it, refused it as addressed to
+ * another instance, or refused it with the reason it admits no message at all ({@link IrcSessionRefusal}).
+ */
+export type IrcSessionDelivery = "injected" | "woken" | "refused" | IrcSessionRefusal;
+
+/**
+ * A refusal that names why the recipient admits nothing now, as its sender reads it: a pending transition, or a
+ * `/clear` that could not write its reset boundary. The conversation the message was addressed to is still the
+ * one the session runs, so the sender must not be told another session holds the name.
+ */
+export interface IrcSessionRefusal {
+	readonly refused: string;
+}
+
+/**
+ * What a recipient session did with a held write (`holdIrcMessages`): `held`, its records on disk; `refused`, the
+ * session runs another conversation than the one the write was sent to; `{ failed }`, it did not keep the message, for
+ * the reason the sender reads (a transition in progress, a `/clear` that could not write its boundary, a write a stop
+ * discarded before it reached the transcript).
+ */
+export type IrcHoldOutcome = "held" | "refused" | { failed: string };

@@ -26,6 +26,7 @@ import {
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
 	type SessionStorageStoredWindow,
+	type ConditionalRemoval,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
@@ -34,6 +35,7 @@ import { decodeSpendSummary, encodeSpendSummary, type SessionSpend } from "./ses
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
+	contentIsIdentical,
 	driverText,
 	isCanonicalSessionIdPrefix,
 	isSessionStoreOutage,
@@ -11792,11 +11794,46 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 	}
 
+	/**
+	 * The whole stored content of `path`, read inside `transaction` after its session row is locked: the row's
+	 * own content with every part of it, in offset order, as {@link readFull} assembles them. `undefined` for a
+	 * path the store holds no row for.
+	 */
+	async #contentOfLockedRow(transaction: SqlSessionStorageTransaction, path: string): Promise<string | undefined> {
+		const rows = (await run(transaction, this.#q.readFull, { path })) as ContentRow[];
+		let session: ContentRow | undefined;
+		const parts: Array<{ offset: number; content: string }> = [];
+		for (const row of rows) {
+			if (rowNumber(row.kind) === 0) session = row;
+			else parts.push({ offset: rowNumber(row.start_offset), content: row.content });
+		}
+		if (session === undefined) return undefined;
+		parts.sort((a, b) => a.offset - b.offset);
+		return session.content + parts.map(part => part.content).join("");
+	}
+
 	async truncate(path: string, mtimeMs: number): Promise<void> {
 		await this.writeFull(path, "", mtimeMs);
 	}
 
-	async remove(paths: string[], dir?: string): Promise<void> {
+	/**
+	 * {@link SessionStorageBackend.removesConditionally}: a delete of this store compares the stored bytes in
+	 * its own transaction, holding the row locks from the comparison to the delete.
+	 */
+	readonly removesConditionally = true;
+
+	/**
+	 * With `conditional`, the same delete made conditional on the bytes stored at its path: the comparison
+	 * runs inside this delete's own transaction, after it holds the write lock of every session row it would
+	 * delete (`#lockSessionRowsForWrite`, `FOR UPDATE` on PostgreSQL and MySQL; SQLite runs one writer at a
+	 * time), so no write can land between the bytes being read and the rows going. A transcript long enough
+	 * to have parts rows is compared whole, its parts read in that same transaction.
+	 */
+	async remove(paths: string[], dir?: string, conditional?: ConditionalRemoval): Promise<void> {
+		await this.#removeRows(paths, dir, conditional);
+	}
+
+	async #removeRows(paths: string[], dir?: string, guard?: ConditionalRemoval): Promise<void> {
 		// The range under `dir` runs from `dir` without its final "/" up to `dir` with that "/" made "0": in code-point
 		// order (PostgreSQL's `COLLATE "C"`) and under MySQL's PAD SPACE every path under `dir` sorts within it,
 		// whatever follows the "/" (see DialectQueries.deleteStagedUnder). The lock of the rows under `dir` reads that
@@ -11816,6 +11853,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const { present } = lock;
 			const rowsUnder = this.#q.sessionRowsUnder;
 			const locked = under && rowsUnder ? ((await run(transaction, rowsUnder, under)) as PathRow[]) : lock.locked;
+			// The one step this delete is conditional on: the rows are locked, so the bytes read here are the
+			// bytes the deletes below would take, and a write by anyone else waits for this transaction. A
+			// caller whose reason to delete has gone by now (its session is bound to this journal again) keeps
+			// everything, as a transcript that is not the write this delete is for does.
+			if (guard) {
+				const held = await this.#contentOfLockedRow(transaction, guard.path);
+				if (held === undefined) {
+					guard.report("absent");
+					return;
+				}
+				if (!contentIsIdentical(held, guard.expected)) {
+					guard.report("changed");
+					return;
+				}
+				if (guard.stillWanted && !guard.stillWanted()) {
+					guard.report("kept");
+					return;
+				}
+				guard.report("deleted");
+			}
 			const ordered = [...new Set(paths)].sort();
 			// Only the paths whose session rows this attempt locked lose their row, parts, id row and references: a
 			// file another store commits at a path whose row the lock did not find (absent from `there`, read before

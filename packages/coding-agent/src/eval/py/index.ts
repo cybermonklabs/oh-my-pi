@@ -68,6 +68,7 @@ export default {
 			onReply: opts.onReply,
 			onAgentResults: opts.onAgentResults,
 			spawnCallId: opts.spawnCallId,
+			ircStep: opts.ircStep,
 			toolSession: opts.session,
 		};
 		const result = await executePython(code, executorOptions);

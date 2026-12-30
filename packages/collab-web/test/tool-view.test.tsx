@@ -286,3 +286,26 @@ describe("ToolView ask renderer", () => {
 		expect(html).toContain("at least one named control");
 	});
 });
+
+describe("ToolView IRC receipts", () => {
+	it("tones a held receipt as a warning, like the TUI", () => {
+		// The IRC body renders under `wait` once it took a message.
+		const html = renderToStaticMarkup(
+			<ToolView
+				name="wait"
+				defaultOpen
+				args={{}}
+				result={{
+					content: [{ type: "text", text: "Peer: ok" }],
+					details: {
+						op: "wait",
+						waited: [{ id: "m1", from: "Peer", to: "Main", body: "ok", ts: 1 }],
+						receipts: [{ to: "Peer", outcome: "held", heldUntil: 1 }],
+					},
+				}}
+			/>,
+		);
+
+		expect(html).toContain('tv-badge--warn">held');
+	});
+});

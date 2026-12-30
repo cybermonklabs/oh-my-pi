@@ -64,7 +64,7 @@ const MANAGER_FILE_CHANGES = {
 	"#endDroppedSessionFile": undefined,
 	createBranchedSession: undefined,
 	fork: undefined,
-	"#moveTo": "a move: the same transcript in another directory",
+	"#nameMovedJournal": "a move, or a move whose undo failed: the same transcript at the path the move took it to",
 	"#moveOffSessionFile": "a move off a file another process writes: the same transcript in a file of its own",
 	"#runParentMoveFollow": "follows the parent session's move: the same transcript in the moved directory",
 	restoreState: "a transition's rollback: the state the transition left, whose id its instance change puts back",
@@ -87,6 +87,7 @@ const STATIC_MANAGER_REASON = "a static member makes a manager of its own: no se
 
 /** The static members of `SessionManager` that reach a file change, each through a manager of its own. */
 const STATIC_MANAGERS = [
+	"#appendToFile",
 	"#open",
 	"appendCustomEntriesToFile",
 	"continueRecent",

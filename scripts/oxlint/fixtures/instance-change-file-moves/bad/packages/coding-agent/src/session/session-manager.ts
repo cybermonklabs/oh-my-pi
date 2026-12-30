@@ -23,7 +23,7 @@ export class SessionManager {
 		this.#sessionFile = "fork";
 	}
 
-	#moveTo(dir: string): void {
+	#nameMovedJournal(dir: string): void {
 		this.#sessionFile = `${dir}/moved`;
 	}
 
@@ -61,7 +61,7 @@ export class SessionManager {
 
 	// Listed as an entry, and no longer reaches a move to another conversation's file.
 	async persistCopy(): Promise<void> {
-		this.#moveTo("copy");
+		this.#nameMovedJournal("copy");
 	}
 
 	async setSessionFile(file: string): Promise<void> {
@@ -75,7 +75,7 @@ export class SessionManager {
 	}
 
 	async moveTo(dir: string): Promise<void> {
-		this.#moveTo(dir);
+		this.#nameMovedJournal(dir);
 		this.#runParentMoveFollow(dir);
 	}
 
@@ -98,7 +98,7 @@ export class SessionManager {
 	}
 
 	static appendCustomEntriesToFile(file: string): SessionManager {
-		return SessionManager.#open(file);
+		return SessionManager.#appendToFile(file);
 	}
 
 	// A static member reaching a file change, and not listed.
@@ -131,6 +131,10 @@ export class SessionManager {
 	// Listed as a static member, and no longer reaches a file change.
 	static inMemory(): SessionManager {
 		return new SessionManager();
+	}
+
+	static #appendToFile(file: string): SessionManager {
+		return SessionManager.#open(file);
 	}
 }
 

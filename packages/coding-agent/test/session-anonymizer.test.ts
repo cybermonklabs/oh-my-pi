@@ -32,6 +32,27 @@ describe("SessionAnonymizer", () => {
 		expect(JSON.stringify(output)).not.toContain("launch codes");
 	});
 
+	test("keeps every IRC delivery outcome a peer message's receipt can carry, held included", () => {
+		const outcomes = ["injected", "woken", "revived", "held", "failed"];
+		// A `write agent://<id>` send records its receipts under the write result's `details.message`.
+		const output = new SessionAnonymizer().entry({
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolCallId: "toolu_01irc",
+				toolName: "write",
+				content: [{ type: "text", text: "sent" }],
+				details: {
+					message: { op: "send", to: "all", receipts: outcomes.map(outcome => ({ to: "Peer", outcome })) },
+				},
+				isError: false,
+				timestamp: 1,
+			},
+		});
+		const receipts = at(output, "message", "details", "message", "receipts");
+		expect(Array.isArray(receipts) ? receipts.map(receipt => at(receipt, "outcome")) : receipts).toEqual(outcomes);
+	});
+
 	test("redacts turn content, keeps metadata, and maps tool args consistently across copies", () => {
 		const usage = { input: 120, output: 30, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { total: 0.01 } };
 		const records = [

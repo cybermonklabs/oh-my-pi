@@ -31,7 +31,7 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { PeerStateField, SessionMirrorState } from "../thread/session-mirror";
 import type { AgentSession } from "./agent-session";
-import type { IrcSessionDelivery } from "./session-instance";
+import type { IrcHoldOutcome, IrcSessionDelivery } from "./session-instance";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
@@ -187,8 +187,20 @@ export interface AgentSessionHandle {
 	 * transition can be sent again from then.
 	 */
 	waitForIrcAdmission(): Promise<void>;
+	/**
+	 * Why this session admits no IRC message now, as its sender reads it, or undefined when admission is open.
+	 * Implemented by a session on its own thread; a handle that reaches one through another process leaves it out,
+	 * and the delivery's own answer carries the reason instead.
+	 */
+	ircAdmissionRefusal?(): string | undefined;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
+	/**
+	 * Record IRC messages the bus holds for this subagent in its transcript, on disk before this resolves (`held`).
+	 * With `conversation`, the session id the bus checked: a session that runs another conversation by then records
+	 * nothing (`refused`). `{ failed }`: it kept nothing, for the reason given ({@link IrcHoldOutcome}).
+	 */
+	holdIrcMessages(messages: readonly IrcMessage[], conversation?: string): Promise<IrcHoldOutcome>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */

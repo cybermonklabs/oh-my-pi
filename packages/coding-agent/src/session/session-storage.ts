@@ -254,17 +254,62 @@ export async function retryRacedRead<T>(pass: () => Promise<T>): Promise<T> {
 }
 
 /**
- * The file publish lock is held by another live writer, so freshness cannot
- * be established. Fail-closed: the staged rewrite is discarded without
- * publishing.
+ * How a refusal names the journal at `journalPath`: its file name first, so a line cut short still says which
+ * transcript it is, then the session id its header holds where the file name does not carry it. The header is
+ * read best-effort from `readFrom` (default: the path itself); a journal whose header cannot be read is named
+ * by its file name alone.
+ */
+export function journalLabel(journalPath: string, readFrom: string = journalPath): string {
+	const name = path.basename(journalPath);
+	let id: string | undefined;
+	try {
+		const fd = fs.openSync(readFrom, "r");
+		try {
+			const prefix = Buffer.alloc(SESSION_HEADER_PREFIX_BYTES);
+			const read = fs.readSync(fd, prefix, 0, prefix.length, 0);
+			id = sessionHeaderIdInPrefix(prefix.toString("utf8", 0, read));
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		// Nothing to read there: the file name stands alone.
+	}
+	return id !== undefined && !name.includes(id) ? `${name} (session ${id})` : name;
+}
+
+/**
+ * The journal this writer holds is no longer the file its name points at, and nothing is there: the
+ * transcript was retired or deleted while the writer kept its descriptor open. The append is refused
+ * rather than written into the removed file, where nobody would read it again. The message names the
+ * journal first ({@link journalLabel}); `heldFd`, the writer's own descriptor, is where its header is
+ * read on Linux, since the name holds nothing.
+ */
+export class SessionFileRetiredError extends Error {
+	readonly path: string;
+
+	constructor(path: string, heldFd?: number) {
+		const label = journalLabel(
+			path,
+			heldFd !== undefined && process.platform === "linux" ? `/proc/self/fd/${heldFd}` : path,
+		);
+		super(`Session file ${label} was removed while this writer held it, so the append was refused (path: ${path}).`);
+		this.name = "SessionFileRetiredError";
+		this.path = path;
+	}
+}
+
+/**
+ * The file publish lock is held by another live writer, so freshness cannot be established. Fail-closed:
+ * the write that asked for it (a rewrite, an append, a retirement) changes nothing at the journal. The
+ * message names the journal first ({@link journalLabel}), then the path.
  */
 export class SessionLockError extends Error {
 	readonly path: string;
 
 	constructor(path: string, detail: string) {
 		super(
-			`Session publish lock unavailable for ${path}: ${detail}. ` +
-				`The staged rewrite was discarded without publishing.`,
+			`Session publish lock unavailable for ${journalLabel(path)}: ${detail}. ` +
+				`The journal was left as it was (path: ${path}).`,
 		);
 		this.name = "SessionLockError";
 		this.path = path;
@@ -1457,6 +1502,24 @@ export interface SessionStorage {
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
+	/**
+	 * Delete the session at `sessionPath`, and its artifacts, only while the store still holds exactly the bytes
+	 * `expected` names: one step the store itself makes conditional on that content, so no write that lands
+	 * between the comparison and the delete is removed by it. `stillWanted`, where given, is asked at the
+	 * decisive moment, after the stored bytes were compared and before anything is deleted: a caller whose
+	 * reason to delete has gone by then (a session bound to this journal again) answers `false` and the store
+	 * keeps everything. Optional: a store that cannot compare the bytes it deletes does not implement it, and
+	 * its caller keeps the session and names it rather than deleting a transcript it cannot account for.
+	 * `keptAt`, where given, is told the paths that hold what the store kept when that is not the session's own
+	 * path alone: a store that moved the bytes aside to compare them and could not put them back at that name,
+	 * or found it taken, names where they are, so its caller names a path that holds them.
+	 */
+	deleteSessionWithArtifactsIfContent?(
+		sessionPath: string,
+		expected: StoredContentIdentity,
+		stillWanted?: () => boolean,
+		keptAt?: (paths: readonly string[]) => void,
+	): Promise<ConditionalDeleteOutcome>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
@@ -1758,6 +1821,46 @@ export function moveSpendSidecar(journal: string, nextJournal: string, held: Hel
 		logger.debug("Session spend sidecar not moved", { journal, nextJournal, error: toError(err).message });
 	}
 }
+
+/**
+ * The exact stored bytes a conditional delete may remove: their byte length and their digests. A store compares
+ * whichever digest it can compute over what it holds — `sha256` where it compares in this process, `sha1` where
+ * the comparison runs inside the server (a Redis script's `redis.sha1hex`) — together with the byte length, and
+ * deletes only what matches both. Two transcripts of the same length are told apart by it, which a size is not.
+ */
+export interface StoredContentIdentity {
+	readonly bytes: number;
+	readonly sha256: string;
+	readonly sha1: string;
+}
+
+/**
+ * What a conditional delete did, which its caller reports:
+ * - `deleted`: the store held exactly the expected bytes and removed them, with the session's artifacts.
+ * - `changed`: the store holds something else, so everything was kept.
+ * - `absent`: the store holds nothing there; nothing was deleted and nothing was changed.
+ * - `kept`: the delete was still conditional but was not taken — the caller withdrew it at the decisive moment,
+ *   or the store cannot compare the stored bytes with the delete and so refused to make one.
+ */
+export type ConditionalDeleteOutcome = "deleted" | "changed" | "absent" | "kept";
+
+/** The {@link StoredContentIdentity} of `content`, by which a conditional delete recognises the write it may remove. */
+export function storedContentIdentity(content: string | Uint8Array): StoredContentIdentity {
+	return {
+		bytes: typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.byteLength,
+		sha256: new Bun.CryptoHasher("sha256").update(content).digest("hex"),
+		sha1: new Bun.CryptoHasher("sha1").update(content).digest("hex"),
+	};
+}
+
+/** Whether `content` is exactly the bytes `expected` names: the same byte length and the same SHA-256. */
+export function contentIsIdentical(content: string | Uint8Array, expected: StoredContentIdentity): boolean {
+	const held = storedContentIdentity(content);
+	return held.bytes === expected.bytes && held.sha256 === expected.sha256;
+}
+
+/** Tells one tombstone of a conditional delete from another in the same millisecond and process. */
+let retiringTombstones = 0;
 
 /** Remove the spend sidecar of `journal` (a `.jsonl` path), if it has one. Best effort, as {@link moveSpendSidecar}. */
 export function removeSpendSidecar(journal: string): void {
@@ -2460,6 +2563,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * be silently lost. Under the publish lock no cooperating replacement can
 	 * interleave, so re-open the live path when its identity changed.
 	 *
+	 * The identity is read under the same gate the append then writes under, so
+	 * what it finds still holds when the bytes land. A name that holds nothing
+	 * is a journal that was retired or deleted: its descriptor is a file nobody
+	 * can open again, so the append is refused by name
+	 * ({@link SessionFileRetiredError}) rather than written where no reader will
+	 * ever see it.
+	 *
 	 * Returns the size of the descriptor the next write appends to: while the
 	 * path still names the held file, the one path identity read serves both the
 	 * identity check and the append rollback point.
@@ -2467,7 +2577,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#reopenIfReplaced(): number {
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
-		if (!live) return fs.fstatSync(this.#fd).size;
+		if (!live) throw new SessionFileRetiredError(this.#fpath, this.#fd);
 		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
@@ -4468,6 +4578,164 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * {@link SessionStorage.deleteSessionWithArtifactsIfContent} on files, which have no conditional delete of
+	 * their own: the session file is renamed to a private tombstone name, the whole content of the tombstone is
+	 * compared with `expected`, and only an exact match is unlinked. Anything else is put back at the session's
+	 * own name, without replacing anything another writer published there meanwhile: where that name is taken,
+	 * both files are kept and the call reports the tombstone's path (`keptAt`), which holds the bytes it set
+	 * aside, rather than dropping either transcript.
+	 *
+	 * The whole step — the rename, the comparison and the delete — runs under both gates an ordinary write
+	 * takes: the session's cross-process lock, which the first durable append takes, and the publish gate every
+	 * writer's append and every rewrite takes ({@link #withPublishLock}), in that order. So no append can land
+	 * between the comparison and the delete, and a writer that was holding the journal finds, under the same
+	 * gate, that the name it writes to holds nothing and refuses its write ({@link SessionFileRetiredError})
+	 * rather than appending to the file this call set aside.
+	 *
+	 * A journal a live session is writing is kept whatever its bytes say: the ownership lease
+	 * ({@link sessionJournalLiveness}) answers for a writer in this process and for one in another, and a
+	 * transcript somebody is still writing is not a transcript a rolled-away write may remove.
+	 */
+	async deleteSessionWithArtifactsIfContent(
+		sessionPath: string,
+		expected: StoredContentIdentity,
+		stillWanted?: () => boolean,
+		keptAt?: (paths: readonly string[]) => void,
+	): Promise<ConditionalDeleteOutcome> {
+		const tombstone = `${sessionPath}.${Date.now().toString(36)}-${(retiringTombstones++).toString(36)}.retiring`;
+		const publishTarget = sessionPublishTarget(sessionPath);
+		// The paths that hold the set-aside bytes once they are put back, told only when that is not the name alone.
+		const putBack = (): void => {
+			const holders = this.#putTombstoneBack(tombstone, sessionPath);
+			if (holders.length !== 1 || holders[0] !== sessionPath) keptAt?.(holders);
+		};
+		const outcome = this.withSessionFileLockSync(sessionPath, (): ConditionalDeleteOutcome =>
+			this.#withPublishLock(publishTarget, (): ConditionalDeleteOutcome => {
+				if (stillWanted && !stillWanted()) return "kept";
+				const liveness = sessionJournalLiveness(sessionPath);
+				if (liveness === "here" || liveness === "elsewhere") {
+					logger.warn("Kept the transcript a session still holds", {
+						sessionFile: sessionPath,
+						why: liveness === "here" ? "a writer of this process holds it" : "another process holds its lease",
+					});
+					return "kept";
+				}
+				try {
+					fs.renameSync(sessionPath, tombstone);
+				} catch (err) {
+					if (isEnoent(err)) return "absent";
+					throw err;
+				}
+				let held: Buffer;
+				try {
+					held = fs.readFileSync(tombstone);
+				} catch (err) {
+					putBack();
+					if (isEnoent(err)) return "changed";
+					throw err;
+				}
+				// The two reasons to keep, in the step that would delete: the bytes are not the write this delete
+				// is for, or the caller no longer wants it (its session is bound to this journal again, or the
+				// mark the rollback wrote is gone).
+				if (!contentIsIdentical(held, expected)) {
+					putBack();
+					return "changed";
+				}
+				if (stillWanted && !stillWanted()) {
+					putBack();
+					return "kept";
+				}
+				fs.unlinkSync(tombstone);
+				removeSpendSidecar(sessionPath);
+				const artifactsDir = sessionPath.slice(0, -6);
+				try {
+					fs.rmSync(artifactsDir, { recursive: true, force: true });
+				} catch (err) {
+					const error = toError(err);
+					throw new Error(
+						`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+						{ cause: error },
+					);
+				}
+				return "deleted";
+			}),
+		);
+		if (outcome === "deleted") await this.#removeStaleSessionBackups(sessionPath);
+		return outcome;
+	}
+
+	/**
+	 * Put the bytes a conditional delete set aside back at `sessionPath`, without replacing anything that is
+	 * there, and return the paths that hold them then. The link is the whole decision: the filesystem refuses
+	 * it where the name is taken, so a transcript another writer published while the comparison ran is never
+	 * overwritten by the one this call set aside; both files are kept then, and the tombstone's path is
+	 * returned: the file at the name is the other writer's transcript, not the bytes this call set aside.
+	 *
+	 * A filesystem without hard links (FAT, exFAT, a FUSE mount) refuses the link for another reason. There the
+	 * put-back checks the name and renames the tombstone onto it, under the gates the caller holds: only a
+	 * writer that takes neither gate can publish at the name between the check and the rename. A rename that
+	 * fails too leaves the bytes under the tombstone's name, which is the path returned, so the caller names a
+	 * file that holds them rather than the empty name.
+	 */
+	#putTombstoneBack(tombstone: string, sessionPath: string): readonly string[] {
+		try {
+			fs.linkSync(tombstone, sessionPath);
+		} catch (err) {
+			if (isEexist(err)) {
+				logger.warn("Kept both transcripts a conditional session delete found", {
+					sessionFile: sessionPath,
+					tombstone,
+					why: "the session's own name was taken while its stored bytes were being compared",
+				});
+				return [tombstone];
+			}
+			return this.#renameTombstoneBack(tombstone, sessionPath, toError(err).message);
+		}
+		try {
+			fs.unlinkSync(tombstone);
+		} catch (err) {
+			logger.warn("Kept the transcript a conditional session delete set aside under its tombstone name too", {
+				sessionFile: sessionPath,
+				tombstone,
+				error: toError(err).message,
+			});
+			return [sessionPath, tombstone];
+		}
+		return [sessionPath];
+	}
+
+	/**
+	 * {@link #putTombstoneBack} where the filesystem made no link (`linkError`): the name is checked, and the
+	 * tombstone renamed onto it only while nothing is there. Returns the paths that hold the set-aside bytes.
+	 */
+	#renameTombstoneBack(tombstone: string, sessionPath: string, linkError: string): readonly string[] {
+		try {
+			// The entry at the name itself, not what it points at: a symbolic link whose target is gone takes the name
+			// too, and a rename onto it would replace it. Only a name with no entry (ENOENT) lets the rename go; any
+			// other error of the read keeps the bytes under the tombstone's name (below).
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false }) !== undefined) {
+				logger.warn("Kept both transcripts a conditional session delete found", {
+					sessionFile: sessionPath,
+					tombstone,
+					why: "the session's own name was taken while its stored bytes were being compared",
+					linkError,
+				});
+				return [tombstone];
+			}
+			fs.renameSync(tombstone, sessionPath);
+			return [sessionPath];
+		} catch (err) {
+			logger.warn("Kept the transcript a conditional session delete set aside, under its tombstone name", {
+				sessionFile: sessionPath,
+				tombstone,
+				linkError,
+				error: toError(err).message,
+			});
+			return [tombstone];
+		}
+	}
+
+	/**
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
@@ -4492,10 +4760,15 @@ export class FileSessionStorage implements SessionStorage {
 			);
 		}
 
-		// Remove EPERM-rewrite leftovers (`<name>.jsonl.<snowflake>.bak`): the
-		// picker scan would otherwise resurrect the deleted session from the
-		// newest stale backup (#11499). Best-effort — a locked file warns
-		// instead of failing the delete the user asked for.
+		await this.#removeStaleSessionBackups(sessionPath);
+	}
+
+	/**
+	 * Remove EPERM-rewrite leftovers (`<name>.jsonl.<snowflake>.bak`) of a deleted session: the picker scan
+	 * would otherwise resurrect it from the newest stale backup (#11499). Best-effort — a locked file warns
+	 * instead of failing the delete the user asked for.
+	 */
+	async #removeStaleSessionBackups(sessionPath: string): Promise<void> {
 		const base = path.basename(sessionPath);
 		let backups: string[];
 		try {
@@ -5298,6 +5571,24 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {
 		return Promise.resolve();
+	}
+
+	/**
+	 * {@link SessionStorage.deleteSessionWithArtifactsIfContent} in memory: the comparison and the delete run in
+	 * one step of this process, which is the whole store, so nothing can write between them.
+	 */
+	deleteSessionWithArtifactsIfContent(
+		sessionPath: string,
+		expected: StoredContentIdentity,
+		stillWanted?: () => boolean,
+	): Promise<ConditionalDeleteOutcome> {
+		const entry = this.#files.get(sessionPath);
+		if (entry === undefined) return Promise.resolve<ConditionalDeleteOutcome>("absent");
+		if (!contentIsIdentical(entry.chunks.join(""), expected))
+			return Promise.resolve<ConditionalDeleteOutcome>("changed");
+		if (stillWanted && !stillWanted()) return Promise.resolve<ConditionalDeleteOutcome>("kept");
+		this.#files.delete(sessionPath);
+		return Promise.resolve<ConditionalDeleteOutcome>("deleted");
 	}
 
 	drain(): Promise<void> {

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
@@ -31,9 +32,23 @@ export function disposalFailures(error: unknown): unknown[] {
  */
 export function formatPersistenceFailure(failure: Error | string): string {
 	if (failure instanceof LeftTranscriptWriteError) return formatLeftTranscriptWriteFailure(failure);
+	return `Session persistence failed: ${persistenceFailureDetail(failure)}. Writes are retried; unsaved entries stay in memory until the store accepts them again.`;
+}
+
+/**
+ * A persistence failure's message on one line, cut at {@link TRUNCATE_LENGTHS.LINE}, as every persistence warning
+ * shows it (this notice and the interactive warning line). A failure that names the journal it refused — an error
+ * with a `path`, as the store's refusals and file system errors carry — keeps that journal's file name in front of
+ * the cut: where the cut message does not show it, the file name leads the line, so a long directory never hides
+ * which transcript failed.
+ */
+export function persistenceFailureDetail(failure: Error | string): string {
 	const message = typeof failure === "string" ? failure : failure.message;
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
-	return `Session persistence failed: ${detail}. Writes are retried; unsaved entries stay in memory until the store accepts them again.`;
+	const journal = typeof failure === "string" ? undefined : (failure as { path?: unknown }).path;
+	if (typeof journal !== "string" || journal.length === 0) return detail;
+	const name = replaceTabs(sanitizeText(path.basename(journal))).replace(/[\r\n]+/g, " ");
+	return detail.includes(name) ? detail : `${name}: ${detail}`;
 }
 
 /**

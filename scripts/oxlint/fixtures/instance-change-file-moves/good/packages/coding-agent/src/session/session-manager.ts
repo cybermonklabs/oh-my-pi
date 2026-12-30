@@ -28,7 +28,7 @@ export class SessionManager {
 		this.#sessionFile = "fork";
 	}
 
-	#moveTo(dir: string): void {
+	#nameMovedJournal(dir: string): void {
 		this.#sessionFile = `${dir}/moved`;
 	}
 
@@ -74,7 +74,7 @@ export class SessionManager {
 
 	// Keeps the conversation: a move.
 	async moveTo(dir: string): Promise<void> {
-		this.#moveTo(dir);
+		this.#nameMovedJournal(dir);
 		this.#moveOffSessionFile();
 		this.#runParentMoveFollow(dir);
 	}
@@ -112,7 +112,7 @@ export class SessionManager {
 	}
 
 	static appendCustomEntriesToFile(file: string): SessionManager {
-		return SessionManager.#open(file);
+		return SessionManager.#appendToFile(file);
 	}
 
 	static create(): SessionManager {
@@ -141,6 +141,10 @@ export class SessionManager {
 		const manager = new SessionManager();
 		manager.#resetToNewSession();
 		return manager;
+	}
+
+	static #appendToFile(file: string): SessionManager {
+		return SessionManager.#open(file);
 	}
 }
 

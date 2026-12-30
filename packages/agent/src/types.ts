@@ -811,6 +811,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		inBandTools: Context["tools"],
 		sourceTools: AgentContext["tools"],
 	) => (() => void) | undefined;
+	/**
+	 * Gets each model step's reply with the context its request sent: the messages {@link transformContext} returned
+	 * for that request (after a correction rebuilt it, the rebuilt ones), before conversion, and before any provider
+	 * transform. Called once per reply the loop takes, after the reply is final and before any of its tool calls runs.
+	 * Live steering that reaches the provider during the reply is not part of it.
+	 */
+	onModelStepContext?: (reply: AssistantMessage, context: readonly AgentMessage[]) => void;
 
 	/**
 	 * Messages the next model call must carry that its context lacks, asked before each model call once

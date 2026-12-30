@@ -229,9 +229,10 @@ const IMPORTS = new Map([
 	[
 		"./session-storage",
 		{
-			why: "the session storage contract: ids, leases and its typed refusals",
+			why: "the session storage contract: ids, leases, its typed refusals and the comparison of stored bytes",
 			names: [
 				"canonicalSessionIdPrefixEnd",
+				"contentIsIdentical",
 				"isCanonicalSessionIdPrefix",
 				"MAX_SESSION_HEADER_NESTING",
 				"MAX_STORED_SESSION_ID_CHARS",

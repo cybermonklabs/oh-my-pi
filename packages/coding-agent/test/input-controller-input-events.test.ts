@@ -63,6 +63,8 @@ async function createHarness(factory: ExtensionFactory) {
 		buildUserSkillPrompt: buildSkillPromptMessage,
 		promptCustomMessage: vi.fn(async () => true),
 		abort: vi.fn(async () => {}),
+		// Every InputController host passes an AgentSession, which has it; Esc asks it first.
+		cancelStoreWaits: vi.fn(() => false),
 		prewarmModelConnection: vi.fn(),
 	};
 	const ctx = {

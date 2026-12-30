@@ -18,7 +18,7 @@ import { AgentRegistry, refInstanceId } from "../registry/agent-registry";
 import { addressedRecord } from "../registry/persisted-agents";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { type PeerStateField, readSessionFields, type SessionMirrorState } from "../thread/session-mirror";
-import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
+import { IrcBus, type IrcSend, isInstanceChangedRefusal, REFUSED_REPORT_RESENDS } from "./bus";
 
 /**
  * An owner conversation as a report names it: its session-instance id, with its session id and title when read,
@@ -419,13 +419,9 @@ export function unconfirmedOwnerReport(
 	};
 }
 
-/**
- * How many times one report is sent again after the name's holder refused it. Each time first waits for that
- * holder's change of conversation to end, so a report runs out of them only against a holder that starts another
- * change each time one ends, or one that goes on refusing outside any change. A wake-turn relay the waker refused
- * is sent again under the same bound (task executor `relayWakeTurnOutput`).
- */
-export const REFUSED_REPORT_RESENDS = 8;
+// How many times one report is sent again after the name's holder refused it: the bus's bound, which a held message
+// whose replay a transition refused goes again under too.
+export { REFUSED_REPORT_RESENDS };
 
 /**
  * Sends {@link unconfirmedOwnerReport} to the conversation that holds the owner's name, in words true for it. A

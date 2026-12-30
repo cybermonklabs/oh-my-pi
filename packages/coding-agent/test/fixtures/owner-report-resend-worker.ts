@@ -15,6 +15,7 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
+import type { IrcSessionDelivery } from "../../src/session/session-instance";
 import { SessionManager } from "../../src/session/session-manager";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "../../src/thread/protocol";
@@ -28,8 +29,8 @@ import { identityThreadService } from "../../src/thread/services/identity";
 export interface ResendProbe {
 	/** Build a real session (mock model) homed here and register it as `id` in main's registry. */
 	open(id: string): Promise<void>;
-	/** Resolves once the session `id` has refused an IRC message. */
-	refused(id: string): Promise<void>;
+	/** Resolves with the first refusal the session `id` gave an IRC message, as it gave it. */
+	refused(id: string): Promise<IrcSessionDelivery>;
 	/** Start a `/new` of the session `id` and hold it at its flush, inside its instance change; resolves once held. */
 	holdNew(id: string): Promise<void>;
 	/** Let the held `/new` of `id` go on; resolves with what it returned. */
@@ -71,7 +72,7 @@ if (!port) throw new Error("fixture must run in a worker");
 
 interface Local {
 	session: AgentSession;
-	refused: PromiseWithResolvers<void>;
+	refused: PromiseWithResolvers<IrcSessionDelivery>;
 	held?: { go: PromiseWithResolvers<void>; newing: Promise<boolean> };
 }
 
@@ -103,12 +104,13 @@ const probe: ResendProbe = {
 			modelRegistry: new ModelRegistry(authStorage),
 			agentId: id,
 		});
-		const entry: Local = { session, refused: Promise.withResolvers<void>() };
+		const entry: Local = { session, refused: Promise.withResolvers<IrcSessionDelivery>() };
 		// The deliveries main routes here go through the session's own method: watch its refusals.
 		const deliver = session.deliverIrcMessage.bind(session);
 		session.deliverIrcMessage = async msg => {
 			const delivery = await deliver(msg);
-			if (delivery === "refused") entry.refused.resolve();
+			// Each refusal, plain or with the reason the session gives ({ refused }): the row reads which it was.
+			if (delivery !== "injected" && delivery !== "woken") entry.refused.resolve(delivery);
 			return delivery;
 		};
 		sessions.set(id, entry);

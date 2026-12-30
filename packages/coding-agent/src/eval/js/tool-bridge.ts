@@ -71,6 +71,8 @@ export interface ToolBridgeOptions {
 	 * (`tool.task`, `agent()`, a work pool's workers) record it as the call that started them.
 	 */
 	spawnCallId?: string;
+	/** With {@link spawnCallId}: the model step that call pinned, which a peer message a bridged call answers by. */
+	ircStep?: string;
 }
 
 type ToolValue =
@@ -356,12 +358,13 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
 				}
 			: undefined;
-	// The call's spawns record the `eval` call the cell runs under; a session with no tool context records none.
+	// The call's spawns record the `eval` call the cell runs under, and its peer messages answer by the step that call
+	// pinned; a session with no tool context records none.
 	const toolContext = options.session.getToolContext?.();
 	const callContext =
 		toolContext === undefined || options.spawnCallId === undefined
 			? toolContext
-			: { ...toolContext, spawnCallId: options.spawnCallId };
+			: { ...toolContext, spawnCallId: options.spawnCallId, ircStep: options.ircStep };
 	try {
 		// A delegated-work tool pauses only the cell's runtime-work watchdog; the turn's
 		// signal still reaches it. Without a status sink the pause wrapper is a no-op.

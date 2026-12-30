@@ -11,13 +11,14 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { IrcBus } from "../../src/irc/bus";
+import { IrcBus, transitionRefusalReason } from "../../src/irc/bus";
 import { sendUnconfirmedOwnerReport } from "../../src/irc/owner-report";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
+import type { IrcSessionDelivery } from "../../src/session/session-instance";
 import { SessionManager } from "../../src/session/session-manager";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
@@ -29,6 +30,8 @@ import { runEach } from "../helpers/cleanup";
 
 const marker = "REPORT-SENT-AGAIN-ACROSS-THREADS-8812";
 const unconfirmed = "It is not a task result of this conversation.";
+/** How the owner refuses a message while its `/new` runs: with the transition's reason, which a resend reads. */
+const refusedDuringNew: IrcSessionDelivery = { refused: transitionRefusalReason("a /new") };
 
 /** What each case acquired, released newest first by `afterEach`, each on its own. */
 const cleanups: Array<() => unknown> = [];
@@ -128,11 +131,12 @@ describe("a marked owner report refused during the owner's /new, across threads"
 			}
 			return flush();
 		});
-		const refused = Promise.withResolvers<void>();
+		const refused = Promise.withResolvers<IrcSessionDelivery>();
 		const deliver = owner.deliverIrcMessage.bind(owner);
 		vi.spyOn(owner, "deliverIrcMessage").mockImplementation(async msg => {
 			const delivery = await deliver(msg);
-			if (delivery === "refused") refused.resolve();
+			// Each refusal, plain or with the reason the session gives ({ refused }): the row reads which it was.
+			if (delivery !== "injected" && delivery !== "woken") refused.resolve(delivery);
 			return delivery;
 		});
 		const newing = owner.newSession();
@@ -142,7 +146,9 @@ describe("a marked owner report refused during the owner's /new, across threads"
 		});
 		await withTimeout(reached.promise, 10_000, "the /new did not reach its flush");
 		const reporting = probe.report("Child", "Owner", marker);
-		await withTimeout(refused.promise, 10_000, "the owner refused no report during its /new");
+		expect(await withTimeout(refused.promise, 10_000, "the owner refused no report during its /new")).toEqual(
+			refusedDuringNew,
+		);
 		go.resolve();
 		expect(await newing).toBe(true);
 		await withTimeout(reporting, 10_000, "the worker's report did not end");
@@ -157,7 +163,9 @@ describe("a marked owner report refused during the owner's /new, across threads"
 		const refused = probe.refused("Owner");
 		await withTimeout(probe.holdNew("Owner"), 10_000, "the /new did not reach its flush");
 		const reporting = sendUnconfirmedOwnerReport("Child", "Owner", marker);
-		await withTimeout(refused, 10_000, "the owner refused no report during its /new");
+		expect(await withTimeout(refused, 10_000, "the owner refused no report during its /new")).toEqual(
+			refusedDuringNew,
+		);
 		expect(await probe.releaseNew("Owner")).toBe(true);
 		await withTimeout(reporting, 10_000, "main's report did not end");
 		expect(await probe.seen("Owner", marker, unconfirmed)).toEqual({ marked: 1, unmarked: 0 });

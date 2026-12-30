@@ -254,6 +254,7 @@ import {
 import { directSpendOf, type SessionSpend } from "./session-spend";
 import {
 	carrySpendSidecar,
+	type ConditionalDeleteOutcome,
 	copyTreeJournals,
 	heldJournalSpend,
 	isUncopiedJournalOf,
@@ -262,6 +263,7 @@ import {
 	moveSpendSidecar,
 	notJournalOrSidecar,
 	removeSpendSidecar,
+	type StoredContentIdentity,
 } from "./session-storage";
 import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
@@ -2763,6 +2765,59 @@ function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
 }
 
 /**
+ * The exact bytes `body` leaves where it is written, by which a conditional delete recognises that write and no
+ * other ({@link SessionManager.retireAbandonedJournals}). Hashed while holding one line of it at a time, as
+ * {@link sessionBodyDigest} is, with both digests a store may compare: the one computed in this process and the
+ * one a Redis script computes inside the server.
+ */
+function bodyContentIdentity(body: SessionFileBody): StoredContentIdentity {
+	const sha256 = new Bun.CryptoHasher("sha256");
+	const sha1 = new Bun.CryptoHasher("sha1");
+	for (const line of body.lines) {
+		sha256.update(line);
+		sha1.update(line);
+	}
+	return { bytes: body.bytes, sha256: sha256.digest("hex"), sha1: sha1.digest("hex") };
+}
+
+/** How many journals' written bytes a manager remembers ({@link SessionManager.retireAbandonedJournals}). */
+const JOURNALS_WRITTEN_KEPT = 8;
+
+/**
+ * One rollback's mark on a journal ({@link SessionManager.retireAbandonedJournals}): the content the write
+ * it was abandoned for left there, where anything states it. Marks are compared by identity, so a mark made
+ * by a later rollback, or a journal whose mark a resume cleared, is never retired by a run that read the
+ * one before it.
+ */
+interface AbandonedJournal {
+	readonly wrote: StoredContentIdentity | undefined;
+}
+
+/**
+ * The failure of a session transition that rolled back, naming the transcripts it started that the store kept
+ * ({@link SessionManager.retireAbandonedJournals}, {@link SessionManager.deleteRolledBackSessionFile}): "The
+ * conversation is unchanged" is not said while one is left, and every path named holds kept bytes. With none
+ * left, `error` is returned as it is, whatever value it is; a value that is not an `Error` is the cause of the
+ * error that names what is left.
+ */
+export function transcriptsLeftAfterRollback(error: unknown, left: readonly string[]): unknown {
+	if (left.length === 0) return error;
+	const message = error instanceof Error ? error.message : String(error);
+	const said = message.replace(/\s*The conversation is unchanged[\s\S]*$/, "");
+	return new Error(
+		`${said} The conversation is the one you had, and the transcript it started is left in the store: ${left.join(", ")}.`,
+		{ cause: error },
+	);
+}
+
+/** What a manager's own writes have left at one journal: the bytes, and the hashers that have taken them. */
+interface WrittenJournal {
+	bytes: number;
+	readonly sha256: Bun.CryptoHasher;
+	readonly sha1: Bun.CryptoHasher;
+}
+
+/**
  * What a person can do about a held transcript, by the state its line reports, with each route named by what it
  * reads. The held entries are the part the store does NOT have, so every route that reads the store misses them:
  * a parent's `/dump all` builds a child's document from its stored transcript (`collectSubSessions`), and a
@@ -3613,6 +3668,12 @@ export class SessionManager {
 	#startedSessionId: string | undefined;
 	/** How many times {@link restoreState} rolled this manager back ({@link rollbackCount}). */
 	#rollbacks = 0;
+	/**
+	 * How many times {@link cancelSessionSwitch} stopped a switch this manager waits in. A transition that gives
+	 * up bumps this even when the manager's path has not changed yet, so a {@link newSession} still blocked on the
+	 * old writer's close finds the cancel when the close returns and switches nothing ({@link newSession}).
+	 */
+	#sessionSwitchCancels = 0;
 
 	/**
 	 * Collab replication tap: invoked for every appended entry with the
@@ -4147,8 +4208,239 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Journals a rollback abandoned: one a `/new` committed before its caller gave up, and one a late
+	 * acknowledgement proves durable for a binding the rollback has already ended. Each holds the exact bytes
+	 * the write it was abandoned for left there — its byte length and its digests — or `undefined` where
+	 * nothing states them: the store held nothing at the key when the mark was made, and no acknowledgement has
+	 * stated its content since. A mark without them never authorises a delete, whatever appears at the key
+	 * later. They are retired the same way ({@link retireAbandonedJournals}), so a command that reports the
+	 * conversation unchanged leaves no transcript of the conversation it did not start. Only a rollback puts a
+	 * journal here, and a journal the session is bound to again leaves it ({@link #keepJournal}): a transcript
+	 * someone can read is never retired by a write that has since been rolled away, whoever created it.
+	 */
+	readonly #abandonedJournals = new Map<string, AbandonedJournal>();
+
+	/**
+	 * What this manager's own writes have left at each journal it wrote: the running hash of its bytes, kept
+	 * from the whole write that started them and extended by every append this manager makes. A rollback takes
+	 * it as the content of the mark it makes ({@link #abandonJournal}), so the retirement removes the write a
+	 * `/new` committed before its caller gave up, and nothing else. Another writer's write, or a change this
+	 * manager does not make through those two paths (a title the store keeps beside the bytes), leaves the
+	 * record saying something the store no longer holds: the conditional delete finds that and keeps the
+	 * transcript. Only the last {@link JOURNALS_WRITTEN_KEPT} journals are remembered.
+	 */
+	readonly #journalsWritten = new Map<string, WrittenJournal>();
+
+	/** Remember what a whole write of `body` left at `journal` (see {@link #journalsWritten}). */
+	#noteJournalWritten(journal: string, body: SessionFileBody): void {
+		const sha256 = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+		const sha1 = new Bun.CryptoHasher("sha1");
+		for (const line of body.lines) {
+			sha256.update(line);
+			sha1.update(line);
+		}
+		this.#journalsWritten.delete(journal);
+		this.#journalsWritten.set(journal, { bytes: body.bytes, sha256, sha1 });
+		const over = this.#journalsWritten.size - JOURNALS_WRITTEN_KEPT;
+		if (over > 0)
+			for (const stale of [...this.#journalsWritten.keys()].slice(0, over)) {
+				this.#journalsWritten.delete(stale);
+			}
+	}
+
+	/** Extend the record of `journal` by `chunk`, the bytes an append of this manager adds to it. */
+	#noteJournalAppended(journal: string | undefined, chunk: string, bytes: number): void {
+		const written = journal === undefined ? undefined : this.#journalsWritten.get(journal);
+		if (!written) return;
+		written.sha256.update(chunk);
+		written.sha1.update(chunk);
+		written.bytes += bytes;
+	}
+
+	/** The bytes this manager's own writes have left at `journal`, where it wrote it; else nothing. */
+	#journalWrittenIdentity(journal: string): StoredContentIdentity | undefined {
+		const written = this.#journalsWritten.get(journal);
+		if (!written) return undefined;
+		return {
+			bytes: written.bytes,
+			sha256: written.sha256.copy().digest("hex"),
+			sha1: written.sha1.copy().digest("hex"),
+		};
+	}
+
+	/** Whether this session is bound to `journal` now: its own transcript, which no retirement deletes. */
+	#boundToJournal(journal: string): boolean {
+		return this.#sessionFile !== undefined && sameSessionKey(this.#storage, this.#sessionFile, journal);
+	}
+
+	/** The journals a rollback abandoned that are still stored: empty once {@link retireAbandonedJournals} cleared them. */
+	abandonedJournals(): readonly string[] {
+		return [...this.#abandonedJournals.keys()];
+	}
+
+	/**
+	 * Remove the journals a rollback abandoned ({@link #abandonedJournals}). The journal this manager holds is
+	 * never one of them: a rollback that restored this binding keeps its own journal. Each other one goes only
+	 * through a delete the store itself makes conditional on the exact bytes the abandoned write left
+	 * ({@link SessionStorage.deleteSessionWithArtifactsIfContent}): the store compares what it holds and
+	 * deletes it in one step, so a write that lands after the comparison keeps its transcript, and two
+	 * transcripts of the same length are told apart. The binding is checked again inside that step, so a
+	 * journal this session is bound to by the time the store would delete it is kept. Anything the delete did
+	 * not take — other bytes, a mark that states none, a store with no conditional delete, a failure — is kept
+	 * and returned, for the caller to name rather than reporting the conversation unchanged. A journal the
+	 * store holds nothing at is left marked, since the write that creates it can still be in flight.
+	 *
+	 * The mark itself is read again inside that step, not only when this started: the delete goes ahead only
+	 * while the mark the rollback wrote is still the mark at that journal. A session that resumed the journal
+	 * meanwhile cleared it, and a write that landed since replaced it; either way the journal is a transcript
+	 * this retirement was not asked to remove, so it is kept and named, whatever the binding is by then.
+	 */
+	async retireAbandonedJournals(): Promise<readonly string[]> {
+		return this.#retireMarked([...this.#abandonedJournals]);
+	}
+
+	/**
+	 * {@link retireAbandonedJournals} for the marks in `marks`, each still checked against the mark at its journal.
+	 * A journal the store kept is named by the paths that hold its bytes: where the store moved them aside and could
+	 * not put them back at the journal's own name, or found it taken, it says where they are (`keptAt`), and those
+	 * paths are named instead, so no name the caller reports is one that holds nothing.
+	 */
+	async #retireMarked(marks: ReadonlyArray<readonly [string, AbandonedJournal]>): Promise<readonly string[]> {
+		const left: string[] = [];
+		let keptAt: readonly string[] | undefined;
+		const keep = (journal: string, why: string, wrote: number | null): void => {
+			const holders = keptAt ?? [journal];
+			logger.warn("Kept the transcript a stopped session switch left", {
+				sessionFile: journal,
+				wrote,
+				why,
+				...(keptAt ? { keptAt } : {}),
+			});
+			left.push(...holders);
+		};
+		for (const [journal, mark] of marks) {
+			keptAt = undefined;
+			// The mark this run was asked to retire, still at the journal. Read again in the store's step: a
+			// resume clears it and a later write replaces it, and neither is a journal to delete here.
+			const markIsMine = (): boolean => this.#abandonedJournals.get(journal) === mark;
+			const dropMark = (): void => {
+				if (markIsMine()) this.#abandonedJournals.delete(journal);
+			};
+			if (this.#boundToJournal(journal)) {
+				dropMark();
+				continue;
+			}
+			if (!markIsMine()) {
+				keep(journal, "the mark this retirement read was cleared or replaced before it ran", null);
+				continue;
+			}
+			const wrote = mark.wrote;
+			// Nothing states what the abandoned write left there: the store held nothing at the key when the
+			// mark was made, and no acknowledgement has stated its content since. Whatever is there now is
+			// someone's write, so it is kept and named; a key the store still holds nothing at is left marked.
+			if (wrote === undefined) {
+				if ((await this.#storedSizeForRetirement(journal)) !== "absent") {
+					keep(journal, "no acknowledgement has said what the rolled-away write left there", null);
+				}
+				continue;
+			}
+			const conditionally = this.#storage.deleteSessionWithArtifactsIfContent?.bind(this.#storage);
+			if (!conditionally) {
+				keep(journal, "this store cannot delete a transcript on the condition of its content", wrote.bytes);
+				continue;
+			}
+			let outcome: ConditionalDeleteOutcome;
+			try {
+				outcome = await conditionally(
+					journal,
+					wrote,
+					() => markIsMine() && !this.#boundToJournal(journal),
+					paths => {
+						keptAt = paths;
+					},
+				);
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				logger.warn("Removing the transcript a stopped session switch left failed", {
+					sessionFile: journal,
+					error: toError(error).message,
+				});
+				left.push(journal);
+				continue;
+			}
+			if (outcome === "deleted") {
+				dropMark();
+				continue;
+			}
+			// The write that creates it can still be in flight, so the mark stays and nothing is reported.
+			if (outcome === "absent") continue;
+			// Each reason is one this manager can read for itself. A store that kept the transcript for a
+			// reason of its own — it cannot compare what it deletes, or a live session still writes it —
+			// says so in its own log; this one does not guess at it.
+			keep(
+				journal,
+				outcome === "changed"
+					? "the stored transcript is not the one the rolled-away write left"
+					: !markIsMine()
+						? "the journal was taken up again after the rollback marked it"
+						: this.#boundToJournal(journal)
+							? "the session is bound to this journal again"
+							: "the store kept it: it did not delete the bytes the rolled-away write left",
+				wrote.bytes,
+			);
+		}
+		return left;
+	}
+
+	/**
+	 * What the store itself says it holds at `journal` right now, for the check a retirement makes before it
+	 * deletes: the backend's own fresh byte length, `"absent"` for a key it reports empty, and `"unknown"` for a
+	 * store that cannot answer. A store that cannot be asked does not have its journals deleted: a delete that
+	 * cannot be compared is a delete of something nobody has read.
+	 */
+	async #storedSizeForRetirement(journal: string): Promise<number | "absent" | "unknown"> {
+		const storage = this.#storage;
+		try {
+			if (storage.readStoredSize) return await storage.readStoredSize(journal);
+			if (storage.readTextFrom) return (await storage.readTextFrom(journal, Number.MAX_SAFE_INTEGER, 0)).size;
+			return storage.statSync(journal).size;
+		} catch (error) {
+			if (isEnoent(error)) return "absent";
+			return "unknown";
+		}
+	}
+
+	/**
+	 * Mark `journal` for retirement: a rollback left the state it belonged to. `wrote` is the exact content the
+	 * write whose acknowledgement proved it durable left at it. Without one, the mark takes the content this
+	 * manager's own last whole write left there ({@link #journalsWritten}); with neither, it states no content
+	 * and authorises no delete until an acknowledgement states one. A key the store holds nothing at is one
+	 * nothing was written to yet, so nothing a peer writes there later is this manager's to delete.
+	 */
+	#abandonJournal(journal: string | undefined, wrote?: StoredContentIdentity): void {
+		if (journal === undefined) return;
+		// A new object every time: the retirement compares the mark it read with the mark at the journal when
+		// the store is about to delete, and a mark made since is not the one it was asked to retire.
+		this.#abandonedJournals.set(journal, {
+			wrote: wrote ?? this.#abandonedJournals.get(journal)?.wrote ?? this.#journalWrittenIdentity(journal),
+		});
+	}
+
+	/**
+	 * `journal` is the session's own again — a rollback into it, a switch into it, a load of it — so no
+	 * acknowledgement of a write that was rolled away retires it. A journal this manager created at some point is
+	 * still a conversation someone resumes once the session binds to it again.
+	 */
+	#keepJournal(journal: string | undefined): void {
+		if (journal === undefined) return;
+		this.#abandonedJournals.delete(journal);
+	}
+
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
+		// The journal this manager binds to is a conversation in use, not one a rolled-away write may retire.
+		this.#keepJournal(this.#sessionFile);
 		// Any change of file leaves the file this manager created: only `#resetToNewSession` marks one, after this.
 		this.#startedSessionFile = undefined;
 		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
@@ -7216,6 +7508,7 @@ export class SessionManager {
 						const options = { expectedSize: this.#expectedDiskSize, spendCost: body.spendCost };
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
+						this.#noteJournalWritten(targetPath, body);
 						break;
 					} catch (err) {
 						const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
@@ -7468,6 +7761,9 @@ export class SessionManager {
 				this.#assertHistoryLoaded("write the session file whole");
 				if (this.#sessionOwnedElsewhere() && !this.#moveOffSessionFile("open-elsewhere")) return "skipped";
 				const sessionFile = this.#sessionFile;
+				// The binding this write is issued for: its acknowledgement states something about this journal of
+				// this session, and about no other. A rollback that put another one back reads none of it.
+				const sessionId = this.#sessionId;
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
 				// A recovery could not read this journal: read it before stating a size again (see #takeInJournalSync).
@@ -7495,6 +7791,10 @@ export class SessionManager {
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 						spendCost: body.spendCost,
 					};
+					// The bytes this write is leaving at this journal, for a rollback that abandons it before the
+					// write answers: a write that does not land leaves the record stating bytes the store does
+					// not hold, which keeps the transcript rather than removing it.
+					this.#noteJournalWritten(sessionFile, body);
 					try {
 						await (this.#storage.writeLinesAtomic
 							? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
@@ -7543,13 +7843,21 @@ export class SessionManager {
 					if (this.#diskEpoch !== epoch) {
 						try {
 							if (await this.#bodyMatchesStorage(sessionFile, body)) {
+								if (sessionFile !== this.#sessionFile || sessionId !== this.#sessionId) {
+									// The acknowledgement came after a rollback ended the binding it was issued for: it
+									// states no size, and no other state, for the binding this manager holds now. It
+									// retires only a journal a rollback abandoned ({@link #abandonedJournals}) and only
+									// while the store still holds exactly the bytes this write left there. A journal
+									// the session kept, switched into or saved is a conversation someone reads, even
+									// where this manager created it, so it is left and reported.
+									if (this.#abandonedJournals.has(sessionFile)) {
+										this.#abandonJournal(sessionFile, bodyContentIdentity(body));
+										await this.retireAbandonedJournals();
+									}
+									return "skipped";
+								}
 								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
-								if (
-									this.#released &&
-									sessionFile === this.#sessionFile &&
-									this.#allEntriesHandedToStorage() &&
-									!this.#rewriteRequired
-								) {
+								if (this.#released && this.#allEntriesHandedToStorage() && !this.#rewriteRequired) {
 									this.#materializeOwnFreshBreadcrumb();
 								}
 								published = true;
@@ -7887,6 +8195,9 @@ export class SessionManager {
 		bytes: number,
 		spend: SessionSpend | undefined,
 	): void {
+		// What this journal holds once these bytes land, for a rollback that abandons it: an append that fails
+		// leaves the record saying more than the store holds, which keeps the transcript rather than removing it.
+		this.#noteJournalAppended(this.#sessionFile, chunk, bytes);
 		// File writers apply the bytes to the OS page cache before returning,
 		// so a software crash right after still keeps them.
 		if (writer.appendSync && !this.#storage.defersSyncPublish) {
@@ -8603,11 +8914,26 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		const previousSessionFile = this.#sessionFile;
+		// A journal this manager started for the state being rolled away from is left by the rollback: whether the
+		// store committed it already or commits it later, it is retired, not kept ({@link retireAbandonedJournals}).
+		if (
+			previousSessionFile !== undefined &&
+			this.#startedSessionFile === previousSessionFile &&
+			snapshot.sessionFile !== previousSessionFile
+		) {
+			this.#abandonJournal(previousSessionFile);
+		}
+		// The journal the rollback puts back is the conversation again: nothing retires it later.
+		this.#keepJournal(snapshot.sessionFile);
 		// A rollback is uncertain: what ran while the snapshot was out is not known to be undone.
 		this.#dropStartedSessionFile();
 		this.#rollbacks++;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
+		// An atomic rewrite still in flight for the state rolled away from must not publish: its commit guard
+		// holds the epoch this bump leaves behind ({@link #runFencedAtomicRewrite}), so the late write commits
+		// nothing and takes its own temporary file with it.
+		this.#diskEpoch++;
 		this.#clearDiskError();
 
 		this.#cwd = snapshot.cwd;
@@ -10018,6 +10344,8 @@ export class SessionManager {
 	 * session, the directory, the id and the sessions left it had.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+		const rollbacks = this.#rollbacks;
+		const switchCancels = this.#sessionSwitchCancels;
 		const refused = this.#refusedSessionSwitch;
 		const abandoning =
 			options?.drop === true ||
@@ -10058,6 +10386,11 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
+		// The caller stopped waiting for this call (its bound on the store, or its user's cancel) and rolled this manager
+		// back to the state it held before ({@link restoreState}): the switch it gave up never happens.
+		if (this.#rollbacks !== rollbacks || this.#sessionSwitchCancels !== switchCancels) {
+			throw new Error("The switch to a new session was abandoned: the manager was rolled back while it waited.");
+		}
 		const left = { id: this.#sessionId, file: this.#sessionFile };
 		// The new session's directory is made before anything changes (#resetToNewSession): one it cannot make leaves
 		// the manager as it was, and the session it is on unrecorded as left.
@@ -10354,24 +10687,27 @@ export class SessionManager {
 	}
 
 	/**
-	 * Delete `sessionFile`, a journal this manager wrote for a session transition that rolled back before it committed
-	 * (a branch's copy, a new session's first write): the manager went back to the session it had, so the copy is a
-	 * second resumable journal of nothing the user went on with. Waits first for the writer the rollback let go of and
-	 * for an artifacts copy into it, so neither recreates the file or its tree after the delete. A file that is already
-	 * gone (`ENOENT`) counts as deleted, and nothing is thrown for it. Refuses the file the manager holds.
+	 * Retire `sessionFile`, a journal this manager wrote for a session transition that rolled back before it
+	 * committed (a branch's, a fork's or a `/btw` promotion's copy, a fork's whole copy): the manager went back to
+	 * the session it had, so the copy is a second resumable journal of nothing the user went on with. It goes
+	 * through the conditional delete every journal a rollback abandoned goes through ({@link #retireMarked}): the
+	 * store deletes it only while it holds exactly the bytes this manager's writes left there, the session is not
+	 * bound to it, and no live holder has its lease. Anything else — another writer's save, a store that cannot
+	 * compare, a failure — is kept, and the paths that hold it are returned for the caller to name in its failure
+	 * ({@link transcriptsLeftAfterRollback}); empty when the copy is gone. Waits first for the writer the rollback
+	 * let go of and for an artifacts copy into it, so neither recreates the file or its tree after the delete.
+	 * Refuses the file the manager holds.
 	 */
-	async deleteRolledBackSessionFile(sessionFile: string): Promise<void> {
+	async deleteRolledBackSessionFile(sessionFile: string): Promise<readonly string[]> {
 		if (this.#sessionFile !== undefined && sameSessionKey(this.#storage, this.#sessionFile, sessionFile)) {
 			throw new Error(`Cannot delete "${sessionFile}": it is the session file this manager holds.`);
 		}
 		await Promise.all(this.#writersClosing);
 		if (this.#pendingArtifactCopy?.sessionFile === sessionFile) await this.#pendingArtifactCopy.done;
 		artifactsCopyOwed.delete(path.resolve(sessionFile));
-		try {
-			await SessionManager.deleteSessionFile(sessionFile, this.#storage);
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+		this.#abandonJournal(sessionFile);
+		const mark = this.#abandonedJournals.get(sessionFile);
+		return mark ? this.#retireMarked([[sessionFile, mark]]) : [];
 	}
 
 	/**
@@ -10457,17 +10793,21 @@ export class SessionManager {
 			this.#sessionFile = oldSessionFile;
 			this.restoreState({ ...source, entries: [...this.#entries], leafId: this.#index.leafId() });
 			// What the failed write left (a file its verification refused, a sibling it moved to) is no session to
-			// resume: the fork never was one.
+			// resume: the fork never was one. It goes through the conditional delete, and what that keeps is named.
+			const left: string[] = [];
 			for (const file of new Set([forkFile, failedFile])) {
 				if (file === undefined || file === oldSessionFile) continue;
-				await this.deleteRolledBackSessionFile(file).catch((cleanupError: unknown) => {
+				try {
+					left.push(...(await this.deleteRolledBackSessionFile(file)));
+				} catch (cleanupError) {
 					logger.warn("Failed to delete the file of a fork whose write failed", {
 						sessionFile: file,
 						error: describeThrown(cleanupError),
 					});
-				});
+					left.push(file);
+				}
 			}
-			throw error;
+			throw transcriptsLeftAfterRollback(error, left);
 		}
 		// The fork is the session now: the source is a session this manager left, and the terminal resumes the fork (or
 		// the sibling the write moved it to, which named itself already).
@@ -10858,7 +11198,11 @@ export class SessionManager {
 							// the working directory that go with it, and writes there: its caller reads these to learn
 							// where the session is, and a manager that named the source would write a journal nobody
 							// reads while the conversation sits in the one at the destination.
-							this.#nameMovedJournal(oldSessionFile, newSessionFile, { recordPrevious: true, keptBytes: true, recordLeft: false });
+							this.#nameMovedJournal(oldSessionFile, newSessionFile, {
+								recordPrevious: true,
+								keptBytes: true,
+								recordLeft: false,
+							});
 							this.#nameMovedWorkspace(resolvedCwd, nextSessionDir);
 							this.#rememberBreadcrumb(resolvedCwd, newSessionFile);
 							undoFailures.push(`Failed to move session file and rollback: ${describeThrown(rollbackErr)}`);
@@ -11718,10 +12062,10 @@ export class SessionManager {
 				return;
 			}
 			let failed = false;
-		// What this manager had said settled when this close began to hold its transcript. From then on the hold's
-		// end says it (see #heldSent, #dropHeld), and that end can come before this close returns: the 25P03 send
-		// below, or a send that another session's landed write starts while the drain below waits.
-		let settlesAtHold: number | undefined;
+			// What this manager had said settled when this close began to hold its transcript. From then on the hold's
+			// end says it (see #heldSent, #dropHeld), and that end can come before this close returns: the 25P03 send
+			// below, or a send that another session's landed write starts while the drain below waits.
+			let settlesAtHold: number | undefined;
 			try {
 				// The close's own work waits for this session's writes: the last publish, the writer's close, and the
 				// drain of the file it closes. A write the store never settles would hold it for ever, so it runs under
@@ -11745,7 +12089,7 @@ export class SessionManager {
 					!this.#exclusiveStop &&
 					this.#shouldHaveSessionFile()
 				) {
-				settlesAtHold = this.#journalSettles;
+					settlesAtHold = this.#journalSettles;
 					const held = await within(SESSION_WAIT.closeHold, this.#hold());
 					if (held !== "done") {
 						// The hold ran out of the close's bound. Reporting the original failure alone would hide which
@@ -11871,10 +12215,10 @@ export class SessionManager {
 				this.#forgetMoveOffs();
 				// The journal's last write (and its spend summary) has landed or failed: a reader may read its summary
 				// now. A held transcript settles when it is sent or dropped (see #heldSent, #dropHeld).
-			// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
-			// says so once: an end that came before this close returns already said it.
-			const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
-			if (!this.#heldBasis && !holdSettled) this.#settleJournal(this.#sessionFile);
+				// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
+				// says so once: an end that came before this close returns already said it.
+				const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
+				if (!this.#heldBasis && !holdSettled) this.#settleJournal(this.#sessionFile);
 			}
 			// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 			this.#releaseHeldPaths();
@@ -14894,6 +15238,15 @@ export class SessionManager {
 	 */
 	rollbackCount(): number {
 		return this.#rollbacks;
+	}
+
+	/**
+	 * Stops a switch this manager waits in: a {@link newSession} blocked closing the old writer, or on the store,
+	 * switches nothing once it resumes. A transition that gives up calls this before it decides whether to roll the
+	 * manager back, because a switch that has not changed the path yet leaves {@link restoreState} nothing to undo.
+	 */
+	cancelSessionSwitch(): void {
+		this.#sessionSwitchCancels++;
 	}
 
 	/**

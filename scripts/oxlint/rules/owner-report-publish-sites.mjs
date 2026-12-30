@@ -42,6 +42,8 @@ const PUBLISH_SITES = {
 const WAKE_RELAY_SENDERS = {
 	"task/executor.ts": "the wake-turn relay answers the peer that woke the agent, and asks nothing back",
 	"irc/owner-report.ts": "the owner report by IRC asks nothing, so the owner's turn does not answer it",
+	"irc/bus.ts":
+		"the notice that the bus dropped a held message answers its sender for the recipient, and asks nothing back",
 };
 
 /**

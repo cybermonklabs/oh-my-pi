@@ -45,7 +45,7 @@ const parent = "WakeParent";
 const child = "WakeChild";
 const marker = "REPORT-FOR-THE-OWNER-ONCE-6631";
 const unconfirmed = "It is not a task result of this conversation.";
-const refusal = "is no longer the agent session this message was addressed to";
+const refusal = "is in progress in its session";
 const reportedLine = "Delivery: already reported to you by IRC message; not repeated here.";
 
 afterEach(() => {

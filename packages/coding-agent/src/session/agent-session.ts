@@ -244,6 +244,7 @@ import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
+import { type HeldStop, IrcBus, transitionRefusalReason } from "../irc/bus";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { IrcMessage, IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
@@ -519,9 +520,14 @@ import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance
 import {
 	commitRecordReceipts,
 	discardRecordReceipts,
+	heldIncomingRecord,
+	heldRecord,
 	IrcBridge,
 	type IrcBridgeHost,
+	type IrcContextMessage,
 	type IrcPendingSnapshot,
+	ircMessagesInContext,
+	ircRecordsForModel,
 } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
@@ -676,9 +682,10 @@ import {
 	type SessionJournalView,
 	SessionManager,
 	type SessionManagerStateSnapshot,
+	transcriptsLeftAfterRollback,
 } from "./session-manager";
 import { movesConversation } from "./session-listing";
-import { type IrcSessionDelivery, mintSessionInstanceId } from "./session-instance";
+import { type IrcHoldOutcome, type IrcSessionDelivery, mintSessionInstanceId } from "./session-instance";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
@@ -718,7 +725,7 @@ import {
 } from "./session-tools";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
 import type { KeptTurnMarkFailure, ShakeMode, ShakeResult } from "./shake-types";
-import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
+import { SESSION_LEASE_EXPIRY_MS, SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
 import { ToolChoiceQueue } from "./tool-choice-queue";
@@ -862,6 +869,51 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+/**
+ * How long a `/clear` or `/new` waits for the session's store to finish the writes it was given, and how long a held
+ * IRC write waits for its records to reach the store: the store's own bound on a writer, its lease's expiry. Past it
+ * another process may take the session over, and the write cannot be counted on.
+ */
+const STORE_WRITE_WAIT_MS = SESSION_LEASE_EXPIRY_MS;
+/** What the sender of a held write reads when the store did not confirm its records in time ({@link STORE_WRITE_WAIT_MS}). */
+const HELD_WRITE_NOT_CONFIRMED = `The recipient's transcript store did not confirm the message within ${STORE_WRITE_WAIT_MS / 1000} s, so it may not be kept. Send it again.`;
+/** What the sender of a held write reads when its records never reached the transcript ({@link AgentSession.holdIrcMessages}). */
+const HELD_WRITE_LOST =
+	"its session dropped the message's write before it reached the transcript (a stop or a transition of its run discarded the queued write), so the message is not held. Send it again.";
+
+/** A wait for the session's store that ended before the store answered ({@link AgentSession.cancelStoreWaits}). */
+class StoreWaitError extends Error {
+	constructor(readonly ended: "deadline" | "cancelled") {
+		super(
+			ended === "deadline"
+				? `the store did not finish within ${STORE_WRITE_WAIT_MS / 1000} s, its own write bound`
+				: "the wait for the store was cancelled",
+		);
+		this.name = "StoreWaitError";
+	}
+}
+
+/**
+ * Tool calls whose model step's IRC context a session keeps by call id ({@link AgentSession.ircMessagesAnsweredBy});
+ * the oldest go beyond it. A call reads its step's record as it runs, right after that step. An `eval` call pins its
+ * step's record instead ({@link AgentSession.holdIrcStepContext}), since a background cell can write after any number
+ * of later calls, and a later step can give a call the same id.
+ */
+const IRC_STEP_CONTEXT_CAP = 256;
+/**
+ * Pinned step records a session keeps ({@link AgentSession.holdIrcStepContext}), whatever runs them: `async.maxJobs`
+ * can lift the running-job limit (`0`), and a cell with `timeout: 0` can run for good. The oldest pin past it is
+ * released: its cell's later peer message answers nothing, as for a record that is gone. It is above the default job
+ * limit (`async.maxJobs`, 100), so a session within that limit keeps every pin.
+ */
+export const IRC_PINNED_STEP_CAP = 128;
+
+/** The IRC messages one model step's request sent ({@link AgentSession.ircMessagesAnsweredBy}). */
+interface IrcStepContext {
+	/** `#sessionGeneration` when the step ran: a step of a conversation a transition left is no latest step. */
+	sessionGeneration: number;
+	messages: readonly IrcContextMessage[];
+}
 
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -985,11 +1037,16 @@ interface AgentEventPause extends AsyncDisposable {
 	 * manager of its own (unless the journal was dropped), never when the session's manager holds that file (then as
 	 * "current"). The returned promise settles once they are written; a later release, or the pause's disposal, waits
 	 * for that write. A session disposed meanwhile takes nothing back: its disposal writes the kept events to the
-	 * journal the transition started on ({@link EventPauseForDispose}).
+	 * journal the transition started on ({@link EventPauseForDispose}). `wait: false` (a rollback a store wait ended):
+	 * the writes are queued, in order, and nothing waits for them, neither this call nor a later release or disposal.
+	 * `wait: "landed"` (a commit that leaves a journal): this call settles once the kept events are in that journal,
+	 * or handed to its store, not once the store drained them or the journal's writer closed; the rest of the write
+	 * goes on, in order, and nothing waits for it, as with `wait: false`.
 	 */
 	release(
 		destination: "current" | "outgoing",
 		outgoing?: { sessionFile: string | undefined; dropped?: boolean },
+		options?: { wait?: boolean | "landed" },
 	): Promise<void>;
 }
 /**
@@ -2008,6 +2065,8 @@ interface InstanceChangeState {
 	previous: string;
 	/** The id of the conversation the transition starts, which a commit installs. */
 	next: string;
+	/** The transition, as a sender refused meanwhile reads it ("a /clear"). */
+	transition: string;
 }
 
 /** What a prompt's dispatch takes beside its message and that message's expanded text (`AgentSession.#promptWithMessage`). */
@@ -2029,11 +2088,11 @@ interface PromptDispatchOptions extends Pick<
 	 * before each claim; false claims nothing. A caller's own prompt passes none.
 	 */
 	mayClaim?: () => boolean;
-		/**
-		 * The open observed turn this prompt's run goes on with (a compaction's auto-continue, which that turn holds
-		 * open for): one of the turn's own runs, so its claim takes nothing from it ({@link ObservedTurn.ownsRun}).
-		 */
-		continuesObservation?: TurnObservation;
+	/**
+	 * The open observed turn this prompt's run goes on with (a compaction's auto-continue, which that turn holds
+	 * open for): one of the turn's own runs, so its claim takes nothing from it ({@link ObservedTurn.ownsRun}).
+	 */
+	continuesObservation?: TurnObservation;
 }
 
 export class AgentSession implements SettingsScope, AgentViewSession {
@@ -2053,6 +2112,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #instanceChanges = new Set<InstanceChangeState>();
 	/** Settled, and cleared, once no instance change is open or the session is disposed ({@link waitForIrcAdmission}). */
 	#ircAdmission: PromiseWithResolvers<void> | undefined;
+	/**
+	 * The session instance a `/clear` committed after it dropped its conversation and could not write the reset
+	 * boundary ({@link #endClearedConversation}): the journal still reads the dropped conversation, so while the session
+	 * runs that instance it admits no IRC message ({@link #admitsIrcInstance}). It ends when the session leaves the
+	 * instance (`/new`, a switch, a later `/clear`, which also writes its boundary).
+	 */
+	#instanceWithoutResetBoundary: string | undefined;
+	/** The user's cancels of the store waits of a running `/clear` or `/new` ({@link cancelStoreWaits}). */
+	readonly #storeWaitCancels = new Set<() => void>();
+	/**
+	 * The held writes ({@link holdIrcMessages}) admitted whose write has not settled, also once their sender stopped
+	 * waiting at the store's bound: a `/clear` or `/new` waits for them after it stops admitting messages and before
+	 * it drops anything, so each reaches the journal it was admitted to ahead of the reset boundary or the switch, and
+	 * a write past its sender's bound never lands on the new side of a boundary.
+	 */
+	readonly #admittedHeldWrites = new Set<Promise<unknown>>();
+	/**
+	 * Records of held writes that have not reached the transcript yet: a queued write that a stop (its new prompt
+	 * generation) or a transition discards never leaves its record here, and the write answers its sender that the
+	 * message is not held ({@link holdIrcMessages}).
+	 */
+	readonly #unlandedHeldRecords = new WeakSet<AgentMessage>();
 	/**
 	 * Session-instance id of the conversation this session runs (`session/session-instance.ts`): the id IRC
 	 * delivery admits by. Set at construction (a revive passes its parked record's), and renewed when the
@@ -2854,6 +2935,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
 	/**
+	 * The transcript append of each custom record (an IRC message's, a hold record), as `#queueMessageEndPersistence`
+	 * queued it: it rejects when the append fails, so a hand-back that needs the record on disk sees the failure.
+	 */
+	readonly #customPersistence = new WeakMap<AgentMessage, Promise<void>>();
+	/**
 	 * Cancellation for scheduled post-prompt work, one controller per prompt generation. A stop
 	 * aborts only the generations it ended: one shared controller would abort the signal a newer
 	 * announced attempt holds, which scoping the stop's *wait* cannot prevent — the wait and the
@@ -3040,6 +3126,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 	/** Bumped by every user interrupt (abort with {@link USER_INTERRUPT_LABEL}), live run or not. */
 	#userInterruptCount = 0;
+	/**
+	 * The IRC messages each recent model step's request sent, by the id of each tool call of the step's reply
+	 * ({@link #recordModelStepIrcContext}), oldest first; at most {@link IRC_STEP_CONTEXT_CAP} calls.
+	 */
+	readonly #ircStepContexts = new Map<string, IrcStepContext>();
+	/**
+	 * The step records `eval` calls pinned ({@link holdIrcStepContext}), by each pin's own key, oldest first; at most
+	 * {@link IRC_PINNED_STEP_CAP}. A pin is the step's own: a later step that gives a call the same id records under
+	 * that id ({@link #ircStepContexts}), never over a pin.
+	 */
+	readonly #pinnedIrcSteps = new Map<string, IrcStepContext>();
+	/** Pins made so far: the next pin's key ({@link #pinnedIrcSteps}). */
+	#ircStepPins = 0;
+	/** The latest model step's record ({@link #ircStepContexts}), for a call no recorded reply holds. */
+	#latestIrcStepContext: IrcStepContext | undefined;
 	/** Extension asides sent with `triggerTurn` (see {@link #strandedRecordWakes}). */
 	readonly #turnRequestingAsides = new WeakSet<AgentMessage>();
 	/**
@@ -3508,8 +3609,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-streaming session, so without this guard it would wake/fold into the still-old context
 			// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 			if (this.#unsubscribeAgent === undefined) return;
-			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped).
-			if (this.#routeStopped) return;
+			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped). The bus
+			// keeps a subagent's IRC messages until the stop can have ended, so it parks meanwhile.
+			if (this.#routeStopped) {
+				this.#returnStrandedIrcToBus();
+				return;
+			}
 			// An ACP client that defers agent-initiated turns owns the turn lifecycle: with no client
 			// prompt in flight it can neither show nor cancel a turn started here, and ACP v1 cannot
 			// represent one after its client turn ended. Leave the records queued, as the aside branches
@@ -3525,6 +3630,256 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			custody.release();
 		}
+	}
+
+	/**
+	 * After a route stop, hands the IRC messages the stopped run recorded and answered none of, and those still queued
+	 * here, back to the bus with the stop ({@link IrcBus.holdUndelivered}). A `model_cooldown` names its end
+	 * (`retryAtMs`): the bus delivers them again, in order, once that end passes, or once a run of this agent finds a
+	 * route. Another stop names none: the transcript marks them dropped, so no process gives them to the model again,
+	 * and the bus tells each sender at once that they are dropped. Either way this session owes them no turn
+	 * ({@link ircWakesPending}), so the lifecycle parks it instead of holding its conversation live, and a revive
+	 * answers them. The turn a message delivered again starts holds the stopped run's other input (a parent's steer, a
+	 * queued steer or follow-up) in its context, and answers it too. Only a subagent's: the main session never parks,
+	 * and its records wait for the next prompt. Under a wake hold the hold's release resumes them first.
+	 */
+	#returnStrandedIrcToBus(): void {
+		const agentId = this.#agentId;
+		const stop = this.#lastRouteStop;
+		if (agentId === undefined || stop === undefined || this.#agentKind !== "sub" || this.#ircWakeHolds > 0) return;
+		// The bus delivers through the process's registry: an agent it does not know keeps its records here.
+		if (AgentRegistry.global().get(agentId) === undefined) return;
+		this.#forgetAnsweredRunInput(agentId);
+		const { messages, unrecorded, kept } = this.#irc.takeHandBack(agentId);
+		const retryAtMs = stop.code === "model_cooldown" ? stop.retryAtMs : undefined;
+		this.#handBackToBus(agentId, messages, unrecorded, kept, { retryAtMs, reason: stop.reason });
+	}
+
+	/**
+	 * Drops each kept run input its agent answered with a peer message before its run ended (`IrcBusApi.answered`: one
+	 * that names it by `replyTo`, or one a model step sent with it in its request context).
+	 */
+	#forgetAnsweredRunInput(agentId: string): void {
+		const bus = IrcBus.global();
+		this.#irc.forgetAnsweredRunInput(agentId, message => bus.answered(agentId, message));
+	}
+
+	/**
+	 * Hands `messages` back to the bus with `stop` once the transcript has their records on disk: the bus holds messages
+	 * in memory only, so the transcript keeps them across a process exit or kill. `kept`: the stopped runs' records of
+	 * them, which those runs appended; then `unrecorded` (what was still queued here, recorded without a turn, as a
+	 * dispose records it; an extension aside has no sender to deliver it again), and the hold record naming the
+	 * messages, with this process's epoch: while the process runs, the model reads none of their records before it,
+	 * only the bus's delivery (ircRecordsForModel). A stop with no end marks them dropped instead, as their senders are
+	 * told. The bus holds them for the conversation that took them, read here before any write: a `/new` while the
+	 * transcript writes leaves them to no other conversation. A failed append of any of those records leaves the bus
+	 * nothing to hold: it tells each sender instead, and the transcript marks them dropped too, so that no later
+	 * process gives them to the model either (the hold record hides them only while this process runs, and can be on
+	 * disk when a record before it is not). A bus that throws while it takes them is logged, never left to reject.
+	 */
+	#handBackToBus(
+		agentId: string,
+		messages: IrcMessage[],
+		unrecorded: AgentMessage[],
+		kept: readonly AgentMessage[],
+		stop: HeldStop,
+	): void {
+		const bus = IrcBus.global();
+		const conversation = this.sessionManager.getSessionId();
+		const heldIds = messages.map(message => message.id);
+		const epoch = bus.heldEpoch();
+		const records =
+			heldIds.length > 0 ? [...unrecorded, heldRecord(heldIds, epoch, stop.retryAtMs === undefined)] : unrecorded;
+		const written = Promise.all([
+			...kept.map(record => this.#customPersistence.get(record)),
+			this.#recordWithoutTurn(records),
+		]);
+		this.#notifyIrcWakeHolds();
+		const failed = (error: unknown): void =>
+			logger.warn("IRC hand-back: the transcript write failed", { agentId, error: String(error) });
+		if (messages.length === 0) {
+			written.catch(failed);
+			return;
+		}
+		void written
+			.then(() => this.#durableTranscript())
+			.then(
+				() => bus.holdUndelivered(agentId, messages, { ...stop, conversation }),
+				(error: unknown) => {
+					failed(error);
+					if (stop.retryAtMs !== undefined && this.sessionManager.getSessionId() === conversation) {
+						this.#recordWithoutTurn([heldRecord(heldIds, epoch, true)]).catch(failed);
+					}
+					bus.holdUndelivered(agentId, messages, { ...stop, unsaved: String(error) });
+				},
+			)
+			.catch((error: unknown) =>
+				logger.warn("IRC hand-back: the bus did not take the messages", { agentId, error: String(error) }),
+			);
+	}
+
+	/**
+	 * A subagent's turn ended with no route stop and no retry following: the IRC input its runs kept, answered by none
+	 * (`IrcBridge.keepStoppedRunInput`), is settled once, now. What a run answered with the irc tool goes back to no
+	 * one; the rest goes back to the bus as a stop with no end, with the last run's outcome as its reason: the
+	 * transcript marks it dropped and each sender is told. The kept list is then empty, so the subagent owes no turn
+	 * and parks.
+	 */
+	#settleEndedTurnInput(event: AgentEndEvent): void {
+		const agentId = this.#agentId;
+		if (agentId === undefined || this.#agentKind !== "sub" || event.stop !== undefined) return;
+		if (AgentRegistry.global().get(agentId) === undefined) {
+			this.#irc.takeStoppedRunInput(agentId);
+			return;
+		}
+		this.#forgetAnsweredRunInput(agentId);
+		const { messages, kept } = this.#irc.takeStoppedRunInput(agentId);
+		if (messages.length === 0) return;
+		const last = event.messages.findLast(message => message.role === "assistant");
+		const reason =
+			last?.role === "assistant" && last.errorMessage
+				? last.errorMessage
+				: last?.role === "assistant" && last.stopReason === "aborted"
+					? "The run was aborted."
+					: "The run ended without an answer.";
+		this.#handBackToBus(agentId, messages, [], kept, { reason, errored: true });
+	}
+
+	/**
+	 * Returns once every record this session gave its transcript so far is written, and the transcript's pending writes
+	 * are flushed: on disk, or in the session store.
+	 */
+	async #durableTranscript(): Promise<void> {
+		await this.#messageEndPersistenceTail;
+		await this.sessionManager.flush();
+	}
+
+	/**
+	 * Records `messages`, which the IRC bus holds for this subagent while its route stop lasts, in its transcript
+	 * without a turn, with a hold record after them ({@link heldRecord}), and returns once the transcript has them on
+	 * disk: the bus reports a message held only then, so a process exit or kill keeps it, and the next process's turn
+	 * reads it. Rejects when the session is disposed. `conversation`: the session id the bus checked before it sent the
+	 * write here. When this session runs another conversation by now (a `/new` while the write was on its way to this
+	 * session's thread), it records nothing and answers `refused`: that conversation never gets the message. It does the
+	 * same where a delivery of a message is refused ({@link #admitsIrcInstance}): while a transition to another
+	 * conversation is pending, and once the session runs another conversation than the one the message was sent to
+	 * (after a `/clear`, which keeps the session id). While a transition is pending, or the session runs an instance
+	 * whose `/clear` could not write its reset boundary, it answers `{ failed }` with the reason instead: the sender
+	 * reads what is in progress, not that another conversation started. A `/clear` or `/new` that starts once the
+	 * write is admitted waits for it ({@link #admittedHeldWrites}), so the write reaches the journal it was admitted to
+	 * ahead of the reset boundary or the switch; that holds for a write whose sender stopped waiting too. A write
+	 * whose records never reach the transcript (a stop's new prompt generation discards the queued write) answers
+	 * `{ failed }`, never `held`.
+	 */
+	async holdIrcMessages(messages: readonly IrcMessage[], conversation?: string): Promise<IrcHoldOutcome> {
+		if (messages.length === 0) return "held";
+		// Admission first: a transition pauses this session's agent events (#pauseAgentEvents) while it runs, and its
+		// refusal names the transition, which a sender that sends again after one reads; the session was not replaced.
+		const refusal = this.#ircAdmissionClosed();
+		if (refusal !== undefined) return { failed: refusal };
+		if (!this.#unsubscribeAgent) throw new Error(RECORDS_LEFT_WITH_SESSION);
+		if (!messages.every(message => this.#admitsIrcInstance(message.toInstance))) return "refused";
+		if (conversation !== undefined && this.sessionManager.getSessionId() !== conversation) return "refused";
+		const ids = messages.map(message => message.id);
+		const records = [...messages.map(heldIncomingRecord), heldRecord(ids, IrcBus.global().heldEpoch())];
+		for (const record of records) this.#unlandedHeldRecords.add(record);
+		// The records go out in this step, admitted: their writes carry the prompt generation of now.
+		const written = (async () => {
+			await this.#recordWithoutTurn(records);
+			await this.#durableTranscript();
+			return records.every(record => !this.#unlandedHeldRecords.has(record));
+		})();
+		this.#admittedHeldWrites.add(written);
+		const settled = (): void => void this.#admittedHeldWrites.delete(written);
+		void written.then(settled, settled);
+		// A store that never answers would keep the sender waiting for good: past the store's own write bound the
+		// sender gets a failed receipt that says to send the message again. The records may still reach the
+		// transcript later, so the agent can then read the message twice; never after a reset boundary or in another
+		// journal, as a `/clear` or `/new` waits for the write before it drops anything.
+		const landed = await this.#waitForStore(written, false).catch((error: unknown) => {
+			throw error instanceof StoreWaitError ? new Error(HELD_WRITE_NOT_CONFIRMED, { cause: error }) : error;
+		});
+		return landed ? "held" : { failed: HELD_WRITE_LOST };
+	}
+
+	/**
+	 * Waits, before a `/clear` or `/new` drops anything, for the held writes admitted before it closed admission
+	 * ({@link #admittedHeldWrites}): each answers `held` once its records are on the journal it was admitted to, so
+	 * each gets there ahead of the reset boundary or the switch, and ahead of a stop whose new prompt generation would
+	 * discard its queued write. The wait ends at the store's own write bound or the user's cancel: nothing is dropped
+	 * yet, so the command stops there, its instance change rolls back, and the conversation is unchanged.
+	 */
+	async #waitForAdmittedHeldWrites(
+		command: "/clear" | "/new" | "a session switch" | "a copy of this conversation",
+	): Promise<void> {
+		if (this.#admittedHeldWrites.size === 0) return;
+		try {
+			await this.#waitForStore(Promise.allSettled(this.#admittedHeldWrites), true);
+		} catch (error) {
+			throw new Error(
+				error instanceof StoreWaitError && error.ended === "cancelled"
+					? `${command} was cancelled while a peer message's write to the transcript had not persisted. The conversation is unchanged.`
+					: `${command} stopped: a peer message's write to the transcript did not persist (${error instanceof Error ? error.message : String(error)}). The conversation is unchanged; run ${command} again.`,
+				{ cause: error },
+			);
+		}
+	}
+
+	/**
+	 * The error a stopped transition ends with, once the journals its rollback abandoned are retired
+	 * ({@link SessionManager.retireAbandonedJournals}): a journal the store committed before the stop is removed
+	 * here, and only where the store deleted exactly the bytes that write left. So "The conversation is
+	 * unchanged" is said only when nothing of the transcript the transition started is left: every journal the
+	 * retirement kept, for any reason, is named instead. A retirement that cannot say what it did — it ran past
+	 * the store's own write bound, or it failed — names every journal still marked, since none of them has been
+	 * proved gone.
+	 *
+	 * Any rejection is such a stop, an `Error` or not: the rollback left the same journal behind whatever the
+	 * value was. A value that is not an `Error` carries no message to extend, so it is returned as it is when
+	 * the retirement left nothing, and is the cause of the error that names what it left when it did.
+	 */
+	async #reportStoppedTransition(error: unknown): Promise<unknown> {
+		const left = await this.#waitForStore(this.sessionManager.retireAbandonedJournals(), false).catch(() =>
+			this.sessionManager.abandonedJournals(),
+		);
+		return transcriptsLeftAfterRollback(error, left);
+	}
+
+	/**
+	 * Waits for `write`, a write of the session's store, no longer than {@link STORE_WRITE_WAIT_MS}, nor, when
+	 * `cancellable`, past the user's cancel ({@link cancelStoreWaits}); then rejects with a {@link StoreWaitError}. Only
+	 * the wait ends: the write goes on.
+	 */
+	async #waitForStore<T>(write: Promise<T>, cancellable: boolean): Promise<T> {
+		void write.catch(() => undefined);
+		const ended = Promise.withResolvers<never>();
+		const timer = setTimeout(() => ended.reject(new StoreWaitError("deadline")), STORE_WRITE_WAIT_MS);
+		const cancel = (): void => ended.reject(new StoreWaitError("cancelled"));
+		if (cancellable) this.#storeWaitCancels.add(cancel);
+		try {
+			return await Promise.race([write, ended.promise]);
+		} finally {
+			clearTimeout(timer);
+			this.#storeWaitCancels.delete(cancel);
+		}
+	}
+
+	/** Whether a `/clear` or `/new` waits for the session's store now ({@link cancelStoreWaits}). */
+	get isWaitingForStore(): boolean {
+		return this.#storeWaitCancels.size > 0;
+	}
+
+	/**
+	 * The user's cancel of a `/clear` or `/new` that waits for the session's store before it drops the conversation:
+	 * the transition stops and the conversation is unchanged. The writes themselves go on. A wait after the drop (the
+	 * flush of `/clear`'s reset boundary) is not cancelled: there no rollback is clean, and it ends at the store's own
+	 * write bound. False when nothing waits.
+	 */
+	cancelStoreWaits(): boolean {
+		if (this.#storeWaitCancels.size === 0) return false;
+		// Each cancel rejects its wait; the wait leaves the set in its own finally, after this loop.
+		for (const cancel of this.#storeWaitCancels) cancel();
+		return true;
 	}
 
 	/**
@@ -3615,19 +3970,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  does not belong in here: {@link #preserveAdvisorCard} falls through to this writer by
 	 *  design, and parking on `isStreaming` alone is the mutant that fails three cases expecting a
 	 *  visible card (measured over the advisor-and-stop suite, 463/11 against 472/2). */
-	#recordWithoutTurn(records: readonly AgentMessage[]): void {
-		if (records.length === 0) return;
+	#recordWithoutTurn(records: readonly AgentMessage[]): Promise<void> {
+		if (records.length === 0) return Promise.resolve();
 		if (!this.#unsubscribeAgent) {
 			this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
-			return;
+			return Promise.resolve();
 		}
 		const replacements = this.#prepareInputMessages(records);
 		const settled = this.#settleInputMessages(records);
 		this.#onInputMessagesEmitted(records, replacements);
+		// Each record's own append, which its message end queues as it is emitted: a failed one rejects the result.
+		const appends: Promise<void>[] = [];
 		const emit = (record: AgentMessage): void => {
 			this.#withoutTurnRecords.add(record);
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
+			const append = this.#customPersistence.get(record);
+			if (append) appends.push(append);
 			commitRecordReceipts([record]);
 		};
 		for (const record of records) {
@@ -3638,6 +3997,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				emit(record);
 			}
 		}
+		// Most callers do not await this: a failed append must not reach the process as an unhandled rejection, which
+		// ends the session and every subagent in its process (issue #4499). A caller that awaits still sees it.
+		const appended = Promise.all(appends).then(() => {});
+		void appended.catch(() => undefined);
+		return appended;
 	}
 
 	/** Re-validates a #sessionGeneration snapshot captured before an aside/SDK call's await.
@@ -5011,7 +5375,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
-		this.#transformContext = config.transformContext ?? (messages => messages);
+		// One copy of each IRC message goes to the model however the session was built (through the SDK or not): its
+		// agent's request context and every side request's pass through the same filter first (#ircRecordsForModel).
+		const transformContext = config.transformContext;
+		this.#transformContext = (messages, signal) => {
+			const sent = this.#ircRecordsForModel(messages);
+			return transformContext ? transformContext(sent, signal) : sent;
+		};
+		const requestContext = this.agent.transformContext;
+		this.agent.transformContext = async (messages, signal) => {
+			const sent = this.#ircRecordsForModel(messages);
+			return requestContext ? await requestContext(sent, signal) : sent;
+		};
 		const sideStreamFn = config.sideStreamFn ?? carriedTicketStreamFn;
 		// Compaction summaries, handoff documents, branch summaries and side
 		// turns all reach a provider through this one function, outside any
@@ -5404,6 +5779,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.recordPrimaryModelCall(prompt);
 			this.#recordModelCallSystemPrompt(this.#tools.baseOfSystemPrompt(prompt));
 		});
+		this.agent.setOnModelStepContext((reply, context) => this.#recordModelStepIrcContext(reply, context));
 		this.agent.setCapturePreparedModelCall(draft => {
 			const listener = this.#unsubscribeAgent;
 			if (!listener) return;
@@ -7913,9 +8289,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#routeStopped = false;
 		} else if (event.type === "agent_end") {
 			this.#routeStopped = event.stop !== undefined;
+			const lastAnswer = event.messages.findLast(message => message.role === "assistant");
+			const answered =
+				event.stop === undefined &&
+				lastAnswer?.role === "assistant" &&
+				lastAnswer.stopReason !== "error" &&
+				lastAnswer.stopReason !== "aborted";
+			if (this.#agentKind === "sub") {
+				// A run that answered had in its context what the runs before it took. One that failed or that its route
+				// stopped answered none of its input: a retry run's context holds that input only, so a subagent keeps it
+				// across the turn's runs and hands it back to the bus, with what is still queued, once a stop settles
+				// (#returnStrandedIrcToBus).
+				if (answered) this.#irc.answeredRunInput();
+				else this.#irc.keepStoppedRunInput(event.messages);
+			}
 			if (event.stop) {
 				this.#lastRouteStop = event.stop;
 				this.#lastRouteStopRun = this.#runCount;
+			} else if (
+				this.#agentId !== undefined &&
+				this.#agentKind === "sub" &&
+				event.messages.some(
+					message =>
+						message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted",
+				)
+			) {
+				// A route answered this agent: what the bus keeps for it after an earlier stop can be answered too.
+				IrcBus.deliverHeld(this.#agentId);
 			}
 			if (this.#drainedAsideRun && !this.agent.state.isStreaming) this.#clearDrainedAsideRun(this.#drainedAsideRun);
 		}
@@ -8149,6 +8549,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			});
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
+		if (message.role === "custom") this.#customPersistence.set(message, pending);
 		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
 	}
@@ -8525,16 +8926,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const { promptGeneration, sessionGeneration, journal } = origin;
 		// Drained events keep their place ahead of later paused events, including when disposal takes over.
 		const held = this.#conversationHold;
+		const sameJournal = this.#isOriginJournal(origin);
+		// A held write's record is answered for from the journal it was admitted to ({@link holdIrcMessages}), so a
+		// transition that has left that journal neither keeps it for its release nor parks it behind one: it goes
+		// into that journal now, and its sender reads what the journal holds rather than what the transition did.
+		const heldRecordForLeftJournal = !sameJournal && this.#unlandedHeldRecords.has(message);
 		if (
 			held?.state === "held" &&
 			held.sessionGeneration === sessionGeneration &&
 			(drained || this.#parkedWrites.length === 0) &&
+			!heldRecordForLeftJournal &&
 			this.#eventPause?.keepWrite(message, drained) === true
 		) {
 			return;
 		}
-		const sameJournal = this.#isOriginJournal(origin);
-		if (this.isSessionTransitioning && (!sameJournal || this.#parkedWrites.length > 0)) {
+		if (this.isSessionTransitioning && !heldRecordForLeftJournal && (!sameJournal || this.#parkedWrites.length > 0)) {
 			this.#parkWrite({ kind: "message", args: [message, origin, drained] });
 			return;
 		}
@@ -8546,7 +8952,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const reply = await this.#settleCapturedReply(message, origin);
 				if (!this.#parkReply(reply)) await this.#placeReply(reply);
 			} else if (journal.file !== undefined) {
-				await this.#writeLeft(journal, [message], message);
+				if (await this.#writeLeft(journal, [message], message)) this.#unlandedHeldRecords.delete(message);
 			}
 			return;
 		}
@@ -8617,6 +9023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "custom" ? message.tag : undefined,
 					startedTurn || undefined,
 				);
+				this.#unlandedHeldRecords.delete(message);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -11226,6 +11633,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: AgentEndSettleOptions,
 	): Promise<void> {
 		this.#settledAgentEnds.add(event);
+		// A final end with no route stop: no run of this turn answers what its runs kept any more.
+		if (!options?.willContinue) this.#settleEndedTurnInput(event);
 		// This run's own end supersedes any end an earlier run left open for a continuation.
 		this.#continuationAgentEnd = undefined;
 		// Tagged isTerminal so subscribers can tell final settles from scheduled
@@ -12150,15 +12559,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const release = async (
 			destination: "current" | "outgoing",
 			outgoing?: { sessionFile: string | undefined; dropped?: boolean },
+			options?: { wait?: boolean | "landed" },
 		): Promise<void> => {
 			if (released) return await hold.written();
 			released = true;
 			hold.members--;
 			if (hold.members > 0) {
-				if (destination === "outgoing") await hold.handOff(outgoing);
+				if (destination !== "outgoing") return;
+				const handed = hold.handOff(outgoing);
+				// `wait: false`: the hand-off's writes are queued, in order, and nothing waits for them here either. A
+				// hand-off under `wait: "landed"` is waited for whole, as one with no option is.
+				if (options?.wait === false) {
+					void handed.catch(error =>
+						logger.warn("Writing a transition's kept events failed", { error: String(error) }),
+					);
+					return;
+				}
+				await handed;
 				return;
 			}
-			await hold.release(destination, outgoing);
+			await hold.release(destination, outgoing, options);
 		};
 		return {
 			drain: () => hold.drain(),
@@ -12254,17 +12674,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const release = async (
 			destination: "current" | "outgoing",
 			outgoing?: { sessionFile: string | undefined; dropped?: boolean },
+			options?: { wait?: boolean | "landed" },
 		): Promise<void> => {
 			if (released) return await written;
 			// Disposed meanwhile: the disposal writes the kept events to the checkpoint's journal (it may not have reached
 			// that step yet, so they stay kept); the session takes nothing back, and stays unsubscribed.
 			if (this.#isDisposed) return;
 			const messages = end();
-			written = Promise.all([handedOff, this.#releaseKept(destination, outgoing, checkpointJournal, messages)])
+			// The release queues the writes in its first synchronous step, so the order holds whoever waits.
+			// Settles once the events are in their journal, or handed to its store, and at the latest with the write.
+			const landed = Promise.withResolvers<void>();
+			const write = Promise.all([
+				handedOff,
+				this.#releaseKept(destination, outgoing, checkpointJournal, messages, landed.resolve),
+			])
 				.then(() => {})
 				.finally(() => {
+					landed.resolve();
 					if (this.#eventPause === forDispose) this.#eventPause = undefined;
 				});
+			if (options?.wait === false || options?.wait === "landed") {
+				void write.catch(error =>
+					logger.warn("Writing a transition's kept events failed", { error: String(error) }),
+				);
+				if (options.wait === "landed") await landed.promise;
+				return;
+			}
+			written = write;
 			await written;
 		};
 		const hold: AgentEventHold = {
@@ -12298,6 +12734,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outgoing: { sessionFile: string | undefined; dropped?: boolean } | undefined,
 		checkpointJournal: WriteJournal,
 		messages: AgentMessage[],
+		landed?: () => void,
 	): Promise<void> {
 		const heldFile = this.sessionManager.getSessionFile();
 		const stays =
@@ -12348,7 +12785,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await Promise.all(ownedWrites);
 		if (outgoing && !outgoing.dropped) {
 			await this.placeParkedForLeftJournal(checkpointJournal);
-			await this.#writeToLeftJournal(checkpointJournal, ordinary);
+			// The records the journal took hold their senders' messages, whatever the transition then did: their
+			// marks go once that journal has them ({@link holdIrcMessages}).
+			if (await this.#writeToLeftJournal(checkpointJournal, ordinary, undefined, undefined, landed)) {
+				for (const message of ordinary) this.#unlandedHeldRecords.delete(message);
+			}
 		}
 	}
 
@@ -12369,7 +12810,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#parkedWrites.splice(index, 1);
 			if (write.kind === "reply") await this.#placeReply(write.owner);
-			else await this.#writeLeft(origin.journal, [write.args[0]], write.args[0], origin.branch);
+			else if (await this.#writeLeft(origin.journal, [write.args[0]], write.args[0], origin.branch)) {
+				this.#unlandedHeldRecords.delete(write.args[0]);
+			}
 		}
 	}
 
@@ -12378,13 +12821,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		messages: readonly AgentMessage[],
 		timing?: "deferred",
 		branch?: WriteBranch,
+		landed?: () => void,
 	): Promise<boolean> {
 		const file = journal.file;
 		if (file === undefined || this.#droppedWriteJournals.has(file)) return false;
 		if (messages.length === 0) return true;
 		const write = { unwritten: messages.length };
 		try {
-			await this.appendToOutgoingJournal(journal, messages, write, branch);
+			await this.appendToOutgoingJournal(journal, messages, write, branch, landed);
 		} catch (error) {
 			if (write.unwritten === 0) {
 				logger.warn("Closing the transcript a session transition left failed after its events landed", {
@@ -12704,6 +13148,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const file = journal.file;
 		if (messages.length === 0 || file === undefined || this.#droppedWriteJournals.has(file)) return;
 		await this.appendToOutgoingJournal(journal, messages, undefined, branch);
+		// The journal took them: a held record among them holds its sender's message (see {@link holdIrcMessages}).
+		for (const message of messages) this.#unlandedHeldRecords.delete(message);
 	}
 
 	/**
@@ -12791,6 +13237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		messages: readonly AgentMessage[],
 		write: { unwritten: number } = { unwritten: messages.length },
 		branch?: WriteBranch,
+		landed?: () => void,
 	): Promise<void> {
 		// A pause and the message queue can both send results to a journal the session has left.
 		const previous = this.#outgoingJournalWriteTail;
@@ -12825,6 +13272,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			manager.leaveFailureReportsToOwner();
 			try {
 				write.unwritten = await this.#appendKeptMessages(manager, messages, branch);
+				// In the journal, or handed to its store: a caller that waits only for that goes on here
+				// ({@link AgentEventPause.release} `wait: "landed"`), not after the drain and the close below.
+				try {
+					manager.flushSync();
+					landed?.();
+				} catch {
+					// Not in the journal yet: the flush below writes it or reports why not, and the caller waits for that.
+				}
 				await manager.flush();
 				write.unwritten = 0;
 			} finally {
@@ -13732,9 +14187,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//   - cancel this agent's async bash/task jobs so their completions can't
 		//     re-deliver stale tool output into the cleared conversation
 		//     (mirrors newSession()).
-		// The cleared context is another conversation: until it replaces this one the session refuses IRC
-		// messages, and from then on admits only those addressed to the new id.
-		using instanceChange = this.#beginInstanceChange();
+		// The cleared context is another conversation: until its reset boundary is on the journal the session refuses
+		// IRC messages, and from then on admits only those addressed to the new id.
+		using instanceChange = this.#beginInstanceChange("a /clear");
+		// A held write admitted before that answers `held` once its records are on the journal: let each get there,
+		// ahead of the boundary. The generation bump below would make the queued write of its records skip them. On a
+		// stop there the instance change rolls back: the conversation is unchanged and admits IRC messages again.
+		await this.#waitForAdmittedHeldWrites("/clear");
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks(plainTurnAbortReason("stop"));
 		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
@@ -13758,6 +14217,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			steps.failed(error);
 		}
 		steps.commit();
+		// The drop has no rollback, so from here every exit ends the reset as it would: it writes the reset boundary,
+		// and only then commits the cleared conversation's instance, which admits IRC messages again.
+		await using cleared = this.#endClearedConversation(instanceChange);
 		steps.run(() => this.#releaseDroppedInputReservations(queued));
 		// A completed maintenance release's hold has nothing left to put first.
 		steps.run(() => this.#maintenance.releaseQueuedDeliveryHolds());
@@ -13766,9 +14228,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()). The reset has no rollback, so the
 		// queued records go with the bump and any end held open for a turn one of them promised settles now.
+		// The instance commits only once the reset boundary is on the journal ({@link #endClearedConversation}).
 		this.#sessionGeneration++;
 		steps.run(() => this.#discardOutgoingIrcRecords(true));
-		steps.run(() => instanceChange.commit());
 		// Nothing a run prepared for the old transcript carries over into the cleared one.
 		this.#preparedRun = undefined;
 		this.#visibleCompactionPreview = undefined;
@@ -13818,10 +14280,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
-		steps.run(() => {
-			this.sessionManager.appendResetBoundary();
-			this.#contextStale = undefined;
-		});
+		// A boundary the store does not take is reported beside the commit, as every step after it is: the conversation
+		// is gone, so the reset resolves, and the session admits no IRC message until a boundary lands.
+		await steps.wait(() => cleared.writeBoundary());
 		// The manager reports a latched persistence failure once. A clear removes
 		// its previous hidden warning with the old context. Check only after the
 		// boundary append, whose full rewrite may already have recovered.
@@ -13834,6 +14295,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		this.#reportFailuresAfterCommit(steps, { moved: "Cleared the context", transition: "reset" }, options);
 		return { droppedCount };
+	}
+
+	/**
+	 * The end of a `/clear` that dropped its conversation ({@link #resetSessionContext}), on every exit, an exception
+	 * too: it writes the reset boundary, waits until the store has it, then commits the cleared conversation's
+	 * instance, which admits IRC messages again, so a message admitted from then on lands after the boundary.
+	 * `writeBoundary` ends it on the reset's own path; disposal ends it on any other exit. The user's cancel does not
+	 * end the wait for the boundary: the conversation is dropped, and a boundary the store then writes would leave the
+	 * session refusing peer messages for a journal that has it. When the boundary is not written (the append throws,
+	 * or the store reports the write failed, or does not confirm it within its own write bound), the journal may
+	 * still read the dropped conversation: the instance commits, the session admits no IRC message while it runs
+	 * that instance ({@link #instanceWithoutResetBoundary}), so senders get failed receipts, and the error is
+	 * reported: `writeBoundary` throws it, and the reset reports it beside its commit ({@link TransitionSteps}) and
+	 * resolves, since the conversation is gone; an exit that already throws logs it.
+	 */
+	#endClearedConversation(instanceChange: InstanceChange): AsyncDisposable & { writeBoundary(): Promise<void> } {
+		let ended: Promise<void> | undefined;
+		const end = async (): Promise<void> => {
+			try {
+				this.sessionManager.appendResetBoundary();
+				this.#contextStale = undefined;
+				// The manager records a failed write without throwing: only its flush, which reports the failure it
+				// latched, tells that the boundary is on the journal. Past the drop: the store's bound ends this wait,
+				// never the user's cancel.
+				await this.#waitForStore(this.sessionManager.flush(), false);
+			} catch (error) {
+				instanceChange.commit();
+				this.#instanceWithoutResetBoundary = this.#instanceId;
+				const reason = error instanceof Error ? error.message : String(error);
+				logger.error("/clear could not write its reset boundary: the session admits no IRC message", {
+					error: reason,
+				});
+				throw new Error(
+					`/clear dropped the conversation but could not write its reset boundary to the transcript (${reason}). ` +
+						"Until the session leaves this conversation (/new, /resume) or a later /clear writes its boundary, " +
+						"it accepts no peer message, and senders are told to send again.",
+					{ cause: error },
+				);
+			}
+			this.#instanceWithoutResetBoundary = undefined;
+			instanceChange.commit();
+		};
+		const writeBoundary = (): Promise<void> => {
+			ended ??= end();
+			return ended;
+		};
+		return {
+			writeBoundary,
+			[Symbol.asyncDispose]: async () => {
+				try {
+					await writeBoundary();
+				} catch {
+					// Logged where it failed; the exception the reset leaves with is the one to report.
+				}
+			},
+		};
 	}
 
 	// =========================================================================
@@ -15491,10 +16008,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/** `messages` with one copy of each IRC message, as the model reads them ({@link ircRecordsForModel}). */
+	#ircRecordsForModel(messages: AgentMessage[]): AgentMessage[] {
+		return ircRecordsForModel(messages, IrcBus.global().heldEpoch());
+	}
+
 	/**
 	 * `messages` as a request's context sends them, before the extensions' `context` hooks read it: without the
 	 * instruction-section notices of a restored transcript prompt the session released
-	 * ({@link SessionTools.withoutReleasedSectionNotices}).
+	 * ({@link SessionTools.withoutReleasedSectionNotices}). The session's own filter has already left one copy of each
+	 * IRC message ({@link ircRecordsForModel}).
 	 */
 	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
 		const filtered = this.#tools.withoutReleasedSectionNotices(messages);
@@ -15720,6 +16243,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			[Symbol.dispose]: () => {
 				if (this.#conversationHold !== hold) return;
 				if (hold.state === "held") {
+					// The transition gave up. The manager can still wait inside newSession() with the old writer's
+					// close held: its path has not changed yet, so the rollback below does not run, and the switch
+					// would land under this session instance once the close returns. This stops the switch itself.
+					this.sessionManager.cancelSessionSwitch();
 					this.#putBackConversation(
 						hold,
 						this.sessionManager.getSessionFile() !== hold.checkpoint.manager.sessionFile,
@@ -15738,7 +16265,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Put back the conversation a hold found: the manager's state when `restoreManager` is set, then the agent's
 	 * messages.
 	 */
-	#putBackConversation(hold: { readonly checkpoint: ConversationCheckpoint }, restoreManager: boolean, contextStale: { cause: unknown } | undefined): void {
+	#putBackConversation(
+		hold: { readonly checkpoint: ConversationCheckpoint },
+		restoreManager: boolean,
+		contextStale: { cause: unknown } | undefined,
+	): void {
 		if (restoreManager) {
 			// Also for a session disposed meanwhile: its closed manager then names the journal the session ended on
 			// (the one a resume hint and a reader take), not a transition's target it never committed to. It writes
@@ -22489,11 +23020,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The outgoing conversation is being dropped: from here, through the abort and the flushes, until the
 		// transition ends the session refuses IRC messages, and the new conversation gets its own id. One that
 		// does not commit keeps the original (an exception before the commit rolls the change back on disposal).
-		using instanceChange = this.#beginInstanceChange();
+		using instanceChange = this.#beginInstanceChange("a /new");
+		// Before the abort below, whose new prompt generation would discard their queued writes, and before the journal
+		// is left: a held write admitted before that reaches this journal, as its `held` receipt says.
+		await this.#waitForAdmittedHeldWrites("/new");
 		// Held until the new journal is published or the transition rolls back, on every exit: what the agent emits
 		// meanwhile is kept, not dropped. The jobs and provider states of the session left are retired at the commit.
 		await using eventPause = this.#pauseAgentEvents();
 		let advisorRecordersDetached = false;
+		// A store wait before the commit ended (its bound, or the user's cancel): the rollback does not wait on that
+		// store for the events the pause kept either. Their writes are queued in order, and go on.
+		let storeStopped = false;
 		await this.abort();
 		await this.#bash.flushPending();
 		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options.drop !== true });
@@ -22501,9 +23038,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The steps after the commit each run, and a failure among them is reported beside it ({@link TransitionSteps}).
 		const steps = new TransitionSteps(this.#countTransitionCommit);
 		let outgoingEventsWritten: Promise<void> | undefined;
-		// The journal the manager moved to, while the transition has not committed: one that does not commit deletes
-		// it, so no journal of a session nobody went on with is left for the resume picker.
-		let startedSessionFile: string | undefined;
 		// A /delete deletes the journal it leaves only once the new session committed: a new journal that fails to
 		// open leaves the session on the one it had, which the delete has not touched.
 		const droppedSessionFile = options.drop ? previousSessionFile : undefined;
@@ -22518,21 +23052,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// could not save does not hold the delete back; nor does any write meant for it start from here.
 					this.#droppedWriteJournals.add(droppedSessionFile);
 				} else {
-					await this.sessionManager.flush();
+					// The outgoing journal's writes finish before it is left, within the store's own write bound or until the
+					// user's cancel: past either, /new stops here, before anything is dropped.
+					await this.#waitForStore(this.sessionManager.flush(), true).catch((error: unknown) => {
+						if (!(error instanceof StoreWaitError)) throw error;
+						storeStopped = true;
+						throw new Error(
+							error.ended === "cancelled"
+								? "/new was cancelled while the transcript's writes had not persisted. The conversation is unchanged."
+								: `/new stopped: the transcript's writes did not persist (${error.message}). The conversation is unchanged; run /new again.`,
+							{ cause: error },
+						);
+					});
 				}
 				// The checkpoint is the state the flush left: a new journal that fails to open puts it back.
 				using conversation = this.#holdConversation();
-				const fileBefore = this.sessionManager.getSessionFile();
-				try {
-					await this.#journal.newSession({
+				// The manager leaves this journal and writes the new one's first entries: the same bound and cancel as the
+				// flush, before the commit. A stop there rolls the manager back, and a switch the manager has not made yet
+				// then never happens (its own check of rollbacks), so the conversation is unchanged. A journal the manager
+				// moved to is marked when the hold puts the conversation back, and the stop's report retires it.
+				await this.#waitForStore(
+					this.#journal.newSession({
 						...options,
 						additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-					});
-				} finally {
-					// Also when its first write failed after the manager moved to it.
-					const movedTo = this.sessionManager.getSessionFile();
-					if (movedTo !== fileBefore) startedSessionFile = movedTo;
-				}
+					}),
+					true,
+				).catch((error: unknown) => {
+					if (!(error instanceof StoreWaitError)) throw error;
+					storeStopped = true;
+					throw new Error(
+						error.ended === "cancelled"
+							? "/new was cancelled while the store had not opened the new transcript. The conversation is unchanged."
+							: `/new stopped: the store did not leave this transcript and open the new one (${error.message}). The conversation is unchanged; run /new again.`,
+						{ cause: error },
+					);
+				});
 				this.#throwIfDisposedDuringTransition();
 				// The rollback boundary of /new: nothing after this rolls it back. The new journal and its empty
 				// conversation are published in one step. The input queued for the session left stays queued, with its
@@ -22560,15 +23114,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Committed: a step below that throws keeps the new journal.
 				steps.commit();
 				for (const failure of observerFailures) steps.failed(failure);
-				startedSessionFile = undefined;
 				steps.run(() => this.#releaseDroppedInputReservations([...queued.steering, ...queued.followUp]));
 				// What the agent emitted after the flush was the session left's: its journal takes it, unless it is
-				// deleted.
+				// deleted. `/new` waits until the events are in that journal, or handed to its store, so it gives up the
+				// session only once the journal it left has them; it does not wait for that store's drain or the close
+				// of the journal's writer, so a slow store of the journal this session left does not keep the new
+				// conversation in transition. The rest of the write goes on, in order; a failure of it is logged rather
+				// than failing a transition that is already committed.
 				steps.run(() => {
-					outgoingEventsWritten = eventPause.release("outgoing", {
-						sessionFile: previousSessionFile,
-						dropped: droppedSessionFile !== undefined,
-					});
+					outgoingEventsWritten = eventPause.release(
+						"outgoing",
+						{
+							sessionFile: previousSessionFile,
+							dropped: droppedSessionFile !== undefined,
+						},
+						{ wait: "landed" },
+					);
 				});
 				// The /delete itself, a step after the commit: one that fails leaves the old journal on disk and is
 				// reported, and the session runs the new one.
@@ -22678,6 +23239,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			await steps.wait(() => outgoingEventsWritten);
 			return true;
+		} catch (error) {
+			// The rollback above put the conversation back and marked the journal the stopped switch started for
+			// retirement. "Unchanged" is true only once that journal is gone, so it is retired here, before this
+			// reports anything; what is left is named instead. Every way this transition stops rolls back the
+			// same way and marks the same journal, so each one retires it and names what is left, not only a
+			// stop at the store: a dispose during the switch, or a step that throws before the commit point,
+			// would otherwise leave a transcript of a conversation the user never had, with nothing said.
+			// Any rejection stops the switch the same way and leaves the same journal, so each one retires it
+			// and names what is left: a value that is not an Error is no reason to skip the retirement.
+			throw await this.#reportStoppedTransition(error);
 		} finally {
 			if (steps.committed) {
 				steps.run(() => instanceChange.commit());
@@ -22699,12 +23270,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					() => {
 						if (droppedSessionFile) this.#droppedWriteJournals.delete(droppedSessionFile);
 					},
-					// Rolled back: the events kept meanwhile are in this session's journal before the transition ends.
-					() => eventPause.release("current"),
-					() =>
-						startedSessionFile !== undefined
-							? this.#deleteRolledBackJournal(startedSessionFile, "new session")
-							: undefined,
+					// Rolled back: the events kept meanwhile are in this session's journal before the transition ends,
+					// unless a store wait ended it: then their writes are queued, in order, behind the store that did not
+					// answer.
+					() => eventPause.release("current", undefined, { wait: !storeStopped }),
+					// The journal the stopped switch started is not deleted here: the catch above retired it through the
+					// conditional delete and named what it kept ({@link #reportStoppedTransition}), the one path that
+					// decides, so a journal it kept is not removed after it was named.
 					() => {
 						if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
 					},
@@ -24249,25 +24821,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Delivers an IRC message into this recipient session. The session admits it only while it is the
-	 * conversation the send addressed ({@link IrcMessage.toInstance} is its {@link instanceId}) and no
-	 * transition to another conversation is pending, checked here, on its home thread, in the same step that
-	 * queues it; otherwise nothing is delivered (`"refused"`). What a transition refused can be sent again once
+	 * Delivers an IRC message into this recipient session. The session admits it only by {@link #admitsIrcInstance},
+	 * checked here, on its home thread, in the same step that queues it; otherwise nothing is delivered. A session
+	 * that admits nothing at all now says why ({@link #ircAdmissionClosed}), as a held write does, and the bus gives
+	 * the sender that reason; a plain `"refused"` is left for the one case it describes, a message addressed to a
+	 * conversation this session no longer runs. What a transition refused can be sent again once
 	 * {@link waitForIrcAdmission} resolves.
 	 */
 	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
-		const transitioning = this.#instanceChanges.size > 0;
-		if (transitioning || (msg.toInstance !== undefined && msg.toInstance !== this.#instanceId)) {
+		if (!this.#admitsIrcInstance(msg.toInstance)) {
+			const refusal = this.#ircAdmissionClosed();
 			logger.debug("IRC message addressed to another session instance refused", {
 				from: msg.from,
 				to: msg.to,
 				id: msg.id,
-				transitioning,
+				transitioning: this.#instanceChanges.size > 0,
+				refusal,
 			});
-			return Promise.resolve("refused");
+			return Promise.resolve(refusal === undefined ? "refused" : { refused: refusal });
 		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/**
+	 * Whether this session admits now an IRC message sent to its session instance `toInstance` (undefined: one sent by
+	 * name): no transition to another conversation is pending, the session does not run an instance whose `/clear` left
+	 * the journal without its reset boundary ({@link #instanceWithoutResetBoundary}), and the send addressed the conversation the session
+	 * runs ({@link instanceId}). A delivery ({@link deliverIrcMessage}) and a held write ({@link holdIrcMessages}) admit
+	 * by this one rule.
+	 */
+	#admitsIrcInstance(toInstance: string | undefined): boolean {
+		return (
+			this.#instanceChanges.size === 0 &&
+			this.#instanceWithoutResetBoundary !== this.#instanceId &&
+			(toInstance === undefined || toInstance === this.#instanceId)
+		);
+	}
+
+	/**
+	 * Why the session admits no IRC message now, whatever it is addressed to, as its sender reads it: a pending
+	 * transition (which may still roll back to the conversation the message was sent to), or a `/clear` that could
+	 * not write its reset boundary. Undefined when admission is open.
+	 */
+	#ircAdmissionClosed(): string | undefined {
+		for (const change of this.#instanceChanges) {
+			return transitionRefusalReason(change.transition);
+		}
+		if (this.#instanceWithoutResetBoundary === this.#instanceId) {
+			return "its last /clear could not write its reset boundary to the transcript, so it accepts no peer message until it leaves that conversation (/new, /resume) or a later /clear writes its boundary. Nothing was delivered; send it again then.";
+		}
+		return undefined;
+	}
+
+	/**
+	 * Why this session admits no IRC message now, for a caller that refuses one on its behalf (the `wait` tool's
+	 * own admission, {@link IrcWaitFilter.admit}); undefined when admission is open. A delivery
+	 * ({@link deliverIrcMessage}) carries the same reason in its own answer.
+	 */
+	ircAdmissionRefusal(): string | undefined {
+		return this.#ircAdmissionClosed();
 	}
 
 	/**
@@ -24281,8 +24894,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that commits after a switch around it rolled back keeps its new id, and a switch that rolls back after a
 	 * /new inside it committed restores the original id with the original conversation.
 	 */
-	#beginInstanceChange(): InstanceChange {
-		const change: InstanceChangeState = { previous: this.#instanceId, next: mintSessionInstanceId() };
+	#beginInstanceChange(transition: string): InstanceChange {
+		const change: InstanceChangeState = { previous: this.#instanceId, next: mintSessionInstanceId(), transition };
 		this.#instanceId = change.next;
 		const end = (restore: boolean): void => {
 			if (!this.#instanceChanges.delete(change)) return;
@@ -24315,6 +24928,76 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A worker's publisher flushes on these: main's mirror (and registry) learns the id at once. */
 	#announceInstanceChange(): void {
 		this.#notifyIrcWakeHolds();
+	}
+
+	/**
+	 * Ids of the IRC messages from `from` that the request of this session's model step making tool call `toolCallId`
+	 * sent ({@link #recordModelStepIrcContext}): a peer message that call sends `from` answers them. A call no recorded
+	 * reply holds reads the latest step of this conversation; none when no step of it ran.
+	 *
+	 * `spawnCallId`: the `eval` call a bridged call's cell runs under. Then only the step that call pinned as it started
+	 * answers (`ircStep`, {@link holdIrcStepContext}), and nothing when the pin is gone: the latest step, or a later step
+	 * the provider gave the same call id, can hold a message the cell's step never did, which the write would then
+	 * settle without an answer.
+	 */
+	ircMessagesAnsweredBy(
+		toolCallId: string | undefined,
+		from: string,
+		spawnCallId?: string,
+		ircStep?: string,
+	): string[] {
+		const latest = this.#latestIrcStepContext;
+		const step =
+			spawnCallId !== undefined
+				? ircStep === undefined
+					? undefined
+					: this.#pinnedIrcSteps.get(ircStep)
+				: ((toolCallId === undefined ? undefined : this.#ircStepContexts.get(toolCallId)) ??
+					(latest?.sessionGeneration === this.#sessionGeneration ? latest : undefined));
+		return step?.messages.filter(message => message.from === from).map(message => message.id) ?? [];
+	}
+
+	/**
+	 * Pins the record of tool call `toolCallId`'s model step ({@link ircMessagesAnsweredBy}) until `release` runs, under
+	 * a key of its own (`step`): an `eval` call pins it as it starts, while the record under its id is its own step's,
+	 * and keeps it while its cells run, so a background cell that writes after many later calls, or after a later step
+	 * the provider gave the same call id, still answers by the step it was started from. Nothing is pinned when the
+	 * call's step has no record. Past {@link IRC_PINNED_STEP_CAP} pins the oldest is released. `release` is idempotent.
+	 */
+	holdIrcStepContext(toolCallId: string): { readonly step: string; release(): void } {
+		const step = `irc-step-pin-${++this.#ircStepPins}`;
+		const record = this.#ircStepContexts.get(toolCallId);
+		if (record) {
+			this.#pinnedIrcSteps.set(step, record);
+			for (const oldest of this.#pinnedIrcSteps.keys()) {
+				if (this.#pinnedIrcSteps.size <= IRC_PINNED_STEP_CAP) break;
+				this.#pinnedIrcSteps.delete(oldest);
+			}
+		}
+		return { step, release: () => void this.#pinnedIrcSteps.delete(step) };
+	}
+
+	/**
+	 * Keeps the IRC messages a model step's request sent (`context`: what the agent loop's `transformContext` returned
+	 * for it, so a record a `context` hook removed is not there), under the id of each tool call of its `reply`. The
+	 * loop calls it before any of those calls runs.
+	 */
+	#recordModelStepIrcContext(reply: AssistantMessage, context: readonly AgentMessage[]): void {
+		const step: IrcStepContext = {
+			sessionGeneration: this.#sessionGeneration,
+			messages: ircMessagesInContext(context),
+		};
+		this.#latestIrcStepContext = step;
+		for (const part of reply.content) {
+			if (part.type !== "toolCall") continue;
+			this.#ircStepContexts.delete(part.id);
+			this.#ircStepContexts.set(part.id, step);
+		}
+		// A pin keeps its own reference to its record ({@link #pinnedIrcSteps}): this cap drops none.
+		for (const id of this.#ircStepContexts.keys()) {
+			if (this.#ircStepContexts.size <= IRC_STEP_CONTEXT_CAP) break;
+			this.#ircStepContexts.delete(id);
+		}
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */
@@ -25082,7 +25765,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// flushes, until the switch commits or rolls back the session refuses IRC messages. A rollback (or an
 		// exception before the switch's own rollback, on disposal) puts the original id back; reloading the same
 		// file keeps it.
-		using instanceChange = switchingToDifferentSession ? this.#beginInstanceChange() : undefined;
+		using instanceChange = switchingToDifferentSession
+			? this.#beginInstanceChange("a switch to another session")
+			: undefined;
+		// Before the abort below, whose new prompt generation would discard their queued writes, and before this
+		// journal is left: a held write admitted before that reaches the journal it was sent to, as its `held`
+		// receipt says, so no sender is told to send again a message whose records landed.
+		await this.#waitForAdmittedHeldWrites("a session switch");
 		// Held until the switch publishes or rolls back, on every exit: what the agent emits meanwhile is kept, not
 		// dropped (see #pauseAgentEvents).
 		await using eventPause = this.#pauseAgentEvents();
@@ -25726,19 +26415,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Delete the journal a transition wrote before it rolled back ({@link SessionManager.deleteRolledBackSessionFile}):
-	 * a `/new`'s first write, a branch's or fork's copy. The transition rejects with its own failure; one of this
-	 * delete is logged beside it, never thrown in its place.
+	 * Retire the copy a transition wrote before it rolled back (a branch's, a fork's, a `/btw` promotion's) through
+	 * the conditional delete ({@link SessionManager.deleteRolledBackSessionFile}); returns the journals left in the
+	 * store, for the transition's failure to name ({@link transcriptsLeftAfterRollback}). A delete that throws is
+	 * logged and its journal counted as left: the transition rejects with its own failure, never with this one.
 	 */
-	async #deleteRolledBackJournal(sessionFile: string, transition: string): Promise<void> {
+	async #deleteRolledBackJournal(sessionFile: string, transition: string): Promise<readonly string[]> {
 		try {
-			await this.sessionManager.deleteRolledBackSessionFile(sessionFile);
+			return await this.sessionManager.deleteRolledBackSessionFile(sessionFile);
 		} catch (error) {
 			logger.warn("Failed to delete the journal of a session transition that rolled back", {
 				transition,
 				sessionFile,
 				error: describeThrown(error),
 			});
+			return [sessionFile];
 		}
 	}
 
@@ -26056,7 +26747,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// whole-session fork, which keeps every entry, keeps the id). From here until the commit the session refuses
 		// IRC messages, and the copy gets its own id; a branch that does not commit keeps the original (a refusal or
 		// an exception before the commit rolls the change back on disposal).
-		using instanceChange = this.#beginInstanceChange();
+		using instanceChange = this.#beginInstanceChange(`a ${reason}`);
 
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt(`stored prompt ${reason}`);
 		await this.#bash.flushPending();
@@ -26085,6 +26776,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			// Before the copy is published: a held write admitted before it reaches this journal, as its `held`
+			// receipt says (see #waitForAdmittedHeldWrites).
+			await this.#waitForAdmittedHeldWrites("a copy of this conversation");
 			// From the checkpoint to the publish the agent's events are kept (see #pauseAgentEvents): one that arrives
 			// while the manager holds the copy goes to A's journal, at the commit as on a rollback.
 			await using eventPause = this.#pauseAgentEvents();
@@ -26152,17 +26846,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The copy the manager moved to, if it got that far: no session to resume once the branch rolled back.
 				const copyFile = this.sessionManager.getSessionFile();
 				bashSettled = true;
+				// What the conditional delete kept of the copy: named in the failure, not reported unchanged.
+				let left: readonly string[] = [];
 				await this.#runRollbackSteps(reason, [
 					rollBack,
 					// Back on A: the events kept since the checkpoint are journaled into it before the transition ends.
 					() => eventPause.release("current"),
 					() => this.#bash.finishSessionTransition(bashTransition, false),
-					() =>
-						copyFile !== undefined && copyFile !== previousSessionFile
-							? this.#deleteRolledBackJournal(copyFile, reason)
-							: undefined,
+					async () => {
+						if (copyFile !== undefined && copyFile !== previousSessionFile) {
+							left = await this.#deleteRolledBackJournal(copyFile, reason);
+						}
+					},
 				]);
-				throw error;
+				throw transcriptsLeftAfterRollback(error, left);
 			}
 			// Committed: the effects that belong to the copy alone. Its id first: it is the session's from here,
 			// whatever a step below does.
@@ -26278,7 +26975,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the copy is another conversation, as in {@link #branchIntoNewSession}. From here until the commit the session
 		// refuses IRC messages, and the copy gets its own id; a branch that does not commit keeps the original (an
 		// exception before the commit rolls the change back on disposal).
-		using instanceChange = this.#beginInstanceChange();
+		using instanceChange = this.#beginInstanceChange("a /btw promotion");
 
 		// The promoted question gets a prompt's image handling, description included.
 		const promotedImages = await this.#normalizeImagesForModel(images);
@@ -26315,6 +27012,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			// Before the copy is published: a held write admitted before it reaches this journal, as in
+			// {@link #branchIntoNewSession}.
+			await this.#waitForAdmittedHeldWrites("a copy of this conversation");
 			// The agent's events are kept from the checkpoint to the publish, as in {@link #branchIntoNewSession}.
 			await using eventPause = this.#pauseAgentEvents();
 			// The checkpoint, right before the manager moves to the copy, as in {@link #branchIntoNewSession}.
@@ -26378,16 +27078,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The copy the manager moved to, if it got that far, as in {@link #branchIntoNewSession}.
 				const copyFile = this.sessionManager.getSessionFile();
 				bashSettled = true;
+				// What the conditional delete kept of the copy: named in the failure, not reported unchanged.
+				let left: readonly string[] = [];
 				await this.#runRollbackSteps("branch /btw", [
 					rollBack,
 					() => eventPause.release("current"),
 					() => this.#bash.finishSessionTransition(bashTransition, false),
-					() =>
-						copyFile !== undefined && copyFile !== previousSessionFile
-							? this.#deleteRolledBackJournal(copyFile, "branch /btw")
-							: undefined,
+					async () => {
+						if (copyFile !== undefined && copyFile !== previousSessionFile) {
+							left = await this.#deleteRolledBackJournal(copyFile, "branch /btw");
+						}
+					},
 				]);
-				throw error;
+				throw transcriptsLeftAfterRollback(error, left);
 			}
 			// Committed: the effects that belong to the copy alone. The copy holds its own id from here.
 			instanceChange.commit();

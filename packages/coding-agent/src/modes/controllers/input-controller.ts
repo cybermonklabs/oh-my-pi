@@ -582,6 +582,9 @@ export class InputController {
 					aborted = true;
 				}
 				if (aborted) return;
+				// A /clear or /new waiting for the session's store before it drops the conversation stops there; the
+				// conversation stays as it was. A wait after the drop does not stop (see cancelStoreWaits).
+				if (this.ctx.session.cancelStoreWaits()) return;
 			}
 
 			if (vocalizer.isSpeaking()) {
@@ -1225,12 +1228,13 @@ export class InputController {
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
 				} catch (error) {
-					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
-					// this caller — the one that took the draft's images out of the
-					// editor before dispatch — restores the submission and reports
-					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.
-					if (!draftDetached) throw error;
-					restoreDetachedDraft(this.ctx.editor, text, inputImages, inputImageLinks);
+					// A command that throws is reported here, whatever it is: the Editor drops the promise this
+					// submission returns, so an error let through would reach the process as an unhandled rejection
+					// and end omp with every agent in it (a /clear or /new the user cancels with Esc, or one the
+					// session's store bound stops, throws so). Detached mode commands (plan/vibe/goal/guided-goal)
+					// took the draft's images out of the editor before dispatch: their submission is restored first,
+					// mirroring `handleFollowUp`'s Ctrl+Enter path.
+					if (draftDetached) restoreDetachedDraft(this.ctx.editor, text, inputImages, inputImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
@@ -2394,12 +2398,18 @@ export class InputController {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
 	}
 
-	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
+	/**
+	 * Track an Enter submission from the moment it is taken until its dispatch ends. The Editor drops the promise this
+	 * returns (`onSubmit`), so it never rejects: an error the dispatch throws is shown to the user. Let through, it would
+	 * reach the process as an unhandled rejection, which ends omp with every agent in it.
+	 */
 	async #trackSubmission(dispatch: () => Promise<void>): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
 			await dispatch();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();

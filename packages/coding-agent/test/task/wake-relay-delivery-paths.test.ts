@@ -1,17 +1,20 @@
 /**
  * A wake-turn relay reaches its waker on every path a session takes an IRC message in with its route stop typed
  * (`IrcMessage.routeStop`), and a relay the waker refused while it was changing conversation reaches it once that
- * change rolls back, never the conversation a committed change started.
+ * change rolls back, never the conversation a committed change started. An owner report the waker refused in the
+ * same change is sent again beside it, and each reaches the waker once; also on the held path, where the bus holds an
+ * earlier message for the waker after a route stop and each send is held until the bus replays them.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Agent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { IrcBus, isInstanceChangedRefusal } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, isInstanceChangedRefusal, transitionRefusalReason } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { conversationOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import { IrcBridge, type IrcBridgeHost, ircRecordsForModel } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -112,6 +115,8 @@ describe("a relay the waker refused while it was changing conversation", () => {
 	const PEER = "AskingPeer";
 	const CHILD = "WokenChild";
 	const MARKER = "ANSWER-FOR-THE-PEER-6180";
+	const REPORTER = "ReportingChild";
+	const REPORT = "JOB-REPORT-FOR-THE-PEER-4127";
 	const ROLLBACK = "Error: disk failed";
 
 	/** The waker: an idle top-level session of its own. */
@@ -170,19 +175,35 @@ describe("a relay the waker refused while it was changing conversation", () => {
 
 	/**
 	 * The peer wakes the child, then starts a `/new` held at its flush, inside its change of conversation. The child's
-	 * wake turn ends there and its relay goes out; then the `/new` goes on and commits, or fails at the new file and
-	 * rolls back to the conversation that asked, as `end` says.
+	 * wake turn ends there and its relay goes out; with `report`, a job of {@link REPORTER}'s bound to the conversation
+	 * that asked completes there first, and its owner report goes out. Then the `/new` goes on and commits, or fails
+	 * at the new file and rolls back to the conversation that asked, as `end` says. With `held`, the bus holds an
+	 * earlier message for the peer from before the wake (a route stop's hand-back), so each send to it is a held write.
 	 */
-	async function relayDuringNew(end: "roll back" | "commit") {
+	async function relayDuringNew(end: "roll back" | "commit", report = false, held = false) {
 		const manager = new AsyncJobManager({});
 		rows.onCleanup(async () => {
 			await manager.dispose({ timeoutMs: 1_000 });
 		});
 		const peer = askingPeer(manager);
 		const bus = IrcBus.global();
+		if (held) {
+			bus.holdUndelivered(
+				PEER,
+				[{ id: "held-for-the-peer", from: "EarlierSender", to: PEER, body: "an earlier message", ts: Date.now() }],
+				{
+					retryAtMs: Date.now() + 3_600_000,
+					reason: "model cooling (test)",
+					conversation: peer.sessionManager.getSessionId(),
+				},
+			);
+		}
 		// The child's sends to the peer, each receipt as it comes.
 		const relays: Promise<IrcDeliveryReceipt>[] = [];
 		const firstRelay = Promise.withResolvers<IrcDeliveryReceipt>();
+		// The owner report's sends to the peer, the first two of them as they come.
+		const reports: Promise<IrcDeliveryReceipt>[] = [];
+		const reportSends = [Promise.withResolvers<IrcDeliveryReceipt>(), Promise.withResolvers<IrcDeliveryReceipt>()];
 		const send = bus.send.bind(bus);
 		vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
 			const receipt = send(message, signal, onKept);
@@ -190,11 +211,16 @@ describe("a relay the waker refused while it was changing conversation", () => {
 				relays.push(receipt);
 				if (relays.length === 1) void receipt.then(firstRelay.resolve, firstRelay.reject);
 			}
+			if (message.from === REPORTER && message.to === PEER) {
+				const waiting = reportSends[reports.push(receipt) - 1];
+				if (waiting) void receipt.then(waiting.resolve, waiting.reject);
+			}
 			return receipt;
 		});
 		const child = heldChild(manager);
 		rows.onCleanup(() => child.go.resolve());
 		const asking = peer.instanceId;
+		const asked = conversationOf(peer)!;
 		const woke = await bus.send({ from: PEER, to: CHILD, body: "question from the peer", fromInstance: asking });
 		expect(woke.outcome).toBe("woken");
 		await withTimeout(child.ready.promise, 3_000, "the message did not wake the child");
@@ -222,6 +248,18 @@ describe("a relay the waker refused while it was changing conversation", () => {
 		);
 		await withTimeout(reached.promise, 3_000, "the /new did not reach its flush");
 		const during = peer.instanceId;
+		// The job completes inside the change: the peer's sink refuses it, its owner report goes out and the peer
+		// refuses that too.
+		let reportRefused: IrcDeliveryReceipt | undefined;
+		if (report) {
+			manager.publishCompleted(
+				"task",
+				REPORTER,
+				{ text: REPORT },
+				{ id: REPORTER, agentId: REPORTER, ownerId: PEER, ownerInstanceId: asking, ownerConversation: asked },
+			);
+			reportRefused = await withTimeout(reportSends[0]!.promise, 5_000, "the job manager sent no owner report");
+		}
 		// The child's turn ends inside the change: its relay goes out and the peer refuses it.
 		child.go.resolve();
 		const refused = await withTimeout(firstRelay.promise, 5_000, "the child sent no relay");
@@ -229,12 +267,30 @@ describe("a relay the waker refused while it was changing conversation", () => {
 		const ended = await withTimeout(newing, 5_000, "the /new did not end");
 		await withTimeout(child.live.waitForIdle(), 5_000, "the child did not finish");
 		await withTimeout(child.live.waitForIrcReplies(), 5_000, "the child's relay did not settle");
+		if (report) await withTimeout(reportSends[1]!.promise, 5_000, "the owner report was not sent again");
 		await withTimeout(peer.waitForIdle(), 5_000, "the peer did not finish");
 		const receipts = await Promise.all(relays);
-		const records = peer.agent.state.messages.filter(
-			message => message.role === "custom" && isRecord(message.details) && message.details.from === CHILD,
-		);
-		return { asking, during, now: peer.instanceId, ended, refused, receipts, records };
+		const reportReceipts = await Promise.all(reports);
+		const records: AgentMessage[] = [];
+		const reportRecords: AgentMessage[] = [];
+		for (const message of peer.agent.state.messages) {
+			if (message.role !== "custom" || !isRecord(message.details)) continue;
+			if (message.details.from === CHILD) records.push(message);
+			if (message.details.from === REPORTER) reportRecords.push(message);
+		}
+		return {
+			peer,
+			asking,
+			during,
+			now: peer.instanceId,
+			ended,
+			refused,
+			receipts,
+			records,
+			reportRefused,
+			reportReceipts,
+			reportRecords,
+		};
 	}
 
 	it("reaches the waker once, after its /new rolls back", async () => {
@@ -261,5 +317,75 @@ describe("a relay the waker refused while it was changing conversation", () => {
 		// Not sent again: the waker is another conversation now, which the relay does not answer.
 		expect(run.receipts.map(receipt => receipt.outcome)).toEqual(["failed"]);
 		expect(run.records).toHaveLength(0);
+	}, 30_000);
+
+	it("sends an owner report and a relay it refused during one /new again once it rolls back, each delivered once", async () => {
+		const run = await relayDuringNew("roll back", true);
+		expect(run.during).not.toBe(run.asking);
+		expect(run.ended).toBe(ROLLBACK);
+		expect(run.now).toBe(run.asking);
+		// Both met the one open change, and the peer refused each with the transition's reason.
+		const refusal = transitionRefusalReason("a /new");
+		expect([run.reportRefused?.error, run.refused.error]).toEqual([
+			expect.stringContaining(refusal),
+			expect.stringContaining(refusal),
+		]);
+		// Each went again once the change ended, was delivered that once, and the peer's transcript holds it once.
+		expect({
+			report: run.reportReceipts.map(receipt => receipt.outcome !== "failed"),
+			relay: run.receipts.map(receipt => receipt.outcome !== "failed"),
+		}).toEqual({ report: [false, true], relay: [false, true] });
+		expect(
+			[...run.reportRecords, ...run.records].map(record =>
+				record.role === "custom" && isRecord(record.details) ? record.details : {},
+			),
+		).toMatchObject([
+			{ from: REPORTER, message: expect.stringContaining(REPORT) },
+			{ from: CHILD, wakeRelay: true, message: expect.stringContaining(MARKER) },
+		]);
+	}, 30_000);
+
+	it("with a message held for the waker, sends a relay and an owner report it refused during one /new again, held, and the replay gives each to it once", async () => {
+		const run = await relayDuringNew("roll back", true, true);
+		expect(run.ended).toBe(ROLLBACK);
+		expect(run.now).toBe(run.asking);
+		// Both met the open change on the held path, and the peer refused each with the change's reason.
+		const refusal = transitionRefusalReason("a /new");
+		expect([run.reportRefused?.error ?? "", run.refused.error ?? ""].map(error => error.includes(refusal))).toEqual([
+			true,
+			true,
+		]);
+		expect([isInstanceChangedRefusal(run.reportRefused!), isInstanceChangedRefusal(run.refused)]).toEqual([
+			true,
+			true,
+		]);
+		// Each went again once the change ended, and the bus held it behind the earlier message.
+		expect({
+			report: run.reportReceipts.map(receipt => receipt.outcome),
+			relay: run.receipts.map(receipt => receipt.outcome),
+		}).toEqual({ report: ["failed", "held"], relay: ["failed", "held"] });
+		// The stop's end: the bus replays what it holds, and the peer's model reads each once.
+		const bus = IrcBus.global() as IrcBus;
+		const seen = () => {
+			const records = ircRecordsForModel(run.peer.agent.state.messages, bus.heldEpoch());
+			const from = (sender: string, needle: string) =>
+				records.filter(
+					record =>
+						record.role === "custom" &&
+						isRecord(record.details) &&
+						record.details.from === sender &&
+						String(record.details.message ?? "").includes(needle),
+				).length;
+			return { report: from(REPORTER, REPORT), relay: from(CHILD, MARKER) };
+		};
+		bus.deliverHeld(PEER);
+		const end = Date.now() + 5_000;
+		while (Date.now() < end && (seen().report === 0 || seen().relay === 0 || bus.hasPendingDeliveries(PEER))) {
+			await Bun.sleep(20);
+		}
+		await withTimeout(run.peer.waitForIdle(), 5_000, "the peer did not finish");
+		// Nothing signals that no second copy is coming: give one the time a turn takes.
+		await Bun.sleep(300);
+		expect({ ...seen(), held: bus.hasPendingDeliveries(PEER) }).toEqual({ report: 1, relay: 1, held: false });
 	}, 30_000);
 });
