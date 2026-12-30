@@ -658,6 +658,14 @@ pub(crate) const BRIDGE_QUEUE_CHUNKS: usize = 64;
 /// background job in bounded time.
 pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Hard cap, in UTF-8 bytes, on one batch [`pump_chunks`] hands to `forward`,
+/// so the JS main thread never sees a multi-MB napi callback (a giant single
+/// string would stall sanitize + tail-buffer maintenance for the whole copy).
+/// A queued chunk can be larger than the cap (a PTY read of 64 KiB whose bytes
+/// are not UTF-8 decodes to up to 192 KiB of U+FFFD), so a chunk is cut at a
+/// character boundary to fit.
+pub(crate) const MAX_BATCH_BYTES: usize = 64 * 1024;
+
 /// The bridge from a run's output readers to `on_chunk`: the task forwarding
 /// the queue ([`pump_chunks`]), and the token that stops it.
 struct Bridge {
@@ -715,8 +723,10 @@ pub(crate) enum PumpEnd {
 	Dropped,
 }
 
-/// Drain `rx`, greedily coalescing queued chunks into ≤64 KiB batches, and
-/// feed each batch to `forward`, awaiting its completion before pulling more.
+/// Drain `rx`, greedily coalescing queued chunks into batches of at most
+/// [`MAX_BATCH_BYTES`] (a chunk that does not fit is cut at a character
+/// boundary, and its rest starts the next batch), and feed each batch to
+/// `forward`, awaiting its completion before pulling more.
 /// Returns when `rx` disconnects (all senders dropped), on an end-of-output
 /// item, when `forward` reports the consumer is gone, when a single
 /// `forward` stalls past `stall_timeout` (a wedged JS consumer), or once
@@ -725,7 +735,7 @@ pub(crate) enum PumpEnd {
 /// child instead of wedging it (#12657). The result says whether output was
 /// dropped on the way ([`PumpEnd`]).
 ///
-/// `busy` is held from the moment a chunk is taken until its batch has been
+/// `busy` is held from the moment a chunk is taken until all of it has been
 /// forwarded, so an empty queue with `busy` clear really means no output is
 /// in transit (the PTY's stuck-open-slave check).
 pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
@@ -735,10 +745,6 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 	stop: &CancellationToken,
 	mut forward: impl AsyncFnMut(String) -> bool,
 ) -> PumpEnd {
-	// Hard cap on one coalesced batch so the JS main thread never sees a
-	// multi-MB napi callback (a giant single string would stall sanitize +
-	// tail-buffer maintenance for the whole copy).
-	const MAX_BATCH_BYTES: usize = 64 * 1024;
 	// Initial capacity sized for typical bursty pipe output. Re-allocated
 	// each batch because `String` ownership is moved into the napi call.
 	const INITIAL_BATCH_CAP: usize = 8 * 1024;
@@ -748,30 +754,39 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 		}
 	};
 	let mut batch = String::with_capacity(INITIAL_BATCH_CAP);
+	// Text taken from the queue that did not fit in the last batch: the next
+	// batch starts with it, before anything more is taken.
+	let mut rest = String::new();
+	let mut ended = false;
 	loop {
-		let first = tokio::select! {
-			biased;
-			() = stop.cancelled() => return queued_end(&rx),
-			first = rx.recv_async() => first,
-		};
-		let Some(first) = first.ok().and_then(BridgeItem::into_text) else {
-			return PumpEnd::Delivered;
-		};
-		set_busy(true);
-		batch.push_str(&first);
-		let mut ended = false;
+		if rest.is_empty() {
+			if ended {
+				return PumpEnd::Delivered;
+			}
+			let first = tokio::select! {
+				biased;
+				() = stop.cancelled() => return queued_end(&rx),
+				first = rx.recv_async() => first,
+			};
+			let Some(first) = first.ok().and_then(BridgeItem::into_text) else {
+				return PumpEnd::Delivered;
+			};
+			set_busy(true);
+			rest = first;
+		}
+		fill_batch(&mut batch, &mut rest);
 		// Greedily drain everything already queued. Child processes that
 		// write byte-at-a-time (printf-style progress, llama-cli token
 		// streams) otherwise produce one napi callback per `write(2)`,
 		// saturating the JS main thread (~200% CPU observed) and leaving
 		// the queue draining long after the child exits.
-		while batch.len() < MAX_BATCH_BYTES {
+		while rest.is_empty() && !ended && batch.len() < MAX_BATCH_BYTES {
 			match rx.try_recv().map(BridgeItem::into_text) {
-				Ok(Some(more)) => batch.push_str(&more),
-				Ok(None) => {
-					ended = true;
-					break;
+				Ok(Some(more)) => {
+					rest = more;
+					fill_batch(&mut batch, &mut rest);
 				},
+				Ok(None) => ended = true,
 				Err(_) => break,
 			}
 		}
@@ -788,7 +803,9 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 			() = stop.cancelled() => None,
 			forwarded = napi::tokio::time::timeout(stall_timeout, forward(payload)) => Some(forwarded),
 		};
-		set_busy(false);
+		if rest.is_empty() {
+			set_busy(false);
+		}
 		let Some(forwarded) = forwarded else {
 			// Stopped in a forward: the batch in hand is dropped.
 			return PumpEnd::Dropped;
@@ -798,10 +815,21 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 			// the batch, and all output after it, is dropped.
 			return PumpEnd::Dropped;
 		}
-		if ended {
-			return PumpEnd::Delivered;
-		}
 	}
+}
+
+/// Move the head of `rest` into `batch`, up to [`MAX_BATCH_BYTES`] in all, cut
+/// at a character boundary; what does not fit stays in `rest`.
+fn fill_batch(batch: &mut String, rest: &mut String) {
+	let room = MAX_BATCH_BYTES.saturating_sub(batch.len());
+	if rest.len() <= room {
+		batch.push_str(rest);
+		rest.clear();
+		return;
+	}
+	let cut = rest.floor_char_boundary(room);
+	batch.push_str(&rest[..cut]);
+	rest.drain(..cut);
 }
 
 /// How a pump stopped while waiting for output ends: output still queued is
@@ -1176,6 +1204,60 @@ mod tests {
 		let end =
 			pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |_payload: String| true).await;
 		assert_eq!(end, PumpEnd::Delivered, "nothing was queued");
+	}
+
+	/// A batch is at most 64 KiB of UTF-8 (`MAX_BATCH_BYTES`): a chunk larger
+	/// than the cap (a PTY read of bytes that are not UTF-8 decodes to 3 bytes
+	/// of U+FFFD each) and a chunk that does not fit in the rest of a batch
+	/// are cut at a character boundary, and every byte still arrives in order.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_batch_stays_within_its_byte_cap_and_cuts_at_char_boundaries() {
+		const CAP: usize = 64 * 1024;
+		let chunks =
+			["\u{FFFD}".repeat(66_000), "x".repeat(40 * 1024), "é".repeat(15_000), "tail".to_string()];
+		let expected = chunks.concat();
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		for chunk in chunks {
+			tx.send(chunk).expect("queue accepts a chunk");
+		}
+		drop(tx);
+		let mut batches = Vec::new();
+		let stop = CancellationToken::new();
+		let end = pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |payload: String| {
+			batches.push(payload);
+			true
+		})
+		.await;
+		assert_eq!(end, PumpEnd::Delivered);
+		let sizes: Vec<usize> = batches.iter().map(String::len).collect();
+		assert!(sizes.iter().all(|&size| size <= CAP), "a batch passed the cap: {sizes:?}");
+		// Greedy: every batch but the last is full to within one character.
+		assert!(
+			sizes[..sizes.len() - 1].iter().all(|&size| size > CAP - 4),
+			"a batch was cut short: {sizes:?}"
+		);
+		assert_eq!(batches.concat(), expected, "every byte arrives, in order");
+	}
+
+	/// The control: queued chunks that fit together still coalesce into one
+	/// batch.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn small_queued_chunks_coalesce_into_one_batch() {
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		for i in 0..BRIDGE_QUEUE_CHUNKS {
+			tx.send(format!("{i:04}{}", "y".repeat(96)))
+				.expect("queue accepts a chunk");
+		}
+		drop(tx);
+		let mut sizes = Vec::new();
+		let stop = CancellationToken::new();
+		let end = pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, &stop, async |payload: String| {
+			sizes.push(payload.len());
+			true
+		})
+		.await;
+		assert_eq!(end, PumpEnd::Delivered);
+		assert_eq!(sizes, vec![BRIDGE_QUEUE_CHUNKS * 100]);
 	}
 
 	#[cfg(unix)]

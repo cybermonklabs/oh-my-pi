@@ -156,7 +156,7 @@ describe("BashTool execution results", () => {
 		expect(error).toBeInstanceOf(Error);
 		const message = (error as Error).message;
 		expect(
-			message.match(/\[Command cancelled; output delivery stalled and part of the output was dropped\]/gu),
+			message.match(/\[Command cancelled; part of the output was dropped\]/gu),
 		).toHaveLength(1);
 		expect(message).not.toContain("Command aborted");
 	});
@@ -177,7 +177,7 @@ describe("BashTool execution results", () => {
 			await manager.getJob(jobId)?.promise.catch(() => {});
 			const errorText = manager.getJob(jobId)?.errorText ?? "";
 			expect(
-				errorText.match(/\[Command cancelled; output delivery stalled and part of the output was dropped\]/gu),
+				errorText.match(/\[Command cancelled; part of the output was dropped\]/gu),
 			).toHaveLength(1);
 			expect(errorText).toContain("first");
 			expect(errorText).not.toContain("Command aborted");

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
+import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { setProcessName, TempDir } from "@oh-my-pi/pi-utils";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { createDaemonBrokerClient } from "../../src/launch/client";
@@ -301,8 +302,11 @@ process.stdin.on("data", chunk => process.stdout.write("got: " + chunk));
 		}
 	}, 20_000);
 
-	/** The log of a PTY daemon whose PTY run is a stub that writes `READY` and ends with `result`. */
-	async function stubbedPtyDaemonLog(result: PtyRunResult): Promise<string> {
+	/**
+	 * The log of a PTY daemon whose PTY run is a stub that writes `READY` and ends with `result`, and the daemon
+	 * as the wait for its exit reports it.
+	 */
+	async function stubbedPtyDaemonLog(result: PtyRunResult): Promise<{ text: string; daemon: DaemonSnapshot }> {
 		using tempDir = TempDir.createSync("@omp-launch-pty-dropped-");
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
@@ -350,7 +354,7 @@ process.stdin.on("data", chunk => process.stdout.write("got: " + chunk));
 				timeoutMs: 1_000,
 			});
 			if (logs.op !== "logs") throw new Error("unexpected logs result");
-			return logs.text;
+			return { text: logs.text, daemon: completed.daemon };
 		} finally {
 			await client.request({ op: "shutdown" }).catch(() => undefined);
 			client.close();
@@ -362,14 +366,38 @@ process.stdin.on("data", chunk => process.stdout.write("got: " + chunk));
 
 	// Failure mode: the PTY dropped the end of a daemon's output and its log ends as if the daemon wrote nothing more.
 	it("says in the log that the PTY dropped part of a daemon's output", async () => {
-		const text = await stubbedPtyDaemonLog({ exitCode: 0, cancelled: false, timedOut: false, outputDropped: true });
+		const { text } = await stubbedPtyDaemonLog({
+			exitCode: 0,
+			cancelled: false,
+			timedOut: false,
+			outputDropped: true,
+		});
 		expect(text).toContain("READY\n");
 		expect(text).toContain("[omp: part of the daemon's PTY output was dropped]");
 	}, 20_000);
 
-	it("adds nothing to the log when the PTY dropped nothing", async () => {
-		const text = await stubbedPtyDaemonLog({ exitCode: 0, cancelled: false, timedOut: false });
+	// Failure mode: the log says so, but the wait reports an ordinary exit, so a caller reads the log as whole.
+	it("says in the daemon's exit that the PTY dropped part of its output", async () => {
+		const { daemon } = await stubbedPtyDaemonLog({
+			exitCode: 0,
+			cancelled: false,
+			timedOut: false,
+			outputDropped: true,
+		});
+		expect(daemon.exitCode).toBe(0);
+		expect(daemon.exitReason).toBe("part of the daemon's PTY output was dropped");
+	}, 20_000);
+
+	it("keeps a timed-out daemon's reason and adds the drop to it", async () => {
+		const { daemon } = await stubbedPtyDaemonLog({ cancelled: false, timedOut: true, outputDropped: true });
+		expect(daemon.exitReason).toBe("timed out; part of the daemon's PTY output was dropped");
+	}, 20_000);
+
+	it("adds nothing to the log or the exit when the PTY dropped nothing", async () => {
+		const { text, daemon } = await stubbedPtyDaemonLog({ exitCode: 0, cancelled: false, timedOut: false });
 		expect(text).toContain("READY\n");
 		expect(text).not.toContain("output was dropped");
+		expect(daemon.exitCode).toBe(0);
+		expect(daemon.exitReason).toBeUndefined();
 	}, 20_000);
 });

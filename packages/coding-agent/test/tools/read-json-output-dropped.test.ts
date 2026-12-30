@@ -25,7 +25,7 @@ describe("JSON query output the shell dropped", () => {
 	it("refuses a query whose output the shell dropped", async () => {
 		const run = stubJq({ exitCode: 0, cancelled: false, timedOut: false, outputDropped: true });
 		await expect(executeJsonQuery("data.json", selector())).rejects.toThrow(
-			"JSON query output was incomplete: delivery stalled and part of the output was dropped",
+			"JSON query output was incomplete: part of the output was dropped",
 		);
 		expect(run).toHaveBeenCalled();
 	});

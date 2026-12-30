@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { shellCliStatus } from "@oh-my-pi/pi-coding-agent/cli/shell-cli";
 
-const DROPPED = "Output incomplete: delivery stalled and part of the output was dropped.";
+const DROPPED = "Output incomplete: part of the output was dropped.";
 
 describe("omp shell status lines", () => {
 	// Failure mode: `omp shell` prints a short output as if it were all the command wrote.

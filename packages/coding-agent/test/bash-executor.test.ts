@@ -13,6 +13,8 @@ import {
 	isPersistentShellCdCommand,
 	OUTPUT_DROPPED_NOTICE,
 	releaseShellSessions,
+	STOP_REPORT_WAIT_MS,
+	UNREPORTED_OUTPUT_DROPPED,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -945,7 +947,7 @@ exit 64
 		expect(result.output.trim()).toBe("done");
 	});
 
-	it("returns promptly and runs follow-ups on a fork while native abort cleanup stalls", async () => {
+	it("answers at the stop bound, says undelivered output was dropped, and runs follow-ups on a fork while native abort cleanup stalls", async () => {
 		if (process.platform === "win32") {
 			return;
 		}
@@ -967,22 +969,32 @@ exit 64
 		const controller = new AbortController();
 		const promise = executeBash("sleep 10", {
 			cwd: tempDir,
-			timeout: 5000,
+			// Not STOP_REPORT_WAIT_MS, so the compression below leaves the command's own deadline alone.
+			timeout: 60_000,
 			signal: controller.signal,
 			sessionKey: "hung-native-abort",
 		});
 		await dispatched.promise;
+		// The run never reports, so the result waits out the stop bound. Compress that bound (and the abort
+		// cleanup limit, also 5 s) so the test does not sleep 5 s.
+		const realSetTimeout = globalThis.setTimeout;
+		const timeoutSpy = vi
+			.spyOn(globalThis, "setTimeout")
+			.mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+				realSetTimeout(handler, ms === STOP_REPORT_WAIT_MS ? 5 : ms, ...rest)) as typeof globalThis.setTimeout);
 		controller.abort();
 
 		const raced = await Promise.race([
 			promise.then(result => ({ type: "result" as const, result })),
 			Bun.sleep(750).then(() => ({ type: "timeout" as const })),
 		]);
+		timeoutSpy.mockRestore();
 
 		expect(raced.type).toBe("result");
 		if (raced.type === "result") {
 			expect(raced.result.cancelled).toBe(true);
-			expect(raced.result.output).toContain("Command cancelled");
+			expect(raced.result.output.split("\n")[0]).toBe(`[Command cancelled; ${UNREPORTED_OUTPUT_DROPPED}]`);
+			expect(raced.result.output).toContain("started");
 		}
 		expect(abortSpy).toHaveBeenCalled();
 
@@ -1016,7 +1028,7 @@ exit 64
 	});
 
 	/** What a stopped command's notice adds when the native run dropped part of its output. */
-	const STOPPED_DROPPED = "output delivery stalled and part of the output was dropped";
+	const STOPPED_DROPPED = "part of the output was dropped";
 
 	it("says a timed-out command's output was dropped when the native shell dropped part of it", async () => {
 		// A run stopped by its deadline whose output did not all reach on_chunk (pi-shell's
@@ -1067,6 +1079,38 @@ exit 64
 		});
 
 		expect(result.output.split("\n")[0]).toBe("[Command timed out after 5 seconds]");
+	});
+
+	// Failure mode: the caller's abort stopped taking output at once and never read the native result, so output
+	// the run delivered after the abort, and the drop it reported, were both lost.
+	it("keeps output a run delivers after the caller's abort, and heads it with the drop the run reports", async () => {
+		const dispatched = Promise.withResolvers<void>();
+		const ended = Promise.withResolvers<ShellRunResult>();
+		let deliver: ((error: null, chunk: string) => void) | undefined;
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			deliver = onChunk ?? undefined;
+			onChunk?.(null, "first\n");
+			dispatched.resolve();
+			return ended.promise;
+		});
+		vi.spyOn(piNatives.Shell.prototype, "abort").mockImplementation(async () => {
+			deliver?.(null, "after\n");
+			ended.resolve({ exitCode: undefined, cancelled: true, timedOut: false, outputDropped: true });
+		});
+		const controller = new AbortController();
+		const promise = executeBash("printf 'first\\n'; sleep 10", {
+			cwd: tempDir,
+			timeout: 5000,
+			signal: controller.signal,
+			sessionKey: "aborted-delivers-after",
+		});
+		await dispatched.promise;
+		controller.abort();
+		const result = await promise;
+		expect(result).toMatchObject({ exitCode: undefined, cancelled: true });
+		expect(result.output.split("\n")[0]).toBe(`[Command cancelled; ${STOPPED_DROPPED}]`);
+		expect(result.output).toContain("first");
+		expect(result.output).toContain("after");
 	});
 
 	describe("on the user-shell PTY", () => {
@@ -1330,6 +1374,8 @@ exit 64
 		// Watchdog-win path: native never returned, so the result must be
 		// distinguishable from a confirmed empty run (#10308).
 		expect(result.output).toContain("the shell backend did not respond");
+		// The control for the stop-bound rows: this notice says the output may be incomplete already.
+		expect(result.output).not.toContain("had not reported");
 		expect(nativeSignal?.aborted).toBe(false);
 		expect(abortSpy).toHaveBeenCalledTimes(1);
 	});

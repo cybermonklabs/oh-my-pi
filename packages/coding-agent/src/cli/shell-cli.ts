@@ -164,7 +164,7 @@ export function shellCliStatus(result: ShellRunResult): string[] {
 		lines.push(`Exit code: ${result.exitCode}`);
 	}
 	if (result.outputDropped) {
-		lines.push("Output incomplete: delivery stalled and part of the output was dropped.");
+		lines.push("Output incomplete: part of the output was dropped.");
 	}
 	return lines;
 }

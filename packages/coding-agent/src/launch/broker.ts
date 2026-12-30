@@ -81,6 +81,15 @@ const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 /** Ends a PTY daemon's log when the PTY dropped part of its output (`PtyRunResult.outputDropped`). */
 export const PTY_OUTPUT_DROPPED_LOG_LINE = "\n[omp: part of the daemon's PTY output was dropped]\n";
+
+/** The exit reason of a PTY daemon whose PTY dropped part of its output: its waits and completions carry it. */
+export const PTY_OUTPUT_DROPPED_REASON = "part of the daemon's PTY output was dropped";
+
+/** A settled daemon's exit reason: `error`, with the PTY's drop named when `outputDropped`. */
+function exitReasonOf(error: string | undefined, outputDropped: boolean): string | undefined {
+	if (!outputDropped) return error;
+	return error === undefined ? PTY_OUTPUT_DROPPED_REASON : `${error}; ${PTY_OUTPUT_DROPPED_REASON}`;
+}
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
 	platform: process.platform,
 	hostHasInheritableConsole: hostHasInheritableConsole(),
@@ -1644,7 +1653,13 @@ class DaemonBroker {
 	async #onPtyExit(record: ManagedDaemon, generation: number, result: PtyRunResult): Promise<void> {
 		// The log would otherwise end where the PTY stopped delivering, as if the daemon wrote nothing more.
 		if (result.outputDropped && generation === record.generation) record.log?.append(PTY_OUTPUT_DROPPED_LOG_LINE);
-		return this.#settle(record, generation, result.exitCode, result.timedOut ? "timed out" : undefined);
+		return this.#settle(
+			record,
+			generation,
+			result.exitCode,
+			result.timedOut ? "timed out" : undefined,
+			result.outputDropped === true,
+		);
 	}
 
 	#notifyCompletion(completion: DaemonCompletionNotification): void {
@@ -1656,7 +1671,13 @@ class DaemonBroker {
 		registration.socket.send(JSON.stringify(completion));
 	}
 
-	async #settle(record: ManagedDaemon, generation: number, exitCode?: number, error?: string): Promise<void> {
+	async #settle(
+		record: ManagedDaemon,
+		generation: number,
+		exitCode?: number,
+		error?: string,
+		outputDropped = false,
+	): Promise<void> {
 		// `restarting` is a settled state (child exited, relaunch timer armed). Any op that
 		// runs #refreshDetached on such a record must not re-settle it: re-entry double-counts
 		// restartCount and overwrites record.restartTimer, orphaning the armed timer so it fires
@@ -1674,7 +1695,9 @@ class DaemonBroker {
 		record.snapshot.processStart = undefined;
 		record.snapshot.exitedAt = Date.now();
 		record.snapshot.exitCode = exitCode;
-		record.snapshot.exitReason = error;
+		// A drop is not a failure (`failed` reads `error` alone), but the waits and completions that carry this
+		// snapshot say so, as the daemon's log does.
+		record.snapshot.exitReason = exitReasonOf(error, outputDropped);
 		record.snapshot.readyPending = undefined;
 		const failed = error !== undefined || (exitCode !== undefined && exitCode !== 0);
 		const shouldRestart =

@@ -145,11 +145,31 @@ export interface BashPtyOptions {
  * dropped before its output was read, or the bridge to JavaScript gave up on
  * a callback. The exit code, when there is one, is still the command's.
  */
-export const OUTPUT_DROPPED_NOTICE =
-	"Output incomplete: delivery of the command's output stalled and the rest was dropped";
+export const OUTPUT_DROPPED_NOTICE = "Output incomplete: part of the command's output was dropped";
 
 /** Joins a stopped command's notice when the native run also dropped part of its output. */
-const STOPPED_OUTPUT_DROPPED = "output delivery stalled and part of the output was dropped";
+const STOPPED_OUTPUT_DROPPED = "part of the output was dropped";
+
+/**
+ * How long a stopped command (a caller's abort, or a timeout this module enforces) waits for its native run to
+ * report, taking the output the run still delivers. The native shell ends a stopped run within its grace (2 s,
+ * 5 s on Windows), then drains its output for at most 2 s more.
+ */
+export const STOP_REPORT_WAIT_MS = 5_000;
+
+/** Joins a stopped command's notice when its native run had not reported within {@link STOP_REPORT_WAIT_MS}. */
+export const UNREPORTED_OUTPUT_DROPPED = `its run had not reported ${STOP_REPORT_WAIT_MS / 1000} seconds after the stop, so output it had not delivered was dropped`;
+
+/** The native run's result when it settles within `ms` (`null` when it failed), else `undefined`. */
+async function reportWithin(run: Promise<ShellRunResult>, ms: number): Promise<ShellRunResult | null | undefined> {
+	const { promise: elapsed, resolve } = Promise.withResolvers<undefined>();
+	const timer = setTimeout(() => resolve(undefined), ms);
+	try {
+		return await Promise.race([run.then(result => result, () => null), elapsed]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 /** The notice that heads a command's output, with the dropped-output note when `outputDropped`. */
 export function withDroppedNote(notice: string | undefined, outputDropped: boolean | undefined): string | undefined {
@@ -969,7 +989,6 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		]);
 
 		if (winner.kind === "timeout" || winner.kind === "abort") {
-			acceptingChunks = false;
 			const cleanupPromise = abortShell();
 			if (shellSession) {
 				unsettled = { run: runPromise, cleanup: cleanupPromise };
@@ -989,6 +1008,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				notice = nativeOwnsTimeout
 					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
 					: `Command timed out after ${seconds} seconds`;
+			}
+			// Keep taking output until the native run reports: what it delivers after the stop is kept, and its
+			// `outputDropped` heads the notice. Past the bound, output it had not delivered is dropped, and the notice
+			// says so (the backstop of a timeout the native shell owns says so in its own notice).
+			const report = await reportWithin(runPromise, STOP_REPORT_WAIT_MS);
+			acceptingChunks = false;
+			if (report !== undefined) {
+				notice = withDroppedNote(notice, report?.outputDropped) ?? notice;
+			} else if (winner.kind === "abort" || !nativeOwnsTimeout) {
+				notice = `${notice}; ${UNREPORTED_OUTPUT_DROPPED}`;
 			}
 			return {
 				exitCode: undefined,

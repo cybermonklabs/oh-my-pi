@@ -327,7 +327,7 @@ async function runJq(
 		}
 		// A capture this query stopped on purpose may drop output; any other drop leaves the results incomplete.
 		if (result.outputDropped && !stopped) {
-			throw new ToolError("JSON query output was incomplete: delivery stalled and part of the output was dropped");
+			throw new ToolError("JSON query output was incomplete: part of the output was dropped");
 		}
 		const stderr = boundJqStderr(sanitizeText(await readStderr(stderrPath)));
 		if (!stopped && (result.exitCode !== 0 || callbackError)) {

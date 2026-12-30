@@ -207,7 +207,7 @@ describe("runInteractiveBashPty", () => {
 	it("heads the output with a notice when the PTY dropped part of it", async () => {
 		const output = await stubbedRun({ exitCode: 0, cancelled: false, timedOut: false, outputDropped: true });
 		expect(output.split("\n")[0]).toBe(
-			"[Output incomplete: delivery of the command's output stalled and the rest was dropped]",
+			"[Output incomplete: part of the command's output was dropped]",
 		);
 		expect(output).toContain("first");
 	});
