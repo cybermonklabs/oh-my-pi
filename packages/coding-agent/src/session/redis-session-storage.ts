@@ -47,6 +47,35 @@ export interface RedisSessionStorageClient {
 	hgetall(key: string): Promise<Record<string, string>>;
 }
 
+/**
+ * `client`, with each reply handed to the store from a macrotask of its own. Bun's RedisClient (1.4.5) settles every
+ * reply of one socket read in one loop, and runs each reply's promise reactions before it settles the next reply.
+ * With store code running in those reactions, it dropped the next reply of that read: that reply settled no command,
+ * and each later reply on the connection settled the command sent before its own (a SCAN whose reply shared a read
+ * with a write script's reply got the next script's rows, then was sent again with a cursor taken from them). Here
+ * the only reaction in that loop schedules the hand-off, so no store code runs between two replies of one read.
+ */
+function settledAfterTheRead(client: RedisSessionStorageClient): RedisSessionStorageClient {
+	const handOff = <T>(reply: Promise<T>): Promise<T> => {
+		const { promise, resolve, reject } = Promise.withResolvers<T>();
+		void Promise.resolve(reply).then(
+			value => setImmediate(resolve, value),
+			(error: unknown) => setImmediate(reject, error),
+		);
+		return promise;
+	};
+	return {
+		send: (command, args) => handOff(client.send(command, args)),
+		get: key => handOff(client.get(key)),
+		getrange: (key, start, end) => handOff(client.getrange(key, start, end)),
+		strlen: key => handOff(client.strlen(key)),
+		set: (key, value) => handOff(client.set(key, value)),
+		append: (key, value) => handOff(client.append(key, value)),
+		scan: (cursor, ...args) => handOff(client.scan(cursor, ...args)),
+		hgetall: key => handOff(client.hgetall(key)),
+	};
+}
+
 export interface RedisSessionStorageOptions {
 	/** A connected `bun:redis` RedisClient (or any compatible adapter). */
 	client: RedisSessionStorageClient;
@@ -1730,7 +1759,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	#readCommand: "EVAL" | "EVAL_RO" = "EVAL";
 
 	constructor(options: RedisSessionStorageOptions) {
-		this.#client = options.client;
+		this.#client = settledAfterTheRead(options.client);
 		this.#prefix = options.prefix ?? DEFAULT_PREFIX;
 		this.#scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT;
 	}
