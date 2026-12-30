@@ -4,8 +4,9 @@
 
 import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { gcHelp as commandHelp } from "../cli/command-help";
-import { collectGcErrors, type GcCommandArgs, runGcCommand } from "../cli/gc-cli";
+import { collectGcErrors, type GcCommandArgs, type GcResult, runGcCommand } from "../cli/gc-cli";
 import { GC_BLOBS_WARNING } from "../cli/gc-settings";
+import { SessionStorageConfigError } from "../session/session-storage-config";
 
 export default class Gc extends Command {
 	static description = commandHelp.description;
@@ -69,7 +70,17 @@ export default class Gc extends Command {
 			},
 			progress: process.stderr,
 		};
-		const result = await runGcCommand(cmd);
+		let result: GcResult;
+		try {
+			result = await runGcCommand(cmd);
+		} catch (err) {
+			// A storage that cannot be resolved is reported by its message, as the root command and every other
+			// command that installs the storage report it, and not printed whole by the CLI's fatal handler.
+			if (!(err instanceof SessionStorageConfigError)) throw err;
+			process.stderr.write(`Error: ${err.message}\n`);
+			process.exitCode = 1;
+			return;
+		}
 		const errors = collectGcErrors(result);
 		if (errors.length > 0) {
 			process.stderr.write(

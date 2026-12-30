@@ -37,7 +37,12 @@ function outcomeOf(call: Promise<unknown>): Promise<string> {
 	return call.then(
 		() => "appended",
 		(err: unknown) => {
-			const name = err instanceof Error ? err.constructor.name : typeof err;
+			// A client's error reaches the caller held (`SqlDriverError`); the class named is the client's own.
+			const driver = err instanceof Error ? Reflect.get(err, "driverError") : undefined;
+			const name =
+				err instanceof Error
+					? `${err.constructor.name}${driver instanceof Error ? `(${driver.constructor.name})` : ""}`
+					: typeof err;
 			const errno = err instanceof Error && "errno" in err ? String(err.errno) : "";
 			const message = err instanceof Error ? err.message : String(err);
 			return `failed: ${name} ${errno} ${message}`;
@@ -265,10 +270,12 @@ describe.skipIf(!URL_ENV)("PostgreSQL appends: answers and stored bytes", () => 
 				await again.close().catch(() => undefined);
 				console.log(`deallocated outcome: ${outcome}; next append: ${next}`);
 				// Characterisation, the earlier append's answer: the append fails with SQLSTATE 26000 and writes nothing.
-				expect({ failed26000: outcome.startsWith("failed: PostgresError 26000"), content }).toEqual({
-					failed26000: true,
-					content: rig.header + entry(1) + entry(2),
-				});
+				expect({ failed26000: outcome.startsWith("failed: SqlDriverError(PostgresError) 26000"), content }).toEqual(
+					{
+						failed26000: true,
+						content: rig.header + entry(1) + entry(2),
+					},
+				);
 			} finally {
 				await rig.close();
 			}
