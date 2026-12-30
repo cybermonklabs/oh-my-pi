@@ -6,7 +6,6 @@
  * `result` is the settlement, once storage knows. An independent read of the backend (`check()`) answers the
  * third, and is added where a write carries the expected journal it reads against.
  */
-import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 
 /** The unmodified bytes and storage identity observed in one read of the active journal. */
@@ -59,11 +58,7 @@ export interface JournalWriteReceipt {
 export interface JournalWriteEvidence {
 	/** The complete bytes are visible in the live journal; `error`, a failure reported along with them. */
 	committed(error?: unknown): void;
-	/**
-	 * Proof that the write did not and cannot change the live journal. `error` becomes a proven refusal
-	 * ({@link isProvenRefusal}), so the error a refused receipt carries proves it to whoever reads it; pass an error
-	 * made for this one write (for a write not attempted after an earlier failure, {@link refusedAfter}).
-	 */
+	/** Proof that the write did not and cannot change the live journal. */
 	refused(error: unknown): void;
 	/**
 	 * Accepted for a later backend publish: `view()` stays unresolved until `settled` settles, then it and `result`
@@ -106,16 +101,6 @@ export function isProvenRefusal(error: unknown): boolean {
 	);
 }
 
-/**
- * The refusal of a write a store did not attempt because an earlier write failed with `earlier` (kept as the
- * cause). The earlier error is not this write's proof: that write's outcome is its own, and marking its error
- * would make it read as proof wherever it travels.
- */
-export function refusedAfter(earlier: unknown): JournalWriteRefusedError {
-	const cause = toError(earlier);
-	return new JournalWriteRefusedError(`Not written: an earlier write failed (${cause.message})`, { cause });
-}
-
 const UNRESOLVED: JournalOutcome = Object.freeze({ kind: "unresolved" });
 const COMMITTED: JournalOutcome = Object.freeze({ kind: "committed" });
 
@@ -125,8 +110,7 @@ const COMMITTED: JournalOutcome = Object.freeze({ kind: "committed" });
  *
  * `onOutcome` runs once, synchronously, with the first outcome: at the store's first mark, inside the storage
  * call and before the writer reports a failure to its `onError` (so before that report can start another write),
- * or at {@link settle} when the store marked nothing. An exception it throws is logged and goes no further: it
- * changes neither the outcome, nor `result`, nor when either settles, nor the storage call that marked.
+ * or at {@link settle} when the store marked nothing.
  */
 export class JournalWrite implements JournalWriteEvidence, JournalWriteReceipt {
 	readonly #onOutcome: ((outcome: JournalOutcome) => void) | undefined;
@@ -151,15 +135,13 @@ export class JournalWrite implements JournalWriteEvidence, JournalWriteReceipt {
 	}
 
 	refused(error: unknown): void {
-		// Only the mark that decides makes its error a proof: a later mark is ignored, and so is its error.
-		if (this.#outcome) return;
-		this.#decide(Object.freeze({ kind: "refused", error: proveRefusal(toError(error)) }));
+		this.#decide(Object.freeze({ kind: "refused", error: toError(error) }));
 	}
 
 	queued(settled: Promise<unknown>): void {
 		if (this.#outcome) return;
 		this.#outcome = UNRESOLVED;
-		// Attached before the observer runs, so an observer that throws cannot leave `result` pending.
+		this.#onOutcome?.(UNRESOLVED);
 		settled.then(
 			() => this.#settleQueued(COMMITTED),
 			error =>
@@ -169,7 +151,6 @@ export class JournalWrite implements JournalWriteEvidence, JournalWriteReceipt {
 						: Object.freeze({ kind: "unresolved", error: toError(error) }),
 				),
 		);
-		this.#observe(UNRESOLVED);
 	}
 
 	abandoned(error: unknown): void {
@@ -180,18 +161,13 @@ export class JournalWrite implements JournalWriteEvidence, JournalWriteReceipt {
 
 	/**
 	 * The caller ends the storage call; `thrown` is what it threw, if it threw. A write the store marked keeps its
-	 * outcome. One it did not mark reads as a queued publish's rejection would: refused when `thrown` proves the
-	 * refusal ({@link isProvenRefusal}), else unresolved, carrying `thrown`. Returns {@link view}.
+	 * outcome; one it did not mark is unresolved, carrying `thrown`. Returns {@link view}.
 	 */
 	settle(thrown?: unknown): JournalOutcome {
 		if (!this.#outcome) {
-			if (thrown !== undefined && isProvenRefusal(thrown)) {
-				this.#decide(Object.freeze({ kind: "refused", error: toError(thrown) }));
-			} else {
-				this.#decide(
-					thrown === undefined ? UNRESOLVED : Object.freeze({ kind: "unresolved", error: toError(thrown) }),
-				);
-			}
+			this.#decide(
+				thrown === undefined ? UNRESOLVED : Object.freeze({ kind: "unresolved", error: toError(thrown) }),
+			);
 		}
 		return this.view();
 	}
@@ -200,18 +176,7 @@ export class JournalWrite implements JournalWriteEvidence, JournalWriteReceipt {
 		if (this.#outcome) return;
 		this.#outcome = outcome;
 		this.#settle(outcome);
-		this.#observe(outcome);
-	}
-
-	#observe(outcome: JournalOutcome): void {
-		try {
-			this.#onOutcome?.(outcome);
-		} catch (err) {
-			logger.warn("A journal write's outcome observer threw", {
-				outcome: outcome.kind,
-				error: toError(err).message,
-			});
-		}
+		this.#onOutcome?.(outcome);
 	}
 
 	/**

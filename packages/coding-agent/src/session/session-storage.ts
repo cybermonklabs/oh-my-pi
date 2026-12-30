@@ -10,7 +10,7 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
-import { type JournalWriteEvidence, JournalWriteRefusedError, refusedAfter } from "./journal-publication";
+import { type JournalWriteEvidence, JournalWriteRefusedError } from "./journal-publication";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
 	isSessionLeaseHeld,
@@ -391,15 +391,6 @@ function sameFile(a: FileIdentity | undefined, b: FileIdentity | undefined): boo
 	return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
 }
 
-/** Whether `target` names the staged file `staged`; false when either cannot be read. */
-function stagedIsLive(target: string, staged: FileIdentity | undefined): boolean {
-	try {
-		return sameFile(fileIdentity(target), staged);
-	} catch {
-		return false;
-	}
-}
-
 /** How far an EPERM replacement of a session file got (see `FileSessionStorage`'s replacement fallback). */
 interface ReplaceProgress {
 	/** The live file was renamed aside to its backup. */
@@ -518,9 +509,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * the path's by-name identity; later checks compare by name to that record,
 	 * since re-opening a just-written file costs milliseconds on Windows
 	 * (on-access scanning). The by-name read precedes the descriptor check, so a
-	 * replacement between the two is not recorded as ours; one swapped in and
-	 * back between them can be, so a receipt's outcome never rests on the record
-	 * ({@link #pathNames}).
+	 * replacement between the two is never recorded as ours.
 	 */
 	#pathNamesHeld(): boolean | undefined {
 		let named: fs.BigIntStats;
@@ -538,18 +527,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (live.ino !== held.ino || live.dev !== held.dev) return false;
 		this.#pathIdentity = { ino: named.ino, dev: named.dev };
 		return true;
-	}
-
-	/**
-	 * What the session path names now: the held file, another file, or none. One comparison of two descriptors'
-	 * identities (the held one's, and one opened on the path now), reading nothing {@link #pathNamesHeld} recorded,
-	 * so a receipt's outcome rests on it.
-	 */
-	#pathNames(): "held" | "other" | "none" {
-		const live = statPathByHandle(this.#fpath);
-		if (!live) return "none";
-		const held = this.#heldFile();
-		return live.ino === held.ino && live.dev === held.dev ? "held" : "other";
 	}
 
 	/**
@@ -571,14 +548,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
-		let nextFd: number;
-		try {
-			// No O_CREAT: a path that vanished since the identity read must not come back as an empty file.
-			nextFd = fs.openSync(this.#fpath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
-		} catch (err) {
-			if (isEnoent(err) && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
-			throw err;
-		}
+		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
@@ -669,7 +639,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			throw closed;
 		}
 		if (this.#error) {
-			receipt?.refused(refusedAfter(this.#error));
+			receipt?.refused(this.#error);
 			throw this.#error;
 		}
 		// Write in-body so software crash after the call still sees the entry.
@@ -680,29 +650,14 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// check-then-rename, which would otherwise erase the appended turn.
 		//
 		// What the append did to the live journal, for `receipt`: `current`, its bytes may be in the file the writer
-		// holds (from its first write until its rollback); `elsewhere`, a check after its rollback found another file
-		// in the place of the one the path named, which may have been made as a copy that holds those bytes. A path
-		// that names no file at all holds nothing. A failure refuses the append only when neither is set; any other
-		// leaves it unresolved. A replacement made without the publish lock after the last check is outside what the
-		// writer can see.
+		// holds (from its first write until its rollback). A failure refuses the append only when it is not set.
 		let current = false;
-		let elsewhere = false;
-		// The rollback truncated the held file: the bytes are out of the live journal only while the path still names
-		// that file.
-		const rolledBack = (): void => {
-			current = false;
-			let named: "held" | "other" | "none";
-			try {
-				named = this.#pathNames();
-			} catch {
-				named = "other";
-			}
-			if (named === "other") elsewhere = true;
-		};
 		const write = (): void => {
 			const size = this.#reopenIfReplaced();
 			current = true;
-			this.#writeNow(line, size, rolledBack);
+			this.#writeNow(line, size, () => {
+				current = false;
+			});
 			if (receipt) this.#reportWritten(receipt);
 		};
 		try {
@@ -715,7 +670,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				withPublishLease(this.#profile, this.#publishPath, write);
 			}
 		} catch (err) {
-			if (!current && !elsewhere) receipt?.refused(err);
+			if (!current) receipt?.refused(err);
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
 			if (err instanceof SessionFileMissingError) throw err;
 			throw this.#recordError(err);
@@ -724,13 +679,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	/**
 	 * Mark `receipt` committed when, still under the publish lease, the session path names the file the append just
-	 * wrote to ({@link #pathNames}). A writer that takes no lease may have replaced or deleted the path while the line
-	 * went down, leaving it in a file the session no longer names (perhaps one a copy was made of, or a directory
-	 * moved away): the append then stays unresolved, as it does when that identity read fails.
+	 * wrote to. A writer that takes no lease may have replaced or deleted the path while the line went down, leaving
+	 * it in a file the session no longer names (perhaps one a copy was made of, or a directory moved away): the
+	 * append then stays unresolved, as it does when that identity read fails.
 	 */
 	#reportWritten(receipt: JournalWriteEvidence): void {
 		try {
-			if (this.#pathNames() === "held") receipt.committed();
+			if (this.#pathNamesHeld() === true) receipt.committed();
 		} catch {
 			// The bytes are down and where the path points cannot be read: no outcome is proved.
 		}
@@ -992,11 +947,10 @@ export class FileSessionStorage implements SessionStorage {
 	 * rewrite, can abandon the write at the EPERM fallback; it then returns without publishing.
 	 *
 	 * Reports to `options.receipt` what it established: committed once the body is renamed over the file the path
-	 * still resolves to and the target is still the staged file, whatever fails after; refused when it failed before
-	 * the rename could change anything (the publish lease, the size check), when a failed rename left the staged file
-	 * where it was and the live file in place (never moved aside, or moved back), or when the commit guard abandoned
-	 * it with the live file in place; unresolved otherwise, including a rename into a file a symlinked path stopped
-	 * resolving to while it ran, and a target another file took after the rename.
+	 * still resolves to, whatever fails after; refused when it failed before the rename could change anything (the
+	 * publish lease, the size check), when a failed rename left the staged file where it was and the live file in
+	 * place (never moved aside, or moved back), or when the commit guard abandoned it with the live file in place;
+	 * unresolved otherwise, including a rename into a file a symlinked path stopped resolving to while it ran.
 	 */
 	#renameStagedSync(
 		fpath: string,
@@ -1022,9 +976,8 @@ export class FileSessionStorage implements SessionStorage {
 					if (replacing.abandoned) return;
 				}
 				published = true;
-				// A symlink re-pointed while the rename ran leaves the body in a file the path no longer names; another file
-				// renamed over the target since (without the publish lock) holds other bytes. Either stays unresolved.
-				if (receipt && sessionPublishTarget(fpath) === target && stagedIsLive(target, staged)) receipt.committed();
+				// A symlink re-pointed while the rename ran leaves the body in a file the path no longer names.
+				if (receipt && sessionPublishTarget(fpath) === target) receipt.committed();
 			});
 		} catch (err) {
 			if (receipt && !published) {
@@ -1240,27 +1193,6 @@ export class FileSessionStorage implements SessionStorage {
 				}
 				this.renameSync(tempPath, targetPath);
 				return;
-			}
-			// The move can land before its error: a file at the fresh backup name is the live file, moved aside.
-			// Move it back; if that fails too, the live file is left aside and the write unknown.
-			let moved: boolean;
-			try {
-				moved = fileIdentity(backupPath) !== undefined;
-			} catch {
-				moved = true;
-			}
-			if (moved) {
-				if (progress) progress.movedAside = true;
-				try {
-					this.renameSync(backupPath, targetPath);
-					if (progress) progress.restored = true;
-				} catch (restoreErr) {
-					logger.warn("Failed to move a session file back after a failed move aside", {
-						sessionFile: targetPath,
-						backupPath,
-						error: toError(restoreErr).message,
-					});
-				}
 			}
 			throw toError(renameError);
 		}
@@ -1563,7 +1495,7 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 			throw closed;
 		}
 		if (this.#error) {
-			receipt?.refused(refusedAfter(this.#error));
+			receipt?.refused(this.#error);
 			throw this.#error;
 		}
 		try {

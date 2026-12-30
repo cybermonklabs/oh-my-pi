@@ -385,14 +385,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// on any dialect. Actual MySQL driver/flag behavior is unverified in
 		// this environment; this re-check is exact regardless of it.)
 		//
-		// A size that matches now does not show that `content` is stored
-		// (another writer may have made that size since), so the write's receipt
-		// must not read it as committed.
-		//
-		// SQLite and PostgreSQL return every row the statement matched, so no
-		// row returned proves the statement changed nothing, whatever size a
-		// later read finds: that stays a refusal.
-		if (this.#adapter === "mysql" && actualSize === expectedSize) {
+		// The statement changed no row. A size that matches now does not show that
+		// `content` is stored (another writer may have made that size since), so
+		// the write's receipt must not read it as committed.
+		if (actualSize === expectedSize) {
 			unconfirmed?.();
 			return;
 		}

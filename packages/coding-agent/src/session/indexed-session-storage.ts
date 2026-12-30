@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { toError } from "@oh-my-pi/pi-utils";
-import { type JournalWriteEvidence, JournalWriteRefusedError, refusedAfter } from "./journal-publication";
+import { type JournalWriteEvidence, JournalWriteRefusedError } from "./journal-publication";
 import {
 	directChildKeyName,
 	rewriteAbandoned,
@@ -847,31 +847,11 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	appendSync(line: string, options?: SessionAppendOptions): void {
 		// Local index is updated immediately; remote publish stays ordered on the
 		// path queue. Callers that need remote durability still await append()/flush().
-		void this.#queueTracked(line, options?.receipt);
+		void this.#trackPromise(this.#queueLine(line, options?.receipt));
 	}
 
 	async append(line: string, options?: SessionAppendOptions): Promise<void> {
-		await this.#queueTracked(line, options?.receipt);
-	}
-
-	/**
-	 * Queue `line` ({@link #queueLine}) with its publish already on the chain {@link close} waits for: the queue's
-	 * first mark runs the receipt's `onOutcome`, and a close from there must wait for this line too. A line the
-	 * writer refuses throws here, synchronously, as before; its place on the chain settles with nothing to wait for.
-	 */
-	#queueTracked(line: string, receipt: JournalWriteEvidence | undefined): Promise<void> {
-		const queued = Promise.withResolvers<void>();
-		// The chain awaits it in turn, which can be after the publish failed: handled here, so that is not an
-		// unhandled rejection; the chain still sees it.
-		queued.promise.catch(() => {});
-		const tracked = this.#trackPromise(queued.promise);
-		try {
-			queued.resolve(this.#queueLine(line, receipt));
-		} catch (err) {
-			queued.resolve();
-			throw err;
-		}
-		return tracked;
+		await this.#trackPromise(this.#queueLine(line, options?.receipt));
 	}
 
 	/**
@@ -887,8 +867,7 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 			if (this.#error) throw this.#error;
 			append = this.#storage._appendForWriter(this.#path, line);
 		} catch (err) {
-			// A line not attempted after the writer failed gets its own proof, not the earlier failure's error.
-			receipt?.refused(err === this.#error ? refusedAfter(err) : err);
+			receipt?.refused(err);
 			throw err;
 		}
 		if (receipt) this.#pendingReceipts.add(receipt);

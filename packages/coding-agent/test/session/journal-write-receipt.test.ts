@@ -17,11 +17,10 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
-	isProvenRefusal,
 	type JournalOutcome,
+	JournalWrite,
 	JournalWriteRefusedError,
 	proveRefusal,
-	refusedAfter,
 } from "@oh-my-pi/pi-coding-agent/session/journal-publication";
 import { claimLease } from "@oh-my-pi/pi-coding-agent/session/lease-client";
 import {
@@ -32,10 +31,7 @@ import {
 	SessionWriteConflictError,
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { checkReceiptAgreement, JournalWrite } from "../helpers/journal-write-receipts";
-
-checkReceiptAgreement();
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** A session file holding one line, its store, and a writer open on it. */
 function fileJournal(): { dir: TempDir; file: string; storage: FileSessionStorage; writer: SessionStorageWriter } {
@@ -208,60 +204,6 @@ describe("a file append reports what it established", () => {
 		});
 	});
 
-	it.each([
-		["the rollback restores the live file, as refused", "restores", "refused"],
-		["a copy holding its partial bytes replaced the live path, as unresolved", "copies", "unresolved"],
-		["the path cannot be read after the rollback, as unresolved", "unreadable", "unresolved"],
-	] as const)("reports a short append whose retry failed when %s", async (_what, mode, kind) => {
-		await onFileJournal(({ dir, file, writer }) => {
-			const before = fs.readFileSync(file, "utf-8");
-			const line = '{"marker":true}\n';
-			const writeSync = fs.writeSync;
-			let lineWrites = 0;
-			const spy = vi.spyOn(fs, "writeSync").mockImplementation(((
-				fd: number,
-				data: unknown,
-				offset: number,
-				...rest: unknown[]
-			) => {
-				if (!Buffer.isBuffer(data) || data.toString() !== line) {
-					return Reflect.apply(writeSync, fs, [fd, data, offset, ...rest]) as number;
-				}
-				lineWrites++;
-				// The rest of the line fails.
-				if (offset !== 0)
-					throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
-				// Five bytes land; then another process copies the file, those bytes included, over the path.
-				const written = Reflect.apply(writeSync, fs, [fd, data, 0, 5]) as number;
-				if (mode === "copies") {
-					const copy = dir.join("copy.jsonl");
-					fs.copyFileSync(file, copy);
-					fs.renameSync(copy, file);
-				}
-				return written;
-			}) as typeof fs.writeSync);
-			// The check after the rollback opens the path to read which file it names; that read fails.
-			const openSync = fs.openSync;
-			const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-				if (mode === "unreadable" && lineWrites === 2 && target === file) throw new Error("EIO: i/o error, open");
-				return Reflect.apply(openSync, fs, [target, ...rest]) as number;
-			}) as typeof fs.openSync);
-			let outcome: JournalOutcome;
-			let thrown: unknown;
-			try {
-				({ outcome, thrown } = outcomeOf(write => writer.appendSync?.(line, { receipt: write })));
-			} finally {
-				openSpy.mockRestore();
-				spy.mockRestore();
-			}
-
-			expect(String(thrown)).toContain("ENOSPC");
-			expect(lineWrites).toBe(2);
-			expect(fs.readFileSync(file, "utf-8")).toBe(mode === "copies" ? before + line.slice(0, 5) : before);
-			expect(outcome.kind).toBe(kind);
-		});
-	});
-
 	it("leaves a failed append whose rollback also failed unresolved", async () => {
 		await onFileJournal(({ writer }) => {
 			const writeSync = fs.writeSync;
@@ -303,57 +245,9 @@ describe("a file append reports what it established", () => {
 		});
 	});
 
-	it("refuses a later append with its own error when the failure the writer latched left an earlier append unresolved", async () => {
-		await onFileJournal(({ writer }) => {
-			const writeSync = fs.writeSync;
-			const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
-				fd: number,
-				data: unknown,
-				...rest: unknown[]
-			) => {
-				if (Buffer.isBuffer(data) && data.length > 2) {
-					Reflect.apply(writeSync, fs, [fd, data.subarray(0, 2), ...rest]);
-					throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
-				}
-				return Reflect.apply(writeSync, fs, [fd, data, ...rest]) as number;
-			}) as typeof fs.writeSync);
-			const truncateSpy = vi.spyOn(fs, "ftruncateSync").mockImplementation((() => {
-				throw new Error("EIO: i/o error, ftruncate");
-			}) as typeof fs.ftruncateSync);
-			const openSync = fs.openSync;
-			const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
-				target: fs.PathLike,
-				flags?: fs.OpenMode,
-				...rest: unknown[]
-			) => {
-				if (flags === "r+") throw new Error("EIO: i/o error, open");
-				return Reflect.apply(openSync, fs, [target, flags, ...rest]) as number;
-			}) as typeof fs.openSync);
-			let first: { outcome: JournalOutcome; thrown: unknown };
-			try {
-				first = outcomeOf(write => writer.appendSync?.('{"half":true}\n', { receipt: write }));
-			} finally {
-				openSpy.mockRestore();
-				truncateSpy.mockRestore();
-				writeSpy.mockRestore();
-			}
-
-			const later = outcomeOf(write => writer.appendSync?.('{"later":true}\n', { receipt: write }));
-
-			expect(first.outcome.kind).toBe("unresolved");
-			expect(later.outcome.kind).toBe("refused");
-			// The call still throws the failure the writer latched; the receipt's proof is an error of its own.
-			expect(later.thrown).toBe(first.thrown);
-			expect(later.outcome.error).not.toBe(first.thrown);
-			expect(later.outcome.error?.cause).toBe(first.thrown);
-			expect(isProvenRefusal(first.thrown)).toBe(false);
-		});
-	});
-
 	it("leaves an append unresolved when the identity read after it fails", async () => {
 		await onFileJournal(({ file, writer }) => {
 			const statSync = fs.statSync;
-			const openSync = fs.openSync;
 			let written = false;
 			const writeSync = fs.writeSync;
 			const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
@@ -365,22 +259,16 @@ describe("a file append reports what it established", () => {
 				if (Buffer.isBuffer(data) && data.toString().includes("landed")) written = true;
 				return n;
 			}) as typeof fs.writeSync);
-			// The identity read after the write opens the live path and reads that descriptor (a by-name stat compared
-			// with what the writer's first check recorded is not proof for a receipt); fail every read of the path
-			// once the bytes are down.
+			// The identity read after the write is a by-name stat of the live path (v19.9 checked it through a
+			// descriptor before the write and recorded it); fail it once the bytes are down.
 			const statSpy = vi.spyOn(fs, "statSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
 				if (written && target === file) throw new Error("EIO: i/o error, stat");
 				return Reflect.apply(statSync, fs, [target, ...rest]);
 			}) as typeof fs.statSync);
-			const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-				if (written && target === file) throw new Error("EIO: i/o error, open");
-				return Reflect.apply(openSync, fs, [target, ...rest]) as number;
-			}) as typeof fs.openSync);
 			let outcome: JournalOutcome;
 			try {
 				outcome = outcomeOf(write => writer.appendSync?.('{"landed":true}\n', { receipt: write })).outcome;
 			} finally {
-				openSpy.mockRestore();
 				statSpy.mockRestore();
 				writeSpy.mockRestore();
 			}
@@ -453,127 +341,6 @@ describe("a file append reports what it established", () => {
 			expect(result.outcome.kind).toBe("unresolved");
 		});
 	});
-
-	it.each([
-		["the writer's first identity reads saw a file swapped in and back between them", true],
-		["nothing was swapped between the writer's first identity reads", false],
-	] as const)(
-		"leaves an append unresolved when another file took its path after the line went down, when %s",
-		async (_what, split) => {
-			await onFileJournal(({ dir, file, writer }) => {
-				const before = fs.readFileSync(file, "utf-8");
-				const line = '{"marker":true}\n';
-				const held = dir.join("held.jsonl");
-				const competitor = dir.join("competitor.jsonl");
-				fs.writeFileSync(competitor, '{"other":true}\n');
-				const statSync = fs.statSync;
-				let swappedBetweenReads = false;
-				// The writer's first check reads the path by name, then through a descriptor. Another process swaps its
-				// file in for the by-name read only, and back before the descriptor read finds the held file there.
-				const statSpy = vi.spyOn(fs, "statSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-					const options = rest[0] as fs.StatSyncOptions | undefined;
-					if (!split || swappedBetweenReads || target !== file || !options?.bigint) {
-						return Reflect.apply(statSync, fs, [target, ...rest]);
-					}
-					swappedBetweenReads = true;
-					fs.renameSync(file, held);
-					fs.renameSync(competitor, file);
-					try {
-						return Reflect.apply(statSync, fs, [target, ...rest]);
-					} finally {
-						fs.renameSync(file, competitor);
-						fs.renameSync(held, file);
-					}
-				}) as typeof fs.statSync);
-				const writeSync = fs.writeSync;
-				let replaced = false;
-				// Once the line is down, the other process moves the held file aside and its own file in, for good.
-				const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
-					fd: number,
-					data: unknown,
-					...rest: unknown[]
-				) => {
-					const written = Reflect.apply(writeSync, fs, [fd, data, ...rest]) as number;
-					if (Buffer.isBuffer(data) && data.toString() === line) {
-						fs.renameSync(file, held);
-						fs.renameSync(competitor, file);
-						replaced = true;
-					}
-					return written;
-				}) as typeof fs.writeSync);
-				let result: { outcome: JournalOutcome; thrown: unknown };
-				try {
-					result = outcomeOf(write => writer.appendSync?.(line, { receipt: write }));
-				} finally {
-					writeSpy.mockRestore();
-					statSpy.mockRestore();
-				}
-
-				expect(swappedBetweenReads).toBe(split);
-				expect(replaced).toBe(true);
-				expect(result.thrown).toBeUndefined();
-				// The line is in the held file; the path names the other process's file, which never held it.
-				expect(fs.readFileSync(held, "utf-8")).toBe(before + line);
-				expect(fs.readFileSync(file, "utf-8")).toBe('{"other":true}\n');
-				expect(result.outcome.kind).toBe("unresolved");
-			});
-		},
-	);
-
-	it.each([
-		["goes down", false],
-		["fails", true],
-	] as const)(
-		"refuses an append whose replaced path vanished before the reopen, and whose line then %s, without creating the file",
-		async (_what, fails) => {
-			await onFileJournal(({ dir, file, writer }) => {
-				const line = '{"late":true}\n';
-				// Another writer replaced the session file, so the writer must reopen the path; the path is deleted
-				// just before that reopen.
-				const replacement = dir.join("replacement.jsonl");
-				fs.writeFileSync(replacement, '{"replaced":true}\n');
-				fs.renameSync(replacement, file);
-				const openSync = fs.openSync;
-				let unlinked = false;
-				const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
-					target: fs.PathLike,
-					flags?: fs.OpenMode,
-					...rest: unknown[]
-				) => {
-					if (!unlinked && target === file && typeof flags === "number") {
-						fs.unlinkSync(file);
-						unlinked = true;
-					}
-					return Reflect.apply(openSync, fs, [target, flags, ...rest]) as number;
-				}) as typeof fs.openSync);
-				const writeSync = fs.writeSync;
-				const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
-					fd: number,
-					data: unknown,
-					...rest: unknown[]
-				) => {
-					if (fails && Buffer.isBuffer(data) && data.toString() === line) {
-						throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
-					}
-					return Reflect.apply(writeSync, fs, [fd, data, ...rest]) as number;
-				}) as typeof fs.writeSync);
-				let result: { outcome: JournalOutcome; thrown: unknown };
-				try {
-					result = outcomeOf(write => writer.appendSync?.(line, { receipt: write }));
-				} finally {
-					writeSpy.mockRestore();
-					openSpy.mockRestore();
-				}
-
-				expect(unlinked).toBe(true);
-				// The reopen does not bring the path back, not even as the empty file a failed line would leave.
-				expect(fs.existsSync(file)).toBe(false);
-				// Only the journal is gone, so the caller republishes it and the writer stays usable.
-				expect(result.thrown).toBeInstanceOf(SessionFileMissingError);
-				expect(result.outcome.kind).toBe("refused");
-			});
-		},
-	);
 
 	it("refuses an append while another writer holds the publish lease, and writes nothing", () => {
 		using dir = TempDir.createSync("@pi-journal-receipt-lease-");
@@ -661,33 +428,6 @@ describe("a file whole rewrite reports what it established", () => {
 
 			expect(write.view().kind).toBe("committed");
 			expect(fs.readFileSync(file, "utf-8")).toBe('{"rewritten":true}\n');
-		});
-	});
-
-	it.each([
-		["stays the staged file", "committed", false],
-		["is taken by another file right after the rename", "unresolved", true],
-	] as const)("reports a rewrite whose target %s as %s", async (_what, kind, replaced) => {
-		await onFileJournal(({ dir, file, storage }) => {
-			const competitor = dir.join("competitor.jsonl");
-			fs.writeFileSync(competitor, '{"other":true}\n');
-			const rename = storage.renameSync.bind(storage);
-			const spy = vi.spyOn(storage, "renameSync").mockImplementation(((src: string, dest: string) => {
-				rename(src, dest);
-				// Another process, outside this store's publish lock, renames its own file over the path.
-				if (replaced && dest === file) fs.renameSync(competitor, file);
-			}) as typeof storage.renameSync);
-			let outcome: JournalOutcome;
-			try {
-				outcome = outcomeOf(write =>
-					storage.writeTextSync(file, '{"rewritten":true}\n', { receipt: write }),
-				).outcome;
-			} finally {
-				spy.mockRestore();
-			}
-
-			expect(fs.readFileSync(file, "utf-8")).toBe(replaced ? '{"other":true}\n' : '{"rewritten":true}\n');
-			expect(outcome.kind).toBe(kind);
 		});
 	});
 
@@ -919,51 +659,6 @@ describe("a file whole rewrite reports what it established", () => {
 			expect(fs.readFileSync(file, "utf-8")).toBe(before);
 		});
 	});
-
-	it.each([
-		["fails, leaving the live file aside, as unresolved", false, "unresolved"],
-		["succeeds, putting the live file back, as refused", true, "refused"],
-	] as const)(
-		"reports an EPERM replacement whose move-aside landed before it threw, and whose move back %s",
-		async (_what, movesBack, kind) => {
-			await onFileJournal(({ file, storage }) => {
-				const before = fs.readFileSync(file, "utf-8");
-				const rename = storage.renameSync.bind(storage);
-				const failure = (code: string): Error => Object.assign(new Error(`${code}: rename failed`), { code });
-				let backup: string | undefined;
-				const spy = vi.spyOn(storage, "renameSync").mockImplementation(((src: string, dest: string) => {
-					if (src === file) {
-						// The move aside lands, then reports a failure.
-						rename(src, dest);
-						backup = dest;
-						throw failure("EIO");
-					}
-					if (movesBack && src === backup) return rename(src, dest);
-					throw failure("EPERM");
-				}) as typeof storage.renameSync);
-				let outcome: JournalOutcome;
-				let thrown: unknown;
-				try {
-					({ outcome, thrown } = outcomeOf(write =>
-						storage.writeTextSync(file, '{"new":true}\n', { receipt: write }),
-					));
-				} finally {
-					spy.mockRestore();
-				}
-
-				expect(String(thrown)).toContain("EPERM");
-				if (backup === undefined) throw new Error("the move aside did not run");
-				if (movesBack) {
-					expect(fs.readFileSync(file, "utf-8")).toBe(before);
-					expect(fs.existsSync(backup)).toBe(false);
-				} else {
-					expect(fs.existsSync(file)).toBe(false);
-					expect(fs.readFileSync(backup, "utf-8")).toBe(before);
-				}
-				expect(outcome.kind).toBe(kind);
-			});
-		},
-	);
 });
 
 describe("a memory store reports what it established", () => {
@@ -1024,11 +719,8 @@ describe("a memory store reports what it established", () => {
 
 		expect(String(failed.thrown)).toContain("could not be updated");
 		expect(failed.outcome.kind).toBe("unresolved");
-		expect(next.thrown).toBe(failed.thrown);
+		expect(next.thrown).toBeInstanceOf(Error);
 		expect(next.outcome.kind).toBe("refused");
-		// The call throws the latched failure; the receipt's proof is an error of its own, caused by it.
-		expect(next.outcome.error).not.toBe(failed.thrown);
-		expect(next.outcome.error?.cause).toBe(failed.thrown);
 	});
 });
 
@@ -1578,20 +1270,13 @@ describe("an indexed store reports what it established", () => {
 
 			writer.appendSync?.("held\n", { receipt: write });
 			if (!reentrant) closing = writer.close();
-			if (!closing) throw new Error("expected the close to have started");
 			const beforeRelease = await within(write.result);
-			// The close waits for the issued append, from onOutcome as after the call: still pending while it is held,
-			// once every step it can take without the backend has run (all of them before the event loop's next turn).
-			const nextTurn = Promise.withResolvers<"pending">();
-			setImmediate(() => nextTurn.resolve("pending"));
-			const whileHeld = await Promise.race([closing.then(() => "closed" as const), nextTurn.promise]);
 			backend.hold = undefined;
 			held.resolve();
 			await closing;
+			await storage.drain();
 
-			expect(whileHeld).toBe("pending");
 			expect(writer.isOpen()).toBe(false);
-			// No drain: the close itself returned only once the append landed.
 			expect(backend.files.get(file)).toBe("first\nheld\n");
 			const abandoned = {
 				kind: "unresolved",
@@ -1612,26 +1297,6 @@ describe("an indexed store reports what it established", () => {
 		const outcome = await settledOutcome(write, () => writer.append("lost\n", { receipt: write }));
 
 		expect(outcome.kind).toBe("unresolved");
-		await writer.close().catch(() => undefined);
-	});
-
-	it("refuses a later line with its own error when the failure the writer latched left an earlier line unresolved", async () => {
-		const { backend, storage, file } = await indexedJournal();
-		const failure = new Error("the connection dropped");
-		backend.fail = failure;
-		const writer = storage.openWriter(file);
-		const first = new JournalWrite();
-		const firstOutcome = await settledOutcome(first, () => writer.append("lost\n", { receipt: first }));
-		backend.fail = undefined;
-
-		const later = outcomeOf(write => writer.appendSync?.("later\n", { receipt: write }));
-
-		expect(firstOutcome.kind).toBe("unresolved");
-		expect(firstOutcome.error).toBe(failure);
-		expect(later.outcome.kind).toBe("refused");
-		expect(later.outcome.error).not.toBe(failure);
-		expect(later.outcome.error?.cause).toBe(failure);
-		expect(isProvenRefusal(failure)).toBe(false);
 		await writer.close().catch(() => undefined);
 	});
 
@@ -1664,25 +1329,6 @@ describe("an indexed store reports what it established", () => {
 		held.resolve();
 		await closing;
 	});
-
-	it("closes from onOutcome without waiting on a promise the observer returns", async () => {
-		const { backend, storage, file } = await indexedJournal();
-		const writer = storage.openWriter(file);
-		let closing: Promise<void> | undefined;
-		const observer = (): Promise<void> => {
-			closing = writer.close();
-			// A promise that never settles: the store must not wait on it.
-			return new Promise<void>(() => {});
-		};
-		const write = new JournalWrite(observer as unknown as (outcome: JournalOutcome) => void);
-
-		writer.appendSync?.("line\n", { receipt: write });
-		if (!closing) throw new Error("expected onOutcome to have started the close");
-
-		expect(await within(closing.then(() => "closed" as const))).toBe("closed");
-		expect(writer.isOpen()).toBe(false);
-		expect(backend.files.get(file)).toBe("first\nline\n");
-	});
 });
 
 describe("a store that reports nothing", () => {
@@ -1714,27 +1360,6 @@ describe("a store that reports nothing", () => {
 
 		expect(outcome).toEqual({ kind: "unresolved" });
 		expect(await within(write.result)).toEqual({ kind: "unresolved" });
-	});
-
-	it("refuses a call that threw an error proving its refusal, as a queued rejection with it would", async () => {
-		const write = new JournalWrite();
-		const proof = proveRefusal(new SessionWriteConflictError("/sessions/s.jsonl", 1, 2));
-
-		const outcome = write.settle(proof);
-
-		expect(outcome).toEqual({ kind: "refused", error: proof });
-		expect(await within(write.result)).toEqual(outcome);
-	});
-
-	it("marks a refusal after a latched failure with a fresh error, leaving the latched one unproven", () => {
-		const latched = new Error("ENOSPC: no space left on device, write");
-
-		const later = refusedAfter(latched);
-
-		expect(later).toBeInstanceOf(JournalWriteRefusedError);
-		expect(later.cause).toBe(latched);
-		expect(isProvenRefusal(later)).toBe(true);
-		expect(isProvenRefusal(latched)).toBe(false);
 	});
 });
 
@@ -1859,112 +1484,5 @@ describe("the receipt itself", () => {
 		} as const;
 		expect(write.view()).toEqual(abandoned);
 		expect(await within(write.result)).toEqual(abandoned);
-	});
-});
-
-describe("an onOutcome that throws is logged, and changes nothing else", () => {
-	const OBSERVER_WARNING = "A journal write's outcome observer threw";
-
-	/** A write whose onOutcome records what it heard, then throws. */
-	function throwingWrite(): { write: JournalWrite; heard: JournalOutcome[] } {
-		const heard: JournalOutcome[] = [];
-		const write = new JournalWrite(outcome => {
-			heard.push(outcome);
-			throw new Error("the observer failed");
-		});
-		return { write, heard };
-	}
-
-	/** Run `call` with `logger.warn` captured; what it threw, and the warnings the observer's throw logged. */
-	function observed(call: () => void): { thrown: unknown; warnings: unknown[] } {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		let thrown: unknown;
-		try {
-			call();
-		} catch (err) {
-			thrown = err;
-		}
-		const warnings = warn.mock.calls
-			.filter(([message]) => message === OBSERVER_WARNING)
-			.map(([, context]) => context);
-		warn.mockRestore();
-		return { thrown, warnings };
-	}
-
-	it.each([
-		["committed", (write: JournalWrite): void => write.committed()],
-		["refused", (write: JournalWrite): void => write.refused(new JournalWriteRefusedError("refused"))],
-		["unresolved", (write: JournalWrite): void => void write.settle(new Error("lost"))],
-	] as const)("keeps a write marked %s at once", async (kind, mark) => {
-		const { write, heard } = throwingWrite();
-
-		const { thrown, warnings } = observed(() => mark(write));
-
-		expect(thrown).toBeUndefined();
-		expect(write.view().kind).toBe(kind);
-		expect(await within(write.result)).toEqual(write.view());
-		expect(heard).toEqual([write.view()]);
-		expect(warnings).toEqual([{ outcome: kind, error: "the observer failed" }]);
-	});
-
-	it.each([
-		["fulfils", "committed"],
-		["rejects with a proven refusal", "refused"],
-		["rejects with an unproven error", "unresolved"],
-	] as const)("settles a queued write whose publish %s as %s", async (how, kind) => {
-		const publish = Promise.withResolvers<void>();
-		const { write, heard } = throwingWrite();
-
-		const { thrown, warnings } = observed(() => write.queued(publish.promise));
-
-		expect(thrown).toBeUndefined();
-		expect(write.view()).toEqual({ kind: "unresolved" });
-		if (how === "fulfils") publish.resolve();
-		else if (how === "rejects with a proven refusal") publish.reject(new JournalWriteRefusedError("refused"));
-		else publish.reject(new Error("lost"));
-		expect(await within(write.result)).toMatchObject({ kind });
-		expect(write.view().kind).toBe(kind);
-		expect(heard).toEqual([{ kind: "unresolved" }]);
-		expect(warnings).toEqual([{ outcome: "unresolved", error: "the observer failed" }]);
-	});
-
-	it("lets a file append go on: the line lands, the call returns, and the receipt reads committed", async () => {
-		await onFileJournal(({ file, writer }) => {
-			const { write } = throwingWrite();
-
-			const { thrown, warnings } = observed(() => writer.appendSync?.('{"second":true}\n', { receipt: write }));
-
-			expect(thrown).toBeUndefined();
-			expect(write.view().kind).toBe("committed");
-			expect(fs.readFileSync(file, "utf-8")).toContain('{"second":true}');
-			expect(warnings).toHaveLength(1);
-		});
-	});
-
-	it("lets a refused append throw its own error, not the observer's", async () => {
-		await onFileJournal(async ({ writer }) => {
-			await writer.close();
-			const { write } = throwingWrite();
-
-			const { thrown, warnings } = observed(() => writer.appendSync?.("late\n", { receipt: write }));
-
-			expect(String(thrown)).toContain("Writer closed");
-			expect(write.view().kind).toBe("refused");
-			expect(warnings).toHaveLength(1);
-		});
-	});
-
-	it("lets an indexed append queue and land, settling committed", async () => {
-		const { backend, storage, file } = await indexedJournal();
-		const writer = storage.openWriter(file);
-		const { write } = throwingWrite();
-
-		const { thrown, warnings } = observed(() => writer.appendSync?.("queued\n", { receipt: write }));
-
-		expect(thrown).toBeUndefined();
-		expect(await within(write.result)).toEqual({ kind: "committed" });
-		expect(backend.files.get(file)).toBe("first\nqueued\n");
-		expect(warnings).toHaveLength(1);
-		await writer.close();
 	});
 });

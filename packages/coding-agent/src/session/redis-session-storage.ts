@@ -106,22 +106,6 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
 	}
 }
 
-/** A number in a script reply: an integer reply, or a string of digits; NaN for anything else (nil included). */
-function replyNumber(value: unknown): number {
-	if (typeof value === "number") return value;
-	if (typeof value === "bigint") return Number(value);
-	if (typeof value === "string" && /^-?\d+$/.test(value)) return Number(value);
-	return Number.NaN;
-}
-
-/** A write script's reply that is none of its replies: the write's outcome is unknown, and this error proves nothing. */
-function unrecognizedWriteReply(path: string, result: unknown): Error {
-	const shape = Array.isArray(result)
-		? `[${result.map(value => (value === null ? "nil" : typeof value)).join(", ")}]`
-		: String(result);
-	return new Error(`RedisSessionStorage: a write of ${path} got an unrecognized script reply ${shape}`);
-}
-
 /**
  * Redis-backed implementation of {@link SessionStorage}. Each session JSONL
  * file maps to a Redis STRING key, with per-key metadata (mtime) tracked in a
@@ -225,17 +209,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			expectedSize === undefined ? "" : String(expectedSize ?? -1),
 		]);
 		if (expectedSize === undefined) return;
-		const [status, size] = Array.isArray(result)
-			? [replyNumber(result[0]), replyNumber(result[1])]
-			: [Number.NaN, Number.NaN];
-		if (status === 1) return;
-		// The script reports `{0, size}` only from its size check, before its first write, with the session's byte
-		// length (-1 when it has none): that conflict proves the write changed nothing. Any other reply (nil, a nil
-		// status, a size that is not a whole number) is none of the script's, and proves nothing about the write.
-		if (status === 0 && Number.isInteger(size)) {
-			throw proveRefusal(new SessionWriteConflictError(path, expectedSize, size === -1 ? null : size));
-		}
-		throw unrecognizedWriteReply(path, result);
+		const written = Array.isArray(result) && Number(result[0]) === 1;
+		if (written) return;
+		const encodedActual = Array.isArray(result) ? Number(result[1]) : Number.NaN;
+		const actualSize = encodedActual === -1 ? null : Number.isFinite(encodedActual) ? encodedActual : null;
+		const conflict = new SessionWriteConflictError(path, expectedSize, actualSize);
+		// The script reports `{0, size}` only from its size check, before its first write: that conflict proves the
+		// write changed nothing. Any other reply proves nothing.
+		throw Array.isArray(result) && Number(result[0]) === 0 ? proveRefusal(conflict) : conflict;
 	}
 
 	async append(path: string, line: string, mtimeMs: number): Promise<void> {
