@@ -2377,7 +2377,11 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			};
 			sessionManager.appendMessage(prompt);
 			sessionManager.appendMessage(turn);
-			const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager);
+			const recovery = new TurnRecovery(
+				host,
+				{ deferFallbackChainValidation: true },
+				host.sessionManager as SessionManager,
+			);
 			expect(recovery.handleCommittedTextStreamStall(turn)).toBe(true);
 			const marked = await recovery
 				.markKeptTurns()
@@ -2450,7 +2454,11 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("The session of the kept turn has no file");
 			const disk = installFullDisk(candidate => candidate === file, false);
-			const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true }, host.sessionManager as SessionManager);
+			const recovery = new TurnRecovery(
+				host,
+				{ deferFallbackChainValidation: true },
+				host.sessionManager as SessionManager,
+			);
 			// The turn is kept while the file still takes writes, and the reminder a kept turn is given is
 			// written after that call returns: the file takes it before anything below is refused.
 			expect(recovery.handleCommittedTextStreamStall(turn)).toBe(true);

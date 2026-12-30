@@ -2031,11 +2031,11 @@ interface PromptDispatchOptions extends Pick<
 	 * before each claim; false claims nothing. A caller's own prompt passes none.
 	 */
 	mayClaim?: () => boolean;
-		/**
-		 * The open observed turn this prompt's run goes on with (a compaction's auto-continue, which that turn holds
-		 * open for): one of the turn's own runs, so its claim takes nothing from it ({@link ObservedTurn.ownsRun}).
-		 */
-		continuesObservation?: TurnObservation;
+	/**
+	 * The open observed turn this prompt's run goes on with (a compaction's auto-continue, which that turn holds
+	 * open for): one of the turn's own runs, so its claim takes nothing from it ({@link ObservedTurn.ownsRun}).
+	 */
+	continuesObservation?: TurnObservation;
 }
 
 export class AgentSession implements SettingsScope, AgentViewSession {
@@ -15775,7 +15775,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Put back the conversation a hold found: the manager's state when `restoreManager` is set, then the agent's
 	 * messages.
 	 */
-	#putBackConversation(hold: { readonly checkpoint: ConversationCheckpoint }, restoreManager: boolean, contextStale: { cause: unknown } | undefined): void {
+	#putBackConversation(
+		hold: { readonly checkpoint: ConversationCheckpoint },
+		restoreManager: boolean,
+		contextStale: { cause: unknown } | undefined,
+	): void {
 		if (restoreManager) {
 			// Also for a session disposed meanwhile: its closed manager then names the journal the session ended on
 			// (the one a resume hint and a reader take), not a transition's target it never committed to. It writes
