@@ -5,13 +5,7 @@ import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { countNewlines, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
-<<<<<<< HEAD
-import { getEditStore, recordUnseenSnapshot } from "../edit/store";
-||||||| 571236a1085b
-import { getEditStore } from "../edit/store";
-=======
-import { getEditStore, NO_FULL_LINE } from "../edit/store";
->>>>>>> 899836acd5f0
+import { getEditStore, NO_FULL_LINE, type OutputRows, recordUnseenSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
@@ -27,7 +21,7 @@ import { resolveToolTier } from "./approval";
 import type { AstGrepToolDetails } from "./details/ast-grep";
 import { materializeSearchUrl } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches, groupedOutputRows } from "./grouped-file-output";
+import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { creditOutputRows } from "./output-meta";
 import { formatMatchLine } from "./match-line-format";
 import {
@@ -39,16 +33,8 @@ import {
 	searchPathTier,
 	searchResultName,
 } from "./path-utils";
-<<<<<<< HEAD
 import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
-||||||| 571236a1085b
-import { isRawSelector } from "./read-selector";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
-=======
-import { isRawSelector } from "./read-selector";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
 import { truncateHead } from "./streaming-output";
->>>>>>> 899836acd5f0
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { resolveArtifactSpillThreshold } from "./output-meta";
@@ -302,19 +288,11 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					if (snapshotPath === undefined) continue;
 					// Whole-file content tag: any anchor validates while the file is
 					// unchanged; over-cap / unreadable files get no tag (plain output).
-<<<<<<< HEAD
 					const tag = recordUnseenSnapshot(store, snapshotPath);
-					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
-||||||| 571236a1085b
-					const tag = store.recordSnapshotFile(snapshotPath);
-					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
-=======
-					const tag = store.recordSnapshotFile(snapshotPath);
 					if (!tag) continue;
 					hashContexts.set(fileList[index], { tag, path: snapshotPath });
 					const text = store.byHashText(snapshotPath, tag);
 					if (text !== null) sourceLines.set(fileList[index], text.split("\n"));
->>>>>>> 899836acd5f0
 				}
 			}
 			// The snapshot is stored with LF line ends; a printed line keeps the CR of a CRLF file.
@@ -329,13 +307,11 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				hashContext: { tag: string; path: string };
 				// The source line of each row printed whole; undefined for a partial line or a meta row.
 				wholeLines: Array<number | undefined>;
-				anyPartial: boolean;
 			}> = [];
 			const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 				const model: string[] = [];
 				const display: string[] = [];
 				const wholeLines: Array<number | undefined> = [];
-				let anyPartial = false;
 				const fileMatches = matchesByFile.get(relativePath) ?? [];
 				const hashContext = hashContexts.get(relativePath);
 				const lineNumberWidth = fileMatches.reduce(
@@ -350,7 +326,6 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 						// after `meta:` keeps its newlines, and a capture line such as `7: x` has no gutter.
 						const whole = hashContext !== undefined && isWholeLine(relativePath, lineNumber, line);
 						wholeLines.push(whole ? lineNumber : undefined);
-						if (!whole) anyPartial = true;
 						model.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines: hashContext !== undefined }));
 						display.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
 					});
@@ -359,42 +334,23 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 							.sort(([left], [right]) => left.localeCompare(right))
 							.map(([key, value]) => `${key}=${value}`)
 							.join(", ");
-<<<<<<< HEAD
 						// Indented, so a captured line such as `404: "x"` never reads as the file's numbered row 404.
-						model.push(...`  meta: ${serializedMeta.replaceAll("\n", "\n    ")}`.split("\n"));
-||||||| 571236a1085b
-						model.push(`  meta: ${serializedMeta}`);
-=======
-						model.push(`  meta: ${serializedMeta}`);
-						wholeLines.push(undefined);
->>>>>>> 899836acd5f0
+						const metaRows = `  meta: ${serializedMeta.replaceAll("\n", "\n    ")}`.split("\n");
+						model.push(...metaRows);
+						wholeLines.push(...metaRows.map(() => undefined));
 						// A capture can span lines; its display row stays one row, so the
 						// renderer can tell it from the match's code frames and file headers.
 						display.push(`  meta: ${singleLine(serializedMeta)}`);
 					}
 				}
-<<<<<<< HEAD
-||||||| 571236a1085b
 				if (hashContext) {
-					getEditStore(this.session).recordSeenLinesFromBody(hashContext.path, hashContext.tag, model.join("\n"));
+					renderedFiles.push({ relativePath, hashContext, wholeLines });
 				}
-=======
-				if (hashContext) {
-					renderedFiles.push({ relativePath, hashContext, wholeLines, anyPartial });
-				}
->>>>>>> 899836acd5f0
 				return { model, display, tag: hashContext?.tag };
 			};
 
 			const matchOutput = formatFileMatches(fileList, isDirectory, renderMatchesForFile);
-<<<<<<< HEAD
-			const rows = groupedOutputRows(matchOutput, hashContexts);
-			const outputLines = matchOutput.model;
-||||||| 571236a1085b
-			const outputLines = matchOutput.model;
-=======
 			const trailing: string[] = [];
->>>>>>> 899836acd5f0
 			const nextSkip = result.limitReached ? skip + result.matches.length : undefined;
 			if (nextSkip !== undefined) {
 				details.nextSkip = nextSkip;
@@ -402,12 +358,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			}
 			details.fileMatches = fileList.map(path => ({ path, count: matchesByFile.get(path)!.length }));
 			details.displayContent = matchOutput.display.join("\n");
-<<<<<<< HEAD
 			for (const [file, name] of pageNames) (details.displayTargets ??= {})[name] = file;
-			for (const note of notes) outputLines.push("", note);
-||||||| 571236a1085b
-			for (const note of notes) outputLines.push("", note);
-=======
 			for (const note of notes) trailing.push("", note);
 			const suffix = trailing.length > 0 ? `\n${trailing.join("\n")}` : "";
 			const body = matchOutput.model.join("\n");
@@ -441,31 +392,30 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				rowEnds.push(physicalLines);
 			}
 			const keptPhysical = truncation?.truncated ? (truncation.outputLines ?? 0) : physicalLines;
-			for (const { relativePath, hashContext, wholeLines, anyPartial } of renderedFiles) {
+			// Each tagged file's judged rows, credited once the result's wrapper knows which rows the model gets.
+			const seenRows: OutputRows[] = [];
+			for (const { relativePath, hashContext, wholeLines } of renderedFiles) {
 				const end = matchOutput.modelEnds.get(relativePath);
 				if (end === undefined) continue;
 				const first = end - wholeLines.length;
+				// Every row gets an entry, `NO_FULL_LINE` for a partial line, a meta row or a row the cap left
+				// out, so a later cut of the result can still leave the rows it hides unseen.
 				const seenLines: number[] = [];
-				let anyUnseen = anyPartial;
 				for (let index = 0; index < wholeLines.length; index++) {
 					const lineNumber = wholeLines[index];
-					if (lineNumber === undefined) continue;
-					if ((rowEnds[first + index] ?? Number.POSITIVE_INFINITY) <= keptPhysical) seenLines.push(lineNumber);
-					else anyUnseen = true;
+					const kept = (rowEnds[first + index] ?? Number.POSITIVE_INFINITY) <= keptPhysical;
+					seenLines.push(lineNumber !== undefined && kept ? lineNumber : NO_FULL_LINE);
 				}
-				// An empty seen set would mean unrestricted provenance.
-				if (anyUnseen) seenLines.push(NO_FULL_LINE);
-				getEditStore(this.session).recordSeenLines(hashContext.path, hashContext.tag, seenLines);
+				// Each row is one physical line below its header, whose end `rowEnds[first - 1]` counts.
+				seenRows.push({
+					path: hashContext.path,
+					tag: hashContext.tag,
+					body: "",
+					at: rowEnds[first - 1] ?? 0,
+					lines: seenLines,
+				});
 			}
->>>>>>> 899836acd5f0
 
-<<<<<<< HEAD
-			const output = toolResult(details).text(outputLines.join("\n")).done();
-			creditOutputRows(this, output, getEditStore(this.session), rows);
-			return output;
-||||||| 571236a1085b
-			return toolResult(details).text(outputLines.join("\n")).done();
-=======
 			const resultBuilder = toolResult(details).text((truncation?.content ?? body) + suffix);
 			// The artifact is the continuation; a `:N` line selector would name nothing ast_grep reads.
 			if (truncation?.truncated) {
@@ -476,8 +426,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					nextOffset: null,
 				});
 			}
-			return resultBuilder.done();
->>>>>>> 899836acd5f0
+			const output = resultBuilder.done();
+			creditOutputRows(this, output, getEditStore(this.session), seenRows);
+			return output;
 		});
 	}
 }
