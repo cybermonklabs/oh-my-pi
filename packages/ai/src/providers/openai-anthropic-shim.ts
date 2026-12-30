@@ -99,51 +99,9 @@ export function streamOpenAIAnthropicShim(
 				...options?.headers,
 			};
 
-<<<<<<< HEAD
-			if (format === "anthropic") {
-				const anthropicModel = buildModel({
-					id: model.id,
-					name: model.name,
-					api: "anthropic-messages",
-					provider: model.provider,
-					baseUrl: config.anthropicBaseUrl,
-					headers: mergedHeaders,
-					contextWindow: model.contextWindow,
-					maxTokens: model.maxTokens,
-					reasoning: model.reasoning,
-					...(config.anthropicThinkingMode && model.thinking
-						? { thinking: { ...model.thinking, mode: config.anthropicThinkingMode } }
-						: {}),
-					input: model.input,
-					cost: model.cost,
-				} as ModelSpec<"anthropic-messages">);
-
-				const reasoningEffort = standardEffort(options?.reasoning);
-||||||| 571236a1085b
-			if (format === "anthropic") {
-				const anthropicModel = buildModel({
-					id: model.id,
-					name: model.name,
-					api: "anthropic-messages",
-					provider: model.provider,
-					baseUrl: config.anthropicBaseUrl,
-					headers: mergedHeaders,
-					contextWindow: model.contextWindow,
-					maxTokens: model.maxTokens,
-					reasoning: model.reasoning,
-					...(config.anthropicThinkingMode && model.thinking
-						? { thinking: { ...model.thinking, mode: config.anthropicThinkingMode } }
-						: {}),
-					input: model.input,
-					cost: model.cost,
-				} as ModelSpec<"anthropic-messages">);
-
-				const reasoningEffort = options?.reasoning;
-=======
 			const requestModel = openAIAnthropicShimModel(model, options?.format, config, mergedHeaders);
 			if (requestModel.api === "anthropic-messages") {
-				const reasoningEffort = options?.reasoning;
->>>>>>> 899836acd5f0
+				const reasoningEffort = standardEffort(options?.reasoning);
 				const thinkingEnabled = !!reasoningEffort && model.reasoning && !options?.disableReasoning;
 				const thinkingBudget = reasoningEffort
 					? (options?.thinkingBudgets?.[reasoningEffort] ?? ANTHROPIC_THINKING[reasoningEffort])
@@ -191,34 +149,8 @@ export function streamOpenAIAnthropicShim(
 					stream.push(event);
 				}
 			} else {
-<<<<<<< HEAD
-				const openaiModel: Model<"openai-completions"> = config.openaiBaseUrl
-					? buildModel({
-							...model,
-							baseUrl: config.openaiBaseUrl,
-							headers: mergedHeaders,
-							compat: model.compatConfig,
-						} as ModelSpec<"openai-completions">)
-					: model;
-
 				const reasoningEffort = standardEffort(options?.reasoning);
-				const innerStream = streamOpenAICompletions(openaiModel, context, {
-||||||| 571236a1085b
-				const openaiModel: Model<"openai-completions"> = config.openaiBaseUrl
-					? buildModel({
-							...model,
-							baseUrl: config.openaiBaseUrl,
-							headers: mergedHeaders,
-							compat: model.compatConfig,
-						} as ModelSpec<"openai-completions">)
-					: model;
-
-				const reasoningEffort = options?.reasoning;
-				const innerStream = streamOpenAICompletions(openaiModel, context, {
-=======
-				const reasoningEffort = options?.reasoning;
 				const innerStream = streamOpenAICompletions(requestModel, context, {
->>>>>>> 899836acd5f0
 					apiKey,
 					textToolCalls: options?.textToolCalls,
 					textCallLacksIntent: options?.textCallLacksIntent,

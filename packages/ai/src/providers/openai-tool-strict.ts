@@ -180,7 +180,10 @@ function chatCompletionsFunctionTools(
 		const base = compat.rejectRootObjectUnion
 			? flattenExclusiveRequiredRootUnion(toolWireSchema(tool))
 			: toolWireSchema(tool);
-		return { requested, base, ...adaptSchemaForStrict(base, requested === true) };
+		// A root union typed as object has no strict form: strict mode requires
+		// every object to list its properties and close, which would admit only `{}`.
+		const typesRoot = compat.toolSchemaFlavor === "typed-root" && base.type === undefined;
+		return { requested, base, ...adaptSchemaForStrict(base, requested === true && !typesRoot) };
 	});
 	const allStrict = compat.toolStrictMode === "all_strict";
 	const mode =

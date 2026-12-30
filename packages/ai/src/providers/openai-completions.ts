@@ -7,20 +7,7 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-<<<<<<< HEAD
-import { $env, isRecord, logger, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
-=======
-import {
-	$env,
-	isRecord,
-	logger,
-	parseStreamingJson,
-	parseStreamingJsonThrottled,
-	stringifyDeepJson,
-} from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
+import { $env, isRecord, logger, parseStreamingJsonThrottled, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import type { InbandScanEvent } from "../dialect/types";
@@ -98,31 +85,15 @@ import {
 	normalizeSchemaForMoonshot,
 	sanitizeSchemaForGrammar,
 } from "../utils/schema";
-<<<<<<< HEAD
 import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from "../utils/stream-markup-healing";
 import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
-import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
-import { reportProviderLatch } from "../utils/provider-latch";
-import { notifyProviderRetry } from "../utils/retry-wait";
-||||||| 571236a1085b
-import {
-	type HealedToolCall,
-	StreamMarkupHealing,
-	type StreamMarkupHealingEvent,
-} from "../utils/stream-markup-healing";
-import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
-=======
-import {
-	type HealedToolCall,
-	StreamMarkupHealing,
-	type StreamMarkupHealingEvent,
-} from "../utils/stream-markup-healing";
 import {
 	isForcedToolChoice,
 	mapToOpenAICompletionsToolChoice,
 	type OpenAICompletionsToolChoice,
 } from "../utils/tool-choice";
->>>>>>> 899836acd5f0
+import { reportProviderLatch } from "../utils/provider-latch";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionChunk,
@@ -955,272 +926,6 @@ type BuiltOpenAICompletionTools = {
 	strictToolsApplied: boolean;
 };
 
-<<<<<<< HEAD
-const OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX = "openai-completions:";
-
-type OpenAICompletionsProviderSessionState = ProviderSessionState &
-	OpenAIStrictToolsState &
-	OpenAIReasoningEffortFallbackState & {
-		/**
-		 * Replay keys of signed thinking a prefix-binding rejection made us strip, per routing session: later
-		 * requests omit it up front. Side requests share this state but replay the main transcript after
-		 * another prefix, so what they strip can still be valid on the main session.
-		 */
-		prefixDroppedThinkingBlocks: Map<string, Set<string>>;
-	};
-
-function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProviderSessionState {
-	const strictToolsState = createOpenAIStrictToolsState();
-	const reasoningEffortFallbackState = createOpenAIReasoningEffortFallbackState();
-	const state: OpenAICompletionsProviderSessionState = {
-		...strictToolsState,
-		...reasoningEffortFallbackState,
-		prefixDroppedThinkingBlocks: new Map(),
-		releaseSession: sessionId => {
-			state.prefixDroppedThinkingBlocks.delete(sessionId);
-		},
-		close: () => {
-			clearOpenAIStrictToolsState(state);
-			clearOpenAIReasoningEffortFallbackState(state);
-			state.prefixDroppedThinkingBlocks.clear();
-		},
-	};
-	return state;
-}
-
-function getOpenAICompletionsProviderSessionState(
-	model: Model<"openai-completions">,
-	baseUrl: string | undefined,
-	providerSessionState: Map<string, ProviderSessionState> | undefined,
-): OpenAICompletionsProviderSessionState | undefined {
-	if (!providerSessionState) return undefined;
-	const key = `${OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX}${model.provider}:${baseUrl ?? ""}:${model.id}`;
-	const existing = providerSessionState.get(key) as OpenAICompletionsProviderSessionState | undefined;
-	if (existing) return existing;
-	const created = createOpenAICompletionsProviderSessionState();
-	providerSessionState.set(key, created);
-	return created;
-}
-
-||||||| 571236a1085b
-const OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX = "openai-completions:";
-
-type OpenAICompletionsProviderSessionState = ProviderSessionState &
-	OpenAIStrictToolsState &
-	OpenAIReasoningEffortFallbackState;
-
-function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProviderSessionState {
-	const strictToolsState = createOpenAIStrictToolsState();
-	const reasoningEffortFallbackState = createOpenAIReasoningEffortFallbackState();
-	const state: OpenAICompletionsProviderSessionState = {
-		...strictToolsState,
-		...reasoningEffortFallbackState,
-		close: () => {
-			clearOpenAIStrictToolsState(state);
-			clearOpenAIReasoningEffortFallbackState(state);
-		},
-	};
-	return state;
-}
-
-function getOpenAICompletionsProviderSessionState(
-	model: Model<"openai-completions">,
-	baseUrl: string | undefined,
-	providerSessionState: Map<string, ProviderSessionState> | undefined,
-): OpenAICompletionsProviderSessionState | undefined {
-	if (!providerSessionState) return undefined;
-	const key = `${OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX}${model.provider}:${baseUrl ?? ""}:${model.id}`;
-	const existing = providerSessionState.get(key) as OpenAICompletionsProviderSessionState | undefined;
-	if (existing) return existing;
-	const created = createOpenAICompletionsProviderSessionState();
-	providerSessionState.set(key, created);
-	return created;
-}
-
-// DeepSeek models leak chat-template special tokens (e.g. `<｜tool_calls_begin｜>`,
-// `<｜DSML｜tool_calls｜>`) into visible `content` deltas when hosted behind providers
-// (such as NVIDIA NIM) that don't strip them server-side. The structured `tool_calls`
-// payload is still emitted correctly — we only need to filter the leaked markers from
-// user-visible text. Tokens use either fullwidth pipes (｜, U+FF5C) or ASCII pipes.
-// Body is restricted to identifier-like chars (with the DeepSeek tokenizer's `▁`),
-// capped at a sane length to avoid swallowing legitimate angle-bracket text.
-const DEEPSEEK_SPECIAL_TOKEN_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/g;
-const DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX = /^\s*<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/;
-const DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>\s*$/;
-const DEEPSEEK_OPEN_DELIMS = ["<｜", "<|"] as const;
-
-function stripDeepseekSpecialTokens(text: string): string {
-	const stripped = text.replace(DEEPSEEK_SPECIAL_TOKEN_REGEX, "");
-	if (stripped === text) return text;
-
-	let normalized = stripped;
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX.test(text)) normalized = normalized.replace(/^\s+/u, "");
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX.test(text)) normalized = normalized.replace(/\s+$/u, "");
-	return normalized;
-}
-
-// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
-// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
-// chat template fails every later request. A zero-width space breaks each token without
-// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
-// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
-// text and stay untouched.
-const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
-const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
-const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
-// Reasoning can replay under the configured field or a signature-derived one.
-const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
-	"reasoning_content",
-	"reasoning",
-	"reasoning_text",
-];
-
-function neutralizeDeepseekSpecialTokens(text: string): string {
-	if (!text.includes("｜")) return text;
-	return text
-		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
-		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
-}
-
-/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
-function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
-	for (const param of params) {
-		if (typeof param.content === "string") {
-			param.content = neutralizeDeepseekSpecialTokens(param.content);
-		} else if (Array.isArray(param.content)) {
-			for (const part of param.content) {
-				if (part.type === "text") {
-					part.text = neutralizeDeepseekSpecialTokens(part.text);
-				} else if (part.type === "thinking") {
-					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
-				}
-			}
-		}
-		if (param.role !== "assistant") continue;
-		const assistant: OpenAICompletionsAssistantMessageParam = param;
-		for (const field of DEEPSEEK_REASONING_FIELDS) {
-			const reasoning = assistant[field];
-			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
-		}
-		for (const toolCall of assistant.tool_calls ?? []) {
-			if (toolCall.type === "function") {
-				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
-			}
-		}
-	}
-}
-
-// Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
-// matching `｜>`/`|>`, so it can be held back until the next chunk arrives. A solo
-// trailing `<` is also held in case it is the start of a new token.
-function getTrailingPartialDeepseekToken(text: string): string {
-	let bestIdx = -1;
-	for (const delim of DEEPSEEK_OPEN_DELIMS) {
-		const idx = text.lastIndexOf(delim);
-		if (idx > bestIdx) bestIdx = idx;
-	}
-	if (bestIdx === -1) {
-		return text.endsWith("<") ? "<" : "";
-	}
-	const tail = text.slice(bestIdx);
-	if (tail.includes("｜>") || tail.includes("|>")) return "";
-	// Cap the held-back length so a stray `<｜` in normal prose can't grow unboundedly.
-	if (tail.length > 256) return "";
-	return tail;
-}
-=======
-// DeepSeek models leak chat-template special tokens (e.g. `<｜tool_calls_begin｜>`,
-// `<｜DSML｜tool_calls｜>`) into visible `content` deltas when hosted behind providers
-// (such as NVIDIA NIM) that don't strip them server-side. The structured `tool_calls`
-// payload is still emitted correctly — we only need to filter the leaked markers from
-// user-visible text. Tokens use either fullwidth pipes (｜, U+FF5C) or ASCII pipes.
-// Body is restricted to identifier-like chars (with the DeepSeek tokenizer's `▁`),
-// capped at a sane length to avoid swallowing legitimate angle-bracket text.
-const DEEPSEEK_SPECIAL_TOKEN_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/g;
-const DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX = /^\s*<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/;
-const DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>\s*$/;
-const DEEPSEEK_OPEN_DELIMS = ["<｜", "<|"] as const;
-
-function stripDeepseekSpecialTokens(text: string): string {
-	const stripped = text.replace(DEEPSEEK_SPECIAL_TOKEN_REGEX, "");
-	if (stripped === text) return text;
-
-	let normalized = stripped;
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX.test(text)) normalized = normalized.replace(/^\s+/u, "");
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX.test(text)) normalized = normalized.replace(/\s+$/u, "");
-	return normalized;
-}
-
-// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
-// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
-// chat template fails every later request. A zero-width space breaks each token without
-// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
-// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
-// text and stay untouched.
-const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
-const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
-const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
-// Reasoning can replay under the configured field or a signature-derived one.
-const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
-	"reasoning_content",
-	"reasoning",
-	"reasoning_text",
-];
-
-function neutralizeDeepseekSpecialTokens(text: string): string {
-	if (!text.includes("｜")) return text;
-	return text
-		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
-		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
-}
-
-/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
-function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
-	for (const param of params) {
-		if (typeof param.content === "string") {
-			param.content = neutralizeDeepseekSpecialTokens(param.content);
-		} else if (Array.isArray(param.content)) {
-			for (const part of param.content) {
-				if (part.type === "text") {
-					part.text = neutralizeDeepseekSpecialTokens(part.text);
-				} else if (part.type === "thinking") {
-					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
-				}
-			}
-		}
-		if (param.role !== "assistant") continue;
-		const assistant: OpenAICompletionsAssistantMessageParam = param;
-		for (const field of DEEPSEEK_REASONING_FIELDS) {
-			const reasoning = assistant[field];
-			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
-		}
-		for (const toolCall of assistant.tool_calls ?? []) {
-			if (toolCall.type === "function") {
-				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
-			}
-		}
-	}
-}
-
-// Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
-// matching `｜>`/`|>`, so it can be held back until the next chunk arrives. A solo
-// trailing `<` is also held in case it is the start of a new token.
-function getTrailingPartialDeepseekToken(text: string): string {
-	let bestIdx = -1;
-	for (const delim of DEEPSEEK_OPEN_DELIMS) {
-		const idx = text.lastIndexOf(delim);
-		if (idx > bestIdx) bestIdx = idx;
-	}
-	if (bestIdx === -1) {
-		return text.endsWith("<") ? "<" : "";
-	}
-	const tail = text.slice(bestIdx);
-	if (tail.includes("｜>") || tail.includes("|>")) return "";
-	// Cap the held-back length so a stray `<｜` in normal prose can't grow unboundedly.
-	if (tail.length > 256) return "";
-	return tail;
-}
->>>>>>> 899836acd5f0
 const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 	"OpenAI completions stream timed out while waiting for the first event";
 // How long to keep draining the stream after a `finish_reason` chunk arrived.
@@ -1352,12 +1057,8 @@ const streamOpenAICompletionsOnce = (
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
-<<<<<<< HEAD
 			let encryptedReasoningTrace = false;
-||||||| 571236a1085b
-=======
 			const trimmedBaseUrl = baseUrl.replace(/\/+$/, "");
->>>>>>> 899836acd5f0
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				trimmedBaseUrl,
@@ -1368,28 +1069,18 @@ const streamOpenAICompletionsOnce = (
 			const completionsUrl = query
 				? `${trimmedBaseUrl}/chat/completions?${new URLSearchParams(query)}`
 				: `${trimmedBaseUrl}/chat/completions`;
-<<<<<<< HEAD
 			const droppedThinkingScope = options?.sessionId ?? "";
 			const sessionDrops = providerSessionState?.prefixDroppedThinkingBlocks;
 			// Under "error" the caller wants the gateway's report, so the signed history goes out whole.
 			const recoversPrefixMismatch = options?.anthropicPrefixMismatchBehavior !== "error";
 			let droppedThinking = recoversPrefixMismatch ? sessionDrops?.get(droppedThinkingScope) : undefined;
 			let prefixRejections = 0;
-			const sendCompletionsRequest = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
-				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
-||||||| 571236a1085b
-			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
-				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
-=======
 			// One first-event budget runs from the wire to the first chunk: the
 			// request guard spends the part before headers, and the chunk iterator
 			// below waits on what it left, not on a fresh budget.
 			let firstEventBudgetLeftMs = firstEventTimeoutMs;
-			const createCompletionsStream = async () => {
+			const sendCompletionsRequest = async () => {
 				const builtParams = buildParams(model, context, options, disableStrictTools);
->>>>>>> 899836acd5f0
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
@@ -1442,14 +1133,9 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: guardedRequestSignal,
 						maxAttempts: options?.maxHttpAttempts,
-<<<<<<< HEAD
-						maxRetryDelayMs: options?.maxRetryDelayMs,
-						onRetry: retry => notifyProviderRetry(options, model, retry),
-||||||| 571236a1085b
-=======
 						retryRateLimits: options?.retryRateLimits,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
->>>>>>> 899836acd5f0
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1482,11 +1168,9 @@ const streamOpenAICompletionsOnce = (
 				}
 			};
 			// Wraps every send, so the reasoning-effort and strict-tools fallbacks below recover too.
-			const createCompletionsStream = async (
-				toolStrictModeOverride?: ToolStrictModeOverride,
-			): Promise<AsyncIterable<ChatCompletionChunk>> => {
+			const createCompletionsStream = async (): Promise<AsyncIterable<ChatCompletionChunk>> => {
 				try {
-					return await sendCompletionsRequest(toolStrictModeOverride);
+					return await sendCompletionsRequest();
 				} catch (error) {
 					if (
 						!recoversPrefixMismatch ||
@@ -1515,7 +1199,7 @@ const streamOpenAICompletionsOnce = (
 						model: model.id,
 						baseUrl,
 					});
-					return await createCompletionsStream(toolStrictModeOverride);
+					return await createCompletionsStream();
 				}
 			};
 			// Cache-read details can arrive on the `fireworks-cached-prompt-tokens`
@@ -1559,16 +1243,10 @@ const streamOpenAICompletionsOnce = (
 					!disableStrictTools &&
 					isCompiledGrammarTooLargeStrictError(error, capturedErrorResponse)
 				) {
-<<<<<<< HEAD
 					if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
 						reportProviderLatch(options, model, "strict-tools");
+						reportProviderFallback(options?.providerSessionState);
 					}
-||||||| 571236a1085b
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
-=======
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
-					reportProviderFallback(options?.providerSessionState);
->>>>>>> 899836acd5f0
 					disableStrictTools = true;
 					openaiStream = await createCompletionsStream();
 				} else {
@@ -1583,16 +1261,10 @@ const streamOpenAICompletionsOnce = (
 					}
 					// Remember the rejection for the rest of the session so every
 					// subsequent request doesn't pay a strict-400 + retry round-trip.
-<<<<<<< HEAD
 					if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
 						reportProviderLatch(options, model, "strict-tools");
+						reportProviderFallback(options?.providerSessionState);
 					}
-||||||| 571236a1085b
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
-=======
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
-					reportProviderFallback(options?.providerSessionState);
->>>>>>> 899836acd5f0
 					disableStrictTools = true;
 					openaiStream = await createCompletionsStream();
 				}
@@ -3553,30 +3225,8 @@ export function convertMessages(
 			//      where nonEmptyThinkingBlocks may have filtered out empty-text blocks)
 			//   2. For providers that require the field but returned no reasoning at all
 			//      (e.g. proxy-stripped reasoning_content), emit an empty string
-<<<<<<< HEAD
-			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit "."
-||||||| 571236a1085b
-			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit "."
-			// DeepSeek V4 rejects synthetic "." placeholders — it validates the exact value —
-			// so the allowsSyntheticReasoningContentForToolCalls flag controls tier 3.
-			const canUseSyntheticReasoningContent =
-				compat.requiresReasoningContentForToolCalls &&
-				compat.allowsSyntheticReasoningContentForToolCalls &&
-				(compat.thinkingFormat === "openai" ||
-					compat.thinkingFormat === "openrouter" ||
-					compat.thinkingFormat === "zai");
-=======
 			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit their
 			//      filler: "." unless `syntheticReasoningContentFallback` sets one
-			// DeepSeek V4 rejects synthetic "." placeholders — it validates the exact value —
-			// so the allowsSyntheticReasoningContentForToolCalls flag controls tier 3.
-			const canUseSyntheticReasoningContent =
-				compat.requiresReasoningContentForToolCalls &&
-				compat.allowsSyntheticReasoningContentForToolCalls &&
-				(compat.thinkingFormat === "openai" ||
-					compat.thinkingFormat === "openrouter" ||
-					compat.thinkingFormat === "zai");
->>>>>>> 899836acd5f0
 			// DeepSeek-compatible reasoning models require reasoning_content on all
 			// assistant turns. Providers that allow placeholders only need it on
 			// tool-call turns.
@@ -3627,13 +3277,7 @@ export function convertMessages(
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).
 			if (toolCalls.length > 0 && reasoningPlaceholder && !hasReasoningField) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-<<<<<<< HEAD
-				assistantMsg[reasoningField] = reasoningPlaceholder;
-||||||| 571236a1085b
-				assistantMsg[reasoningField] = ".";
-=======
-				assistantMsg[reasoningField] = compat.syntheticReasoningContentFallback ?? ".";
->>>>>>> 899836acd5f0
+				assistantMsg[reasoningField] = compat.syntheticReasoningContentFallback ?? reasoningPlaceholder;
 				hasReasoningField = true;
 			}
 			let toolCallIdRewritten = false;
@@ -3871,100 +3515,17 @@ function convertTools(
 	disableStrictTools = false,
 ): BuiltOpenAICompletionTools {
 	const rejectRootObjectUnion = compat.rejectRootObjectUnion;
-<<<<<<< HEAD
-	const adaptedTools = tools.map(tool => {
-		const baseParameters = rejectRootObjectUnion
-			? flattenExclusiveRequiredRootUnion(toolWireSchema(tool))
-			: toolWireSchema(tool);
-		// A root union typed as object has no strict form: strict mode requires
-		// every object to list its properties and close, which would admit only `{}`.
-		const typesRoot = compat.toolSchemaFlavor === "typed-root" && baseParameters.type === undefined;
-		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false && !typesRoot;
-		const adapted = adaptSchemaForStrict(baseParameters, strict);
-		return {
-			tool,
-			baseParameters,
-			parameters: adapted.schema,
-			strict: adapted.strict,
-		};
-	});
-
-	const requestedStrictMode = toolStrictModeOverride ?? compat.toolStrictMode;
-	const toolStrictMode =
-		requestedStrictMode === "none"
-			? "none"
-			: requestedStrictMode === "all_strict"
-				? adaptedTools.every(tool => tool.strict)
-					? "all_strict"
-					: "none"
-				: "mixed";
-
-	// The retry after a refused tool schema overrides strict mode with "none"; grammars go with it.
-	const sendsGrammars = compat.supportsArgumentGrammars && toolStrictModeOverride !== "none";
-||||||| 571236a1085b
-	const adaptedTools = tools.map(tool => {
-		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false;
-		const baseParameters = rejectRootObjectUnion
-			? flattenExclusiveRequiredRootUnion(toolWireSchema(tool))
-			: toolWireSchema(tool);
-		const adapted = adaptSchemaForStrict(baseParameters, strict);
-		return {
-			tool,
-			baseParameters,
-			parameters: adapted.schema,
-			strict: adapted.strict,
-		};
-	});
-
-	const requestedStrictMode = toolStrictModeOverride ?? compat.toolStrictMode;
-	const toolStrictMode =
-		requestedStrictMode === "none"
-			? "none"
-			: requestedStrictMode === "all_strict"
-				? adaptedTools.every(tool => tool.strict)
-					? "all_strict"
-					: "none"
-				: "mixed";
-
-=======
 	// `openAIFunctionTools` decides between `strict: false` and no flag, which some backends read differently.
 	const declared = openAIFunctionTools({ api: "openai-completions", compat, disableStrictTools }, tools);
->>>>>>> 899836acd5f0
+	// The retry after a refused tool schema sends no strict tool (`disableStrictTools`); grammars go with it.
+	const sendsGrammars = compat.supportsArgumentGrammars && !disableStrictTools;
 	const wireTools: ChatCompletionTool[] = [];
 	let anyStrictEmitted = false;
-<<<<<<< HEAD
 	let anyGrammarEmitted = false;
-	for (const { tool, baseParameters, parameters, strict } of adaptedTools) {
-		const includeStrict = toolStrictMode === "all_strict" || (toolStrictMode === "mixed" && strict);
-		// `strict: false` is semantically distinct from omitted `strict` on some
-		// backends: with it absent, optional properties may be over-filled with
-		// placeholder values (#4336). Preserve the author's explicit `false`,
-		// but only in "mixed" mode against a provider that understands the
-		// field — the `all_strict → none` collapse and `supportsStrictMode:
-		// false` paths deliberately keep the wire flag uniformly absent.
-		const includeExplicitFalse =
-			!includeStrict && tool.strict === false && toolStrictMode === "mixed" && compat.supportsStrictMode !== false;
-		const wireParameters = includeStrict ? parameters : baseParameters;
-		const emittedParameters = applyToolSchemaFlavor(compat.toolSchemaFlavor, wireParameters);
-||||||| 571236a1085b
-	for (const { tool, baseParameters, parameters, strict } of adaptedTools) {
-		const includeStrict = toolStrictMode === "all_strict" || (toolStrictMode === "mixed" && strict);
-		// `strict: false` is semantically distinct from omitted `strict` on some
-		// backends: with it absent, optional properties may be over-filled with
-		// placeholder values (#4336). Preserve the author's explicit `false`,
-		// but only in "mixed" mode against a provider that understands the
-		// field — the `all_strict → none` collapse and `supportsStrictMode:
-		// false` paths deliberately keep the wire flag uniformly absent.
-		const includeExplicitFalse =
-			!includeStrict && tool.strict === false && toolStrictMode === "mixed" && compat.supportsStrictMode !== false;
-		const wireParameters = includeStrict ? parameters : baseParameters;
-		const emittedParameters = applyToolSchemaFlavor(compat.toolSchemaFlavor, wireParameters);
-=======
 	for (let index = 0; index < tools.length; index++) {
 		const tool = tools[index]!;
 		const { strict, parameters } = declared[index]!;
 		const emittedParameters = applyToolSchemaFlavor(compat.toolSchemaFlavor, parameters);
->>>>>>> 899836acd5f0
 		const violation = findStrictToolSchemaViolation(emittedParameters, "#", { rejectRootObjectUnion });
 		if (violation) {
 			logger.warn(
@@ -3972,18 +3533,12 @@ function convertTools(
 			);
 			continue;
 		}
-<<<<<<< HEAD
-		if (includeStrict) anyStrictEmitted = true;
+		if (strict === true) anyStrictEmitted = true;
 		const constrainedParameters =
 			sendsGrammars && tool.customFormat
 				? withArgumentGrammar(emittedParameters, tool.customFormat)
 				: emittedParameters;
 		if (constrainedParameters !== emittedParameters) anyGrammarEmitted = true;
-||||||| 571236a1085b
-		if (includeStrict) anyStrictEmitted = true;
-=======
-		if (strict === true) anyStrictEmitted = true;
->>>>>>> 899836acd5f0
 		wireTools.push({
 			type: "function",
 			function: {
@@ -3998,15 +3553,7 @@ function convertTools(
 
 	return {
 		tools: wireTools,
-<<<<<<< HEAD
-		toolStrictMode,
 		strictToolsApplied: anyStrictEmitted || anyGrammarEmitted,
-||||||| 571236a1085b
-		toolStrictMode,
-		strictToolsApplied: wireTools.length > 0 && anyStrictEmitted,
-=======
-		strictToolsApplied: wireTools.length > 0 && anyStrictEmitted,
->>>>>>> 899836acd5f0
 	};
 }
 

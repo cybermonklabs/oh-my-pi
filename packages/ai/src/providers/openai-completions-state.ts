@@ -18,7 +18,14 @@ export const OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX = "openai-completi
 /** What chat completions keeps for a provider, an endpoint and a model across a session's requests. */
 export type OpenAICompletionsProviderSessionState = ProviderSessionState &
 	OpenAIStrictToolsState &
-	OpenAIReasoningEffortFallbackState;
+	OpenAIReasoningEffortFallbackState & {
+		/**
+		 * Replay keys of signed thinking a prefix-binding rejection made us strip, per routing session: later
+		 * requests omit it up front. Side requests share this state but replay the main transcript after
+		 * another prefix, so what they strip can still be valid on the main session.
+		 */
+		prefixDroppedThinkingBlocks: Map<string, Set<string>>;
+	};
 
 function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProviderSessionState {
 	const strictToolsState = createOpenAIStrictToolsState();
@@ -26,9 +33,14 @@ function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProvide
 	const state: OpenAICompletionsProviderSessionState = {
 		...strictToolsState,
 		...reasoningEffortFallbackState,
+		prefixDroppedThinkingBlocks: new Map(),
+		releaseSession: sessionId => {
+			state.prefixDroppedThinkingBlocks.delete(sessionId);
+		},
 		close: () => {
 			clearOpenAIStrictToolsState(state);
 			clearOpenAIReasoningEffortFallbackState(state);
+			state.prefixDroppedThinkingBlocks.clear();
 		},
 	};
 	return state;
