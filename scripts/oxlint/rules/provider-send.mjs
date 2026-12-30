@@ -87,6 +87,10 @@ const SEND_MODULES = {
 	"packages/agent/src/compaction/bedrock.ts": {
 		reason: "the Bedrock compaction request (`prepareBedrockCompactionRequest`) and its transport fetch",
 	},
+	"packages/agent/src/proxy.ts": {
+		reason:
+			"the proxy stream (`streamProxy`): its own request to the proxy server, which sends the whole chat turn on, after the model-call guards (read in the step that sends it and before each redirect hop) and the caller's `beforeDispatch`",
+	},
 	// pi-mnemopi: Mnemopi's own transports. A host that injects its sends through the runtime options (`llm.complete`,
 	// `embeddings.provider`, `remoteExtraction`) takes these out of the way; without them, and for a remote endpoint
 	// or embedding API the host configures, Mnemopi sends itself, held only by the host's `beforeDispatch`.
@@ -123,6 +127,16 @@ const SEND_MODULES = {
 	"packages/mnemopi/src/core/remote-dispatch.ts": {
 		reason:
 			"the fetch behind the host's dispatch hold that Mnemopi's remote requests go through, after the model-call guard",
+	},
+	"packages/mnemopi/src/core/extraction/client.ts": {
+		reason:
+			"Mnemopi's remote fact extraction (`ExtractionClient`): its own request to the configured chat-completions endpoint, after the model-call guards (read in the step that sends it and before each redirect hop)",
+		// Its exports but `ExtractionClient` send nothing:
+		nonSends: {
+			DEFAULT_EXTRACTION_MODEL: "a constant",
+			FALLBACK_MODELS: "a constant",
+			OPENROUTER_BASE_URL: "a constant",
+		},
 	},
 };
 

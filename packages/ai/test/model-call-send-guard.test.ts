@@ -2793,7 +2793,7 @@ const SENDERS: Record<string, Site[]> = {
 		{
 			in: "sendFollowingRedirects",
 			unreadable: "the caller's `init.method`, sent again to a redirect's target",
-			model: "a redirect hop of a request whose `url` fetchWithRetry reads before each send (the guarded senders' guardedRequestUrl or ticketedRequestUrl): it follows the redirect itself and reads that `url` again first",
+			model: "each send and redirect hop of a request its caller hands it: it follows each redirect itself, and each hop is a new call of the caller's fetch after the caller's `beforeHop`. Its callers read the guards on each hop: fetchWithRetry reads its function `url` (the guarded senders' guardedRequestUrl or ticketedRequestUrl) before each hop, followingRedirects sends each hop through the send step again (its guard read included), and each model site that reads the guards right before it sends reads them again in its `beforeHop`; the redirect census checks each one",
 		},
 	],
 	"packages/utils/src/tls-fetch.ts": [
@@ -2830,11 +2830,12 @@ const KNOWN_BYPASSES: Record<string, string> = {
 	"packages/coding-agent/src/live/transport.ts##signalWithAccess": UNGUARDED_ADMIT,
 	"packages/coding-agent/src/spotlight/client.ts#rank": UNGUARDED_ADMIT,
 	"packages/coding-agent/src/web/search/providers/anthropic.ts#callSearch": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, and search-ticketed-fetch.test.ts holds it at run time; ${GUARD_UNSEEN}`,
-	"packages/coding-agent/src/web/search/providers/perplexity.ts#callPerplexityAsk": `INFRA-3570/wip-compose-fix-post-commit-switch: at 3c9e0fe1 the consumer ask endpoint still sent one POST after the scoped guard refused (ticketedFetch with no model, 20261229T115728Z-3c9e0fe1-c483); at 0171e8eb it hands ticketedFetch the ask model, and the row "holds the ask request while the Perplexity route cools down" holds it at run time; ${GUARD_UNSEEN}`,
+	"packages/coding-agent/src/web/search/providers/perplexity.ts#callPerplexityAsk":
+		"INFRA-3570/wip-compose-unguarded-census-sendpoint: the ask sends through the send point's ticketedFetch with its ask model (buildPerplexityAskModel), which reads the ticket, the cost gate and the model-call guards in the step that sends; the census takes no ticketedFetch as a guard read. Each redirect hop goes through that step again (ticketedFetch's followingRedirects, round 8), and a held refusal ends the search's authentication loop, so one capped search gives one refusal (rows: test/web/search/perplexity.test.ts, \"an ask under a cost cap\")",
 	"packages/coding-agent/src/web/search/providers/xai.ts#postXAIResponses": `INFRA-3570/wip-compose-fix-post-commit-switch: from 3c9e0fe1 the POST goes out through sendModelRequest, and search-ticketed-fetch.test.ts holds it at run time; ${GUARD_UNSEEN}`,
 	"packages/mnemopi/src/core/extraction/client.ts#callApi": `INFRA-3570/unguarded-model-senders-sami (97cef2b3: assertModelCallAllowed in the send step); at 0171e8eb the send point's read in the send step holds it at run time (the send-point rows' Mnemopi row); ${GUARD_UNSEEN}`,
 	"packages/utils/src/fetch-retry.ts#sendFollowingRedirects":
-		"reads the caller's `url` function again before each redirect hop, a read through a parameter that the census does not take as a guard read; every caller that reaches it hands fetchWithRetry guardedRequestUrl or ticketedRequestUrl (rows: packages/utils/test/fetch-retry.test.ts and the redirect tables of cost-cap-each-attempt.test.ts)",
+		"reads no guard itself: each hop is a new call of its caller's fetch after its caller's `beforeHop`, reads through parameters that the census does not take as guard reads. The redirect census checks each caller: fetchWithRetry hands it a hop read of its function `url` (guardedRequestUrl or ticketedRequestUrl), the four send steps hand it themselves through followingRedirects, and the eight model sites that read the guards right before a fetch hand it a hop read of the guards (rows: the redirect census of this file, packages/utils/test/fetch-retry.test.ts and the redirect tables of cost-cap-each-attempt.test.ts)",
 };
 
 const CENSUS_TIMEOUT = 120_000;
@@ -2868,6 +2869,667 @@ describe("senders census", () => {
 		},
 		CENSUS_TIMEOUT,
 	);
+});
+
+// The redirect census. A send that reads the model-call guards in its own step holds that send, but native fetch
+// follows a redirect inside the one call: a 307 or 308 sends the POST again, after a cost cap that closed meanwhile,
+// and no read sees it. pi-utils' follower makes each hop a send of its own: `followingRedirects(step)` sends each hop
+// through `step` again, and `sendFollowingRedirects(fetch, url, init, beforeHop)` runs `beforeHop` before each hop. The
+// census reads each immediate guard read whose own function sends (`redirectReads`), and each send there must follow
+// its redirects through the follower; `fetchWithRetry` must read its function `url` before each hop it follows. What it
+// does not read: a send in another function than the read's (a helper the step calls), `fetchWithRetry` with a plain
+// URL (no caller after an immediate read has one; each hands it guardedRequestUrl or ticketedRequestUrl), and whether a
+// hop read acts on the guard's answer (`modelCallHoldReason` alone reads one). The planted row below holds what each
+// kind of send does.
+
+/** The modules a file takes pi-utils' redirect follower from: `@oh-my-pi/pi-utils`, or the follower's own file. */
+const FOLLOWER_MODULES = new Set(["packages/utils/src", "packages/utils/src/fetch-retry"]);
+/** The follower's own file, which also holds `fetchWithRetry`. */
+const FOLLOWER_FILE = "packages/utils/src/fetch-retry.ts";
+/** The follower: a send step's wrapper (`followingRedirects`) and one send's follower (`sendFollowingRedirects`). */
+const FOLLOWERS = new Set(["followingRedirects", "sendFollowingRedirects"]);
+
+/**
+ * How a send in the step of an immediate guard read follows a redirect: `step` when a function around the read is
+ * handed to `followingRedirects` (each hop runs the whole step again); `hop read` when the send is
+ * `sendFollowingRedirects` with a fourth argument, written in the call, that makes an immediate guard read;
+ * `unfollowed` when its init is an object literal whose last word on `redirect` is `"manual"` or `"error"`; `deferred`
+ * when it sends through a deferred guard read's own result (`guardedFetch(model, fetch)(url, init)`: that read's step
+ * follows); and `native` for any other: native fetch sends the hop inside the call, past the read.
+ */
+type RedirectFollow = "step" | "hop read" | "unfollowed" | "deferred" | "native";
+
+interface RedirectCensus {
+	/** The number of source files the census listed. */
+	files: number;
+	/** Each file the parser could not read, with its error. */
+	unparsed: string[];
+	/**
+	 * Each immediate guard read whose own function also sends, by `file#function` (the innermost named function around
+	 * the read, as a site's `in`), with how the sends of that function follow a redirect.
+	 */
+	reads: Record<string, RedirectFollow[]>;
+	/** Each `file#function` of a named function around a read of {@link reads}, the outer ones too. */
+	found: string[];
+	/** The line and callee of each `native` send of a read of {@link reads}. */
+	natives: Record<string, string[]>;
+	/**
+	 * Whether `fetchWithRetry` sends through `sendFollowingRedirects` with a hop read of its function `url`; `undefined`
+	 * when the census found no `fetchWithRetry` in {@link FOLLOWER_FILE}.
+	 */
+	fetchWithRetry: boolean | undefined;
+}
+
+/** An expression without the casts and parentheses around it. */
+function unwrapped(node: BabelNode.Node): BabelNode.Node {
+	return node.type === "TSAsExpression" ||
+		node.type === "TSSatisfiesExpression" ||
+		node.type === "TSNonNullExpression" ||
+		node.type === "TSTypeAssertion" ||
+		node.type === "ParenthesizedExpression"
+		? unwrapped(node.expression)
+		: node;
+}
+
+/**
+ * The immediate guard reads of one file whose own innermost function also sends, with how those sends follow a
+ * redirect, and, in {@link FOLLOWER_FILE}, whether `fetchWithRetry` reads its function `url` before each hop.
+ *
+ * A guard read ({@link IMMEDIATE_GUARDS}, and {@link DEFERRED_GUARDS} for a send through a deferred read's result) and
+ * the follower are bound as the senders census binds a guard read: a name the file imports from the module that
+ * defines it, a member of a namespace import of that module, or that module's own top-level declaration; a name a
+ * function around the call binds is not. A send is a call, in the read's own innermost function, of: a fetch (a callee
+ * named in {@link FETCH_NAMES} or ending in `fetch`, or a choice between callees, `options.fetch ?? fetch`); the bound
+ * `sendFollowingRedirects`; a deferred read's own result; or a callee handed the request a function around it takes as
+ * a fetch does (its first argument is the first parameter of a function whose second parameter is named `init` or typed
+ * as a `…RequestInit`: the transport step's `base(input, wireInit)`). A call of a guard read or of `followingRedirects`
+ * is no send. A function handed to `followingRedirects` is its argument, or the function a `const` of the scope that
+ * binds the argument's name gives it, when that is the name's one binding there.
+ */
+function redirectReads(
+	file: string,
+	program: BabelNode.Node,
+	packages: ReadonlyMap<string, string>,
+): Omit<RedirectCensus, "files" | "unparsed" | "fetchWithRetry"> & { fetchWithRetry?: boolean } {
+	const own = file.replace(/\.(ts|tsx)$/, "").replace(/\/index$/, "");
+	const imports = new Map<string, { from: string; name: string }>();
+	const namespaces = new Map<string, string>();
+	const declared = new Set<string>();
+	if (program.type === "Program") {
+		for (const statement of program.body) {
+			if (statement.type === "ImportDeclaration") {
+				if (statement.importKind === "type") continue;
+				const from = importedFile(file, statement.source.value, packages);
+				if (from === undefined) continue;
+				for (const specifier of statement.specifiers) {
+					if (specifier.type === "ImportNamespaceSpecifier") namespaces.set(specifier.local.name, from);
+					else if (specifier.type === "ImportSpecifier" && specifier.importKind !== "type") {
+						const name = keyName(specifier.imported);
+						if (name !== undefined) imports.set(specifier.local.name, { from, name });
+					}
+				}
+				continue;
+			}
+			const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+			if (declaration?.type === "FunctionDeclaration" && declaration.id) declared.add(declaration.id.name);
+			else if (declaration?.type === "VariableDeclaration") {
+				const names: string[] = [];
+				for (const declarator of declaration.declarations) boundNames(declarator.id, names);
+				for (const name of names) declared.add(name);
+			}
+		}
+	}
+	/** Whether module `from` defines `name` as a guard read or as the follower. */
+	const defines = (from: string, name: string) =>
+		GUARD_MODULES.get(name) === from || (FOLLOWERS.has(name) && FOLLOWER_MODULES.has(from));
+	const scopes = new WeakMap<FunctionNode, Set<string>>();
+	/** The names a function binds itself: its parameters, and what it declares outside the functions inside it. */
+	const scopeNames = (fn: FunctionNode): Set<string> => {
+		const known = scopes.get(fn);
+		if (known) return known;
+		const names: string[] = [];
+		for (const param of fn.params) boundNames(param, names);
+		const visit = (node: BabelNode.Node) => {
+			if (node.type === "VariableDeclarator") boundNames(node.id, names);
+			else if ((node.type === "FunctionDeclaration" || node.type === "ClassDeclaration") && node.id) {
+				names.push(node.id.name);
+			} else if (node.type === "CatchClause") boundNames(node.param, names);
+			if (isFunction(node)) return;
+			for (const child of children(node)) visit(child);
+		};
+		visit(fn.body);
+		const bound = new Set(names);
+		scopes.set(fn, bound);
+		return bound;
+	};
+	/** The guard read or follower `callee` is, by what its name is bound to; `undefined` for any other callee. */
+	const bound = (callee: BabelNode.Node, chain: readonly FunctionNode[]): string | undefined => {
+		const local = (name: string) => chain.some(fn => scopeNames(fn).has(name));
+		if (callee.type === "Identifier") {
+			if (local(callee.name)) return undefined;
+			const imported = imports.get(callee.name);
+			if (imported) return defines(imported.from, imported.name) ? imported.name : undefined;
+			return declared.has(callee.name) && defines(own, callee.name) ? callee.name : undefined;
+		}
+		if (
+			(callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
+			!callee.computed &&
+			callee.object.type === "Identifier" &&
+			!local(callee.object.name)
+		) {
+			const name = keyName(callee.property);
+			const from = namespaces.get(callee.object.name);
+			if (name !== undefined && from !== undefined && defines(from, name)) return name;
+		}
+		return undefined;
+	};
+
+	type Call = {
+		node: BabelNode.CallExpression | BabelNode.OptionalCallExpression;
+		chain: FunctionNode[];
+		names: string[];
+	};
+	/** Each call, by its innermost function (`undefined` outside every function). */
+	const calls = new Map<FunctionNode | undefined, Call[]>();
+	const reads: Call[] = [];
+	const followerCalls: Call[] = [];
+	const walk = (node: BabelNode.Node, parent: BabelNode.Node | undefined, chain: FunctionNode[], names: string[]) => {
+		if (isFunction(node)) {
+			chain = [...chain, node];
+			const name = functionName(node, parent);
+			if (name) names = [...names, name];
+		}
+		if (node.type === "CallExpression" || node.type === "OptionalCallExpression") {
+			const call = { node, chain, names };
+			calls.set(chain.at(-1), [...(calls.get(chain.at(-1)) ?? []), call]);
+			const name = bound(node.callee, chain);
+			if (name !== undefined && IMMEDIATE_GUARDS.has(name)) reads.push(call);
+			if (name === "followingRedirects") followerCalls.push(call);
+		}
+		for (const child of children(node)) walk(child, node, chain, names);
+	};
+	walk(program, undefined, [], []);
+
+	/** The function a `const` of `scope` (a function, or the file) gives `name`, when that is its one binding there. */
+	const constFunction = (scope: BabelNode.Node, name: string): FunctionNode | undefined => {
+		const values: (BabelNode.Node | undefined)[] = [];
+		const visit = (node: BabelNode.Node) => {
+			if (node.type === "VariableDeclaration") {
+				for (const declarator of node.declarations) {
+					const names: string[] = [];
+					boundNames(declarator.id, names);
+					if (!names.includes(name)) continue;
+					const init = declarator.init ? unwrapped(declarator.init) : undefined;
+					values.push(node.kind === "const" && declarator.id.type === "Identifier" ? init : undefined);
+				}
+			} else if (
+				(node.type === "FunctionDeclaration" || node.type === "ClassDeclaration") &&
+				node.id?.name === name
+			) {
+				values.push(undefined);
+			}
+			if (node !== scope && isFunction(node)) return;
+			for (const child of children(node)) visit(child);
+		};
+		if (isFunction(scope)) {
+			const params: string[] = [];
+			for (const param of scope.params) boundNames(param, params);
+			if (params.includes(name)) return undefined;
+			visit(scope.body);
+		} else visit(scope);
+		const [value, ...others] = values;
+		return value !== undefined && others.length === 0 && isFunction(value) ? value : undefined;
+	};
+	const followed = new Set<FunctionNode>();
+	for (const { node, chain } of followerCalls) {
+		const argument = node.arguments[0] && unwrapped(node.arguments[0]);
+		if (argument === undefined) continue;
+		if (isFunction(argument)) followed.add(argument);
+		else if (argument.type === "Identifier") {
+			const scope = [...chain].reverse().find(fn => scopeNames(fn).has(argument.name));
+			const step = constFunction(scope ?? program, argument.name);
+			if (step) followed.add(step);
+		}
+	}
+
+	/** Whether `callee` is a fetch by its name, or a choice of callees with one (`options.fetch ?? fetch`). */
+	const fetchNamed = (callee: BabelNode.Node): boolean => {
+		const node = unwrapped(callee);
+		if (node.type === "LogicalExpression") return fetchNamed(node.left) || fetchNamed(node.right);
+		if (node.type === "ConditionalExpression") return fetchNamed(node.consequent) || fetchNamed(node.alternate);
+		if (node.type !== "Identifier" && node.type !== "MemberExpression" && node.type !== "OptionalMemberExpression") {
+			return false;
+		}
+		const name = calleeName(node) ?? "";
+		return FETCH_NAMES.has(name) || /fetch$/i.test(name);
+	};
+	/** Whether `fn` takes a request as a fetch does: its second parameter is named `init`, or typed a `…RequestInit`. */
+	const takesRequest = (fn: FunctionNode): boolean => {
+		const param = fn.params[1];
+		const second = param?.type === "AssignmentPattern" ? param.left : param;
+		if (second?.type !== "Identifier") return false;
+		const annotation = second.typeAnnotation;
+		const type = annotation?.type === "TSTypeAnnotation" ? annotation.typeAnnotation : undefined;
+		return (
+			second.name === "init" ||
+			(type?.type === "TSTypeReference" &&
+				type.typeName.type === "Identifier" &&
+				type.typeName.name.endsWith("RequestInit"))
+		);
+	};
+	/** Whether an init is an object literal whose last word on `redirect` is `"manual"` or `"error"`. */
+	const unfollowed = (init: BabelNode.Node | undefined): boolean => {
+		const object = init && unwrapped(init);
+		if (object?.type !== "ObjectExpression") return false;
+		let redirect: string | undefined;
+		for (const property of object.properties) {
+			if (property.type === "SpreadElement" || property.computed) redirect = undefined;
+			else if (keyName(property.key) === "redirect") {
+				redirect = property.type === "ObjectProperty" ? literal(property.value) : undefined;
+			}
+		}
+		return redirect === "manual" || redirect === "error";
+	};
+	/** Whether a hop argument is a function written in the call that makes an immediate guard read. */
+	const hopRead = (hop: BabelNode.Node | undefined, chain: readonly FunctionNode[]): boolean => {
+		const fn = hop && unwrapped(hop);
+		if (fn === undefined || !isFunction(fn)) return false;
+		const inner = [...chain, fn];
+		const visit = (node: BabelNode.Node): boolean =>
+			((node.type === "CallExpression" || node.type === "OptionalCallExpression") &&
+				IMMEDIATE_GUARDS.has(bound(node.callee, inner) ?? "")) ||
+			(!isFunction(node) && children(node).some(visit));
+		return visit(fn.body);
+	};
+	/** How a call follows a redirect when it is a send; `undefined` when it is none. */
+	const sendOf = ({ node, chain }: Call): RedirectFollow | undefined => {
+		const name = bound(node.callee, chain);
+		if (name === "sendFollowingRedirects") return hopRead(node.arguments[3], chain) ? "hop read" : "native";
+		if (name !== undefined) return undefined;
+		const callee = unwrapped(node.callee);
+		if (
+			(callee.type === "CallExpression" || callee.type === "OptionalCallExpression") &&
+			DEFERRED_GUARDS.has(bound(callee.callee, chain) ?? "")
+		) {
+			return "deferred";
+		}
+		const first = node.arguments[0];
+		const handsOn =
+			first?.type === "Identifier" &&
+			chain.some(fn => {
+				const param = fn.params[0];
+				return param?.type === "Identifier" && param.name === first.name && takesRequest(fn);
+			});
+		if (!handsOn && !fetchNamed(callee)) return undefined;
+		return unfollowed(node.arguments[1]) ? "unfollowed" : "native";
+	};
+
+	const out: Record<string, RedirectFollow[]> = {};
+	const found = new Set<string>();
+	const natives: Record<string, string[]> = {};
+	for (const read of reads) {
+		const sends = (calls.get(read.chain.at(-1)) ?? []).flatMap(call => {
+			const follow = sendOf(call);
+			return follow === undefined ? [] : [{ call, follow }];
+		});
+		if (sends.length === 0) continue;
+		const stepped = read.chain.some(fn => followed.has(fn));
+		const follows: RedirectFollow[] = stepped ? ["step"] : sends.map(send => send.follow);
+		const name = `${file}#${read.names.at(-1) ?? "<top level>"}`;
+		out[name] = [...new Set([...(out[name] ?? []), ...follows])].sort();
+		for (const around of read.names) found.add(`${file}#${around}`);
+		if (stepped) continue;
+		for (const { call, follow } of sends) {
+			if (follow !== "native") continue;
+			const callee = unwrapped(call.node.callee);
+			(natives[name] ??= []).push(`${call.node.loc?.start.line ?? 0}: ${calleeName(callee) ?? callee.type}`);
+		}
+	}
+
+	// `fetchWithRetry` reads its function `url` before each hop: it calls `sendFollowingRedirects` with a fourth
+	// argument that is (through `?:`, `??`, `||`, `&&` and casts) a function written there that names `url`.
+	let fetchWithRetry: boolean | undefined;
+	if (file === FOLLOWER_FILE && program.type === "Program") {
+		for (const statement of program.body) {
+			const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+			if (declaration?.type !== "FunctionDeclaration" || declaration.id?.name !== "fetchWithRetry") continue;
+			const param = declaration.params[0];
+			const url = param?.type === "Identifier" ? param.name : undefined;
+			const names = (node: BabelNode.Node, parent: BabelNode.Node | undefined): boolean =>
+				(node.type === "Identifier" &&
+					node.name === url &&
+					!(
+						(parent?.type === "MemberExpression" || parent?.type === "OptionalMemberExpression") &&
+						parent.property === node &&
+						!parent.computed
+					) &&
+					!(parent?.type === "ObjectProperty" && parent.key === node && !parent.computed)) ||
+				children(node).some(child => names(child, node));
+			const hops = (node: BabelNode.Node): BabelNode.Node[] => {
+				const value = unwrapped(node);
+				if (value.type === "ConditionalExpression") return [...hops(value.consequent), ...hops(value.alternate)];
+				if (value.type === "LogicalExpression") return [...hops(value.left), ...hops(value.right)];
+				return [value];
+			};
+			fetchWithRetry = false;
+			const visit = (node: BabelNode.Node, chain: FunctionNode[]) => {
+				if (isFunction(node)) chain = [...chain, node];
+				const hop = (node.type === "CallExpression" || node.type === "OptionalCallExpression") && node.arguments[3];
+				if (
+					hop &&
+					(node.type === "CallExpression" || node.type === "OptionalCallExpression") &&
+					bound(node.callee, chain) === "sendFollowingRedirects" &&
+					hops(hop).some(
+						fn =>
+							isFunction(fn) &&
+							!fn.params.some(each => each.type === "Identifier" && each.name === url) &&
+							names(fn.body, fn),
+					)
+				) {
+					fetchWithRetry = true;
+				}
+				for (const child of children(node)) visit(child, chain);
+			};
+			if (url !== undefined) visit(declaration.body, [declaration]);
+		}
+	}
+	return { reads: out, found: [...found].sort(), natives, fetchWithRetry };
+}
+
+/** The redirect census of every source file under `root`. */
+function redirectCensus(root: string): RedirectCensus {
+	const files = sourceFiles(root);
+	const packages = packageSources(root);
+	const census: RedirectCensus = {
+		files: files.length,
+		unparsed: [],
+		reads: {},
+		found: [],
+		natives: {},
+		fetchWithRetry: undefined,
+	};
+	for (const file of files) {
+		try {
+			const parsed = redirectReads(file, parseFile(root, file), packages);
+			Object.assign(census.reads, parsed.reads);
+			Object.assign(census.natives, parsed.natives);
+			census.found.push(...parsed.found);
+			if (parsed.fetchWithRetry !== undefined) census.fetchWithRetry = parsed.fetchWithRetry;
+		} catch (error) {
+			if (parseSource === undefined) throw error;
+			census.unparsed.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	return census;
+}
+
+/**
+ * The redirect bypasses of `census`: each read of {@link RedirectCensus.reads} with a `native` send, and
+ * `fetchWithRetry` when it does not read its function `url` before each hop. A census that read nothing is UNKNOWN: no
+ * source file, a file it could not parse, no read whose step sends, or no `fetchWithRetry`.
+ */
+function redirectBypasses(census: RedirectCensus): string[] {
+	if (census.files === 0) throw new Error("UNKNOWN: the redirect census read no source file");
+	if (census.unparsed.length > 0) {
+		throw new Error(`UNKNOWN: the redirect census could not parse ${census.unparsed.slice(0, 5).join("; ")}`);
+	}
+	if (Object.keys(census.reads).length === 0) {
+		throw new Error(
+			`UNKNOWN: the redirect census found no immediate guard read whose step sends, in ${census.files} files`,
+		);
+	}
+	if (census.fetchWithRetry === undefined) {
+		throw new Error(`UNKNOWN: the redirect census found no fetchWithRetry in ${FOLLOWER_FILE}`);
+	}
+	const open = Object.entries(census.reads)
+		.filter(([, follows]) => follows.includes("native"))
+		.map(([name]) => name);
+	if (!census.fetchWithRetry) open.push(`${FOLLOWER_FILE}#fetchWithRetry`);
+	return open.sort();
+}
+
+/**
+ * A redirect bypass (`file#function`) at this commit: an immediate guard read whose step sends a fetch that follows a
+ * redirect natively, with the member that gives it the follower, or why it needs none. The census fails on any other.
+ */
+const KNOWN_REDIRECT_BYPASSES: Record<string, string> = {};
+
+/**
+ * What the redirect census must find, each by a named function around its read: the four send steps that read the
+ * guards in the step that sends (each hop must run the step again), and the eight model sites that read them right
+ * before a fetch (each hop must read them again). 6b9261c3 has each of them, with a native follow.
+ */
+const REDIRECT_STEPS = [
+	"packages/ai/src/utils/transport-fetch.ts#buildTransportFetch",
+	"packages/ai/src/model-call-guard.ts#guardedFetch",
+	"packages/coding-agent/src/session/provider-send.ts#ticketedFetch",
+	"packages/mnemopi/src/core/remote-dispatch.ts#fetchBehindHold",
+];
+const REDIRECT_SITES = [
+	"packages/agent/src/compaction/compaction-v2-streaming.ts#attemptCompactionV2Streaming",
+	"packages/agent/src/compaction/openai.ts#sendOpenAiRemoteCompaction",
+	"packages/agent/src/compaction/openai.ts#postRemoteCompaction",
+	"packages/agent/src/proxy.ts#streamProxy",
+	"packages/ai/src/judgment/native.ts##attempt",
+	"packages/ai/src/providers/google-gemini-cli.ts#streamGoogleGeminiCli",
+	"packages/ai/src/providers/google-shared.ts#openStreamAt",
+	"packages/mnemopi/src/core/extraction/client.ts#callApi",
+];
+
+/** Where a plant imports the follower from, and the shim there that re-exports the real one. */
+const FOLLOWER_FROM = "../../utils/src/fetch-retry";
+const FOLLOWER_SHIM: Record<string, string> = {
+	"../../utils/src/fetch-retry.ts": `export * from ${JSON.stringify(path.join(REPO, FOLLOWER_FILE))};\n`,
+};
+
+/**
+ * Planted senders: each reads the guard, then POSTs. Each export takes `(model, fetchImpl, url)` but `overridden`,
+ * which also takes the init its spread copies. `letStep` is read by the census alone. Built when a row runs: the guard
+ * module's path for a plant is declared below.
+ */
+const redirectPlants = (): Record<string, string> => ({
+	"sender.ts": `import { assertModelCallAllowed, guardedFetch } from "${GUARDS_FROM}";
+import { followingRedirects, sendFollowingRedirects } from "${FOLLOWER_FROM}";
+export async function bare(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return fetchImpl(url, { method: "POST", body: "{}" });
+}
+export async function hopRead(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return sendFollowingRedirects(fetchImpl, url, { method: "POST", body: "{}" }, () => assertModelCallAllowed(model));
+}
+export async function manual(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return fetchImpl(url, { method: "POST", body: "{}", redirect: "manual" });
+}
+export async function deferred(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return guardedFetch(model, fetchImpl)(url, { method: "POST", body: "{}" });
+}
+function followedStep(model, fetchImpl) {
+	const step = (input, init) => {
+		assertModelCallAllowed(model);
+		return fetchImpl(input, init);
+	};
+	return followingRedirects(step);
+}
+function bareStepOf(model, fetchImpl) {
+	const bareStep = (input, init) => {
+		assertModelCallAllowed(model);
+		return fetchImpl(input, init);
+	};
+	return bareStep;
+}
+function handedOn(model, base) {
+	const handOn = (input, init) => {
+		assertModelCallAllowed(model);
+		return base(input, init);
+	};
+	return handOn;
+}
+export const stepped = (model, fetchImpl, url) => followedStep(model, fetchImpl)(url, { method: "POST", body: "{}" });
+export const bareStepped = (model, fetchImpl, url) => bareStepOf(model, fetchImpl)(url, { method: "POST", body: "{}" });
+export const handed = (model, fetchImpl, url) => handedOn(model, fetchImpl)(url, { method: "POST", body: "{}" });
+`,
+	"lookalike.ts": `import { assertModelCallAllowed } from "${GUARDS_FROM}";
+import { sendFollowingRedirects } from "${FOLLOWER_FROM}";
+const followingRedirects = step => step;
+function lookalike(model, fetchImpl) {
+	const lookalikeStep = (input, init) => {
+		assertModelCallAllowed(model);
+		return fetchImpl(input, init);
+	};
+	return followingRedirects(lookalikeStep);
+}
+export const lookalikeSend = (model, fetchImpl, url) => lookalike(model, fetchImpl)(url, { method: "POST", body: "{}" });
+export async function noHop(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return sendFollowingRedirects(fetchImpl, url, { method: "POST", body: "{}" });
+}
+export async function emptyHop(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return sendFollowingRedirects(fetchImpl, url, { method: "POST", body: "{}" }, () => {});
+}
+export async function followed(model, fetchImpl, url) {
+	assertModelCallAllowed(model);
+	return fetchImpl(url, { method: "POST", body: "{}", redirect: "follow" });
+}
+export async function overridden(model, fetchImpl, url, init) {
+	assertModelCallAllowed(model);
+	return fetchImpl(url, { redirect: "manual", ...init });
+}
+`,
+	"reassigned.ts": `import { assertModelCallAllowed } from "${GUARDS_FROM}";
+import { followingRedirects } from "${FOLLOWER_FROM}";
+export function reassigned(model, fetchImpl) {
+	let letStep = (input, init) => {
+		assertModelCallAllowed(model);
+		return fetchImpl(input, init);
+	};
+	return followingRedirects(letStep);
+}
+`,
+});
+
+describe("redirect census: a send that reads the guards in its step follows its redirects through the follower", () => {
+	let census: RedirectCensus | undefined;
+	const redirects = () => (census ??= redirectCensus(REPO));
+
+	it(
+		"control: it finds the four send steps and the eight model sites, each a guard read in a step that sends",
+		() => {
+			const { found, reads } = redirects();
+			for (const [name, follows] of Object.entries(reads))
+				console.log(`redirect census: ${name}: ${follows.join(", ")}`);
+			expect([...REDIRECT_STEPS, ...REDIRECT_SITES].filter(name => !found.includes(name))).toEqual([]);
+		},
+		CENSUS_TIMEOUT,
+	);
+
+	it(
+		"each guard read in a step that sends follows its redirects through the follower, but a known redirect bypass",
+		() => {
+			const workspace = redirects();
+			const open = redirectBypasses(workspace);
+			for (const name of open) {
+				const natives = workspace.natives[name]?.join(", ") ?? "no hop read of its function url";
+				console.log(
+					`redirect census: follows natively: ${name} (${natives}): ${KNOWN_REDIRECT_BYPASSES[name] ?? "NOT LISTED"}`,
+				);
+			}
+			if (open.length === 0)
+				console.log("redirect census: every guard read's send follows its redirects through the follower");
+			expect(open.filter(name => KNOWN_REDIRECT_BYPASSES[name] === undefined)).toEqual([]);
+		},
+		CENSUS_TIMEOUT,
+	);
+
+	it("a planted guard read before a plain POST is a redirect bypass, and the hop it lets through reaches the wire", async () => {
+		await withPlanted({ ...GUARD_SHIMS, ...FOLLOWER_SHIM, ...redirectPlants() }, async (root, src) => {
+			const at = (file: string, name: string) => `${PLANTED}/${file}#${name}`;
+			expect(redirectCensus(root).reads).toEqual({
+				[at("sender.ts", "bare")]: ["native"],
+				[at("sender.ts", "hopRead")]: ["hop read"],
+				[at("sender.ts", "manual")]: ["unfollowed"],
+				[at("sender.ts", "deferred")]: ["deferred"],
+				[at("sender.ts", "step")]: ["step"],
+				[at("sender.ts", "bareStep")]: ["native"],
+				[at("sender.ts", "handOn")]: ["native"],
+				[at("lookalike.ts", "lookalikeStep")]: ["native"],
+				[at("lookalike.ts", "noHop")]: ["native"],
+				[at("lookalike.ts", "emptyHop")]: ["native"],
+				[at("lookalike.ts", "followed")]: ["native"],
+				[at("lookalike.ts", "overridden")]: ["native"],
+				[at("reassigned.ts", "letStep")]: ["native"],
+			});
+
+			// What each plant does: the guard closes once the first POST reaches the server, which redirects it with a
+			// 307. A native follow sends the POST again; the follower reads the guard before the hop, and the hop is held.
+			const sender = await import(path.join(src, "sender.ts"));
+			const lookalike = await import(path.join(src, "lookalike.ts"));
+			const model = testModel("openai-completions");
+			const received: string[] = [];
+			let closed = false;
+			removeGuard = addModelCallGuard({ refuse: () => (closed ? HELD : undefined) });
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					const { pathname } = new URL(request.url);
+					received.push(`${request.method} ${pathname}`);
+					if (request.method === "POST") closed = true;
+					if (pathname !== "/first") return new Response("sent");
+					return new Response(null, { status: 307, headers: { location: "/second" } });
+				},
+			});
+			const url = new URL("/first", server.url).href;
+			const plants: Record<string, () => Promise<Response>> = {
+				bare: () => sender.bare(model, fetch, url),
+				hopRead: () => sender.hopRead(model, fetch, url),
+				manual: () => sender.manual(model, fetch, url),
+				deferred: () => sender.deferred(model, fetch, url),
+				stepped: () => sender.stepped(model, fetch, url),
+				bareStepped: () => sender.bareStepped(model, fetch, url),
+				handed: () => sender.handed(model, fetch, url),
+				lookalikeSend: () => lookalike.lookalikeSend(model, fetch, url),
+				noHop: () => lookalike.noHop(model, fetch, url),
+				emptyHop: () => lookalike.emptyHop(model, fetch, url),
+				followed: () => lookalike.followed(model, fetch, url),
+				overridden: () =>
+					lookalike.overridden(model, fetch, url, { method: "POST", body: "{}", redirect: "follow" }),
+			};
+			const wire: Record<string, string> = {};
+			try {
+				for (const [name, send] of Object.entries(plants)) {
+					received.length = 0;
+					closed = false;
+					const outcome = await send().then(
+						response => String(response.status),
+						(error: unknown) => (error instanceof ModelCallRefusedError ? "held" : String(error)),
+					);
+					wire[name] = `${received.join(" + ")}: ${outcome}`;
+				}
+			} finally {
+				await server.stop(true);
+			}
+			const twice = "POST /first + POST /second: 200";
+			const held = "POST /first: held";
+			expect(wire).toEqual({
+				bare: twice,
+				hopRead: held,
+				manual: "POST /first: 307",
+				deferred: held,
+				stepped: held,
+				bareStepped: twice,
+				handed: twice,
+				lookalikeSend: twice,
+				noHop: twice,
+				emptyHop: twice,
+				followed: twice,
+				overridden: twice,
+			});
+		});
+	});
 });
 
 const PLANTED = "packages/planted/src";

@@ -26,7 +26,7 @@ import {
 import { dispatchWhenOpen, reportDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
-import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
+import { parseStreamingJsonThrottled, readSseJson, sendFollowingRedirects } from "@oh-my-pi/pi-utils";
 
 // Event stream adapter for proxy SSE events
 export class ProxyMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -174,9 +174,24 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 				// turn, so a guard of the session this stream function serves (its cost cap, a cooling route) holds the
 				// request here, and nothing goes to the proxy. The held call ends with the guard's own reason.
 				assertModelCallAllowed(model);
-				const sent = (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, init);
-				reportDispatch(hold);
-				return sent;
+				// Each redirect hop reads the guards again before it goes out (`sendFollowingRedirects`). The hold hears
+				// of the request once, in the step that sends its first hop and only when the fetch accepted it: a fetch
+				// that throws there sent nothing.
+				const send = options.fetch ?? fetch;
+				let reported = false;
+				return sendFollowingRedirects(
+					(input, hopInit) => {
+						const accepted = send(input, hopInit);
+						if (!reported) {
+							reported = true;
+							reportDispatch(hold);
+						}
+						return accepted;
+					},
+					`${options.proxyUrl}/api/stream`,
+					init,
+					() => assertModelCallAllowed(model),
+				);
 			});
 
 			if (!response.ok) {

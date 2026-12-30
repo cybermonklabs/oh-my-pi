@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { followingRedirects } from "@oh-my-pi/pi-utils";
 import { markHeldModelCall, runModelCall } from "./error/flags";
 import type { Api, AssistantMessage, FetchImpl, Model, Usage } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
@@ -225,7 +226,8 @@ export function requestMethod(input: string | URL | Request, init?: RequestInit)
  * call to `fetchImpl`: a held POST is not made, and the returned promise rejects with {@link ModelCallRefusedError}.
  * A request-style call reads the guards when it starts ({@link guardModelRequest}), then may wait (a key resolution,
  * configured headers) before it sends; this read holds a send whose guard started refusing during that wait. Any other
- * method (a job poll, a download) goes out as before.
+ * method (a job poll, a download) goes out as before. Each redirect hop is a send of its own, read again
+ * (`followingRedirects`).
  */
 export function guardedFetch(model: Model<Api>, fetchImpl: FetchImpl): FetchImpl {
 	const guarded: FetchImpl = async (input, init) => {
@@ -233,7 +235,7 @@ export function guardedFetch(model: Model<Api>, fetchImpl: FetchImpl): FetchImpl
 		return fetchImpl(input, init);
 	};
 	if (fetchImpl.preconnect) guarded.preconnect = fetchImpl.preconnect;
-	return guarded;
+	return followingRedirects(guarded);
 }
 
 /**

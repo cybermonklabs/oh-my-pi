@@ -1022,6 +1022,9 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 	).filter(auth => auth.type !== "anonymous" || params.explicit === true);
 	let lastError: unknown;
 
+	// A provider error moves on to the next authentication method. A held refusal (the cost cap, a cooling route) sent
+	// nothing and was reported where it was held: it is final for the search, and another method would only be refused
+	// and reported again.
 	for (const auth of authMethods) {
 		if (auth.type === "api_key") {
 			try {
@@ -1029,7 +1032,7 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 				result.authMode = "api_key";
 				return applySourceLimit(result, params.num_results);
 			} catch (error) {
-				if (params.signal?.aborted) throw error;
+				if (params.signal?.aborted || AIError.isHeldModelCall(error)) throw error;
 				lastError = error;
 			}
 		} else {
@@ -1056,7 +1059,7 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 					params.num_results,
 				);
 			} catch (error) {
-				if (params.signal?.aborted) throw error;
+				if (params.signal?.aborted || AIError.isHeldModelCall(error)) throw error;
 				lastError = error;
 			}
 		}

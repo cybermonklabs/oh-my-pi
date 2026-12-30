@@ -1,4 +1,5 @@
 import { scheduler } from "node:timers/promises";
+import type { FetchImpl } from "./tls-fetch";
 
 // "reset after 1h2m3s" / "10m15s" / "39s"
 const QUOTA_RESET_PATTERN = /reset after (?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i;
@@ -365,15 +366,41 @@ function isHeldRequest(error: unknown): boolean {
 
 /** The redirects {@link fetchWithRetry} follows itself for a URL read before each request. */
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
-/** The hops one attempt follows, as native fetch allows. */
+/** The hops one request follows: the Fetch standard's limit (Bun's native fetch follows more). */
 const MAX_REDIRECTS = 20;
 /** The request headers that describe a body: a redirect that turns the request into a GET drops them. */
 const BODY_HEADERS = ["content-encoding", "content-language", "content-location", "content-length", "content-type"];
+/** The request headers Bun's native fetch drops on a redirect to another origin: the first origin's credentials. */
+const CROSS_ORIGIN_HEADERS = ["authorization", "cookie", "proxy-authorization"];
+/** Marks the init of a hop sent to another origin, and of each hop after it ({@link isCrossOriginRedirect}). */
+const CROSS_ORIGIN_REDIRECT = Symbol("omp.crossOriginRedirect");
 
-/** Carries what the read of a request's URL threw before a redirect hop: the request ends on it, as on the first. */
+/** The init of a redirect hop: marked once a hop of its request has gone to another origin. */
+type RedirectInit = RequestInit & { [CROSS_ORIGIN_REDIRECT]?: true };
+
+/**
+ * Whether `init` is that of a redirect hop sent to another origin than its request's, or of a hop after one:
+ * {@link sendFollowingRedirects} marks it so. A fetch that adds credentials of its own on each call (a request signer,
+ * a token it mints at the wire) must add none to it: native fetch drops the first origin's credentials there, and the
+ * hop's own init has dropped them.
+ */
+export function isCrossOriginRedirect(init: RequestInit | undefined): boolean {
+	return (init as RedirectInit | undefined)?.[CROSS_ORIGIN_REDIRECT] === true;
+}
+
+/** Carries what the read of a request's URL threw before a redirect hop: {@link fetchWithRetry} ends on it. */
 class UrlReadFailure extends Error {
 	constructor(readonly failure: unknown) {
 		super("The read of the request's URL before a redirect hop failed");
+	}
+}
+
+/** Reads a function `url` again before a redirect hop; what the read throws is carried out ({@link UrlReadFailure}). */
+function readUrlBeforeHop(url: string | URL | ((attempt: number) => string | URL), attempt: number): void {
+	try {
+		if (typeof url === "function") url(attempt);
+	} catch (error) {
+		throw new UrlReadFailure(error);
 	}
 }
 
@@ -386,9 +413,11 @@ function redirectTarget(response: Response, from: string | URL): URL | undefined
 
 /**
  * The request a redirect with `status` sends from `from` to `to`, as native fetch builds it: a 303, and a 301 or 302
- * of a POST, become a GET without the body; a hop to another origin drops `Authorization`.
+ * of a POST, become a GET without the body; a hop to another origin drops the first origin's credentials
+ * ({@link CROSS_ORIGIN_HEADERS}) and a `Host` the caller set for it (native fetch sends the target's), and is marked
+ * as such ({@link isCrossOriginRedirect}), as is each hop after it.
  */
-function redirectInit(init: RequestInit, status: number, from: string | URL, to: URL): RequestInit {
+function redirectInit(init: RedirectInit, status: number, from: string | URL, to: URL): RedirectInit {
 	const method = (init.method ?? "GET").toUpperCase();
 	const toGet =
 		(status === 303 && method !== "GET" && method !== "HEAD") ||
@@ -397,38 +426,95 @@ function redirectInit(init: RequestInit, status: number, from: string | URL, to:
 	if (!toGet && !crossOrigin) return init;
 	const headers = new Headers(init.headers);
 	if (toGet) for (const name of BODY_HEADERS) headers.delete(name);
-	if (crossOrigin) headers.delete("authorization");
-	return toGet ? { ...init, headers, method: "GET", body: undefined } : { ...init, headers };
+	if (!crossOrigin) return { ...init, headers, method: "GET", body: undefined };
+	for (const name of CROSS_ORIGIN_HEADERS) headers.delete(name);
+	headers.delete("host");
+	return toGet
+		? { ...init, headers, method: "GET", body: undefined, [CROSS_ORIGIN_REDIRECT]: true }
+		: { ...init, headers, [CROSS_ORIGIN_REDIRECT]: true };
 }
 
 /**
- * Sends `init` to `requestUrl`. With `readUrl` (the read of a URL read before each request), the request goes out with
- * `redirect: "manual"` and each redirect is followed here, at most {@link MAX_REDIRECTS} hops: `readUrl` is read before
- * each hop, and what it throws ends the request ({@link UrlReadFailure}). Without it, native fetch follows redirects.
+ * The caller's `init` with `redirect: "manual"`, read as it is when the step reads it: the first hop of
+ * {@link sendFollowingRedirects} is the caller's own request. A caller may rewrite its init while the step waits (on a
+ * dispatch hold, on /pause), and the step judges the request as it goes out, as it did before the redirects were
+ * followed here; a write goes to the caller's init, as it did then. Not for a frozen or sealed init, or one whose own
+ * `redirect` is fixed: a proxy may not report a `redirect` its target lacks or holds otherwise.
  */
-async function sendFollowingRedirects(
-	fetchImpl: NonNullable<FetchWithRetryOptions["fetch"]>,
-	requestUrl: string | URL,
-	init: RequestInit,
-	readUrl: (() => void) | undefined,
+function manualRedirectView(init: RequestInit): RequestInit {
+	return new Proxy(init, {
+		get: (target, key) => (key === "redirect" ? "manual" : Reflect.get(target, key)),
+		has: (target, key) => key === "redirect" || Reflect.has(target, key),
+		ownKeys: target => {
+			const keys = Reflect.ownKeys(target);
+			return keys.includes("redirect") ? keys : [...keys, "redirect"];
+		},
+		getOwnPropertyDescriptor: (target, key) =>
+			key === "redirect"
+				? { value: "manual", writable: true, enumerable: true, configurable: true }
+				: Reflect.getOwnPropertyDescriptor(target, key),
+	});
+}
+
+/**
+ * Sends `init` to `request` with `redirect: "manual"` and follows each redirect here, as native fetch follows it, at
+ * most {@link MAX_REDIRECTS} hops. Each hop is a call of `fetchImpl` of its own, so a fetch that checks a request in
+ * the step that sends it (the model-call guards, the cost cap, a dispatch hold) checks each hop as it checked the
+ * first. `beforeHop` runs before each hop (a caller whose own fetch reads no guard reads them there), and what it
+ * throws ends the request as it is: a held refusal stays held, and nothing more goes out. The first hop's init is the
+ * caller's, read when the step reads it ({@link manualRedirectView}), or a copy of it when no proxy can view it (a
+ * frozen init); each later hop's is a copy of the hop before.
+ *
+ * A `Request` carries its own body, which a hop cannot send again: its redirect is returned unfollowed.
+ */
+export async function sendFollowingRedirects(
+	fetchImpl: FetchImpl,
+	request: string | URL | Request,
+	init: RequestInit | undefined,
+	beforeHop?: () => void,
 ): Promise<Response> {
-	if (!readUrl) return fetchImpl(requestUrl, init);
-	let target = requestUrl;
-	let hopInit: RequestInit = { ...init, redirect: "manual" };
+	let target = request;
+	const callerInit = init ?? {};
+	let hopInit: RequestInit = { ...callerInit, redirect: "manual" };
+	// The copy stays for an init no proxy can view (frozen, sealed, or a fixed `redirect`).
+	if (
+		Object.isExtensible(callerInit) &&
+		Object.getOwnPropertyDescriptor(callerInit, "redirect")?.configurable !== false
+	) {
+		hopInit = manualRedirectView(callerInit);
+	}
 	for (let hop = 0; ; hop++) {
 		const response = await fetchImpl(target, hopInit);
+		if (target instanceof Request) return response;
 		const next = redirectTarget(response, target);
 		if (next === undefined) return response;
 		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
 		if (hop === MAX_REDIRECTS) throw new TypeError(`Redirect count exceeded: more than ${MAX_REDIRECTS} redirects`);
-		try {
-			readUrl();
-		} catch (error) {
-			throw new UrlReadFailure(error);
-		}
-		hopInit = redirectInit(hopInit, response.status, target, next);
+		beforeHop?.();
+		hopInit = redirectInit({ ...hopInit }, response.status, target, next);
 		target = next;
 	}
+}
+
+/**
+ * `step`, a fetch that checks each request in the step that sends it, with the redirects of what it sends followed by
+ * {@link sendFollowingRedirects}: each hop goes through `step` again. Native fetch follows a 307 or 308 inside one call
+ * and sends the POST again past every check, so every send step that reads the model-call guards sends through this.
+ *
+ * A request whose caller chose its redirects (`redirect: "manual"` or `"error"`, or `fetchWithRetry` following them
+ * itself) goes through `step` as it is, and so does a GET or HEAD `Request`: it has no body, and no model call is one.
+ */
+export function followingRedirects(step: FetchImpl): FetchImpl {
+	const followed: FetchImpl = (input, init) => {
+		const redirect = init?.redirect ?? (input instanceof Request ? input.redirect : "follow");
+		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+		if (redirect !== "follow" || (input instanceof Request && (method === "GET" || method === "HEAD"))) {
+			return step(input, init);
+		}
+		return sendFollowingRedirects(step, input, init ?? {});
+	};
+	if (step.preconnect) followed.preconnect = step.preconnect;
+	return followed;
 }
 
 /**
@@ -484,12 +570,9 @@ export async function fetchWithRetry(
 
 		let response: Response;
 		try {
-			response = await sendFollowingRedirects(
-				fetchImpl,
-				requestUrl,
-				init,
-				readsUrl ? () => (url as (attempt: number) => string | URL)(attempt) : undefined,
-			);
+			response = readsUrl
+				? await sendFollowingRedirects(fetchImpl, requestUrl, init, () => readUrlBeforeHop(url, attempt))
+				: await fetchImpl(requestUrl, init);
 		} catch (error) {
 			if (error instanceof UrlReadFailure) throw error.failure;
 			if (signal?.aborted) throw new Error("Request was aborted");

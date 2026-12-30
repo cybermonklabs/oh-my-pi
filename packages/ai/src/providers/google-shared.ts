@@ -4,7 +4,7 @@
 
 import { scheduler } from "node:timers/promises";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { readSseJson, type SseEventObserver, sendFollowingRedirects } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingFenceStripper } from "../dialect/thinking-fence-strip";
 import * as AIError from "../error";
@@ -1094,9 +1094,12 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				let response: Response;
 				try {
 					// Each send (the first, the global-endpoint retry after a regional 404, and each empty-response
-					// resend after its backoff) reads the model-call guards right before it goes out.
+					// resend after its backoff) reads the model-call guards right before it goes out, and so does each
+					// of its redirect hops (`sendFollowingRedirects`).
 					assertModelCallAllowed(model);
-					response = await fetchImpl(requestUrl, init);
+					response = await sendFollowingRedirects(fetchImpl, requestUrl, init, () =>
+						assertModelCallAllowed(model),
+					);
 					if (!response.ok) {
 						const errorText = await response.text().catch(() => "");
 						throw new AIError.GoogleApiError(

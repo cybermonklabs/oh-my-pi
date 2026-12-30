@@ -1,4 +1,4 @@
-import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { followingRedirects, isCrossOriginRedirect, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { assertModelCallAllowed, requestMethod } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
@@ -209,6 +209,12 @@ type TransportRequestInit = RequestInit & {
  *
  * The step rides on the request's init, so a caller's `wrapTransport` must
  * pass on the init it was given, as it must for the body and the signal.
+ *
+ * A redirect hop sent to another origin than its request's goes out without
+ * `authorize` ({@link isCrossOriginRedirect}): `fetchWithRetry` and the send
+ * point follow a redirect themselves, so the hop comes back through here, and
+ * the authorization is the first origin's, which native fetch would not send
+ * to another.
  */
 export async function fetchAuthorizedAtWire(
 	fetchImpl: FetchImpl,
@@ -216,6 +222,7 @@ export async function fetchAuthorizedAtWire(
 	init: RequestInit,
 	authorize: WireAuthorization,
 ): Promise<Response> {
+	if (isCrossOriginRedirect(init)) return fetchImpl(input, init);
 	if ((fetchImpl as TransportFetch)[TRANSPORT_FETCH]) {
 		const deferred: TransportRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
 		return fetchImpl(input, deferred);
@@ -233,9 +240,13 @@ function buildTransportFetch(
 ): TransportFetch {
 	const proxyUrl = getProxyForProvider(model.provider);
 
-	const inner: FetchImpl = async (input, init) => {
+	// Each redirect hop goes through this step again (`followingRedirects`): it waits out the holds and reads the
+	// guards as the first request did, and a hop to another origin carries none of the first origin's authorization.
+	const step: FetchImpl = async (input, init) => {
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
+		const authorize = isCrossOriginRedirect(init)
+			? undefined
+			: (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
@@ -295,6 +306,7 @@ function buildTransportFetch(
 		);
 		return debug ? debug.wrapResponse(response) : response;
 	};
+	const inner = followingRedirects(step);
 	// Outermost: an attempt the caller's wrapper declines never reaches the
 	// preparation, the hold or the wire above.
 	const fetch = wraps.reduce<TransportFetch>((wrapped, wrap) => wrap(wrapped), inner);

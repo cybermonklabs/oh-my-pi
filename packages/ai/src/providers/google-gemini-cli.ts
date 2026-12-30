@@ -14,7 +14,7 @@ import {
 	getAntigravityModelWireProfile,
 	getGeminiCliHeaders,
 } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
-import { extractHttpStatusFromError, readSseJson } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, readSseJson, sendFollowingRedirects } from "@oh-my-pi/pi-utils";
 import { fetchWithRetryUnlessRefused } from "../utils/dispatch-hold";
 import * as AIError from "../error";
 import { assertModelCallAllowed, guardedRequestUrl } from "../model-call-guard";
@@ -1057,7 +1057,13 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 								timeout: false,
 							};
 							try {
-								currentResponse = await (options?.fetch ?? fetch)(requestUrl, replayInit);
+								// Each redirect hop reads the guards again before it goes out (`sendFollowingRedirects`).
+								currentResponse = await sendFollowingRedirects(
+									options?.fetch ?? fetch,
+									requestUrl,
+									replayInit,
+									() => assertModelCallAllowed(model),
+								);
 							} finally {
 								replayWatchdog.clear();
 							}

@@ -135,7 +135,9 @@ describe("provider-native file clients", () => {
 		expect(wire.requests).toHaveLength(1);
 		const upload = wire.requests[0];
 		expect(upload.url).toBe("https://api.openai.com/v1/files");
-		expect(Object.keys(upload.init).sort()).toEqual(["body", "headers", "method", "signal"]);
+		// The ticket's send step follows redirects itself, one hop per call (`followingRedirects`).
+		expect(Object.keys(upload.init).sort()).toEqual(["body", "headers", "method", "redirect", "signal"]);
+		expect(upload.init.redirect).toBe("manual");
 		expect(upload.init.method).toBe("POST");
 		expect(upload.init.signal).toBe(signal);
 		expect(normalizedHeaders(upload.init)).toEqual({ authorization: "Bearer openai-secret" });
@@ -162,7 +164,7 @@ describe("provider-native file clients", () => {
 		const deletion = wire.requests[1];
 		expect(deletion).toEqual({
 			url: "https://api.openai.com/v1/files/file%2Fid%201",
-			init: { method: "DELETE", headers: { Authorization: "Bearer openai-secret" } },
+			init: { method: "DELETE", headers: { Authorization: "Bearer openai-secret" }, redirect: "manual" },
 		});
 	});
 
@@ -190,7 +192,8 @@ describe("provider-native file clients", () => {
 		expect(wire.requests).toHaveLength(1);
 		const upload = wire.requests[0];
 		expect(upload.url).toBe("https://api.anthropic.com/v1/files");
-		expect(Object.keys(upload.init).sort()).toEqual(["body", "headers", "method", "signal"]);
+		expect(Object.keys(upload.init).sort()).toEqual(["body", "headers", "method", "redirect", "signal"]);
+		expect(upload.init.redirect).toBe("manual");
 		expect(upload.init.method).toBe("POST");
 		expect(upload.init.signal).toBe(signal);
 		expect(normalizedHeaders(upload.init)).toEqual({
@@ -223,7 +226,7 @@ describe("provider-native file clients", () => {
 		expect(wire.requests).toHaveLength(2);
 		const deletion = wire.requests[1];
 		expect(deletion.url).toBe("https://api.anthropic.com/v1/files/file_123%2Fodd");
-		expect(Object.keys(deletion.init).sort()).toEqual(["headers", "method"]);
+		expect(Object.keys(deletion.init).sort()).toEqual(["headers", "method", "redirect"]);
 		expect(deletion.init.method).toBe("DELETE");
 		expect(normalizedHeaders(deletion.init)).toEqual({
 			"anthropic-beta": "files-api-2025-04-14",
@@ -261,7 +264,8 @@ describe("provider-native file clients", () => {
 		expect(wire.requests).toHaveLength(2);
 		const start = wire.requests[0];
 		expect(start.url).toBe("https://generativelanguage.googleapis.com/upload/v1beta/files");
-		expect(Object.keys(start.init).sort()).toEqual(["body", "headers", "method", "signal"]);
+		expect(Object.keys(start.init).sort()).toEqual(["body", "headers", "method", "redirect", "signal"]);
+		expect(start.init.redirect).toBe("manual");
 		expect(start.init.method).toBe("POST");
 		expect(start.init.signal).toBe(signal);
 		expect(normalizedHeaders(start.init)).toEqual({
@@ -276,7 +280,8 @@ describe("provider-native file clients", () => {
 
 		const finalize = wire.requests[1];
 		expect(finalize.url).toBe(uploadUrl);
-		expect(Object.keys(finalize.init).sort()).toEqual(["body", "headers", "method", "signal"]);
+		expect(Object.keys(finalize.init).sort()).toEqual(["body", "headers", "method", "redirect", "signal"]);
+		expect(finalize.init.redirect).toBe("manual");
 		expect(finalize.init.method).toBe("POST");
 		expect(finalize.init.signal).toBe(signal);
 		expect(normalizedHeaders(finalize.init)).toEqual({
@@ -303,7 +308,7 @@ describe("provider-native file clients", () => {
 		expect(wire.requests).toHaveLength(3);
 		expect(wire.requests[2]).toEqual({
 			url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
-			init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" } },
+			init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" }, redirect: "manual" },
 		});
 	});
 

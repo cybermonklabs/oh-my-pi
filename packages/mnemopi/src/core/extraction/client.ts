@@ -2,6 +2,7 @@ import { type ApiKey, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { sendFollowingRedirects } from "@oh-my-pi/pi-utils";
 
 import { configuredModel } from "../guard-model";
 import { getDiagnostics } from "./diagnostics";
@@ -135,14 +136,21 @@ export class ExtractionClient {
 	): Promise<string> {
 		// The guards' read right before the request leaves, in the step that sends it: a guard of the session that
 		// asked for this extraction (its cost cap, a cooling route) holds it, nothing is sent, and the attempt rejects
-		// with `ModelCallRefusedError` carrying the guard's reason.
-		assertModelCallAllowed(configuredModel(model, this.baseUrl));
-		const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-			method: "POST",
-			headers: authHeader(apiKey),
-			body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
-			signal: AbortSignal.timeout(60000),
-		});
+		// with `ModelCallRefusedError` carrying the guard's reason. Each redirect hop reads them again
+		// (`sendFollowingRedirects`).
+		const guardModel = configuredModel(model, this.baseUrl);
+		assertModelCallAllowed(guardModel);
+		const response = await sendFollowingRedirects(
+			this.fetchImpl,
+			`${this.baseUrl}/chat/completions`,
+			{
+				method: "POST",
+				headers: authHeader(apiKey),
+				body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
+				signal: AbortSignal.timeout(60000),
+			},
+			() => assertModelCallAllowed(guardModel),
+		);
 		if (!response.ok) {
 			// The body's reason and code, through pi-ai's shared reader, so a refusal's code reaches the classifier.
 			const { detail, code } = AIError.responseErrorDetail(await response.text());

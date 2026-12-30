@@ -828,6 +828,79 @@ describe("Perplexity Authentication order", () => {
 		expect(response.authMode).toBe("oauth");
 	});
 
+	it.each([
+		{
+			label: "control: with the cap open, the cookies' 401 moves on to OAuth, which answers",
+			capped: false,
+			expected: { wire: ["cookie", "oauth"], refusals: [], answer: "OAuth answer", held: false },
+		},
+		{
+			label: "an already-capped search is refused once, by its first method, and tries no other",
+			capped: true,
+			expected: { wire: [], refusals: ["perplexity/pplx_pro"], answer: undefined, held: true },
+		},
+	])("cookies and OAuth under a cost cap: $label", async ({ capped, expected }) => {
+		const gate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 0, () => {});
+		if (capped) gate.record(2);
+		const refusals: string[] = [];
+		const removeGuard = addModelCallGuard({
+			refuse: model => {
+				const reason = gate.check()?.message;
+				if (reason !== undefined) refusals.push(`${model.provider}/${model.id}`);
+				return reason;
+			},
+		});
+		const mixedAuthStorage = {
+			oauth: { access: async () => ({ accessToken: "test-oauth-token" }) },
+			keys: {
+				get: async () => undefined,
+				source: (provider: string) => (provider === "perplexity" ? { kind: "oauth", concrete: true } : undefined),
+			},
+		} as unknown as AuthStorage;
+		const wire: string[] = [];
+		const event = {
+			final: true,
+			display_model: "pplx_pro",
+			uuid: "req-mixed",
+			blocks: [{ intended_usage: "ask_text", markdown_block: { answer: "OAuth answer" } }],
+		};
+		const fetchMock: FetchImpl = async (_input, init) => {
+			const headers = new Headers(init?.headers);
+			wire.push(headers.get("cookie") === "user-browser-cookies" ? "cookie" : "oauth");
+			if (wire.length === 1) return new Response("cookie expired", { status: 401 });
+			return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		};
+		try {
+			const outcome = await searchPerplexity({
+				query: "q",
+				authStorage: mixedAuthStorage,
+				fetch: fetchMock,
+				subscription_model: "pplx_pro",
+			}).then(
+				response => ({ answer: response.answer, failure: undefined }),
+				(failure: unknown) => ({ answer: undefined, failure }),
+			);
+			const cap = gate.check()?.message;
+			const failure = outcome.failure;
+			expect({
+				wire,
+				refusals,
+				answer: outcome.answer,
+				held: AIError.isHeldModelCall(failure),
+				refusedByCap: cap !== undefined && failure instanceof Error && failure.message.includes(cap),
+			}).toEqual({
+				...expected,
+				wire: [...expected.wire],
+				refusals: [...expected.refusals],
+				refusedByCap: capped,
+			});
+		} finally {
+			removeGuard();
+		}
+	});
+
 	it("prefers OAuth over API key in getAvailableAuthMethods (for token command)", async () => {
 		delete process.env.PERPLEXITY_COOKIES;
 		delete Bun.env.PERPLEXITY_COOKIES;

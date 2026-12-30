@@ -101,6 +101,7 @@ import { chatDispatchModel, dispatchWhenOpen, guardReadFollows } from "@oh-my-pi
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { followingRedirects } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { getProviderSemaphore } from "../task/provider-concurrency";
 import { CostCapError, type CostCapRefusal, type CostGateApi } from "./cost-gate";
@@ -813,12 +814,15 @@ export type SendTarget =
  * (`NO_MODEL_SENDS["auth-gateway-chat"]`): there the dispatch took the request's one slot, and the guards of the
  * dispatch's model are read in the step that sends. A call outside a chat dispatch is refused with
  * `SessionRequestCensusError`, and nothing is sent.
+ *
+ * Each redirect hop is a send of its own through all of the above (`followingRedirects`): native fetch would send a
+ * redirected POST again inside one call, past the ticket, the cost gate and the guards.
  */
 export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl | undefined, target: SendTarget): FetchImpl {
 	const sendFetch = fetchImpl ?? fetch;
 	const chat = "noModel" in target && target.noModel === "auth-gateway-chat";
 	const provider = "provider" in target ? target.provider : undefined;
-	return (input, init) => {
+	const checked: FetchImpl = (input, init) => {
 		const model = chat ? chatDispatchModel() : "noModel" in target ? undefined : target;
 		if (chat && !model) {
 			return Promise.reject(
@@ -859,6 +863,7 @@ export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl | undefin
 		const sent = provider !== undefined && requestMethod(input, init) === "POST" ? withinSlot() : send();
 		return sent.finally(() => release?.());
 	};
+	return followingRedirects(checked);
 }
 
 /**
