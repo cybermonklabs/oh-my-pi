@@ -202,10 +202,7 @@ function serveApi(): void {
 	vi.spyOn(globalThis, "fetch").mockImplementation(api);
 }
 
-const DUPLICATE_ID_FIXTURE = path.join(
-	import.meta.dir,
-	"../../../crates/natives/fixtures/entry-patch-duplicate-id.json",
-);
+const DUPLICATE_ID_FIXTURE = path.join(import.meta.dir, "./fixtures/entry-patch-duplicate-id.json");
 const jsonl = (entries: readonly object[]) => `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
 async function storedUserChars(file: string): Promise<number | undefined> {
 	const db = await initDb();

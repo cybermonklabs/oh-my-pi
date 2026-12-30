@@ -5039,14 +5039,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return false;
 	}
 
-	/** Mark `claim` lost, once, and tell every caller under it. */
+	/**
+	 * Mark `claim` lost, once, and tell every caller under it. A start that waits for a holder's row to expire asks again
+	 * with a new claim each time, so a refusal of a claim that never held is no warning.
+	 */
 	#markLost(claim: LeaseClaim): void {
 		if (claim.state === "lost") return;
+		const refused = claim.state === "pending";
 		claim.state = "lost";
-		logger.warn(
-			claim.foreign ? "Session path holds another session; not claimed" : "Session claim lost to another process",
-			{ sessionId: claim.sessionId, leaseTable: this.#leaseTable },
-		);
+		const details = { sessionId: claim.sessionId, leaseTable: this.#leaseTable };
+		if (claim.foreign) logger.warn("Session path holds another session; not claimed", details);
+		else if (refused) logger.debug("Session held by another process; not claimed", details);
+		else logger.warn("Session claim lost to another process", details);
 		for (const listener of claim.listeners) queueMicrotask(listener);
 	}
 

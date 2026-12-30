@@ -32,9 +32,11 @@
 - `gc.blobs` and `gc.archive` are off by default: a plain `omp gc --apply` sweeps no blobs and archives no sessions unless a setting or `--blobs` or `--archive` asks for it.
 - One `get_subagent_messages` answer holds at most 8 MiB of the transcript (more only for a single record longer than 4 MiB). A client reads a long transcript by repeating the request from `nextByte` until it stops advancing.
 - `--continue`, RPC `open_session`, the continuation search and the ACP session lists read only the sessions they need from a SQL session store: a directory's sessions newest first until the first that is not empty, the heads of later files together, the id table for a session id, and the modification-time groups needed for the sessions a list returns (which can include ties, skipped candidates, and unreadable newer files)
+- A custom share script (`~/.omp/agent/share.ts`) gets the HTML file redacted and masked as an upload of `/share` is, subagent transcripts included. `/export` still writes the unmasked text.
 
 ### Fixed
 
+- Resuming a SQL session whose last process was killed no longer logs `Session claim lost to another process` once per second while it waits for that process's claim to expire.
 - On PostgreSQL, entries that a lock of the session's lease row kept out are sent again by themselves for 30 s, and the session reports that it could not save only after that. `flush()` and `close()` wait for those sends, and `appendEntriesAtomically()` waits for them before staging its batch. A refused batch is never sent again by itself. A close no longer reports a failure for entries it stored.
 - A session on PostgreSQL or MySQL/MariaDB keeps its ID when its claim waits too long for a lock but the lease row still names this process, and saves its entries once the claim succeeds. Before, it moved to a new ID.
 - On PostgreSQL, a rewrite refused at the session's lease lock no longer waits at the same lock again to remove its unpublished staged parts.
