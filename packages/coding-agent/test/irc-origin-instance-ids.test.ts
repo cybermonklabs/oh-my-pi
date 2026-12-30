@@ -4386,3 +4386,152 @@ describe("the notice leaves with a switch after the sender's last check", () => 
 		}, 30_000);
 	}
 });
+
+describe("a retirement keeps the result a report holds for a notice it hands on", () => {
+	// If this regresses, a retirement of the sender's work that hands its failure notice to the next owner also drops
+	// the result the manager keeps for a report of that notice still out (retention evicted the row meanwhile): the
+	// registration is the next owner's, not retired, and its result is gone. A retirement drops only the kept results
+	// of the registrations it retires. A report claim on a message's notice comes here from the manager's API alone:
+	// the IRC report route sends only results that are no message.
+	const cases = [
+		{ name: "a report claim, then the notice handed on", report: true, handOn: true, want: { kept: true, root: 0 } },
+		{
+			name: "no report claim, then the notice handed on",
+			report: false,
+			handOn: true,
+			want: { kept: false, root: 1 },
+		},
+		{ name: "a report claim, then the notice retired", report: true, handOn: false, want: { kept: false, root: 0 } },
+	] as const;
+	for (const row of cases) {
+		it(row.name, async () => {
+			const manager = new AsyncJobManager({});
+			cleanups.push(() => manager.dispose());
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			const rootNotices: string[] = [];
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Sender",
+					async (): Promise<typeof DELIVERY_REFUSED> => {
+						entered.resolve();
+						await release.promise;
+						return DELIVERY_REFUSED;
+					},
+					{ instanceId: () => "sender" },
+				),
+			);
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Root",
+					jobId => {
+						rootNotices.push(jobId);
+					},
+					{ instanceId: () => "root" },
+				),
+			);
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("the message reached no one");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender",
+					messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+					queued: true,
+				},
+			);
+			// The sender's sink holds the notice's attempt.
+			await entered.promise;
+			const ref = { id, registration: manager.getJob(id)?.registration };
+			const claimed = row.report
+				? manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined }).won
+				: false;
+			expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+			manager.retireRegistrations(
+				manager.getOwnedRegistrations("Sender"),
+				"Sender",
+				undefined,
+				row.handOn ? { handOnNotices: true } : undefined,
+			);
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 5_000 })).toBe(true);
+			expect({
+				claimed,
+				kept: manager.inspectResult(ref, { instanceId: "root", holdsEntry: undefined }).visible,
+				root: rootNotices.length,
+			}).toEqual({ claimed: row.report, ...row.want });
+		});
+	}
+	// What the kept result is for: a report lost afterwards brings the row back from it, so the owner can still take
+	// the result. A retirement that retires the notice drops the result and runs the row's retained cleanup.
+	for (const handOn of [true, false]) {
+		it(`a report lost after the retirement brings the row back (${handOn ? "handed on" : "retired"})`, async () => {
+			const manager = new AsyncJobManager({
+				retentionMs: 60_000,
+				retainedArtifactsCleanupGraceMs: 0,
+				retainedArtifactsCleanupMaxWaitMs: 50,
+			});
+			cleanups.push(() => manager.dispose());
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Sender",
+					async (): Promise<typeof DELIVERY_REFUSED> => {
+						entered.resolve();
+						await release.promise;
+						return DELIVERY_REFUSED;
+					},
+					{ instanceId: () => "sender" },
+				),
+			);
+			cleanups.push(manager.registerDeliverySink("Root", () => undefined, { instanceId: () => "root" }));
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("the message reached no one");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender",
+					messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+					queued: true,
+				},
+			);
+			await entered.promise;
+			const row = manager.getJob(id);
+			if (row?.registration === undefined) throw new Error("the message left no row");
+			const ref = { id, registration: row.registration };
+			let cleaned = 0;
+			row.retainedArtifactsCleanup = async () => {
+				cleaned++;
+			};
+			const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			expect(claim.won).toBe(true);
+			expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+			const handOnNotices = handOn ? { handOnNotices: true } : undefined;
+			manager.retireRegistrations([ref], "Sender", "switch", handOnNotices);
+			const retired = manager.isRegistrationRetired(ref.registration);
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			// No signal marks a cleanup that does not run: the bound is the cleanup's own wait for a settled delivery
+			// (50 ms, set above), with margin. A cleanup that runs does so inside it.
+			await Bun.sleep(150);
+			const kept = manager.inspectResult(ref, { instanceId: "root", holdsEntry: undefined }).visible;
+			const cleanedAtRetirement = cleaned;
+			// The report is lost: its sender gives it up.
+			manager.settleResultClaim(ref, false);
+			const back = manager.getJob(id) !== undefined;
+			const want = handOn
+				? { retired: false, kept: true, cleaned: 0, back: true }
+				: { retired: true, kept: false, cleaned: 1, back: false };
+			expect({ retired, kept, cleaned: cleanedAtRetirement, back }).toEqual(want);
+		}, 15_000);
+	}
+});
