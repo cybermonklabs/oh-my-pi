@@ -136,6 +136,7 @@ import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { formatPersistenceNotice } from "../persistence-failure";
+import { createExtensionAgentActions } from "../runtime-init";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
 	buildUserMessageChunks,
@@ -3686,6 +3687,7 @@ export class AcpAgent implements Agent {
 				appendEntry: (customType, data) => {
 					record.session.sessionManager.appendCustomEntry(customType, data);
 				},
+				...createExtensionAgentActions(record.session),
 				setLabel: (targetId, label) => {
 					record.session.sessionManager.appendLabelChange(targetId, label);
 				},

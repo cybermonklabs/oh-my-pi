@@ -1,7 +1,8 @@
 /**
- * The operator typing to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`): one route for every kind of
- * agent. An agent with a bus receiver (one an extension runs elsewhere) gets the text through it; any other agent is
- * revived if parked and prompted as a steer on its own session.
+ * The operator typing to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`), or an extension prompting one
+ * (`pi.agents.prompt`): one route for every kind of agent. An agent with a bus receiver (one an extension runs
+ * elsewhere) gets the text through it; any other agent is revived if parked and prompted on its own session, as a
+ * steer unless `prompt` says otherwise.
  */
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { OPERATOR_SENDER_ID } from "../irc/irc-types";

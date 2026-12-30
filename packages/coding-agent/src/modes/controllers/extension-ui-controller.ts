@@ -107,6 +107,7 @@ import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
 import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
+import { createExtensionAgentActions } from "../runtime-init";
 import {
 	type AskDialogPrompt,
 	type AskDialogPromptDraft,
@@ -402,6 +403,7 @@ export class ExtensionUiController {
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);
 			},
+			...createExtensionAgentActions(session),
 			setLabel: (targetId, label) => {
 				sessionManager.appendLabelChange(targetId, label);
 			},

@@ -129,6 +129,10 @@ Core methods:
 - `registerComposerShape`
 - `setLabel`, `getFlag`
 - `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `exec`
+- `agents.list()`, `agents.get(id)`, `agents.ensureLive(id, { parentSessionFile? })`, `agents.prompt(id, text, { deliverAs? })` — this session's own agent and the subagents below it, never those of another session in the same process. They throw while the factory runs. An agent is reported as `{ id, status, kind, sessionFile? }`; `id` is its name, or `<parent id>/<name>` when another agent already holds the name, and both forms are accepted. After `/new` or a session switch, a name means the agent of the current transcript before one of an earlier transcript.
+  - `ensureLive` revives a parked agent, or a killed one (`aborted`), which nothing revives unasked. With `parentSessionFile` set to the session's current transcript (`ctx.sessionManager.getSessionFile()`), it also finds saved subagents this process has not met, such as those from before a restart; any other path is not scanned.
+  - `prompt` revives the agent if needed and sends `text` as a user message: `steer` (default) enters a running turn, `followUp` waits for its end. An idle agent's `prompt` resolves when the turn it started ends.
+  - Both reject, with the reason, when the agent is not visible to this session or cannot be revived, and `prompt` when the text did not reach the agent. An ACP session cannot revive a subagent saved by an earlier process.
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
