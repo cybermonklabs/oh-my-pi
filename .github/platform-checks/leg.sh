@@ -128,7 +128,9 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 		ns="no obash in this archive"
 	fi
 	case $ns in "reaches "* | "does not reach "*) ;; *) ns="UNKNOWN, the probe did not run: $ns" ;; esac
-	echo "REACH $PC_WHO: root of a user namespace $ns; directories: $dirs"
+	# The digest the build recorded is named here too, also where the probe never ran (GitHub's
+	# user legs): the job log then shows the record reached this leg.
+	echo "REACH $PC_WHO: root of a user namespace $ns; the build recorded [${built:-none}]; directories: $dirs"
 	echo "reach=$ns" >> "$meta"
 fi
 

@@ -48,13 +48,16 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import random
 import re
+import shlex
 import shutil
 import string
+import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -1351,6 +1354,95 @@ def refusal_selftest():
     return bad
 
 
+def leg_selftest():
+    """leg.sh's digest, end to end. The leg runs four times: with no build.env beside its archive,
+    with an empty obash_sha256, with the digest of another file, and with obash's own digest. The
+    first three must say why on the REACH line, and verdict() must read the leg and the test that
+    needs the namespace UNKNOWN and name what the build recorded. obash's own digest is the
+    control: it reaches and reads PASS, so these rows can pass and can fail. A leg that hashed the
+    binary itself, or took a missing digest for a pass, turns the first rows red (the mutants of
+    round 6). Stand-ins: cargo-nextest (a test list and a JUnit report holding that one test,
+    passed), sudo and unshare (each runs its command). obash is a script that answers
+    --supported. The rows read leg.sh, the probe it calls and pc.py's verdict, not nextest or the
+    namespace."""
+    here = Path(__file__).resolve().parent
+    binary, name = ("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")
+    obash = b'#!/bin/sh\n[ "$1" = --supported ] && echo \'["trap","kill","job-control","fifo"]\'\n'
+    other = b"#!/bin/sh\necho another program\n"
+    own, others = hashlib.sha256(obash).hexdigest(), hashlib.sha256(other).hexdigest()
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        stubs = root / "stubs"
+        stubs.mkdir()
+        listing, report = root / "list.json", root / "junit.xml"
+        listing.write_text(json.dumps({"rust-suites": {binary: {"testcases": {
+            name: {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+        report.write_bytes(_junit([[(binary, name, "pass")]]))
+        for tool, body in (
+                ("cargo-nextest", 'case "$2" in\n'
+                                  '--version) echo "cargo-nextest 0.9.0 (the selftest stand-in)" ;;\n'
+                                  f"list) cat {shlex.quote(str(listing))} ;;\n"
+                                  'run) mkdir -p "$PC/tree/target/nextest/platform-checks" &&\n'
+                                  f'\tcp {shlex.quote(str(report))} "$PC/tree/target/nextest/platform-checks/junit.xml" ;;\n'
+                                  "esac\n"),
+                ("sudo", 'exec "$@"\n'),
+                ("unshare", 'while [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n')):
+            (stubs / tool).write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            (stubs / tool).chmod(0o755)
+
+        def leg(recorded):
+            """(the REACH line, meta.env, the verdict lines) of one leg; recorded None: no build.env."""
+            pc = Path(tempfile.mkdtemp(dir=root))
+            target = pc / "out" / "target"
+            (target / "debug").mkdir(parents=True)
+            (target / "debug" / "obash").write_bytes(obash)
+            (target / "debug" / "obash").chmod(0o755)
+            (pc / "archive").mkdir()
+            (pc / "archive" / "head.tar.zst").write_bytes(b"the selftest's stand-in archive\n")
+            if recorded is not None:
+                (pc / "archive" / "build.env").write_text(f"exit=0\nobash_sha256={recorded}\n", encoding="utf-8")
+            env = dict(os.environ, PATH=f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}", HOME=str(root),
+                       PC=str(pc), PC_PLATFORM="ubuntu", PC_TREE="head", PC_WHO="user", PC_LEG="1",
+                       PC_OFFSET="0", PC_COUNT="1", PC_RETRIES="0", PC_FILTER="all()", PC_TIMEOUT_MINUTES="2",
+                       PC_LEG_DEADLINE="600", PC_SKIP_PATH_OPEN="true", RUNNER_OS="Linux", PY=sys.executable,
+                       GITHUB_WORKSPACE=str(here.parent.parent), CARGO_TARGET_DIR=str(target))
+            p = subprocess.run(["bash", str(here / "leg.sh")], env=env, capture_output=True, text=True, timeout=120)
+            reach = next((ln for ln in p.stdout.splitlines() if ln.startswith("REACH ")),
+                         f"no REACH line, exit {p.returncode}: {(p.stdout + p.stderr)[-300:]}")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                verdict(pc / "results")
+            return reach, read_kv(pc / "results" / "meta.env"), out.getvalue().splitlines() or [""]
+
+        for label, recorded, says, names in (
+                ("no build.env beside the archive", None, "no expected digest", "the build recorded no obash digest"),
+                ("an empty obash_sha256 in build.env", "", "no expected digest", "the build recorded no obash digest"),
+                ("another file's digest in build.env", others, "it is not the obash this job built",
+                 f"the build recorded sha256 {others}"),
+                ("obash's own digest in build.env (the control)", own, "", "")):
+            reach, meta, lines = leg(recorded)
+            test = next((ln.split() for ln in lines[1:] if ln.split()[:2] == [binary, name]), ["", "", "no line"])
+            # What the REACH line says, what meta.env keeps, the leg's and the test's verdicts, and
+            # what the group line says the build recorded.
+            said = ("does not reach: " + says if " does not reach " in reach and says in reach
+                    else "reaches" if " root of a user namespace reaches " in reach else reach[:200])
+            got = (said, f"[{recorded or 'none'}]" in reach, meta.get("obash_sha256"), lines[0].split(" ")[0],
+                   test[2], names in lines[0] if names else lines[0][:60])
+            want = (("does not reach: " + says) if says else "reaches", True, recorded or "",
+                    "UNKNOWN" if says else "PASS", "UNKNOWN" if says else "PASS",
+                    True if names else "PASS (1 passed in 1 of 1 repeats) run=1 ignored=0"[:60])
+            rows.append((f"leg.sh with {label}", want, got))
+    bad = 0
+    for name_, want, got in rows:
+        if got == want:
+            print(f"OK       {name_}: {got}")
+        else:
+            print(f"MISMATCH {name_}: want {want!r}, got {got!r}")
+            bad = 1
+    return bad
+
+
 def archive_selftest():
     """The archive control: a leg runs the newest attempt whose build succeeded for its tree,
     never the highest artifact id (what download-artifact returns for one name), and a leg with
@@ -1450,6 +1542,7 @@ def selftest():
     bad = attempts_selftest() or bad
     bad = archive_selftest() or bad
     bad = refusal_selftest() or bad
+    bad = leg_selftest() or bad
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
