@@ -518,6 +518,51 @@ describe("openai-responses configuration_update", () => {
 		},
 	);
 
+	it.each([
+		["configuration_update", true, "low"],
+		["no configuration_update", false, undefined],
+	] as const)(
+		"plans a restarted append-only conversation against the effort its responses recorded (%s)",
+		async (_name, updates, changed) => {
+			const target = {
+				...appendOnlyModel,
+				compat: { ...appendOnlyModel.compat, supportsConfigurationUpdate: updates },
+			} as Model<"openai-responses">;
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const run = (
+				messages: Context["messages"],
+				reasoning: "high" | "low",
+				providerSessionState: Map<string, ProviderSessionState>,
+			) =>
+				streamOpenAIResponses(
+					target,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId: "restarted-session", reasoning },
+				).result();
+			const before = new Map<string, ProviderSessionState>();
+			const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+			const a1 = await run([u1], "high", before);
+			const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+			const a2 = await run([u1, a1, u2], "low", before);
+
+			// A restart: the provider session state is new, the transcript holds the records.
+			const restored = JSON.parse(JSON.stringify([u1, a1, u2, a2])) as Context["messages"];
+			const u3 = { role: "user" as const, content: "third", timestamp: 3 };
+			await run([...restored, u3], "low", new Map<string, ProviderSessionState>());
+			expect(bodies).toHaveLength(3);
+			expect(bodies[2]!.reasoning).toEqual(bodies[0]!.reasoning);
+			const sent = inputItems(bodies[2]);
+			expect(sent.filter(item => item.type === "configuration_update")).toEqual(changed ? [update(changed)] : []);
+			const second = sent.find(item => item.role === "user" && JSON.stringify(item).includes('"second"'));
+			if (changed) expect(sent[sent.indexOf(second!) - 1]).toEqual(update(changed));
+			expect(a2.responsesEffortControls).toMatchObject({ baseEffort: "high", currentEffort: changed ?? "high" });
+		},
+	);
+
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],

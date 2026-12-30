@@ -133,7 +133,10 @@ async function keepLegacyMessages(sessionFile: string): Promise<void> {
 			parentId = entry.id;
 			return linked;
 		});
-	await Bun.write(sessionFile, [header, ...messages].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+	// That release recorded no effort on its responses either.
+	const legacy = (entry: unknown) =>
+		JSON.stringify(entry, (key, value: unknown) => (key === "responsesEffortControls" ? undefined : value));
+	await Bun.write(sessionFile, [header, ...messages].map(legacy).join("\n") + "\n");
 }
 
 inventory("restart-no-record", (_target, dir) => {

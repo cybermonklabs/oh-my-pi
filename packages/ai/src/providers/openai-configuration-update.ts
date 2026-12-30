@@ -24,6 +24,8 @@
  * (`forkEffortControls`), so it reads the turn's cached prefix.
  */
 
+import type { AssistantMessage, Message, Model, ResponsesEffortControls } from "../types";
+
 /** `configuration_update` input item; only `reasoning.effort` is updatable. */
 export interface ConfigurationUpdateItem {
 	type: "configuration_update";
@@ -106,6 +108,63 @@ export function resolveOpenAIEffortControlState<TEffort extends string>(
 	if (ownSession && !fork) return getOpenAIEffortControlState(states, keyOf(sessionId), sessionId);
 	const source = ownSession ? states.get(keyOf(sessionId)) : parentStates?.get(keyOf(parentSessionId));
 	return source ? { ...structuredClone(source), sessionId } : createOpenAIEffortControlState(sessionId);
+}
+
+/** The state a request planned against, to record on its response ({@link ResponsesEffortControls}). */
+export function openAIEffortControlsRecord(
+	state: OpenAIEffortControlState<string>,
+): ResponsesEffortControls | undefined {
+	if (state.baseEffort === undefined || state.currentEffort === undefined) return undefined;
+	return {
+		baseEffort: state.baseEffort,
+		...(state.baseAnchor ? { baseAnchor: { index: state.baseAnchor.index, anchor: state.baseAnchor.anchor } } : {}),
+		currentEffort: state.currentEffort,
+		transitions: state.transitions.map(({ index, anchor, effort }) => ({ index, anchor, effort })),
+	};
+}
+
+/** Records the effort a request kept stable on its response, for a later request to plan against. */
+export function recordOpenAIEffortControls(
+	output: AssistantMessage,
+	controls: ResponsesEffortControls | undefined,
+): void {
+	if (controls) output.responsesEffortControls = controls;
+	else delete output.responsesEffortControls;
+}
+
+/**
+ * Seed a control state that holds nothing (the provider session state lost it: a restart) from the
+ * newest record `model`'s responses in `messages` carry. A record with an effort `isEffort` rejects
+ * seeds nothing. The plan checks the record's anchors against the request's input as it checks its own.
+ */
+export function seedOpenAIEffortControlState<TEffort extends string>(
+	state: OpenAIEffortControlState<TEffort>,
+	model: Pick<Model, "provider" | "id">,
+	messages: readonly Message[],
+	isEffort: (effort: string) => effort is TEffort,
+): void {
+	if (state.baseEffort !== undefined || state.transitions.length > 0) return;
+	let record: ResponsesEffortControls | undefined;
+	for (let index = messages.length - 1; index >= 0 && !record; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.provider === model.provider && message.model === model.id) {
+			record = message.responsesEffortControls;
+		}
+	}
+	if (!record) return;
+	const { baseEffort, currentEffort, transitions } = record;
+	if (!isEffort(baseEffort) || !isEffort(currentEffort)) return;
+	const seeded: EffortTransition<TEffort>[] = [];
+	for (const { index, anchor, effort } of transitions) {
+		if (!isEffort(effort)) return;
+		seeded.push({ index, anchor, effort });
+	}
+	state.baseEffort = baseEffort;
+	state.baseAnchor = record.baseAnchor
+		? { index: record.baseAnchor.index, anchor: record.baseAnchor.anchor }
+		: undefined;
+	state.currentEffort = currentEffort;
+	state.transitions = seeded;
 }
 
 /** Release one conversation's effort state from the Responses and Codex `releaseSession` implementations. */

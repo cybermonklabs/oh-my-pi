@@ -1844,6 +1844,23 @@ export interface ResponsesToolControls {
 	withoutStrict?: true;
 }
 
+/**
+ * The reasoning effort an OpenAI Responses request kept stable (`configuration_update` items, or the
+ * baseline of a model that reads its input append-only), recorded on its response so a later request
+ * over the same transcript plans against it when the provider session state has none (a restart).
+ * Wire efforts; an index counts the request's input items without `configuration_update` items.
+ */
+export interface ResponsesEffortControls {
+	/** The request-level effort the conversation's baseline request sent, and every later request kept. */
+	baseEffort: string;
+	/** Where a conversation that sends no `configuration_update` items set its baseline. */
+	baseAnchor?: { index: number; anchor: string };
+	/** The effort in force after this request. */
+	currentEffort: string;
+	/** Each change sent as a `configuration_update` item before `input[index]`; `anchor` fingerprints `input[index - 1]`. */
+	transitions: { index: number; anchor: string; effort: string }[];
+}
+
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
 export type AssistantRetryRecoveryKind = "credential" | "model" | "wait" | "plain";
 
@@ -2044,6 +2061,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
 	responsesToolControls?: ResponsesToolControls;
+	/** Reasoning effort an OpenAI Responses request kept stable; see {@link ResponsesEffortControls}. */
+	responsesEffortControls?: ResponsesEffortControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */

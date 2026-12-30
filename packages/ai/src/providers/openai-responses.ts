@@ -15,6 +15,7 @@ import type {
 	OpenAICompat,
 	ProviderSessionState,
 	ReasoningSummary,
+	ResponsesEffortControls,
 	ResponsesToolControls,
 	ServiceTier,
 	StreamFunction,
@@ -76,9 +77,12 @@ import { wireGrammarDefinition } from "./grammar";
 import {
 	applyEffortFallbackToControlState,
 	type OpenAIEffortControlState,
+	openAIEffortControlsRecord,
 	planStableOpenAIEffort,
+	recordOpenAIEffortControls,
 	releaseOpenAIEffortControlSession,
 	resolveOpenAIEffortControlState,
+	seedOpenAIEffortControlState,
 } from "./openai-configuration-update";
 import {
 	applyOpenAIReasoningEffortFallback,
@@ -961,6 +965,7 @@ const streamOpenAIResponsesOnce = (
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
 				recordResponsesToolControls(output, builtParams.responsesToolControls);
+				recordOpenAIEffortControls(output, builtParams.responsesEffortControls);
 				if (chainState && !chainState.disabled) params.store = true;
 				applyReasoningEffortFallbackForRequest(params);
 				const chained: OpenAIResponsesChainedParams =
@@ -1333,6 +1338,7 @@ const streamOpenAIResponsesOnce = (
 							);
 							const currentParams = currentBuilt.params;
 							recordResponsesToolControls(output, currentBuilt.responsesToolControls);
+							recordOpenAIEffortControls(output, currentBuilt.responsesEffortControls);
 							// Only ZDR forces `store: false` (the org never persists responses). A
 							// non-ZDR stale baseline is transient, so keep storing: the full-context
 							// retry must be chainable next turn, and the consecutive stale-failure
@@ -1920,6 +1926,7 @@ export function buildParams(
 	strictToolsApplied: boolean;
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
 	responsesToolControls: ResponsesToolControls | undefined;
+	responsesEffortControls: ResponsesEffortControls | undefined;
 } {
 	const sourceContext = context;
 	// The session latch holds for every rebuild (stale-anchor recovery, compaction), not only the
@@ -2170,7 +2177,14 @@ export function buildParams(
 	if (model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, reasoningOptions, providerSessionState);
+	const responsesEffortControls = applyResponsesStableEffort(
+		model,
+		params,
+		messages,
+		sourceContext.messages,
+		reasoningOptions,
+		providerSessionState,
+	);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2198,6 +2212,7 @@ export function buildParams(
 		strictToolsApplied,
 		toolNamesByWire: wireToolNames,
 		responsesToolControls: toolPlan.record,
+		responsesEffortControls,
 	};
 }
 
@@ -2208,23 +2223,29 @@ export function buildParams(
  * ({@link isAppendOnlyModel}) and takes no such item keeps the baseline until a
  * compaction rewrites the history. Requires a routing session id and provider
  * session state to remember the baseline; without them every request stands
- * alone and sends its own effort.
+ * alone and sends its own effort. For a model that reads its input
+ * append-only, a state the provider session state lost (a restart) is seeded
+ * from the newest record on the transcript's responses, and the return value
+ * is the record of the conversation's own state for this request's response;
+ * a side request or a fork plans against a copy and records none.
  */
 function applyResponsesStableEffort(
 	model: Model<"openai-responses">,
 	params: OpenAIResponsesSamplingParams,
 	input: ResponseInput,
+	messages: Context["messages"],
 	options: OpenAIResponsesOptions | undefined,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
-): void {
+): ResponsesEffortControls | undefined {
+	const appendOnly = isAppendOnlyModel(model);
 	const updates = model.compat.supportsConfigurationUpdate === true && model.reasoningMode !== "pro";
-	if ((!updates && !isAppendOnlyModel(model)) || !providerSessionState) return;
+	if ((!updates && !appendOnly) || !providerSessionState) return undefined;
 	const reasoning = params.reasoning;
-	if (!reasoning || !("effort" in reasoning)) return;
+	if (!reasoning || !("effort" in reasoning)) return undefined;
 	const effort = reasoning.effort;
-	if (effort === undefined || effort === null || effort === "none") return;
+	if (effort === undefined || effort === null || effort === "none") return undefined;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
-	if (!sessionId) return;
+	if (!sessionId) return undefined;
 	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 	const rememberedFallback = getOpenAIReasoningEffortFallback(
 		providerSessionState,
@@ -2234,21 +2255,25 @@ function applyResponsesStableEffort(
 			typeof params.model === "string" ? params.model : model.id,
 		),
 	);
-	if (rememberedFallback === null) return;
+	if (rememberedFallback === null) return undefined;
+	const parentSessionId = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
 	const state = resolveOpenAIEffortControlState(
 		providerSessionState.effortControls,
 		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
 		sessionId,
-		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		parentSessionId,
 		options?.forkEffortControls,
 		options?.parentProviderSessionState
 			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.effortControls
 			: providerSessionState.effortControls,
 	);
+	if (appendOnly) seedOpenAIEffortControlState(state, model, messages, isResponsesStableEffort);
 	params.reasoning = {
 		...reasoning,
 		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options), updates),
 	};
+	const ownState = (parentSessionId === undefined || parentSessionId === sessionId) && !options?.forkEffortControls;
+	return appendOnly && ownState ? openAIEffortControlsRecord(state) : undefined;
 }
 
 /**
