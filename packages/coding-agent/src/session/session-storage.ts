@@ -1086,12 +1086,14 @@ export interface SessionStorage {
 	/**
 	 * Wait until one look at the store finds no write queued on the session files that `files` returns, nor on their
 	 * subagents' transcripts. `files` is called again at each look, so a session or a write added during a wait
-	 * counts too. A write of any other session is not waited for. Reports no failure and takes none: each stays for
-	 * its own path's {@link drain}. For an owner that closes, after which the process may exit, so the wait is
-	 * bounded: `boundMs` ends it, and so does `giveUp` (the caller's claim on the session is gone, so no write of
-	 * it can land validly). The result names the session files that still had a write queued then (empty when the
-	 * look found none). A store whose writes are complete when the call returns omits this method, and a store that
-	 * queues writes and omits it is drained as a whole at a close.
+	 * counts too. A write of any other session is not waited for. A failure recorded before the scan began stays for
+	 * its own path's {@link drain}; a store may take one of a write this scan waited for and reject with it (the
+	 * indexed store does), also when the wait then ends at its bound. For an
+	 * owner that closes, after which the process may exit, so the wait is bounded: `boundMs` ends it, and so does
+	 * `giveUp` (the caller's claim on the session is gone, so no write of it can land validly). The result names the
+	 * session files that still had a write queued then (empty when the look found none). A store whose writes are
+	 * complete when the call returns omits this method, and a store that queues writes and omits it is drained as a
+	 * whole at a close.
 	 */
 	drainSessions?(
 		files: () => readonly string[],
@@ -1126,6 +1128,21 @@ export interface SessionStorage {
 	 * this store never recorded. A store that keeps no such record omits it.
 	 */
 	refusalPath?(error: unknown): string | undefined;
+	/**
+	 * Every path holding a write this store refused with `failure` whose entries are not on that path yet: one error
+	 * object can refuse writes on several paths, and {@link refusalPath} names the first alone. A caller that took the
+	 * failure keeps it under each. A store that keeps no such record omits it.
+	 */
+	refusalPaths?(failure: unknown): readonly string[];
+	/**
+	 * Whether every write on `path` that this store refused with `failure` has its entries on that path now (by entry
+	 * id, else by line): carried by a body written whole since, or appended since to the body last written. A write on
+	 * another path, or another write refused with the same error object, is no landing of it, and neither is a later
+	 * body without them. `undefined` when the store recorded no write on `path` refused with `failure`. A session
+	 * manager that took such a refusal refuses every later close and flush until this is `true`. A store whose
+	 * writes are complete when the call returns omits it.
+	 */
+	refusalLanded?(path: string, failure: unknown): boolean | undefined;
 	/**
 	 * The store operations whose waits this store says itself, so a caller does not log them a second time. A
 	 * store that leaves one out gets its caller's line instead: a close waiting in a store nobody speaks for is

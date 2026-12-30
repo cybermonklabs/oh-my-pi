@@ -6,7 +6,7 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionCloseNotDrainedError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import { assistant, nextTurn, until } from "../helpers/refusing-session-stores";
 
@@ -130,9 +130,10 @@ function closing(manager: SessionManager) {
 }
 
 describe("a close on a store that refuses a write", () => {
-	it("logs a refusal on another session's path, on a store without drainSessions", async () => {
+	it("logs a refusal on another session's path, on a store without drainSessions, and the close refuses with it", async () => {
 		// If this regresses, a session on a user's storage module whose drain of a path waits for that path alone
-		// loses the only report that another session's write was refused.
+		// loses the only report that another session's write was refused. The whole-store drain takes the failure
+		// out of the store's record, so no other session's drain can report it: the close holds it.
 		const { backend, storage, manager } = await storeWithoutDrainSessions();
 		const other = "/sessions/other.jsonl";
 		backend.failing = other;
@@ -142,19 +143,30 @@ describe("a close on a store that refuses a write", () => {
 		backend.failing = undefined;
 		const warn = vi.spyOn(logger, "warn");
 		try {
-			await manager.close();
+			const closed = await manager.close().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
 			expect(warn.mock.calls.map(([, context]) => (context as { error?: string } | undefined)?.error)).toEqual([
 				`the store refused a write to ${other}`,
 			]);
+			expect(closed).toBeInstanceOf(SessionCloseNotDrainedError);
+			if (!(closed instanceof SessionCloseNotDrainedError)) throw new Error("the close did not refuse");
+			const cause = closed.cause instanceof Error ? closed.cause.message : undefined;
+			expect({ refused: closed.refused?.paths, cause }).toEqual({
+				refused: [other],
+				cause: `the store refused a write to ${other}`,
+			});
 		} finally {
 			warn.mockRestore();
 		}
 	});
 
-	it("reports a refusal on its own path to the session's persistence observers, which no drain may take", async () => {
+	it("reports a refusal on its own path to the session's persistence observers, and the close refuses with it", async () => {
 		// A drain inside the close takes that refusal from the store before the close's whole-store drain can log
-		// it. It is not lost: the disk-failure latch holds it. If this regresses, the only report of a refused
-		// write to the session's own file is gone.
+		// it. It is not lost: the disk-failure latch holds it, and the close keeps it under its own path. If this
+		// regresses, the only report of a refused write to the session's own file is gone, or the close answers
+		// success on a line the store does not hold.
 		const { backend, storage, manager } = await storeWithoutDrainSessions();
 		const own = manager.getSessionFile() as string;
 		expect(own).toBeTruthy();
@@ -165,8 +177,18 @@ describe("a close on a store that refuses a write", () => {
 		backend.failing = undefined;
 		const seen: string[] = [];
 		manager.onPersistenceError(error => seen.push(error.message));
-		await manager.close();
+		const closed = await manager.close().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
 		expect(seen).toEqual([`the store refused a write to ${own}`]);
+		expect(closed).toBeInstanceOf(SessionCloseNotDrainedError);
+		if (!(closed instanceof SessionCloseNotDrainedError)) throw new Error("the close did not refuse");
+		const cause = closed.cause instanceof Error ? closed.cause.message : undefined;
+		expect({ refused: closed.refused?.paths, cause }).toEqual({
+			refused: [own],
+			cause: `the store refused a write to ${own}`,
+		});
 	});
 
 	it("logs a store whose drainSessions refuses, and still returns", async () => {
@@ -215,6 +237,10 @@ describe("a close on a store that refuses a write", () => {
 	});
 
 	it("logs a subagent's append refusal during the session scan", async () => {
+		// The store refused the subagent's line while the close covered it, and the close holds the store's only
+		// report of it, so the close may not end as if the line were saved. It rejects with the refusal: the refused
+		// path, the store's error as its cause, at once. It once rejected with "gave up after 30000 ms" and the
+		// parent's file, a deadline that never ran out on a path that refused nothing.
 		const { backend, storage, manager, file } = await openSession();
 		const worker = workerOf(backend, storage, file);
 		await worker.started;
@@ -222,20 +248,41 @@ describe("a close on a store that refuses a write", () => {
 		const warn = vi.spyOn(logger, "warn");
 		try {
 			const close = closing(manager);
+			let outcome: unknown;
+			let tookMs = Number.NaN;
 			try {
 				// The close has finished draining its own file before it enters the scan.
 				await until(() => scan.mock.calls.length > 0, "the close scanning the held append");
 				expect(close.settled()).toBe(false);
 				backend.failing = worker.path;
 			} finally {
+				const released = performance.now();
 				worker.release();
-				await close.done;
+				outcome = await close.done.then(
+					() => "ended",
+					(error: unknown) => error,
+				);
+				tookMs = performance.now() - released;
 			}
+			const refusal = outcome instanceof SessionCloseNotDrainedError ? outcome : undefined;
 			expect(backend.refused).toBe(1);
 			expect(warn).toHaveBeenCalledWith(
 				expect.any(String),
 				expect.objectContaining({ error: `the store refused a write to ${worker.path}` }),
 			);
+			expect({
+				rejected: refusal !== undefined,
+				refusedPaths: refusal?.refused?.paths ?? [],
+				cause: refusal?.cause instanceof Error ? refusal.cause.message : undefined,
+				gaveUp: refusal?.message.includes("gave up after") ?? true,
+				inTime: tookMs < 5_000,
+			}).toEqual({
+				rejected: true,
+				refusedPaths: [worker.path],
+				cause: `the store refused a write to ${worker.path}`,
+				gaveUp: false,
+				inTime: true,
+			});
 		} finally {
 			warn.mockRestore();
 		}
@@ -254,9 +301,11 @@ describe("a close while the store is still opening", () => {
 		const write = storage.writeTextAtomic(file, "a line nobody waits for\n");
 		await nextTurn();
 		let drained = false;
-		const scan = storage.drainSessions?.(() => [file]).then(() => {
-			drained = true;
-		});
+		const scan = storage
+			.drainSessions?.(() => [file])
+			.then(() => {
+				drained = true;
+			});
 		expect(scan).toBeDefined();
 		for (let turn = 0; turn < 10; turn++) await nextTurn();
 		expect({ drained, stored: backend.files.has(file) }).toEqual({ drained: false, stored: false });
@@ -290,9 +339,11 @@ describe("a close while the store is still opening", () => {
 		const remove = storage.deleteSessionWithArtifacts(file).then(settled, settled);
 		await nextTurn();
 		let drained = false;
-		const scan = storage.drainSessions?.(() => [file]).then(() => {
-			drained = true;
-		});
+		const scan = storage
+			.drainSessions?.(() => [file])
+			.then(() => {
+				drained = true;
+			});
 		expect(scan).toBeDefined();
 		for (let turn = 0; turn < 10; turn++) await nextTurn();
 		expect({ drained, deleted }).toEqual({ drained: false, deleted: false });

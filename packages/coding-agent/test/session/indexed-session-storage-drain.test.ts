@@ -802,10 +802,11 @@ describe("SessionManager.close and the sessions its manager had", () => {
 		});
 	}
 
-	it("drains the whole of a store without drainSessions, and leaves out the failure that reports", async () => {
+	it("drains the whole of a store without drainSessions, and holds the failure it takes of another session's write", async () => {
 		// If this regresses, a session on a user's storage module that has no `drainSessions`, and whose drain of a
-		// path waits for that path alone, closes while its subagent's line is on the wire, or fails for another
-		// session's line.
+		// path waits for that path alone, closes while its subagent's line is on the wire. The whole-store drain
+		// takes the other session's refusal out of the store's record, so no other session's drain can report it:
+		// the close holds it, and refuses on that path, whose refused line no write has carried since.
 		const { backend, storage } = await indexedStore();
 		Object.defineProperty(storage, "drainSessions", { value: undefined });
 		const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
@@ -827,7 +828,11 @@ describe("SessionManager.close and the sessions its manager had", () => {
 			worker.release();
 			await done;
 		}
-		expect({ stored: worker.stored(), failure: failure() }).toEqual({ stored: true, failure: undefined });
+		const refused = failure();
+		expect({
+			stored: worker.stored(),
+			refused: refused instanceof SessionCloseNotDrainedError ? refused.refused?.paths : refused,
+		}).toEqual({ stored: true, refused: [other] });
 	});
 
 	it("returns while sessions it never had have writes on the wire", async () => {

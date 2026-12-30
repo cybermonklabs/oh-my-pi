@@ -1098,12 +1098,18 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const file = sessionFile(db);
 			let losses = 0;
+			// The loss carries the code Bun's client gives a connection the server ended, on each server: a store that
+			// tells an outage from a refusal by its code (isSessionStoreOutage) must meet the loss it would meet.
 			const connectionLost = Object.assign(
 				new Error("test connection lost after the commit"),
-				adapter === "postgres" ? { code: "ERR_POSTGRES_CONNECTION_CLOSED" } : { code: "ECONNRESET" },
+				adapter === "postgres"
+					? { code: "ERR_POSTGRES_CONNECTION_CLOSED" }
+					: { code: "ERR_MYSQL_CONNECTION_CLOSED" },
 			);
 			// On PostgreSQL the store sends its own COMMIT on a reserved connection; on MySQL the driver commits
-			// when the transaction's callback returns. The loss is injected right after either, once.
+			// when the transaction's callback returns. The loss is injected right after either, once. MariaDB's
+			// claim bounds its insert's lock wait with `SET STATEMENT ... FOR INSERT INTO`: without it in the match,
+			// the loss never fired there, and the row read a claim with no commit lost.
 			const storage = await db.open({
 				lease: STILL,
 				wrap(client) {
@@ -1114,7 +1120,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						async unsafe(query, values) {
 							const result = await inner.unsafe(query, values);
 							if (
-								/^INSERT INTO /i.test(query) &&
+								/^(?:SET STATEMENT .+? FOR )?INSERT INTO /i.test(query) &&
 								query.includes(db.leaseTable) &&
 								(values?.includes(ID) ?? false)
 							) {
