@@ -1,0 +1,1734 @@
+//! One lock per git repository for the steps that write or delete a linked
+//! worktree's registration (`<common dir>/worktrees/<id>`).
+//!
+//! Git takes no lock there. `git worktree add` reads every registration (each
+//! one's `gitdir`, `commondir` and `HEAD`) and dies when another add is still
+//! writing one (`fatal: failed to read .git/worktrees/m/commondir: Success`:
+//! the file exists and is still empty) or a removal is deleting one. Isolated
+//! subagents that start together in one repository each add a worktree (the
+//! rcopy backend) and soon delete its registration again (pi-vcs
+//! `detach_git_dir`), so without this lock one of them fails now and then.
+//! Each step that writes or deletes a registration holds the lock of its
+//! repository; the slow work around them (the checkout, the post-checkout
+//! hook, copying uncommitted changes) runs outside it.
+//!
+//! The lock holds across omp processes: its holder also holds the OS lock
+//! (`flock`, `LockFileEx`) of [`LOCK_FILE`] in the common dir, and names its
+//! process in [`HOLDER_FILE`] ([`name_holder`]). A wait for the lock is
+//! bounded and visible: past [`WAIT_NOTICE`] it says once which process holds
+//! it, past [`WAIT_LIMIT`] it gives up with
+//! [`RegistrationLockError::TimedOut`], and the start it waits for can cancel
+//! it ([`with_wait_hooks`]). Only a lock file that cannot be created for want
+//! of permission (or on a read-only filesystem), or whose filesystem refuses
+//! file locks (`ENOLCK`, as on an NFS mount without a lock daemon), makes the
+//! lock fall back to one within this process, which it says once. Any other
+//! failure to open or lock the file is waited out like a held lock: a Windows
+//! sharing violation, for one, is another process that has the file open.
+//!
+//! A holder that died (killed during its `git worktree add`) can leave a
+//! registration half written, which every later `git worktree add` of the
+//! repository dies on. Before an omp step writes a registration it records an
+//! intent ([`RegistrationGuard::intend`], [`INTENT_FILE`]): the registration's
+//! name, its own pid and that pid's start time. The next holder removes a
+//! half-written registration only when an intent names it and its writer is
+//! dead: the pid is gone, or now names a process that started at another
+//! time ([`remove_dead_writers_registrations`]). When that removal fails (a
+//! permission taken away, a file another process keeps open), the intent
+//! stays, also past the intents of the holders after it, and each later
+//! holder tries again. It reads that registration alone: every start of the
+//! repository waits for the lock, twice, so what a holder does under it adds
+//! up over a burst of starts. A half-written registration that no intent
+//! names is left alone and told once: a `git worktree add` run outside omp,
+//! which takes no lock (stock Git takes none either), may be writing it. A
+//! holder looks for those at most once per [`UNCLAIMED_LOOK_INTERVAL`]
+//! ([`tell_unclaimed_registrations`]), and at once after a `git worktree add`
+//! under the lock failed ([`RegistrationGuard::tell_after_failed_add`]): such
+//! an add dies on one, so its start hears why with the failure.
+
+use std::{
+	cell::RefCell,
+	collections::{HashMap, HashSet},
+	fmt,
+	fs::{self, File, OpenOptions, TryLockError},
+	io,
+	path::{Path, PathBuf},
+	sync::{Arc, Condvar, LazyLock, Mutex, PoisonError},
+	thread,
+	time::{Duration, Instant},
+};
+
+use crate::git_process::git_spelling;
+
+/// The file in a repository's common dir whose OS lock an omp process holds
+/// while it writes or deletes a registration of that repository. It is never
+/// deleted: a process that opened it before a deletion would lock the deleted
+/// file while the next one locks its successor.
+const LOCK_FILE: &str = "omp-worktree-registrations.lock";
+
+/// Beside [`LOCK_FILE`]: the pid of the process that last took the lock, for
+/// the notice of a wait. A file of its own because Windows lets no other
+/// process read a locked file.
+const HOLDER_FILE: &str = "omp-worktree-registrations.holder";
+
+/// Beside [`LOCK_FILE`]: the intent of the holder that is writing a
+/// registration now (the registration's name, the holder's pid and that
+/// pid's start time, and the checkout), removed when it lets go of the lock;
+/// after it, the intents of dead writers whose registration a holder could
+/// not remove, which stay for the next holder. One file, as one holder at a
+/// time writes.
+const INTENT_FILE: &str = "omp-worktree-registrations.intent";
+
+/// How long a wait goes on before it says which process holds the lock.
+pub const WAIT_NOTICE: Duration = Duration::from_secs(5);
+
+/// How long a wait goes on before it gives up. A holder keeps the lock for
+/// one `git worktree add` (rcopy kills a git call after 10 minutes) or a few
+/// file operations (pi-vcs), so this is longer than a live holder can keep it.
+pub const WAIT_LIMIT: Duration = Duration::from_mins(11);
+
+/// Longest pause between two tries of the lock file; the first pauses are
+/// shorter, as most holders let go within milliseconds.
+const MAX_PAUSE: Duration = Duration::from_millis(25);
+
+/// Longest wait on [`RELEASED`] before a waiter of this process checks again
+/// whether its start was cancelled or its time is up.
+const IN_PROCESS_PAUSE: Duration = Duration::from_millis(50);
+
+/// How long after a holder of this process looked over every registration of
+/// a repository for half-written ones that no intent names
+/// ([`tell_unclaimed_registrations`]) the next one looks again. The look reads
+/// each registration under the lock.
+const UNCLAIMED_LOOK_INTERVAL: Duration = Duration::from_mins(1);
+
+/// Common dirs whose registrations this process is writing or deleting now.
+static HELD: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+/// Signalled each time a common dir leaves [`HELD`].
+static RELEASED: Condvar = Condvar::new();
+/// Common dirs whose fall-back to a lock within this process has been told.
+static TOLD_FALLBACK: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+/// Half-written registrations whose being left alone has been told.
+static TOLD_UNCLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+/// When a holder of this process next looks over the registrations of each
+/// common dir for half-written ones that no intent names: one
+/// [`UNCLAIMED_LOOK_INTERVAL`] after the last look.
+static UNCLAIMED_LOOK_DUE: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+	LazyLock::new(Mutex::default);
+/// When this process started, as [`process_start`] reads it.
+static OWN_START: LazyLock<Option<u64>> = LazyLock::new(|| process_start(std::process::id()));
+
+/// What the start a thread runs for hears from, and asks of, the
+/// registration-lock waits on that thread ([`with_wait_hooks`]).
+#[derive(Clone)]
+pub struct WaitHooks {
+	cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+	notice:    Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl WaitHooks {
+	/// `cancelled` is asked between tries of the lock: `true` ends the wait;
+	/// `notice` is told what the waits have to say (who holds the lock, a
+	/// fall-back, a dead holder's registration removed).
+	pub fn new(
+		cancelled: impl Fn() -> bool + Send + Sync + 'static,
+		notice: impl Fn(&str) + Send + Sync + 'static,
+	) -> Self {
+		Self { cancelled: Arc::new(cancelled), notice: Arc::new(notice) }
+	}
+}
+
+thread_local! {
+	static HOOKS: RefCell<Option<WaitHooks>> = const { RefCell::new(None) };
+}
+
+/// Run `work` with `hooks` for the registration-lock waits it makes on this
+/// thread (the start the natives run: rcopy's `start`, pi-vcs
+/// `detach_git_dir`). Without hooks a wait is never cancelled and its notices
+/// go nowhere.
+pub fn with_wait_hooks<R>(hooks: WaitHooks, work: impl FnOnce() -> R) -> R {
+	struct Restore(Option<WaitHooks>);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			let previous = self.0.take();
+			HOOKS.with(|slot| *slot.borrow_mut() = previous);
+		}
+	}
+	let _restore = Restore(HOOKS.with(|slot| slot.replace(Some(hooks))));
+	work()
+}
+
+/// Tell `message` to this thread's [`WaitHooks`]; whether any heard it.
+fn notice(message: &str) -> bool {
+	let hooks = HOOKS.with(|slot| slot.borrow().clone());
+	hooks.is_some_and(|hooks| {
+		(hooks.notice)(message);
+		true
+	})
+}
+
+/// Whether this thread's start was cancelled.
+fn cancelled() -> bool {
+	let hooks = HOOKS.with(|slot| slot.borrow().clone());
+	hooks.is_some_and(|hooks| (hooks.cancelled)())
+}
+
+/// Why a wait for a registration lock ended without it. Each message starts
+/// with the error's name, which callers can match.
+#[derive(Debug, Clone)]
+pub enum RegistrationLockError {
+	/// Waited [`WAIT_LIMIT`].
+	TimedOut {
+		common_dir: PathBuf,
+		waited:     Duration,
+		/// Who held the lock when the wait gave up (`held by pid 1234`).
+		holder:     String,
+	},
+	/// The start that waited was cancelled.
+	Cancelled { common_dir: PathBuf },
+}
+
+impl fmt::Display for RegistrationLockError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::TimedOut { common_dir, waited, holder } => write!(
+				f,
+				"WorktreeRegistrationLockTimeout: gave up after {}s waiting for the worktree \
+				 registration lock of {} ({holder})",
+				waited.as_secs(),
+				common_dir.display()
+			),
+			Self::Cancelled { common_dir } => write!(
+				f,
+				"WorktreeRegistrationLockCancelled: the start was cancelled while it waited for the \
+				 worktree registration lock of {}",
+				common_dir.display()
+			),
+		}
+	}
+}
+
+impl std::error::Error for RegistrationLockError {}
+
+impl From<RegistrationLockError> for crate::IsoError {
+	fn from(err: RegistrationLockError) -> Self {
+		Self::other(err.to_string())
+	}
+}
+
+/// Held while one worktree registration of a repository is written or
+/// deleted; dropping it lets the next step of that repository run.
+#[must_use = "the lock is released when the guard is dropped"]
+pub struct RegistrationGuard {
+	key:      PathBuf,
+	/// The OS lock of [`LOCK_FILE`]; `None` while it is not taken yet, and
+	/// where it fell back to this process only.
+	file:     Option<File>,
+	/// The registration this holder recorded its intent to write
+	/// ([`INTENT_FILE`]), once it did.
+	intended: Option<String>,
+	/// The intents of dead writers whose half-written registration this
+	/// holder could not remove ([`remove_dead_writers_registrations`]). They
+	/// stay in [`INTENT_FILE`], after this holder's own, for the next holder.
+	kept:     Vec<Intent>,
+	/// The half-written registrations no intent names that this holder told
+	/// as it took the lock ([`tell_unclaimed_registrations`]).
+	told:     Vec<PathBuf>,
+}
+
+impl RegistrationGuard {
+	/// Record, before this holder writes the registration `name` for the
+	/// checkout `checkout`, that it does, so that the next holder can remove
+	/// it should this process die half way. A no-op under the fallback to this
+	/// process, where no intent is read, and where this process cannot read
+	/// its own start time.
+	pub fn intend(&mut self, name: &str, checkout: &Path) -> io::Result<()> {
+		let (Some(_), Some(start)) = (&self.file, *OWN_START) else {
+			return Ok(());
+		};
+		let mut record = intent_record(name, std::process::id(), start, checkout);
+		// The dead writers' intents this holder kept stay after its own.
+		record.extend(self.kept.iter().map(Intent::record));
+		self.intended = Some(name.to_owned());
+		fs::write(self.key.join(INTENT_FILE), record)
+	}
+
+	/// [`Self::intend`] for the registration `git worktree add <checkout>`
+	/// is about to write: [`git_worktree_name`] of `checkout`, or that name
+	/// with the first number that is free appended, as Git names it. Records
+	/// nothing where that function names nothing: what such an add leaves
+	/// half written is then left alone.
+	pub fn intend_add(&mut self, checkout: &Path) -> io::Result<()> {
+		let Some(base) = git_worktree_name(checkout) else {
+			return Ok(());
+		};
+		let root = self.key.join("worktrees");
+		let mut name = base.clone();
+		let mut n = 0u32;
+		while fs::symlink_metadata(root.join(&name)).is_ok() {
+			n += 1;
+			name = format!("{base}{n}");
+		}
+		self.intend(&name, checkout)
+	}
+
+	/// Tell at once, after a `git worktree add` under this guard failed, each
+	/// half-written registration of the repository that no intent names: such
+	/// an add dies on one (`fatal: failed to read .../commondir`), which a
+	/// `git worktree add` outside omp may still be writing, and the next look
+	/// may be up to [`UNCLAIMED_LOOK_INTERVAL`] away. The start hears why it
+	/// failed with the failure, also when this process told another start
+	/// before; what this holder told as it took the lock is not told twice.
+	/// The look puts the next one an interval away, as each look does. A no-op
+	/// under the fallback to this process, and where no one hears notices.
+	pub fn tell_after_failed_add(&mut self) {
+		if self.file.is_none() || !HOOKS.with(|hooks| hooks.borrow().is_some()) {
+			return;
+		}
+		UNCLAIMED_LOOK_DUE
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.insert(self.key.clone(), Instant::now() + UNCLAIMED_LOOK_INTERVAL);
+		let claimed: Vec<&str> = self
+			.intended
+			.iter()
+			.map(String::as_str)
+			.chain(self.kept.iter().map(|intent| intent.name.as_str()))
+			.collect();
+		if let Ok(entries) = fs::read_dir(self.key.join("worktrees")) {
+			tell_unclaimed_among(entries, &claimed, &mut self.told, true);
+		}
+	}
+}
+
+/// The name `git worktree add <checkout>` (Git 2.23 and later) gives the
+/// registration it writes, before it appends a number to make it free: the
+/// last component of `checkout` as given, without trailing separators, made a
+/// valid ref name component (`sanitize_refname_component` of Git's `refs.c`).
+/// A forbidden character (a control character, space, `~`, `^`, `:`, `?`,
+/// `*`, `[`, `\`, DEL) and the `{` of `@{` become `-`, `..` becomes `.`, a
+/// leading `.` becomes `-`, and every trailing `.lock` goes. `None` for a
+/// name that is not UTF-8 (on Windows, a path Git cannot be handed as such),
+/// and for the base name `@`, which Git registers as the nested `-/@` that
+/// its own commands cannot read.
+fn git_worktree_name(checkout: &Path) -> Option<String> {
+	#[cfg(unix)]
+	let path = std::os::unix::ffi::OsStrExt::as_bytes(checkout.as_os_str());
+	#[cfg(not(unix))]
+	let path = checkout.to_str()?.as_bytes();
+	let separator = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
+	let end = path.len() - path.iter().rev().take_while(|b| separator(b)).count();
+	let path = &path[..end];
+	let base = &path[path.iter().rposition(separator).map_or(0, |at| at + 1)..];
+	if base.is_empty() || base == b"@" {
+		return None;
+	}
+	let mut name = Vec::with_capacity(base.len());
+	let mut last = 0u8;
+	for &ch in base {
+		match ch {
+			b'.' if last == b'.' => {},
+			b'{' if last == b'@' => name.push(b'-'),
+			0x00..=0x1f | 0x7f | b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\' => {
+				name.push(b'-');
+			},
+			_ => name.push(ch),
+		}
+		last = ch;
+	}
+	if base[0] == b'.' {
+		name[0] = b'-';
+	}
+	if base.ends_with(b".lock") {
+		while name.ends_with(b".lock") {
+			name.truncate(name.len() - b".lock".len());
+		}
+	}
+	String::from_utf8(name).ok().filter(|name| !name.is_empty())
+}
+
+/// Wait until no other step of this process or of another omp process holds
+/// the registration lock of the repository whose common dir is `common_dir`,
+/// then hold it. Blocks the calling thread: call it from blocking code, as
+/// the backends and pi-vcs run. The wait is bounded, told and cancellable as
+/// the module says.
+pub fn lock_worktree_registrations(
+	common_dir: &Path,
+) -> Result<RegistrationGuard, RegistrationLockError> {
+	lock(common_dir, &Policy {
+		notice_after: WAIT_NOTICE,
+		limit:        WAIT_LIMIT,
+		cancellable:  true,
+	})
+}
+
+/// [`lock_worktree_registrations`] for a step that undoes a registration as
+/// its start ends (a failed add's removal, a stop): a cancel of that start
+/// does not end this wait, as the step is part of ending it.
+pub fn lock_worktree_registrations_to_clean_up(
+	common_dir: &Path,
+) -> Result<RegistrationGuard, RegistrationLockError> {
+	lock(common_dir, &Policy {
+		notice_after: WAIT_NOTICE,
+		limit:        WAIT_LIMIT,
+		cancellable:  false,
+	})
+}
+
+/// How one wait for the lock goes.
+struct Policy {
+	notice_after: Duration,
+	limit:        Duration,
+	cancellable:  bool,
+}
+
+/// One wait for the lock of `common_dir`, from its first try.
+struct Wait<'a> {
+	common_dir: &'a Path,
+	policy:     &'a Policy,
+	started:    Instant,
+	told:       bool,
+	pause:      Duration,
+}
+
+impl Wait<'_> {
+	/// Whether the wait goes on, `holder` naming who holds the lock: an error
+	/// once the start is cancelled or the wait reached its limit; the notice
+	/// once it passes the notice time.
+	fn check(&mut self, holder: impl FnOnce() -> String) -> Result<(), RegistrationLockError> {
+		if self.policy.cancellable && cancelled() {
+			return Err(RegistrationLockError::Cancelled {
+				common_dir: self.common_dir.to_path_buf(),
+			});
+		}
+		let waited = self.started.elapsed();
+		if waited >= self.policy.limit {
+			return Err(RegistrationLockError::TimedOut {
+				common_dir: self.common_dir.to_path_buf(),
+				waited,
+				holder: holder(),
+			});
+		}
+		if !self.told && waited >= self.policy.notice_after {
+			self.told = true;
+			notice(&format!(
+				"the worktree registration lock of {} is {}; waiting up to {}s for it",
+				self.common_dir.display(),
+				holder(),
+				self.policy.limit.as_secs()
+			));
+		}
+		Ok(())
+	}
+
+	/// [`Self::check`], then a pause before the next try of the lock file.
+	fn pause(&mut self, holder: impl FnOnce() -> String) -> Result<(), RegistrationLockError> {
+		self.check(holder)?;
+		thread::sleep(self.pause);
+		self.pause = (self.pause * 2).min(MAX_PAUSE);
+		Ok(())
+	}
+}
+
+/// Who holds the lock file of `common_dir`, as [`HOLDER_FILE`] names it.
+fn file_holder(common_dir: &Path) -> String {
+	fs::read_to_string(common_dir.join(HOLDER_FILE))
+		.ok()
+		.map(|pid| pid.trim().to_owned())
+		.filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+		.map_or_else(
+			|| "held by a process that did not name itself".to_owned(),
+			|pid| format!("held by pid {pid}"),
+		)
+}
+
+/// Write this process's pid to [`HOLDER_FILE`] of `common_dir`, unless the
+/// file names it already, as it does while this process takes the lock again
+/// and again (each isolated start takes it twice). A rewrite truncates the
+/// file, and ext4 (`auto_da_alloc`) and XFS start writing out a file that was
+/// truncated and written again when it is closed: under write load the close
+/// waits, under the lock that every start of the repository waits for. Only
+/// a holder writes the file, so what it says under the lock holds.
+fn name_holder(common_dir: &Path) {
+	let path = common_dir.join(HOLDER_FILE);
+	let pid = format!("{}\n", std::process::id());
+	if fs::read(&path).is_ok_and(|named| named == pid.as_bytes()) {
+		return;
+	}
+	let _ = fs::write(path, pid);
+}
+
+fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, RegistrationLockError> {
+	let key = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+	let mut wait = Wait {
+		common_dir,
+		policy,
+		started: Instant::now(),
+		told: false,
+		pause: Duration::from_millis(1),
+	};
+	let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+	while held.contains(&key) {
+		wait.check(|| format!("held by pid {} (this process)", std::process::id()))?;
+		held = RELEASED
+			.wait_timeout(held, IN_PROCESS_PAUSE)
+			.unwrap_or_else(PoisonError::into_inner)
+			.0;
+	}
+	held.insert(key.clone());
+	drop(held);
+	// From here on the guard lets go of `key` however this ends. One thread of
+	// this process at a time waits for the file; the others wait above.
+	let mut guard =
+		RegistrationGuard { key, file: None, intended: None, kept: Vec::new(), told: Vec::new() };
+	let path = guard.key.join(LOCK_FILE);
+	let file = loop {
+		match OpenOptions::new()
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(&path)
+		{
+			Ok(file) => break Some(file),
+			Err(err) if falls_back(&err) => {
+				tell_fallback(&guard.key, &path, "create", &err);
+				break None;
+			},
+			Err(_) => wait.pause(|| file_holder(&guard.key))?,
+		}
+	};
+	let file = match file {
+		Some(file) => loop {
+			match file.try_lock() {
+				Ok(()) => break Some(file),
+				Err(TryLockError::Error(err)) if lock_refused(&err) => {
+					tell_fallback(&guard.key, &path, "lock", &err);
+					break None;
+				},
+				Err(TryLockError::WouldBlock | TryLockError::Error(_)) => {
+					wait.pause(|| file_holder(&guard.key))?;
+				},
+			}
+		},
+		None => None,
+	};
+	if let Some(file) = file {
+		name_holder(&guard.key);
+		guard.file = Some(file);
+		// Only with the lock of every omp process: under the fallback another
+		// process may be writing a registration now.
+		guard.kept = remove_dead_writers_registrations(&guard.key);
+		let claimed: Vec<&str> = guard
+			.kept
+			.iter()
+			.map(|intent| intent.name.as_str())
+			.collect();
+		tell_unclaimed_registrations(&guard.key, &claimed, &mut guard.told);
+	}
+	Ok(guard)
+}
+
+/// Whether a failure to create the lock file makes the lock fall back to
+/// this process: want of permission, or a read-only filesystem. On Windows a
+/// sharing or lock violation (`ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`) is another process that has the file open, and is
+/// waited out, whatever kind std gives it.
+fn falls_back(err: &io::Error) -> bool {
+	#[cfg(windows)]
+	if matches!(err.raw_os_error(), Some(32 | 33)) {
+		return false;
+	}
+	matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+}
+
+/// Whether a failure to lock the open lock file is its filesystem refusing
+/// file locks, which no wait ends: `ENOLCK` (an NFS mount without a lock
+/// daemon), locks unsupported (`EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`; on Windows
+/// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`). The lock then falls back
+/// to this process, as for a lock file that cannot be created.
+fn lock_refused(err: &io::Error) -> bool {
+	#[cfg(unix)]
+	if err.raw_os_error().is_some_and(|code| {
+		code == libc::ENOLCK
+			|| code == libc::EOPNOTSUPP
+			|| code == libc::ENOTSUP
+			|| code == libc::ENOSYS
+	}) {
+		return true;
+	}
+	#[cfg(windows)]
+	if matches!(err.raw_os_error(), Some(1 | 50)) {
+		return true;
+	}
+	err.kind() == io::ErrorKind::Unsupported
+}
+
+/// Say, once per common dir and process, that the lock of `common_dir` holds
+/// within this process only because `lock_file` cannot be created or locked
+/// (`step`).
+fn tell_fallback(common_dir: &Path, lock_file: &Path, step: &str, err: &io::Error) {
+	let mut told = TOLD_FALLBACK.lock().unwrap_or_else(PoisonError::into_inner);
+	if told.contains(common_dir) {
+		return;
+	}
+	let heard = notice(&format!(
+		"cannot {step} {} ({err}): worktree registrations of {} are locked within this process only",
+		git_spelling(lock_file).display(),
+		git_spelling(common_dir).display()
+	));
+	// Told only once someone heard it.
+	if heard {
+		told.insert(common_dir.to_path_buf());
+	}
+}
+
+/// Remove each registration of `common_dir` that a holder of the lock left
+/// half written when it died, as its intent names it, then the intents.
+/// `git worktree add` writes `locked` (`initializing`), `gitdir`, `commondir`
+/// and `HEAD`, each created empty and then filled; with the lock held, no omp
+/// step is writing one now, and every `git worktree add` of the repository
+/// dies on one. Only the registrations dead writers' intents name are read;
+/// one locked with a reason of its own stays. The intents whose registration
+/// cannot be removed stay in [`INTENT_FILE`], so that a later holder tries
+/// again (once a permission is given back, or a file let go), and are
+/// returned.
+fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
+	let intent_file = common_dir.join(INTENT_FILE);
+	let intents =
+		fs::read_to_string(&intent_file).map_or_else(|_| Vec::new(), |text| Intent::parse_all(&text));
+	let mut kept = Vec::new();
+	// A live writer no longer holds the lock: its add is over, whatever
+	// became of its intent.
+	for intent in intents.into_iter().filter(|intent| !intent.writer_alive()) {
+		// A name of more than one component names no registration
+		// (`Intent::names` compares the last one with the whole name).
+		let admin = common_dir.join("worktrees").join(&intent.name);
+		if fs::symlink_metadata(&admin).is_ok_and(|meta| meta.is_dir())
+			&& intent.names(&admin)
+			&& let Some(gap) = incomplete(&admin)
+		{
+			match fs::remove_dir_all(&admin) {
+				Ok(()) => {
+					notice(&format!(
+						"removed the incomplete worktree registration {} ({gap}), left by omp process \
+						 {} that died while it wrote it",
+						git_spelling(&admin).display(),
+						intent.pid
+					));
+				},
+				Err(err) => {
+					notice(&format!(
+						"cannot remove the incomplete worktree registration {} ({gap}): {err}; the next \
+						 start of the repository tries again",
+						git_spelling(&admin).display()
+					));
+					kept.push(intent);
+				},
+			}
+		}
+	}
+	// After the registrations: a removal cut short leaves the intents for the
+	// next holder.
+	let _ = if kept.is_empty() {
+		fs::remove_file(intent_file)
+	} else {
+		fs::write(intent_file, kept.iter().map(Intent::record).collect::<String>())
+	};
+	kept
+}
+
+/// Tell ([`tell_unclaimed`]) each half-written registration of `common_dir`
+/// that no intent names (`claimed`: the names of the dead writers' intents
+/// this holder kept), which the holder leaves alone, and add each one told to
+/// `told`. Only a holder whose notices someone hears looks, and at most once
+/// per [`UNCLAIMED_LOOK_INTERVAL`] in this process: the look reads every
+/// registration of the repository, under the lock.
+fn tell_unclaimed_registrations(common_dir: &Path, claimed: &[&str], told: &mut Vec<PathBuf>) {
+	if !HOOKS.with(|hooks| hooks.borrow().is_some()) {
+		return;
+	}
+	{
+		let mut due = UNCLAIMED_LOOK_DUE
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let now = Instant::now();
+		if due.get(common_dir).is_some_and(|at| now < *at) {
+			return;
+		}
+		due.insert(common_dir.to_path_buf(), now + UNCLAIMED_LOOK_INTERVAL);
+	}
+	let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) else {
+		return;
+	};
+	tell_unclaimed_among(entries, claimed, told, false);
+}
+
+/// Tell ([`tell_unclaimed`]) each half-written registration among `entries`
+/// (a read of `<common dir>/worktrees`) whose name `claimed` does not hold
+/// and that `told` (this holder's) does not hold yet, and add it to `told`;
+/// `again`: also one this process told another holder before.
+fn tell_unclaimed_among(
+	entries: fs::ReadDir,
+	claimed: &[&str],
+	told: &mut Vec<PathBuf>,
+	again: bool,
+) {
+	for entry in entries.filter_map(Result::ok) {
+		if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+			|| claimed.iter().any(|name| entry.file_name() == **name)
+		{
+			continue;
+		}
+		let admin = entry.path();
+		if !told.contains(&admin)
+			&& let Some(gap) = incomplete(&admin)
+			&& tell_unclaimed(&admin, &gap, again)
+		{
+			told.push(admin);
+		}
+	}
+}
+
+/// Say, once per registration and process unless `again`, that the
+/// half-written registration `admin` stays because no dead omp writer's
+/// intent names it; whether it was told now. The notice spells it as Git
+/// does (no `\\?\` on Windows).
+fn tell_unclaimed(admin: &Path, gap: &str, again: bool) -> bool {
+	let mut told = TOLD_UNCLAIMED
+		.lock()
+		.unwrap_or_else(PoisonError::into_inner);
+	if !again && told.contains(admin) {
+		return false;
+	}
+	let heard = notice(&format!(
+		"left the incomplete worktree registration {} ({gap}) alone: no intent of an omp process \
+		 that died names it, so a git command outside omp may be writing it (remove it by hand if \
+		 none is)",
+		git_spelling(admin).display()
+	));
+	if heard {
+		told.insert(admin.to_path_buf());
+	}
+	heard
+}
+
+/// An intent record ([`RegistrationGuard::intend`]).
+#[derive(Debug)]
+struct Intent {
+	name:     String,
+	pid:      u32,
+	start:    u64,
+	checkout: PathBuf,
+}
+
+/// The text of an intent record: the registration's name, the writer's pid
+/// and that pid's start time, and the checkout, one line each.
+fn intent_record(name: &str, pid: u32, start: u64, checkout: &Path) -> String {
+	format!("{name}\n{pid}\n{start}\n{}\n", checkout.display())
+}
+
+impl Intent {
+	/// The intents [`INTENT_FILE`]'s text `text` holds, one after another,
+	/// up to the first one cut short.
+	fn parse_all(text: &str) -> Vec<Self> {
+		let mut lines = text.split('\n');
+		std::iter::from_fn(|| Self::parse(&mut lines)).collect()
+	}
+
+	/// The intent the next four of `lines` hold; `None` at the end, or where
+	/// it was cut short.
+	fn parse<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Option<Self> {
+		let name = lines.next().filter(|name| !name.is_empty())?.to_owned();
+		let pid = lines.next()?.parse().ok()?;
+		let start = lines.next()?.parse().ok()?;
+		let checkout = PathBuf::from(lines.next().filter(|path| !path.is_empty())?);
+		Some(Self { name, pid, start, checkout })
+	}
+
+	/// This intent as [`INTENT_FILE`] holds it.
+	fn record(&self) -> String {
+		intent_record(&self.name, self.pid, self.start, &self.checkout)
+	}
+
+	/// Whether the process that wrote this intent still runs: its pid names
+	/// a process that started when it did.
+	fn writer_alive(&self) -> bool {
+		process_start(self.pid) == Some(self.start)
+	}
+
+	/// Whether `admin` is the registration this intent names: its name, and
+	/// a `gitdir`, when written, naming this intent's checkout.
+	fn names(&self, admin: &Path) -> bool {
+		if admin
+			.file_name()
+			.is_none_or(|name| name != self.name.as_str())
+		{
+			return false;
+		}
+		match fs::read_to_string(admin.join("gitdir")) {
+			Ok(gitdir) if !gitdir.trim().is_empty() => Path::new(gitdir.trim())
+				.parent()
+				.is_some_and(|checkout| crate::same_file(checkout, &self.checkout).unwrap_or(false)),
+			_ => true,
+		}
+	}
+}
+
+/// When the process `pid` started, in a unit of the platform's; `None` when
+/// no such process runs (a zombie has ended), or it cannot be read.
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<u64> {
+	let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+	// Fields after the command, which may hold spaces and parentheses: the
+	// state, then 18 more, then the start time in clock ticks since boot.
+	let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
+	if matches!(fields.next()?, "Z" | "X" | "x") {
+		return None;
+	}
+	fields.nth(18)?.parse().ok()
+}
+
+/// When the process `pid` started, in microseconds since the epoch.
+#[cfg(target_os = "macos")]
+fn process_start(pid: u32) -> Option<u64> {
+	/// `SZOMB` of `<sys/proc.h>`.
+	const ZOMBIE: u32 = 5;
+	let pid = libc::c_int::try_from(pid).ok()?;
+	// SAFETY: proc_bsdinfo is plain data; proc_pidinfo writes at most `size`
+	// bytes into it.
+	let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+	let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+	let got =
+		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+	if got != size || info.pbi_status == ZOMBIE {
+		return None;
+	}
+	Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// When the process `pid` was created, as a `FILETIME`.
+#[cfg(windows)]
+fn process_start(pid: u32) -> Option<u64> {
+	use windows_sys::Win32::{
+		Foundation::{CloseHandle, FILETIME},
+		System::Threading::{
+			GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+		},
+	};
+	/// `STILL_ACTIVE`: the exit code of a process that runs.
+	const STILL_ACTIVE: u32 = 259;
+	// SAFETY: the handle is checked, used for queries only, and closed.
+	unsafe {
+		let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+		if handle.is_null() {
+			return None;
+		}
+		let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+		let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+		let mut code = 0u32;
+		let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+		let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+		CloseHandle(handle);
+		(running && timed)
+			.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+	}
+}
+
+/// Elsewhere no start time is read, so no intent is written, and what a
+/// dead holder leaves half written is left alone.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+const fn process_start(_pid: u32) -> Option<u64> {
+	None
+}
+
+/// What a registration lacks (`commondir is empty`), when it is one an add
+/// was still writing; `None` when it is whole, locked by someone for a reason
+/// of their own, or cannot be read.
+fn incomplete(admin: &Path) -> Option<String> {
+	match fs::read_to_string(admin.join("locked")) {
+		Ok(reason) if !matches!(reason.trim(), "" | "initializing") => return None,
+		Err(err) if err.kind() != io::ErrorKind::NotFound => return None,
+		_ => {},
+	}
+	for name in ["gitdir", "commondir", "HEAD"] {
+		match fs::metadata(admin.join(name)) {
+			Ok(meta) if meta.len() > 0 => {},
+			Ok(_) => return Some(format!("{name} is empty")),
+			Err(err) if err.kind() == io::ErrorKind::NotFound => {
+				return Some(format!("{name} is missing"));
+			},
+			Err(_) => return None,
+		}
+	}
+	None
+}
+
+impl Drop for RegistrationGuard {
+	fn drop(&mut self) {
+		// With the lock still held: this holder's add is over, done or undone.
+		// The dead writers' intents it kept stay for the next holder.
+		if self.intended.is_some() {
+			let file = self.key.join(INTENT_FILE);
+			let _ = if self.kept.is_empty() {
+				fs::remove_file(file)
+			} else {
+				fs::write(file, self.kept.iter().map(Intent::record).collect::<String>())
+			};
+		}
+		// Unlocked before it is closed: a child forked but not yet exec'd
+		// shares the open file, and would keep the lock until it execs.
+		if let Some(file) = self.file.take() {
+			let _ = file.unlock();
+		}
+		let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+		held.remove(&self.key);
+		drop(held);
+		RELEASED.notify_all();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		process::{Command, Stdio},
+		sync::{
+			Arc,
+			atomic::{AtomicBool, AtomicUsize, Ordering},
+		},
+		thread,
+		time::{Duration, Instant},
+	};
+
+	use super::*;
+
+	/// Where the tests below tell their child process the common dir to lock.
+	const CHILD_DIR: &str = "PI_ISO_TEST_REGISTRATION_CHILD_DIR";
+
+	/// A fresh scratch dir named for `name` and this process.
+	fn scratch(name: &str) -> PathBuf {
+		let dir =
+			std::env::temp_dir().join(format!("pi-iso-registration-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	/// The notices the waits of `work` give, with its result.
+	fn noticed<R>(cancel: Arc<AtomicBool>, work: impl FnOnce() -> R) -> (R, Vec<String>) {
+		let notices = Arc::new(Mutex::new(Vec::new()));
+		let sink = Arc::clone(&notices);
+		let hooks = WaitHooks::new(
+			move || cancel.load(Ordering::SeqCst),
+			move |message| sink.lock().unwrap().push(message.to_owned()),
+		);
+		let result = with_wait_hooks(hooks, work);
+		let notices = notices.lock().unwrap().clone();
+		(result, notices)
+	}
+
+	/// A policy with short times, for the tests.
+	const fn quick(notice_after: Duration, limit: Duration) -> Policy {
+		Policy { notice_after, limit, cancellable: true }
+	}
+
+	/// Steps of one repository never overlap; another repository's step does
+	/// not wait for them.
+	#[test]
+	fn one_step_per_repository_at_a_time() {
+		let dir = scratch("steps");
+		let (a, b) = (dir.join("a"), dir.join("b"));
+		fs::create_dir_all(&a).unwrap();
+		fs::create_dir_all(&b).unwrap();
+		let inside = Arc::new(AtomicUsize::new(0));
+		let most = Arc::new(AtomicUsize::new(0));
+		let workers: Vec<_> = (0..8)
+			.map(|_| {
+				let (a, inside, most) = (a.clone(), Arc::clone(&inside), Arc::clone(&most));
+				thread::spawn(move || {
+					let _guard = lock_worktree_registrations(&a).unwrap();
+					let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+					most.fetch_max(now, Ordering::SeqCst);
+					thread::sleep(Duration::from_millis(5));
+					inside.fetch_sub(1, Ordering::SeqCst);
+				})
+			})
+			.collect();
+		let held = lock_worktree_registrations(&a).unwrap();
+		// Another repository's lock is free while `a`'s is held.
+		drop(lock_worktree_registrations(&b).unwrap());
+		drop(held);
+		for worker in workers {
+			worker.join().unwrap();
+		}
+		assert_eq!(most.load(Ordering::SeqCst), 1);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A child process of this test binary that takes the lock of `dir`
+	/// ([`take_the_lock_in_a_child`]) and holds it until `dir/release` exists.
+	fn holder_process(dir: &Path) -> std::process::Child {
+		Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"registration::tests::take_the_lock_in_a_child",
+				"--ignored",
+				"--nocapture",
+				"--test-threads=1",
+			])
+			.env(CHILD_DIR, dir)
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap()
+	}
+
+	/// Polls `ready` for up to a minute, or until `child` ends.
+	fn wait_for(child: &mut std::process::Child, ready: impl Fn() -> bool) -> bool {
+		let started = Instant::now();
+		while !ready() && started.elapsed() < Duration::from_mins(1) {
+			if child.try_wait().unwrap().is_some() {
+				return ready();
+			}
+			thread::sleep(Duration::from_millis(10));
+		}
+		ready()
+	}
+
+	/// The lock holds across processes: a child process of this test binary
+	/// gets it only after this process lets go of it.
+	#[test]
+	fn another_process_waits_for_the_lock() {
+		let dir = scratch("processes");
+		let (asked, took) = (dir.join("asked"), dir.join("took"));
+		fs::write(dir.join("release"), "").unwrap();
+		let held = lock_worktree_registrations(&dir).unwrap();
+		let mut child = holder_process(&dir);
+		wait_for(&mut child, || asked.exists());
+		// The child asks for the lock and, unless this process's lock stops
+		// it, writes `took` a moment later.
+		thread::sleep(Duration::from_millis(500));
+		let took_while_held = took.exists();
+		drop(held);
+		let output = child.wait_with_output().unwrap();
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+		assert!(stdout.contains("1 passed"), "the child ran no test: {stdout}");
+		assert!(asked.exists(), "the child never asked for the lock");
+		assert!(!took_while_held, "the child took the lock while this process held it");
+		assert!(took.exists(), "the child never took the lock");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// Run by the tests above and below in a child process: asks for the lock
+	/// of the dir it is told, says it took it, and holds it until `release`
+	/// exists there.
+	#[test]
+	#[ignore = "run by another test, in a child process"]
+	fn take_the_lock_in_a_child() {
+		let dir = std::env::var_os(CHILD_DIR).expect("run by another test");
+		let dir = Path::new(&dir);
+		fs::write(dir.join("asked"), "").unwrap();
+		let guard = lock_worktree_registrations(dir).unwrap();
+		fs::write(dir.join("took"), "").unwrap();
+		let started = Instant::now();
+		while !dir.join("release").exists() && started.elapsed() < Duration::from_mins(1) {
+			thread::sleep(Duration::from_millis(10));
+		}
+		drop(guard);
+	}
+
+	/// A wait for a lock another process holds says once, past the notice
+	/// time, which process holds it, and then gets the lock when it is let go.
+	#[test]
+	fn a_wait_says_once_which_process_holds_the_lock() {
+		let dir = scratch("notice");
+		let mut child = holder_process(&dir);
+		assert!(wait_for(&mut child, || dir.join("took").exists()), "the child never took the lock");
+		let releaser = {
+			let release = dir.join("release");
+			thread::spawn(move || {
+				thread::sleep(Duration::from_millis(1500));
+				fs::write(release, "").unwrap();
+			})
+		};
+		let policy = quick(Duration::from_millis(300), Duration::from_secs(30));
+		let (result, notices) = noticed(Arc::default(), || lock(&dir, &policy).map(drop));
+		releaser.join().unwrap();
+		assert!(child.wait().unwrap().success());
+		assert!(result.is_ok(), "{result:?}");
+		let holder = format!("held by pid {}", child.id());
+		assert_eq!(notices.len(), 1, "{notices:?}");
+		assert!(notices[0].contains(&holder), "{notices:?} does not say {holder}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A holder whose process the holder file names already leaves the file
+	/// as it is: a rewrite truncates it, and the close of a file truncated and
+	/// written again can wait for the disk ([`name_holder`]), under the lock.
+	/// A holder of another process than the file names writes its own pid.
+	#[test]
+	fn a_holder_the_holder_file_names_leaves_the_file_alone() {
+		let dir = scratch("holder-named");
+		let holder = dir.join(HOLDER_FILE);
+		let own = format!("{}\n", std::process::id());
+		// A time no write gives the file: a rewrite sets it to now.
+		let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+		let age = |path: &Path| {
+			File::options()
+				.write(true)
+				.open(path)
+				.unwrap()
+				.set_modified(long_ago)
+				.unwrap();
+		};
+		let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap() != long_ago;
+		drop(lock_worktree_registrations(&dir).unwrap());
+		let first = fs::read_to_string(&holder).unwrap();
+		age(&holder);
+		drop(lock_worktree_registrations(&dir).unwrap());
+		let again = (fs::read_to_string(&holder).unwrap(), written(&holder));
+		// Control: a file that names another process is written again.
+		fs::write(&holder, "1\n").unwrap();
+		age(&holder);
+		drop(lock_worktree_registrations(&dir).unwrap());
+		let other = (fs::read_to_string(&holder).unwrap(), written(&holder));
+		assert_eq!(
+			(first, again, other),
+			(own.clone(), (own.clone(), false), (own, true)),
+			"(first holder's file, the same process's next holder: file and rewritten, another \
+			 process's file then: file and rewritten)"
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A wait that reaches its limit gives up with an error that names itself
+	/// and the holder.
+	#[test]
+	fn a_wait_gives_up_at_its_limit_with_a_named_error() {
+		let dir = scratch("limit");
+		let held = lock_worktree_registrations(&dir).unwrap();
+		let policy = quick(Duration::from_secs(60), Duration::from_millis(300));
+		let started = Instant::now();
+		let (result, _) = noticed(Arc::default(), || lock(&dir, &policy).map(drop));
+		let took = started.elapsed();
+		drop(held);
+		let err = result.expect_err("the wait got a lock that was held");
+		let message = err.to_string();
+		assert!(message.starts_with("WorktreeRegistrationLockTimeout:"), "{message}");
+		assert!(message.contains(&format!("held by pid {}", std::process::id())), "{message}");
+		assert!(took < Duration::from_secs(10), "the wait went on for {took:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A cancel of the start reaches its wait, in this process and for a lock
+	/// another process holds; a cleanup's wait is not cancelled.
+	#[test]
+	fn a_cancel_of_the_start_ends_its_wait() {
+		let dir = scratch("cancel");
+		let mut child = holder_process(&dir);
+		assert!(wait_for(&mut child, || dir.join("took").exists()), "the child never took the lock");
+		for policy in [quick(Duration::from_secs(60), Duration::from_secs(60)), Policy {
+			cancellable: false,
+			..quick(Duration::from_secs(60), Duration::from_millis(1500))
+		}] {
+			let cancel = Arc::new(AtomicBool::new(false));
+			let canceller = {
+				let cancel = Arc::clone(&cancel);
+				thread::spawn(move || {
+					thread::sleep(Duration::from_millis(300));
+					cancel.store(true, Ordering::SeqCst);
+				})
+			};
+			let started = Instant::now();
+			let (result, _) = noticed(cancel, || lock(&dir, &policy).map(drop));
+			canceller.join().unwrap();
+			let message = result
+				.expect_err("the wait got a lock that was held")
+				.to_string();
+			let expected = if policy.cancellable {
+				"WorktreeRegistrationLockCancelled:"
+			} else {
+				"WorktreeRegistrationLockTimeout:"
+			};
+			assert!(message.starts_with(expected), "{message}");
+			assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+		}
+		fs::write(dir.join("release"), "").unwrap();
+		assert!(child.wait().unwrap().success());
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A lock file that cannot be opened for another reason than permission
+	/// is waited out, not fallen back from: a directory in its place, and, on
+	/// every OS, a common dir that is a regular file.
+	#[test]
+	fn a_lock_file_that_cannot_be_opened_is_waited_out() {
+		let dir = scratch("unopenable");
+		fs::create_dir_all(dir.join(LOCK_FILE)).unwrap();
+		let policy = quick(Duration::from_millis(100), Duration::from_millis(600));
+		let waited_out = |result: Result<(), RegistrationLockError>, notices: Vec<String>| {
+			let message = result
+				.expect_err("the lock was taken without its file")
+				.to_string();
+			assert!(message.starts_with("WorktreeRegistrationLockTimeout:"), "{message}");
+			assert!(
+				notices
+					.iter()
+					.all(|n| !n.contains("within this process only")),
+				"{notices:?}"
+			);
+		};
+		let (result, notices) = noticed(Arc::default(), || lock(&dir, &policy).map(drop));
+		// Windows reports a directory opened as a file as access denied, which
+		// is a permission error there.
+		if cfg!(windows) {
+			assert!(result.is_ok(), "{result:?}");
+		} else {
+			waited_out(result, notices);
+		}
+		let file = dir.join("a-file");
+		fs::write(&file, "not a common dir\n").unwrap();
+		let (result, notices) = noticed(Arc::default(), || lock(&file, &policy).map(drop));
+		waited_out(result, notices);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A common dir where the lock file cannot be created falls back to a
+	/// lock within this process, and says so once.
+	#[cfg(unix)]
+	#[test]
+	fn a_common_dir_without_write_permission_falls_back_and_says_so_once() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let dir = scratch("readonly");
+		fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+		if fs::write(dir.join("probe"), "").is_ok() {
+			fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+			let _ = fs::remove_dir_all(dir);
+			eprintln!("UNKNOWN: this user can write a mode-0555 dir (root), so no fall-back happens");
+			return;
+		}
+		let (result, notices) = noticed(Arc::default(), || {
+			let first = lock_worktree_registrations(&dir).map(drop);
+			let second = lock_worktree_registrations(&dir).map(drop);
+			first.and(second)
+		});
+		fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+		assert!(result.is_ok(), "{result:?}");
+		let told: Vec<_> = notices
+			.iter()
+			.filter(|n| n.contains("within this process only"))
+			.collect();
+		assert_eq!(told.len(), 1, "{notices:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A handle that another process opened sharing only reads makes a lock
+	/// wait (Windows error 32, a sharing violation), not fall back.
+	#[cfg(windows)]
+	#[test]
+	fn a_sharing_violation_waits_instead_of_falling_back() {
+		use std::os::windows::fs::OpenOptionsExt as _;
+		const FILE_SHARE_READ: u32 = 1;
+		let dir = scratch("sharing");
+		let holder = OpenOptions::new()
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.share_mode(FILE_SHARE_READ)
+			.open(dir.join(LOCK_FILE))
+			.unwrap();
+		let probe = OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(dir.join(LOCK_FILE));
+		assert_eq!(
+			probe.err().and_then(|err| err.raw_os_error()),
+			Some(32),
+			"control: no sharing violation"
+		);
+		let done = Arc::new(AtomicBool::new(false));
+		let waiter = {
+			let (dir, done) = (dir.clone(), Arc::clone(&done));
+			thread::spawn(move || {
+				let policy = quick(Duration::from_millis(100), Duration::from_secs(30));
+				let result = noticed(Arc::default(), || lock(&dir, &policy).map(drop));
+				done.store(true, Ordering::SeqCst);
+				result
+			})
+		};
+		thread::sleep(Duration::from_millis(800));
+		let done_while_open = done.load(Ordering::SeqCst);
+		drop(holder);
+		let (result, notices) = waiter.join().unwrap();
+		assert!(!done_while_open, "the lock was taken while another handle kept the file to itself");
+		assert!(result.is_ok(), "{result:?}");
+		assert!(
+			notices
+				.iter()
+				.all(|n| !n.contains("within this process only")),
+			"{notices:?}"
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// Half-written registrations as each test below leaves them in `dir`:
+	/// `name`, `locked` still `initializing`, `commondir` still empty.
+	fn half_written(dir: &Path, name: &str) -> PathBuf {
+		let admin = dir.join("worktrees").join(name);
+		fs::create_dir_all(&admin).unwrap();
+		fs::write(admin.join("locked"), "initializing\n").unwrap();
+		fs::write(admin.join("gitdir"), format!("{}\n", dir.join(name).join(".git").display()))
+			.unwrap();
+		fs::write(admin.join("HEAD"), "0123456789012345678901234567890123456789\n").unwrap();
+		fs::write(admin.join("commondir"), "").unwrap();
+		fs::create_dir_all(dir.join(name)).unwrap();
+		admin
+	}
+
+	/// The intent a writer `pid` that started at `start` left in `dir` for
+	/// the registration `name`.
+	fn intent_of(dir: &Path, name: &str, pid: u32, start: u64) {
+		let checkout = dir.join(name);
+		fs::write(dir.join(INTENT_FILE), format!("{name}\n{pid}\n{start}\n{}\n", checkout.display()))
+			.unwrap();
+	}
+
+	/// The intents [`INTENT_FILE`] of `dir` holds, in their order.
+	fn intents_in(dir: &Path) -> Vec<Intent> {
+		fs::read_to_string(dir.join(INTENT_FILE))
+			.map_or_else(|_| Vec::new(), |text| Intent::parse_all(&text))
+	}
+
+	/// How the notice that a half-written registration no intent names stays
+	/// begins for `admin`: the registration in full, under the common dir's
+	/// canonical path as Git spells it. That can differ from the temp dir's
+	/// spelling: `C:\Users\runneradmin\...` for `C:\Users\RUNNER~1\...` (and
+	/// no `\\?\`) on Windows, `/private/var/...` for `/var/...` on macOS.
+	fn unclaimed_prefix(admin: &Path) -> String {
+		format!(
+			"left the incomplete worktree registration {} (",
+			git_spelling(&fs::canonicalize(admin).unwrap()).display()
+		)
+	}
+
+	/// While it lives, the files of the registration `admin` cannot be
+	/// removed: its dir's write permission is taken away on Unix, and its
+	/// `HEAD` is held open without delete sharing on Windows.
+	struct RemovalBlocked {
+		#[cfg(unix)]
+		admin: PathBuf,
+		#[cfg(windows)]
+		_head: File,
+	}
+
+	fn block_removal(admin: &Path) -> RemovalBlocked {
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			fs::set_permissions(admin, fs::Permissions::from_mode(0o555)).unwrap();
+			RemovalBlocked { admin: admin.to_path_buf() }
+		}
+		#[cfg(windows)]
+		{
+			use std::os::windows::fs::OpenOptionsExt as _;
+			const FILE_SHARE_READ: u32 = 1;
+			let head = OpenOptions::new()
+				.read(true)
+				.share_mode(FILE_SHARE_READ)
+				.open(admin.join("HEAD"))
+				.unwrap();
+			RemovalBlocked { _head: head }
+		}
+	}
+
+	impl Drop for RemovalBlocked {
+		fn drop(&mut self) {
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::PermissionsExt as _;
+				let _ = fs::set_permissions(&self.admin, fs::Permissions::from_mode(0o755));
+			}
+		}
+	}
+
+	/// The pid and start time of a process that was killed.
+	fn killed_process() -> (u32, u64) {
+		let mut child = Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"registration::tests::read_stdin_to_its_end",
+				"--ignored",
+				"--test-threads=1",
+			])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap();
+		let pid = child.id();
+		let start = process_start(pid).expect("the start of a running child");
+		child.kill().unwrap();
+		child.wait().unwrap();
+		(pid, start)
+	}
+
+	#[test]
+	#[ignore = "run by another test, in a child process"]
+	fn read_stdin_to_its_end() {
+		let _ = io::copy(&mut io::stdin(), &mut io::sink());
+	}
+
+	/// The next holder removes the registration an omp process that was
+	/// killed left half written, as its intent names it, with a notice, and
+	/// the intent; whole ones and one locked for a reason of its own stay.
+	#[test]
+	fn a_killed_writers_half_written_registration_is_removed() {
+		let dir = scratch("killed-writer");
+		let partial = half_written(&dir, "partial");
+		let whole = dir.join("worktrees/whole");
+		fs::create_dir_all(&whole).unwrap();
+		fs::write(whole.join("gitdir"), "/somewhere/whole/.git\n").unwrap();
+		fs::write(whole.join("commondir"), "../..\n").unwrap();
+		fs::write(whole.join("HEAD"), "0123456789012345678901234567890123456789\n").unwrap();
+		let kept = dir.join("worktrees/kept");
+		fs::create_dir_all(&kept).unwrap();
+		fs::write(kept.join("locked"), "on a USB stick\n").unwrap();
+		let (pid, start) = killed_process();
+		intent_of(&dir, "partial", pid, start);
+		let (result, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(result.is_ok(), "{result:?}");
+		assert!(!partial.exists(), "the killed writer's registration stayed");
+		assert!(whole.exists() && kept.exists(), "a registration that is not a dead add's went");
+		assert!(!dir.join(INTENT_FILE).exists(), "the dead writer's intent stayed");
+		assert_eq!(notices.len(), 1, "{notices:?}");
+		assert!(notices[0].contains("removed the incomplete worktree registration"), "{notices:?}");
+		assert!(notices[0].contains("commondir is empty"), "{notices:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A half-written registration that no intent names, as a `git worktree
+	/// add` outside omp writes it, stays, told once; so does the one a live
+	/// writer's intent names.
+	#[test]
+	fn a_registration_no_dead_writers_intent_names_stays() {
+		let dir = scratch("unclaimed");
+		let outside = half_written(&dir, "outside");
+		let (first, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(first.is_ok(), "{first:?}");
+		assert!(outside.exists(), "an outside git's fresh registration went");
+		assert_eq!(notices.len(), 1, "{notices:?}");
+		assert!(notices[0].contains("left the incomplete worktree registration"), "{notices:?}");
+		let (again, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(again.is_ok() && notices.is_empty(), "{again:?} {notices:?}");
+		let live = half_written(&dir, "live");
+		intent_of(&dir, "live", std::process::id(), OWN_START.expect("this process's start"));
+		let (result, _) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(result.is_ok(), "{result:?}");
+		assert!(live.exists(), "a live writer's registration went");
+		assert!(outside.exists(), "an outside git's fresh registration went");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A burst of holders looks over the registrations of their repository
+	/// for half-written ones that no intent names once, not each holder: the
+	/// look reads every registration under the lock, which each start of the
+	/// repository waits for twice, so a look per holder adds up over a burst
+	/// of starts.
+	#[test]
+	fn a_burst_of_holders_looks_over_the_registrations_once() {
+		let dir = scratch("look-burst");
+		half_written(&dir, "first");
+		let (looked, first) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		half_written(&dir, "second");
+		let (next, second) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(looked.is_ok() && next.is_ok(), "{looked:?} {next:?}");
+		assert_eq!(first.len(), 1, "{first:?}");
+		assert!(second.is_empty(), "the next holder looked over the registrations again: {second:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// The first holder past [`UNCLAIMED_LOOK_INTERVAL`] after a look looks
+	/// again, tells what was half written since by its full name, and puts
+	/// the next look an interval away again: the holder right after it does
+	/// not look.
+	#[test]
+	fn the_first_holder_past_the_interval_looks_again() {
+		let dir = scratch("look-again");
+		let (looked, first) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let second = half_written(&dir, "second");
+		// As if the interval had passed since that look: the next look is due
+		// now.
+		UNCLAIMED_LOOK_DUE
+			.lock()
+			.unwrap()
+			.insert(fs::canonicalize(&dir).unwrap(), Instant::now());
+		let (again, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let third = half_written(&dir, "third");
+		let (next, later) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(looked.is_ok() && again.is_ok() && next.is_ok(), "{looked:?} {again:?} {next:?}");
+		assert!(first.is_empty(), "{first:?}");
+		assert_eq!(notices.len(), 1, "{notices:?}");
+		assert!(
+			notices[0].starts_with(&unclaimed_prefix(&second)),
+			"{notices:?} does not begin {:?}",
+			unclaimed_prefix(&second)
+		);
+		assert!(
+			later.is_empty(),
+			"the holder right after the look past the interval looked again ({}): {later:?}",
+			third.display()
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A dead writer's half-written registration that cannot be removed keeps
+	/// its intent, also past the intent of a holder after it, and the first
+	/// holder once it can be removed removes it. A holder that cannot remove
+	/// it says why, and does not tell it as one that no intent names.
+	#[test]
+	fn a_registration_that_cannot_be_removed_keeps_its_dead_writers_intent() {
+		let dir = scratch("removal-denied");
+		let partial = half_written(&dir, "partial");
+		let (pid, start) = killed_process();
+		intent_of(&dir, "partial", pid, start);
+		let blocked = block_removal(&partial);
+		assert!(
+			fs::remove_file(partial.join("HEAD")).is_err(),
+			"control: a file of the blocked registration could be removed"
+		);
+		let names = |intents: Vec<Intent>| {
+			intents
+				.into_iter()
+				.map(|intent| intent.name)
+				.collect::<Vec<_>>()
+		};
+		let (first, denied) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(first.is_ok(), "{first:?}");
+		assert!(partial.join("HEAD").exists(), "the blocked registration went");
+		assert_eq!(denied.len(), 1, "{denied:?}");
+		let shown = git_spelling(&fs::canonicalize(&partial).unwrap());
+		assert!(
+			denied[0].starts_with(&format!(
+				"cannot remove the incomplete worktree registration {} (",
+				shown.display()
+			)),
+			"{denied:?}"
+		);
+		let kept = intents_in(&dir);
+		assert_eq!(
+			kept
+				.iter()
+				.map(|intent| (intent.name.as_str(), intent.pid))
+				.collect::<Vec<_>>(),
+			[("partial", pid)],
+			"the dead writer's intent went with the failed removal"
+		);
+		// A holder after it records its own intent, and lets go.
+		let (held, _) = noticed(Arc::default(), || {
+			let mut guard = lock_worktree_registrations(&dir)?;
+			guard.intend("other", &dir.join("other")).unwrap();
+			Ok::<_, RegistrationLockError>(names(intents_in(&dir)))
+		});
+		assert_eq!(held.unwrap(), ["other", "partial"], "the holder's own intent did not come first");
+		assert_eq!(
+			names(intents_in(&dir)),
+			["partial"],
+			"the dead writer's intent went with a later holder's"
+		);
+		drop(blocked);
+		let (last, removed) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(last.is_ok(), "{last:?}");
+		assert!(!partial.exists(), "the registration stayed once it could be removed");
+		assert!(
+			!dir.join(INTENT_FILE).exists(),
+			"the dead writer's intent outlived its registration"
+		);
+		assert_eq!(removed.len(), 1, "{removed:?}");
+		assert!(
+			removed[0].starts_with("removed the incomplete worktree registration "),
+			"{removed:?}"
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// After a `git worktree add` under the lock failed, the holder tells at
+	/// once each half-written registration that no intent names, though the
+	/// next look is not due, and again though this process told it before:
+	/// such an add dies on one. The registration it intended is not told, nor
+	/// told twice one it told as it took the lock.
+	#[test]
+	fn a_failed_add_tells_at_once_what_no_intent_names() {
+		let dir = scratch("failed-add");
+		let (looked, first) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let outside = half_written(&dir, "outside");
+		let (guard, at_lock) = noticed(Arc::default(), || lock_worktree_registrations(&dir));
+		let mut guard = guard.unwrap();
+		guard.intend("mine", &dir.join("mine")).unwrap();
+		let mine = half_written(&dir, "mine");
+		let ((), after) = noticed(Arc::default(), || guard.tell_after_failed_add());
+		drop(guard);
+		fs::remove_dir_all(mine).unwrap();
+		let (guard, _) = noticed(Arc::default(), || lock_worktree_registrations(&dir));
+		let mut guard = guard.unwrap();
+		let ((), again) = noticed(Arc::default(), || guard.tell_after_failed_add());
+		drop(guard);
+		// A holder whose look at the lock tells `fresh` (the look is due).
+		let fresh = half_written(&dir, "fresh");
+		UNCLAIMED_LOOK_DUE
+			.lock()
+			.unwrap()
+			.insert(fs::canonicalize(&dir).unwrap(), Instant::now());
+		let (guard, looked_fresh) = noticed(Arc::default(), || lock_worktree_registrations(&dir));
+		let mut guard = guard.unwrap();
+		let ((), after_fresh) = noticed(Arc::default(), || guard.tell_after_failed_add());
+		drop(guard);
+		assert!(looked.is_ok() && first.is_empty(), "{looked:?} {first:?}");
+		assert!(at_lock.is_empty(), "control: the look at the lock was due: {at_lock:?}");
+		assert_eq!(after.len(), 1, "{after:?}");
+		assert!(after[0].starts_with(&unclaimed_prefix(&outside)), "{after:?}");
+		assert_eq!(again.len(), 1, "{again:?}");
+		assert!(again[0].starts_with(&unclaimed_prefix(&outside)), "{again:?}");
+		assert_eq!(looked_fresh.len(), 1, "{looked_fresh:?}");
+		assert!(looked_fresh[0].starts_with(&unclaimed_prefix(&fresh)), "{looked_fresh:?}");
+		assert_eq!(after_fresh.len(), 1, "{after_fresh:?}");
+		assert!(after_fresh[0].starts_with(&unclaimed_prefix(&outside)), "{after_fresh:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A dead writer's intent whose name is more than one path component
+	/// removes nothing, also a half-written registration where that name
+	/// leads: no omp writes such a name.
+	#[test]
+	fn an_intent_named_past_the_registrations_removes_nothing() {
+		let dir = scratch("intent-escape");
+		let target = dir.join("aside");
+		fs::create_dir_all(dir.join("worktrees")).unwrap();
+		fs::create_dir_all(&target).unwrap();
+		fs::write(target.join("locked"), "initializing\n").unwrap();
+		fs::write(target.join("gitdir"), "").unwrap();
+		let (pid, start) = killed_process();
+		intent_of(&dir, "../aside", pid, start);
+		let (result, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(result.is_ok(), "{result:?}");
+		assert!(target.exists(), "a dead writer's intent removed {} {notices:?}", target.display());
+		assert!(!dir.join(INTENT_FILE).exists(), "the dead writer's intent stayed");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// An intent whose pid now names another process, one that started at
+	/// another time, is a dead writer's.
+	#[test]
+	fn an_intent_whose_pid_names_another_process_is_a_dead_writers() {
+		let dir = scratch("reused-pid");
+		let partial = half_written(&dir, "partial");
+		let start = OWN_START.expect("this process's start");
+		intent_of(&dir, "partial", std::process::id(), start + 1);
+		let (result, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(result.is_ok(), "{result:?}");
+		assert!(!partial.exists(), "the registration of a writer whose pid was reused stayed");
+		assert_eq!(notices.len(), 1, "{notices:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// The intent a holder records names the registration `git worktree add`
+	/// writes, and goes when the holder lets go.
+	#[test]
+	fn an_add_intends_the_name_git_gives_its_registration() {
+		let dir = scratch("intent-name");
+		fs::create_dir_all(dir.join("worktrees/merged")).unwrap();
+		fs::create_dir_all(dir.join("worktrees/merged1")).unwrap();
+		let mut guard = lock_worktree_registrations(&dir).unwrap();
+		guard.intend_add(&dir.join("trees/merged")).unwrap();
+		let intent = intents_in(&dir).into_iter().next().expect("an intent");
+		assert_eq!((intent.name.as_str(), intent.pid), ("merged2", std::process::id()));
+		assert!(intent.writer_alive());
+		drop(guard);
+		assert!(!dir.join(INTENT_FILE).exists(), "the intent outlived its holder");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// Runs stock `git` with `args` in `dir`, without the repository-local Git
+	/// variables this test process may have, and asserts that it succeeded.
+	fn stock_git<I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr>>(dir: &Path, args: I) {
+		let mut cmd = Command::new("git");
+		cmd.current_dir(dir).args(args);
+		crate::git_process::clear_local_git_env(&mut cmd);
+		let out = cmd.output().unwrap();
+		assert!(out.status.success(), "{cmd:?}: {}", String::from_utf8_lossy(&out.stderr));
+	}
+
+	/// For a checkout whose base name Git rewrites, or keeps, the intent names
+	/// the registration stock `git worktree add` writes for it: also when that
+	/// name is taken and Git appends a number, and when the checkout is given
+	/// with a trailing separator.
+	#[test]
+	fn an_add_intends_the_name_git_gives_a_base_name_it_rewrites() {
+		let dir = scratch("intent-rewrite");
+		let repo = dir.join("repo");
+		fs::create_dir_all(&repo).unwrap();
+		stock_git(&repo, ["init", "-q"]);
+		stock_git(&repo, [
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"init",
+		]);
+		let common = repo.join(".git");
+		let registrations = || -> HashSet<String> {
+			fs::read_dir(common.join("worktrees")).map_or_else(
+				|_| HashSet::new(),
+				|entries| {
+					entries
+						.filter_map(Result::ok)
+						.map(|entry| entry.file_name().to_string_lossy().into_owned())
+						.collect()
+				},
+			)
+		};
+		let check = |checkout: &Path| {
+			fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+			let before = registrations();
+			let mut guard = lock_worktree_registrations(&common).unwrap();
+			guard.intend_add(checkout).unwrap();
+			let intended = intents_in(&guard.key)
+				.into_iter()
+				.next()
+				.map(|intent| intent.name);
+			drop(guard);
+			let add = ["worktree", "add", "--detach", "--no-checkout"];
+			stock_git(
+				&repo,
+				add.iter()
+					.map(std::ffi::OsStr::new)
+					.chain([checkout.as_os_str(), std::ffi::OsStr::new("HEAD")]),
+			);
+			let made: Vec<String> = registrations().difference(&before).cloned().collect();
+			assert_eq!(made.len(), 1, "checkout {checkout:?}: {made:?}");
+			assert_eq!(intended.as_deref(), Some(made[0].as_str()), "checkout {checkout:?}");
+		};
+		let mut bases =
+			vec!["m", "two words", "a~b^c[d", "x..y", "at@{now}", ".dot", "end.lock.lock", "ünï"];
+		// Names Windows does not allow in a path.
+		#[cfg(unix)]
+		bases.extend(["tab\there", "colon:q?", "star*", "back\\slash", "trail.", "del\u{7f}"]);
+		// Each name twice: the second add finds the first one's name taken.
+		for (i, base) in bases.iter().chain(&bases).enumerate() {
+			check(&dir.join(format!("trees{i}")).join(base));
+		}
+		let mut slash = dir.join("trees-slash").join("slash end").into_os_string();
+		slash.push(std::path::MAIN_SEPARATOR_STR);
+		check(Path::new(&slash));
+		let _ = fs::remove_dir_all(dir);
+	}
+}

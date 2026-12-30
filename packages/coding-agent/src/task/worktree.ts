@@ -10,7 +10,14 @@ import { formatBytes, getWorktreeDir, isEnoent, logger, Snowflake } from "@oh-my
 import type { SettingValueOf } from "../config/registry";
 
 import { withRepoLock } from "../utils/repo-lock";
-import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
+import {
+	holdIsolationSlot,
+	needsNativeTeardown,
+	refuseLiveSlotHolder,
+	releaseIsolationSlotHold,
+	writeIsolationOwner,
+	writeRetainedBackend,
+} from "./isolation-ownership";
 import { mapWithConcurrencyLimit } from "./parallel";
 import type { cfgIsolationBackend } from "./settings";
 
@@ -617,7 +624,12 @@ export function taskIsolationBaseDir(repoRoot: string, id: string): string {
  * or one under the root `.git` that detach removes. Materialize missing trees
  * from parents down, then detach admin state from leaves up.
  */
-async function detachSubmodules(sourceRoot: string, isolationRoot: string): Promise<void> {
+async function detachSubmodules(
+	sourceRoot: string,
+	isolationRoot: string,
+	signal: AbortSignal | undefined,
+	onNotice: RegistrationNotice,
+): Promise<void> {
 	const paths = await vcs.requireGit(sourceRoot).submodulePaths();
 	const initialized: Array<{ sourceDir: string; isolatedDir: string; isFile: boolean }> = [];
 	for (const relativePath of paths) {
@@ -646,14 +658,25 @@ async function detachSubmodules(sourceRoot: string, isolationRoot: string): Prom
 		// A relative pointer into the copied root `.git/modules` becomes
 		// dangling after root detach; read from the source until detached.
 		await fs.writeFile(path.join(isolatedDir, ".git"), `gitdir: ${info.gitDir}\n`);
-		await vcs.detachGitDir(isolatedDir, info.commonDir);
+		await vcs.detachGitDir(isolatedDir, info.commonDir, signal, onNotice);
 	}
 }
 
+/** Hears what a wait for a repository's worktree registration lock says (natives `isoStart`, `detachGitDir`). */
+type RegistrationNotice = (error: Error | null, notice: string) => void;
+
+/**
+ * Materialise the isolated checkout of agent `id` for the repository at `baseCwd`. An abort of `signal` ends a
+ * wait for the source repository's worktree registration lock; what such a wait says (which process holds the
+ * lock, a lock that holds within this process only, a dead holder's registration removed) goes to the log. A
+ * start that fails, or is aborted, after its backend began is stopped before its dir goes, so it leaves no
+ * registration in the source repository and no mount behind.
+ */
 export async function ensureIsolation(
 	baseCwd: string,
 	id: string,
 	preferred?: IsoBackendKind,
+	signal?: AbortSignal,
 ): Promise<IsolationHandle> {
 	const repoRoot = await getRepoRoot(baseCwd);
 	const sourceCommonDir = vcs.requireGit(repoRoot).info().commonDir;
@@ -662,6 +685,12 @@ export async function ensureIsolation(
 	const resolution = await natives.isoResolve(preferred ?? null);
 	const candidates = resolution.candidates.length > 0 ? resolution.candidates : [resolution.kind];
 	let fallbackReason = resolution.reason ?? null;
+	const onNotice: RegistrationNotice = (_error, notice) => {
+		logger.warn("isolation: worktree registration lock", { id, repoRoot, notice });
+	};
+
+	// A slot another run still works in holds that run's mount and its files; this run takes none of it.
+	await refuseLiveSlotHolder(baseDir);
 
 	for (const candidate of candidates) {
 		await fs.rm(baseDir, { recursive: true, force: true });
@@ -673,7 +702,7 @@ export async function ensureIsolation(
 		await fs.mkdir(baseDir, { recursive: true });
 		await writeIsolationOwner(baseDir, id);
 		try {
-			await natives.isoStart(candidate, repoRoot, mergedDir);
+			await natives.isoStart(candidate, repoRoot, mergedDir, signal, onNotice);
 			// Sever the isolation's git metadata from the source checkout. Copy
 			// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
 			// pointer file (or the rcopy `git worktree add` registration) leaves
@@ -681,8 +710,10 @@ export async function ensureIsolation(
 			// task's git operations would mutate the parent checkout and stack
 			// parallel task branches. Detaching gives each isolation a private,
 			// frozen repo that still borrows the source object DB via alternates.
-			await detachSubmodules(repoRoot, mergedDir);
-			await vcs.detachGitDir(mergedDir, sourceCommonDir);
+			await detachSubmodules(repoRoot, mergedDir, signal, onNotice);
+			await vcs.detachGitDir(mergedDir, sourceCommonDir, signal, onNotice);
+			// The slot is this run's while its workspace stands: a sibling session with this id is refused it.
+			holdIsolationSlot(baseDir, id);
 			return {
 				mergedDir,
 				backend: candidate,
@@ -690,9 +721,27 @@ export async function ensureIsolation(
 				fallbackReason,
 			};
 		} catch (err) {
-			await fs.rm(baseDir, { recursive: true, force: true });
 			const message = errorMessage(err);
-			if (!natives.isoIsUnavailableError(message)) {
+			const unavailable = natives.isoIsUnavailableError(message);
+			// The backend may have made something before it failed, or before the
+			// detach did: rcopy's registration in the source repository, a mount.
+			// Its stop removes that. A mount it cannot unmount keeps the dir, for
+			// `omp worktree clear`; a backend that is unavailable mounted nothing.
+			try {
+				await natives.isoStop(candidate, mergedDir);
+			} catch (stopErr) {
+				logger.warn("isolation backend stop failed after a failed start", {
+					backend: candidate,
+					mergedDir,
+					error: errorMessage(stopErr),
+				});
+				if (!unavailable && needsNativeTeardown(candidate)) {
+					await writeRetainedBackend(baseDir, candidate);
+					throw err;
+				}
+			}
+			await fs.rm(baseDir, { recursive: true, force: true });
+			if (!unavailable) {
 				throw err;
 			}
 			fallbackReason ??= message;
@@ -710,28 +759,33 @@ export async function ensureIsolation(
 export async function cleanupIsolation(handle: IsolationHandle): Promise<void> {
 	const baseDir = path.dirname(handle.mergedDir);
 	try {
-		await natives.isoStop(handle.backend, handle.mergedDir);
-	} catch (err) {
-		const retain = needsNativeTeardown(handle.backend);
-		logger.warn("isolation backend stop failed during cleanup", {
-			backend: handle.backend,
-			mergedDir: handle.mergedDir,
-			error: err instanceof Error ? err.message : String(err),
-			retained: retain,
-		});
-		if (retain) {
-			try {
-				await writeRetainedBackend(baseDir, handle.backend);
-			} catch (writeErr) {
-				logger.warn("retained-backend record write failed; unmount the workspace manually", {
-					mergedDir: handle.mergedDir,
-					error: writeErr instanceof Error ? writeErr.message : String(writeErr),
-				});
+		try {
+			await natives.isoStop(handle.backend, handle.mergedDir);
+		} catch (err) {
+			const retain = needsNativeTeardown(handle.backend);
+			logger.warn("isolation backend stop failed during cleanup", {
+				backend: handle.backend,
+				mergedDir: handle.mergedDir,
+				error: err instanceof Error ? err.message : String(err),
+				retained: retain,
+			});
+			if (retain) {
+				try {
+					await writeRetainedBackend(baseDir, handle.backend);
+				} catch (writeErr) {
+					logger.warn("retained-backend record write failed; unmount the workspace manually", {
+						mergedDir: handle.mergedDir,
+						error: writeErr instanceof Error ? writeErr.message : String(writeErr),
+					});
+				}
+				return;
 			}
-			return;
 		}
+		await fs.rm(baseDir, { recursive: true, force: true });
+	} finally {
+		// This run is done with the slot, whether its workspace went or stays for `omp worktree clear`.
+		releaseIsolationSlotHold(baseDir);
 	}
-	await fs.rm(baseDir, { recursive: true, force: true });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

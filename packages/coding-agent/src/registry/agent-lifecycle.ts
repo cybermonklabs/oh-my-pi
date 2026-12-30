@@ -344,6 +344,14 @@ export interface AdoptOptions {
 	 * the lifecycle stops holding the worker for the hook's reply.
 	 */
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
+	/**
+	 * Lets go of what only a live agent needs, each time the agent parks: the text its job widget read
+	 * while it ran, which the parent would otherwise hold for as long as the parked agent stays adopted.
+	 * Runs once the ref is `parked` and its session is detached, before the session is disposed, so a reader
+	 * of the agent's live state is never served from what the hook dropped; it must not throw and must not
+	 * block. A revived agent starts without what the hook dropped.
+	 */
+	onPark?: () => void;
 }
 
 interface AdoptedAgent {
@@ -359,6 +367,7 @@ interface AdoptedAgent {
 	/** A plain-data reviver's {@link AgentReviveState.dropped}, until it is called with {@link reviveState}. */
 	reviveDropped?: (state: unknown) => void;
 	onRelease?: AdoptOptions["onRelease"];
+	onPark?: AdoptOptions["onPark"];
 	timer?: NodeJS.Timeout;
 }
 
@@ -383,6 +392,11 @@ function heldReviveState(revive: AdoptedReviver): unknown {
 /** Whether `adopted` holds `reviver` with the revive state `state`. */
 function holdsReviver(adopted: AdoptedAgent, reviver: HeldReviver, state: unknown): boolean {
 	return adopted.reviver === reviver && adopted.reviveState === state;
+}
+
+/** Whether `ref` has reached the state a park leaves it in: no live session, and no longer running or idle. */
+function isParkedAndDetached(ref: AgentRef): boolean {
+	return ref.session === null && ref.status !== "running" && ref.status !== "idle";
 }
 
 /** Call a plain-data reviver's {@link AgentReviveState.dropped} hook with its state. */
@@ -567,6 +581,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#revivals.clear();
 		this.#reopens.clear();
 		this.#parks.clear();
+		this.#parkHooksAwaitingDetach.clear();
 		this.#persistedReviverFactory = undefined;
 		this.#sessionReviverFactories.clear();
 	}
@@ -580,6 +595,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * here, detached, until its thread has stopped ({@link parkUntil}).
 	 */
 	readonly #parks = new Map<string, ParkInFlight>();
+	/**
+	 * Parks begun by {@link parkUntil} whose caller had not detached the session yet, each bound to the ref it
+	 * was begun for: their park hooks wait for that detach (see {@link AdoptOptions.onPark}).
+	 */
+	readonly #parkHooksAwaitingDetach = new Map<string, AgentRef>();
 	/** In-flight revives, bound to the parked ref that initiated them, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #revivals = new Map<string, RevivingAgent>();
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
@@ -687,6 +707,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			reviveState: revive === undefined ? undefined : heldReviveState(revive),
 			reviveDropped: revive === undefined || typeof revive === "function" ? undefined : revive.dropped,
 			onRelease: opts.onRelease,
+			onPark: opts.onPark,
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
@@ -992,6 +1013,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				park.detached = true;
 				this.#registry.detachSession(id, ref);
 				this.#registry.setStatus(id, "parked", ref);
+				this.#firePark(id);
 
 				// The run's final spend, as the dispose hands it off once the run drained (never on a drain deadline). A
 				// session bridged from another thread carries it back in its dispose's reply.
@@ -1048,9 +1070,47 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			detached: true,
 		};
 		this.#parks.set(id, park);
+		// The caller detaches the session and marks the ref parked right after this call, so the agent is still
+		// live as this returns: a hook fired here would drop what a live agent needs while a reader can still
+		// reach it through the ref. It fires at the detach instead, and at the latest when the thread holding
+		// the agent has ended, so a caller that never detaches still releases.
+		if (isParkedAndDetached(ref)) this.#firePark(id);
+		else {
+			this.#parkHooksAwaitingDetach.set(id, ref);
+			void park.promise.then(() => this.#fireParkAfterDetach(id, ref));
+		}
 		void park.promise.then(() => {
 			if (this.#parks.get(id) === park) this.#parks.delete(id);
 		});
+	}
+
+	/** Fires the park hook of a {@link parkUntil} park, once, when its ref is parked and detached. */
+	#fireParkAfterDetach(id: string, ref: AgentRef): void {
+		if (this.#parkHooksAwaitingDetach.get(id) !== ref) return;
+		this.#parkHooksAwaitingDetach.delete(id);
+		this.#firePark(id);
+	}
+
+	/**
+	 * Tell the adoption of `id` that its agent no longer runs, so it can let go of what only a live agent
+	 * needs (see {@link AdoptOptions.onPark}). A hook that throws is logged and parking goes on: the park
+	 * is already committed when this runs.
+	 */
+	#firePark(id: string): void {
+		const onPark = this.#adopted.get(id)?.onPark;
+		if (!onPark) return;
+		const failed = (error: unknown): void => {
+			logger.warn("AgentLifecycleManager: a park hook failed", { id, error: String(error) });
+		};
+		try {
+			// The adopter may be a session on another thread, whose hook is a function of that thread reached
+			// over the RPC link: once the thread's link has closed — which is why the agent is parking — the
+			// call gives a rejected promise instead of throwing. The park waits for no hook, so the rejection
+			// is read here, under the agent it belongs to, rather than reaching the process unhandled.
+			void Promise.resolve(onPark() as unknown).catch(failed);
+		} catch (error) {
+			failed(error);
+		}
 	}
 
 	/**
@@ -1308,6 +1368,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				reviver: reviveWithClosure,
 				reviveState: coldReviver,
 				onRelease: prior?.onRelease,
+				onPark: prior?.onPark,
 			};
 		}
 		// Also checked before a cold adoption: a kill that completed while the factory awaited left the ref
@@ -1480,6 +1541,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		await this.#releaseAll([...new Set([...this.#adopted.keys(), ...this.#parks.keys()])], options, true);
 		this.#revivals.clear();
 		this.#parks.clear();
+		this.#parkHooksAwaitingDetach.clear();
 		this.#persistedReviverFactory = undefined;
 		this.#sessionReviverFactories.clear();
 		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
@@ -1625,6 +1687,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
+		// A park begun for a dying thread fires its hook as the caller detaches the ref and parks it.
+		if (this.#parkHooksAwaitingDetach.get(event.ref.id) === event.ref && isParkedAndDetached(event.ref)) {
+			this.#fireParkAfterDetach(event.ref.id, event.ref);
+		}
 		const adopted = this.#adopted.get(event.ref.id);
 		if (!adopted || adopted.ref !== event.ref) return;
 		if (event.type === "removed") {

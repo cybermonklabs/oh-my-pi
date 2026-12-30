@@ -177,9 +177,24 @@ async fn git_run_allow_exit1(cwd: &Path, args: &[&str]) -> IsoResult<Vec<u8>> {
 	Err(git_failure(args, &output))
 }
 
+/// Run `git` on the checkout `cwd`, named explicitly (`--git-dir`,
+/// `--work-tree`) and without this process's repository-local Git variables
+/// (`crate::git_process`), so neither can point it at another repository.
 async fn git_spawn(cwd: &Path, args: &[&str]) -> IsoResult<std::process::Output> {
+	let repo = crate::git_process::git_spelling(cwd);
+	let mut git_dir = std::ffi::OsString::from("--git-dir=");
+	git_dir.push(repo.join(".git"));
+	let mut work_tree = std::ffi::OsString::from("--work-tree=");
+	work_tree.push(&repo);
 	let mut cmd = Command::new("git");
-	cmd.arg("-C").arg(cwd).args(args);
+	for name in crate::git_process::LOCAL_GIT_ENV {
+		cmd.env_remove(name);
+	}
+	cmd.arg("-C")
+		.arg(cwd)
+		.arg(git_dir)
+		.arg(work_tree)
+		.args(args);
 	cmd.stdin(std::process::Stdio::null());
 	cmd.output().await.map_err(|err| {
 		if err.kind() == std::io::ErrorKind::NotFound {
@@ -255,9 +270,7 @@ fn parse_git_diff(blob: &[u8]) -> Vec<FileChange> {
 async fn walk_diff(lower: &Path, merged: &Path) -> IsoResult<Diff> {
 	let lower = lower.to_path_buf();
 	let merged = merged.to_path_buf();
-	tokio::task::spawn_blocking(move || walk_diff_blocking(&lower, &merged))
-		.await
-		.map_err(|err| IsoError::other(format!("walk_diff join: {err}")))?
+	crate::pool::run(move || walk_diff_blocking(&lower, &merged)).await?
 }
 
 fn walk_diff_blocking(lower: &Path, merged: &Path) -> IsoResult<Diff> {
