@@ -91,6 +91,7 @@ export type CollabFrame =
 	 * guest can finalize the replica session.
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
+	/** Live entry frames also carry custom entry_patch records; snapshots already hold their fields. */
 	| { t: "entry"; entry: SessionEntry }
 	| { t: "event"; event: AgentSessionEvent }
 	| { t: "state"; state: CollabSessionState }
@@ -108,6 +109,12 @@ export type CollabFrame =
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
+
+/**
+ * Max bytes served per fetch-transcript reply (a guest re-requests from `newSize`). A session line this long
+ * or longer cannot be fetched whole, so the session manager rewrites the file rather than patch such a line.
+ */
+export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Pre-serialized frames: the host bounds replicated payloads by serializing

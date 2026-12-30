@@ -2633,7 +2633,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
 		this.#probeProgramStatus();
 		initProgramResume({
-			sessionFile: () => (this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined),
+			// Resume reports are written synchronously, so they read the store's loaded view, not a store read.
+			sessionFile: () => {
+				const view = this.sessionManager.persistenceView();
+				return view === "confirmed" || view === "pending" ? this.sessionManager.getSessionFile() : undefined;
+			},
 			cwd: () => this.sessionManager.getCwd(),
 		});
 		setTerminalSessionSource({
@@ -6901,7 +6905,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			process.stderr.write(`${chalk.yellow(message)}\n`);
 		}
 
-		const sessionId = this.#resumableSessionId();
+		let sessionId: string | undefined;
+		try {
+			sessionId = await this.#resumableSessionId();
+		} catch (err) {
+			process.stderr.write(`\n${chalk.red(`Could not read the session from its store: ${errorMessage(err)}`)}\n`);
+		}
 		if (sessionId) {
 			// Command on its own line so triple-click selects just the command (#11001).
 			process.stderr.write(`\n${chalk.dim("Resume this session with")}\n${chalk.dim(resumeCommand(sessionId))}\n`);
@@ -6980,7 +6989,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 
-		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = (await this.sessionManager.isSessionOnDisk()) ? this.sessionManager.getSessionFile() : undefined;
+		} catch (error) {
+			this.#handleTeardownError("restart", error);
+			return;
+		}
 		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
@@ -7026,10 +7041,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Session id only when its file was written (persistence is lazy; `--resume` needs the file, #8860). */
-	#resumableSessionId(): string | undefined {
+	async #resumableSessionId(): Promise<string | undefined> {
 		const sessionId = this.sessionManager.getSessionId();
 		const sessionFile = this.sessionManager.getSessionFile();
-		return sessionId && sessionFile && this.sessionManager.isSessionOnDisk() ? sessionId : undefined;
+		return sessionId && sessionFile && (await this.sessionManager.isSessionOnDisk()) ? sessionId : undefined;
 	}
 
 	/** Claim the one-shot `shutdown()`/`restart()` close before any await. */

@@ -89,6 +89,8 @@ export interface ArtifactManagerApi {
  * subagent tree shares one id space and one root.
  */
 export class ArtifactManager implements ArtifactManagerApi {
+	/** The {@link save} calls still running, which {@link settled} waits for. */
+	readonly #saving = new Set<Promise<string>>();
 	#nextId = 0;
 	readonly projectMoveWriter = new ProjectMoveWriter();
 	#dir: string;
@@ -170,10 +172,27 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	/** Save content as a new spill and return its id. */
 	async save(content: string): Promise<string> {
+		const saving = this.#save(content);
+		this.#saving.add(saving);
+		try {
+			return await saving;
+		} finally {
+			this.#saving.delete(saving);
+		}
+	}
+
+	async #save(content: string): Promise<string> {
 		using _writer = this.projectMoveWriter.enter();
 		const { id, path } = await this.allocatePath();
 		await writeArtifact(path, content);
 		return id;
+	}
+
+	/**
+	 * Settles once every {@link save} running now has settled, written or failed; never rejects.
+	 */
+	async settled(): Promise<void> {
+		await Promise.allSettled(this.#saving);
 	}
 
 	async exists(id: string): Promise<boolean> {

@@ -16253,6 +16253,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await copySessionArtifacts(
 				forkResult.oldSessionFile,
 				forkResult.newSessionFile,
+				this.sessionManager.getStorage(),
 				await this.#bash.settledOpenSpills(),
 			);
 			resumeSpillClaims();

@@ -2483,3 +2483,11 @@ export interface AnthropicFallbackCreditHandle {
 	/** How many of other models' reasoning blocks the refused request replayed as text. */
 	demotedReasoningBlocks?: number;
 }
+
+/**
+ * Recognize unchecked image blocks, including persisted blob references.
+ * This checks only the discriminant and string data, not an embedded image's MIME type or bytes.
+ */
+export function isImageBlock(value: unknown): value is { type: "image"; data: string } {
+	return typeof value === "object" && value !== null && "type" in value && value.type === "image" && "data" in value && typeof value.data === "string";
+}

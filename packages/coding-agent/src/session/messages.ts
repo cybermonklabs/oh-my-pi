@@ -1772,3 +1772,12 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	});
 	return out;
 }
+
+/** Custom message type of the hidden notice naming the model that now serves the session (`retry.fallbackNotice`). */
+export const MODEL_FALLBACK_NOTICE_TYPE = "model-fallback-notice";
+
+/** Drops the memoized conversions of `message`: they would keep the bodies a cold entry moved out of memory. */
+export function forgetConvertMemo(message: object): void {
+	convertCache.delete(message as AgentMessage);
+	steeringWrapperCache.delete(message as AgentMessage);
+}

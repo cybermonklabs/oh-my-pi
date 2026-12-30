@@ -1590,7 +1590,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 

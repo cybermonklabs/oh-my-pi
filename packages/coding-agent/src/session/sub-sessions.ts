@@ -14,7 +14,7 @@ import { getAgentTombstonePath } from "../registry/agent-tombstone";
 import { CHANGE_JOURNAL_FILE } from "./artifacts-dir-entries";
 import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./session-entries";
 import { loadSessionFile, parseSessionContent, type SessionLoadResult } from "./session-loader";
-import { customSessionStorage, directChildKeyName, type SessionStorage } from "./session-storage";
+import { childKeyName, customSessionStorage, type SessionStorage } from "./session-storage";
 
 const utf8Decoder = new TextDecoder();
 
@@ -161,7 +161,7 @@ function listStoredSubSessions(
 ): void {
 	const resolvedDir = path.resolve(dir);
 	for (const file of storage.listFilesSync(dir, "*.jsonl").sort()) {
-		const name = directChildKeyName(resolvedDir, file);
+		const name = childKeyName(resolvedDir, file, 1);
 		if (!name || !isSubSessionTranscriptName(name, scope)) continue;
 		const agentId = name.slice(0, -6);
 		const key = parentKey ? `${parentKey}/${agentId}` : agentId;

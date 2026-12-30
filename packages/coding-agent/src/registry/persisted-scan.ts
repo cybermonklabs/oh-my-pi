@@ -11,7 +11,7 @@ import { sessionIdFromContent } from "../session/session-header-id";
 import { loadEntriesFromFile, readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	customSessionStorage,
-	directChildKeyName,
+	childKeyName,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
@@ -782,7 +782,7 @@ async function registerPersistedSubagentsFromDir(
 		}
 		if (!shouldContinue()) return;
 		const name =
-			typeof entry === "string" ? directChildKeyName(resolvedDir, entry) : entry.isFile() ? entry.name : undefined;
+			typeof entry === "string" ? childKeyName(resolvedDir, entry, 1) : entry.isFile() ? entry.name : undefined;
 		if (!name || !isSubSessionTranscriptName(name, { includeAdvisors: true })) continue;
 		const sessionFile = typeof entry === "string" ? entry : path.join(dir, name);
 		// The advisor transcript is observability-only: register it as a non-peer

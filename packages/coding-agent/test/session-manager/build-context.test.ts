@@ -556,6 +556,23 @@ describe("buildSessionContext", () => {
 			compaction("5", "4", "Compacted", "3"),
 		];
 
+		it("shows turns appended during native compaction after an empty-tail snapshot", () => {
+			const transcript = collapsed([
+				msg("1", null, "user", "summarized question"),
+				msg("2", "1", "assistant", "summarized response"),
+				msg("3", "2", "user", "question during compaction"),
+				msg("4", "3", "assistant", "response during compaction"),
+				{ ...nativeCompaction("5", "4", "Snapshot summary", ""), providerReplayThroughEntryId: "2" },
+				msg("6", "5", "user", "after compact"),
+			]);
+			expect(texts(transcript)).toEqual([
+				"question during compaction",
+				"response during compaction",
+				"summary:Snapshot summary",
+				"after compact",
+			]);
+		});
+
 		it("marks the first post-compaction assistant, not the kept one, as cache miss", () => {
 			const transcript = collapsed([
 				...history,

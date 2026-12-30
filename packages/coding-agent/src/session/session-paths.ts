@@ -17,7 +17,12 @@ import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
-import type { SessionStorage } from "./session-storage";
+import {
+	childDirNames,
+	defaultSessionStorage,
+	isSessionStoreWriteRefusal,
+	type SessionStorage,
+} from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
 const migratingSessionRoots = new Map<string, Promise<void>>();
@@ -277,11 +282,11 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	return legacy;
 }
 
-/** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
+/** Session buckets for both backends; known candidates are matched without reading the storage. */
 export async function worktreeSessionDirs(
 	cwd: string,
 	sessionDir: string,
-	options: { settings?: Settings; stranded?: boolean } = {},
+	options: { settings?: Settings; stranded?: boolean; storage?: SessionStorage; candidates?: readonly string[] } = {},
 ): Promise<string[]> {
 	const sessionsRoot = resolveManagedSessionRoot(sessionDir, cwd);
 	if (!sessionsRoot) return [];
@@ -289,7 +294,10 @@ export async function worktreeSessionDirs(
 		const family = await worktreeFamily(cwd, options.settings);
 		if (!family) return [];
 		const { primary, prefix, locations } = family;
-		const dirs = new Set(managedWorktreeSessionDirs(primary, prefix, sessionsRoot));
+		const storage = options.storage ?? defaultSessionStorage();
+		const dirs = new Set(
+			await managedWorktreeSessionDirs(primary, prefix, sessionsRoot, storage, options.candidates),
+		);
 		for (const location of locations) {
 			const dir = sessionDirForCwd(path.resolve(location.root, prefix), sessionsRoot);
 			if (options.stranded && location.offline) dirs.delete(dir);
@@ -311,9 +319,17 @@ const WORKTREE_NAME_PROBE = "{worktree}";
  * the repository at `primaryRoot`, matched by directory name. Those worktrees
  * live at `<worktree base>/<slug>-<hashPath(primaryRoot)>[-<n>]` (see
  * `createSessionWorktree` and `resolveAvailableWorktreePath`), so the match
- * needs no git metadata and survives the worktree's removal.
+ * needs no git metadata and survives the worktree's removal. The bucket names
+ * come from `storage`: a key-indexed one (`session.storage: sql`) keeps a
+ * bucket as a key prefix with no directory on disk.
  */
-function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, sessionsRoot: string): string[] {
+async function managedWorktreeSessionDirs(
+	primaryRoot: string,
+	prefix: string,
+	sessionsRoot: string,
+	storage: SessionStorage,
+	candidates?: readonly string[],
+): Promise<string[]> {
 	// Encode against the canonical base: a live worktree's directory was named
 	// from its realpath, and the probe path does not exist to be resolved.
 	const probe = path.join(resolveEquivalentPath(getWorktreesDir()), WORKTREE_NAME_PROBE, prefix);
@@ -324,10 +340,23 @@ function managedWorktreeSessionDirs(primaryRoot: string, prefix: string, session
 	const hashes = new Set([hashPath(primaryRoot), hashPath(resolveEquivalentPath(primaryRoot))]);
 	const name = new RegExp(`^[\\w.-]+-(?:${[...hashes].join("|")})(?:-\\d+)?$`);
 	let entries: string[];
-	try {
-		entries = fs.readdirSync(sessionsRoot);
-	} catch {
-		return [];
+	if (candidates) {
+		entries = candidates.filter(dir => path.dirname(dir) === sessionsRoot).map(dir => path.basename(dir));
+	} else {
+		const root = path.resolve(sessionsRoot);
+		const prefixes = [...new Set([path.join(sessionsRoot, head), path.join(root, head)])];
+		await storage.refresh?.({ prefixes });
+		try {
+			if (storage.listUnderSync) {
+				const files: string[] = [];
+				for (const prefix of prefixes) files.push(...storage.listUnderSync(prefix, "*"));
+				entries = childDirNames(root, files);
+			} else {
+				entries = storage.listDirsSync(sessionsRoot);
+			}
+		} catch {
+			return [];
+		}
 	}
 	const dirs: string[] = [];
 	for (const entry of entries) {
@@ -396,7 +425,14 @@ function* prepareProjectSessionDir(
 	if (requestedRoot !== sessionsRoot && path.resolve(requestedRoot) === sessionsRoot) {
 		sessionDir = path.join(requestedRoot, encodedDirName);
 	}
-	storage.ensureDirSync(sessionDir);
+	try {
+		storage.ensureDirSync(sessionDir);
+	} catch (error) {
+		// A store that refuses the directory refuses the session's writes too;
+		// the first one makes it, and its refusal is reported and retried as any
+		// refused write is. Any other error stops the caller, as before.
+		if (!isSessionStoreWriteRefusal(error)) throw error;
+	}
 	return sessionDir;
 }
 
@@ -627,6 +663,26 @@ export function writeTerminalBreadcrumb(
 	}
 }
 
+/**
+ * Clear `fresh` only if this terminal still records the exact cwd and session
+ * file. A delayed sealed or held publication must not replace a later session's
+ * pointer or recreate a missing/unreadable breadcrumb. The synchronous check
+ * and write prevent in-process interleaving, not cross-process filesystem races.
+ */
+export function materializeTerminalBreadcrumb(cwd: string, sessionFile: string, scope?: CustomSessionFileScope): void {
+	const terminalId = getTerminalId();
+	if (!terminalId) return;
+
+	try {
+		const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
+		const current = parseTerminalBreadcrumb(fs.readFileSync(breadcrumbFile, "utf8"));
+		if (!current?.fresh || current.cwd !== cwd || current.sessionFile !== sessionFile) return;
+		writeTerminalBreadcrumb(cwd, sessionFile, false, scope);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Terminal breadcrumb materialization failed", { err });
+	}
+}
+
 export interface TerminalBreadcrumb {
 	cwd: string;
 	sessionFile: string;
@@ -659,8 +715,10 @@ export async function readTerminalBreadcrumbEntry(): Promise<TerminalBreadcrumb 
 		if (!parsed) return null;
 		const { cwd: breadcrumbCwd, sessionFile, fresh, cwdIdentity } = parsed;
 
-		const stat = fs.statSync(sessionFile, { throwIfNoEntry: false });
-		const exists = stat?.isFile() === true;
+		// Through the configured storage: under `session.storage: sql` the
+		// target is a row, and a filesystem check would drop every breadcrumb.
+		// Asynchronously: a key-indexed store reads the row by its key when it has not loaded it.
+		const exists = await defaultSessionStorage().exists(sessionFile);
 		// A materialized target resumes normally; a missing target is honored only
 		// for a never-written lazy fresh-session boundary.
 		if (exists || fresh) return { cwd: breadcrumbCwd, sessionFile, exists, fresh, cwdIdentity };

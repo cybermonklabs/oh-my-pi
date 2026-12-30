@@ -8,11 +8,11 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
-export { BLOB_HASH_RE, isBlobRef };
+export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
 
 /**
  * A reused blob older than this gets its mtime refreshed (metadata only, never
@@ -58,6 +58,36 @@ export interface BlobPutResult {
 	get ref(): string;
 }
 
+function blobPutResult(dir: string, hash: string, extension?: string): BlobPutResult {
+	const blobPath = path.join(dir, hash);
+	const ext = normalizeBlobExtension(extension);
+	return {
+		hash,
+		path: blobPath,
+		displayPath: ext ? `${blobPath}.${ext}` : blobPath,
+		get ref() {
+			return `${BLOB_PREFIX}${hash}`;
+		},
+	};
+}
+
+/** Locate a cached attachment for display without decoding its content. */
+export function cachedBlobDisplayPath(
+	data: string,
+	mimeType: string | undefined,
+	dir = getBlobsDir(),
+): string | undefined {
+	const hash = parseCanonicalBlobRef(data);
+	if (!hash) return undefined;
+	const { displayPath } = blobPutResult(dir, hash, blobExtensionForImageMimeType(mimeType));
+	return fs.statSync(displayPath, { throwIfNoEntry: false })?.isFile() ? displayPath : undefined;
+}
+
+/** Prefer the typed file for opening an attachment; the canonical file also works. */
+export function cachedImageAttachment(data: string, mimeType?: string): string | undefined {
+	return cachedBlobDisplayPath(data, mimeType) ?? (mimeType ? cachedBlobDisplayPath(data, undefined) : undefined);
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *
@@ -73,7 +103,8 @@ export interface BlobPutResult {
 /** Whether `file` already holds `size` bytes; a shorter file is a torn write. */
 async function hasCompleteFile(file: string, size: number): Promise<boolean> {
 	try {
-		return (await fsp.stat(file)).size === size;
+		const stored = await fsp.stat(file);
+		return stored.isFile() && stored.size === size;
 	} catch {
 		return false;
 	}
@@ -128,10 +159,11 @@ function writeFileAtomicSync(target: string, data: Buffer): void {
 	}
 }
 
-async function writeFileAtomic(target: string, data: Buffer): Promise<void> {
+async function writeFileAtomic(target: string, data: Buffer | string, size: number): Promise<void> {
 	const tempPath = blobStagingPath(target);
 	try {
-		await Bun.write(tempPath, data);
+		if (typeof data === "string") await fsp.copyFile(data, tempPath);
+		else await Bun.write(tempPath, data);
 		await fsp.rename(tempPath, target);
 	} catch (err) {
 		try {
@@ -139,17 +171,18 @@ async function writeFileAtomic(target: string, data: Buffer): Promise<void> {
 		} catch {
 			// Never staged, or already renamed away.
 		}
-		if (await hasCompleteFile(target, data.length)) return;
+		if (await hasCompleteFile(target, size)) return;
 		throw err;
 	}
 }
 
-async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer): Promise<void> {
-	if (displayPath === blobPath) return;
-	if (await hasCompleteFile(displayPath, data.length)) return;
+async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer | number): Promise<boolean> {
+	if (displayPath === blobPath) return false;
+	const size = typeof data === "number" ? data : data.length;
+	if (await hasCompleteFile(displayPath, size)) return false;
 	try {
 		await fsp.link(blobPath, displayPath);
-		return;
+		return true;
 	} catch (err) {
 		// EEXIST here is a torn sidecar or a racing writer: replace it.
 		if (!isEexist(err)) {
@@ -160,7 +193,8 @@ async function ensureDisplayPath(blobPath: string, displayPath: string, data: Bu
 			});
 		}
 	}
-	await writeFileAtomic(displayPath, data);
+	await writeFileAtomic(displayPath, typeof data === "number" ? blobPath : data, size);
+	return true;
 }
 
 function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buffer): void {
@@ -181,8 +215,90 @@ function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buff
 	writeFileAtomicSync(displayPath, data);
 }
 
+/**
+ * A second store behind the local blob store, for the blobs a session
+ * references and cannot draw again: the SQL session storage's blob table. A
+ * session resumed on a machine whose blob store lacks them reads them back
+ * from it.
+ */
+export interface SessionBlobTier {
+	/**
+	 * Queue `data` (its SHA-256 `hash`) for the tier. It lands before any
+	 * transcript write that names it, so no transcript the tier's storage
+	 * holds names a blob the tier lacks; bytes that do not hash to `hash` are
+	 * never stored.
+	 */
+	store(hash: string, data: Buffer, mimeType: string | undefined): void;
+	/** Of `hashes`, the ones the tier holds, each with its size in bytes. */
+	sizes(hashes: readonly string[]): Promise<Map<string, number>>;
+	/**
+	 * Read the tier's bytes of `hashes` in batches bounded by bytes, handing each
+	 * blob to `visit` before the next batch is read.
+	 */
+	read(hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>): Promise<void>;
+	/** Write one blob to the caller's staging path without buffering it whole. Return the byte count. */
+	readToFile?(hash: string, destination: string): Promise<number>;
+	/**
+	 * Rewrite each of `hashes`' rows whose bytes do not hash to its key, from
+	 * `local`'s bytes when they do; answers how many it rewrote.
+	 */
+	repair(hashes: readonly string[], local: (hash: string) => Promise<Buffer | null>): Promise<number>;
+	/**
+	 * Record that the session at `sessionPath` names `hashes`, once the queued
+	 * ones among them land, so a delete of another session keeps their rows.
+	 * A session written before the tier has no such rows of its own.
+	 */
+	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Whether a successful full reference backfill marked this tier complete. */
+	referencesComplete?(): Promise<boolean>;
+	/** Mark references complete only after every stored transcript's references have been backfilled. */
+	markReferencesComplete?(): Promise<void>;
+	/**
+	 * Add references without claiming the session: a backfill must cover sessions another process holds too.
+	 * Every hash is referenced, including one the tier lacks. Existing blob rows take the ordinary reference-write locks.
+	 */
+	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Of `hashes`, those named by any reference. */
+	referenced?(hashes: readonly string[]): Promise<Set<string>>;
+	/**
+	 * Hashes referenced by stored sessions, excluding dangling paths and parted blobs' own references.
+	 * Marked GC follows these roots' part lists so missing part-reference rows cannot hide needed parts.
+	 */
+	referenceRoots?(): Promise<Set<string>>;
+	/**
+	 * `omp gc`'s sweep: delete the blobs created before `beforeMs` that no
+	 * session's references name and `referenced` (the hashes GC read from
+	 * transcripts or complete references, with the parts each parted one lists) lacks, and the
+	 * parts of a deleted parted blob that `referenced` lacks. Without `apply`,
+	 * only counts.
+	 */
+	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	/**
+	 * The parts each parted blob of `hashes` lists in its own row, one level, as the tier reads it back; a blob
+	 * the tier lacks or holds whole is not in the answer. gc keeps them with each blob a transcript names,
+	 * whatever references name them.
+	 */
+	blobParts?(hashes: readonly string[]): Promise<Map<string, string[]>>;
+}
+
+/** What {@link SessionBlobTier.sweep} found and deleted. */
+export interface SessionBlobSweep {
+	candidates: number;
+	deleted: number;
+	bytes: number;
+}
+
 export class BlobStore {
-	constructor(readonly dir: string) {}
+	constructor(
+		readonly dir: string,
+		/** The tier behind this store, if it has one. */
+		readonly tier?: SessionBlobTier,
+	) {}
+
+	/** Hand `data`, stored here under `hash`, to the tier; no-op without a tier. */
+	mirror(hash: string, data: Buffer, mimeType: string | undefined): void {
+		this.tier?.store(hash, data, mimeType);
+	}
 
 	/**
 	 * Write binary data to the blob store.
@@ -190,17 +306,8 @@ export class BlobStore {
 	 */
 	async put(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
 		const hash = blobHash(data, options?.hash);
-		const blobPath = path.join(this.dir, hash);
-		const extension = normalizeBlobExtension(options?.extension);
-		const displayPath = extension ? `${blobPath}.${extension}` : blobPath;
-		const result = {
-			hash,
-			path: blobPath,
-			displayPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
+		const result = blobPutResult(this.dir, hash, options?.extension);
+		const { path: blobPath, displayPath } = result;
 
 		// Content-addressed: a same-length file already holds these bytes. A
 		// shorter one is a torn write and is rewritten.
@@ -211,10 +318,43 @@ export class BlobStore {
 			if (!isEnoent(err)) throw err;
 		}
 		if (!stored || stored.size !== data.length || !(await touchReusedBlob(blobPath, stored.mtimeMs))) {
-			await writeFileAtomic(blobPath, data);
+			await writeFileAtomic(blobPath, data, data.length);
 		}
 		await ensureDisplayPath(blobPath, displayPath, data);
 		return result;
+	}
+
+	/** Verify and move a caller-owned staging file on the blob store's filesystem. */
+	async putFile(source: string, options: { hash: string; extension?: string }): Promise<BlobPutResult> {
+		const { hash, extension } = options;
+		if (!BLOB_HASH_RE.test(hash)) throw new Error("Invalid session blob hash");
+		const digest = new Bun.SHA256();
+		const buffer = Buffer.allocUnsafe(1024 * 1024);
+		let size = 0;
+		const file = await fsp.open(source, "r");
+		try {
+			for (;;) {
+				const { bytesRead } = await file.read(buffer);
+				if (bytesRead === 0) break;
+				digest.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+				size += bytesRead;
+			}
+		} finally {
+			await file.close();
+		}
+		if (digest.digest("hex") !== hash) throw new Error(`Session blob does not hash to ${hash}`);
+		const result = blobPutResult(this.dir, hash, extension);
+		await fsp.rename(source, result.path);
+		await ensureDisplayPath(result.path, result.displayPath, size);
+		return result;
+	}
+
+	/** Retry a typed sidecar from the verified canonical file without reading its bytes. */
+	async restoreDisplayPath(hash: string, extension: string): Promise<boolean> {
+		if (!BLOB_HASH_RE.test(hash)) return false;
+		const { path: blobPath, displayPath } = blobPutResult(this.dir, hash, extension);
+		const size = await this.size(hash);
+		return size !== null && (await ensureDisplayPath(blobPath, displayPath, size));
 	}
 
 	/**
@@ -224,17 +364,8 @@ export class BlobStore {
 	 */
 	putSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		const hash = blobHash(data, options?.hash);
-		const blobPath = path.join(this.dir, hash);
-		const extension = normalizeBlobExtension(options?.extension);
-		const displayPath = extension ? `${blobPath}.${extension}` : blobPath;
-		const result = {
-			hash,
-			path: blobPath,
-			displayPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
+		const result = blobPutResult(this.dir, hash, options?.extension);
+		const { path: blobPath, displayPath } = result;
 		const stored = fs.statSync(blobPath, { throwIfNoEntry: false });
 		if (!stored || stored.size !== data.length || !touchReusedBlobSync(blobPath, stored.mtimeMs)) {
 			try {
@@ -249,13 +380,17 @@ export class BlobStore {
 		return result;
 	}
 
-	/** Read blob by hash, returns Buffer or null if not found. */
-	async get(hash: string): Promise<Buffer | null> {
+	/** Detached consumers lose the retained digest when these bytes become inline image data. */
+	async get(hash: string, verifyHash = false): Promise<Buffer | null> {
 		const blobPath = path.join(this.dir, hash);
 		try {
 			const file = Bun.file(blobPath);
 			const ab = await file.arrayBuffer();
-			return Buffer.from(ab);
+			const buffer = Buffer.from(ab);
+			if (verifyHash && blobHash(buffer, undefined) !== hash) {
+				throw new Error(`Session blob does not hash to ${hash}`);
+			}
+			return buffer;
 		} catch (err) {
 			if (isEnoent(err)) return null;
 			throw err;
@@ -281,6 +416,25 @@ export class BlobStore {
 			if (isEnoent(err)) return null;
 			throw err;
 		}
+	}
+
+	/**
+	 * Stored byte length without reading the blob; null when it is absent
+	 * (ENOENT or ENOTDIR). Any other error, such as a store it may not read,
+	 * is thrown.
+	 */
+	async size(hash: string): Promise<number | null> {
+		try {
+			return (await fsp.stat(path.join(this.dir, hash))).size;
+		} catch (err) {
+			if (isEnoent(err) || isEnotdir(err)) return null;
+			throw err;
+		}
+	}
+
+	/** Where the blob `hash` is stored, whether or not it exists. */
+	blobPath(hash: string): string {
+		return path.join(this.dir, hash);
 	}
 
 	/** Check if a blob exists. */
@@ -411,21 +565,38 @@ export function isAudioDataUrl(data: string): boolean {
 /**
  * Externalize a provider image data URL to the blob store, returning a blob reference.
  * The full data URL string is preserved so transport-native history can be reconstructed on resume.
+ * With `mirror`, the blob also goes to the store's tier (see {@link BlobStore.mirror}).
  */
-export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: string): string {
+export function externalizeImageDataUrlSync(
+	blobStore: BlobStore,
+	dataUrl: string,
+	options?: { mirror?: boolean },
+): string {
 	if (isBlobRef(dataUrl)) return dataUrl;
-	return blobStore.putSync(Buffer.from(dataUrl, "utf8")).ref;
+	const data = Buffer.from(dataUrl, "utf8");
+	const { hash, ref } = blobStore.putSync(data);
+	if (options?.mirror) blobStore.mirror(hash, data, dataUrl.slice("data:".length, dataUrl.indexOf(";")));
+	return ref;
 }
 
 /**
  * Externalize an image's base64 data to the blob store, returning a blob reference.
  * If the data is already a blob reference, returns it unchanged.
+ * With `mirror`, the blob also goes to the store's tier (see {@link BlobStore.mirror}).
  */
-export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
+export function externalizeImageDataSync(
+	blobStore: BlobStore,
+	base64Data: string,
+	mimeType?: string,
+	options?: { mirror?: boolean },
+): string {
 	if (isBlobRef(base64Data)) return base64Data;
-	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
+	const data = Buffer.from(base64Data, "base64");
+	const { hash, ref } = blobStore.putSync(data, {
 		extension: blobExtensionForImageMimeType(mimeType) ?? blobExtensionForAudioMimeType(mimeType),
-	}).ref;
+	});
+	if (options?.mirror) blobStore.mirror(hash, data, mimeType);
+	return ref;
 }
 
 /**
@@ -433,11 +604,11 @@ export function externalizeImageDataSync(blobStore: BlobStore, base64Data: strin
  * If the data is not a blob reference, returns it unchanged.
  * If the blob is missing, logs a warning and returns the reference as-is.
  */
-export async function resolveImageDataUrl(blobStore: BlobStore, data: string): Promise<string> {
+export async function resolveImageDataUrl(blobStore: BlobStore, data: string, verifyHash = false): Promise<string> {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
 
-	const buffer = await blobStore.get(hash);
+	const buffer = await blobStore.get(hash, verifyHash);
 	if (!buffer) {
 		logger.warn("Blob not found for persisted image data URL", { hash });
 		return data;
@@ -461,16 +632,15 @@ export function resolveImageDataUrlSync(blobStore: BlobStore, data: string): str
 /**
  * Resolve a blob reference back to base64 data.
  * If the data is not a blob reference, returns it unchanged.
- * If the blob is missing, logs a warning and returns a placeholder.
  */
-export async function resolveImageData(blobStore: BlobStore, data: string): Promise<string> {
+export async function resolveImageData(blobStore: BlobStore, data: string, verifyHash = false): Promise<string> {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
 
-	const buffer = await blobStore.get(hash);
+	const buffer = await blobStore.get(hash, verifyHash);
 	if (!buffer) {
 		logger.warn("Blob not found for image reference", { hash });
-		return data; // Return the ref as-is; downstream will see invalid base64 but won't crash
+		return data;
 	}
 	return buffer.toString("base64");
 }

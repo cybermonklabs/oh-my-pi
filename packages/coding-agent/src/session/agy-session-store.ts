@@ -825,8 +825,8 @@ export class AgySessionStore implements ForeignSessionStore {
 						content: item.content,
 						details: item.details,
 						display: true,
+						...(item.inContext ? {} : { excludeFromContext: true }),
 					};
-					if (!item.inContext) entry.excludeFromContext = true;
 					entries = [entry];
 					break;
 				}

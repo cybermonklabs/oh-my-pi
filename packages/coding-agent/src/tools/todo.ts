@@ -15,7 +15,7 @@ import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls"
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, TODO_HUD_STATE_CUSTOM_TYPE, USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
@@ -152,9 +152,7 @@ export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | und
 	return firstPending;
 }
 
-export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
-
-export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+export { TODO_HUD_STATE_CUSTOM_TYPE, USER_TODO_EDIT_CUSTOM_TYPE };
 
 export type TodoHudVisibility = "dismissed" | "revealed";
 

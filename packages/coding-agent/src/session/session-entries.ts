@@ -22,8 +22,10 @@ import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SystemPromptSource } from "./context-usage";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -82,6 +84,15 @@ export type SessionOrigin = "chrome";
 export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
 	return value === "chrome" ? value : undefined;
 }
+/** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
+export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
+
+/**
+ * `custom` type of the entry recording the first answer a selector's fallback gave (`retry_fallback_succeeded`), with
+ * `{ entryId }`, the model change that recorded the fallback: a resumed session reads it back, so it neither announces
+ * that fallback again nor takes a reply another route gave after the change for its answer.
+ */
+export const SELECTOR_FALLBACK_SERVED_ENTRY_TYPE = "selector-fallback-served";
 
 export interface SessionHeader {
 	type: "session";
@@ -91,6 +102,9 @@ export interface SessionHeader {
 	titleSource?: SessionTitleSource;
 	timestamp: string;
 	cwd: string;
+	/** A credential match or uncertain upload persists across resume. */
+	requestCaptureStop?: "credential-match" | "capture-write-uncertain";
+	requestCaptureDestination?: string;
 	/**
 	 * Set when another client started the session ({@link SessionOrigin}); only that client lists it, so the
 	 * terminal's resume picker, `--continue`, recent sessions and ACP listings skip it. An explicit
@@ -126,6 +140,8 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** Read-only legacy marker, retained only to refuse revival of the retired historical-session consult. */
+	readonly seanceSource?: string;
 	/**
 	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
 	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing
@@ -225,11 +241,30 @@ export interface SessionEntryBase {
 	 * cleared leaf.
 	 */
 	activeLeafId?: string | null;
+	/**
+	 * Original entry id for a row copied by `SessionManager.appendEntryCopies`; a copy of a copy keeps
+	 * the same origin. Usage stays intact for branch readers. Journal-wide totals count the first entry
+	 * with each `copyOf ?? id`, including a fork's first copy when that fork excludes the original.
+	 * Older readers ignore this optional field and count both the original and its copy.
+	 */
+	copyOf?: string;
 }
 
+/**
+ * The fields of a message a cold entry's marks read. Through every session entry type these, and the entry fields
+ * the marks read, are readonly: an assignment, an added optional field or a `delete` of one fails the type check
+ * outside the announcing paths, which write through {@link WritableEntry}. Not caught: a write through another,
+ * mutable type the value is passed as (an `AgentMessage` parameter), an `as` or `any` cast, and a `defineProperty`
+ * with a computed key.
+ */
+type MarkInputMessageField = "role" | "customType" | "attribution" | "content" | "details" | "toolName" | "isError";
+type MarkInputsReadonly<M> = M extends unknown
+	? Omit<M, MarkInputMessageField> & Readonly<Pick<M, Extract<keyof M, MarkInputMessageField>>>
+	: never;
+
 export interface SessionMessageEntry extends SessionEntryBase {
-	type: "message";
-	message: AgentMessage;
+	readonly type: "message";
+	readonly message: MarkInputsReadonly<AgentMessage>;
 }
 
 /**
@@ -320,19 +355,40 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	configured?: string | null;
 }
 
-/** Why a retry fallback moved the session off a model. */
+/** Why startup or retry recovery selected a replacement model. */
 export interface ModelFallbackCause {
-	/** The model the session left, named as in `retry_fallback_applied.from` (`provider/modelId`, plus any `:thinking` level). */
+	/** The replaced model selector, including any configured routing or thinking suffix. */
 	from: string;
 	/**
 	 * - `request-error`: a request to `from` failed.
 	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
 	 * - `usage-preflight`: usage health moved the request before it was sent.
 	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `effort-cap`: `from` has no effort at or under the session's effort cap.
+	 * - `model-unavailable`: startup could not use the requested model.
 	 */
-	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential";
-	/** The failed turn's error, or the usage or credential condition. */
+	trigger:
+		| "request-error"
+		| "agent-loop"
+		| "usage-preflight"
+		| "missing-credential"
+		| "effort-cap"
+		| "model-unavailable";
+	/** The failed turn's error, or the usage, credential or effort-cap condition. */
 	reason?: string;
+}
+
+/**
+ * The selector a model change serves in place of: it named no model the session may start on (another provider's
+ * copy without credentials, or a role whose models cannot serve), so the model is an entry of its fallback chain.
+ */
+export interface ModelFallbackOf {
+	/** The selector the session was asked for, as written. */
+	selector: string;
+	/** The `retry.fallbackChains` key, or role, whose entry serves it. */
+	chainKey: string;
+	/** What the session showed when it served the entry (`chainServedNotice`). */
+	notice: string;
 }
 
 export interface ModelChangeEntry extends SessionEntryBase {
@@ -341,10 +397,42 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a retry-fallback model rather than the configured model. */
+	/**
+	 * True when this transition selected a model other than the requested one: a run's route moving onto a fallback
+	 * (an older build's transcript may also flag a model that replaced the requested one at startup). The return to
+	 * the requested model is recorded unflagged under the same fallback role, with {@link fallbackReturn}.
+	 */
 	resolvedModelIsFallback?: boolean;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;
+	/**
+	 * Set on the entry a run's route writes when it goes back to the requested model after a recorded move to a
+	 * fallback: unflagged, under the fallback role, naming the requested model. A context promotion writes the same
+	 * role unflagged without it, so restores tell the two apart by this field alone ({@link isRouterModelChange}).
+	 */
+	fallbackReturn?: true;
+	/**
+	 * The selector `model` serves in place of, while this is the session's last model change. The session's turns on
+	 * `model` are that selector's fallback, and the session asks for the selector again once it names a model.
+	 */
+	fallbackOf?: ModelFallbackOf;
+}
+
+/**
+ * Whether the router wrote `entry` for its route: under the fallback role ({@link EPHEMERAL_MODEL_CHANGE_ROLE}), a
+ * move to a fallback (flagged `resolvedModelIsFallback`) or the return to the requested model
+ * ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested model's own entry, under its
+ * own role, decides what a resumed or revived session uses. A flagged entry of another role (an older build's
+ * startup replacement under the role it was started for) is no router record: restores read it as before. Neither
+ * is an entry that names the selector its model serves for ({@link ModelChangeEntry.fallbackOf}): the router never
+ * writes one, and it is the session's own selection, flagged because it serves as that selector's fallback.
+ */
+export function isRouterModelChange(entry: ModelChangeEntry): boolean {
+	return (
+		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+		entry.fallbackOf === undefined &&
+		(entry.resolvedModelIsFallback === true || entry.fallbackReturn === true)
+	);
 }
 
 /** Agent sampling knobs that users can override for one session. */
@@ -411,9 +499,9 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
  * For injecting content into context, see CustomMessageEntry.
  */
 export interface CustomEntry<T = unknown> extends SessionEntryBase {
-	type: "custom";
-	customType: string;
-	data?: T;
+	readonly type: "custom";
+	readonly customType: string;
+	readonly data?: T;
 }
 
 /** Label entry for user-defined bookmarks/markers on entries. */
@@ -474,6 +562,8 @@ export interface CredentialPinEntry extends SessionEntryBase {
 export interface PersistedSessionInit {
 	/** System prompt blocks exactly as sent to the model. */
 	systemPrompt: string[];
+	/** Source locations for these blocks, absent on older records. */
+	systemPromptSources?: readonly SystemPromptSource[];
 	/** Initial task/user message */
 	task: string;
 	/**
@@ -542,6 +632,14 @@ export interface PersistedSessionInit {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files and `/tan` clones. */
+	spawnSpec?: SubagentSpawnSpec;
+	/**
+	 * The parent's top-level tool call the spawn was requested under (a `task` call, or the `eval`
+	 * call whose cell spawned it). `omp --restore` reads it to tell which cut-off call started a
+	 * subagent it relaunches. Absent on older files and on spawns no call made.
+	 */
+	spawnCallId?: string;
 	/**
 	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
@@ -554,15 +652,19 @@ export interface SessionInitEntry extends SessionEntryBase, Omit<PersistedSessio
 	type: "session_init";
 	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
 	systemPrompt: string[] | string;
+	/** Prompt blocks and setting values an older build recorded as it parked; nothing reads them, and a share leaves them out. */
+	heldChangeBase?: unknown;
+	/** Prompt blocks an older build recorded as it parked; nothing reads them, and a share leaves them out. */
+	livePromptBuild?: unknown;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
 export interface ModeChangeEntry extends SessionEntryBase {
-	type: "mode_change";
+	readonly type: "mode_change";
 	/** Current mode name, or "none" when exiting a mode */
-	mode: string;
+	readonly mode: string;
 	/** Optional mode-specific data (e.g. plan file path) */
-	data?: Record<string, unknown>;
+	readonly data?: Record<string, unknown>;
 }
 
 /**
@@ -578,17 +680,21 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - true: rendered with distinct styling (different from user messages)
  */
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
-	type: "custom_message";
-	customType: string;
-	content: string | (TextContent | ImageContent)[];
-	details?: T;
-	display: boolean;
+	readonly type: "custom_message";
+	readonly customType: string;
+	readonly content: string | (TextContent | ImageContent)[];
+	readonly details?: T;
+	readonly display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
-	attribution?: MessageAttribution;
+	readonly attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
-	excludeFromContext?: boolean;
+	readonly excludeFromContext?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
+	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
+	/** True only when this custom message was an actual input to a model turn, not a stored note. */
+	startedTurn?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -611,6 +717,17 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| CredentialPinEntry
 	| ResetBoundaryEntry;
+
+type Writable<T> = { -readonly [K in keyof T]: T[K] };
+
+/**
+ * `E` with its mark-input fields writable (see {@link MarkInputMessageField}). Only the paths that announce the
+ * change to the entry indexes name it (`updateEntryBody`'s callback and the session manager's own publication and
+ * sanitize writes), and the entry copies a mirror owns, which carry no cold mark (`SessionEntriesDelta`).
+ */
+export type WritableEntry<E extends SessionEntry = SessionEntry> = E extends SessionMessageEntry
+	? Writable<Omit<E, "message">> & { message: AgentMessage }
+	: Writable<E>;
 
 /** Leaf selected when replaying one entry; an off-branch entry restores the active leaf captured at append time. */
 export function sessionEntryLeafId(entry: SessionEntry): string | null {
@@ -636,6 +753,94 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 	const leafId = sessionEntryLeafId(last);
 	if (leafId === null || leafId === last.id || entries.some(entry => entry.id === leafId)) return leafId;
 	return lastSelfSelectedLeafId(entries);
+}
+
+/**
+ * The phases a successful `todo` tool result records, or undefined: the
+ * snapshot the to-do list restores from. A `view` changes nothing and
+ * records none.
+ */
+function todoResultPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type !== "message") return undefined;
+	const message = entry.message;
+	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null) return undefined;
+	if ("op" in details && details.op === "view") return undefined;
+	return "phases" in details && Array.isArray(details.phases) ? details.phases : undefined;
+}
+
+/** `custom` type of the entry a user's edit of the to-do list appends: its `data.phases` is the whole list. */
+export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
+
+/**
+ * `custom` type of the entry that records whether the to-do HUD is dismissed
+ * or revealed for one canonical snapshot ({@link todoSnapshotPhases}), named
+ * by its entry id and the JSON text of its list.
+ */
+export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+
+/**
+ * `custom` type of the entry a completed goal appends after its `mode_change`
+ * to `none`: its `data` holds the goal's objective, its token budget and the
+ * tokens and time it used (`objective`, `tokenBudget`, `tokensUsed`, `timeUsedSeconds`).
+ */
+export const GOAL_COMPLETED_CUSTOM_TYPE = "goal-completed";
+
+/**
+ * The phases a canonical to-do snapshot records, or undefined: a user's edit
+ * of the list ({@link USER_TODO_EDIT_CUSTOM_TYPE}) or a successful `todo`
+ * result ({@link todoResultPhases}). The to-do list restores from the newest
+ * one on the branch.
+ */
+export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
+		const data: unknown = entry.data;
+		const phases = typeof data === "object" && data !== null && "phases" in data ? data.phases : undefined;
+		return Array.isArray(phases) ? phases : undefined;
+	}
+	return todoResultPhases(entry);
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded.
+ */
+export function branchPath(leaf: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	let current: SessionEntry | undefined = leaf;
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		current = current.parentId ? byId.get(current.parentId) : undefined;
+	}
+	return path.reverse();
+}
+
+/**
+ * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
+ * A caller that already resolved the leaf of these same entries passes it as `leafId`.
+ */
+export function activeBranch(
+	entries: readonly SessionEntry[],
+	leafId: string | null = resolveSessionLeafId(entries),
+): SessionEntry[] {
+	if (leafId === null) return [];
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const leaf = byId.get(leafId);
+	return leaf ? branchPath(leaf, byId) : [];
+}
+
+/**
+ * History after the latest /clear. A later compaction can retain an earlier tail;
+ * prune and shake resolve that case against the whole branch.
+ */
+export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return start === 0 ? branch : branch.slice(start);
 }
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */

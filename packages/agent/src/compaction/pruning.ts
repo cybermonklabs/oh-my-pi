@@ -110,7 +110,7 @@ export interface PruneResult {
 const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
 
 /** Blank `message` to `notice`, returning the step that restores it. */
-function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
+export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
 	const { content, prunedAt: previousPrunedAt } = message;
 	message.content = [{ type: "text", text: notice }];
 	message.prunedAt = prunedAt;
