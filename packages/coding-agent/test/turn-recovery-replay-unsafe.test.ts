@@ -385,6 +385,23 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			},
 		);
 
+		it.each([
+			{ picked: "after the request went out", ageMs: 1_000, left: true },
+			{ picked: "before the request went out", ageMs: -1_000, left: false },
+		])("leaves out the old provider's limit only when another was picked $picked", async ({ ageMs, left }) => {
+			// The run keeps its route, so the old provider still serves it.
+			const { host, recovery, delays, redeem } = quotaHost(codex);
+			host.requestedModel = () => model;
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = { ...codexQuota(), timestamp: Date.now() - ageMs };
+			recovery.onRequestedModelChanged(true);
+			await recovery.recordUsageLimitOutcome(failed);
+			expect(mark).toHaveBeenCalledTimes(left ? 0 : 1);
+			await recovery.handleRetryableError(failed);
+			expect(redeem).toHaveBeenCalledTimes(left ? 0 : 1);
+			if (left) expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+		});
+
 		it("still attributes a same-provider quota error to the current provider", async () => {
 			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 			const failed = msg([], {

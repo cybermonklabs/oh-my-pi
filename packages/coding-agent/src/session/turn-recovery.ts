@@ -707,6 +707,8 @@ export class TurnRecovery {
 	#runFallback: { routed: RoutedFallback; sessionId: string } | undefined;
 	/** Whether the requested model changed while a run was in flight, until the next run's route. */
 	#requestedChangedDuringRun = false;
+	/** When the requested model last changed (epoch ms). */
+	#requestedChangedAt: number | undefined;
 	/** Why the session last left a route: the record site's failure or the usage check, for the move's record and event. */
 	#lastFailureCause: RetryFallbackCause | undefined;
 	/**
@@ -1354,6 +1356,22 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether the session left `provider`, which `message`'s request went to: another provider serves now, or a person
+	 * picked another provider's model after the request went out, which the next run goes to. A usage limit of such a
+	 * request is the old provider's affair: it marks no account, spends no saved reset and makes no turn wait.
+	 */
+	#sessionLeftProvider(provider: string, message: AssistantMessage, serving: Model): boolean {
+		if (provider !== serving.provider) return true;
+		const requested = this.#host.requestedModel();
+		return (
+			requested !== undefined &&
+			requested.provider !== provider &&
+			this.#requestedChangedAt !== undefined &&
+			this.#requestedChangedAt >= message.timestamp
+		);
+	}
+
+	/**
 	 * Records a usage-limit failure before replay eligibility decides whether the
 	 * failed turn may be discarded. Returns whether credential recovery switched
 	 * the active account.
@@ -1366,7 +1384,8 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
-		if (requestProvider !== undefined && requestProvider !== activeModel.provider) return false;
+		if (requestProvider !== undefined && this.#sessionLeftProvider(requestProvider, message, activeModel))
+			return false;
 
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
@@ -3554,6 +3573,7 @@ export class TurnRecovery {
 			this.#runFallback = { routed, sessionId: this.#host.sessionManager.getSessionId() };
 		}
 		this.#requestedChangedDuringRun = runInFlight;
+		this.#requestedChangedAt = Date.now();
 		this.#usageFallback = undefined;
 		this.#pinnedRole = undefined;
 		this.endFallback();
@@ -3937,7 +3957,7 @@ export class TurnRecovery {
 			requestProvider !== undefined &&
 			model !== undefined &&
 			AIError.is(id, AIError.Flag.UsageLimit) &&
-			requestProvider !== model.provider;
+			this.#sessionLeftProvider(requestProvider, message, model);
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
 			(!schemaEnforcementFailure &&
