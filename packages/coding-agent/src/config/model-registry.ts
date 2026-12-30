@@ -6566,8 +6566,8 @@ export interface SelectorCooldownDetail {
 	/**
 	 * Only walks read it: a choice passes the selector over as a fallback of another model, and a session that
 	 * serves on a fallback of it does not go back to it, but a session that asks for the selector's model and
-	 * serves on it still sends to it. The model router records one for a failure whose end the provider stated, of a
-	 * model that has no other candidate (`model-router.ts`).
+	 * serves on it still sends to it. The model router records one for a usage limit whose end the provider stated, of
+	 * a model that has no other candidate (`model-router.ts`).
 	 */
 	readonly walkOnly?: true;
 	/**
