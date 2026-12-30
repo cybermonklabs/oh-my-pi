@@ -5996,38 +5996,66 @@ pub const fn assign_scope(vp: &Vproc) -> AssignScope {
 }
 
 // A fatal expansion unwinds the subshell before its diagnostic is written.
-// Fill a real socket so StdFile must register a readiness wake while that
-// diagnostic remains queued after the child's code is gone.
+// fd 2 is a real socket, which `StdFile` writes on a writer thread of its
+// own: fill the socket, then hand that thread one more chunk, which it holds
+// in the kernel. The diagnostic then stays queued in the engine after the
+// child's code is gone, and the thread wakes the kernel once it can take it.
 #[cfg(all(test, unix))]
 mod ended_subshell_output {
 	use std::{
-		io::Read as _,
+		io::{Read as _, Write as _},
 		os::{fd::OwnedFd, unix::net::UnixStream},
-		task::{Context, Poll},
+		task::{Context, Poll, Wake},
+		time::{Duration, Instant},
 	};
 
 	use super::*;
 	use crate::testkit::{
 		FakeHost, Rig,
 		fault::skeleton_init,
-		run::{Stop, advance_or_blocked, wait_runnable},
+		run::{Stop, advance_or_blocked},
 	};
+
+	/// How long the test waits for fd 2's writer thread to wake the kernel
+	/// once it can go on: it has nothing else to do then.
+	const WAKE_BOUND: Duration = Duration::from_secs(10);
+
+	/// Wakes the test's thread, which parks while the shell is blocked.
+	struct Unpark(std::thread::Thread);
+
+	impl Wake for Unpark {
+		fn wake(self: Arc<Self>) {
+			self.0.unpark();
+		}
+	}
 
 	/// Submit real shell code with fd 2 full. Keep the exact fill length so
 	/// releasing backpressure consumes no byte of the shell's diagnostic.
+	///
+	/// A `Pending` write of fd 2's `StdFile` only means that its writer
+	/// thread is busy, not that the socket is full: the socket is filled
+	/// through its descriptor until it refuses even one byte, and only then
+	/// does the thread get its chunk, which it cannot write.
 	fn run_until_stderr_blocks(script: &[u8]) -> (Rig, UnixStream, usize) {
 		let (ours, peer) = UnixStream::pair().unwrap();
-		let mut file = crate::sys::StdFile::new(std::fs::File::from(OwnedFd::from(ours)));
-		let mut tcx = Context::from_waker(Waker::noop());
+		ours.set_nonblocking(true).unwrap();
 		let mut filled = 0;
-		loop {
-			match file.poll_write(&mut tcx, &[b'z'; 4096]) {
-				Poll::Ready(Ok(0)) => panic!("the socket refused output before filling"),
-				Poll::Ready(Ok(n)) => filled += n,
-				Poll::Ready(Err(e)) => panic!("filling fd 2: {e}"),
-				Poll::Pending => break,
+		let mut len = 4096;
+		while len > 0 {
+			match (&ours).write(&[b'z'; 4096][..len]) {
+				Ok(0) => panic!("the socket refused output before filling"),
+				Ok(n) => filled += n,
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => len /= 2,
+				Err(e) => panic!("filling fd 2: {e}"),
 			}
 			assert!(filled < 64 << 20, "the socket never filled");
+		}
+		ours.set_nonblocking(false).unwrap();
+		let mut file = crate::sys::StdFile::new(std::fs::File::from(OwnedFd::from(ours)));
+		let mut tcx = Context::from_waker(Waker::noop());
+		match file.poll_write(&mut tcx, &[b'z'; 4096]) {
+			Poll::Ready(Ok(n)) if n > 0 => filled += n,
+			other => panic!("fd 2's writer thread did not take the last chunk: {other:?}"),
 		}
 		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
 		rig.shell().procs[0]
@@ -6052,8 +6080,9 @@ mod ended_subshell_output {
 		panic!("the shell did not block within 1,000 steps");
 	}
 
-	/// Observe the wake state before freeing space: readiness may wake the
-	/// kernel as soon as the first read makes the socket writable.
+	/// Observe the wake state before freeing space: fd 2's writer thread
+	/// finishes its chunk, and wakes the kernel, as soon as the reads make
+	/// room for it in the socket.
 	fn release_stderr((mut rig, mut peer, filled): (Rig, UnixStream, usize)) -> (Rig, UnixStream) {
 		let before = rig.shell().k.ctl.wakes();
 		let mut left = filled;
@@ -6064,8 +6093,11 @@ mod ended_subshell_output {
 			assert!(buf[..n].iter().all(|&b| b == b'z'), "the fill included shell output");
 			left -= n;
 		}
-		wait_runnable(&rig.shell().control());
-		assert_ne!(rig.shell().k.ctl.wakes(), before, "fd 2 did not wake the kernel");
+		let deadline = Instant::now() + WAKE_BOUND;
+		while rig.shell().k.ctl.wakes() == before {
+			assert!(Instant::now() < deadline, "fd 2 did not wake the kernel");
+			std::thread::sleep(Duration::from_millis(1));
+		}
 		(rig, peer)
 	}
 
@@ -6080,9 +6112,18 @@ mod ended_subshell_output {
 
 	/// Do not stop at Done: cancellation reports the root's end before a
 	/// trap wrongly started in an ended child would get another turn.
+	///
+	/// A write fd 2's writer thread took settles once the thread has written
+	/// it, which wakes the kernel: a step that finds the shell waiting for
+	/// that is not counted, and the shell must idle within [`WAKE_BOUND`].
 	fn finish((mut rig, mut peer): (Rig, UnixStream)) -> (i32, String, String) {
+		let deadline = Instant::now() + WAKE_BOUND;
+		let ctl = rig.shell().control();
+		let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+		let mut cx = Context::from_waker(&waker);
 		let mut status = None;
-		for _ in 0..1_000 {
+		let mut working = 0u32;
+		loop {
 			let (shell, host, store) = rig.parts();
 			match shell.step(&mut Cx { host, store }, Budget::default()) {
 				Step::Done { status: code, .. } => status = Some(code),
@@ -6096,10 +6137,22 @@ mod ended_subshell_output {
 					peer.read_to_string(&mut err).unwrap();
 					return (status, out, err);
 				},
+				Step::Blocked => {
+					while ctl.poll_runnable(&mut cx).is_pending() {
+						let left = deadline.saturating_duration_since(Instant::now());
+						assert!(
+							!left.is_zero(),
+							"fd 2 is writable, but the shell cannot finish: Blocked"
+						);
+						std::thread::park_timeout(left);
+					}
+					continue;
+				},
 				other => panic!("fd 2 is writable, but the shell cannot finish: {other:?}"),
 			}
+			working += 1;
+			assert!(working < 1_000, "the run did not end and idle within 1,000 steps");
 		}
-		panic!("the run did not end and idle within 1,000 steps");
 	}
 
 	fn assert_fatal_message_settles(script: &[u8], out: &str) {
@@ -6133,16 +6186,19 @@ mod ended_subshell_output {
 		assert_fatal_message_settles(b": ${x:?u} | :; echo \"st=$?\"", "st=0\n");
 	}
 
+	/// The job runs one command, a function: no subshell catcher lies between
+	/// the error and the job's `-c` command loop, which exits 127 (bash 5.3.20,
+	/// the `bg-fn` rows of `tests/subshell_ends_after_its_last_message.rs`).
 	#[test]
 	fn a_fatal_message_blocked_on_stderr_ends_its_background_function_once_out() {
-		assert_fatal_message_settles(b"f() { echo ${x:?u}; }; f & wait $!; echo \"s=$?\"", "s=1\n");
+		assert_fatal_message_settles(b"f() { echo ${x:?u}; }; f & wait $!; echo \"s=$?\"", "s=127\n");
 	}
 
 	#[test]
 	fn a_fatal_message_blocked_on_stderr_ends_its_background_function_eval_once_out() {
 		assert_fatal_message_settles(
 			b"f() { eval 'echo ${x:?u}'; }; f & wait $!; echo \"s=$?\"",
-			"s=1\n",
+			"s=127\n",
 		);
 	}
 
