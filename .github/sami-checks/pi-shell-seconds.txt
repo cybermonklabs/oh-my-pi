@@ -7,7 +7,16 @@
 # checks is: it judges nothing. It only balances the shards, every binary runs in one of them
 # whatever it says, and a binary it does not name gets the default weight, so a stale line costs
 # shard time, never a verdict.
+# The binaries whose rows read 256 MiB one byte at a time (.config/nextest.toml): the terminal
+# ones from their longest row (two run at once) in platform checks run 52674708802,
+# process_input_pin from run 52663947032, process_input_tail and process_input_limit from
+# sami-checks run 52674259427.
+1071 pi-shell::process_input_tty
+1071 pi-shell::process_input_tty_flush
+716 pi-shell::process_input_pin
+283 pi-shell::process_input_tail
 270 pi-shell::zsh_computil_args_pty
+203 pi-shell::process_input_limit
 106 pi-shell::zle_widgets_pty
 84 pi-shell::zsh_comp_y03
 72 pi-shell::zle_hist_pty

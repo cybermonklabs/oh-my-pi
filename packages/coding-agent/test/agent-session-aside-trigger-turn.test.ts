@@ -1510,7 +1510,7 @@ describe("AgentSession triggerTurn aside", () => {
 	interface HeldAbortCleanup {
 		/** Settles once `abort` has begun and not yet flushed the run's end. Fails if `abort` ends without
 		 *  reaching the hold: the window is then gone, and the test would only wait out its timeout. */
-		reachedIn(abort: Promise<void>): Promise<void>;
+		reachedIn(abort: Promise<unknown>): Promise<void>;
 		release(): void;
 		restore(): void;
 	}
@@ -1556,7 +1556,7 @@ describe("AgentSession triggerTurn aside", () => {
 			return { content: ["Interrupted."] };
 		});
 		const abortCleanup = holdAbortCleanup();
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		try {
 			const run = session.prompt("LIVE_RUN");
 			await streamReached.promise;

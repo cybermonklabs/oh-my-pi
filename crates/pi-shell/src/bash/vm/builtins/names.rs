@@ -440,7 +440,11 @@ fn type_names(ctx: &mut Ctx<'_, '_>, args: &[BString], resumable: bool) -> R {
 		Err(st) => return done(st),
 	};
 	let (all, terse, path) = (o.has(b'a'), o.has(b't'), o.has(b'p') || o.has(b'P'));
-	let (start, mut status) = if resumable { ctx.operands_start() } else { (0, 0) };
+	let (start, mut status) = if resumable {
+		ctx.operands_start()
+	} else {
+		(0, 0)
+	};
 	let mut out = Vec::new();
 	for (i, name) in o.rest.iter().enumerate().skip(start) {
 		let mark = resumable.then(|| ctx.operand_mark(&mut out));
@@ -894,7 +898,8 @@ fn hash_one(
 				out.push(b'\n');
 			},
 			Some(p) => {
-				writeln!(out, "{}\t{}", name.as_bstr(), p.as_bstr()).expect("writing to a Vec cannot fail");
+				writeln!(out, "{}\t{}", name.as_bstr(), p.as_bstr())
+					.expect("writing to a Vec cannot fail");
 			},
 			None => {
 				ctx.out(&std::mem::take(out));

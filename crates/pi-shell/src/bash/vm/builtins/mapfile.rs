@@ -1,6 +1,6 @@
 //! `mapfile` / `readarray` (bash `builtins/mapfile.def`).
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 
 use super::{
 	Control, Ctx, Outcome, R, done,
@@ -14,7 +14,7 @@ use crate::bash::{
 	vm::{
 		exec::push_script,
 		is_ident,
-		proc::{AssignValue, Probe, ProbeResult, ScriptKind},
+		proc::{AssignValue, OnLimit, Probe, ProbeResult, ScriptKind},
 		quote::sh_single_quote,
 	},
 };
@@ -58,11 +58,12 @@ impl Spec<'_> {
 /// numbered from 1 after the skipped ones, and the line whose callback is
 /// due: the next run stores it. `too_long`: the input read grew past
 /// [`probe::INPUT_MAX`](crate::bash::vm::probe::INPUT_MAX), and the run
-/// fails.
+/// fails with this refusal (the probe's, which names terminal input it
+/// discarded).
 struct Batch {
 	lines:    Vec<(u64, BString)>,
 	callback: Option<(u64, BString)>,
-	too_long: bool,
+	too_long: Option<BString>,
 }
 
 /// `mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd]
@@ -157,8 +158,8 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 	}
 	let Batch { lines, callback, too_long } = read_run(ctx, &spec, run)?;
-	if too_long {
-		ctx.usage(format!("read error: {}: {}", spec.fd, crate::bash::vm::probe::too_long()));
+	if let Some(msg) = too_long {
+		ctx.usage(format!("read error: {}: {}", spec.fd, msg.as_bstr()));
 		return done(1);
 	}
 	if strip {
@@ -200,7 +201,7 @@ fn unsigned(arg: &[u8]) -> Option<u64> {
 /// its callback's or the count, and nothing past them: a run after a
 /// callback first stores that callback's line, the previous run's last.
 fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super::Need> {
-	let mut batch = Batch { lines: Vec::new(), callback: None, too_long: false };
+	let mut batch = Batch { lines: Vec::new(), callback: None, too_long: None };
 	if spec.count == 0 && spec.callback.is_none() {
 		let probe = Probe::Input {
 			fd:         spec.fd,
@@ -210,6 +211,8 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part:       0,
 			timeout_ns: None,
 			bash_read:  false,
+			// The rest of the line the limit cut is dropped, up to its end.
+			on_limit:   OnLimit::DrainTo(spec.delim),
 		};
 		match ctx.probe(probe)? {
 			ProbeResult::Input { data, .. } => {
@@ -217,16 +220,16 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 				let lines = data.split_inclusive(|&b| b == spec.delim).skip(skip);
 				batch.lines = (1..).zip(lines.map(|l| spec.stored(l))).collect();
 			},
-			ProbeResult::Bytes(Err(_)) => batch.too_long = true,
+			ProbeResult::Bytes(Err(msg)) => batch.too_long = Some(msg),
 			_ => {},
 		}
 		return Ok(batch);
 	}
-	// Up to `lines` lines as part `part`, whether the input ended, and
-	// whether it was too long (which ends it too).
-	let read = |part: u64, lines: u64| -> Result<(BString, bool, bool), super::Need> {
+	// Up to `lines` lines as part `part`, whether the input ended, and the
+	// refusal when it was too long (which ends it too).
+	let read = |part: u64, lines: u64| -> Result<(BString, bool, Option<BString>), super::Need> {
 		let (Ok(part), Ok(lines)) = (u32::try_from(part), u32::try_from(lines)) else {
-			return Ok((BString::default(), true, false));
+			return Ok((BString::default(), true, None));
 		};
 		let probe = Probe::Input {
 			fd: spec.fd,
@@ -236,11 +239,12 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part,
 			timeout_ns: None,
 			bash_read: false,
+			on_limit: OnLimit::Drain,
 		};
 		Ok(match ctx.probe(probe)? {
-			ProbeResult::Input { data, eof, .. } => (data, eof, false),
-			ProbeResult::Bytes(Err(_)) => (BString::default(), true, true),
-			_ => (BString::default(), true, false),
+			ProbeResult::Input { data, eof, .. } => (data, eof, None),
+			ProbeResult::Bytes(Err(msg)) => (BString::default(), true, Some(msg)),
+			_ => (BString::default(), true, None),
 		})
 	};
 	let quantum = if spec.callback.is_some() {

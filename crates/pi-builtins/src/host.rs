@@ -777,7 +777,10 @@ mod msys {
 /// probe can be made or read. The result is not cached, since another host
 /// component may change the process mask.
 #[cfg(unix)]
-#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input"
+)]
 pub fn read_process_umask() -> Option<u32> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	if let Some(mask) = std::fs::read_to_string("/proc/self/status")
@@ -972,7 +975,10 @@ pub(crate) fn process_umask() -> u32 {
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod umask_tests {
 	use std::cell::Cell;
 
@@ -2093,7 +2099,10 @@ pub(crate) fn command_line_too_long(
 /// refusal it decides. The shell's twin is `interpreter_path_too_long` in
 /// pi-shell's VM.
 #[cfg(unix)]
-#[expect(clippy::disallowed_methods, reason = "take(256) bounds the read to the 256 bytes of a #! line")]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "take(256) bounds the read to the 256 bytes of a #! line"
+)]
 fn interpreter_path_too_long(path: &Path, cwd: &Path) -> bool {
 	use std::{io::Read as _, os::unix::ffi::OsStrExt as _};
 	let Ok(file) = std::fs::File::open(path) else {
@@ -2886,7 +2895,10 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
 /// tests share their process. The process is killed and reaped where it
 /// outlasts [`ALONE_FOR`], and ends with this one.
 #[cfg(all(test, target_os = "linux"))]
-#[expect(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 	use std::{
 		os::unix::process::CommandExt as _,
@@ -2972,7 +2984,10 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 /// bash tool command) starts at 1000; the value of the test runner itself
 /// never changes.
 #[cfg(all(test, target_os = "linux"))]
-#[expect(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
 	if !alone(module, name, &[]) {
 		return None;
@@ -4385,7 +4400,10 @@ macro_rules! matches_parser {
 pub(crate) use matches_parser;
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod testing {
 	//! In-memory [`Host`] construction for unit tests.
 

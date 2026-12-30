@@ -7,6 +7,10 @@
 //! `LOCPATH`, the children and open descriptors of every task), or one that
 //! times what its own threads do, is broken there by the other tests, and
 //! breaks them.
+#![allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 
 use std::process::Command;
 

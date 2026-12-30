@@ -1112,7 +1112,11 @@ mod chunks {
 		}
 
 		fn counted(&mut self, filled: Option<usize>) -> Option<usize> {
-			self.lines = if filled.is_some() { self.count_lines() } else { 0 };
+			self.lines = if filled.is_some() {
+				self.count_lines()
+			} else {
+				0
+			};
 			filled
 		}
 	
@@ -3615,7 +3619,12 @@ fn open_file(
 /// ([`held::TooLong`]): that input fails with `tail: error reading 'NAME':
 /// input longer than ...` and status 1, and the next input still runs (`Ok`
 /// of `true`). Any other error ends the run.
-fn input_failed(result: TailResult<()>, input: &Input, stderr: &mut impl Write, host: &mut Host) -> TailResult<bool> {
+fn input_failed(
+	result: TailResult<()>,
+	input: &Input,
+	stderr: &mut impl Write,
+	host: &mut Host,
+) -> TailResult<bool> {
 	match result {
 		Ok(()) => Ok(false),
 		Err(TailError::Io(error)) if held::is_too_long(&error) => {
@@ -3910,7 +3919,10 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::{ffi::OsString, fs, io::Cursor};
 
@@ -4176,8 +4188,12 @@ mod tests {
 	/// lines far past the limit passes.
 	#[test]
 	fn last_lines_of_an_input_past_the_limit_pass() {
+		use std::fmt::Write as _;
 		let _limit = crate::held::TestLimit::set(SMALL_LIMIT);
-		let input: String = (0..4 * SMALL_LIMIT / 8).map(|i| format!("L{i:06}\n")).collect();
+		let input = (0..4 * SMALL_LIMIT / 8).fold(String::new(), |mut input, i| {
+			writeln!(input, "L{i:06}").expect("a String takes every write");
+			input
+		});
 		let (code, capture) = run_util::<Tail>(&["-n", "2"], &input, "/");
 		assert_eq!((code, capture.err().as_str()), (0, ""));
 		let last = 4 * SMALL_LIMIT / 8;
@@ -4195,7 +4211,13 @@ mod tests {
 		let count = (SMALL_LIMIT + 1).to_string();
 		let (code, capture) = run_util::<Tail>(&["-c", &count], &input, "/");
 		assert_eq!((code, capture.out().as_str()), (1, ""));
-		assert!(capture.err().ends_with(&format!("input longer than {SMALL_LIMIT} bytes\n")), "{}", capture.err());
+		assert!(
+			capture
+				.err()
+				.ends_with(&format!("input longer than {SMALL_LIMIT} bytes\n")),
+			"{}",
+			capture.err()
+		);
 	}
 
 	/// Contract: `tail -r -n N` reads each input whole: past the limit that
@@ -4210,7 +4232,9 @@ mod tests {
 		assert_eq!(code, 1);
 		assert!(capture.out().ends_with("b\na\n"), "{}", capture.out());
 		assert!(
-			capture.err().contains("tail: error reading 'big': input longer than 16 bytes\n"),
+			capture
+				.err()
+				.contains("tail: error reading 'big': input longer than 16 bytes\n"),
 			"{}",
 			capture.err()
 		);

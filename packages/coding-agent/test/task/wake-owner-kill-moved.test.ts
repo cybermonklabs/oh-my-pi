@@ -549,6 +549,7 @@ function runningSub(manager: AsyncJobManager, id: string, hold?: Promise<void>) 
 		aborts++;
 		entered.resolve();
 		if (hold) await hold;
+		return [];
 	});
 	AgentRegistry.global().register({
 		id,

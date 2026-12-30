@@ -87,6 +87,7 @@ fn assert_jq_fails_bounded(command: &str) {
 /// grew until the watchdog cancelled the run.
 #[test]
 fn p3_jq_slurp_of_numbers_whose_values_pass_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_jq_fails_bounded(
 		r#"PATH=/definitely-missing; jq -s length n > /dev/null; echo "status=$?""#,
 	);
@@ -100,6 +101,7 @@ fn p3_jq_slurp_of_numbers_whose_values_pass_the_limit_fails() {
 /// run.
 #[test]
 fn p3_jq_inputs_of_numbers_whose_values_pass_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_jq_fails_bounded(
 		r#"PATH=/definitely-missing; jq -n '[inputs] | length' n > /dev/null; echo "status=$?""#,
 	);
@@ -111,6 +113,7 @@ fn p3_jq_inputs_of_numbers_whose_values_pass_the_limit_fails() {
 /// counted nothing: the array grew until the watchdog cancelled the run.
 #[test]
 fn p3_jq_reduce_of_numbers_into_an_array_by_add_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_jq_fails_bounded(
 		r#"PATH=/definitely-missing; jq -n 'reduce inputs as $x ([]; . + [$x]) | length' n > /dev/null; echo "status=$?""#,
 	);
@@ -128,6 +131,7 @@ const JQ_STREAM_NUMBERS: usize = 12 << 20;
 /// first did, it failed with the named error.
 #[test]
 fn p3_jq_reduce_inputs_of_numbers_whose_values_pass_the_limit_counts_them() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "n")
 		.repeat(b"0\n", JQ_STREAM_NUMBERS)
@@ -175,6 +179,10 @@ fn jq_timed(jq: &str) -> Measured {
 /// 64 KiB batches, not one write each.
 #[test]
 fn p3_control_jq_of_the_numbers_one_by_one_passes() {
+	if super::read_runaway_kit::skips_for_unoptimized_dependencies("jaq's parser") {
+		return;
+	}
+	super::read_runaway_kit::alone!();
 	let measured = jq_timed("jq -c . n | tail -n 1");
 	assert!(measured.grew < ONE_BY_ONE_MAX, "grew by {} MiB", measured.grew_mib());
 	assert!(
@@ -193,6 +201,10 @@ fn p3_control_jq_of_the_numbers_one_by_one_passes() {
 /// pipe took half the control's time.
 #[test]
 fn p3_diagnostic_jq_of_the_numbers_to_a_file() {
+	if super::read_runaway_kit::skips_for_unoptimized_dependencies("jaq's parser") {
+		return;
+	}
+	super::read_runaway_kit::alone!();
 	jq_timed("jq -c . n > out");
 }
 
@@ -216,6 +228,7 @@ const DIFF_EXIT_TROUBLE: i64 = 2;
 /// by 261.5 MiB past what diff counted.
 #[test]
 fn diff_i_of_two_files_whose_folded_copies_pass_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	for (name, byte) in [("a", b'A'), ("b", b'a')] {
 		Fixture::create(dir.path(), name)
@@ -287,6 +300,7 @@ fn sed_e(script: &str) -> (tempfile::TempDir, String) {
 /// 144 MiB and its newline (150,994,945 bytes) by then.
 #[test]
 fn sed_s_ep_whose_command_output_passes_the_limit_writes_nothing() {
+	super::read_runaway_kit::alone!();
 	let (dir, command) = sed_e("-n '1h;1d;2s|.*|CMD|ep'");
 	let measured = run_measured(&command, Some(dir.path()), WATCH_CAP);
 	let out = shown(&measured.ran.output);
@@ -305,6 +319,7 @@ fn sed_s_ep_whose_command_output_passes_the_limit_writes_nothing() {
 /// ends with status 0.
 #[test]
 fn sed_s_e_whose_command_output_passes_the_limit_fails_after_the_command() {
+	super::read_runaway_kit::alone!();
 	let (dir, command) = sed_e("'1h;1d;2s|.*|CMD|e'");
 	let measured = run_measured(&command, Some(dir.path()), WATCH_CAP);
 	let out = shown(&measured.ran.output);

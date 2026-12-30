@@ -198,11 +198,11 @@ describe("a kept and continued turn in the context rebuilt from the session file
 	 * Has `session` aborted (Esc) once the continuation a rate limit's wait scheduled waits its last tick to start,
 	 * with its continue reminder the live tail. Returns the abort, once it started.
 	 */
-	const abortAtScheduledContinuation = (session: AgentSession): (() => Promise<void> | undefined) => {
+	const abortAtScheduledContinuation = (session: AgentSession): (() => Promise<unknown> | undefined) => {
 		const wait = sessions.schedulerWait;
 		const advance = wait.getMockImplementation();
 		if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		wait.mockImplementation((delayMs, options) => {
 			// The scheduled continuation waits here once the reminder is the live tail.
 			const tail = session.agent.state.messages.at(-1);
@@ -586,7 +586,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		sessions.answers = [{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME }, HTTP_RATE_LIMIT];
 		const sessionManager = sessions.createSessionManager();
 		const session = await sessions.startSession(sessionManager);
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		session.subscribe(event => {
 			if (event.type === "auto_retry_end" && !event.success && !aborted) aborted = session.abort();
 		});
@@ -1195,7 +1195,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 	const escOn =
 		(event: (event: AgentSessionEvent) => boolean): Drive =>
 		async (session, held) => {
-			let aborted: Promise<void> | undefined;
+			let aborted: Promise<unknown> | undefined;
 			session.subscribe(sessionEvent => {
 				if (!aborted && event(sessionEvent)) aborted = session.abort();
 			});
@@ -1221,7 +1221,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		const wait = sessions.schedulerWait;
 		const advance = wait.getMockImplementation();
 		if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		wait.mockImplementation((delayMs, options) => {
 			if (!aborted && session.isRetrying) aborted = session.abort();
 			return advance(delayMs, options);
@@ -1345,7 +1345,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			const wait = sessions.schedulerWait;
 			const advance = wait.getMockImplementation();
 			if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
-			let aborted: Promise<void> | undefined;
+			let aborted: Promise<unknown> | undefined;
 			wait.mockImplementation((delayMs, options) => {
 				if (!aborted && session.isRetrying) {
 					armed = failRead;
@@ -2905,7 +2905,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		sessions.answers = [{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + OVERLOADED_FRAME }];
 		const sessionManager = sessions.createSessionManager();
 		const session = await sessions.startSession(sessionManager);
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		session.subscribe(event => {
 			if (
 				!aborted &&

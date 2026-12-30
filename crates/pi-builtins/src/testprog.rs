@@ -9,6 +9,10 @@
 //! (`ETXTBSY`, "Text file busy"). So this process never opens a program for
 //! writing: a child writes it, and no fork of this process can inherit a
 //! descriptor that was never here.
+#![allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 
 use std::{cell::Cell, path::Path, process::Command};
 

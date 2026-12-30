@@ -316,7 +316,8 @@ fn read_operand(
 ) -> Result<(Vec<u8>, Option<SystemTime>), String> {
 	match op {
 		Operand::Stdin => {
-			let bytes = read_held(&mut host.stdin, beside).map_err(|err| format!("-: {}", strip_errno(&err)))?;
+			let bytes = read_held(&mut host.stdin, beside)
+				.map_err(|err| format!("-: {}", strip_errno(&err)))?;
 			Ok((bytes, None))
 		},
 		Operand::File(resolved) => {
@@ -344,15 +345,20 @@ fn read_held(r: &mut (impl std::io::Read + ?Sized), beside: usize) -> std::io::R
 /// What diff holds for each line of either file beside its bytes: the line's
 /// slice ([`FileLines`]), its comparison key ([`normalize_lines`]) and an
 /// estimate of the tokens and edits the line comparison keeps for it.
-const LINE_BYTES: usize = size_of::<&str>() + size_of::<Cow<'static, str>>() + 3 * size_of::<usize>();
+const LINE_BYTES: usize =
+	size_of::<&str>() + size_of::<Cow<'static, str>>() + 3 * size_of::<usize>();
 
 /// What diff holds for a pair before it builds their comparison keys: both
 /// files, the copies of any that are not UTF-8, and [`LINE_BYTES`] for each
 /// of their lines, failing past the held-input limit: all diff holds for a
 /// pair at one time counts against one limit ([`normalize_lines`] adds the
 /// keys it copies).
-fn check_pair_held(bytes_a: &[u8], bytes_b: &[u8], copies: usize) -> Result<usize, crate::held::TooLong> {
-	let lines = |bytes: &[u8]| bytes.iter().filter(|&&byte| byte == b'\n').count() + 1;
+fn check_pair_held(
+	bytes_a: &[u8],
+	bytes_b: &[u8],
+	copies: usize,
+) -> Result<usize, crate::held::TooLong> {
+	let lines = |bytes: &[u8]| memchr::memchr_iter(b'\n', bytes).count() + 1;
 	let held = (lines(bytes_a) + lines(bytes_b))
 		.saturating_mul(LINE_BYTES)
 		.saturating_add(bytes_a.len() + bytes_b.len() + copies);
@@ -435,6 +441,15 @@ fn normalize_lines<'a>(
 ) -> Result<Vec<Cow<'a, str>>, crate::held::TooLong> {
 	let limit = crate::held::input_max();
 	let mut norm: Vec<Cow<'a, str>> = Vec::with_capacity(file.lines.len());
+	// The bytes a key holds of its own: its capacity when it is a copy, none
+	// when it borrows its line.
+	let copied = |key: &Cow<'_, str>| {
+		if let Cow::Owned(copy) = key {
+			copy.capacity()
+		} else {
+			0
+		}
+	};
 	for &line in &file.lines {
 		if opts.ignore_case {
 			crate::held::check_limit(held.saturating_add(line.len()), limit)?;
@@ -447,19 +462,13 @@ fn normalize_lines<'a>(
 	if file.missing_newline
 		&& let Some(last) = norm.last_mut()
 	{
-		let before = copied(last);
+		let before = copied(&*last);
 		crate::held::check_limit(held.saturating_add(last.len() + 1), limit)?;
 		last.to_mut().push('\0');
-		*held = held.saturating_add(copied(last).saturating_sub(before));
+		*held = held.saturating_add(copied(&*last).saturating_sub(before));
 		crate::held::check_limit(*held, limit)?;
 	}
 	Ok(norm)
-}
-
-/// The bytes `key` holds of its own: its capacity when it is a copy, none
-/// when it borrows its line.
-fn copied(key: &Cow<'_, str>) -> usize {
-	if let Cow::Owned(copy) = key { copy.capacity() } else { 0 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -564,13 +573,24 @@ fn diff_pair(
 	}
 	let text_a = String::from_utf8_lossy(bytes_a);
 	let text_b = String::from_utf8_lossy(bytes_b);
-	let copies = [&text_a, &text_b].iter().map(|text| if let Cow::Owned(copy) = text { copy.len() } else { 0 }).sum();
-	let mut held =
-		check_pair_held(bytes_a, bytes_b, copies).map_err(|error| format!("{}: {error}", name_b.display()))?;
+	let copies = [&text_a, &text_b]
+		.iter()
+		.map(|text| {
+			if let Cow::Owned(copy) = text {
+				copy.len()
+			} else {
+				0
+			}
+		})
+		.sum();
+	let mut held = check_pair_held(bytes_a, bytes_b, copies)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
 	let old = FileLines::split(&text_a);
 	let new = FileLines::split(&text_b);
-	let norm_a = normalize_lines(&old, opts, &mut held).map_err(|error| format!("{}: {error}", name_a.display()))?;
-	let norm_b = normalize_lines(&new, opts, &mut held).map_err(|error| format!("{}: {error}", name_b.display()))?;
+	let norm_a = normalize_lines(&old, opts, &mut held)
+		.map_err(|error| format!("{}: {error}", name_a.display()))?;
+	let norm_b = normalize_lines(&new, opts, &mut held)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
 	let ops = line_edits(&diff_line_tokens(&norm_a, &norm_b));
 	let suppressed: Vec<bool> =
 		ops.iter().map(|op| is_suppressed(op, &norm_a, &norm_b, opts)).collect();
@@ -1045,12 +1065,18 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		write_pair(dir.path(), &("x".repeat(2999) + "\n"), &("y".repeat(2999) + "\n"));
 		let (code, out, err) = run_in(dir.path(), "", &["a.txt", "b.txt"]);
-		assert_eq!((code, out.as_str(), err.as_str()), (2, "", "diff: b.txt: input longer than 4096 bytes\n"));
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(2, "", "diff: b.txt: input longer than 4096 bytes\n")
+		);
 		let (code, _, err) = run_in(dir.path(), &("y".repeat(2999) + "\n"), &["a.txt", "-"]);
 		assert_eq!((code, err.as_str()), (2, "diff: -: input longer than 4096 bytes\n"));
 		write_pair(dir.path(), &"\n".repeat(100), &("\n".repeat(99) + "z\n"));
 		let (code, out, err) = run_in(dir.path(), "", &["a.txt", "b.txt"]);
-		assert_eq!((code, out.as_str(), err.as_str()), (2, "", "diff: b.txt: input longer than 4096 bytes\n"));
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(2, "", "diff: b.txt: input longer than 4096 bytes\n")
+		);
 		write_pair(dir.path(), "one\n", "two\n");
 		let (code, out, err) = run_in(dir.path(), "", &["a.txt", "b.txt"]);
 		assert_eq!((code, out.as_str(), err.as_str()), (1, "1c1\n< one\n---\n> two\n", ""));
@@ -1067,10 +1093,16 @@ mod tests {
 	fn folded_copies_past_the_limit_fail_with_the_named_error() {
 		let dir = tempfile::tempdir().unwrap();
 		write_pair(dir.path(), &("A".repeat(1000) + "\n"), &("a".repeat(1000) + "\n"));
-		assert_eq!(run_in(dir.path(), "", &["-i", "a.txt", "b.txt"]), (0, String::new(), String::new()));
+		assert_eq!(
+			run_in(dir.path(), "", &["-i", "a.txt", "b.txt"]),
+			(0, String::new(), String::new())
+		);
 		let _limit = crate::held::TestLimit::set(4096);
 		let (code, out, err) = run_in(dir.path(), "", &["-i", "a.txt", "b.txt"]);
-		assert_eq!((code, out.as_str(), err.as_str()), (2, "", "diff: b.txt: input longer than 4096 bytes\n"));
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(2, "", "diff: b.txt: input longer than 4096 bytes\n")
+		);
 		let (code, _, err) = run_in(dir.path(), "", &["a.txt", "b.txt"]);
 		assert_eq!((code, err.as_str()), (1, ""));
 	}

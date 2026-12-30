@@ -412,7 +412,15 @@ fn tac(
 			Some(pattern) => buffer_tac_regex(&data, pattern, before, host).map_err(TacError::Write)?,
 			// The whole input is in the window, so nothing is read before it.
 			None => {
-				reverse_lines(data, 0, before, separator.as_encoded_bytes(), host, filename, |_, _| Ok(()))?;
+				reverse_lines(
+					data,
+					0,
+					before,
+					separator.as_encoded_bytes(),
+					host,
+					filename,
+					|_, _| Ok(()),
+				)?;
 			},
 		}
 	}
@@ -611,7 +619,9 @@ mod tests {
 		let (code, stdout, stderr) = run(root.clone(), "", &["long"]);
 		assert_eq!((code, stdout.as_str()), (1, ""));
 		assert_eq!(stderr, format!("tac: long: read error: input longer than {BLOCK} bytes\n"));
-		let lines: Vec<u8> = (0..3 * BLOCK).map(|i| if i % 100 == 99 { b'\n' } else { b'y' }).collect();
+		let lines: Vec<u8> = (0..3 * BLOCK)
+			.map(|i| if i % 100 == 99 { b'\n' } else { b'y' })
+			.collect();
 		fs::write(root.join("lines"), &lines).unwrap();
 		let (code, stdout, stderr) = run(root, "", &["lines"]);
 		assert_eq!((code, stderr.as_str()), (0, ""));

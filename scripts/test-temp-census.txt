@@ -15,15 +15,15 @@ scripts/test-temp-guard.ts gives each test file a temporary directory of its own
 changes the system's.
 
 ## Test, bench and test-helper files (packages/*/test/**, packages/*/bench/**)
-files read: 5120
-sites: 4028 in 1402 files
+files read: 5122
+sites: 4029 in 1403 files
 
 kind            sites  files  meaning
 literal-temp     1603    423  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
 fixed-temp         33     15  os.tmpdir() or TMPDIR/TMP/TEMP joined with only fixed parts
 dynamic-temp      148    108  os.tmpdir() or TMPDIR joined with a computed part, not through mkdtemp
 bare-temp          96     56  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
-owned-temp       1831    896  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
+owned-temp       1832    897  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
 restore-temp       16      9  TMPDIR saved to put it back
 literal-home      111     52  a string or template that starts with ~ or $HOME
 fixed-home         61     40  os.homedir(), HOME or an XDG_* directory joined with only fixed parts

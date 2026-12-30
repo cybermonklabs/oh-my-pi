@@ -62,1849 +62,2300 @@ impl Compressor {
 }
 
 mod buffer_hint {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// This file is part of the uutils coreutils package.
+	//
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-//! Heuristics for determining buffer size for external sorting.
-use std::{ffi::OsString, path::Path};
+	//! Heuristics for determining buffer size for external sorting.
+	use std::{ffi::OsString, path::Path};
 
-use pi_vfs::BlockingFs;
+	use pi_vfs::BlockingFs;
 
-// Heuristics to size the external sort buffer without overcommit memory.
-pub(crate) fn automatic_buffer_size(fs: &BlockingFs, files: &[OsString]) -> usize {
-	let file_hint = file_size_hint(fs, files);
-	let mem_hint = available_memory_hint();
+	// Heuristics to size the external sort buffer without overcommit memory.
+	pub(crate) fn automatic_buffer_size(fs: &BlockingFs, files: &[OsString]) -> usize {
+		let file_hint = file_size_hint(fs, files);
+		let mem_hint = available_memory_hint();
 
-	// Prefer the tighter bound when both hints exist, otherwise fall back to
-	// whichever hint is available.
-	let size = match (file_hint, mem_hint) {
-		(Some(file), Some(mem)) => file.min(mem),
-		(Some(file), None) => file,
-		(None, Some(mem)) => mem,
-		(None, None) => super::FALLBACK_AUTOMATIC_BUF_SIZE,
-	};
-	with_floor(size, mem_hint)
-}
-
-/// The automatic size keeps chunks of at least 8 MiB, two of them in
-/// memory, but no more than the memory hint allows: in a cgroup with a few
-/// MiB of headroom, the floor alone would pass the limit.
-fn with_floor(size: usize, mem_hint: Option<usize>) -> usize {
-	size.max(super::AUTOMATIC_BUF_FLOOR.min(mem_hint.unwrap_or(usize::MAX)))
-}
-
-fn file_size_hint(fs: &BlockingFs, files: &[OsString]) -> Option<usize> {
-	// Estimate total bytes across real files; non-regular inputs are skipped.
-	let mut total_bytes: u128 = 0;
-
-	for file in files {
-		if file == super::STDIN_FILE {
-			continue;
-		}
-
-		let Ok(metadata) = fs.metadata(Path::new(file)) else {
-			continue;
+		// Prefer the tighter bound when both hints exist, otherwise fall back to
+		// whichever hint is available.
+		let size = match (file_hint, mem_hint) {
+			(Some(file), Some(mem)) => file.min(mem),
+			(Some(file), None) => file,
+			(None, Some(mem)) => mem,
+			(None, None) => super::FALLBACK_AUTOMATIC_BUF_SIZE,
 		};
+		with_floor(size, mem_hint)
+	}
 
-		if !metadata.is_file() {
-			continue;
+	/// The automatic size keeps chunks of at least 8 MiB, two of them in
+	/// memory, but no more than the memory hint allows: in a cgroup with a few
+	/// MiB of headroom, the floor alone would pass the limit.
+	fn with_floor(size: usize, mem_hint: Option<usize>) -> usize {
+		size.max(super::AUTOMATIC_BUF_FLOOR.min(mem_hint.unwrap_or(usize::MAX)))
+	}
+
+	fn file_size_hint(fs: &BlockingFs, files: &[OsString]) -> Option<usize> {
+		// Estimate total bytes across real files; non-regular inputs are skipped.
+		let mut total_bytes: u128 = 0;
+
+		for file in files {
+			if file == super::STDIN_FILE {
+				continue;
+			}
+
+			let Ok(metadata) = fs.metadata(Path::new(file)) else {
+				continue;
+			};
+
+			if !metadata.is_file() {
+				continue;
+			}
+
+			total_bytes = total_bytes.saturating_add(metadata.len() as u128);
+
+			if total_bytes >= (super::MAX_AUTOMATIC_BUF_SIZE as u128) * 8 {
+				break;
+			}
 		}
 
-		total_bytes = total_bytes.saturating_add(metadata.len() as u128);
-
-		if total_bytes >= (super::MAX_AUTOMATIC_BUF_SIZE as u128) * 8 {
-			break;
+		if total_bytes == 0 {
+			return None;
 		}
+
+		let desired_bytes = desired_file_buffer_bytes(total_bytes);
+		Some(clamp_hint(desired_bytes))
 	}
 
-	if total_bytes == 0 {
-		return None;
+	fn available_memory_hint() -> Option<usize> {
+		let system = system_available_memory();
+		#[cfg(target_os = "linux")]
+		let system = match (system, linux_cgroup_memory_headroom()) {
+			(Some(system), Some(cgroup)) => Some(system.min(cgroup)),
+			(system, cgroup) => system.or(cgroup),
+		};
+		system.map(memory_hint)
 	}
 
-	let desired_bytes = desired_file_buffer_bytes(total_bytes);
-	Some(clamp_hint(desired_bytes))
-}
-
-fn available_memory_hint() -> Option<usize> {
-	let system = system_available_memory();
-	#[cfg(target_os = "linux")]
-	let system = match (system, linux_cgroup_memory_headroom()) {
-		(Some(system), Some(cgroup)) => Some(system.min(cgroup)),
-		(system, cgroup) => system.or(cgroup),
-	};
-	system.map(memory_hint)
-}
-
-/// A quarter of the `available` bytes, in the range the automatic size
-/// keeps. The smallest size it keeps, 512 KiB, is for a machine with memory
-/// to spare: where a quarter of what is available is less than that, the
-/// two chunks of that minimum take all of the memory instead of a quarter
-/// of it, and cross it below about 512 KiB. So the quarter stands there,
-/// down to no buffer at all.
-fn memory_hint(available: u128) -> usize {
-	let quarter = available / 4;
-	clamp_hint(quarter).min(usize::try_from(quarter).unwrap_or(usize::MAX))
-}
-
-#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
-fn system_available_memory() -> Option<u128> {
-	#[cfg(target_os = "linux")]
-	if let Some(bytes) =
-		std::fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(meminfo_available_bytes)
-	{
-		return Some(bytes);
+	/// A quarter of the `available` bytes, in the range the automatic size
+	/// keeps. The smallest size it keeps, 512 KiB, is for a machine with memory
+	/// to spare: where a quarter of what is available is less than that, the
+	/// two chunks of that minimum take all of the memory instead of a quarter
+	/// of it, and cross it below about 512 KiB. So the quarter stands there,
+	/// down to no buffer at all.
+	fn memory_hint(available: u128) -> usize {
+		let quarter = available / 4;
+		clamp_hint(quarter).min(usize::try_from(quarter).unwrap_or(usize::MAX))
 	}
 
-	physical_memory_bytes()
-}
-
-/// The memory available to start new work, from the text of
-/// `/proc/meminfo`: `MemAvailable`, or on kernels without it `MemFree +
-/// Buffers + Cached`. The file counts in KiB. (uucore's reader multiplied
-/// the procfs crate's values, already in bytes, by 1024 again, so available
-/// memory always gave the 1 GiB maximum; only a cgroup limit made the hint
-/// smaller.)
-#[cfg(any(target_os = "linux", test))]
-fn meminfo_available_bytes(meminfo: &str) -> Option<u128> {
-	let field = |name: &str| -> Option<u128> {
-		meminfo
-			.lines()
-			.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?
-			.split_ascii_whitespace()
-			.next()?
-			.parse::<u128>()
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input"
+	)]
+	fn system_available_memory() -> Option<u128> {
+		#[cfg(target_os = "linux")]
+		if let Some(bytes) = std::fs::read_to_string("/proc/meminfo")
 			.ok()
-	};
-	let kib = field("MemAvailable").filter(|&kib| kib > 0).or_else(|| {
-		let free = field("MemFree")? + field("Buffers").unwrap_or(0) + field("Cached").unwrap_or(0);
-		(free > 0).then_some(free)
-	})?;
-	Some(kib * 1024)
-}
+			.as_deref()
+			.and_then(meminfo_available_bytes)
+		{
+			return Some(bytes);
+		}
 
-/// Memory the process's cgroups still let it use. `/proc/meminfo` reports the
-/// whole machine, so in a container or a systemd scope with a lower limit a
-/// buffer sized from it gets the process killed.
-#[cfg(target_os = "linux")]
-#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
-fn linux_cgroup_memory_headroom() -> Option<u128> {
-	let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-	cgroup_memory_headroom(&membership, Path::new("/sys/fs/cgroup"))
-}
+		physical_memory_bytes()
+	}
 
-/// The smallest `limit - usage` over the cgroup named in `membership` (the
-/// text of `/proc/self/cgroup`) and its ancestors under `root`, where each
-/// limit is the lower of `memory.max` and `memory.high` (cgroup v2), or
-/// `memory.limit_in_bytes` (cgroup v1, mounted at `root/memory`). `None`
-/// when no cgroup on the path sets a limit.
-#[cfg(any(target_os = "linux", test))]
-fn cgroup_memory_headroom(membership: &str, root: &Path) -> Option<u128> {
-	for line in membership.lines() {
-		let mut fields = line.splitn(3, ':');
-		let (Some(_), Some(controllers), Some(path)) = (fields.next(), fields.next(), fields.next())
-		else {
-			continue;
+	/// The memory available to start new work, from the text of
+	/// `/proc/meminfo`: `MemAvailable`, or on kernels without it `MemFree +
+	/// Buffers + Cached`. The file counts in KiB. (uucore's reader multiplied
+	/// the procfs crate's values, already in bytes, by 1024 again, so available
+	/// memory always gave the 1 GiB maximum; only a cgroup limit made the hint
+	/// smaller.)
+	#[cfg(any(target_os = "linux", test))]
+	fn meminfo_available_bytes(meminfo: &str) -> Option<u128> {
+		let field = |name: &str| -> Option<u128> {
+			meminfo
+				.lines()
+				.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?
+				.split_ascii_whitespace()
+				.next()?
+				.parse::<u128>()
+				.ok()
 		};
-		let relative = path.trim_start_matches('/');
-		let headroom = if controllers.is_empty() {
-			// cgroup v2: one unified hierarchy.
-			headroom_along(&root.join(relative), root, &CGROUP_V2)
-		} else if controllers.split(',').any(|controller| controller == "memory") {
-			let base = root.join("memory");
-			headroom_along(&base.join(relative), &base, &CGROUP_V1)
-		} else {
+		let kib = field("MemAvailable").filter(|&kib| kib > 0).or_else(|| {
+			let free =
+				field("MemFree")? + field("Buffers").unwrap_or(0) + field("Cached").unwrap_or(0);
+			(free > 0).then_some(free)
+		})?;
+		Some(kib * 1024)
+	}
+
+	/// Memory the process's cgroups still let it use. `/proc/meminfo` reports
+	/// the whole machine, so in a container or a systemd scope with a lower
+	/// limit a buffer sized from it gets the process killed.
+	#[cfg(target_os = "linux")]
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input"
+	)]
+	fn linux_cgroup_memory_headroom() -> Option<u128> {
+		let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+		cgroup_memory_headroom(&membership, Path::new("/sys/fs/cgroup"))
+	}
+
+	/// The smallest `limit - usage` over the cgroup named in `membership` (the
+	/// text of `/proc/self/cgroup`) and its ancestors under `root`, where each
+	/// limit is the lower of `memory.max` and `memory.high` (cgroup v2), or
+	/// `memory.limit_in_bytes` (cgroup v1, mounted at `root/memory`). `None`
+	/// when no cgroup on the path sets a limit.
+	#[cfg(any(target_os = "linux", test))]
+	fn cgroup_memory_headroom(membership: &str, root: &Path) -> Option<u128> {
+		for line in membership.lines() {
+			let mut fields = line.splitn(3, ':');
+			let (Some(_), Some(controllers), Some(path)) =
+				(fields.next(), fields.next(), fields.next())
+			else {
+				continue;
+			};
+			let relative = path.trim_start_matches('/');
+			let headroom = if controllers.is_empty() {
+				// cgroup v2: one unified hierarchy.
+				headroom_along(&root.join(relative), root, &CGROUP_V2)
+			} else if controllers
+				.split(',')
+				.any(|controller| controller == "memory")
+			{
+				let base = root.join("memory");
+				headroom_along(&base.join(relative), &base, &CGROUP_V1)
+			} else {
+				None
+			};
+			if headroom.is_some() {
+				return headroom;
+			}
+		}
+		None
+	}
+
+	/// Where a cgroup version reports a memory limit and its use.
+	#[cfg(any(target_os = "linux", test))]
+	struct MemoryFiles {
+		limits:      &'static [&'static str],
+		usage:       &'static str,
+		/// The `memory.stat` field counting page cache the kernel reclaims under
+		/// pressure: usage includes it, though it is not taken.
+		reclaimable: &'static str,
+	}
+
+	#[cfg(any(target_os = "linux", test))]
+	const CGROUP_V2: MemoryFiles = MemoryFiles {
+		limits:      &["memory.max", "memory.high"],
+		usage:       "memory.current",
+		reclaimable: "inactive_file",
+	};
+
+	#[cfg(any(target_os = "linux", test))]
+	const CGROUP_V1: MemoryFiles = MemoryFiles {
+		limits:      &["memory.limit_in_bytes"],
+		usage:       "memory.usage_in_bytes",
+		reclaimable: "total_inactive_file",
+	};
+
+	/// Walks from `dir` up to `top`, returning the smallest headroom that any
+	/// level with a numeric limit allows.
+	#[cfg(any(target_os = "linux", test))]
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input"
+	)]
+	fn headroom_along(dir: &Path, top: &Path, files: &MemoryFiles) -> Option<u128> {
+		let read = |dir: &Path, name: &str| -> Option<u128> {
+			std::fs::read_to_string(dir.join(name))
+				.ok()?
+				.trim()
+				.parse()
+				.ok()
+		};
+		let reclaimable = |dir: &Path| -> Option<u128> {
+			let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+			stat.lines().find_map(|line| {
+				line
+					.strip_prefix(files.reclaimable)?
+					.strip_prefix(' ')?
+					.parse()
+					.ok()
+			})
+		};
+		let mut smallest: Option<u128> = None;
+		let mut level = Some(dir);
+		while let Some(dir) = level {
+			// v2's "max" does not parse and so sets no limit; v1's "unlimited" is
+			// a huge number that never wins the minimum.
+			if let Some(limit) = files.limits.iter().filter_map(|name| read(dir, name)).min() {
+				let usage = read(dir, files.usage)
+					.unwrap_or(0)
+					.saturating_sub(reclaimable(dir).unwrap_or(0));
+				let headroom = limit.saturating_sub(usage);
+				smallest = Some(smallest.map_or(headroom, |smallest| smallest.min(headroom)));
+			}
+			if dir == top {
+				break;
+			}
+			level = dir.parent().filter(|parent| parent.starts_with(top));
+		}
+		smallest
+	}
+
+	fn clamp_hint(bytes: u128) -> usize {
+		let min = super::MIN_AUTOMATIC_BUF_SIZE as u128;
+		let max = super::MAX_AUTOMATIC_BUF_SIZE as u128;
+		let clamped = bytes.clamp(min, max);
+		clamped.min(usize::MAX as u128) as usize
+	}
+
+	/// As in GNU sort, a buffer that holds a whole file allows for a line record
+	/// on every input byte; the chunk budget counts those records.
+	const WORST_CASE_PER_INPUT_BYTE: u128 = size_of::<super::Line>() as u128 + 1;
+
+	fn desired_file_buffer_bytes(total_bytes: u128) -> u128 {
+		if total_bytes == 0 {
+			return 0;
+		}
+
+		let max = super::MAX_AUTOMATIC_BUF_SIZE as u128;
+
+		if total_bytes <= max {
+			return total_bytes
+				.saturating_mul(WORST_CASE_PER_INPUT_BYTE)
+				.clamp(total_bytes, max);
+		}
+
+		let quarter = total_bytes / 4;
+		quarter.max(max)
+	}
+
+	pub(super) fn physical_memory_bytes() -> Option<u128> {
+		#[cfg(all(
+			target_family = "unix",
+			not(target_os = "redox"),
+			any(target_os = "linux", target_os = "android")
+		))]
+		{
+			physical_memory_bytes_unix()
+		}
+
+		#[cfg(any(
+			not(target_family = "unix"),
+			target_os = "redox",
+			not(any(target_os = "linux", target_os = "android"))
+		))]
+		{
+			// No portable or safe API is available here to detect total physical
+			// memory.
 			None
-		};
-		if headroom.is_some() {
-			return headroom;
 		}
 	}
-	None
-}
 
-/// Where a cgroup version reports a memory limit and its use.
-#[cfg(any(target_os = "linux", test))]
-struct MemoryFiles {
-	limits:      &'static [&'static str],
-	usage:       &'static str,
-	/// The `memory.stat` field counting page cache the kernel reclaims under
-	/// pressure: usage includes it, though it is not taken.
-	reclaimable: &'static str,
-}
-
-#[cfg(any(target_os = "linux", test))]
-const CGROUP_V2: MemoryFiles = MemoryFiles {
-	limits:      &["memory.max", "memory.high"],
-	usage:       "memory.current",
-	reclaimable: "inactive_file",
-};
-
-#[cfg(any(target_os = "linux", test))]
-const CGROUP_V1: MemoryFiles = MemoryFiles {
-	limits:      &["memory.limit_in_bytes"],
-	usage:       "memory.usage_in_bytes",
-	reclaimable: "total_inactive_file",
-};
-
-/// Walks from `dir` up to `top`, returning the smallest headroom that any
-/// level with a numeric limit allows.
-#[cfg(any(target_os = "linux", test))]
-#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
-fn headroom_along(dir: &Path, top: &Path, files: &MemoryFiles) -> Option<u128> {
-	let read = |dir: &Path, name: &str| -> Option<u128> {
-		std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
-	};
-	let reclaimable = |dir: &Path| -> Option<u128> {
-		let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
-		stat.lines().find_map(|line| line.strip_prefix(files.reclaimable)?.strip_prefix(' ')?.parse().ok())
-	};
-	let mut smallest: Option<u128> = None;
-	let mut level = Some(dir);
-	while let Some(dir) = level {
-		// v2's "max" does not parse and so sets no limit; v1's "unlimited" is
-		// a huge number that never wins the minimum.
-		if let Some(limit) = files.limits.iter().filter_map(|name| read(dir, name)).min() {
-			let usage = read(dir, files.usage)
-				.unwrap_or(0)
-				.saturating_sub(reclaimable(dir).unwrap_or(0));
-			let headroom = limit.saturating_sub(usage);
-			smallest = Some(smallest.map_or(headroom, |smallest| smallest.min(headroom)));
-		}
-		if dir == top {
-			break;
-		}
-		level = dir.parent().filter(|parent| parent.starts_with(top));
-	}
-	smallest
-}
-
-fn clamp_hint(bytes: u128) -> usize {
-	let min = super::MIN_AUTOMATIC_BUF_SIZE as u128;
-	let max = super::MAX_AUTOMATIC_BUF_SIZE as u128;
-	let clamped = bytes.clamp(min, max);
-	clamped.min(usize::MAX as u128) as usize
-}
-
-/// As in GNU sort, a buffer that holds a whole file allows for a line record
-/// on every input byte; the chunk budget counts those records.
-const WORST_CASE_PER_INPUT_BYTE: u128 = size_of::<super::Line>() as u128 + 1;
-
-fn desired_file_buffer_bytes(total_bytes: u128) -> u128 {
-	if total_bytes == 0 {
-		return 0;
-	}
-
-	let max = super::MAX_AUTOMATIC_BUF_SIZE as u128;
-
-	if total_bytes <= max {
-		return total_bytes.saturating_mul(WORST_CASE_PER_INPUT_BYTE).clamp(total_bytes, max);
-	}
-
-	let quarter = total_bytes / 4;
-	quarter.max(max)
-}
-
-pub(super) fn physical_memory_bytes() -> Option<u128> {
 	#[cfg(all(
 		target_family = "unix",
 		not(target_os = "redox"),
 		any(target_os = "linux", target_os = "android")
 	))]
-	{
-		physical_memory_bytes_unix()
+	fn physical_memory_bytes_unix() -> Option<u128> {
+		use nix::unistd::{SysconfVar, sysconf};
+
+		let pages = match sysconf(SysconfVar::_PHYS_PAGES) {
+			Ok(Some(pages)) if pages > 0 => u128::try_from(pages).ok()?,
+			_ => return None,
+		};
+
+		let page_size = match sysconf(SysconfVar::PAGE_SIZE) {
+			Ok(Some(page_size)) if page_size > 0 => u128::try_from(page_size).ok()?,
+			_ => return None,
+		};
+
+		Some(pages.saturating_mul(page_size))
 	}
 
-	#[cfg(any(
-		not(target_family = "unix"),
-		target_os = "redox",
-		not(any(target_os = "linux", target_os = "android"))
-	))]
-	{
-		// No portable or safe API is available here to detect total physical memory.
-		None
-	}
-}
+	#[cfg(test)]
+	mod tests {
+		use super::*;
 
-#[cfg(all(
-	target_family = "unix",
-	not(target_os = "redox"),
-	any(target_os = "linux", target_os = "android")
-))]
-fn physical_memory_bytes_unix() -> Option<u128> {
-	use nix::unistd::{SysconfVar, sysconf};
+		#[test]
+		fn desired_buffer_matches_total_when_small() {
+			let six_mebibytes = 6 * 1024 * 1024;
+			let expected = ((six_mebibytes as u128) * WORST_CASE_PER_INPUT_BYTE)
+				.clamp(six_mebibytes as u128, super::super::MAX_AUTOMATIC_BUF_SIZE as u128);
+			assert_eq!(desired_file_buffer_bytes(six_mebibytes as u128), expected);
+		}
 
-	let pages = match sysconf(SysconfVar::_PHYS_PAGES) {
-		Ok(Some(pages)) if pages > 0 => u128::try_from(pages).ok()?,
-		_ => return None,
-	};
+		#[test]
+		fn desired_buffer_caps_at_max_for_large_inputs() {
+			let large = 256 * 1024 * 1024; // 256 MiB
+			assert_eq!(
+				desired_file_buffer_bytes(large as u128),
+				super::super::MAX_AUTOMATIC_BUF_SIZE as u128
+			);
+		}
 
-	let page_size = match sysconf(SysconfVar::PAGE_SIZE) {
-		Ok(Some(page_size)) if page_size > 0 => u128::try_from(page_size).ok()?,
-		_ => return None,
-	};
+		// Failure mode: in a cgroup with 8 MiB of headroom, the 8 MiB chunk floor
+		// raised both chunks to 16 MiB together, over the cgroup's limit.
+		#[test]
+		fn the_automatic_floor_stays_under_the_memory_hint() {
+			const MIB: usize = 1024 * 1024;
+			// A small file, plenty of memory: the floor applies.
+			assert_eq!(with_floor(MIB / 2, Some(1024 * MIB)), 16 * MIB);
+			// No memory hint: the floor applies.
+			assert_eq!(with_floor(MIB / 2, None), 16 * MIB);
+			// 8 MiB of headroom gives a 2 MiB hint; the floor does not pass it.
+			assert_eq!(with_floor(2 * MIB, Some(2 * MIB)), 2 * MIB);
+			// A size above the floor is kept.
+			assert_eq!(with_floor(64 * MIB, Some(64 * MIB)), 64 * MIB);
+		}
 
-	Some(pages.saturating_mul(page_size))
-}
+		// Failure mode: the available-memory hint read procfs's byte counts as
+		// KiB, so a host with 3 GiB available got the 1 GiB maximum instead of a
+		// quarter of what is available.
+		#[test]
+		fn the_memory_hint_is_a_quarter_of_available_memory() {
+			const GIB: u128 = 1024 * 1024 * 1024;
+			let meminfo =
+				"MemTotal:       16384000 kB\nMemFree:          524288 kB\nMemAvailable:    3145728 \
+				 kB\nBuffers:           10240 kB\nCached:          2097152 kB\nSwapCached:            \
+				 0 kB\n";
+			let available = meminfo_available_bytes(meminfo).expect("MemAvailable");
+			assert_eq!(available, 3 * GIB);
+			assert_eq!(clamp_hint(available / 4), 768 * 1024 * 1024);
+			// Kernels before 3.14 have no MemAvailable.
+			let old = "MemTotal:       16384000 kB\nMemFree:          524288 kB\nBuffers:           \
+			           10240 kB\nCached:          2097152 kB\nSwapCached:       999999 kB\n";
+			assert_eq!(meminfo_available_bytes(old), Some((524_288 + 10_240 + 2_097_152) * 1024));
+		}
 
-#[cfg(test)]
-mod tests {
-	use super::*;
+		// Failure mode: the smallest automatic size, 512 KiB, was kept where a
+		// quarter of the memory available was less than that, so in a cgroup
+		// with a few hundred KiB of headroom the two chunks crossed its limit.
+		#[test]
+		fn the_memory_hint_keeps_a_small_cgroup_limit() {
+			const KIB: u128 = 1024;
+			// 400 KiB of headroom: a quarter of it, not the 512 KiB minimum.
+			assert_eq!(memory_hint(400 * KIB), 100 * 1024);
+			// Nothing left: no buffer. Each chunk still takes two records.
+			assert_eq!(memory_hint(0), 0);
+			// The minimum applies again where a quarter reaches it.
+			assert_eq!(memory_hint(2 * 1024 * KIB), 512 * 1024);
+			assert_eq!(memory_hint(8 * 1024 * KIB), 2 * 1024 * 1024);
+		}
 
-	#[test]
-	fn desired_buffer_matches_total_when_small() {
-		let six_mebibytes = 6 * 1024 * 1024;
-		let expected = ((six_mebibytes as u128) * WORST_CASE_PER_INPUT_BYTE)
-			.clamp(six_mebibytes as u128, super::super::MAX_AUTOMATIC_BUF_SIZE as u128);
-		assert_eq!(desired_file_buffer_bytes(six_mebibytes as u128), expected);
-	}
+		fn write_files(dir: &Path, files: &[(&str, &str)]) {
+			std::fs::create_dir_all(dir).unwrap();
+			for (name, contents) in files {
+				std::fs::write(dir.join(name), contents).unwrap();
+			}
+		}
 
-	#[test]
-	fn desired_buffer_caps_at_max_for_large_inputs() {
-		let large = 256 * 1024 * 1024; // 256 MiB
-		assert_eq!(
-			desired_file_buffer_bytes(large as u128),
-			super::super::MAX_AUTOMATIC_BUF_SIZE as u128
-		);
-	}
+		// Failure mode: the automatic buffer came from /proc/meminfo alone, so in
+		// a 2 GiB systemd scope on a large machine `sort` sized its chunks for
+		// the machine and the scope's OOM killer took the host process.
+		#[test]
+		fn cgroup_headroom_is_the_tightest_limit_on_the_path() {
+			let root = tempfile::tempdir().unwrap();
+			let root = root.path();
+			let scope = root.join("user.slice/app.scope");
+			write_files(root, &[("memory.current", "999999999999")]);
+			write_files(&root.join("user.slice"), &[
+				("memory.max", "8000"),
+				("memory.current", "3000"),
+			]);
+			write_files(&scope, &[
+				("memory.max", "max"),
+				("memory.high", "max"),
+				("memory.current", "1000"),
+			]);
+			let membership = "0::/user.slice/app.scope\n";
+			assert_eq!(
+				cgroup_memory_headroom(membership, root),
+				Some(5000),
+				"an ancestor's limit applies"
+			);
 
-	// Failure mode: in a cgroup with 8 MiB of headroom, the 8 MiB chunk floor
-	// raised both chunks to 16 MiB together, over the cgroup's limit.
-	#[test]
-	fn the_automatic_floor_stays_under_the_memory_hint() {
-		const MIB: usize = 1024 * 1024;
-		// A small file, plenty of memory: the floor applies.
-		assert_eq!(with_floor(MIB / 2, Some(1024 * MIB)), 16 * MIB);
-		// No memory hint: the floor applies.
-		assert_eq!(with_floor(MIB / 2, None), 16 * MIB);
-		// 8 MiB of headroom gives a 2 MiB hint; the floor does not pass it.
-		assert_eq!(with_floor(2 * MIB, Some(2 * MIB)), 2 * MIB);
-		// A size above the floor is kept.
-		assert_eq!(with_floor(64 * MIB, Some(64 * MIB)), 64 * MIB);
-	}
+			write_files(&scope, &[("memory.high", "2500")]);
+			assert_eq!(
+				cgroup_memory_headroom(membership, root),
+				Some(1500),
+				"memory.high counts as a limit"
+			);
 
-	// Failure mode: the available-memory hint read procfs's byte counts as
-	// KiB, so a host with 3 GiB available got the 1 GiB maximum instead of a
-	// quarter of what is available.
-	#[test]
-	fn the_memory_hint_is_a_quarter_of_available_memory() {
-		const GIB: u128 = 1024 * 1024 * 1024;
-		let meminfo = "MemTotal:       16384000 kB\nMemFree:          524288 kB\nMemAvailable:    3145728 kB\nBuffers:           10240 kB\nCached:          2097152 kB\nSwapCached:            0 kB\n";
-		let available = meminfo_available_bytes(meminfo).expect("MemAvailable");
-		assert_eq!(available, 3 * GIB);
-		assert_eq!(clamp_hint(available / 4), 768 * 1024 * 1024);
-		// Kernels before 3.14 have no MemAvailable.
-		let old = "MemTotal:       16384000 kB\nMemFree:          524288 kB\nBuffers:           10240 kB\nCached:          2097152 kB\nSwapCached:       999999 kB\n";
-		assert_eq!(meminfo_available_bytes(old), Some((524_288 + 10_240 + 2_097_152) * 1024));
-	}
+			write_files(&scope, &[("memory.current", "9000")]);
+			assert_eq!(
+				cgroup_memory_headroom(membership, root),
+				Some(0),
+				"usage past the limit leaves nothing"
+			);
 
-	// Failure mode: the smallest automatic size, 512 KiB, was kept where a
-	// quarter of the memory available was less than that, so in a cgroup
-	// with a few hundred KiB of headroom the two chunks crossed its limit.
-	#[test]
-	fn the_memory_hint_keeps_a_small_cgroup_limit() {
-		const KIB: u128 = 1024;
-		// 400 KiB of headroom: a quarter of it, not the 512 KiB minimum.
-		assert_eq!(memory_hint(400 * KIB), 100 * 1024);
-		// Nothing left: no buffer. Each chunk still takes two records.
-		assert_eq!(memory_hint(0), 0);
-		// The minimum applies again where a quarter reaches it.
-		assert_eq!(memory_hint(2 * 1024 * KIB), 512 * 1024);
-		assert_eq!(memory_hint(8 * 1024 * KIB), 2 * 1024 * 1024);
-	}
+			// Page cache the kernel can reclaim is not taken.
+			write_files(&scope, &[("memory.stat", "anon 500\nactive_file 7\ninactive_file 8500\n")]);
+			assert_eq!(
+				cgroup_memory_headroom(membership, root),
+				Some(2000),
+				"inactive file cache is free"
+			);
 
-	fn write_files(dir: &Path, files: &[(&str, &str)]) {
-		std::fs::create_dir_all(dir).unwrap();
-		for (name, contents) in files {
-			std::fs::write(dir.join(name), contents).unwrap();
+			// cgroup v1 keeps the memory controller in a hierarchy of its own.
+			let v1 = root.join("memory/job");
+			write_files(&v1, &[
+				("memory.limit_in_bytes", "4096"),
+				("memory.usage_in_bytes", "1536"),
+				("memory.stat", "inactive_file 99\ntotal_inactive_file 512\n"),
+			]);
+			write_files(&root.join("memory"), &[("memory.limit_in_bytes", "9223372036854771712")]);
+			assert_eq!(
+				cgroup_memory_headroom("4:cpu,cpuacct:/job\n3:memory:/job\n", root),
+				Some(3072)
+			);
+
+			let unlimited = root.join("free.scope");
+			write_files(&unlimited, &[("memory.max", "max"), ("memory.current", "1000")]);
+			assert_eq!(cgroup_memory_headroom("0::/free.scope\n", root), None, "no limit, no cap");
 		}
 	}
-
-	// Failure mode: the automatic buffer came from /proc/meminfo alone, so in
-	// a 2 GiB systemd scope on a large machine `sort` sized its chunks for the
-	// machine and the scope's OOM killer took the host process.
-	#[test]
-	fn cgroup_headroom_is_the_tightest_limit_on_the_path() {
-		let root = tempfile::tempdir().unwrap();
-		let root = root.path();
-		let scope = root.join("user.slice/app.scope");
-		write_files(root, &[("memory.current", "999999999999")]);
-		write_files(&root.join("user.slice"), &[("memory.max", "8000"), ("memory.current", "3000")]);
-		write_files(&scope, &[("memory.max", "max"), ("memory.high", "max"), ("memory.current", "1000")]);
-		let membership = "0::/user.slice/app.scope\n";
-		assert_eq!(cgroup_memory_headroom(membership, root), Some(5000), "an ancestor's limit applies");
-
-		write_files(&scope, &[("memory.high", "2500")]);
-		assert_eq!(cgroup_memory_headroom(membership, root), Some(1500), "memory.high counts as a limit");
-
-		write_files(&scope, &[("memory.current", "9000")]);
-		assert_eq!(cgroup_memory_headroom(membership, root), Some(0), "usage past the limit leaves nothing");
-
-		// Page cache the kernel can reclaim is not taken.
-		write_files(&scope, &[("memory.stat", "anon 500\nactive_file 7\ninactive_file 8500\n")]);
-		assert_eq!(cgroup_memory_headroom(membership, root), Some(2000), "inactive file cache is free");
-
-		// cgroup v1 keeps the memory controller in a hierarchy of its own.
-		let v1 = root.join("memory/job");
-		write_files(&v1, &[
-			("memory.limit_in_bytes", "4096"),
-			("memory.usage_in_bytes", "1536"),
-			("memory.stat", "inactive_file 99\ntotal_inactive_file 512\n"),
-		]);
-		write_files(&root.join("memory"), &[("memory.limit_in_bytes", "9223372036854771712")]);
-		assert_eq!(cgroup_memory_headroom("4:cpu,cpuacct:/job\n3:memory:/job\n", root), Some(3072));
-
-		let unlimited = root.join("free.scope");
-		write_files(&unlimited, &[("memory.max", "max"), ("memory.current", "1000")]);
-		assert_eq!(cgroup_memory_headroom("0::/free.scope\n", root), None, "no limit, no cap");
-	}
-}
-
 }
 mod check {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// This file is part of the uutils coreutils package.
+	//
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-//! Check if a file is ordered
+	//! Check if a file is ordered
 
-use std::{cmp::Ordering, ffi::OsStr, io::Read, iter, thread};
+	use std::{cmp::Ordering, ffi::OsStr, io::Read, iter, thread};
 
-use flume::{Receiver, Sender};
-use pi_vfs::BlockingFs;
+	use flume::{Receiver, Sender};
+	use pi_vfs::BlockingFs;
 
-use super::{
-	AtomicOrdering, GlobalSettings, SortError, SortResult,
-	chunks::{self, Chunk, RecycledChunk},
-	compare_by, open,
-};
-
-/// Check if the file at `path` is ordered.
-///
-/// # Returns
-///
-/// The code we should exit with.
-pub fn check(fs: &BlockingFs, path: &OsStr, settings: &GlobalSettings) -> SortResult<()> {
-	let max_allowed_cmp = if settings.unique {
-		// If `unique` is enabled, the previous line must compare _less_ to the next
-		// one.
-		Ordering::Less
-	} else {
-		// Otherwise, the line previous line must compare _less or equal_ to the next
-		// one.
-		Ordering::Equal
+	use super::{
+		AtomicOrdering, GlobalSettings, SortError, SortResult,
+		chunks::{self, Chunk, RecycledChunk},
+		compare_by, open,
 	};
-	let file = open(fs, path)?;
-	let (recycled_sender, recycled_receiver) = flume::bounded(2);
-	let (loaded_sender, loaded_receiver) = flume::bounded(2);
-	// Its error (a read error, a line past the held-input limit) ends the
-	// chunks early, which would pass for the end of an input in order: it is
-	// reported once the chunks stop.
-	let reading = thread::spawn({
-		let settings = settings.clone();
-		move || reader(file, &recycled_receiver, &loaded_sender, &settings)
-	});
-	for _ in 0..2 {
-		let _ = recycled_sender.send(RecycledChunk::new(if settings.buffer_size < 100 * 1024 {
-			// when the buffer size is smaller than 100KiB we choose it instead of the
-			// default. this improves testability.
-			settings.buffer_size
+
+	/// Check if the file at `path` is ordered.
+	///
+	/// # Returns
+	///
+	/// The code we should exit with.
+	pub fn check(fs: &BlockingFs, path: &OsStr, settings: &GlobalSettings) -> SortResult<()> {
+		let max_allowed_cmp = if settings.unique {
+			// If `unique` is enabled, the previous line must compare _less_ to the
+			// next one.
+			Ordering::Less
 		} else {
-			100 * 1024
-		}));
-	}
+			// Otherwise, the line previous line must compare _less or equal_ to
+			// the next one.
+			Ordering::Equal
+		};
+		let file = open(fs, path)?;
+		let (recycled_sender, recycled_receiver) = flume::bounded(2);
+		let (loaded_sender, loaded_receiver) = flume::bounded(2);
+		// Its error (a read error, a line past the held-input limit) ends the
+		// chunks early, which would pass for the end of an input in order: it is
+		// reported once the chunks stop.
+		let reading = thread::spawn({
+			let settings = settings.clone();
+			move || reader(file, &recycled_receiver, &loaded_sender, &settings)
+		});
+		for _ in 0..2 {
+			let _ = recycled_sender.send(RecycledChunk::new(if settings.buffer_size < 100 * 1024 {
+				// when the buffer size is smaller than 100KiB we choose it instead
+				// of the default. this improves testability.
+				settings.buffer_size
+			} else {
+				100 * 1024
+			}));
+		}
 
-	let mut prev_chunk: Option<Chunk> = None;
-	let mut line_idx = 0;
-	while let Ok(chunk) = loaded_receiver.recv() {
-		line_idx += 1;
-		if let Some(prev_chunk) = prev_chunk.take() {
-			// Check if the first element of the new chunk is greater than the last
-			// element from the previous chunk
-			let prev_last = prev_chunk.lines().last().unwrap();
-			let new_first = chunk.lines().first().unwrap();
+		let mut prev_chunk: Option<Chunk> = None;
+		let mut line_idx = 0;
+		while let Ok(chunk) = loaded_receiver.recv() {
+			line_idx += 1;
+			if let Some(prev_chunk) = prev_chunk.take() {
+				// Check if the first element of the new chunk is greater than the
+				// last element from the previous chunk
+				let prev_last = prev_chunk.lines().last().unwrap();
+				let new_first = chunk.lines().first().unwrap();
 
-			if compare_by(prev_last, new_first, settings, prev_chunk.line_data(), chunk.line_data())
-				> max_allowed_cmp
-			{
-				return Err(
-					SortError::Disorder {
+				if compare_by(prev_last, new_first, settings, prev_chunk.line_data(), chunk.line_data())
+					> max_allowed_cmp
+				{
+					return Err(SortError::Disorder {
 						file:        path.to_owned(),
 						line_number: line_idx,
 						line:        String::from_utf8_lossy(new_first.line).into_owned(),
 						silent:      settings.check_silent,
-					}
-					.into(),
-				);
+					});
+				}
+				let _ = recycled_sender.send(prev_chunk.recycle());
 			}
-			let _ = recycled_sender.send(prev_chunk.recycle());
-		}
 
-		for [a, b] in chunk.lines().array_windows() {
-			line_idx += 1;
-			if compare_by(a, b, settings, chunk.line_data(), chunk.line_data()) > max_allowed_cmp {
-				return Err(
-					SortError::Disorder {
+			for [a, b] in chunk.lines().array_windows() {
+				line_idx += 1;
+				if compare_by(a, b, settings, chunk.line_data(), chunk.line_data()) > max_allowed_cmp {
+					return Err(SortError::Disorder {
 						file:        path.to_owned(),
 						line_number: line_idx,
 						line:        String::from_utf8_lossy(b.line).into_owned(),
 						silent:      settings.check_silent,
-					}
-					.into(),
-				);
+					});
+				}
+			}
+
+			prev_chunk = Some(chunk);
+		}
+		// The reader stops at cancellation, which would pass for the end of an
+		// input in order.
+		if settings.cancel.load(AtomicOrdering::Relaxed) {
+			return Err(SortError::Cancelled);
+		}
+		// The chunks stopped, so the reader has returned or is returning.
+		match reading.join() {
+			Ok(read) => read,
+			Err(panic) => std::panic::resume_unwind(panic),
+		}
+	}
+
+	/// The function running on the reader thread.
+	fn reader(
+		mut file: Box<dyn Read + Send>,
+		receiver: &Receiver<RecycledChunk>,
+		sender: &Sender<Chunk>,
+		settings: &GlobalSettings,
+	) -> SortResult<()> {
+		let mut carry_over = vec![];
+		while let Ok(recycled_chunk) = receiver.recv() {
+			if settings.cancel.load(AtomicOrdering::Relaxed) {
+				break;
+			}
+			let should_continue = chunks::read(
+				sender,
+				recycled_chunk,
+				None,
+				&mut carry_over,
+				&mut file,
+				&mut iter::empty(),
+				settings.line_ending.into(),
+				settings,
+			)?;
+			if !should_continue {
+				break;
 			}
 		}
-
-		prev_chunk = Some(chunk);
+		Ok(())
 	}
-	// The reader stops at cancellation, which would pass for the end of an
-	// input in order.
-	if settings.cancel.load(AtomicOrdering::Relaxed) {
-		return Err(SortError::Cancelled);
-	}
-	// The chunks stopped, so the reader has returned or is returning.
-	match reading.join() {
-		Ok(read) => read,
-		Err(panic) => std::panic::resume_unwind(panic),
-	}
-}
-
-/// The function running on the reader thread.
-fn reader(
-	mut file: Box<dyn Read + Send>,
-	receiver: &Receiver<RecycledChunk>,
-	sender: &Sender<Chunk>,
-	settings: &GlobalSettings,
-) -> SortResult<()> {
-	let mut carry_over = vec![];
-	while let Ok(recycled_chunk) = receiver.recv() {
-		if settings.cancel.load(AtomicOrdering::Relaxed) {
-			break;
-		}
-		let should_continue = chunks::read(
-			sender,
-			recycled_chunk,
-			None,
-			&mut carry_over,
-			&mut file,
-			&mut iter::empty(),
-			settings.line_ending.into(),
-			settings,
-		)?;
-		if !should_continue {
-			break;
-		}
-	}
-	Ok(())
-}
-
 }
 mod chunks {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// This file is part of the uutils coreutils package.
+	//
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-//! Utilities for reading files as chunks.
+	//! Utilities for reading files as chunks.
 
-#![allow(dead_code, reason = "Chunk's self-referential storage exposes upstream recycling accessors")]
+	#![allow(
+		dead_code,
+		reason = "Chunk's self-referential storage exposes upstream recycling accessors"
+	)]
 
-use std::{
-	io::{ErrorKind, Read},
-	ops::Range,
-};
+	use std::{
+		io::{ErrorKind, Read},
+		ops::Range,
+	};
 
-use flume::Sender;
-use memchr::{memchr_iter, memrchr};
-use self_cell::self_cell;
+	use flume::Sender;
+	use memchr::{memchr_iter, memrchr};
+	use self_cell::self_cell;
 
-use super::{
-	AtomicOrdering, GeneralBigDecimalParseResult, GlobalSettings, Line, SortMode, SortError, SortResult,
-	numeric_str_cmp::NumInfo,
-};
+	use super::{
+		AtomicOrdering, GeneralBigDecimalParseResult, GlobalSettings, Line, SortError, SortMode,
+		SortResult, numeric_str_cmp::NumInfo,
+	};
 
-const ALLOC_CHUNK_SIZE: usize = 64 * 1024;
-/// A read asks for at least this much, also where the budget is smaller: a
-/// chunk takes at least two records, whatever its budget says.
-const MIN_READ_SIZE: usize = 4 * 1024;
-/// Collation sort keys measured at most 2.5 bytes per input byte (upper
-/// case, punctuation, invalid UTF-8) plus 6 bytes of level separators.
-const COLLATION_KEY_BYTES_PER_BYTE: usize = 3;
-const COLLATION_KEY_FIXED_BYTES: usize = 8;
-/// The smallest heap block holding a parsed `-g` number's digits.
-const BIG_NUMBER_ALLOCATION: usize = 32;
+	const ALLOC_CHUNK_SIZE: usize = 64 * 1024;
+	/// A read asks for at least this much, also where the budget is smaller: a
+	/// chunk takes at least two records, whatever its budget says.
+	const MIN_READ_SIZE: usize = 4 * 1024;
+	/// Collation sort keys measured at most 2.5 bytes per input byte (upper
+	/// case, punctuation, invalid UTF-8) plus 6 bytes of level separators.
+	const COLLATION_KEY_BYTES_PER_BYTE: usize = 3;
+	const COLLATION_KEY_FIXED_BYTES: usize = 8;
+	/// The smallest heap block holding a parsed `-g` number's digits.
+	const BIG_NUMBER_ALLOCATION: usize = 32;
 
-/// What a chunk holds in memory, as counted against its budget: its input
-/// buffer, and the data derived from its records. Each record costs
-/// `per_record` (its [`Line`], key data, and a stable sort's scratch) and
-/// each input byte `derived_per_byte` (the sort-key bytes derived from it).
-/// Until the records reuse them, the vectors recycled from the previous chunk
-/// still hold `recycled` bytes of derived data.
-#[derive(Clone, Copy, Debug)]
-struct ChunkCost {
-	derived_per_byte: usize,
-	per_record:       usize,
-	recycled:         usize,
-}
-
-impl ChunkCost {
-	fn new(settings: &GlobalSettings, recycled: usize) -> Self {
-		let precomputed = &settings.precomputed;
-		// A number's digits take at most one byte per input byte.
-		let mut derived_per_byte = precomputed.floats_per_line;
-		let mut per_record = size_of::<Line>()
-			+ precomputed.selections_per_line * size_of::<&[u8]>()
-			+ precomputed.num_infos_per_line * size_of::<NumInfo>()
-			+ precomputed.floats_per_line * (size_of::<GeneralBigDecimalParseResult>() + BIG_NUMBER_ALLOCATION);
-		if settings.mode == SortMode::Numeric {
-			per_record += size_of::<Option<f64>>();
-		}
-		if precomputed.fast_locale_collation {
-			derived_per_byte += COLLATION_KEY_BYTES_PER_BYTE;
-			per_record += size_of::<usize>() + COLLATION_KEY_FIXED_BYTES;
-		}
-		if settings.stable || settings.unique {
-			// rayon's stable sort copies the lines into a scratch vector.
-			per_record += size_of::<Line>();
-		}
-		Self { derived_per_byte, per_record, recycled }
+	/// What a chunk holds in memory, as counted against its budget: its input
+	/// buffer, and the data derived from its records. Each record costs
+	/// `per_record` (its [`Line`], key data, and a stable sort's scratch) and
+	/// each input byte `derived_per_byte` (the sort-key bytes derived from it).
+	/// Until the records reuse them, the vectors recycled from the previous
+	/// chunk still hold `recycled` bytes of derived data.
+	#[derive(Clone, Copy, Debug)]
+	struct ChunkCost {
+		derived_per_byte: usize,
+		per_record:       usize,
+		recycled:         usize,
 	}
 
-	/// The memory of a chunk whose `buffer`-byte input buffer holds `bytes`
-	/// in `records`.
-	fn of_chunk(self, buffer: usize, bytes: usize, records: usize) -> usize {
-		let derived = bytes
-			.saturating_mul(self.derived_per_byte)
-			.saturating_add(records.saturating_mul(self.per_record));
-		buffer.max(bytes).saturating_add(derived.max(self.recycled))
-	}
-
-	/// Input bytes such a chunk may still take without passing `budget`,
-	/// should every one of them end a record.
-	fn room(self, budget: usize, buffer: usize, bytes: usize, records: usize) -> usize {
-		budget.saturating_sub(self.of_chunk(buffer, bytes, records))
-			/ (1 + self.derived_per_byte + self.per_record)
-	}
-}
-
-self_cell!(
-	 /// The chunk that is passed around between threads.
-	 pub struct Chunk {
-		  owner: Vec<u8>,
-
-		  #[covariant]
-		  dependent: ChunkContents,
-	 }
-
-	 impl {Debug}
-);
-
-#[derive(Debug)]
-pub struct ChunkContents<'a> {
-	pub lines:        Vec<Line<'a>>,
-	pub line_data:    LineData<'a>,
-	pub token_buffer: Vec<Range<usize>>,
-}
-
-#[derive(Debug, Default)]
-pub struct LineData<'a> {
-	pub selections:           Vec<&'a [u8]>,
-	pub num_infos:            Vec<NumInfo>,
-	pub parsed_floats:        Vec<GeneralBigDecimalParseResult>,
-	pub line_num_floats:      Vec<Option<f64>>,
-	/// Arena buffer holding all collation sort keys concatenated.
-	pub collation_key_buffer: Vec<u8>,
-	/// End offsets into `collation_key_buffer` for each line's sort key.
-	pub collation_key_ends:   Vec<usize>,
-}
-
-impl LineData<'_> {
-	/// Get the collation sort key for a line at the given index.
-	pub fn collation_key(&self, index: usize) -> &[u8] {
-		let start = if index == 0 {
-			0
-		} else {
-			self.collation_key_ends[index - 1]
-		};
-		let end = self.collation_key_ends[index];
-		&self.collation_key_buffer[start..end]
-	}
-}
-
-impl Chunk {
-	/// Destroy this chunk and return its components to be reused.
-	pub fn recycle(mut self) -> RecycledChunk {
-		let mut recycled_contents = self.with_dependent_mut(|_, contents| {
-			contents.lines.clear();
-			contents.line_data.selections.clear();
-			contents.line_data.num_infos.clear();
-			contents.line_data.parsed_floats.clear();
-			contents.line_data.line_num_floats.clear();
-			contents.line_data.collation_key_buffer.clear();
-			contents.line_data.collation_key_ends.clear();
-			contents.token_buffer.clear();
-			let lines = unsafe {
-				// SAFETY: It is safe to (temporarily) transmute to a vector of lines with a
-				// longer lifetime, because the vector is empty.
-				// Transmuting is necessary to make recycling possible. See https://github.com/rust-lang/rfcs/pull/2802
-				// for a rfc to make this unnecessary. Its example is similar to the code here.
-				std::mem::transmute::<Vec<Line<'_>>, Vec<Line<'static>>>(std::mem::take(
-					&mut contents.lines,
-				))
-			};
-			let selections = unsafe {
-				// SAFETY: (same as above) It is safe to (temporarily) transmute to a vector of
-				// &str with a longer lifetime, because the vector is empty.
-				std::mem::transmute::<Vec<&'_ [u8]>, Vec<&'static [u8]>>(std::mem::take(
-					&mut contents.line_data.selections,
-				))
-			};
-			RecycledChunk {
-				lines,
-				selections,
-				num_infos: std::mem::take(&mut contents.line_data.num_infos),
-				parsed_floats: std::mem::take(&mut contents.line_data.parsed_floats),
-				line_num_floats: std::mem::take(&mut contents.line_data.line_num_floats),
-				collation_key_buffer: std::mem::take(&mut contents.line_data.collation_key_buffer),
-				collation_key_ends: std::mem::take(&mut contents.line_data.collation_key_ends),
-				token_buffer: std::mem::take(&mut contents.token_buffer),
-				// buffer is set below after we consume `self`
-				buffer: Vec::new(),
+	impl ChunkCost {
+		fn new(settings: &GlobalSettings, recycled: usize) -> Self {
+			let precomputed = &settings.precomputed;
+			// A number's digits take at most one byte per input byte.
+			let mut derived_per_byte = precomputed.floats_per_line;
+			let mut per_record = size_of::<Line>()
+				+ precomputed.selections_per_line * size_of::<&[u8]>()
+				+ precomputed.num_infos_per_line * size_of::<NumInfo>()
+				+ precomputed.floats_per_line
+					* (size_of::<GeneralBigDecimalParseResult>() + BIG_NUMBER_ALLOCATION);
+			if settings.mode == SortMode::Numeric {
+				per_record += size_of::<Option<f64>>();
 			}
-		});
-		recycled_contents.buffer = self.into_owner();
-		recycled_contents
-	}
+			if precomputed.fast_locale_collation {
+				derived_per_byte += COLLATION_KEY_BYTES_PER_BYTE;
+				per_record += size_of::<usize>() + COLLATION_KEY_FIXED_BYTES;
+			}
+			if settings.stable || settings.unique {
+				// rayon's stable sort copies the lines into a scratch vector.
+				per_record += size_of::<Line>();
+			}
+			Self { derived_per_byte, per_record, recycled }
+		}
 
-	pub fn lines(&self) -> &Vec<Line<'_>> {
-		&self.borrow_dependent().lines
-	}
+		/// The memory of a chunk whose `buffer`-byte input buffer holds `bytes`
+		/// in `records`.
+		fn of_chunk(self, buffer: usize, bytes: usize, records: usize) -> usize {
+			let derived = bytes
+				.saturating_mul(self.derived_per_byte)
+				.saturating_add(records.saturating_mul(self.per_record));
+			buffer.max(bytes).saturating_add(derived.max(self.recycled))
+		}
 
-	pub fn line_data(&self) -> &LineData<'_> {
-		&self.borrow_dependent().line_data
-	}
-}
-
-pub struct RecycledChunk {
-	lines:                Vec<Line<'static>>,
-	selections:           Vec<&'static [u8]>,
-	num_infos:            Vec<NumInfo>,
-	parsed_floats:        Vec<GeneralBigDecimalParseResult>,
-	line_num_floats:      Vec<Option<f64>>,
-	collation_key_buffer: Vec<u8>,
-	collation_key_ends:   Vec<usize>,
-	token_buffer:         Vec<Range<usize>>,
-	buffer:               Vec<u8>,
-}
-
-impl RecycledChunk {
-	pub fn new(capacity: usize) -> Self {
-		Self {
-			lines:                Vec::new(),
-			selections:           Vec::new(),
-			num_infos:            Vec::new(),
-			parsed_floats:        Vec::new(),
-			line_num_floats:      Vec::new(),
-			collation_key_buffer: Vec::new(),
-			collation_key_ends:   Vec::new(),
-			token_buffer:         Vec::new(),
-			buffer:               vec![0; capacity],
+		/// Input bytes such a chunk may still take without passing `budget`,
+		/// should every one of them end a record.
+		fn room(self, budget: usize, buffer: usize, bytes: usize, records: usize) -> usize {
+			budget.saturating_sub(self.of_chunk(buffer, bytes, records))
+				/ (1 + self.derived_per_byte + self.per_record)
 		}
 	}
-}
 
-/// Read a chunk, parse lines and send them.
-///
-/// No empty chunk will be sent. If we reach the end of the input, `false` is
-/// returned. However, if this function returns `true`, it is not guaranteed
-/// that there is still input left: If the input fits _exactly_ into a buffer,
-/// we will only notice that there's nothing more to read at the next
-/// invocation. In case there is no input left, nothing will be sent.
-///
-/// # Arguments
-///
-/// (see also `read_to_chunk` for a more detailed documentation)
-///
-/// * `sender`: The sender to send the lines to the sorter.
-/// * `recycled_chunk`: The recycled chunk, as returned by `Chunk::recycle`.
-///   (i.e. `buffer.len()` should be equal to `buffer.capacity()`)
-/// * `budget`: The memory the chunk may hold, counted by [`ChunkCost`]: its
-///   input buffer and the data derived from its records. The buffer grows
-///   until the chunk reaches it. If None, the buffer does not grow, unless
-///   needed to read at least two lines.
-/// * `carry_over`: The bytes that must be carried over in between invocations.
-/// * `file`: The current file.
-/// * `next_files`: What `file` should be updated to next.
-/// * `separator`: The line separator.
-/// * `settings`: The global settings.
-#[allow(clippy::too_many_arguments)]
-pub fn read<T: Read>(
-	sender: &Sender<Chunk>,
-	recycled_chunk: RecycledChunk,
-	budget: Option<usize>,
-	carry_over: &mut Vec<u8>,
-	file: &mut T,
-	next_files: &mut impl Iterator<Item = SortResult<T>>,
-	separator: u8,
-	settings: &GlobalSettings,
-) -> SortResult<bool> {
-	let RecycledChunk {
-		lines,
-		selections,
-		num_infos,
-		parsed_floats,
-		line_num_floats,
-		collation_key_buffer,
-		collation_key_ends,
-		mut token_buffer,
-		mut buffer,
-	} = recycled_chunk;
-	if buffer.len() < carry_over.len() {
-		// Separate carry_over and copy them to avoid cost of 0 fill buffer.
-		// Exactly, as `Vec`'s growth would reserve more than the budget counts.
-		buffer.reserve_exact(carry_over.len() - buffer.len());
-		buffer.extend_from_slice(&carry_over[buffer.len()..]);
-	}
-	buffer[..carry_over.len()].copy_from_slice(carry_over);
-	let start_offset = carry_over.len();
-	// The buffer holds those bytes now, so the reader's copy of them goes
-	// back to the allocator instead of staying beside the chunk it reads.
-	carry_over.clear();
-	carry_over.shrink_to_fit();
-	let budget = budget.map(|budget| {
-		let recycled = lines.capacity() * size_of::<Line>()
-			+ selections.capacity() * size_of::<&[u8]>()
-			+ num_infos.capacity() * size_of::<NumInfo>()
-			+ parsed_floats.capacity() * size_of::<GeneralBigDecimalParseResult>()
-			+ line_num_floats.capacity() * size_of::<Option<f64>>()
-			+ collation_key_buffer.capacity()
-			+ collation_key_ends.capacity() * size_of::<usize>();
-		(budget, ChunkCost::new(settings, recycled))
-	});
-	let fill = read_to_buffer(
-		file,
-		next_files,
-		&mut buffer,
-		budget,
-		start_offset,
-		separator,
-		&settings.cancel,
-		settings.input_max,
-	)?;
-	// The bytes read past this chunk's end wait for the next one, in a copy
-	// of exactly their size: the reader holds it while the chunk is sorted.
-	let carried = fill.filled - fill.complete;
-	fit(carry_over, carried);
-	carry_over.extend_from_slice(&buffer[fill.complete..fill.filled]);
-	if budget.is_some() {
-		// The buffer keeps the length of the largest chunk so far; a chunk of
-		// shorter lines does not need it.
-		buffer.truncate(fill.complete);
-		buffer.shrink_to_fit();
-	}
-	if settings.cancel.load(AtomicOrdering::Relaxed) {
-		return Ok(false);
+	self_cell!(
+		 /// The chunk that is passed around between threads.
+		 pub struct Chunk {
+			  owner: Vec<u8>,
+
+			  #[covariant]
+			  dependent: ChunkContents,
+		 }
+
+		 impl {Debug}
+	);
+
+	#[derive(Debug)]
+	pub struct ChunkContents<'a> {
+		pub lines:        Vec<Line<'a>>,
+		pub line_data:    LineData<'a>,
+		pub token_buffer: Vec<Range<usize>>,
 	}
 
-	let read = fill.complete;
-	if read != 0 {
-		// The lines end at separators, apart from an unterminated last line
-		// of the input.
-		let line_count = fill.separators + usize::from(buffer[read - 1] != separator);
-		let payload: SortResult<Chunk> = Chunk::try_new(buffer, |buffer| {
-			let selections = unsafe {
-				// SAFETY: It is safe to transmute to an empty vector of selections with shorter
-				// lifetime. It was only temporarily transmuted to a Vec<Line<'static>> to
-				// make recycling possible.
-				std::mem::transmute::<Vec<&'static [u8]>, Vec<&'_ [u8]>>(selections)
+	#[derive(Debug, Default)]
+	pub struct LineData<'a> {
+		pub selections:           Vec<&'a [u8]>,
+		pub num_infos:            Vec<NumInfo>,
+		pub parsed_floats:        Vec<GeneralBigDecimalParseResult>,
+		pub line_num_floats:      Vec<Option<f64>>,
+		/// Arena buffer holding all collation sort keys concatenated.
+		pub collation_key_buffer: Vec<u8>,
+		/// End offsets into `collation_key_buffer` for each line's sort key.
+		pub collation_key_ends:   Vec<usize>,
+	}
+
+	impl LineData<'_> {
+		/// Get the collation sort key for a line at the given index.
+		pub fn collation_key(&self, index: usize) -> &[u8] {
+			let start = if index == 0 {
+				0
+			} else {
+				self.collation_key_ends[index - 1]
 			};
-			let mut lines = unsafe {
-				// SAFETY: (same as above) It is safe to transmute to a vector of lines with
-				// shorter lifetime, because it was only temporarily transmuted to a
-				// Vec<Line<'static>> to make recycling possible.
-				std::mem::transmute::<Vec<Line<'static>>, Vec<Line<'_>>>(lines)
-			};
-			let read = &buffer[..read];
-			let mut line_data = LineData {
-				selections,
-				num_infos,
-				parsed_floats,
-				line_num_floats,
-				collation_key_buffer,
-				collation_key_ends,
-			};
-			parse_lines(
-				read,
-				&mut lines,
-				&mut line_data,
-				&mut token_buffer,
-				line_count,
-				separator,
-				settings,
-			);
-			Ok(ChunkContents { lines, line_data, token_buffer })
+			let end = self.collation_key_ends[index];
+			&self.collation_key_buffer[start..end]
+		}
+	}
+
+	impl Chunk {
+		/// Destroy this chunk and return its components to be reused.
+		pub fn recycle(mut self) -> RecycledChunk {
+			let mut recycled_contents = self.with_dependent_mut(|_, contents| {
+				contents.lines.clear();
+				contents.line_data.selections.clear();
+				contents.line_data.num_infos.clear();
+				contents.line_data.parsed_floats.clear();
+				contents.line_data.line_num_floats.clear();
+				contents.line_data.collation_key_buffer.clear();
+				contents.line_data.collation_key_ends.clear();
+				contents.token_buffer.clear();
+				let lines = unsafe {
+					// SAFETY: It is safe to (temporarily) transmute to a vector of
+					// lines with a longer lifetime, because the vector is empty.
+					// Transmuting is necessary to make recycling possible. See https://github.com/rust-lang/rfcs/pull/2802
+					// for a rfc to make this unnecessary. Its example is similar to
+					// the code here.
+					std::mem::transmute::<Vec<Line<'_>>, Vec<Line<'static>>>(std::mem::take(
+						&mut contents.lines,
+					))
+				};
+				let selections = unsafe {
+					// SAFETY: (same as above) It is safe to (temporarily) transmute
+					// to a vector of &str with a longer lifetime, because the vector
+					// is empty.
+					std::mem::transmute::<Vec<&'_ [u8]>, Vec<&'static [u8]>>(std::mem::take(
+						&mut contents.line_data.selections,
+					))
+				};
+				RecycledChunk {
+					lines,
+					selections,
+					num_infos: std::mem::take(&mut contents.line_data.num_infos),
+					parsed_floats: std::mem::take(&mut contents.line_data.parsed_floats),
+					line_num_floats: std::mem::take(&mut contents.line_data.line_num_floats),
+					collation_key_buffer: std::mem::take(&mut contents.line_data.collation_key_buffer),
+					collation_key_ends: std::mem::take(&mut contents.line_data.collation_key_ends),
+					token_buffer: std::mem::take(&mut contents.token_buffer),
+					// buffer is set below after we consume `self`
+					buffer: Vec::new(),
+				}
+			});
+			recycled_contents.buffer = self.into_owner();
+			recycled_contents
+		}
+
+		pub fn lines(&self) -> &Vec<Line<'_>> {
+			&self.borrow_dependent().lines
+		}
+
+		pub fn line_data(&self) -> &LineData<'_> {
+			&self.borrow_dependent().line_data
+		}
+	}
+
+	pub struct RecycledChunk {
+		lines:                Vec<Line<'static>>,
+		selections:           Vec<&'static [u8]>,
+		num_infos:            Vec<NumInfo>,
+		parsed_floats:        Vec<GeneralBigDecimalParseResult>,
+		line_num_floats:      Vec<Option<f64>>,
+		collation_key_buffer: Vec<u8>,
+		collation_key_ends:   Vec<usize>,
+		token_buffer:         Vec<Range<usize>>,
+		buffer:               Vec<u8>,
+	}
+
+	impl RecycledChunk {
+		pub fn new(capacity: usize) -> Self {
+			Self {
+				lines:                Vec::new(),
+				selections:           Vec::new(),
+				num_infos:            Vec::new(),
+				parsed_floats:        Vec::new(),
+				line_num_floats:      Vec::new(),
+				collation_key_buffer: Vec::new(),
+				collation_key_ends:   Vec::new(),
+				token_buffer:         Vec::new(),
+				buffer:               vec![0; capacity],
+			}
+		}
+	}
+
+	/// Read a chunk, parse lines and send them.
+	///
+	/// No empty chunk will be sent. If we reach the end of the input, `false` is
+	/// returned. However, if this function returns `true`, it is not guaranteed
+	/// that there is still input left: If the input fits _exactly_ into a
+	/// buffer, we will only notice that there's nothing more to read at the next
+	/// invocation. In case there is no input left, nothing will be sent.
+	///
+	/// # Arguments
+	///
+	/// (see also `read_to_chunk` for a more detailed documentation)
+	///
+	/// * `sender`: The sender to send the lines to the sorter.
+	/// * `recycled_chunk`: The recycled chunk, as returned by `Chunk::recycle`.
+	///   (i.e. `buffer.len()` should be equal to `buffer.capacity()`)
+	/// * `budget`: The memory the chunk may hold, counted by [`ChunkCost`]: its
+	///   input buffer and the data derived from its records. The buffer grows
+	///   until the chunk reaches it. If None, the buffer does not grow, unless
+	///   needed to read at least two lines.
+	/// * `carry_over`: The bytes that must be carried over in between
+	///   invocations.
+	/// * `file`: The current file.
+	/// * `next_files`: What `file` should be updated to next.
+	/// * `separator`: The line separator.
+	/// * `settings`: The global settings.
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "each part of the reader's state is an argument of its own"
+	)]
+	pub fn read<T: Read>(
+		sender: &Sender<Chunk>,
+		recycled_chunk: RecycledChunk,
+		budget: Option<usize>,
+		carry_over: &mut Vec<u8>,
+		file: &mut T,
+		next_files: &mut impl Iterator<Item = SortResult<T>>,
+		separator: u8,
+		settings: &GlobalSettings,
+	) -> SortResult<bool> {
+		let RecycledChunk {
+			lines,
+			selections,
+			num_infos,
+			parsed_floats,
+			line_num_floats,
+			collation_key_buffer,
+			collation_key_ends,
+			mut token_buffer,
+			mut buffer,
+		} = recycled_chunk;
+		if buffer.len() < carry_over.len() {
+			// Separate carry_over and copy them to avoid cost of 0 fill buffer.
+			// Exactly, as `Vec`'s growth would reserve more than the budget
+			// counts.
+			buffer.reserve_exact(carry_over.len() - buffer.len());
+			buffer.extend_from_slice(&carry_over[buffer.len()..]);
+		}
+		buffer[..carry_over.len()].copy_from_slice(carry_over);
+		let start_offset = carry_over.len();
+		// The buffer holds those bytes now, so the reader's copy of them goes
+		// back to the allocator instead of staying beside the chunk it reads.
+		carry_over.clear();
+		carry_over.shrink_to_fit();
+		let budget = budget.map(|budget| {
+			let recycled = lines.capacity() * size_of::<Line>()
+				+ selections.capacity() * size_of::<&[u8]>()
+				+ num_infos.capacity() * size_of::<NumInfo>()
+				+ parsed_floats.capacity() * size_of::<GeneralBigDecimalParseResult>()
+				+ line_num_floats.capacity() * size_of::<Option<f64>>()
+				+ collation_key_buffer.capacity()
+				+ collation_key_ends.capacity() * size_of::<usize>();
+			(budget, ChunkCost::new(settings, recycled))
 		});
-		// The upstream unwrap would panic with `SendError` when the receiver has
-		// disconnected.
-		// The receiver goes away when the consumer thread (sorter, merger, or
-		// checker) stops early after hitting an error or a closed output. Stop
-		// reading gracefully; the real error is reported by that other thread.
-		let chunk = payload?;
-		// A cancelled parse stops part way; the chunk is not the input.
-		if settings.cancel.load(AtomicOrdering::Relaxed) || sender.send(chunk).is_err() {
+		let fill = read_to_buffer(
+			file,
+			next_files,
+			&mut buffer,
+			budget,
+			start_offset,
+			separator,
+			&settings.cancel,
+			settings.input_max,
+		)?;
+		// The bytes read past this chunk's end wait for the next one, in a copy
+		// of exactly their size: the reader holds it while the chunk is sorted.
+		let carried = fill.filled - fill.complete;
+		fit(carry_over, carried);
+		carry_over.extend_from_slice(&buffer[fill.complete..fill.filled]);
+		if budget.is_some() {
+			// The buffer keeps the length of the largest chunk so far; a chunk of
+			// shorter lines does not need it.
+			buffer.truncate(fill.complete);
+			buffer.shrink_to_fit();
+		}
+		if settings.cancel.load(AtomicOrdering::Relaxed) {
 			return Ok(false);
 		}
-	}
-	Ok(fill.more)
-}
 
-/// Split `read`, which holds `line_count` lines, into `Line`s, and add them
-/// to `lines`. Once `settings.cancel` is set it stops part way: parsing a
-/// chunk of tens of millions of records takes a while.
-fn parse_lines<'a>(
-	read: &'a [u8],
-	lines: &mut Vec<Line<'a>>,
-	line_data: &mut LineData<'a>,
-	token_buffer: &mut Vec<Range<usize>>,
-	line_count: usize,
-	separator: u8,
-	settings: &GlobalSettings,
-) {
-	let read = read.strip_suffix(&[separator]).unwrap_or(read);
-
-	assert!(lines.is_empty());
-	assert!(line_data.selections.is_empty());
-	assert!(line_data.num_infos.is_empty());
-	assert!(line_data.parsed_floats.is_empty());
-	assert!(line_data.line_num_floats.is_empty());
-	assert!(line_data.collation_key_buffer.is_empty());
-	assert!(line_data.collation_key_ends.is_empty());
-	token_buffer.clear();
-	// Exact sizes, for vectors recycled from a chunk of more records too:
-	// growing by doubling, or keeping a larger capacity, holds memory the
-	// budget does not count.
-	let precomputed = &settings.precomputed;
-	fit(lines, line_count);
-	fit(&mut line_data.selections, line_count.saturating_mul(precomputed.selections_per_line));
-	fit(&mut line_data.num_infos, line_count.saturating_mul(precomputed.num_infos_per_line));
-	fit(&mut line_data.parsed_floats, line_count.saturating_mul(precomputed.floats_per_line));
-	fit(&mut line_data.line_num_floats, if settings.mode == SortMode::Numeric { line_count } else { 0 });
-	fit(&mut line_data.collation_key_ends, if precomputed.fast_locale_collation { line_count } else { 0 });
-	// The collation keys of the previous chunk, whose records could be far
-	// longer, would otherwise keep their arena until this chunk's keys pass
-	// it: the budget counts either the recycled vectors or this chunk's
-	// derived data, not both. The size here is the one the budget counts
-	// (see [`ChunkCost`]); text that expands more under collation grows it.
-	fit(&mut line_data.collation_key_buffer, if precomputed.fast_locale_collation {
-		read.len()
-			.saturating_mul(COLLATION_KEY_BYTES_PER_BYTE)
-			.saturating_add(line_count.saturating_mul(COLLATION_KEY_FIXED_BYTES))
-	} else {
-		0
-	});
-	let mut start = 0usize;
-	let mut index = 0usize;
-	for sep_idx in memchr_iter(separator, read) {
-		if index.is_multiple_of(64 * 1024) && settings.cancel.load(AtomicOrdering::Relaxed) {
-			return;
+		let read = fill.complete;
+		if read != 0 {
+			// The lines end at separators, apart from an unterminated last line
+			// of the input.
+			let line_count = fill.separators + usize::from(buffer[read - 1] != separator);
+			let payload: SortResult<Chunk> = Chunk::try_new(buffer, |buffer| {
+				let selections = unsafe {
+					// SAFETY: It is safe to transmute to an empty vector of
+					// selections with shorter lifetime. It was only temporarily
+					// transmuted to a Vec<Line<'static>> to make recycling possible.
+					std::mem::transmute::<Vec<&'static [u8]>, Vec<&'_ [u8]>>(selections)
+				};
+				let mut lines = unsafe {
+					// SAFETY: (same as above) It is safe to transmute to a vector of
+					// lines with shorter lifetime, because it was only temporarily
+					// transmuted to a Vec<Line<'static>> to make recycling possible.
+					std::mem::transmute::<Vec<Line<'static>>, Vec<Line<'_>>>(lines)
+				};
+				let read = &buffer[..read];
+				let mut line_data = LineData {
+					selections,
+					num_infos,
+					parsed_floats,
+					line_num_floats,
+					collation_key_buffer,
+					collation_key_ends,
+				};
+				parse_lines(
+					read,
+					&mut lines,
+					&mut line_data,
+					&mut token_buffer,
+					line_count,
+					separator,
+					settings,
+				);
+				Ok(ChunkContents { lines, line_data, token_buffer })
+			});
+			// The upstream unwrap would panic with `SendError` when the receiver
+			// has disconnected.
+			// The receiver goes away when the consumer thread (sorter, merger, or
+			// checker) stops early after hitting an error or a closed output. Stop
+			// reading gracefully; the real error is reported by that other thread.
+			let chunk = payload?;
+			// A cancelled parse stops part way; the chunk is not the input.
+			if settings.cancel.load(AtomicOrdering::Relaxed) || sender.send(chunk).is_err() {
+				return Ok(false);
+			}
 		}
-		let line = &read[start..sep_idx];
+		Ok(fill.more)
+	}
+
+	/// Split `read`, which holds `line_count` lines, into `Line`s, and add them
+	/// to `lines`. Once `settings.cancel` is set it stops part way: parsing a
+	/// chunk of tens of millions of records takes a while.
+	fn parse_lines<'a>(
+		read: &'a [u8],
+		lines: &mut Vec<Line<'a>>,
+		line_data: &mut LineData<'a>,
+		token_buffer: &mut Vec<Range<usize>>,
+		line_count: usize,
+		separator: u8,
+		settings: &GlobalSettings,
+	) {
+		let read = read.strip_suffix(&[separator]).unwrap_or(read);
+
+		assert!(lines.is_empty());
+		assert!(line_data.selections.is_empty());
+		assert!(line_data.num_infos.is_empty());
+		assert!(line_data.parsed_floats.is_empty());
+		assert!(line_data.line_num_floats.is_empty());
+		assert!(line_data.collation_key_buffer.is_empty());
+		assert!(line_data.collation_key_ends.is_empty());
+		token_buffer.clear();
+		// Exact sizes, for vectors recycled from a chunk of more records too:
+		// growing by doubling, or keeping a larger capacity, holds memory the
+		// budget does not count.
+		let precomputed = &settings.precomputed;
+		fit(lines, line_count);
+		fit(&mut line_data.selections, line_count.saturating_mul(precomputed.selections_per_line));
+		fit(&mut line_data.num_infos, line_count.saturating_mul(precomputed.num_infos_per_line));
+		fit(&mut line_data.parsed_floats, line_count.saturating_mul(precomputed.floats_per_line));
+		fit(
+			&mut line_data.line_num_floats,
+			if settings.mode == SortMode::Numeric {
+				line_count
+			} else {
+				0
+			},
+		);
+		fit(
+			&mut line_data.collation_key_ends,
+			if precomputed.fast_locale_collation {
+				line_count
+			} else {
+				0
+			},
+		);
+		// The collation keys of the previous chunk, whose records could be far
+		// longer, would otherwise keep their arena until this chunk's keys pass
+		// it: the budget counts either the recycled vectors or this chunk's
+		// derived data, not both. The size here is the one the budget counts
+		// (see [`ChunkCost`]); text that expands more under collation grows it.
+		fit(
+			&mut line_data.collation_key_buffer,
+			if precomputed.fast_locale_collation {
+				read
+					.len()
+					.saturating_mul(COLLATION_KEY_BYTES_PER_BYTE)
+					.saturating_add(line_count.saturating_mul(COLLATION_KEY_FIXED_BYTES))
+			} else {
+				0
+			},
+		);
+		let mut start = 0usize;
+		let mut index = 0usize;
+		for sep_idx in memchr_iter(separator, read) {
+			if index.is_multiple_of(64 * 1024) && settings.cancel.load(AtomicOrdering::Relaxed) {
+				return;
+			}
+			let line = &read[start..sep_idx];
+			lines.push(Line::create(line, index, line_data, token_buffer, settings));
+			index += 1;
+			start = sep_idx + 1;
+		}
+		let line = &read[start..];
 		lines.push(Line::create(line, index, line_data, token_buffer, settings));
-		index += 1;
-		start = sep_idx + 1;
+		line_data.collation_key_buffer.shrink_to_fit();
 	}
-	let line = &read[start..];
-	lines.push(Line::create(line, index, line_data, token_buffer, settings));
-	line_data.collation_key_buffer.shrink_to_fit();
-}
 
-/// Sets `vec`'s capacity, which must hold nothing, to exactly `len`.
-fn fit<T>(vec: &mut Vec<T>, len: usize) {
-	vec.shrink_to(len);
-	vec.reserve_exact(len);
-}
-
-/// How far [`read_to_buffer`] filled the buffer.
-struct Fill {
-	/// `buffer[..complete]` holds whole lines.
-	complete:   usize,
-	/// `buffer[complete..filled]` starts a line that continues in the input;
-	/// it must be carried over to the start of the next buffer.
-	filled:     usize,
-	/// The separators in `buffer[..complete]`.
-	separators: usize,
-	/// Whether this function should be called again.
-	more:       bool,
-}
-
-/// Read from `file` into `buffer`.
-///
-/// This function makes sure that at least two lines are read (unless we reach
-/// EOF and there's no next file), growing the buffer if necessary.
-/// The last line is likely to not have been fully read into the buffer. Its
-/// bytes must be copied to the front of the buffer for the next invocation so
-/// that it can be continued to be read (see [`Fill`] and `start_offset`).
-///
-/// # Arguments
-///
-/// * `file`: The file to start reading from.
-/// * `next_files`: When `file` reaches EOF, it is updated to
-///   `next_files.next()` if that is `Some`, and this function continues
-///   reading.
-/// * `buffer`: The buffer that is filled with bytes. Its contents will mostly
-///   be overwritten (see `start_offset` as well).
-/// * `budget`: The chunk's memory budget and what its records cost. Reading
-///   stops, and the buffer stops growing, before the bytes and records read
-///   would cost more than the budget; like GNU sort, each read asks for no
-///   more bytes than the budget could take if every byte ended a record,
-///   except that a read into buffer the chunk already holds asks for at
-///   least `ALLOC_CHUNK_SIZE` bytes while any room is left. The lines such
-///   a read takes past the budget are left for the next chunk. If None, the
-///   buffer does not grow, unless needed to read at least two lines.
-/// * `start_offset`: The amount of bytes at the start of `buffer` that were
-///   carried over from the previous read and should not be overwritten.
-/// * `separator`: The byte that separates lines.
-/// * `cancel`: Once set, reading stops and nothing is returned.
-/// * `max_line`: The most bytes the buffer holds for its line not ended yet
-///   (input held, [`crate::held::input_max`]): a line with no end, such as
-///   `/dev/zero` without `-z`, fails with [`crate::held::TooLong`] once
-///   past it instead of growing the buffer forever.
-#[allow(clippy::too_many_arguments)]
-fn read_to_buffer<T: Read>(
-	file: &mut T,
-	next_files: &mut impl Iterator<Item = SortResult<T>>,
-	buffer: &mut Vec<u8>,
-	budget: Option<(usize, ChunkCost)>,
-	start_offset: usize,
-	separator: u8,
-	cancel: &std::sync::atomic::AtomicBool,
-	max_line: usize,
-) -> SortResult<Fill> {
-	let mut filled = start_offset;
-	let mut separators = memchr_iter(separator, &buffer[..filled]).count();
-	// Where the line not ended yet starts.
-	let mut line_start = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
-	// Lines carried over past the previous chunk's budget can pass this one's.
-	if let Some(fill) = cut_at_budget(buffer, 0, filled, 0, separators, separator, budget) {
-		return Ok(fill);
+	/// Sets `vec`'s capacity, which must hold nothing, to exactly `len`.
+	fn fit<T>(vec: &mut Vec<T>, len: usize) {
+		vec.shrink_to(len);
+		vec.reserve_exact(len);
 	}
-	loop {
-		if cancel.load(AtomicOrdering::Relaxed) {
-			return Ok(Fill { complete: 0, filled: 0, separators: 0, more: false });
+
+	/// How far [`read_to_buffer`] filled the buffer.
+	struct Fill {
+		/// `buffer[..complete]` holds whole lines.
+		complete:   usize,
+		/// `buffer[complete..filled]` starts a line that continues in the input;
+		/// it must be carried over to the start of the next buffer.
+		filled:     usize,
+		/// The separators in `buffer[..complete]`.
+		separators: usize,
+		/// Whether this function should be called again.
+		more:       bool,
+	}
+
+	/// Read from `file` into `buffer`.
+	///
+	/// This function makes sure that at least two lines are read (unless we
+	/// reach EOF and there's no next file), growing the buffer if necessary.
+	/// The last line is likely to not have been fully read into the buffer. Its
+	/// bytes must be copied to the front of the buffer for the next invocation
+	/// so that it can be continued to be read (see [`Fill`] and `start_offset`).
+	///
+	/// # Arguments
+	///
+	/// * `file`: The file to start reading from.
+	/// * `next_files`: When `file` reaches EOF, it is updated to
+	///   `next_files.next()` if that is `Some`, and this function continues
+	///   reading.
+	/// * `buffer`: The buffer that is filled with bytes. Its contents will
+	///   mostly be overwritten (see `start_offset` as well).
+	/// * `budget`: The chunk's memory budget and what its records cost. Reading
+	///   stops, and the buffer stops growing, before the bytes and records read
+	///   would cost more than the budget; like GNU sort, each read asks for no
+	///   more bytes than the budget could take if every byte ended a record,
+	///   except that a read into buffer the chunk already holds asks for at
+	///   least `ALLOC_CHUNK_SIZE` bytes while any room is left. The lines such a
+	///   read takes past the budget are left for the next chunk. If None, the
+	///   buffer does not grow, unless needed to read at least two lines.
+	/// * `start_offset`: The amount of bytes at the start of `buffer` that were
+	///   carried over from the previous read and should not be overwritten.
+	/// * `separator`: The byte that separates lines.
+	/// * `cancel`: Once set, reading stops and nothing is returned.
+	/// * `max_line`: The most bytes the buffer holds for its line not ended yet
+	///   (input held, [`crate::held::input_max`]): a line with no end, such as
+	///   `/dev/zero` without `-z`, fails with [`crate::held::TooLong`] once past
+	///   it instead of growing the buffer forever.
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "each part of the reader's state is an argument of its own"
+	)]
+	fn read_to_buffer<T: Read>(
+		file: &mut T,
+		next_files: &mut impl Iterator<Item = SortResult<T>>,
+		buffer: &mut Vec<u8>,
+		budget: Option<(usize, ChunkCost)>,
+		start_offset: usize,
+		separator: u8,
+		cancel: &std::sync::atomic::AtomicBool,
+		max_line: usize,
+	) -> SortResult<Fill> {
+		let mut filled = start_offset;
+		let mut separators = memchr_iter(separator, &buffer[..filled]).count();
+		// Where the line not ended yet starts.
+		let mut line_start = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
+		// Lines carried over past the previous chunk's budget can pass this
+		// one's.
+		if let Some(fill) = cut_at_budget(buffer, 0, filled, 0, separators, separator, budget) {
+			return Ok(fill);
 		}
-		let room = match budget {
-			Some((budget, cost)) => cost.room(budget, buffer.len(), filled, separators),
-			None => buffer.len() - filled,
-		};
-		// What a read asks for at least. Bytes read into buffer the chunk
-		// already holds cost only the records they add, so a chunk that
-		// recycled a full buffer and its record vectors starts with a few
-		// bytes of room and would otherwise read the whole buffer a few
-		// bytes per `read` call. What a read takes past the chunk's end
-		// waits for the next chunk, so it asks for no more than one chunk's
-		// budget, and never for less than `MIN_READ_SIZE`.
-		let step = match budget {
-			Some((budget, _)) => ALLOC_CHUNK_SIZE.min(budget.max(MIN_READ_SIZE)),
-			None => ALLOC_CHUNK_SIZE,
-		};
-		let want = if room > 0 {
-			room.max(step.min(buffer.len() - filled))
-		} else if separators >= 2 {
-			// The chunk is full. The separator ends the last whole line, so
-			// it is not carried over.
-			let complete = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
-			return Ok(Fill { complete, filled, separators, more: true });
-		} else {
-			// We need to read more lines.
-			step
-		};
-		if buffer.len() == filled {
-			grow_for_read(buffer, filled, want, room > 0, line_start.saturating_add(max_line).saturating_add(1));
-		}
-		let end = buffer.len().min(filled + want);
-		match file.read(&mut buffer[filled..end]) {
-			Ok(0) => {
-				// This file has been fully read. Its last line, read now or
-				// carried over, must end before the next file's first line.
-				if filled > 0 && buffer[filled - 1] != separator {
-					buffer[filled] = separator;
-					filled += 1;
-					separators += 1;
-				}
-				line_start = filled;
-				if let Some(next_file) = next_files.next() {
-					*file = next_file?;
-				} else {
-					return Ok(Fill { complete: filled, filled, separators, more: false });
-				}
-			},
-			Ok(n) => {
-				let start = filled;
-				filled += n;
-				if let Some(end) = memrchr(separator, &buffer[start..filled]) {
-					line_start = start + end + 1;
-				}
-				if filled - line_start > max_line {
-					return Err(SortError::message(crate::held::TooLong { limit: max_line }.to_string()));
-				}
-				let added = memchr_iter(separator, &buffer[start..filled]).count();
-				if let Some(fill) = cut_at_budget(buffer, start, filled, separators, added, separator, budget) {
-					return Ok(fill);
-				}
-				separators += added;
-			},
-			Err(e) if e.kind() == ErrorKind::Interrupted => {
-				// retry
-			},
-			Err(e) => return Err(SortError::message(e.to_string())),
-		}
-	}
-}
-
-/// Make `buffer` (all of it filled) one read longer: by `want`, at most
-/// [`ALLOC_CHUNK_SIZE`], so only the bytes the next read takes are
-/// zero-filled, never a budget's worth ahead of a short input.
-///
-/// The capacity grows geometrically, so a long line costs a few copies of
-/// the buffer, not one per read: one per read, on an allocator that moves a
-/// large block to grow it (Windows), copies the line thousands of times with
-/// both blocks live. It never passes `line_cap`, the end of the line not
-/// ended yet plus the one byte that shows it is too long (input held,
-/// [`crate::held::input_max`]); a doubling that would stop just short of it
-/// goes to it at once, as a last copy of a few bytes would hold the old and
-/// the new block together. Within the budget (`within_budget`: the chunk has
-/// room) it never passes `filled + want` either: the budget counts the
-/// length, and `Vec`'s own growth would reserve twice the capacity.
-fn grow_for_read(buffer: &mut Vec<u8>, filled: usize, want: usize, within_budget: bool, line_cap: usize) {
-	let len = (filled + want.min(ALLOC_CHUNK_SIZE)).min(line_cap).max(filled + 1);
-	if len > buffer.capacity() {
-		let mut cap = len.max(buffer.capacity().saturating_mul(2)).min(line_cap);
-		if line_cap - cap < cap / 2 {
-			cap = line_cap;
-		}
-		if within_budget {
-			cap = cap.min(filled.saturating_add(want));
-		}
-		buffer.reserve_exact(cap.max(len) - buffer.len());
-	}
-	buffer.resize(len, 0);
-}
-
-/// Where a chunk of `buffer[..filled]` ends to stay within `budget`, if the
-/// lines in it cost more: a read can take more records than the chunk has
-/// room for (see `want` in [`read_to_buffer`]). `buffer[..from]` holds
-/// `before` separators, and `buffer[from..filled]` `added`. The chunk keeps
-/// at least two lines; the rest wait for the next chunk. A chunk ending at
-/// `end` keeps only `buffer[..end]` (see [`read`]), so that is what counts,
-/// not a buffer grown for a longer line or for lines carried over.
-fn cut_at_budget(
-	buffer: &[u8],
-	from: usize,
-	filled: usize,
-	before: usize,
-	added: usize,
-	separator: u8,
-	budget: Option<(usize, ChunkCost)>,
-) -> Option<Fill> {
-	let (budget, cost) = budget?;
-	if before + added <= 2 || cost.of_chunk(filled, filled, before + added) <= budget {
-		return None;
-	}
-	let mut records = before;
-	let mut complete = None;
-	for end in memchr_iter(separator, &buffer[from..filled]).map(|i| from + i + 1) {
-		records += 1;
-		if records > 2 && cost.of_chunk(end, end, records) > budget {
-			let complete = complete
-				.unwrap_or_else(|| memrchr(separator, &buffer[..from]).map_or(0, |end| end + 1));
-			return Some(Fill { complete, filled, separators: records - 1, more: true });
-		}
-		complete = Some(end);
-	}
-	None
-}
-
-/// Parse a buffer into a `ChunkContents` suitable for `Chunk::try_new`.
-/// Used by the WASI single-threaded sort path.
-#[cfg(target_os = "wasi")]
-pub fn parse_into_chunk<'a>(
-	buffer: &'a [u8],
-	separator: u8,
-	settings: &GlobalSettings,
-) -> ChunkContents<'a> {
-	let mut lines = Vec::new();
-	let mut line_data = LineData::default();
-	let mut token_buffer = Vec::new();
-	let line_count = memchr_iter(separator, buffer.strip_suffix(&[separator]).unwrap_or(buffer)).count() + 1;
-	parse_lines(
-		buffer,
-		&mut lines,
-		&mut line_data,
-		&mut token_buffer,
-		line_count,
-		separator,
-		settings,
-	);
-	ChunkContents { lines, line_data, token_buffer }
-}
-
-#[cfg(test)]
-mod tests {
-	use std::iter;
-
-	use super::*;
-
-	/// Regression test for issue #6736: when the receiving end of the chunk
-	/// channel has disconnected (the consumer thread stopped early), `read`
-	/// must stop gracefully and report end-of-input instead of panicking on
-	/// `SendError`.
-	#[test]
-	fn read_stops_gracefully_when_receiver_disconnected() {
-		let (sender, receiver) = flume::bounded::<Chunk>(1);
-		drop(receiver);
-
-		let settings = GlobalSettings::default();
-		let mut carry_over = Vec::new();
-		let mut input: &[u8] = b"c\na\nb\n";
-
-		let should_continue = read(
-			&sender,
-			RecycledChunk::new(64 * 1024),
-			None,
-			&mut carry_over,
-			&mut input,
-			&mut iter::empty::<SortResult<&[u8]>>(),
-			b'\n',
-			&settings,
-		)
-		.expect("read must not error on a disconnected receiver");
-
-		assert!(!should_continue);
-	}
-
-	// Failure mode: `sort -S 100M` held 4.1 GiB. The chunk limit counted
-	// input bytes alone, so a chunk of 2-byte lines also held 12 bytes of
-	// `Line` for every input byte.
-	#[test]
-	fn a_chunk_of_short_records_stays_within_its_budget() {
-		const BUDGET: usize = 1 << 20;
-		let (sender, receiver) = flume::bounded::<Chunk>(1);
-		let settings = GlobalSettings::default();
-		let input = b"a\n".repeat(4 * BUDGET);
-		let mut carry_over = Vec::new();
-
-		let more = read(
-			&sender,
-			RecycledChunk::new(8 * 1024),
-			Some(BUDGET),
-			&mut carry_over,
-			&mut input.as_slice(),
-			&mut iter::empty::<SortResult<&[u8]>>(),
-			b'\n',
-			&settings,
-		)
-		.expect("read");
-
-		assert!(more, "the input is larger than one chunk");
-		let chunk = receiver.recv().expect("a chunk");
-		let held = chunk.borrow_owner().len() + chunk.lines().capacity() * size_of::<Line>();
-		assert!(held <= BUDGET, "the chunk holds {held} bytes for a budget of {BUDGET}");
-		assert!(held >= BUDGET / 2, "the chunk holds only {held} bytes of a budget of {BUDGET}");
-	}
-
-	/// Reads `input` in chunks of `budget`, recycling each chunk into the
-	/// next read, and returns the most memory any chunk held (its buffer and
-	/// the capacity of its record, selection and token vectors) and the
-	/// number of chunks.
-	fn read_chunks(input: &[u8], budget: usize, settings: &GlobalSettings) -> (usize, usize) {
-		let (sender, receiver) = flume::bounded::<Chunk>(1);
-		let mut input = input;
-		let mut carry_over = Vec::new();
-		let mut recycled = RecycledChunk::new(8 * 1024);
-		let mut largest = 0;
-		let mut chunks = 0;
 		loop {
-			let more = read(
+			if cancel.load(AtomicOrdering::Relaxed) {
+				return Ok(Fill { complete: 0, filled: 0, separators: 0, more: false });
+			}
+			let room = match budget {
+				Some((budget, cost)) => cost.room(budget, buffer.len(), filled, separators),
+				None => buffer.len() - filled,
+			};
+			// What a read asks for at least. Bytes read into buffer the chunk
+			// already holds cost only the records they add, so a chunk that
+			// recycled a full buffer and its record vectors starts with a few
+			// bytes of room and would otherwise read the whole buffer a few
+			// bytes per `read` call. What a read takes past the chunk's end
+			// waits for the next chunk, so it asks for no more than one chunk's
+			// budget, and never for less than `MIN_READ_SIZE`.
+			let step = match budget {
+				Some((budget, _)) => ALLOC_CHUNK_SIZE.min(budget.max(MIN_READ_SIZE)),
+				None => ALLOC_CHUNK_SIZE,
+			};
+			let want = if room > 0 {
+				room.max(step.min(buffer.len() - filled))
+			} else if separators >= 2 {
+				// The chunk is full. The separator ends the last whole line, so
+				// it is not carried over.
+				let complete = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
+				return Ok(Fill { complete, filled, separators, more: true });
+			} else {
+				// We need to read more lines.
+				step
+			};
+			if buffer.len() == filled {
+				grow_for_read(
+					buffer,
+					filled,
+					want,
+					room > 0,
+					line_start.saturating_add(max_line).saturating_add(1),
+				);
+			}
+			let end = buffer.len().min(filled + want);
+			match file.read(&mut buffer[filled..end]) {
+				Ok(0) => {
+					// This file has been fully read. Its last line, read now or
+					// carried over, must end before the next file's first line.
+					if filled > 0 && buffer[filled - 1] != separator {
+						buffer[filled] = separator;
+						filled += 1;
+						separators += 1;
+					}
+					line_start = filled;
+					if let Some(next_file) = next_files.next() {
+						*file = next_file?;
+					} else {
+						return Ok(Fill { complete: filled, filled, separators, more: false });
+					}
+				},
+				Ok(n) => {
+					let start = filled;
+					filled += n;
+					if let Some(end) = memrchr(separator, &buffer[start..filled]) {
+						line_start = start + end + 1;
+					}
+					if filled - line_start > max_line {
+						return Err(SortError::message(
+							crate::held::TooLong { limit: max_line }.to_string(),
+						));
+					}
+					let added = memchr_iter(separator, &buffer[start..filled]).count();
+					if let Some(fill) =
+						cut_at_budget(buffer, start, filled, separators, added, separator, budget)
+					{
+						return Ok(fill);
+					}
+					separators += added;
+				},
+				Err(e) if e.kind() == ErrorKind::Interrupted => {
+					// retry
+				},
+				Err(e) => return Err(SortError::message(e.to_string())),
+			}
+		}
+	}
+
+	/// Make `buffer` (all of it filled) one read longer: by `want`, at most
+	/// [`ALLOC_CHUNK_SIZE`], so only the bytes the next read takes are
+	/// zero-filled, never a budget's worth ahead of a short input.
+	///
+	/// The capacity grows geometrically, so a long line costs a few copies of
+	/// the buffer, not one per read: one per read, on an allocator that moves a
+	/// large block to grow it (Windows), copies the line thousands of times with
+	/// both blocks live. It never passes `line_cap`, the end of the line not
+	/// ended yet plus the one byte that shows it is too long (input held,
+	/// [`crate::held::input_max`]); a doubling that would stop just short of it
+	/// goes to it at once, as a last copy of a few bytes would hold the old and
+	/// the new block together. Within the budget (`within_budget`: the chunk has
+	/// room) it never passes `filled + want` either: the budget counts the
+	/// length, and `Vec`'s own growth would reserve twice the capacity.
+	fn grow_for_read(
+		buffer: &mut Vec<u8>,
+		filled: usize,
+		want: usize,
+		within_budget: bool,
+		line_cap: usize,
+	) {
+		let len = (filled + want.min(ALLOC_CHUNK_SIZE))
+			.min(line_cap)
+			.max(filled + 1);
+		if len > buffer.capacity() {
+			let mut cap = len.max(buffer.capacity().saturating_mul(2)).min(line_cap);
+			if line_cap - cap < cap / 2 {
+				cap = line_cap;
+			}
+			if within_budget {
+				cap = cap.min(filled.saturating_add(want));
+			}
+			buffer.reserve_exact(cap.max(len) - buffer.len());
+		}
+		buffer.resize(len, 0);
+	}
+
+	/// Where a chunk of `buffer[..filled]` ends to stay within `budget`, if the
+	/// lines in it cost more: a read can take more records than the chunk has
+	/// room for (see `want` in [`read_to_buffer`]). `buffer[..from]` holds
+	/// `before` separators, and `buffer[from..filled]` `added`. The chunk keeps
+	/// at least two lines; the rest wait for the next chunk. A chunk ending at
+	/// `end` keeps only `buffer[..end]` (see [`read`]), so that is what counts,
+	/// not a buffer grown for a longer line or for lines carried over.
+	fn cut_at_budget(
+		buffer: &[u8],
+		from: usize,
+		filled: usize,
+		before: usize,
+		added: usize,
+		separator: u8,
+		budget: Option<(usize, ChunkCost)>,
+	) -> Option<Fill> {
+		let (budget, cost) = budget?;
+		if before + added <= 2 || cost.of_chunk(filled, filled, before + added) <= budget {
+			return None;
+		}
+		let mut records = before;
+		let mut complete = None;
+		for end in memchr_iter(separator, &buffer[from..filled]).map(|i| from + i + 1) {
+			records += 1;
+			if records > 2 && cost.of_chunk(end, end, records) > budget {
+				let complete = complete
+					.unwrap_or_else(|| memrchr(separator, &buffer[..from]).map_or(0, |end| end + 1));
+				return Some(Fill { complete, filled, separators: records - 1, more: true });
+			}
+			complete = Some(end);
+		}
+		None
+	}
+
+	/// Parse a buffer into a `ChunkContents` suitable for `Chunk::try_new`.
+	/// Used by the WASI single-threaded sort path.
+	#[cfg(target_os = "wasi")]
+	pub fn parse_into_chunk<'a>(
+		buffer: &'a [u8],
+		separator: u8,
+		settings: &GlobalSettings,
+	) -> ChunkContents<'a> {
+		let mut lines = Vec::new();
+		let mut line_data = LineData::default();
+		let mut token_buffer = Vec::new();
+		let line_count =
+			memchr_iter(separator, buffer.strip_suffix(&[separator]).unwrap_or(buffer)).count() + 1;
+		parse_lines(
+			buffer,
+			&mut lines,
+			&mut line_data,
+			&mut token_buffer,
+			line_count,
+			separator,
+			settings,
+		);
+		ChunkContents { lines, line_data, token_buffer }
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::iter;
+
+		use super::*;
+
+		/// Regression test for issue #6736: when the receiving end of the chunk
+		/// channel has disconnected (the consumer thread stopped early), `read`
+		/// must stop gracefully and report end-of-input instead of panicking on
+		/// `SendError`.
+		#[test]
+		fn read_stops_gracefully_when_receiver_disconnected() {
+			let (sender, receiver) = flume::bounded::<Chunk>(1);
+			drop(receiver);
+
+			let settings = GlobalSettings::default();
+			let mut carry_over = Vec::new();
+			let mut input: &[u8] = b"c\na\nb\n";
+
+			let should_continue = read(
 				&sender,
-				recycled,
-				Some(budget),
+				RecycledChunk::new(64 * 1024),
+				None,
 				&mut carry_over,
 				&mut input,
 				&mut iter::empty::<SortResult<&[u8]>>(),
 				b'\n',
-				settings,
+				&settings,
+			)
+			.expect("read must not error on a disconnected receiver");
+
+			assert!(!should_continue);
+		}
+
+		// Failure mode: `sort -S 100M` held 4.1 GiB. The chunk limit counted
+		// input bytes alone, so a chunk of 2-byte lines also held 12 bytes of
+		// `Line` for every input byte.
+		#[test]
+		fn a_chunk_of_short_records_stays_within_its_budget() {
+			const BUDGET: usize = 1 << 20;
+			let (sender, receiver) = flume::bounded::<Chunk>(1);
+			let settings = GlobalSettings::default();
+			let input = b"a\n".repeat(4 * BUDGET);
+			let mut carry_over = Vec::new();
+
+			let more = read(
+				&sender,
+				RecycledChunk::new(8 * 1024),
+				Some(BUDGET),
+				&mut carry_over,
+				&mut input.as_slice(),
+				&mut iter::empty::<SortResult<&[u8]>>(),
+				b'\n',
+				&settings,
 			)
 			.expect("read");
-			let Ok(chunk) = receiver.try_recv() else { break };
-			chunks += 1;
-			let contents = chunk.borrow_dependent();
-			largest = largest.max(
-				chunk.borrow_owner().capacity()
-					+ contents.lines.capacity() * size_of::<Line>()
-					+ contents.line_data.selections.capacity() * size_of::<&[u8]>()
-					+ contents.token_buffer.capacity() * size_of::<Range<usize>>(),
-			);
-			recycled = chunk.recycle();
-			if !more {
-				break;
-			}
+
+			assert!(more, "the input is larger than one chunk");
+			let chunk = receiver.recv().expect("a chunk");
+			let held = chunk.borrow_owner().len() + chunk.lines().capacity() * size_of::<Line>();
+			assert!(held <= BUDGET, "the chunk holds {held} bytes for a budget of {BUDGET}");
+			assert!(held >= BUDGET / 2, "the chunk holds only {held} bytes of a budget of {BUDGET}");
 		}
-		(largest, chunks)
-	}
 
-	// Failure mode: `sort -S 100T` of a 19 KB file aborted the host: the
-	// buffer was zero-filled to the whole budget before any input arrived.
-	#[test]
-	fn a_huge_budget_allocates_for_the_input_not_the_budget() {
-		let input = b"some line\n".repeat(2000);
-		let (held, _) = read_chunks(&input, usize::MAX / 4, &GlobalSettings::default());
-		assert!(held <= 2 * input.len() + 64 * 1024, "a {}-byte input held {held} bytes", input.len());
-	}
+		/// Reads `input` in chunks of `budget`, recycling each chunk into the
+		/// next read, and returns the most memory any chunk held (its buffer and
+		/// the capacity of its record, selection and token vectors) and the
+		/// number of chunks.
+		fn read_chunks(input: &[u8], budget: usize, settings: &GlobalSettings) -> (usize, usize) {
+			let (sender, receiver) = flume::bounded::<Chunk>(1);
+			let mut input = input;
+			let mut carry_over = Vec::new();
+			let mut recycled = RecycledChunk::new(8 * 1024);
+			let mut largest = 0;
+			let mut chunks = 0;
+			loop {
+				let more = read(
+					&sender,
+					recycled,
+					Some(budget),
+					&mut carry_over,
+					&mut input,
+					&mut iter::empty::<SortResult<&[u8]>>(),
+					b'\n',
+					settings,
+				)
+				.expect("read");
+				let Ok(chunk) = receiver.try_recv() else {
+					break;
+				};
+				chunks += 1;
+				let contents = chunk.borrow_dependent();
+				largest = largest.max(
+					chunk.borrow_owner().capacity()
+						+ contents.lines.capacity() * size_of::<Line>()
+						+ contents.line_data.selections.capacity() * size_of::<&[u8]>()
+						+ contents.token_buffer.capacity() * size_of::<Range<usize>>(),
+				);
+				recycled = chunk.recycle();
+				if !more {
+					break;
+				}
+			}
+			(largest, chunks)
+		}
 
-	// Failure mode: a chunk of long lines kept the record vector a previous
-	// chunk of short lines had grown, and both counted only once, so a mixed
-	// input held 1.5 times `-S`.
-	#[test]
-	fn a_chunk_after_short_records_does_not_keep_their_vectors() {
-		const BUDGET: usize = 1 << 20;
-		let mut input = b"a\n".repeat(2 * BUDGET);
-		let long = [&[b'x'; 999][..], b"\n"].concat();
-		input.extend(long.repeat(4 * BUDGET / long.len()));
-		let (held, _) = read_chunks(&input, BUDGET, &GlobalSettings::default());
-		assert!(held <= BUDGET, "a chunk held {held} bytes for a budget of {BUDGET}");
-	}
+		// Failure mode: `sort -S 100T` of a 19 KB file aborted the host: the
+		// buffer was zero-filled to the whole budget before any input arrived.
+		#[test]
+		fn a_huge_budget_allocates_for_the_input_not_the_budget() {
+			let input = b"some line\n".repeat(2000);
+			let (held, _) = read_chunks(&input, usize::MAX / 4, &GlobalSettings::default());
+			assert!(
+				held <= 2 * input.len() + 64 * 1024,
+				"a {}-byte input held {held} bytes",
+				input.len()
+			);
+		}
 
-	// Failure mode: a chunk that recycled the buffer of a chunk of long
-	// lines read the next 64 KiB at once and kept every record in it: on
-	// empty lines, 1.5 MiB of `Line`s for a 1 MiB budget.
-	#[test]
-	fn a_chunk_after_long_records_stays_within_its_budget() {
-		const BUDGET: usize = 1 << 20;
-		let long = [&[b'x'; 99][..], b"\n"].concat();
-		let mut input = long.repeat(2 * BUDGET / long.len());
-		input.extend(b"\n".repeat(2 * BUDGET));
-		let (held, _) = read_chunks(&input, BUDGET, &GlobalSettings::default());
-		assert!(held <= BUDGET, "a chunk held {held} bytes for a budget of {BUDGET}");
-	}
+		// Failure mode: a chunk of long lines kept the record vector a previous
+		// chunk of short lines had grown, and both counted only once, so a mixed
+		// input held 1.5 times `-S`.
+		#[test]
+		fn a_chunk_after_short_records_does_not_keep_their_vectors() {
+			const BUDGET: usize = 1 << 20;
+			let mut input = b"a\n".repeat(2 * BUDGET);
+			let long = [&[b'x'; 999][..], b"\n"].concat();
+			input.extend(long.repeat(4 * BUDGET / long.len()));
+			let (held, _) = read_chunks(&input, BUDGET, &GlobalSettings::default());
+			assert!(held <= BUDGET, "a chunk held {held} bytes for a budget of {BUDGET}");
+		}
 
-	// Failure mode: with `-S 16K`, the 64 KiB read after a line longer than
-	// the budget left lines in a buffer already past the budget, so each
-	// later chunk took two lines: thousands of chunks, each a temporary file.
-	#[test]
-	fn short_lines_after_a_long_line_fill_small_chunks() {
-		const BUDGET: usize = 8 * 1024;
-		const LINES: usize = 32 * 1024;
-		let mut input = vec![b'x'; 10_000];
-		input.push(b'\n');
-		input.extend(b"a\n".repeat(LINES));
-		let (_, chunks) = read_chunks(&input, BUDGET, &GlobalSettings::default());
-		// A line costs its 2 bytes and its `Line`.
-		let most = 2 * LINES * (2 + size_of::<Line>()) / BUDGET + 2;
-		assert!(chunks <= most, "{chunks} chunks, at most {most} expected");
-	}
+		// Failure mode: a chunk that recycled the buffer of a chunk of long
+		// lines read the next 64 KiB at once and kept every record in it: on
+		// empty lines, 1.5 MiB of `Line`s for a 1 MiB budget.
+		#[test]
+		fn a_chunk_after_long_records_stays_within_its_budget() {
+			const BUDGET: usize = 1 << 20;
+			let long = [&[b'x'; 99][..], b"\n"].concat();
+			let mut input = long.repeat(2 * BUDGET / long.len());
+			input.extend(b"\n".repeat(2 * BUDGET));
+			let (held, _) = read_chunks(&input, BUDGET, &GlobalSettings::default());
+			assert!(held <= BUDGET, "a chunk held {held} bytes for a budget of {BUDGET}");
+		}
 
-	// Failure mode: `sort -k2` of a line of many short fields held 16 bytes
-	// of field bounds per field, 8 times the line, outside the budget.
-	#[test]
-	fn a_keyed_chunk_of_many_fields_stays_within_its_budget() {
-		const BUDGET: usize = 1 << 20;
-		let mut settings = GlobalSettings::default();
-		settings.selectors = vec![super::super::FieldSelector::parse("2", &settings).expect("key")];
-		settings.init_precomputed();
-		let mut input = b"a ".repeat(BUDGET / 4);
-		input.push(b'\n');
-		input.extend(b"b c\n".repeat(1000));
-		let (held, _) = read_chunks(&input, BUDGET, &settings);
-		assert!(held <= BUDGET, "a chunk held {held} bytes for a budget of {BUDGET}");
-	}
+		// Failure mode: with `-S 16K`, the 64 KiB read after a line longer than
+		// the budget left lines in a buffer already past the budget, so each
+		// later chunk took two lines: thousands of chunks, each a temporary file.
+		#[test]
+		fn short_lines_after_a_long_line_fill_small_chunks() {
+			const BUDGET: usize = 8 * 1024;
+			const LINES: usize = 32 * 1024;
+			let mut input = vec![b'x'; 10_000];
+			input.push(b'\n');
+			input.extend(b"a\n".repeat(LINES));
+			let (_, chunks) = read_chunks(&input, BUDGET, &GlobalSettings::default());
+			// A line costs its 2 bytes and its `Line`.
+			let most = 2 * LINES * (2 + size_of::<Line>()) / BUDGET + 2;
+			assert!(chunks <= most, "{chunks} chunks, at most {most} expected");
+		}
 
-	// Failure mode: `sort -k262144` of a line of 262144 one-byte fields kept
-	// the bounds of every field up to the key, 4 MiB, outside the budget.
-	#[test]
-	fn a_key_on_a_high_field_stays_within_its_budget() {
-		const BUDGET: usize = 1 << 20;
-		const FIELD: usize = BUDGET / 4;
-		for separator in [None, Some(b' ')] {
-			let mut settings = GlobalSettings { separator, ..GlobalSettings::default() };
-			let key = format!("{FIELD},{FIELD}");
-			settings.selectors = vec![super::super::FieldSelector::parse(&key, &settings).expect("key")];
+		// Failure mode: `sort -k2` of a line of many short fields held 16 bytes
+		// of field bounds per field, 8 times the line, outside the budget.
+		#[test]
+		fn a_keyed_chunk_of_many_fields_stays_within_its_budget() {
+			const BUDGET: usize = 1 << 20;
+			let mut settings = GlobalSettings::default();
+			settings.selectors =
+				vec![super::super::FieldSelector::parse("2", &settings).expect("key")];
 			settings.init_precomputed();
-			let mut input = b"a ".repeat(FIELD);
+			let mut input = b"a ".repeat(BUDGET / 4);
 			input.push(b'\n');
 			input.extend(b"b c\n".repeat(1000));
 			let (held, _) = read_chunks(&input, BUDGET, &settings);
-			assert!(
-				held <= BUDGET,
-				"with separator {separator:?}, a chunk held {held} bytes for a budget of {BUDGET}"
-			);
+			assert!(held <= BUDGET, "a chunk held {held} bytes for a budget of {BUDGET}");
 		}
-	}
 
-	// Failure mode: a buffer that grew past a `Vec` growth boundary reserved
-	// twice its capacity, which the budget, counted on the length, does not
-	// allow for: 1.66 MB of buffer for a 1.1 MB budget.
-	#[test]
-	fn a_growing_buffer_reserves_no_more_than_its_budget() {
-		const BUDGET: usize = 1_100_000;
-		let settings = GlobalSettings::default();
-		let line = [&[b'x'; 99][..], b"\n"].concat();
-		let input = line.repeat(4 * BUDGET / line.len());
-		let mut buffer = vec![0; 8 * 1024];
-		let fill = read_to_buffer(
-			&mut input.as_slice(),
-			&mut iter::empty::<SortResult<&[u8]>>(),
-			&mut buffer,
-			Some((BUDGET, ChunkCost::new(&settings, 0))),
-			0,
-			b'\n',
-			&settings.cancel,
-			settings.input_max,
-		)
-		.expect("read");
-		assert!(fill.more, "the input is larger than one chunk");
-		assert!(fill.complete > BUDGET / 4, "a chunk of only {} bytes", fill.complete);
-		let held = buffer.capacity();
-		assert!(held <= BUDGET, "the buffer holds {held} bytes for a budget of {BUDGET}");
-	}
-
-	// Failure mode: a line longer than the chunk's budget grew the buffer by
-	// one read (64 KiB) at a time, each growth a reallocation: on Windows,
-	// which moves a large block to grow it, `cat xs | sort` of a 384 MiB line
-	// took 88 s and peaked at 497 MiB, old and new block live together. And
-	// within the budget the buffer was zero-filled a doubling ahead of data.
-	#[test]
-	fn a_long_line_grows_the_buffer_geometrically_up_to_its_cap() {
-		const LINE_CAP: usize = (4 << 20) + 1;
-		for within_budget in [false, true] {
-			let mut buffer = Vec::new();
-			let mut grows = 0;
-			let mut capacity = 0;
-			while buffer.len() < LINE_CAP {
-				let filled = buffer.len();
-				let want = if within_budget { LINE_CAP } else { ALLOC_CHUNK_SIZE };
-				super::grow_for_read(&mut buffer, filled, want, within_budget, LINE_CAP);
-				assert!(buffer.len() - filled <= ALLOC_CHUNK_SIZE, "zero-filled {} bytes ahead", buffer.len() - filled);
-				if buffer.capacity() != capacity {
-					grows += 1;
-					capacity = buffer.capacity();
-				}
-				assert!(capacity <= LINE_CAP, "capacity {capacity} past the line's cap {LINE_CAP}");
+		// Failure mode: `sort -k262144` of a line of 262144 one-byte fields kept
+		// the bounds of every field up to the key, 4 MiB, outside the budget.
+		#[test]
+		fn a_key_on_a_high_field_stays_within_its_budget() {
+			const BUDGET: usize = 1 << 20;
+			const FIELD: usize = BUDGET / 4;
+			for separator in [None, Some(b' ')] {
+				let mut settings = GlobalSettings { separator, ..GlobalSettings::default() };
+				let key = format!("{FIELD},{FIELD}");
+				settings.selectors =
+					vec![super::super::FieldSelector::parse(&key, &settings).expect("key")];
+				settings.init_precomputed();
+				let mut input = b"a ".repeat(FIELD);
+				input.push(b'\n');
+				input.extend(b"b c\n".repeat(1000));
+				let (held, _) = read_chunks(&input, BUDGET, &settings);
+				assert!(
+					held <= BUDGET,
+					"with separator {separator:?}, a chunk held {held} bytes for a budget of {BUDGET}"
+				);
 			}
-			// 64 KiB doubled to 2 MiB, then the cap at once: 4 MiB would stop
-			// one byte short of it.
-			assert_eq!(grows, 7, "within budget: {within_budget}");
-			assert_eq!(capacity, LINE_CAP);
 		}
-	}
 
-	// Failure mode: a chunk that recycled a large buffer read up to 64 KiB
-	// past its own end, whatever the budget, and the reader held those bytes
-	// in a copy of its own beside the chunk, at a capacity it kept from the
-	// largest copy so far.
-	#[test]
-	fn the_bytes_carried_past_a_chunk_stay_under_its_budget() {
-		const BUDGET: usize = 16 * 1024;
-		let settings = GlobalSettings::default();
-		let (sender, receiver) = flume::bounded::<Chunk>(1);
-		// A long line, so the chunks after it recycle a buffer with room to
-		// read far past their own end.
-		let mut input = vec![b'x'; 300_000];
-		input.push(b'\n');
-		input.extend(b"ab\n".repeat(8 * BUDGET));
-		let mut input = input.as_slice();
-		let mut carry_over = Vec::new();
-		let mut largest = 0;
-		let mut recycled = RecycledChunk::new(8 * 1024);
-		loop {
-			let more = read(
-				&sender,
-				recycled,
-				Some(BUDGET),
-				&mut carry_over,
-				&mut input,
+		// Failure mode: a buffer that grew past a `Vec` growth boundary reserved
+		// twice its capacity, which the budget, counted on the length, does not
+		// allow for: 1.66 MB of buffer for a 1.1 MB budget.
+		#[test]
+		fn a_growing_buffer_reserves_no_more_than_its_budget() {
+			const BUDGET: usize = 1_100_000;
+			let settings = GlobalSettings::default();
+			let line = [&[b'x'; 99][..], b"\n"].concat();
+			let input = line.repeat(4 * BUDGET / line.len());
+			let mut buffer = vec![0; 8 * 1024];
+			let fill = read_to_buffer(
+				&mut input.as_slice(),
 				&mut iter::empty::<SortResult<&[u8]>>(),
+				&mut buffer,
+				Some((BUDGET, ChunkCost::new(&settings, 0))),
+				0,
 				b'\n',
-				&settings,
+				&settings.cancel,
+				settings.input_max,
 			)
 			.expect("read");
-			let Ok(chunk) = receiver.try_recv() else { break };
-			assert_eq!(
-				carry_over.capacity(),
-				carry_over.len(),
-				"the carried bytes keep {} bytes for {} of them",
-				carry_over.capacity(),
-				carry_over.len()
+			assert!(fill.more, "the input is larger than one chunk");
+			assert!(fill.complete > BUDGET / 4, "a chunk of only {} bytes", fill.complete);
+			let held = buffer.capacity();
+			assert!(held <= BUDGET, "the buffer holds {held} bytes for a budget of {BUDGET}");
+		}
+
+		// Failure mode: a line longer than the chunk's budget grew the buffer by
+		// one read (64 KiB) at a time, each growth a reallocation: on Windows,
+		// which moves a large block to grow it, `cat xs | sort` of a 384 MiB line
+		// took 88 s and peaked at 497 MiB, old and new block live together. And
+		// within the budget the buffer was zero-filled a doubling ahead of data.
+		#[test]
+		fn a_long_line_grows_the_buffer_geometrically_up_to_its_cap() {
+			const LINE_CAP: usize = (4 << 20) + 1;
+			for within_budget in [false, true] {
+				let mut buffer = Vec::new();
+				let mut grows = 0;
+				let mut capacity = 0;
+				while buffer.len() < LINE_CAP {
+					let filled = buffer.len();
+					let want = if within_budget {
+						LINE_CAP
+					} else {
+						ALLOC_CHUNK_SIZE
+					};
+					super::grow_for_read(&mut buffer, filled, want, within_budget, LINE_CAP);
+					assert!(
+						buffer.len() - filled <= ALLOC_CHUNK_SIZE,
+						"zero-filled {} bytes ahead",
+						buffer.len() - filled
+					);
+					if buffer.capacity() != capacity {
+						grows += 1;
+						capacity = buffer.capacity();
+					}
+					assert!(capacity <= LINE_CAP, "capacity {capacity} past the line's cap {LINE_CAP}");
+				}
+				// 64 KiB doubled to 2 MiB, then the cap at once: 4 MiB would stop
+				// one byte short of it.
+				assert_eq!(grows, 7, "within budget: {within_budget}");
+				assert_eq!(capacity, LINE_CAP);
+			}
+		}
+
+		// Failure mode: a chunk that recycled a large buffer read up to 64 KiB
+		// past its own end, whatever the budget, and the reader held those bytes
+		// in a copy of its own beside the chunk, at a capacity it kept from the
+		// largest copy so far.
+		#[test]
+		fn the_bytes_carried_past_a_chunk_stay_under_its_budget() {
+			const BUDGET: usize = 16 * 1024;
+			let settings = GlobalSettings::default();
+			let (sender, receiver) = flume::bounded::<Chunk>(1);
+			// A long line, so the chunks after it recycle a buffer with room to
+			// read far past their own end.
+			let mut input = vec![b'x'; 300_000];
+			input.push(b'\n');
+			input.extend(b"ab\n".repeat(8 * BUDGET));
+			let mut input = input.as_slice();
+			let mut carry_over = Vec::new();
+			let mut largest = 0;
+			let mut recycled = RecycledChunk::new(8 * 1024);
+			loop {
+				let more = read(
+					&sender,
+					recycled,
+					Some(BUDGET),
+					&mut carry_over,
+					&mut input,
+					&mut iter::empty::<SortResult<&[u8]>>(),
+					b'\n',
+					&settings,
+				)
+				.expect("read");
+				let Ok(chunk) = receiver.try_recv() else {
+					break;
+				};
+				assert_eq!(
+					carry_over.capacity(),
+					carry_over.len(),
+					"the carried bytes keep {} bytes for {} of them",
+					carry_over.capacity(),
+					carry_over.len()
+				);
+				// A line longer than the budget is carried whole, as a chunk
+				// takes at least two lines; the records after it are not.
+				if carry_over.len() < 100_000 {
+					largest = largest.max(carry_over.capacity());
+				}
+				recycled = chunk.recycle();
+				if !more {
+					break;
+				}
+			}
+			assert!(largest > 0, "no bytes were ever carried");
+			assert!(largest <= BUDGET, "a chunk carried {largest} bytes past a budget of {BUDGET}");
+		}
+
+		/// The settings of a sort that compares collation keys, or None where ICU
+		/// has no collator for the locale.
+		fn collating_settings() -> Option<GlobalSettings> {
+			let locale = icu_locale_core::Locale::try_from_str("en").expect("locale");
+			let collator =
+				super::super::CollatorBorrowed::try_new((&locale).into(), Default::default()).ok()?;
+			let mut settings = GlobalSettings::default();
+			let key_settings = super::super::KeySettings::from(&settings);
+			settings.selectors = vec![
+				super::super::FieldSelector::new(
+					super::super::KeyPosition {
+						field:         1,
+						char:          1,
+						ignore_blanks: false,
+					},
+					None,
+					key_settings,
+				)
+				.expect("the whole line"),
+			];
+			settings.collator = Some(std::sync::Arc::new(collator));
+			settings.init_precomputed();
+			assert!(settings.precomputed.fast_locale_collation);
+			Some(settings)
+		}
+
+		// Failure mode: a chunk of long collated records left the arena of their
+		// collation keys allocated while the next chunk of short records grew
+		// its own vectors. Both held memory at once, but the budget counts the
+		// larger of the two.
+		#[test]
+		fn a_chunk_after_collated_long_records_does_not_keep_their_keys() {
+			const BUDGET: usize = 1 << 20;
+			const RECORDS: usize = 1000;
+			let Some(settings) = collating_settings() else {
+				eprintln!("skipping: ICU has no collator for en");
+				return;
+			};
+			// The arena of a previous chunk of long records.
+			let mut line_data = LineData {
+				collation_key_buffer: Vec::with_capacity(3 * BUDGET / 4),
+				..Default::default()
+			};
+			// A cancelled parse returns before its first record, which is where
+			// the vectors of this chunk have their size and the arena is largest.
+			settings.cancel.store(true, AtomicOrdering::Relaxed);
+			let read = b"a\n".repeat(RECORDS);
+			parse_lines(
+				&read,
+				&mut Vec::new(),
+				&mut line_data,
+				&mut Vec::new(),
+				RECORDS,
+				b'\n',
+				&settings,
 			);
-			// A line longer than the budget is carried whole, as a chunk
-			// takes at least two lines; the records after it are not.
-			if carry_over.len() < 100_000 {
-				largest = largest.max(carry_over.capacity());
-			}
-			recycled = chunk.recycle();
-			if !more {
-				break;
-			}
+			let held = line_data.collation_key_buffer.capacity();
+			let counted =
+				read.len() * COLLATION_KEY_BYTES_PER_BYTE + RECORDS * COLLATION_KEY_FIXED_BYTES;
+			assert!(
+				held <= counted,
+				"the keys of {} bytes of records hold {held} bytes, counted {counted}",
+				read.len()
+			);
 		}
-		assert!(largest > 0, "no bytes were ever carried");
-		assert!(largest <= BUDGET, "a chunk carried {largest} bytes past a budget of {BUDGET}");
-	}
 
-	/// The settings of a sort that compares collation keys, or None where ICU
-	/// has no collator for the locale.
-	fn collating_settings() -> Option<GlobalSettings> {
-		let locale = icu_locale_core::Locale::try_from_str("en").expect("locale");
-		let collator =
-			super::super::CollatorBorrowed::try_new((&locale).into(), Default::default()).ok()?;
-		let mut settings = GlobalSettings::default();
-		let key_settings = super::super::KeySettings::from(&settings);
-		settings.selectors = vec![
-			super::super::FieldSelector::new(
-				super::super::KeyPosition { field: 1, char: 1, ignore_blanks: false },
-				None,
-				key_settings,
-			)
-			.expect("the whole line"),
-		];
-		settings.collator = Some(std::sync::Arc::new(collator));
-		settings.init_precomputed();
-		assert!(settings.precomputed.fast_locale_collation);
-		Some(settings)
-	}
-
-	// Failure mode: a chunk of long collated records left the arena of their
-	// collation keys allocated while the next chunk of short records grew
-	// its own vectors. Both held memory at once, but the budget counts the
-	// larger of the two.
-	#[test]
-	fn a_chunk_after_collated_long_records_does_not_keep_their_keys() {
-		const BUDGET: usize = 1 << 20;
-		const RECORDS: usize = 1000;
-		let Some(settings) = collating_settings() else {
-			eprintln!("skipping: ICU has no collator for en");
-			return;
-		};
-		// The arena of a previous chunk of long records.
-		let mut line_data =
-			LineData { collation_key_buffer: Vec::with_capacity(3 * BUDGET / 4), ..Default::default() };
-		// A cancelled parse returns before its first record, which is where
-		// the vectors of this chunk have their size and the arena is largest.
-		settings.cancel.store(true, AtomicOrdering::Relaxed);
-		let read = b"a\n".repeat(RECORDS);
-		parse_lines(&read, &mut Vec::new(), &mut line_data, &mut Vec::new(), RECORDS, b'\n', &settings);
-		let held = line_data.collation_key_buffer.capacity();
-		let counted = read.len() * COLLATION_KEY_BYTES_PER_BYTE + RECORDS * COLLATION_KEY_FIXED_BYTES;
-		assert!(held <= counted, "the keys of {} bytes of records hold {held} bytes, counted {counted}", read.len());
-	}
-
-	// Failure mode: `timeout` waited while a chunk of tens of millions of
-	// records was parsed to its end.
-	#[test]
-	fn parsing_stops_once_cancelled() {
-		const RECORDS: usize = 1 << 20;
-		let settings = GlobalSettings::default();
-		settings.cancel.store(true, AtomicOrdering::Relaxed);
-		let input = b"a\n".repeat(RECORDS);
-		let mut lines = Vec::new();
-		parse_lines(
-			&input,
-			&mut lines,
-			&mut LineData::default(),
-			&mut Vec::new(),
-			RECORDS,
-			b'\n',
-			&settings,
-		);
-		assert!(lines.len() < RECORDS / 8, "{} of {RECORDS} records parsed after a cancel", lines.len());
-	}
-
-	/// Counts the `read` calls made on the input it wraps.
-	struct CountingReader<'a> {
-		input: &'a [u8],
-		reads: usize,
-	}
-
-	impl Read for CountingReader<'_> {
-		fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-			self.reads += 1;
-			self.input.read(buf)
-		}
-	}
-
-	// Failure mode: a chunk that recycled a full buffer and its record
-	// vectors started with a few bytes of room, and read the whole buffer a
-	// few bytes per `read` call: one system call per 4 bytes of a file of
-	// 100-byte lines.
-	#[test]
-	fn a_recycled_chunk_reads_its_buffer_in_large_steps() {
-		const BUDGET: usize = 1 << 20;
-		let line = [&[b'x'; 99][..], b"\n"].concat();
-		let input = line.repeat(8 * BUDGET / line.len());
-		let (sender, receiver) = flume::bounded::<Chunk>(1);
-		let settings = GlobalSettings::default();
-		let mut file = CountingReader { input: &input, reads: 0 };
-		let mut carry_over = Vec::new();
-		let mut recycled = RecycledChunk::new(8 * 1024);
-		loop {
-			let more = read(
-				&sender,
-				recycled,
-				Some(BUDGET),
-				&mut carry_over,
-				&mut file,
-				&mut iter::empty::<SortResult<CountingReader<'_>>>(),
+		// Failure mode: `timeout` waited while a chunk of tens of millions of
+		// records was parsed to its end.
+		#[test]
+		fn parsing_stops_once_cancelled() {
+			const RECORDS: usize = 1 << 20;
+			let settings = GlobalSettings::default();
+			settings.cancel.store(true, AtomicOrdering::Relaxed);
+			let input = b"a\n".repeat(RECORDS);
+			let mut lines = Vec::new();
+			parse_lines(
+				&input,
+				&mut lines,
+				&mut LineData::default(),
+				&mut Vec::new(),
+				RECORDS,
 				b'\n',
 				&settings,
-			)
-			.expect("read");
-			let Ok(chunk) = receiver.try_recv() else { break };
-			recycled = chunk.recycle();
-			if !more {
-				break;
+			);
+			assert!(
+				lines.len() < RECORDS / 8,
+				"{} of {RECORDS} records parsed after a cancel",
+				lines.len()
+			);
+		}
+
+		/// Counts the `read` calls made on the input it wraps.
+		struct CountingReader<'a> {
+			input: &'a [u8],
+			reads: usize,
+		}
+
+		impl Read for CountingReader<'_> {
+			fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+				self.reads += 1;
+				self.input.read(buf)
 			}
 		}
-		let most = input.len() / 4096;
-		assert!(file.reads <= most, "{} reads of a {}-byte input, at most {most} expected", file.reads, input.len());
-	}
-}
 
+		// Failure mode: a chunk that recycled a full buffer and its record
+		// vectors started with a few bytes of room, and read the whole buffer a
+		// few bytes per `read` call: one system call per 4 bytes of a file of
+		// 100-byte lines.
+		#[test]
+		fn a_recycled_chunk_reads_its_buffer_in_large_steps() {
+			const BUDGET: usize = 1 << 20;
+			let line = [&[b'x'; 99][..], b"\n"].concat();
+			let input = line.repeat(8 * BUDGET / line.len());
+			let (sender, receiver) = flume::bounded::<Chunk>(1);
+			let settings = GlobalSettings::default();
+			let mut file = CountingReader { input: &input, reads: 0 };
+			let mut carry_over = Vec::new();
+			let mut recycled = RecycledChunk::new(8 * 1024);
+			loop {
+				let more = read(
+					&sender,
+					recycled,
+					Some(BUDGET),
+					&mut carry_over,
+					&mut file,
+					&mut iter::empty::<SortResult<CountingReader<'_>>>(),
+					b'\n',
+					&settings,
+				)
+				.expect("read");
+				let Ok(chunk) = receiver.try_recv() else {
+					break;
+				};
+				recycled = chunk.recycle();
+				if !more {
+					break;
+				}
+			}
+			let most = input.len() / 4096;
+			assert!(
+				file.reads <= most,
+				"{} reads of a {}-byte input, at most {most} expected",
+				file.reads,
+				input.len()
+			);
+		}
+	}
 }
 mod custom_str_cmp {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// This file is part of the uutils coreutils package.
+	//
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-//! Custom string comparisons.
-//!
-//! The goal is to compare strings without transforming them first (i.e. not
-//! allocating new strings)
+	//! Custom string comparisons.
+	//!
+	//! The goal is to compare strings without transforming them first (i.e. not
+	//! allocating new strings)
 
-use std::cmp::Ordering;
+	use std::cmp::Ordering;
 
-fn filter_char(c: u8, ignore_non_printing: bool, ignore_non_dictionary: bool) -> bool {
-	if ignore_non_dictionary && !(c.is_ascii_alphanumeric() || c.is_ascii_whitespace()) {
-		return false;
+	const fn filter_char(c: u8, ignore_non_printing: bool, ignore_non_dictionary: bool) -> bool {
+		if ignore_non_dictionary && !(c.is_ascii_alphanumeric() || c.is_ascii_whitespace()) {
+			return false;
+		}
+		if ignore_non_printing && (c.is_ascii_control() || !c.is_ascii()) {
+			return false;
+		}
+		true
 	}
-	if ignore_non_printing && (c.is_ascii_control() || !c.is_ascii()) {
-		return false;
-	}
-	true
-}
 
-fn cmp_chars(a: u8, b: u8, ignore_case: bool) -> Ordering {
-	if ignore_case {
-		a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase())
-	} else {
-		a.cmp(&b)
-	}
-}
-
-pub fn custom_str_cmp(
-	a: &[u8],
-	b: &[u8],
-	ignore_non_printing: bool,
-	ignore_non_dictionary: bool,
-	ignore_case: bool,
-) -> Ordering {
-	if !(ignore_case || ignore_non_dictionary || ignore_non_printing) {
-		// There are no custom settings. Fall back to the default strcmp, which is
-		// faster.
-		return a.cmp(b);
-	}
-	let mut a_chars = a
-		.iter()
-		.filter(|&&c| filter_char(c, ignore_non_printing, ignore_non_dictionary));
-	let mut b_chars = b
-		.iter()
-		.filter(|&&c| filter_char(c, ignore_non_printing, ignore_non_dictionary));
-	loop {
-		let a_char = a_chars.next();
-		let b_char = b_chars.next();
-		match (a_char, b_char) {
-			(None, None) => return Ordering::Equal,
-			(Some(_), None) => return Ordering::Greater,
-			(None, Some(_)) => return Ordering::Less,
-			(Some(a_char), Some(b_char)) => {
-				let ordering = cmp_chars(*a_char, *b_char, ignore_case);
-				if ordering != Ordering::Equal {
-					return ordering;
-				}
-			},
+	fn cmp_chars(a: u8, b: u8, ignore_case: bool) -> Ordering {
+		if ignore_case {
+			a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase())
+		} else {
+			a.cmp(&b)
 		}
 	}
-}
 
+	pub fn custom_str_cmp(
+		a: &[u8],
+		b: &[u8],
+		ignore_non_printing: bool,
+		ignore_non_dictionary: bool,
+		ignore_case: bool,
+	) -> Ordering {
+		if !(ignore_case || ignore_non_dictionary || ignore_non_printing) {
+			// There are no custom settings. Fall back to the default strcmp, which
+			// is faster.
+			return a.cmp(b);
+		}
+		let mut a_chars = a
+			.iter()
+			.filter(|&&c| filter_char(c, ignore_non_printing, ignore_non_dictionary));
+		let mut b_chars = b
+			.iter()
+			.filter(|&&c| filter_char(c, ignore_non_printing, ignore_non_dictionary));
+		loop {
+			let a_char = a_chars.next();
+			let b_char = b_chars.next();
+			match (a_char, b_char) {
+				(None, None) => return Ordering::Equal,
+				(Some(_), None) => return Ordering::Greater,
+				(None, Some(_)) => return Ordering::Less,
+				(Some(a_char), Some(b_char)) => {
+					let ordering = cmp_chars(*a_char, *b_char, ignore_case);
+					if ordering != Ordering::Equal {
+						return ordering;
+					}
+				},
+			}
+		}
+	}
 }
 mod ext_sort {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// This file is part of the uutils coreutils package.
+	//
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-//! External sort: sort large inputs that may not fit in memory.
-//!
-//! On most platforms this uses a multi-threaded chunked approach with
-//! temporary files. On WASI (no threads) we fall back to an in-memory sort.
+	//! External sort: sort large inputs that may not fit in memory.
+	//!
+	//! On most platforms this uses a multi-threaded chunked approach with
+	//! temporary files. On WASI (no threads) we fall back to an in-memory sort.
 
-#[cfg(not(target_os = "wasi"))]
-mod threaded {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	#[cfg(not(target_os = "wasi"))]
+	mod threaded {
+		// This file is part of the uutils coreutils package.
+		//
+		// For the full copyright and license information, please view the LICENSE
+		// file that was distributed with this source code.
 
-//! Threaded external sort: read input in chunks, sort them in a background
-//! thread, and spill to temporary files when memory is exceeded.
+		//! Threaded external sort: read input in chunks, sort them in a
+		//! background thread, and spill to temporary files when memory is
+		//! exceeded.
 
-use std::{
-	cmp::Ordering,
-	io::{Read, Write},
-	thread,
-};
+		use std::{
+			cmp::Ordering,
+			io::{Read, Write},
+			thread,
+		};
 
-use flume::{Receiver, Sender};
-use itertools::Itertools;
+		use flume::{Receiver, Sender};
+		use itertools::Itertools;
 
-use super::super::{
-	GlobalSettings, Line, OpenFile, Output, SortError, SortResult,
-	chunks::{self, Chunk, RecycledChunk},
-	compare_by, merge,
-	merge::{WriteableCompressedTmpFile, WriteablePlainTmpFile, WriteableTmpFile},
-	print_sorted, sort_by, strip_errno,
-	tmp_dir::{TmpDirWrapper, TmpFile},
-	AtomicOrdering,
-};
+		use super::super::{
+			AtomicOrdering, GlobalSettings, Line, OpenFile, Output, SortError, SortResult,
+			chunks::{self, Chunk, RecycledChunk},
+			compare_by, merge,
+			merge::{WriteableCompressedTmpFile, WriteablePlainTmpFile, WriteableTmpFile},
+			print_sorted, sort_by, strip_errno,
+			tmp_dir::{TmpDirWrapper, TmpFile},
+		};
 
-// Note: update `test_sort::test_start_buffer` if this size is changed
-// Fixed to 8 KiB (equivalent to `std::sys::io::DEFAULT_BUF_SIZE` on most
-// targets)
-const DEFAULT_BUF_SIZE: usize = 8 * 1024;
+		// Note: update `test_sort::test_start_buffer` if this size is changed
+		// Fixed to 8 KiB (equivalent to `std::sys::io::DEFAULT_BUF_SIZE` on most
+		// targets)
+		const DEFAULT_BUF_SIZE: usize = 8 * 1024;
 
-/// Sort files by using auxiliary files for storing intermediate chunks (if
-/// needed), and output the result.
-///
-/// Two threads cooperate: one reads input and writes temporary chunk files,
-/// while the other sorts each chunk in memory. Once all chunks are written,
-/// they are merged back together for final output.
-pub fn ext_sort(
-	files: &mut impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
-	settings: &GlobalSettings,
-	output: Output,
-	tmp_dir: &mut TmpDirWrapper,
-	mut stderr: OpenFile,
-) -> SortResult<()> {
-	let (sorted_sender, sorted_receiver) = flume::bounded(1);
-	let (recycled_sender, recycled_receiver) = flume::bounded(1);
-	let sorter_handle = thread::spawn({
-		let settings = settings.clone();
-		move || sorter(&recycled_receiver, &sorted_sender, &settings)
-	});
+		/// Sort files by using auxiliary files for storing intermediate chunks
+		/// (if needed), and output the result.
+		///
+		/// Two threads cooperate: one reads input and writes temporary chunk
+		/// files, while the other sorts each chunk in memory. Once all chunks are
+		/// written, they are merged back together for final output.
+		pub fn ext_sort(
+			files: &mut impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+			settings: &GlobalSettings,
+			output: Output,
+			tmp_dir: &mut TmpDirWrapper,
+			mut stderr: OpenFile,
+		) -> SortResult<()> {
+			let (sorted_sender, sorted_receiver) = flume::bounded(1);
+			let (recycled_sender, recycled_receiver) = flume::bounded(1);
+			let sorter_handle = thread::spawn({
+				let settings = settings.clone();
+				move || sorter(&recycled_receiver, &sorted_sender, &settings)
+			});
 
-	// Test if compression program exists and works, disable if not. The probe
-	// must resolve the program exactly as the real spawns will — against the
-	// shell's `PATH` and working directory, not the host process's — or a
-	// compressor installed only for the shell would be wrongly rejected.
-	let mut effective_settings = settings.clone();
-	if let Some(compress) = &settings.compress {
-		let probe = compress.env.command(&compress.prog).and_then(|mut probe| {
-			crate::host::tool_process(&mut probe, None, crate::host::ToolEnv::Cleared)
-				.stdin(std::process::Stdio::null())
-				.stdout(std::process::Stdio::null())
-				.stderr(std::process::Stdio::null())
-				.spawn()
-		});
-		match probe {
-			Ok(mut child) => {
-				// Kill the test process immediately, and reap it.
-				let _ = child.kill();
-				let _ = child.wait();
-			},
-			Err(err) => {
-				// Print the error and disable compression
-				let _ = writeln!(
-					stderr,
-					"sort: could not run compress program '{}': {}",
-					compress.prog,
-					strip_errno(&err)
-				);
-				effective_settings.compress = None;
-			},
+			// Test if compression program exists and works, disable if not. The
+			// probe must resolve the program exactly as the real spawns will —
+			// against the shell's `PATH` and working directory, not the host
+			// process's — or a compressor installed only for the shell would be
+			// wrongly rejected.
+			let mut effective_settings = settings.clone();
+			if let Some(compress) = &settings.compress {
+				let probe = compress.env.command(&compress.prog).and_then(|mut probe| {
+					crate::host::tool_process(&mut probe, None, crate::host::ToolEnv::Cleared)
+						.stdin(std::process::Stdio::null())
+						.stdout(std::process::Stdio::null())
+						.stderr(std::process::Stdio::null())
+						.spawn()
+				});
+				match probe {
+					Ok(mut child) => {
+						// Kill the test process immediately, and reap it.
+						let _ = child.kill();
+						let _ = child.wait();
+					},
+					Err(err) => {
+						// Print the error and disable compression
+						let _ = writeln!(
+							stderr,
+							"sort: could not run compress program '{}': {}",
+							compress.prog,
+							strip_errno(&err)
+						);
+						effective_settings.compress = None;
+					},
+				}
+			}
+
+			let result = if effective_settings.compress.is_some() {
+				reader_writer::<_, WriteableCompressedTmpFile>(
+					files,
+					&effective_settings,
+					&sorted_receiver,
+					recycled_sender,
+					output,
+					tmp_dir,
+				)
+			} else {
+				reader_writer::<_, WriteablePlainTmpFile>(
+					files,
+					&effective_settings,
+					&sorted_receiver,
+					recycled_sender,
+					output,
+					tmp_dir,
+				)
+			};
+
+			// Drop our end of the sorted-chunk channel so a still-running sorter
+			// (e.g. after `reader_writer` bailed on an I/O error) unblocks its
+			// pending send and exits, instead of deadlocking the join below.
+			drop(sorted_receiver);
+
+			// Surface a sorter-thread panic (e.g. a comparator or Rayon panic
+			// inside `sort_by`) as an error. `chunks::read` now reports the
+			// sorter's disconnection as end-of-input (issue #6736), so without
+			// joining here a discarded panic would masquerade as a successful
+			// short read and let `sort` exit 0 with truncated or empty output.
+			match sorter_handle.join() {
+				Ok(()) => result,
+				Err(_) => result.and_then(|()| {
+					Err(SortError::message("sort: sorter thread terminated unexpectedly".to_string()))
+				}),
+			}
+		}
+
+		fn reader_writer<
+			F: Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+			Tmp: WriteableTmpFile + 'static,
+		>(
+			files: F,
+			settings: &GlobalSettings,
+			receiver: &Receiver<Chunk>,
+			sender: Sender<Chunk>,
+			output: Output,
+			tmp_dir: &mut TmpDirWrapper,
+		) -> SortResult<()> {
+			let separator = settings.line_ending.into();
+
+			// One chunk is sorted while the next is read, so each gets half the
+			// buffer: as with GNU sort, `-S` bounds the memory of both, records
+			// included. The automatic size has its floor already (see
+			// `buffer_hint::automatic_buffer_size`).
+			let chunk_budget = settings.buffer_size / 2;
+			let read_result: ReadResult<Tmp> =
+				read_write_loop(files, tmp_dir, separator, chunk_budget, settings, receiver, sender)?;
+			// A cancelled sorter stops mid-input; what was read is not the answer.
+			if settings.cancel.load(AtomicOrdering::Relaxed) {
+				return Err(SortError::Cancelled);
+			}
+			match read_result {
+				ReadResult::WroteChunksToFile { tmp_files } => {
+					merge::merge_with_file_limit::<_, _, Tmp>(
+						tmp_files.into_iter().map(merge::ClosedTmpFile::reopen),
+						settings,
+						output,
+						tmp_dir,
+					)?;
+				},
+				ReadResult::SortedSingleChunk(chunk) => {
+					if settings.unique {
+						print_sorted(
+							chunk.lines().iter().dedup_by(|a, b| {
+								compare_by(a, b, settings, chunk.line_data(), chunk.line_data())
+									== Ordering::Equal
+							}),
+							settings,
+							output,
+						)?;
+					} else {
+						print_sorted(chunk.lines().iter(), settings, output)?;
+					}
+				},
+				ReadResult::SortedTwoChunks([a, b]) => {
+					let merged_iter = a.lines().iter().map(|line| (line, &a)).merge_by(
+						b.lines().iter().map(|line| (line, &b)),
+						|(line_a, a), (line_b, b)| {
+							compare_by(line_a, line_b, settings, a.line_data(), b.line_data())
+								!= Ordering::Greater
+						},
+					);
+					if settings.unique {
+						print_sorted(
+							merged_iter
+								.dedup_by(|(line_a, a), (line_b, b)| {
+									compare_by(line_a, line_b, settings, a.line_data(), b.line_data())
+										== Ordering::Equal
+								})
+								.map(|(line, _)| line),
+							settings,
+							output,
+						)?;
+					} else {
+						print_sorted(merged_iter.map(|(line, _)| line), settings, output)?;
+					}
+				},
+				ReadResult::EmptyInput => {
+					// don't output anything
+				},
+			}
+			Ok(())
+		}
+
+		/// The function that is executed on the sorter thread.
+		fn sorter(receiver: &Receiver<Chunk>, sender: &Sender<Chunk>, settings: &GlobalSettings) {
+			while let Ok(mut payload) = receiver.recv() {
+				if settings.cancel.load(AtomicOrdering::Relaxed) {
+					return;
+				}
+				let sorted = payload.with_dependent_mut(|_, contents| {
+					sort_by(&mut contents.lines, settings, &contents.line_data)
+				});
+				if !sorted {
+					// Cancelled: the chunk is unsorted, and `reader_writer` reports
+					// the cancellation.
+					return;
+				}
+				if sender.send(payload).is_err() {
+					// The receiver has gone away, likely because the other thread
+					// hit an error. We stop silently because the actual error is
+					// printed by the other thread.
+					return;
+				}
+			}
+		}
+
+		/// Describes how we read the chunks from the input.
+		enum ReadResult<I: WriteableTmpFile> {
+			/// The input was empty. Nothing was read.
+			EmptyInput,
+			/// The input fits into a single Chunk, which was kept in memory.
+			SortedSingleChunk(Chunk),
+			/// The input fits into two chunks, which were kept in memory.
+			SortedTwoChunks([Chunk; 2]),
+			/// The input was read into multiple chunks, which were written to
+			/// auxiliary files.
+			WroteChunksToFile { tmp_files: Vec<I::Closed> },
+		}
+		/// The function that is executed on the reader/writer thread.
+		fn read_write_loop<I: WriteableTmpFile>(
+			mut files: impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+			tmp_dir: &mut TmpDirWrapper,
+			separator: u8,
+			chunk_budget: usize,
+			settings: &GlobalSettings,
+			receiver: &Receiver<Chunk>,
+			sender: Sender<Chunk>,
+		) -> SortResult<ReadResult<I>> {
+			let mut file = files.next().unwrap()?;
+
+			let mut carry_over = vec![];
+			// kick things off with two reads
+			for _ in 0..2 {
+				let should_continue = chunks::read(
+					&sender,
+					RecycledChunk::new(chunk_budget.min(DEFAULT_BUF_SIZE)),
+					Some(chunk_budget),
+					&mut carry_over,
+					&mut file,
+					&mut files,
+					separator,
+					settings,
+				)?;
+
+				if !should_continue {
+					drop(sender);
+					// We have already read the whole input. Since we are in our
+					// first two reads, this means that we can fit the whole input
+					// into memory. Bypass writing below and handle this case in a
+					// more straightforward way.
+					return Ok(if let Ok(first_chunk) = receiver.recv() {
+						if let Ok(second_chunk) = receiver.recv() {
+							ReadResult::SortedTwoChunks([first_chunk, second_chunk])
+						} else {
+							ReadResult::SortedSingleChunk(first_chunk)
+						}
+					} else {
+						ReadResult::EmptyInput
+					});
+				}
+			}
+
+			let mut sender_option = Some(sender);
+			let mut tmp_files = vec![];
+			loop {
+				let Ok(chunk) = receiver.recv() else {
+					return Ok(ReadResult::WroteChunksToFile { tmp_files });
+				};
+
+				let tmp_file = write::<I>(&chunk, tmp_dir.next_file()?, settings, separator)?;
+				tmp_files.push(tmp_file);
+
+				let recycled_chunk = chunk.recycle();
+
+				if let Some(sender) = &sender_option {
+					let should_continue = chunks::read(
+						sender,
+						recycled_chunk,
+						Some(chunk_budget),
+						&mut carry_over,
+						&mut file,
+						&mut files,
+						separator,
+						settings,
+					)?;
+					if !should_continue {
+						sender_option = None;
+					}
+				}
+			}
+		}
+
+		/// Write the lines in `chunk` to `file`, separated by `separator`, piped
+		/// through `--compress-program` if one is set.
+		fn write<I: WriteableTmpFile>(
+			chunk: &Chunk,
+			file: TmpFile,
+			settings: &GlobalSettings,
+			separator: u8,
+		) -> SortResult<I::Closed> {
+			let mut tmp_file = I::create(file, settings.compress.as_ref())?;
+			// A chunk of tens of millions of records takes a while to write.
+			for lines in chunk.lines().chunks(64 * 1024) {
+				if settings.cancel.load(AtomicOrdering::Relaxed) {
+					// Closed properly, so a `--compress-program` child is waited
+					// for.
+					let _ = tmp_file.finished_writing();
+					return Err(SortError::Cancelled);
+				}
+				write_lines(lines, tmp_file.as_write(), separator);
+			}
+			tmp_file.finished_writing()
+		}
+
+		fn write_lines<T: Write>(lines: &[Line], writer: &mut T, separator: u8) {
+			for s in lines {
+				writer.write_all(s.line).unwrap();
+				writer.write_all(&[separator]).unwrap();
+			}
+		}
+
+		#[cfg(test)]
+		#[allow(
+			clippy::disallowed_methods,
+			reason = "test code reads its own fixtures and child output, no command input"
+		)]
+		mod tests {
+			use std::io::{Cursor, Read};
+
+			use pi_vfs::BlockingFs;
+
+			use super::*;
+
+			/// External (multi-chunk) sort must run to completion and emit fully
+			/// sorted output. Regression guard for #6760: `ext_sort` now joins the
+			/// sorter thread after `read_write_loop`. A tiny explicit buffer
+			/// forces spilling to temporary files, so the join runs on the
+			/// `WroteChunksToFile` path — it must surface sorted output rather
+			/// than deadlock or truncate.
+			#[test]
+			fn ext_sort_spills_to_files_and_sorts() {
+				use std::fmt::Write as _;
+				let input = (0..2000u32).rev().fold(String::new(), |mut input, i| {
+					writeln!(input, "{i:04}").expect("a String takes every write");
+					input
+				});
+
+				// 1 KiB leaves each chunk no room past its first 512-byte read,
+				// about 100 of these 5-byte records, so the 2000 records take 20
+				// chunks.
+				let settings = GlobalSettings { buffer_size: 1024, ..Default::default() };
+
+				let out_dir = tempfile::tempdir().expect("temp dir");
+				let out_path = out_dir.path().join("sorted.txt");
+
+				let mut files = std::iter::once(Ok(
+					Box::new(Cursor::new(input.into_bytes())) as Box<dyn Read + Send>
+				));
+				let fs = BlockingFs::native();
+				let output = Output::new(&fs, Some(out_path.as_os_str()), None).expect("open output");
+				let mut tmp_dir = TmpDirWrapper::new(fs, std::env::temp_dir());
+
+				ext_sort(
+					&mut files,
+					&settings,
+					output,
+					&mut tmp_dir,
+					crate::host::Host::for_test("sort", "", "/")
+						.0
+						.stderr_clone(),
+				)
+				.expect("ext_sort succeeds");
+
+				let sorted = std::fs::read_to_string(&out_path).expect("read output");
+				let expected = (0..2000u32).fold(String::new(), |mut expected, i| {
+					writeln!(expected, "{i:04}").expect("a String takes every write");
+					expected
+				});
+				assert_eq!(sorted, expected);
+			}
 		}
 	}
+	#[cfg(not(target_os = "wasi"))]
+	pub use threaded::ext_sort;
 
-	let result = if effective_settings.compress.is_some() {
-		reader_writer::<_, WriteableCompressedTmpFile>(
-			files,
-			&effective_settings,
-			&sorted_receiver,
-			recycled_sender,
-			output,
-			tmp_dir,
-		)
-	} else {
-		reader_writer::<_, WriteablePlainTmpFile>(
-			files,
-			&effective_settings,
-			&sorted_receiver,
-			recycled_sender,
-			output,
-			tmp_dir,
-		)
-	};
+	#[cfg(target_os = "wasi")]
+	mod wasi {
+		// This file is part of the uutils coreutils package.
+		//
+		// For the full copyright and license information, please view the LICENSE
+		// file that was distributed with this source code.
 
-	// Drop our end of the sorted-chunk channel so a still-running sorter (e.g.
-	// after `reader_writer` bailed on an I/O error) unblocks its pending send and
-	// exits, instead of deadlocking the join below.
-	drop(sorted_receiver);
+		//! WASI single-threaded sort: read all input into memory, sort, and
+		//! output. Threads are not available on WASI, so we bypass the
+		//! chunked/threaded path.
 
-	// Surface a sorter-thread panic (e.g. a comparator or Rayon panic inside
-	// `sort_by`) as an error. `chunks::read` now reports the sorter's
-	// disconnection as end-of-input (issue #6736), so without joining here a
-	// discarded panic would masquerade as a successful short read and let `sort`
-	// exit 0 with truncated or empty output.
-	match sorter_handle.join() {
-		Ok(()) => result,
-		Err(_) => result
-			.and(Err(SortError::message("sort: sorter thread terminated unexpectedly".to_string()))),
-	}
-}
+		use std::cmp::Ordering;
 
-fn reader_writer<
-	F: Iterator<Item = SortResult<Box<dyn Read + Send>>>,
-	Tmp: WriteableTmpFile + 'static,
->(
-	files: F,
-	settings: &GlobalSettings,
-	receiver: &Receiver<Chunk>,
-	sender: Sender<Chunk>,
-	output: Output,
-	tmp_dir: &mut TmpDirWrapper,
-) -> SortResult<()> {
-	let separator = settings.line_ending.into();
+		use itertools::Itertools;
 
-	// One chunk is sorted while the next is read, so each gets half the
-	// buffer: as with GNU sort, `-S` bounds the memory of both, records
-	// included. The automatic size has its floor already (see
-	// `buffer_hint::automatic_buffer_size`).
-	let chunk_budget = settings.buffer_size / 2;
-	let read_result: ReadResult<Tmp> =
-		read_write_loop(files, tmp_dir, separator, chunk_budget, settings, receiver, sender)?;
-	// A cancelled sorter stops mid-input; what was read is not the answer.
-	if settings.cancel.load(AtomicOrdering::Relaxed) {
-		return Err(SortError::Cancelled);
-	}
-	match read_result {
-		ReadResult::WroteChunksToFile { tmp_files } => {
-			merge::merge_with_file_limit::<_, _, Tmp>(
-				tmp_files.into_iter().map(merge::ClosedTmpFile::reopen),
-				settings,
-				output,
-				tmp_dir,
-			)?;
-		},
-		ReadResult::SortedSingleChunk(chunk) => {
+		use super::super::{
+			AtomicOrdering, GlobalSettings, OpenFile, Output, SortError, SortResult,
+			chunks::{self, Chunk},
+			compare_by, print_sorted, sort_by,
+			tmp_dir::TmpDirWrapper,
+		};
+
+		/// Sort files by reading all input into memory, sorting in a single
+		/// thread, and outputting directly.
+		pub fn ext_sort(
+			files: &mut impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+			settings: &GlobalSettings,
+			output: Output,
+			_tmp_dir: &mut TmpDirWrapper,
+			_stderr: OpenFile,
+		) -> SortResult<()> {
+			let separator = settings.line_ending.into();
+			// Read all input into memory at once. Unlike the threaded path which
+			// uses chunked buffered reads, WASI has no threads so we accept the
+			// memory cost, up to the limit on input held.
+			let mut input = Vec::new();
+			for file in files {
+				crate::held::read_to_end(&mut file?, &mut input)?;
+			}
+			if input.is_empty() {
+				return Ok(());
+			}
+			let mut chunk = Chunk::try_new(input, |buffer| {
+				Ok::<_, SortError>(chunks::parse_into_chunk(buffer, separator, settings))
+			})?;
+			// A cancelled parse stops part way, and sorting no lines succeeds.
+			if settings.cancel.load(AtomicOrdering::Relaxed) {
+				return Err(SortError::Cancelled);
+			}
+			let sorted = chunk.with_dependent_mut(|_, contents| {
+				sort_by(&mut contents.lines, settings, &contents.line_data)
+			});
+			if !sorted {
+				return Err(SortError::Cancelled);
+			}
 			if settings.unique {
 				print_sorted(
 					chunk.lines().iter().dedup_by(|a, b| {
@@ -1917,293 +2368,12 @@ fn reader_writer<
 			} else {
 				print_sorted(chunk.lines().iter(), settings, output)?;
 			}
-		},
-		ReadResult::SortedTwoChunks([a, b]) => {
-			let merged_iter = a.lines().iter().map(|line| (line, &a)).merge_by(
-				b.lines().iter().map(|line| (line, &b)),
-				|(line_a, a), (line_b, b)| {
-					compare_by(line_a, line_b, settings, a.line_data(), b.line_data())
-						!= Ordering::Greater
-				},
-			);
-			if settings.unique {
-				print_sorted(
-					merged_iter
-						.dedup_by(|(line_a, a), (line_b, b)| {
-							compare_by(line_a, line_b, settings, a.line_data(), b.line_data())
-								== Ordering::Equal
-						})
-						.map(|(line, _)| line),
-					settings,
-					output,
-				)?;
-			} else {
-				print_sorted(merged_iter.map(|(line, _)| line), settings, output)?;
-			}
-		},
-		ReadResult::EmptyInput => {
-			// don't output anything
-		},
-	}
-	Ok(())
-}
-
-/// The function that is executed on the sorter thread.
-fn sorter(receiver: &Receiver<Chunk>, sender: &Sender<Chunk>, settings: &GlobalSettings) {
-	while let Ok(mut payload) = receiver.recv() {
-		if settings.cancel.load(AtomicOrdering::Relaxed) {
-			return;
-		}
-		let sorted = payload
-			.with_dependent_mut(|_, contents| sort_by(&mut contents.lines, settings, &contents.line_data));
-		if !sorted {
-			// Cancelled: the chunk is unsorted, and `reader_writer` reports the
-			// cancellation.
-			return;
-		}
-		if sender.send(payload).is_err() {
-			// The receiver has gone away, likely because the other thread hit an error.
-			// We stop silently because the actual error is printed by the other thread.
-			return;
+			Ok(())
 		}
 	}
-}
-
-/// Describes how we read the chunks from the input.
-enum ReadResult<I: WriteableTmpFile> {
-	/// The input was empty. Nothing was read.
-	EmptyInput,
-	/// The input fits into a single Chunk, which was kept in memory.
-	SortedSingleChunk(Chunk),
-	/// The input fits into two chunks, which were kept in memory.
-	SortedTwoChunks([Chunk; 2]),
-	/// The input was read into multiple chunks, which were written to auxiliary
-	/// files.
-	WroteChunksToFile { tmp_files: Vec<I::Closed> },
-}
-/// The function that is executed on the reader/writer thread.
-fn read_write_loop<I: WriteableTmpFile>(
-	mut files: impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
-	tmp_dir: &mut TmpDirWrapper,
-	separator: u8,
-	chunk_budget: usize,
-	settings: &GlobalSettings,
-	receiver: &Receiver<Chunk>,
-	sender: Sender<Chunk>,
-) -> SortResult<ReadResult<I>> {
-	let mut file = files.next().unwrap()?;
-
-	let mut carry_over = vec![];
-	// kick things off with two reads
-	for _ in 0..2 {
-		let should_continue = chunks::read(
-			&sender,
-			RecycledChunk::new(chunk_budget.min(DEFAULT_BUF_SIZE)),
-			Some(chunk_budget),
-			&mut carry_over,
-			&mut file,
-			&mut files,
-			separator,
-			settings,
-		)?;
-
-		if !should_continue {
-			drop(sender);
-			// We have already read the whole input. Since we are in our first two reads,
-			// this means that we can fit the whole input into memory. Bypass writing below
-			// and handle this case in a more straightforward way.
-			return Ok(if let Ok(first_chunk) = receiver.recv() {
-				if let Ok(second_chunk) = receiver.recv() {
-					ReadResult::SortedTwoChunks([first_chunk, second_chunk])
-				} else {
-					ReadResult::SortedSingleChunk(first_chunk)
-				}
-			} else {
-				ReadResult::EmptyInput
-			});
-		}
-	}
-
-	let mut sender_option = Some(sender);
-	let mut tmp_files = vec![];
-	loop {
-		let Ok(chunk) = receiver.recv() else {
-			return Ok(ReadResult::WroteChunksToFile { tmp_files });
-		};
-
-		let tmp_file = write::<I>(&chunk, tmp_dir.next_file()?, settings, separator)?;
-		tmp_files.push(tmp_file);
-
-		let recycled_chunk = chunk.recycle();
-
-		if let Some(sender) = &sender_option {
-			let should_continue = chunks::read(
-				sender,
-				recycled_chunk,
-				Some(chunk_budget),
-				&mut carry_over,
-				&mut file,
-				&mut files,
-				separator,
-				settings,
-			)?;
-			if !should_continue {
-				sender_option = None;
-			}
-		}
-	}
-}
-
-/// Write the lines in `chunk` to `file`, separated by `separator`, piped
-/// through `--compress-program` if one is set.
-fn write<I: WriteableTmpFile>(
-	chunk: &Chunk,
-	file: TmpFile,
-	settings: &GlobalSettings,
-	separator: u8,
-) -> SortResult<I::Closed> {
-	let mut tmp_file = I::create(file, settings.compress.as_ref())?;
-	// A chunk of tens of millions of records takes a while to write.
-	for lines in chunk.lines().chunks(64 * 1024) {
-		if settings.cancel.load(AtomicOrdering::Relaxed) {
-			// Closed properly, so a `--compress-program` child is waited for.
-			let _ = tmp_file.finished_writing();
-			return Err(SortError::Cancelled);
-		}
-		write_lines(lines, tmp_file.as_write(), separator);
-	}
-	tmp_file.finished_writing()
-}
-
-fn write_lines<T: Write>(lines: &[Line], writer: &mut T, separator: u8) {
-	for s in lines {
-		writer.write_all(s.line).unwrap();
-		writer.write_all(&[separator]).unwrap();
-	}
-}
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
-mod tests {
-	use std::io::{Cursor, Read};
-
-	use pi_vfs::BlockingFs;
-
-	use super::*;
-
-	/// External (multi-chunk) sort must run to completion and emit fully sorted
-	/// output. Regression guard for #6760: `ext_sort` now joins the sorter
-	/// thread after `read_write_loop`. A tiny explicit buffer forces spilling
-	/// to temporary files, so the join runs on the `WroteChunksToFile` path —
-	/// it must surface sorted output rather than deadlock or truncate.
-	#[test]
-	fn ext_sort_spills_to_files_and_sorts() {
-		let input: String = (0..2000u32).rev().map(|i| format!("{i:04}\n")).collect();
-
-		// 1 KiB leaves each chunk no room past its first 512-byte read, about
-		// 100 of these 5-byte records, so the 2000 records take 20 chunks.
-		let settings = GlobalSettings { buffer_size: 1024, ..Default::default() };
-
-		let out_dir = tempfile::tempdir().expect("temp dir");
-		let out_path = out_dir.path().join("sorted.txt");
-
-		let mut files =
-			std::iter::once(Ok(Box::new(Cursor::new(input.into_bytes())) as Box<dyn Read + Send>));
-		let fs = BlockingFs::native();
-		let output = Output::new(&fs, Some(out_path.as_os_str()), None).expect("open output");
-		let mut tmp_dir = TmpDirWrapper::new(fs, std::env::temp_dir());
-
-		ext_sort(
-			&mut files,
-			&settings,
-			output,
-			&mut tmp_dir,
-			crate::host::Host::for_test("sort", "", "/").0.stderr_clone(),
-		)
-		.expect("ext_sort succeeds");
-
-		let sorted = std::fs::read_to_string(&out_path).expect("read output");
-		let expected: String = (0..2000u32).map(|i| format!("{i:04}\n")).collect();
-		assert_eq!(sorted, expected);
-	}
-}
-
-}
-#[cfg(not(target_os = "wasi"))]
-pub use threaded::ext_sort;
-
-#[cfg(target_os = "wasi")]
-mod wasi {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
-
-//! WASI single-threaded sort: read all input into memory, sort, and output.
-//! Threads are not available on WASI, so we bypass the chunked/threaded path.
-
-use std::cmp::Ordering;
-
-use itertools::Itertools;
-
-use super::super::{
-	AtomicOrdering, GlobalSettings, OpenFile, Output, SortError, SortResult,
-	chunks::{self, Chunk},
-	compare_by, print_sorted, sort_by,
-	tmp_dir::TmpDirWrapper,
-};
-
-/// Sort files by reading all input into memory, sorting in a single thread, and
-/// outputting directly.
-pub fn ext_sort(
-	files: &mut impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
-	settings: &GlobalSettings,
-	output: Output,
-	_tmp_dir: &mut TmpDirWrapper,
-	_stderr: OpenFile,
-) -> SortResult<()> {
-	let separator = settings.line_ending.into();
-	// Read all input into memory at once. Unlike the threaded path which uses
-	// chunked buffered reads, WASI has no threads so we accept the memory cost,
-	// up to the limit on input held.
-	let mut input = Vec::new();
-	for file in files {
-		crate::held::read_to_end(&mut file?, &mut input)?;
-	}
-	if input.is_empty() {
-		return Ok(());
-	}
-	let mut chunk = Chunk::try_new(input, |buffer| {
-		Ok::<_, SortError>(chunks::parse_into_chunk(buffer, separator, settings))
-	})?;
-	// A cancelled parse stops part way, and sorting no lines succeeds.
-	if settings.cancel.load(AtomicOrdering::Relaxed) {
-		return Err(SortError::Cancelled);
-	}
-	let sorted = chunk
-		.with_dependent_mut(|_, contents| sort_by(&mut contents.lines, settings, &contents.line_data));
-	if !sorted {
-		return Err(SortError::Cancelled);
-	}
-	if settings.unique {
-		print_sorted(
-			chunk.lines().iter().dedup_by(|a, b| {
-				compare_by(a, b, settings, chunk.line_data(), chunk.line_data()) == Ordering::Equal
-			}),
-			settings,
-			output,
-		)?;
-	} else {
-		print_sorted(chunk.lines().iter(), settings, output)?;
-	}
-	Ok(())
-}
-
-}
-#[cfg(target_os = "wasi")]
-// `self::` needed to disambiguate from the `wasi` crate
-pub use self::wasi::ext_sort;
-
+	#[cfg(target_os = "wasi")]
+	// `self::` needed to disambiguate from the `wasi` crate
+	pub use self::wasi::ext_sort;
 }
 mod merge {
 // This file is part of the uutils coreutils package.
@@ -3458,91 +3628,93 @@ mod tests {
 
 }
 mod tmp_dir {
-// This file is part of the uutils coreutils package.
-//
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// This file is part of the uutils coreutils package.
+	//
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-use std::{
-	fmt::NumBuffer,
-	path::{Path, PathBuf},
-};
+	use std::{
+		fmt::NumBuffer,
+		path::{Path, PathBuf},
+	};
 
-use pi_vfs::{BlockingFs, File, OpenOptions, TempOptions};
+	use pi_vfs::{BlockingFs, File, OpenOptions, TempOptions};
 
-use super::{SortError, SortResult};
+	use super::{SortError, SortResult};
 
-/// A freshly created temporary file, with the filesystem that holds it.
-pub struct TmpFile {
-	pub file: File,
-	pub path: PathBuf,
-	pub fs:   BlockingFs,
-}
-
-/// A private temporary directory on the shell's filesystem that hands out new
-/// temporary files.
-///
-/// The directory is only created once the first file is requested. It and
-/// everything in it are removed when the wrapper is dropped.
-///
-/// The host owns signal handling; cleanup remains scoped to this invocation
-/// through the `Drop` implementation.
-pub struct TmpDirWrapper {
-	fs:          BlockingFs,
-	temp_dir:    Option<PathBuf>,
-	parent_path: PathBuf,
-	size:        usize,
-}
-
-impl TmpDirWrapper {
-	pub fn new(fs: BlockingFs, path: PathBuf) -> Self {
-		Self { fs, parent_path: path, size: 0, temp_dir: None }
+	/// A freshly created temporary file, with the filesystem that holds it.
+	pub struct TmpFile {
+		pub file: File,
+		pub path: PathBuf,
+		pub fs:   BlockingFs,
 	}
 
-	fn init_tmp_dir(&mut self) -> SortResult<()> {
-		assert!(self.temp_dir.is_none());
-		assert_eq!(self.size, 0);
-		let dir = self
-			.fs
-			.create_temp_dir(&self.parent_path, &TempOptions::new().prefix("uutils_sort"))
-			.map_err(|_| SortError::TmpFileCreationFailed { path: self.parent_path.clone() })?;
-		self.temp_dir = Some(dir);
-		Ok(())
+	/// A private temporary directory on the shell's filesystem that hands out
+	/// new temporary files.
+	///
+	/// The directory is only created once the first file is requested. It and
+	/// everything in it are removed when the wrapper is dropped.
+	///
+	/// The host owns signal handling; cleanup remains scoped to this invocation
+	/// through the `Drop` implementation.
+	pub struct TmpDirWrapper {
+		fs:          BlockingFs,
+		temp_dir:    Option<PathBuf>,
+		parent_path: PathBuf,
+		size:        usize,
 	}
 
-	pub fn next_file(&mut self) -> SortResult<TmpFile> {
-		if self.temp_dir.is_none() {
-			self.init_tmp_dir()?;
+	impl TmpDirWrapper {
+		pub const fn new(fs: BlockingFs, path: PathBuf) -> Self {
+			Self { fs, parent_path: path, size: 0, temp_dir: None }
 		}
-		let dir = self.temp_dir.as_deref().expect("temporary directory was created");
-		let path = pi_vfs::join_path(dir, Path::new(self.size.format_into(&mut NumBuffer::new())));
-		let file = self
-			.fs
-			.open_with(&path, OpenOptions::new().write(true).create_new(true))
-			.map_err(|error| SortError::OpenTmpFileFailed { error })?;
-		self.size += 1;
-		Ok(TmpFile { file, path, fs: self.fs.clone() })
-	}
-}
 
-impl Drop for TmpDirWrapper {
-	fn drop(&mut self) {
-		if let Some(dir) = &self.temp_dir {
-			// Best-effort cleanup, as `tempfile::TempDir` does on drop. The
-			// operation filesystem may already be cancelled; cleanup is not.
-			let filesystem = self.fs.for_cleanup();
-			let _ = filesystem.drain_closes();
-			let _ = filesystem.remove_dir_all(dir);
+		fn init_tmp_dir(&mut self) -> SortResult<()> {
+			assert!(self.temp_dir.is_none());
+			assert_eq!(self.size, 0);
+			let dir = self
+				.fs
+				.create_temp_dir(&self.parent_path, &TempOptions::new().prefix("uutils_sort"))
+				.map_err(|_| SortError::TmpFileCreationFailed { path: self.parent_path.clone() })?;
+			self.temp_dir = Some(dir);
+			Ok(())
+		}
+
+		pub fn next_file(&mut self) -> SortResult<TmpFile> {
+			if self.temp_dir.is_none() {
+				self.init_tmp_dir()?;
+			}
+			let dir = self
+				.temp_dir
+				.as_deref()
+				.expect("temporary directory was created");
+			let path = pi_vfs::join_path(dir, Path::new(self.size.format_into(&mut NumBuffer::new())));
+			let file = self
+				.fs
+				.open_with(&path, OpenOptions::new().write(true).create_new(true))
+				.map_err(|error| SortError::OpenTmpFileFailed { error })?;
+			self.size += 1;
+			Ok(TmpFile { file, path, fs: self.fs.clone() })
 		}
 	}
+
+	impl Drop for TmpDirWrapper {
+		fn drop(&mut self) {
+			if let Some(dir) = &self.temp_dir {
+				// Best-effort cleanup, as `tempfile::TempDir` does on drop. The
+				// operation filesystem may already be cancelled; cleanup is not.
+				let filesystem = self.fs.for_cleanup();
+				let _ = filesystem.drain_closes();
+				let _ = filesystem.remove_dir_all(dir);
+			}
+		}
+	}
 }
 
-}
-
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(not(target_os = "wasi"))]
 use std::num::NonZero;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::{
 	cmp::Ordering,
 	ffi::{OsStr, OsString},
@@ -3552,13 +3724,17 @@ use std::{
 	num::IntErrorKind,
 	ops::Range,
 	path::{Path, PathBuf},
-	sync::{Arc, LazyLock, atomic::{AtomicBool, Ordering as AtomicOrdering}},
+	sync::{
+		Arc, LazyLock,
+		atomic::{AtomicBool, Ordering as AtomicOrdering},
+	},
 };
 
 use bigdecimal::BigDecimal;
-use crate::openfile::OpenFile;
 use chunks::LineData;
-use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, builder::ValueParser};
+use clap::{
+	Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, builder::ValueParser,
+};
 use custom_str_cmp::custom_str_cmp;
 use ext_sort::ext_sort;
 use foldhash::{HashMap, SharedSeed, fast::FoldHasher};
@@ -3587,6 +3763,7 @@ use crate::{
 	held,
 	host::{Host, Utility, format_usage, rayon_global_pool_available},
 	locale::{collation_locale_failed, numeric_symbols, shell_collator, shell_locale},
+	openfile::OpenFile,
 	sort::{
 		buffer_hint::automatic_buffer_size,
 		tmp_dir::{TmpDirWrapper, TmpFile},
@@ -3928,7 +4105,7 @@ pub struct GlobalSettings {
 	/// The most bytes a chunk's buffer may hold for its line not ended yet
 	/// ([`held::input_max`], taken on the thread that parses the command
 	/// line: chunks are read on others).
-	input_max:               usize,
+	input_max:             usize,
 }
 
 /// The pool `sort_by` runs on.
@@ -4111,32 +4288,32 @@ impl GlobalSettings {
 impl Default for GlobalSettings {
 	fn default() -> Self {
 		Self {
-			mode:                    SortMode::Default,
-			debug:                   false,
-			ignore_leading_blanks:   false,
-			ignore_case:             false,
-			dictionary_order:        false,
-			ignore_non_printing:     false,
-			merge:                   false,
-			reverse:                 false,
-			stable:                  false,
-			unique:                  false,
-			check:                   false,
-			check_silent:            false,
-			salt:                    None,
-			random_source:           None,
-			selectors:               vec![],
-			separator:               None,
-			line_ending:             LineEnding::Newline,
-			buffer_size:             FALLBACK_AUTOMATIC_BUF_SIZE,
-			compress:                None,
-			merge_batch_size:        default_merge_batch_size(),
-			numeric_locale:          NumericLocaleSettings::default(),
-			collator:                None,
-			parallelism:             Parallelism::Global,
-			cancel:                  Arc::new(AtomicBool::new(false)),
-			precomputed:             Precomputed::default(),
-			input_max:               held::input_max(),
+			mode:                  SortMode::Default,
+			debug:                 false,
+			ignore_leading_blanks: false,
+			ignore_case:           false,
+			dictionary_order:      false,
+			ignore_non_printing:   false,
+			merge:                 false,
+			reverse:               false,
+			stable:                false,
+			unique:                false,
+			check:                 false,
+			check_silent:          false,
+			salt:                  None,
+			random_source:         None,
+			selectors:             vec![],
+			separator:             None,
+			line_ending:           LineEnding::Newline,
+			buffer_size:           FALLBACK_AUTOMATIC_BUF_SIZE,
+			compress:              None,
+			merge_batch_size:      default_merge_batch_size(),
+			numeric_locale:        NumericLocaleSettings::default(),
+			collator:              None,
+			parallelism:           Parallelism::Global,
+			cancel:                Arc::new(AtomicBool::new(false)),
+			precomputed:           Precomputed::default(),
+			input_max:             held::input_max(),
 		}
 	}
 }
@@ -5780,7 +5957,11 @@ impl Utility for Sort {
 }
 
 #[allow(clippy::cognitive_complexity)]
-fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWarning]) -> SortResult<()> {
+fn uu_sort(
+	host: &mut Host,
+	matches: &ArgMatches,
+	legacy_warnings: &[LegacyKeyWarning],
+) -> SortResult<()> {
 	let fs = host.fs().clone();
 	let mut settings = GlobalSettings {
 		numeric_locale: detect_numeric_locale(host),
@@ -5832,12 +6013,15 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 		// Names end at each NUL; a final NUL ends the last name, as
 		// `BufRead::split` reads them.
 		let names = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
-		let names = (!bytes.is_empty()).then(|| names.split(|byte| *byte == 0)).into_iter().flatten();
+		let names = (!bytes.is_empty())
+			.then(|| names.split(|byte| *byte == 0))
+			.into_iter()
+			.flatten();
 		let mut held_bytes = bytes.len();
 		for (line_num, line) in names.enumerate() {
 			held_bytes += line.len() + size_of::<OsString>();
 			held::check_limit(held_bytes, limit).map_err(|error| SortError::ReadFailed {
-				path: files0_from.clone(),
+				path:  files0_from.clone(),
 				error: error.into(),
 			})?;
 			let f =
@@ -7033,7 +7217,10 @@ fn format_error_message(error: &ParseSizeError, s: &str, option: &str) -> String
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 
 	use super::*;
@@ -7537,7 +7724,6 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("-t=")).expect("output"), "c\nd\n");
 	}
 
-
 	/// Contract: a chunk holds at most one line past the limit's worth of an
 	/// unended line: past it sort fails with the named error; lines within it
 	/// sort however much input there is. `--files0-from` holds its list the
@@ -7546,24 +7732,38 @@ mod tests {
 	/// `fillbuf` calls `sort_die (_("read failed"), file)`, which is
 	/// `error (SORT_FAILURE, ...)` (:403-405); under `-c` that read is in
 	/// `check` (:2965), before `exit (... SORT_OUT_OF_ORDER)` (:4861); a
-	/// buffer it cannot grow is `xalloc_die`, which exits with SORT_FAILURE
+	/// buffer it cannot grow is `xalloc_die`, which exits with `SORT_FAILURE`
 	/// after :4351 `initialize_exit_failure (SORT_FAILURE)`; `--files0-from`:
 	/// :4731-4732 `error (SORT_FAILURE, 0, _("cannot read file names from %s")`.
 	#[test]
 	fn held_input_past_the_limit_fails_with_the_named_error() {
+		use std::fmt::Write as _;
 		let _limit = crate::held::TestLimit::set(64);
 		for args in [&[][..], &["-m", "-"], &["-c"]] {
 			let (code, capture) = run_util::<Sort>(args, &"x".repeat(100), "/");
 			assert_eq!(code, 2, "{args:?}: {}", capture.err());
-			assert!(capture.err().contains("input longer than 64 bytes"), "{args:?}: {}", capture.err());
+			assert!(
+				capture.err().contains("input longer than 64 bytes"),
+				"{args:?}: {}",
+				capture.err()
+			);
 		}
-		let input: String = (0..50).rev().map(|i| format!("line{i:02}\n")).collect();
+		let input = (0..50).rev().fold(String::new(), |mut input, i| {
+			writeln!(input, "line{i:02}").expect("a String takes every write");
+			input
+		});
 		let (code, capture) = run_util::<Sort>(&[], &input, "/");
 		assert_eq!((code, capture.err().as_str()), (0, ""));
 		assert!(capture.out().starts_with("line00\nline01\n") && capture.out().ends_with("line49\n"));
 		let list = "a\0".repeat(40);
 		let (code, capture) = run_util::<Sort>(&["--files0-from=-"], &list, "/");
 		assert_eq!(code, 2, "{}", capture.err());
-		assert!(capture.err().contains("cannot read: -: input longer than 64 bytes"), "{}", capture.err());
+		assert!(
+			capture
+				.err()
+				.contains("cannot read: -: input longer than 64 bytes"),
+			"{}",
+			capture.err()
+		);
 	}
 }

@@ -442,7 +442,7 @@ describe("parent-owned wake recovery", () => {
 				// The log comes before the resend's task starts its delay: stop once that task holds its signal.
 				"agent.continue scheduled": fields => {
 					if (fields?.source !== "incomplete-retry") return;
-					queueMicrotask(() => void live.abort().then(stopped.resolve, stopped.reject));
+					queueMicrotask(() => void live.abort().then(() => stopped.resolve(), stopped.reject));
 				},
 			});
 			monitorWake(live);
@@ -762,7 +762,7 @@ describe("parent-owned wake recovery", () => {
 						if (source === "parent") {
 							expect(manager.cancel(child, { ownerId: parent }, new Error("Parent cancelled"))).toBe(true);
 							stopped.resolve();
-						} else void live.abort().then(stopped.resolve, stopped.reject);
+						} else void live.abort().then(() => stopped.resolve(), stopped.reject);
 					});
 				},
 			});

@@ -67,7 +67,11 @@ pub fn is_too_long(e: &io::Error) -> bool {
 ///
 /// [`TooLong`] past the limit.
 pub const fn check(held: usize) -> Result<(), TooLong> {
-	if held > INPUT_MAX { Err(TooLong::MAX) } else { Ok(()) }
+	if held > INPUT_MAX {
+		Err(TooLong::MAX)
+	} else {
+		Ok(())
+	}
 }
 
 /// `Ok` while `held` bytes are within `limit`: [`check`] for a holder whose
@@ -77,12 +81,18 @@ pub const fn check(held: usize) -> Result<(), TooLong> {
 ///
 /// [`TooLong`] (naming `limit`) past it.
 pub const fn check_limit(held: usize, limit: usize) -> Result<(), TooLong> {
-	if held > limit { Err(TooLong { limit }) } else { Ok(()) }
+	if held > limit {
+		Err(TooLong { limit })
+	} else {
+		Ok(())
+	}
 }
 
 /// Room in `buf` for `additional` more bytes, growing geometrically but never
-/// past `limit` plus one byte: [`Held`]'s capacity rule, for a holder that
-/// keeps its own `Vec` (one whose bytes must survive a dropped future).
+/// past `limit` plus one byte.
+///
+/// [`Held`]'s capacity rule, for a holder that keeps its own `Vec` (one whose
+/// bytes must survive a dropped future).
 pub fn reserve(buf: &mut Vec<u8>, additional: usize, limit: usize) {
 	let need = buf.len() + additional;
 	if need <= buf.capacity() {
@@ -100,11 +110,16 @@ thread_local! {
 	static TEST_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// The limit a new holder takes: [`INPUT_MAX`]. This crate's unit tests
-/// lower it on their own thread ([`TestLimit`]) to reach it with a few bytes;
-/// a holder that works on other threads takes the limit on the thread that
-/// starts it and passes it on.
+/// The limit a new holder takes: [`INPUT_MAX`].
+///
+/// This crate's unit tests lower it on their own thread ([`TestLimit`]) to
+/// reach it with a few bytes; a holder that works on other threads takes the
+/// limit on the thread that starts it and passes it on.
 #[must_use]
+#[cfg_attr(
+	not(test),
+	expect(clippy::missing_const_for_fn, reason = "the test build reads a thread-local here")
+)]
 pub fn input_max() -> usize {
 	#[cfg(test)]
 	if let Some(limit) = TEST_LIMIT.with(std::cell::Cell::get) {
@@ -132,10 +147,12 @@ impl Drop for TestLimit {
 }
 
 /// A growing buffer of input that fails past its limit ([`INPUT_MAX`]
-/// unless [`Held::with_limit`]). It counts its bytes and any metadata its
-/// owner keeps beside them ([`Held::charge`]). Its capacity never grows past
-/// the limit (plus the one byte that tells a longer input from one that ends
-/// there), so the memory it takes stays within the limit too.
+/// unless [`Held::with_limit`]).
+///
+/// It counts its bytes and any metadata its owner keeps beside them
+/// ([`Held::charge`]). Its capacity never grows past the limit (plus the one
+/// byte that tells a longer input from one that ends there), so the memory it
+/// takes stays within the limit too.
 #[derive(Clone, Debug)]
 pub struct Held {
 	buf:   Vec<u8>,
@@ -228,7 +245,7 @@ impl Held {
 	/// # Errors
 	///
 	/// [`TooLong`] past the limit (nothing is charged then).
-	pub fn charge(&mut self, n: usize) -> Result<(), TooLong> {
+	pub const fn charge(&mut self, n: usize) -> Result<(), TooLong> {
 		if n > self.room() {
 			return Err(self.too_long());
 		}
@@ -406,7 +423,11 @@ pub fn read_to_string<R: Read + ?Sized>(r: &mut R, buf: &mut String) -> io::Resu
 /// # Errors
 ///
 /// [`TooLong`] (as an [`io::Error`]) past the limit; else `r`'s error.
-pub fn read_until<R: BufRead + ?Sized>(r: &mut R, delim: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+pub fn read_until<R: BufRead + ?Sized>(
+	r: &mut R,
+	delim: u8,
+	buf: &mut Vec<u8>,
+) -> io::Result<usize> {
 	with_vec(buf, |held| held.read_until(r, delim))
 }
 
@@ -447,7 +468,11 @@ pub fn read_line<R: BufRead + ?Sized>(r: &mut R, buf: &mut String) -> io::Result
 /// # Errors
 ///
 /// As [`read_line`].
-pub fn read_line_beside<R: BufRead + ?Sized>(r: &mut R, buf: &mut String, beside: usize) -> io::Result<usize> {
+pub fn read_line_beside<R: BufRead + ?Sized>(
+	r: &mut R,
+	buf: &mut String,
+	beside: usize,
+) -> io::Result<usize> {
 	let mut held = Held::new();
 	held.charge(buf.len().saturating_add(beside))?;
 	held.read_until(r, b'\n')?;
@@ -482,7 +507,7 @@ pub fn read_file_to_string(fs: &pi_vfs::BlockingFs, path: impl AsRef<Path>) -> i
 
 /// [`BufRead::lines`] bounded: each line (without its `\n` or `\r\n`)
 /// read as [`read_line`] reads it, so one past the limit is an error.
-pub fn lines<R: BufRead>(r: R) -> Lines<R> {
+pub const fn lines<R: BufRead>(r: R) -> Lines<R> {
 	Lines { r }
 }
 
@@ -515,7 +540,7 @@ impl<R: BufRead> Iterator for Lines<R> {
 
 /// [`BufRead::split`] bounded: each record (without `delim`) read as
 /// [`read_until`] reads it, so one past the limit is an error.
-pub fn split<R: BufRead>(r: R, delim: u8) -> Split<R> {
+pub const fn split<R: BufRead>(r: R, delim: u8) -> Split<R> {
 	Split { r, delim }
 }
 
@@ -581,7 +606,11 @@ pub fn for_each_record_with_terminator<R: BufRead + ?Sized>(
 			Err(e) => return Err(e),
 		};
 		if avail.is_empty() {
-			return if record.is_empty() { Ok(()) } else { f(&record).map(drop) };
+			return if record.is_empty() {
+				Ok(())
+			} else {
+				f(&record).map(drop)
+			};
 		}
 		let Some(end) = memchr::memchr(terminator, avail).map(|i| i + 1) else {
 			let used = avail.len();
@@ -650,8 +679,10 @@ pub async fn read_to_string_async(file: &pi_vfs::File, buf: &mut String) -> io::
 }
 
 /// Append `bytes` just read to `buf`, which holds at most `limit` bytes: past
-/// it, append what fits and fail. For a holder that keeps its own `Vec` (one
-/// whose bytes must survive a dropped future); capacity grows as [`Held`]'s.
+/// it, append what fits and fail.
+///
+/// For a holder that keeps its own `Vec` (one whose bytes must survive a
+/// dropped future); capacity grows as [`Held`]'s.
 ///
 /// # Errors
 ///
@@ -660,19 +691,27 @@ pub fn append_within(buf: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<()
 	let fit = bytes.len().min(limit.saturating_sub(buf.len()));
 	reserve(buf, fit, limit);
 	buf.extend_from_slice(&bytes[..fit]);
-	if fit < bytes.len() { Err(TooLong { limit }) } else { Ok(()) }
+	if fit < bytes.len() {
+		Err(TooLong { limit })
+	} else {
+		Ok(())
+	}
 }
 
 /// Append `bytes` to `buf` when they are UTF-8; returns their length.
 fn push_utf8(buf: &mut String, bytes: Vec<u8>) -> io::Result<usize> {
-	let text = String::from_utf8(bytes)
-		.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?;
+	let text = String::from_utf8(bytes).map_err(|_| {
+		io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+	})?;
 	buf.push_str(&text);
 	Ok(text.len())
 }
 
 /// Run `f` on `buf` as a [`Held`], and give the bytes back.
-fn with_vec(buf: &mut Vec<u8>, f: impl FnOnce(&mut Held) -> io::Result<usize>) -> io::Result<usize> {
+fn with_vec(
+	buf: &mut Vec<u8>,
+	f: impl FnOnce(&mut Held) -> io::Result<usize>,
+) -> io::Result<usize> {
 	// Checked before the bytes move, so a `buf` already past the limit stays.
 	check_limit(buf.len(), input_max())?;
 	let mut held = Held::from_vec(std::mem::take(buf)).expect("checked above");

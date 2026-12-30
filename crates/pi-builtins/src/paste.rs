@@ -150,7 +150,11 @@ fn paste(
 		for (source, name) in sources.iter_mut().zip(&names) {
 			output.clear();
 			loop {
-				if source.read_until(line_ending, &mut output).map_err(|err| read_failed(name, &err))? == 0 {
+				if source
+					.read_until(line_ending, &mut output)
+					.map_err(|err| read_failed(name, &err))?
+					== 0
+				{
 					break;
 				}
 				remove_trailing_line_ending(line_ending, &mut output);
@@ -168,7 +172,10 @@ fn paste(
 			for (i, source) in sources.iter_mut().enumerate() {
 				if eof[i] {
 					eof_count += 1;
-				} else if source.read_until(line_ending, &mut output).map_err(|err| read_failed(&names[i], &err))? == 0
+				} else if source
+					.read_until(line_ending, &mut output)
+					.map_err(|err| read_failed(&names[i], &err))?
+					== 0
 				{
 					eof[i] = true;
 					eof_count += 1;
@@ -379,10 +386,16 @@ mod tests {
 		fs::write(dir.path().join("b"), "bbbbbb\n").unwrap();
 		fs::write(dir.path().join("c"), "c\n".repeat(6)).unwrap();
 		let (code, out, err) = paste(&["a", "b"], "", dir.path());
-		assert_eq!((code, out.as_slice(), err.as_str()), (1, b"".as_slice(), "paste: b: input longer than 10 bytes\n"));
+		assert_eq!(
+			(code, out.as_slice(), err.as_str()),
+			(1, b"".as_slice(), "paste: b: input longer than 10 bytes\n")
+		);
 		let (code, _, err) = paste(&["-s", "c"], "", dir.path());
 		assert_eq!((code, err.as_str()), (1, "paste: c: input longer than 10 bytes\n"));
-		assert_eq!(paste(&["a", "c"], "", dir.path()), (0, b"aaaaaa\tc\n\tc\n\tc\n\tc\n\tc\n\tc\n".to_vec(), String::new()));
+		assert_eq!(
+			paste(&["a", "c"], "", dir.path()),
+			(0, b"aaaaaa\tc\n\tc\n\tc\n\tc\n\tc\n\tc\n".to_vec(), String::new())
+		);
 	}
 
 	#[test]

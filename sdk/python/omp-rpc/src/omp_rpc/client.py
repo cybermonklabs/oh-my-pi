@@ -418,14 +418,17 @@ class RpcConcurrencyError(RpcError):
 class RpcCommandError(RpcError):
     """Raised when the RPC server returns `success: false`.
 
-    `code` carries the server's machine-readable error code when present.
+    `code` carries the server's machine-readable error code when present, and `data` what the
+    failure still hands back where its command says so (`abort_and_restore_queue`: the withdrawn
+    input).
     """
 
-    def __init__(self, command: str, error: str, code: str | None = None):
+    def __init__(self, command: str, error: str, code: str | None = None, data: object | None = None):
         super().__init__(f"{command}: {error}")
         self.command = command
         self.error = error
         self.code = code
+        self.data = data
 
 
 def _command_error(response: JsonObject, command_type: str) -> RpcCommandError:
@@ -435,6 +438,7 @@ def _command_error(response: JsonObject, command_type: str) -> RpcCommandError:
         command=str(response.get("command", command_type)),
         error=str(response.get("error", "")),
         code=raw_code if isinstance(raw_code, str) else None,
+        data=response.get("data"),
     )
 
 

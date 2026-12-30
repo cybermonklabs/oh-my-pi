@@ -32,6 +32,7 @@ import { currentThreadId } from "../thread/identity";
 import type { TodoHudReading } from "../tools/todo";
 import type { PeerStateField, SessionMirrorState } from "../thread/session-mirror";
 import type { AgentSession } from "./agent-session";
+import type { UnconfirmedBashRun } from "./bash-runner";
 import type { IrcSessionDelivery } from "./session-instance";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
@@ -202,7 +203,10 @@ export interface AgentSessionHandle {
 	 * answers once that run takes it (false) or puts it back (taken back then).
 	 */
 	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): boolean | Promise<boolean>;
-	/** Abort the current operation and wait for the agent to become idle. */
+	/**
+	 * Abort the current operation and wait for the agent to become idle. Answers the manual bash runs
+	 * whose stop is not confirmed ({@link AgentSession.stopBash}); empty when every one has ended.
+	 */
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
@@ -210,7 +214,7 @@ export interface AgentSessionHandle {
 		cutOff?: boolean;
 		preserveCompaction?: boolean;
 		deliverQueuedMessages?: boolean;
-	}): Promise<void>;
+	}): Promise<UnconfirmedBashRun[]>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/**

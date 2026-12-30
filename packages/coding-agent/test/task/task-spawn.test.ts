@@ -958,7 +958,7 @@ describe("task spawn routing", () => {
 			await releaseNextRequest.promise;
 		});
 		const running = session.prompt("Start two tasks.");
-		let aborting: Promise<void> | undefined;
+		let aborting: Promise<unknown> | undefined;
 		function waitForPhase<T>(ready: Promise<T>, label: string): Promise<T> {
 			return withTimeout(
 				Promise.race([
