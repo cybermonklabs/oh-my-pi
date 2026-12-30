@@ -4680,4 +4680,95 @@ describe("a lost report's notice goes to the owner of the result it promises", (
 			}).toEqual({ owner, ownersWait: true, othersWait: false, told: { to: owner, held: true } });
 		}, 15_000);
 	}
+	// If this regresses, the notice reads its addressee as the report is lost, and a retirement that hands the
+	// sender's notices on right after the loss, before the notice is built for the bus, gives the row to the next
+	// owner while the notice still goes to the sender. No timer or thread is needed: the loss and the retirement run
+	// one after the other, with no yield between them.
+	for (const transfer of ["none", "before the loss", "after the loss"] as const) {
+		it(`goes to the owner the row has as the notice is built (transfer ${transfer})`, async () => {
+			const sender = realSession("Sender", "sender");
+			const root = realSession("Root", "root");
+			register("Sender", sender);
+			register("Root", root);
+			for (const recipient of [sender, root]) {
+				vi.spyOn(recipient, "deliverIrcMessage").mockRejectedValue(new Error("the mailbox keeps the notice"));
+			}
+			const manager = new AsyncJobManager({ retentionMs: 60_000 });
+			cleanups.push(() => manager.dispose());
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Sender",
+					async () => {
+						entered.resolve();
+						await release.promise;
+					},
+					{ instanceId: () => "sender" },
+				),
+			);
+			cleanups.push(manager.registerDeliverySink("Root", () => undefined, { instanceId: () => "root" }));
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("the message reached no one");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender",
+					agentId: "Child",
+					messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+					queued: true,
+				},
+			);
+			await entered.promise;
+			const registration = manager.getJob(id)?.registration;
+			if (registration === undefined) throw new Error("the message left no row");
+			const ref = { id, registration };
+			const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			expect(claim.won).toBe(true);
+			expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+			const bus = IrcBus.global();
+			const send = bus.send.bind(bus);
+			const notice = Promise.withResolvers<{ to: string; kept: boolean }>();
+			let sends = 0;
+			vi.spyOn(bus, "send").mockImplementation(async (message, signal, onKept) => {
+				if (!message.body.includes(`Job ${id} keeps its result`)) return await send(message, signal, onKept);
+				sends++;
+				const receipt = await send(message, signal, onKept);
+				notice.resolve({ to: message.to, kept: receipt.kept === true });
+				return receipt;
+			});
+			if (transfer === "before the loss") {
+				manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			}
+			// The report is lost: its sender gives it up.
+			manager.settleResultClaim(ref, false);
+			const ownerAtLoss = manager.getJob(id)?.ownerId;
+			if (transfer === "after the loss") {
+				manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			}
+			const owner = transfer === "none" ? "Sender" : "Root";
+			const other = transfer === "none" ? "Root" : "Sender";
+			expect({
+				sends,
+				ownerAtLoss,
+				owner: manager.getJob(id)?.ownerId,
+				ownersWait: manager.getAllJobs({ ownerId: owner }).some(job => job.id === id),
+				othersWait: manager.getAllJobs({ ownerId: other }).some(job => job.id === id),
+			}).toEqual({
+				sends: 0,
+				ownerAtLoss: transfer === "before the loss" ? "Root" : "Sender",
+				owner,
+				ownersWait: true,
+				othersWait: false,
+			});
+			const told = await Promise.race([notice.promise, Bun.sleep(3_000).then(() => undefined)]);
+			expect(told).toEqual({ to: owner, kept: true });
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+		}, 15_000);
+	}
 });
