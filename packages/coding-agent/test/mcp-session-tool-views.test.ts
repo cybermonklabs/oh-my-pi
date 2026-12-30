@@ -637,7 +637,6 @@ describe("a parked subagent's MCP tool view", () => {
 			"todo.enabled": false,
 			"todo.reminders": false,
 			"advisor.enabled": false,
-			"async.enabled": false,
 			// Declare MCP tools directly rather than mounting them as shell commands.
 			"tools.commands": false,
 			modelRoles: { default: MODEL },
@@ -743,66 +742,7 @@ describe("a parked subagent's MCP tool view", () => {
 			if (placement === "a worker") useWorkerPool();
 			releases.push(() => AgentLifecycleManager.global().dispose());
 
-<<<<<<< HEAD
-			// The subagent's call loads alpha's extra tool into its own view.
-			const result = await runSubprocess({
-				cwd,
-				agent: AGENT,
-				task: LOAD_TASK,
-				index: 0,
-				id: AGENT_ID,
-				description: "scoped load",
-				modelOverride: MODEL,
-				settings: Settings.isolated({
-					"task.agentIdleTtlMs": 0,
-					"task.completionProbe": false,
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"todo.enabled": false,
-					"todo.reminders": false,
-					"advisor.enabled": false,
-					modelRoles: { default: MODEL },
-				}),
-				authStorage,
-				modelRegistry,
-				artifactsDir: path.join(root, "artifacts"),
-				enableLsp: false,
-				enableMCP: true,
-				mcpManager: manager,
-				taskDepth: 0,
-			});
-||||||| 571236a1085b
-			// The subagent's call loads alpha's extra tool into its own view.
-			const result = await runSubprocess({
-				cwd,
-				agent: AGENT,
-				task: LOAD_TASK,
-				index: 0,
-				id: AGENT_ID,
-				description: "scoped load",
-				modelOverride: MODEL,
-				settings: Settings.isolated({
-					"task.agentIdleTtlMs": 0,
-					"task.completionProbe": false,
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"todo.enabled": false,
-					"todo.reminders": false,
-					"advisor.enabled": false,
-					"async.enabled": false,
-					modelRoles: { default: MODEL },
-				}),
-				authStorage,
-				modelRegistry,
-				artifactsDir: path.join(root, "artifacts"),
-				enableLsp: false,
-				enableMCP: true,
-				mcpManager: manager,
-				taskDepth: 0,
-			});
-=======
 			const result = await spawnScopedLoad(runSettings());
->>>>>>> 0937feb22ad2
 			expect(result.error).toBeUndefined();
 			expect(result.output).toBe("done");
 			// A worker-homed session reaches main as its mirror: the worker's follower spoke through mcp-remote.

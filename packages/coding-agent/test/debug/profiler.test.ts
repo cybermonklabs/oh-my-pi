@@ -13,7 +13,6 @@ it("starts and stops a CPU profile under Bun", async () => {
 	expect(profile.markdown.length).toBeGreaterThan(0);
 });
 
-<<<<<<< HEAD
 // Regression: JSC names RegExp frames by their source, and the secrets redaction pattern embeds secret values.
 it("keeps RegExp sources out of the captured profile", async () => {
 	const secret = "sk_live_0123456789abcdef";
@@ -27,8 +26,8 @@ it("keeps RegExp sources out of the captured profile", async () => {
 	expect(profile.data).toContain("(regexp)");
 	expect(profile.data).not.toContain(secret);
 	expect(profile.markdown).not.toContain(secret);
-||||||| 571236a1085b
-=======
+});
+
 // If this regresses, a profile stop the inspector refuses keeps the loop sampler held for the rest of the process, so
 // loop-blocked warnings stop naming the code that blocked. It runs in its own process because a leaked hold would
 // otherwise stay held in this one.
@@ -70,5 +69,4 @@ it("releases the loop sampler and the inspector session when the profile stop fa
 	});
 	expect(proc.exitCode, proc.stderr.toString()).toBe(0);
 	expect(JSON.parse(proc.stdout.toString())).toEqual({ whileHeld: 0, surfaced: true, afterStop: 1, disconnects: 1 });
->>>>>>> 899836acd5f0
 });

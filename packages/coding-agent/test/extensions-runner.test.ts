@@ -7,13 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-<<<<<<< HEAD
-import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
-||||||| 571236a1085b
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-=======
-import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage, TSchema } from "@oh-my-pi/pi-ai";
->>>>>>> 899836acd5f0
+import type { AssistantMessage, ImageContent, ToolResultMessage, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -1903,13 +1897,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-<<<<<<< HEAD
-				{ signal: expect.any(AbortSignal), approval: true, toolCallId: "call" },
-||||||| 571236a1085b
-				{ signal: expect.any(AbortSignal) },
-=======
-				{ signal: expect.any(AbortSignal), waitKind: "permission" },
->>>>>>> 899836acd5f0
+				{ signal: expect.any(AbortSignal), approval: true, toolCallId: "call", waitKind: "permission" },
 			);
 		});
 
@@ -2143,13 +2131,9 @@ describe("ExtensionRunner", () => {
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
-<<<<<<< HEAD
 				approval: true,
 				toolCallId: "call-critical",
-||||||| 571236a1085b
-=======
 				waitKind: "permission",
->>>>>>> 899836acd5f0
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
@@ -3341,16 +3325,6 @@ describe("ExtensionRunner", () => {
 			]);
 			const errors = collectErrors(runner);
 
-<<<<<<< HEAD
-			// The budgets run on a clock that moves only to the next armed timer, after every delivery reached its wait.
-			vi.useFakeTimers();
-			const emittedAt = performance.now();
-			let settled = false;
-||||||| 571236a1085b
-			const emittedAt = performance.now();
-			await Promise.all(
-=======
->>>>>>> 899836acd5f0
 			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
@@ -3361,18 +3335,6 @@ describe("ExtensionRunner", () => {
 						partialResult: i,
 					}),
 				),
-<<<<<<< HEAD
-			).finally(() => {
-				settled = true;
-			});
-			while (!settled) {
-				await nextTurn();
-				vi.advanceTimersToNextTimer();
-			}
-			await emissions;
-||||||| 571236a1085b
-			);
-=======
 			);
 			await elapse(budgetMs - 1);
 			// Within the budget the later updates still wait behind the first.
@@ -3382,17 +3344,7 @@ describe("ExtensionRunner", () => {
 			// turn, so the fourth would start only after three budgets.
 			expect(entered).toBe(4);
 			await drive(emissions);
->>>>>>> 899836acd5f0
 			expect(errors).toHaveLength(4);
-<<<<<<< HEAD
-			// Served one after another the fourth update would start after three full budgets.
-			expect(entered.map(at => at - emittedAt)).toEqual([0, budgetMs, budgetMs, budgetMs]);
-||||||| 571236a1085b
-			// Served one after another the fourth update would start after three full budgets.
-			expect(entered).toHaveLength(4);
-			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
-=======
->>>>>>> 899836acd5f0
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {

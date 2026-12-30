@@ -103,6 +103,7 @@ function finalizeFinished(id: string, session: AgentSession, onRelease?: () => P
 		keepAlive: true,
 		isolated: true,
 		agentIdleTtlMs: 0,
+		maxIdleAgents: 0,
 		reviveSession: async () => session,
 		onRelease,
 	});
@@ -167,35 +168,8 @@ async function commitsAcrossRelease(
 		});
 		// A held peer message would wake a turn in the worktree once released.
 		options.deferIrcWakeRelease?.(() => events.push("irc wakes released"));
-<<<<<<< HEAD
-		await executorModule.finalizeSubagentLifecycle({
-			id: options.id,
-			session,
-			aborted: false,
-			keepAlive: true,
-			isolated: true,
-			agentIdleTtlMs: 0,
-			maxIdleAgents: 0,
-			reviveSession: async () => session,
-			onRelease: options.onRelease,
-		});
-		return result;
-||||||| 571236a1085b
-		await executorModule.finalizeSubagentLifecycle({
-			id: options.id,
-			session,
-			aborted: false,
-			keepAlive: true,
-			isolated: true,
-			agentIdleTtlMs: 0,
-			reviveSession: async () => session,
-			onRelease: options.onRelease,
-		});
-		return result;
-=======
 		await finalizeFinished(options.id, session, options.onRelease);
 		return result(options.id);
->>>>>>> 899836acd5f0
 	});
 
 	await runIsolated(id, "branch", artifactsDir);

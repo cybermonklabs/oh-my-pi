@@ -15,27 +15,13 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-<<<<<<< HEAD
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-||||||| 571236a1085b
-import {
-	ModelRegistry,
-	type ModelRegistryMirrorBatch,
-	type ProviderConfigInput,
-} from "@oh-my-pi/pi-coding-agent/config/model-registry";
-=======
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { buildCustomModelOverlay, finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
-import {
-	ModelRegistry,
-	type ModelRegistryMirrorBatch,
-	type ProviderConfigInput,
-} from "@oh-my-pi/pi-coding-agent/config/model-registry";
->>>>>>> 899836acd5f0
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";

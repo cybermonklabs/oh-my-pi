@@ -3,13 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } fr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-<<<<<<< HEAD
-import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
-||||||| 571236a1085b
-import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-=======
-import { FileLock, IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
->>>>>>> 899836acd5f0
+import { FileLock, IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
 import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
@@ -104,21 +98,14 @@ async function scriptedDaemon(
 	replies: Array<DaemonResults["upgrade"]>,
 	{
 		handoverOnWelcome = false,
-<<<<<<< HEAD
 		caps = {},
 		successorCaps = caps,
+		respond,
 	}: {
 		handoverOnWelcome?: boolean;
 		caps?: Record<string, number>;
 		successorCaps?: Record<string, number>;
-||||||| 571236a1085b
-async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handoverOnWelcome = false } = {}) {
-=======
-		respond,
-	}: {
-		handoverOnWelcome?: boolean;
 		respond?: (request: DaemonRequest, connection: IpcConnection) => void;
->>>>>>> 899836acd5f0
 	} = {},
 ) {
 	let build = "0.0.1+1";
@@ -762,7 +749,7 @@ describe("daemon client", () => {
 
 	it.skipIf(process.platform === "win32")("starts the daemon outside the spawning process's tree", async () => {
 		// PPID-walking tree killers (`pgrep -P`) would otherwise take the shared daemon down with one session (#22618).
-		const { pid } = (await client()).welcome.daemon;
+		const { pid } = (await harness.client()).welcome.daemon;
 		const ppid = Process.fromPid(pid)?.ppid;
 		expect(ppid).toBeNumber();
 		expect(ppid).not.toBe(process.pid);

@@ -50,16 +50,11 @@ const peers: McpPeer[] = [];
 const upstreams: HttpUpstream[] = [];
 
 afterEach(async () => {
-<<<<<<< HEAD
-	vi.restoreAllMocks();
-||||||| 571236a1085b
-=======
 	vi.useRealTimers();
->>>>>>> 899836acd5f0
+	vi.restoreAllMocks();
 	for (const peer of peers.splice(0)) await peer.close("test over");
 	for (const upstream of upstreams.splice(0)) await upstream.close();
 	for (const server of servers.splice(0)) await server.stop(true);
-	vi.restoreAllMocks();
 });
 
 /** Resolves once the client has the head of its `nth` response from now on, and has turned to that response's body. */
@@ -1132,21 +1127,9 @@ describe("handshake-era Streamable HTTP waits", () => {
 			const upstream = await legacyUpstream(url, { timeoutMs: 0 });
 			const waiting = WAITS[wait] === never ? received.promise : responseHead();
 			const caller = new AbortController();
-			const fetched = observeFetches();
 			const reason = new Error("caller gave up");
 			const outcome = rejectionOf(upstream.request("tools/call", undefined, { signal: caller.signal }));
-<<<<<<< HEAD
 			await waiting;
-||||||| 571236a1085b
-			await received.promise;
-			// Real sockets: one turn of the event loop lets the response head reach the client.
-			await Bun.sleep(10);
-=======
-			await received.promise;
-			const post = await fetched(0);
-			if (wait.includes("JSON")) await post.bodyRead;
-			else if (wait.includes("SSE")) await post.headers;
->>>>>>> 899836acd5f0
 
 			caller.abort(reason);
 
@@ -1160,24 +1143,9 @@ describe("handshake-era Streamable HTTP waits", () => {
 				return WAITS[wait]();
 			});
 			const upstream = await legacyUpstream(url, { timeoutMs: 0 });
-<<<<<<< HEAD
 			const waiting = WAITS[wait] === never ? received.promise : responseHead();
-||||||| 571236a1085b
-=======
-			const fetched = observeFetches();
->>>>>>> 899836acd5f0
 			const outcome = rejectionOf(upstream.request("tools/call"));
-<<<<<<< HEAD
 			await waiting;
-||||||| 571236a1085b
-			await received.promise;
-			await Bun.sleep(10);
-=======
-			await received.promise;
-			const post = await fetched(0);
-			if (wait.includes("JSON")) await post.bodyRead;
-			else if (wait.includes("SSE")) await post.headers;
->>>>>>> 899836acd5f0
 
 			await upstream.close();
 
@@ -1268,9 +1236,7 @@ describe("handshake-era Streamable HTTP waits", () => {
 		const upstream = await legacyUpstream(url, { timeoutMs });
 		const delivered = Promise.withResolvers<string>();
 		upstream.onNotification = method => delivered.resolve(method);
-		vi.useFakeTimers();
 
-<<<<<<< HEAD
 		// The socket is real, the bound's clock is not: sending cannot outrun it, and it passes before the server
 		// speaks again.
 		vi.useFakeTimers();
@@ -1280,14 +1246,6 @@ describe("handshake-era Streamable HTTP waits", () => {
 		} finally {
 			vi.useRealTimers();
 		}
-||||||| 571236a1085b
-		await upstream.notify("notifications/initialized");
-		// The bound is a real timer on a real socket; let it pass before the server speaks again.
-		await Bun.sleep(120);
-=======
-		await upstream.notify("notifications/initialized");
-		vi.advanceTimersByTime(100);
->>>>>>> 899836acd5f0
 		more.resolve();
 
 		expect(await delivered.promise).toBe("notifications/message");
@@ -1351,20 +1309,9 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		// The POST's stream is the first response; the refused resume is the second.
 		const refused = responseHead(2);
 		const caller = new AbortController();
-		const fetched = observeFetches();
 		const reason = new Error("caller gave up");
 		const outcome = rejectionOf(upstream.request("tools/call", undefined, { signal: caller.signal }));
-<<<<<<< HEAD
 		await refused;
-||||||| 571236a1085b
-		await resumed.promise;
-		await Bun.sleep(10);
-=======
-		await resumed.promise;
-		await (
-			await fetched(1)
-		).bodyRead;
->>>>>>> 899836acd5f0
 
 		caller.abort(reason);
 

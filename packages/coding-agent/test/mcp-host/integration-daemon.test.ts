@@ -10,13 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-<<<<<<< HEAD
-import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-||||||| 571236a1085b
-import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-=======
 import { holdSharedMcp, mcpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
->>>>>>> 899836acd5f0
 import { MCP_DEFAULT_IDLE_MS } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -80,7 +74,6 @@ shared.release();
 process.exit(0);
 `;
 
-<<<<<<< HEAD
 /** Another OS process calling the handshake-era fixture's tool, then staying attached until stdin closes. */
 const LEGACY_PEER_SCRIPT = `
 import { holdSharedMcp } from ${JSON.stringify(path.join(SRC, "mcp", "host", "access.ts"))};
@@ -102,8 +95,7 @@ await manager.disconnectAll();
 shared.release();
 process.exit(0);
 `;
-||||||| 571236a1085b
-=======
+
 const SSE = { headers: { "Content-Type": "text/event-stream" } };
 
 /** One request an {@link serveExpiring} server received. */
@@ -168,7 +160,6 @@ function serveExpiring(accepted: string | null): {
 	});
 	return { server, url: `http://127.0.0.1:${server.port}/mcp`, seen };
 }
->>>>>>> 899836acd5f0
 
 describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	let harness: IsolatedDaemon;
@@ -307,7 +298,6 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		async () => {
 			manager = new MCPManager(harness.dir, undefined, IDLE_MS);
 			await connect();
-<<<<<<< HEAD
 			const oldPid = await legacyPid();
 			const script = path.join(harness.dir, "legacy-peer-session.ts");
 			await Bun.write(script, LEGACY_PEER_SCRIPT);
@@ -344,9 +334,6 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		async () => {
 			manager = new MCPManager(harness.dir, undefined, IDLE_MS);
 			await connect();
-||||||| 571236a1085b
-=======
->>>>>>> 899836acd5f0
 			// The modern server's idle window counts from its last request, not from the disconnect.
 			const lastModernCallAt = Date.now();
 			const modernPid = await whoami();
@@ -360,10 +347,6 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			expect(isAlive(modernPid)).toBe(true);
 			await waitFor(() => !isAlive(modernPid), "modern server exit after the idle window", WAIT_MS);
 			expect(Date.now() - lastModernCallAt).toBeGreaterThanOrEqual(IDLE_MS - 100);
-<<<<<<< HEAD
-||||||| 571236a1085b
-			expect(Date.now() - disconnectedAt).toBeGreaterThanOrEqual(IDLE_MS - 100);
-=======
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);
@@ -416,7 +399,6 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 				await link.close();
 				await server.stop(true);
 			}
->>>>>>> 899836acd5f0
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);

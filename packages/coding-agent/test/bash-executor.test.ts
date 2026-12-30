@@ -37,14 +37,6 @@ import * as shellSnapshot from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
-<<<<<<< HEAD
-import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
-import { fileToolSession } from "./helpers/Ucodingagen24";
-||||||| 571236a1085b
-import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
-=======
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import {
@@ -56,11 +48,11 @@ import {
 	threadNices,
 	UNTIL_TOOL_NICE,
 } from "../../utils/test/helpers/tool-process";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { createProductionChildEnv } from "../../../scripts/test-env";
 
 import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
->>>>>>> 899836acd5f0
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -218,7 +210,6 @@ describe("executeBash", () => {
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
-<<<<<<< HEAD
 	it("does not resend a snapshot newer than the polled revision", async () => {
 		const release = path.join(tempDir, "release");
 		const nativeVersion = piNatives.RunTrace.prototype.version;
@@ -272,8 +263,7 @@ describe("executeBash", () => {
 			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
 		}
 	});
-||||||| 571236a1085b
-=======
+
 	/** How long a PTY user shell of these tests may run before its spawner kills it. */
 	const PTY_DEADLINE_MS = 10_000;
 	/** How long past that deadline a run may stay unsettled before the test ends it itself. */
@@ -422,7 +412,6 @@ describe("executeBash", () => {
 		},
 		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
 	);
->>>>>>> 899836acd5f0
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });

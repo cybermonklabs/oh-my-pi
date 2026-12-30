@@ -43,14 +43,10 @@ import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodi
 
 const AGENT_ID = "accepted-result";
 const ACCEPTED = '{"report":"accepted verdict"}';
-<<<<<<< HEAD
 /** The output schema a structured (yield-returning) agent such as a workpool worker carries; ACCEPTED satisfies it. */
 const REPORT_SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
-||||||| 571236a1085b
-=======
 /** A run's final `agent_end` whose null content block makes the run monitor throw while handling it. */
 const UNREADABLE_RUN_END = { type: "agent_end", messages: [{ role: "assistant", content: [null] }] };
->>>>>>> 899836acd5f0
 
 type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -224,17 +220,11 @@ const registerRunning = (session: AgentSession) =>
 	AgentRegistry.global().register({ id: AGENT_ID, displayName: AGENT_ID, kind: "sub", session, status: "running" });
 
 /** Register the harness as an idle child of "Parent" with a wake monitor and return its wake observer. */
-<<<<<<< HEAD
 function idleChild(
 	harness: SessionHarness,
 	artifactsDir?: string,
 	monitor: Partial<IrcWakeTurnMonitorOptions> = {},
 ): WakeObserver {
-||||||| 571236a1085b
-function idleChild(harness: SessionHarness, artifactsDir?: string): WakeObserver {
-=======
-function idleChild(harness: SessionHarness, artifactsDir?: string, outputSchema?: unknown): WakeObserver {
->>>>>>> 899836acd5f0
 	AgentRegistry.global().register({
 		id: AGENT_ID,
 		displayName: AGENT_ID,
@@ -244,19 +234,13 @@ function idleChild(harness: SessionHarness, artifactsDir?: string, outputSchema?
 		status: "idle",
 	});
 	if (artifactsDir) harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
-<<<<<<< HEAD
-	attachIrcWakeTurnMonitor(harness.session, { ...monitor, id: AGENT_ID, agent: taskAgent, artifactsDir });
-||||||| 571236a1085b
-	attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, artifactsDir });
-=======
 	attachIrcWakeTurnMonitor(harness.session, {
+		...monitor,
 		id: AGENT_ID,
 		agent: taskAgent,
 		artifactsDir,
 		storeMaskCwd: "/tmp",
-		outputSchema,
 	});
->>>>>>> 899836acd5f0
 	const observer = harness.wakeObserver();
 	if (!observer) throw new Error("wake-turn observer was not registered");
 	return observer;
@@ -857,7 +841,6 @@ describe("runSubprocess result acceptance", () => {
 		expect(IrcBus.global().take("Parent")).toBeUndefined();
 	});
 
-<<<<<<< HEAD
 	it.each(["Parent", "OtherAgent"])(
 		"settles a structured agent's prose answer to a wake from %s as completed, delivers it, and keeps its accepted result",
 		async waker => {
@@ -896,8 +879,7 @@ describe("runSubprocess result acceptance", () => {
 			}
 		},
 	);
-||||||| 571236a1085b
-=======
+
 	it("keeps a woken agent's message result when handling the run's final event throws", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
@@ -916,7 +898,6 @@ describe("runSubprocess result acceptance", () => {
 		});
 		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).text()).toBe("mask path is fine");
 	});
->>>>>>> 899836acd5f0
 
 	it("owes the parent no reply once the wake job its message started has delivered the turn's answer", async () => {
 		const jobs = manager();
@@ -1144,7 +1125,7 @@ describe("runSubprocess result acceptance", () => {
 		const jobs = manager();
 		const parentRelays = registerParent();
 		const harness = createHarness({ asyncJobManager: jobs });
-		const observer = idleChild(harness, artifactsDir, "");
+		const observer = idleChild(harness, artifactsDir, { outputSchema: "" });
 		await writeAccepted(artifactsDir);
 		const finish = observer([ircRecord("Parent", "report your findings")]);
 		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
@@ -1173,7 +1154,7 @@ describe("runSubprocess result acceptance", () => {
 			session: createHarness().session,
 			status: "running",
 		});
-		const observer = idleChild(harness, undefined, "");
+		const observer = idleChild(harness, undefined, { outputSchema: "" });
 		const finish = observer([ircRecord("OtherAgent", "is line 42 fine?")]);
 		const peerReply = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
 		harness.emitParentSteer("report your findings");
@@ -1195,7 +1176,7 @@ describe("runSubprocess result acceptance", () => {
 		const jobs = manager();
 		const parentRelays = registerParent();
 		const harness = createHarness({ asyncJobManager: jobs });
-		const observer = idleChild(harness, undefined, "");
+		const observer = idleChild(harness, undefined, { outputSchema: "" });
 		const finish = observer([ircRecord("Parent", "report your findings")]);
 		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
 		harness.emitReadResult();
@@ -1221,7 +1202,7 @@ describe("runSubprocess result acceptance", () => {
 	])("fails a parent-owned schema-bound wake with a missing-yield warning (%s)", async (_kind, reply) => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
-		const observer = idleChild(harness, artifactsDir, { type: "object" });
+		const observer = idleChild(harness, artifactsDir, { outputSchema: { type: "object" } });
 		await writeAccepted(artifactsDir);
 		const finish = observer([ircRecord("Parent", "report your findings")]);
 		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
@@ -1249,7 +1230,7 @@ describe("runSubprocess result acceptance", () => {
 				session: createHarness().session,
 				status: "running",
 			});
-			const observer = idleChild(harness, undefined, { type: "object" });
+			const observer = idleChild(harness, undefined, { outputSchema: { type: "object" } });
 			const finish = observer([ircRecord("OtherAgent", "is line 42 fine?")]);
 			const peerReply = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
 			harness.emitParentSteer("report your findings");
@@ -1272,7 +1253,7 @@ describe("runSubprocess result acceptance", () => {
 	it("delivers only a parent-owned schema-bound wake's final report with its warning", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
-		const observer = idleChild(harness, undefined, { type: "object" });
+		const observer = idleChild(harness, undefined, { outputSchema: { type: "object" } });
 		const finish = observer([ircRecord("Parent", "report your findings")]);
 		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
 		harness.emitReadResult();

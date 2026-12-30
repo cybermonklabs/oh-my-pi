@@ -809,7 +809,6 @@ describe("runSubprocess", () => {
 		if (expected.aborted) expect(result.error).toBeUndefined();
 	});
 
-<<<<<<< HEAD
 	// A provider may end a turn aborted without an errorMessage; nobody cancelled, so the caller is not blamed.
 	it.each([
 		["missing", undefined, undefined],
@@ -823,8 +822,7 @@ describe("runSubprocess", () => {
 			expect(result).toMatchObject({ exitCode: 1, aborted: true, abortReason: "Aborted with no reported cause" });
 		},
 	);
-||||||| 571236a1085b
-=======
+
 	it("reports a failed turn's shown text, with its endpoint and request-dump path", async () => {
 		const session = createMockSession(ctx =>
 			stop(
@@ -842,7 +840,6 @@ describe("runSubprocess", () => {
 		expect(result.error).toContain("http://localhost:11434/api/chat");
 		expect(result.error).toContain("raw-http-request=/tmp/omp/1.json");
 	});
->>>>>>> 899836acd5f0
 
 	it("reuses the parent registry and its authStorage without refreshing; forwards no absent telemetry", async () => {
 		const authStorage = { sentinel: "registry-storage" } as unknown as AuthStorage;

@@ -345,7 +345,6 @@ describe("isolated auto-learn capture", () => {
 		expect(capture?.options?.sessionId).not.toBe("primary-session");
 	});
 
-<<<<<<< HEAD
 	it("advertises the primary's pinned tool specs while a live tool change is held", async () => {
 		const mock = createMockModel({
 			responses: [{ content: ["Primary answer."] }, { content: ["Nothing to keep."] }],
@@ -363,8 +362,8 @@ describe("isolated auto-learn capture", () => {
 		const [primary, capture] = mock.calls;
 		expect(wireView(capture?.context.tools)).toBe(wireView(primary?.context.tools));
 		expect(capture?.context.tools?.find(t => t.name === "read")?.description).toBe("Read files");
-||||||| 571236a1085b
-=======
+	});
+
 	it.each([{ offered: ["manage_skill"] }, { offered: ["learn"] }, { offered: ["manage_skill", "learn"] }])(
 		"names in the controller's capture prompt only the capture tools the request offers ($offered)",
 		async ({ offered }) => {
@@ -463,7 +462,6 @@ describe("isolated auto-learn capture", () => {
 		const prompt = JSON.stringify(request.input.at(-1));
 		expect(prompt).toContain("Automated capture turn");
 		expect([...new Set(namedBuiltinTools(prompt, ["learn_project"]))]).toEqual(["manage_skill", "learn_project"]);
->>>>>>> 899836acd5f0
 	});
 
 	it("refuses a call to a non-capture tool without running any of its code", async () => {

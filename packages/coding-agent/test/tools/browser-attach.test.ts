@@ -713,7 +713,6 @@ describe("pickElectronTarget", () => {
 	});
 
 	test.skipIf(process.platform !== "linux")(
-<<<<<<< HEAD
 		"reuses Chromium whose launcher execs a wrapper by absolute path",
 		async () => {
 			// /usr/bin/google-chrome-stable can be a script of its own that execs /opt/google/chrome/google-chrome.
@@ -777,11 +776,7 @@ describe("pickElectronTarget", () => {
 		},
 	);
 
-	test.skipIf(process.platform === "win32")(
-||||||| 571236a1085b
-	test.skipIf(process.platform === "win32")(
-=======
->>>>>>> 899836acd5f0
+	test.skipIf(process.platform !== "linux")(
 		"reuses Chromium started by a compiled launcher through its profile lock",
 		async () => {
 			// Arch's /usr/bin/chromium is an ELF that execs /usr/lib/chromium/chromium.

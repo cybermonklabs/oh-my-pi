@@ -93,7 +93,6 @@ export interface AgentsProbe {
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
-<<<<<<< HEAD
 	/**
 	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
 	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
@@ -103,20 +102,6 @@ export interface AgentsProbe {
 	held(): Promise<number>;
 	/** How many held release hooks and revives saw the `wait` main passed them abort. */
 	abortsSeen(): Promise<number>;
-||||||| 571236a1085b
-	/** Adopt `id` into the main lifecycle with a reviver that builds a fresh session here. */
-	adopt(id: string): Promise<void>;
-=======
-	/** Adopt `id` with a reviver. The teardown gate can hold its release hook or revive. */
-	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
-	/** Held disposes, release hooks and revives waiting for the teardown gate. */
-	held(): Promise<number>;
-	/** Number of held calls that received the lifecycle deadline signal. */
-	abortsSeen(): Promise<number>;
-	/** Hold the end of the real session disposal after the publisher has sent `closed`. */
-	holdDispose(id: string): Promise<void>;
-	releaseTeardown(): Promise<void>;
->>>>>>> 899836acd5f0
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
 	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
@@ -125,13 +110,10 @@ export interface AgentsProbe {
 	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
-<<<<<<< HEAD
 	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
 	received(id: string): Promise<string[]>;
-||||||| 571236a1085b
-=======
 	/** Once the local session of `id` settled: its message count and the texts on its steering queue. */
 	settled(id: string): Promise<{ messageCount: number; steering: string[] }>;
 	/**
@@ -184,7 +166,6 @@ export interface AgentsProbe {
 	 * `to`'s run sees (from its descendant), not a peer's that waits for a turn of its own.
 	 */
 	inRunFrom(to: string, from: string): Promise<boolean>;
->>>>>>> 899836acd5f0
 }
 
 /** Test-only boot globals of the probe service. */
@@ -213,17 +194,6 @@ let gateOpen = false;
 const teardownGate = Promise.withResolvers<void>();
 let heldTeardowns = 0;
 let abortsSeen = 0;
-<<<<<<< HEAD
-
-async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
-	if (wait?.aborted) abortsSeen++;
-	else wait?.addEventListener("abort", () => abortsSeen++, { once: true });
-	heldTeardowns++;
-	try {
-		await teardownGate.promise;
-	} finally {
-||||||| 571236a1085b
-=======
 /** The model call {@link AgentsProbe.holdNextModelCall} holds: reached, and let go. */
 let modelCallHold = { held: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 /** Settled by the first take-back by name after {@link AgentsProbe.watchTakeBacks}. */
@@ -240,7 +210,6 @@ async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 		await teardownGate.promise;
 	} finally {
 		wait?.removeEventListener("abort", onAbort);
->>>>>>> 899836acd5f0
 		heldTeardowns--;
 	}
 }
@@ -286,10 +255,8 @@ function local(id: string): AgentSession {
 	return session;
 }
 
-<<<<<<< HEAD
 const receivedBodies = new Map<string, string[]>();
-||||||| 571236a1085b
-=======
+
 /** The text of a user message, or undefined for any other message. */
 function userText(message: AgentMessage): string | undefined {
 	if (message.role !== "user") return undefined;
@@ -299,7 +266,6 @@ function userText(message: AgentMessage): string | undefined {
 
 let replyDeliveries: Promise<void>[] = [];
 let replyListenerCalls = 0;
->>>>>>> 899836acd5f0
 
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
@@ -448,13 +414,7 @@ const probe: AgentsProbe = {
 			id,
 			{
 				idleTtlMs: 0,
-<<<<<<< HEAD
 				revive: async (_expected, wait) => {
-||||||| 571236a1085b
-				revive: async () => makeSession(id, false),
-=======
-				revive: async (_expected: AgentRef, wait?: AbortSignal) => {
->>>>>>> 899836acd5f0
 					if (options?.holdRevive) await heldUntilReleased(wait);
 					return makeSession(id, false);
 				},

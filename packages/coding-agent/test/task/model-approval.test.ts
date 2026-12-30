@@ -301,24 +301,7 @@ describe("per-call model advertisement", () => {
 			modelRoles: { default: "mock/target", slow: "mock/other" },
 		});
 		const host: SessionToolsHost = {
-<<<<<<< HEAD
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-				commitWireTools: () => undefined,
-			} as unknown as Agent,
-||||||| 571236a1085b
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-			} as unknown as Agent,
-=======
 			agent: new Agent({ initialState: { tools: [], messages: [], systemPrompt: [] } }),
->>>>>>> 899836acd5f0
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			effectiveExtensionRoots: () => ({}) as never,
@@ -335,18 +318,11 @@ describe("per-call model advertisement", () => {
 			sessionSpawns: () => "*",
 			model: () => undefined,
 			memoryBackendSession: () => ({}) as never,
-<<<<<<< HEAD
 			forcedSeq: () => 0,
 			headFoldAllowed: () => true,
+			contextEpoch: () => "",
 			onHeadFolded: () => {},
 			persistedHead: () => undefined,
-||||||| 571236a1085b
-			clearInheritedProviderPromptCacheKey: () => {},
-=======
-			clearInheritedProviderPromptCacheKey: () => {},
-			transcriptPromptCacheLive: () => false,
-			toolDefinitionsDigest: tools => host.agent.declaredToolsFingerprint(host.model(), tools),
->>>>>>> 899836acd5f0
 			clearMemoryPromotionSnapshot: () => {},
 			captureMemoryPromotionSnapshot: () => {},
 			adoptMemoryRecall: () => {},

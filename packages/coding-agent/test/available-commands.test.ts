@@ -116,7 +116,6 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.plugins.aliases).toEqual(["plugin"]);
 	});
 
-<<<<<<< HEAD
 	test("lists a builtin only where the host runs its feature, and keeps its name reserved elsewhere", async () => {
 		const loopFile = [{ name: "loop", description: "My loop note", content: "body", source: "test" }];
 		expect((await build({}, loopFile)).byName.loop.source).toBe("builtin");
@@ -124,8 +123,8 @@ describe("buildAvailableSlashCommands", () => {
 		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true });
 		expect(byName.loop).toBeUndefined();
 		expect(byName.plan.source).toBe("builtin");
-||||||| 571236a1085b
-=======
+	});
+
 	test("offers /live to RPC clients but not to ACP clients, which answer it as not available", async () => {
 		const commands = await buildAvailableSlashCommands(
 			{
@@ -134,6 +133,8 @@ describe("buildAvailableSlashCommands", () => {
 				sessionManager: { getCwd: () => process.cwd() },
 				setSlashCommands: () => {},
 			} as never,
+			// The features an RPC host runs (rpc-mode.ts): every builtin is listed before the ACP filter.
+			{ plan: true, loop: true, goal: true },
 			async () => [],
 		);
 		expect(commands.find(command => command.name === "live")?.source).toBe("builtin");
@@ -143,6 +144,5 @@ describe("buildAvailableSlashCommands", () => {
 		// ACP has no goal controller to run /goal, so it is hidden beside /live; every other command is offered.
 		const hidden = commands.map(command => command.name).filter(name => !acp.includes(name));
 		expect(hidden.sort()).toEqual(["goal", "live"]);
->>>>>>> 899836acd5f0
 	});
 });

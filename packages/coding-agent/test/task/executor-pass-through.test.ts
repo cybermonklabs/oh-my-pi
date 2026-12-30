@@ -33,7 +33,8 @@ import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-<<<<<<< HEAD
+import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	cfgProvidersCacheRetention,
 	cfgTierAnthropic,
@@ -42,14 +43,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlight/settings";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-||||||| 571236a1085b
-import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-=======
-import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { type ExecutorOptions, followMCPTools, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import * as labelModule from "@oh-my-pi/pi-coding-agent/task/label";
@@ -61,23 +54,10 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
->>>>>>> 899836acd5f0
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
 import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-<<<<<<< HEAD
 import { __saveDirsForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-||||||| 571236a1085b
-import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-=======
-import {
-	__resetDirsFromEnvForTests,
-	__saveDirsForTests,
-	removeSyncWithRetries,
-	removeWithRetries,
-	setAgentDir,
-} from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";

@@ -19,15 +19,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-<<<<<<< HEAD
-import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
-import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
-||||||| 571236a1085b
-import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
-=======
 import { type RestoreOptions, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { persistedSpawnSpec, spawnSpecFromSpawn } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
->>>>>>> 899836acd5f0
+import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -56,18 +50,14 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
  * The job is an eval cell, which holds the run; `backgroundKind: "bash"` starts a bash
  * job, which passes to the parent (`task.pendingJobs: handoff`) instead.
-<<<<<<< HEAD
  * `workPoolBatch` makes the subagent a workpool worker cut off in its second batch: its
  * spawn recorded the first batch's keyed schema, its last model call the second batch's
  * item, which it answers with a keyed `yield`.
-||||||| 571236a1085b
-=======
  * `settings` go over the restoring process's settings. `rescanHeld` first runs the
  * child in this process and ends it, so the roster's background re-scan is what offers
  * it as parked again, and holds that re-scan while restore looks the child up.
  * `rosterScanHeld` holds a full roster scan that started before restore, which
  * restore must not wait for.
->>>>>>> 899836acd5f0
  */
 async function restoreInterruptedChild(
 	options: {
@@ -75,16 +65,12 @@ async function restoreInterruptedChild(
 		yields?: boolean;
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
-<<<<<<< HEAD
 		workPoolBatch?: boolean;
-||||||| 571236a1085b
-=======
 		settings?: Readonly<Record<string, unknown>>;
 		wakeLimit?: number;
 		directory?: "launch" | "kept" | "no-opt-in" | "independent";
 		rescanHeld?: boolean;
 		rosterScanHeld?: boolean;
->>>>>>> 899836acd5f0
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -107,30 +93,6 @@ async function restoreInterruptedChild(
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-<<<<<<< HEAD
-	const child = await SessionManager.open(
-		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-		undefined,
-		undefined,
-		{
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		},
-	);
-	const workPoolItem = { id: "pool#3", index: 1 };
-||||||| 571236a1085b
-	const child = await SessionManager.open(
-		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-		undefined,
-		undefined,
-		{
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		},
-	);
-=======
 	const childFile = path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`);
 	const child = await SessionManager.open(childFile, undefined, undefined, {
 		initialCwd: childCwd,
@@ -138,14 +100,13 @@ async function restoreInterruptedChild(
 		suppressBreadcrumb: true,
 	});
 	const childId = child.getSessionId();
->>>>>>> 899836acd5f0
+	const workPoolItem = { id: "pool#3", index: 1 };
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
 		tools: options.yields || options.workPoolBatch ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
-<<<<<<< HEAD
 		...(options.workPoolBatch
 			? {
 					outputSchema: buildWorkPoolOutputSchema([{ id: "pool#1", index: 1 }]),
@@ -153,8 +114,6 @@ async function restoreInterruptedChild(
 					workPoolYieldItems: [workPoolItem],
 				}
 			: {}),
-||||||| 571236a1085b
-=======
 		...(options.wakeLimit === undefined
 			? {}
 			: {
@@ -195,7 +154,6 @@ async function restoreInterruptedChild(
 						}),
 					),
 				}),
->>>>>>> 899836acd5f0
 	});
 	child.appendMessage({ role: "user", content: "Keep this earlier project note.", timestamp: Date.now() });
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });

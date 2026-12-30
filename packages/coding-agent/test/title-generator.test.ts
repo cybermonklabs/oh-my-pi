@@ -415,7 +415,6 @@ describe("title generator", () => {
 		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
 	});
 
-<<<<<<< HEAD
 	/** An example title the default title prompt shows, read from the prompt so its wording can change. */
 	const promptExampleTitle = (() => {
 		const titles = Array.from(titleSystemPrompt.matchAll(/<title>([^<\n]+)<\/title>/g), match => match[1]);
@@ -462,32 +461,7 @@ describe("title generator", () => {
 		).toBe(expected);
 	});
 
-	it.each([
-		["missing", async () => undefined, "title-generator: no API key", { reason: "missing-api-key" }],
-		[
-			"throwing",
-			async () => {
-				throw new Error("credential lookup failed");
-			},
-			"title-generator: error",
-			{ reason: "exception", error: "credential lookup failed" },
-		],
-	])("logs and returns null when title credentials are %s", async (_label, getApiKey, logMessage, fields) => {
-||||||| 571236a1085b
-	it.each([
-		["missing", async () => undefined, "title-generator: no API key", { reason: "missing-api-key" }],
-		[
-			"throwing",
-			async () => {
-				throw new Error("credential lookup failed");
-			},
-			"title-generator: error",
-			{ reason: "exception", error: "credential lookup failed" },
-		],
-	])("logs and returns null when title credentials are %s", async (_label, getApiKey, logMessage, fields) => {
-=======
 	it("logs and returns null when title credentials are missing", async () => {
->>>>>>> 899836acd5f0
 		const model = sonnet();
 		const complete = mockComplete("<title>Unexpected</title>");
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});

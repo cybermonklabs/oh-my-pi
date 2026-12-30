@@ -83,17 +83,11 @@ const heldByProbe: object[] = [];
  */
 const envAtLoad = { ...process.env };
 
-<<<<<<< HEAD
 const workspace = useMockWorkspace("omp-parked-release-", MOCK_API_SOURCE);
-||||||| 571236a1085b
-const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
-=======
-const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
 let root: string;
 beforeEach(() => {
 	root = workspace.join();
 });
->>>>>>> 899836acd5f0
 
 /** Kept out of the test body so no strong local binding outlives the capture. */
 function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
@@ -267,73 +261,13 @@ function keptAliveParent(options: KeptAliveRunOptions = {}): KeptAliveParent {
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	const availableSpy = vi
 		.spyOn(modelRegistry, "getAvailable")
-<<<<<<< HEAD
-		.mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-	try {
-		const result = await runSubprocess({
-			cwd,
-			artifactsDir,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
-			task: "report done",
-			index: 0,
-			id: AGENT_ID,
-			modelOverride: "mock/mock-model",
-			authStorage,
-			modelRegistry,
-			settings: quietWorkerSettings({
-				"todo.enabled": false,
-				modelRoles: { default: "mock/mock-model" },
-				...(opts.offline ? { "models.offline": true } : {}),
-			}),
-			enableLsp: false,
-			enableMCP: false,
-			enableIrc: false,
-			...(opts.offline ? { parentActiveProvider: "mock" } : {}),
-		});
-		expect(result.exitCode).toBe(0);
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
-||||||| 571236a1085b
-		.mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-	try {
-		const result = await runSubprocess({
-			cwd,
-			artifactsDir,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
-			task: "report done",
-			index: 0,
-			id: AGENT_ID,
-			modelOverride: "mock/mock-model",
-			authStorage,
-			modelRegistry,
-			settings: quietWorkerSettings({
-				"async.enabled": false,
-				"todo.enabled": false,
-				modelRoles: { default: "mock/mock-model" },
-				...(opts.offline ? { "models.offline": true } : {}),
-			}),
-			enableLsp: false,
-			enableMCP: false,
-			enableIrc: false,
-			...(opts.offline ? { parentActiveProvider: "mock" } : {}),
-		});
-		expect(result.exitCode).toBe(0);
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
-=======
 		.mockImplementation(kind => [...(options.model ? [options.model] : []), mock, ...catalogAvailable(kind)]);
 	const settings = quietWorkerSettings({
-		"async.enabled": false,
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 		...(options.offline ? { "models.offline": true } : {}),
 		...options.settings,
 	});
->>>>>>> 899836acd5f0
 	return {
 		mock,
 		modelRegistry,

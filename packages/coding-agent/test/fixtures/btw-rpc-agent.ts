@@ -90,13 +90,11 @@ session.runEphemeralTurn = async args => {
 		);
 		return promise;
 	}
-<<<<<<< HEAD
 	if (args.promptText.includes("</inject>") && question.includes("tell it")) {
 		const text = "Draft below.\n<inject>\tFix the build first.  </inject>";
 		args.onTextDelta?.(text);
 		return reply(text);
-||||||| 571236a1085b
-=======
+	}
 	if (args.promptText.includes("notice")) {
 		const text = `Topic ${args.topicId} handed ${JSON.stringify(args.notices ?? null)}`;
 		args.onTextDelta?.(text);
@@ -120,7 +118,6 @@ session.runEphemeralTurn = async args => {
 				],
 			},
 		};
->>>>>>> 899836acd5f0
 	}
 	const text = `Answer with ${args.history?.length ?? 0} context messages.`;
 	args.onTextDelta?.(text.slice(0, 7));

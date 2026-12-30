@@ -28,13 +28,13 @@ import { CostGate } from "../../src/session/cost-gate";
 import { hasRestorableTurn, INTERRUPTED_TURN_ERROR } from "../../src/session/exit-diagnostics";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
-<<<<<<< HEAD
-import { FileSessionStorage } from "../../src/session/session-storage";
-||||||| 571236a1085b
-=======
-import { isSessionLeaseHeld, MemorySessionStorage, sessionJournalLiveness } from "../../src/session/session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	MemorySessionStorage,
+	sessionJournalLiveness,
+} from "../../src/session/session-storage";
 import { createEvalCustomTools } from "../../src/task/eval-tools";
->>>>>>> 899836acd5f0
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
@@ -245,17 +245,11 @@ class FakeModelServer {
 		} else if (readRoster) {
 			reply = { tool: "read", args: { path: "history://" } };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
-<<<<<<< HEAD
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
-||||||| 571236a1085b
-			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
-=======
-			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
 		} else if (runTurn && userText.includes(DEFINE_TOOL_TASK)) {
 			reply = { tool: "eval", args: { language: "js", code: DEFINE_TOOL_CODE } };
 		} else if (runTurn && userText.includes(CALL_TOOL_TASK)) {
 			reply = { tool: PARENT_LOOKUP.name, args: { key: "a" } };
->>>>>>> 899836acd5f0
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -366,13 +360,7 @@ beforeEach(async () => {
 		"todo.enabled": false,
 		"todo.reminders": false,
 		"advisor.enabled": false,
-<<<<<<< HEAD
-||||||| 571236a1085b
-		"async.enabled": true,
-=======
-		"async.enabled": true,
 		"eval.tools.enabled": true,
->>>>>>> 899836acd5f0
 		modelRoles: { default: MODEL },
 	});
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });
@@ -866,7 +854,6 @@ describe("subagent runs routed into pooled workers", () => {
 		await waitFor(() => session?.hasPendingWake === false);
 	});
 
-<<<<<<< HEAD
 	it("reads a worker-homed child's new main-owned wake source before the worker publishes again", async () => {
 		const result = await runSubprocess(runOptions("WakeFromMain", "ping"));
 		expect(result.output).toBe("pong");
@@ -886,8 +873,6 @@ describe("subagent runs routed into pooled workers", () => {
 		await waitFor(() => !mirror.hasPendingWake);
 	});
 
-||||||| 571236a1085b
-=======
 	it("cuts a detached worker run off when main's job manager shuts down, leaving its turn for --restore", async () => {
 		// If this regresses, the manager's shutdown reason (a symbol, which cannot cross) reaches the worker as
 		// text, which reads as a stop: the run's turn ends on a stop record and `omp --restore` drops it.
@@ -911,7 +896,7 @@ describe("subagent runs routed into pooled workers", () => {
 		).toBe(INTERRUPTED_TURN_ERROR);
 		expect(hasRestorableTurn(branch)).toBe(true);
 	});
->>>>>>> 899836acd5f0
+
 	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {
 		const first = await runSubprocess(runOptions("Parked", "ping"));
 		expect(first.output).toBe("pong");

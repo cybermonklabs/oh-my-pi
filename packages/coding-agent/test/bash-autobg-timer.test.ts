@@ -1,22 +1,15 @@
-<<<<<<< HEAD
-import { expect, it } from "bun:test";
+import { afterEach, expect, it } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { Settings } from "../src/config/settings";
 import { releaseShellSessions } from "../src/exec/bash-executor";
 import { BashTool } from "../src/tools/bash";
-||||||| 571236a1085b
-import { expect, it } from "bun:test";
-=======
-import { afterEach, expect, it } from "bun:test";
->>>>>>> 899836acd5f0
 import * as path from "node:path";
 
 const PROBE_PATH = path.join(import.meta.dir, "fixtures", "bash-autobg-exit-probe.ts");
 const PROBE_THRESHOLD_MS = 30_000;
 let probe: Bun.Subprocess | undefined;
 
-<<<<<<< HEAD
 it("publishes the children of a promoted command before reporting its exit", async () => {
 	const dir = TempDir.createSync("omp-timed-job-");
 	const manager = new AsyncJobManager({});
@@ -54,24 +47,6 @@ it("publishes the children of a promoted command before reporting its exit", asy
 	}
 });
 
-it("does not keep the event loop alive after a fast bash command completes (#7235)", async () => {
-	const start = performance.now();
-	const { exitCode, stdout, stderr } = await runBun([probe], path.resolve(import.meta.dir, "../../.."));
-	expect(exitCode, stderr).toBe(0);
-	expect(JSON.parse(stdout)).toEqual({ done: true, output: "hi" });
-	// A leaked auto-background timer keeps the process alive for the entire foreground window.
-	expect(performance.now() - start).toBeLessThan(15_000);
-}, 32_000);
-||||||| 571236a1085b
-it("does not keep the event loop alive after a fast bash command completes (#7235)", async () => {
-	const start = performance.now();
-	const { exitCode, stdout, stderr } = await runBun([probe], path.resolve(import.meta.dir, "../../.."));
-	expect(exitCode, stderr).toBe(0);
-	expect(JSON.parse(stdout)).toEqual({ done: true, output: "hi" });
-	// A leaked auto-background timer keeps the process alive for 30 seconds.
-	expect(performance.now() - start).toBeLessThan(15_000);
-}, 32_000);
-=======
 afterEach(() => {
 	if (probe?.exitCode === null && probe.signalCode === null) probe.kill("SIGKILL");
 	probe = undefined;
@@ -100,4 +75,3 @@ it(
 	},
 	PROBE_THRESHOLD_MS,
 );
->>>>>>> 899836acd5f0

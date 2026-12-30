@@ -399,7 +399,6 @@ describe("Claude saved-reset trigger integration", () => {
 		);
 	});
 
-<<<<<<< HEAD
 	it("tells the user why it held the account's wider reset while it restores another account", async () => {
 		const farExpiry = new Date(Date.now() + 20 * 24 * HOUR).toISOString();
 		/** Blocked by the 5h window only; the weekly window has room. */
@@ -457,8 +456,8 @@ describe("Claude saved-reset trigger integration", () => {
 		expect(notices.mock.calls.some(([, message]) => message.includes(`anthropic/${CREDENTIAL_ID}:wide-reset`))).toBe(
 			true,
 		);
-||||||| 571236a1085b
-=======
+	});
+
 	it("trusts a later credential switch after a saved reset restores the failing account", async () => {
 		// The row hits the limit with no free sibling and a saved reset restores it.
 		// When the row hits the limit again and the rotation check now finds a free
@@ -482,7 +481,6 @@ describe("Claude saved-reset trigger integration", () => {
 
 		expect(targets.map(target => target.credentialId)).toEqual([CREDENTIAL_ID]);
 		expect(retryOutcomes).toEqual([true]);
->>>>>>> 899836acd5f0
 	});
 
 	it.each([

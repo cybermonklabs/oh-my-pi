@@ -550,27 +550,18 @@ async function launchRelayFixture(
 		await Bun.write(backgroundPath, testBackground(holdStartup) + (await Bun.file(backgroundPath).text()));
 		const { browser, inExtension } = await launchBrowser();
 		const cdpUrl = `http://127.0.0.1:${server.port}`;
-<<<<<<< HEAD
-		// The relay logs only after processing the hello; avoid polling while Chrome starts the extension.
-		const timer = setTimeout(() => hello.reject(new Error("Relay fixture extension did not connect")), 10_000);
-		try {
-			await hello.promise;
-		} finally {
-			clearTimeout(timer);
-		}
-		const outcome = await waitForRelayExtension(cdpUrl);
-		if (outcome !== "ready") throw new Error(`Relay fixture handshake failed: ${outcome}`);
-||||||| 571236a1085b
-		// Finish the extension hello before the native CDP client attaches to the sentinel.
-		const outcome = await waitForRelayExtension(cdpUrl);
-		if (outcome !== "ready") throw new Error(`Relay fixture handshake failed: ${outcome}`);
-=======
 		// Finish the extension hello before the native CDP client attaches to the sentinel.
 		if (!holdStartup) {
+			// The relay logs only after processing the hello; avoid polling while Chrome starts the extension.
+			const timer = setTimeout(() => hello.reject(new Error("Relay fixture extension did not connect")), 10_000);
+			try {
+				await hello.promise;
+			} finally {
+				clearTimeout(timer);
+			}
 			const outcome = await waitForRelayExtension(cdpUrl);
 			if (outcome !== "ready") throw new Error(`Relay fixture handshake failed: ${outcome}`);
 		}
->>>>>>> 899836acd5f0
 		return {
 			browser,
 			inExtension,

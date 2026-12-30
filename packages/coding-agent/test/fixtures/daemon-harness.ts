@@ -10,15 +10,8 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-<<<<<<< HEAD
-import { FileLock } from "@oh-my-pi/pi-natives";
-||||||| 571236a1085b
-import { FileLock } from "@oh-my-pi/pi-natives";
-import { closeDaemonClient, probeDaemon } from "../../src/daemon/client";
-=======
 import { FileLock, listProcessesWithEnvPrefix, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG, type DaemonClient } from "../../src/daemon/protocol";
@@ -239,7 +232,6 @@ export class IsolatedDaemon {
 		return new IsolatedDaemon(root, previousDir, previousTcp, earlierDaemons);
 	}
 
-<<<<<<< HEAD
 	/** An isolated running daemon for clients that can probe but must not auto-start it. */
 	static async running(): Promise<IsolatedDaemon> {
 		const harness = await IsolatedDaemon.create();
@@ -256,10 +248,6 @@ export class IsolatedDaemon {
 		return this.dispose();
 	}
 
-	/** Processes to kill on teardown if they are still alive (daemon, units). */
-||||||| 571236a1085b
-	/** Processes to kill on teardown if they are still alive (daemon, units). */
-=======
 	/**
 	 * The daemons this process started since create() set the dir: its descendant daemons but those
 	 * it had started before. A pid of one of those that exited since may name a new daemon.
@@ -277,7 +265,6 @@ export class IsolatedDaemon {
 	 * a daemon's welcome reported, and once that process exited its pid may name one the test never
 	 * started. A process that already exited is not kept, so it does not hold its pid against a later one.
 	 */
->>>>>>> 899836acd5f0
 	track(...pids: number[]): void {
 		for (const pid of pids) {
 			if (pid === process.pid || this.#tracked.has(pid)) continue;

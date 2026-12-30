@@ -52,12 +52,8 @@ import {
 import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-<<<<<<< HEAD
 import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
-||||||| 571236a1085b
-=======
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
->>>>>>> 899836acd5f0
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -82,13 +78,6 @@ const tempDirs: TempDir[] = [];
 /** Teardown for real sessions and stores, run before the temp dirs go. */
 const cleanups: Array<() => unknown> = [];
 
-<<<<<<< HEAD
-function makeTempDir(): string {
-	const dir = TempDir.createSync("pi-revive-");
-||||||| 571236a1085b
-function makeTempDir(): string {
-	const dir = TempDir.createSync("@pi-revive-");
-=======
 /** Matches `DEFAULT_SPAWN_AGENT` — the agent an unqualified `task` spawn resolves to. */
 const TASK_AGENT: AgentDefinition = {
 	name: "task",
@@ -97,9 +86,8 @@ const TASK_AGENT: AgentDefinition = {
 	source: "bundled",
 };
 
-function makeTempDir(prefix = "@pi-revive-"): string {
+function makeTempDir(prefix = "pi-revive-"): string {
 	const dir = TempDir.createSync(prefix);
->>>>>>> 899836acd5f0
 	tempDirs.push(dir);
 	return dir.path();
 }
@@ -256,20 +244,12 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
 			getSessionId: () => "root-session",
-<<<<<<< HEAD
 			getStorage: () => new FileSessionStorage(),
-		},
-		sessionFile: path.join(cwd, "parent.jsonl"),
-||||||| 571236a1085b
-		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
-		sessionFile: path.join(cwd, "parent.jsonl"),
-=======
 			...(owner.resumedFromProject !== undefined
 				? { getSessionFile: () => sessionFile, getRecordedCwd: () => owner.resumedFromProject }
 				: undefined),
 		},
 		sessionFile,
->>>>>>> 899836acd5f0
 		get effectiveExtensionRoots() {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
 		},
@@ -657,7 +637,6 @@ describe("persisted subagent revival", () => {
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
 	});
 
-<<<<<<< HEAD
 	it("cold-revives a subagent with the MCP servers it spawned with", async () => {
 		MCPManager.setInstance(
 			fakeMcpManager(() => [
@@ -677,8 +656,8 @@ describe("persisted subagent revival", () => {
 		await revivePersisted({ mcpServers: [] });
 		expect(none.options).toMatchObject({ enableMCP: false, mcpServers: [] });
 		expect([none.options?.mcpManager, none.options?.mcpTools]).toEqual([undefined, undefined]);
-||||||| 571236a1085b
-=======
+	});
+
 	it("binds a session-owned MCP manager instead of the process-global one and never discovers workspace MCP config", async () => {
 		const cwd = makeTempDir("@pi-owned-mcp-revive-");
 		const sessionFile = await createPersistedSession(cwd);
@@ -742,7 +721,6 @@ describe("persisted subagent revival", () => {
 		} finally {
 			AgentRegistry.resetGlobalForTests();
 		}
->>>>>>> 899836acd5f0
 	});
 
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {

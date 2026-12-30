@@ -384,14 +384,6 @@ describe("update-cli package manager commands", () => {
 
 	it.skipIf(!miseBinary)("overrides per-tool release age during actual mise upgrade resolution", async () => {
 		const root = await makeTempDir();
-<<<<<<< HEAD
-		// mise lists a release only when it has an asset. A dry run never downloads it.
-		const release = (tag: string, date: string) => ({
-			tag_name: tag,
-||||||| 571236a1085b
-		const latest = {
-			tag_name: "v2.0.0",
-=======
 		// The asset names a real release publishes (scripts/ci-release-build-binaries.ts).
 		// mise skips a release with no asset for the running platform, so a fixture without
 		// them leaves mise nothing to resolve: the blocked check would pass without testing
@@ -412,43 +404,22 @@ describe("update-cli package manager commands", () => {
 			url: `http://127.0.0.1:9/assets/${name}`,
 			browser_download_url: `http://127.0.0.1:9/download/${name}`,
 		}));
-		// The tool entry's minimum_release_age (30 days) hides 2.0.0, released two days ago, and
-		// keeps 1.0.0, so the configured "1" resolves to an installable version. An age that hid
-		// every release would leave the configured request with no version, which mise 2026.12
-		// reports before it looks for an upgrade at all ("no versions found ... matching
-		// minimum_release_age"), whatever the command line overrides.
-		const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
-		const latest = {
-			tag_name: "v2.0.0",
->>>>>>> 899836acd5f0
+		// A dry run never downloads an asset.
+		const release = (tag: string, date: string) => ({
+			tag_name: tag,
 			draft: false,
 			prerelease: false,
-<<<<<<< HEAD
 			created_at: date,
 			published_at: date,
-			assets: [
-				{
-					name: "omp-linux-x64",
-					url: `https://example.invalid/${tag}/omp`,
-					browser_download_url: `https://example.invalid/${tag}/omp`,
-				},
-			],
+			assets,
 		});
 		// A week old: past mise's own default release age, inside the 30-day rule below. So only the
-		// tool entry hides 2.0.0, and only the override reaches it.
+		// tool entry hides 2.0.0, and only the override reaches it. The rule keeps 1.0.0, so the configured
+		// "1" resolves to an installable version. An age that hid every release would leave the configured
+		// request with no version, which mise 2026.12 reports before it looks for an upgrade at all ("no
+		// versions found ... matching minimum_release_age"), whatever the command line overrides.
 		const latest = release("v2.0.0", new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
 		const releases = [latest, release("v1.0.0", "2020-01-01T00:00:00Z")];
-||||||| 571236a1085b
-			created_at: "2026-09-09T00:00:00Z",
-			assets: [],
-		};
-		const releases = [latest, { ...latest, tag_name: "v1.0.0", created_at: "2020-01-01T00:00:00Z" }];
-=======
-			created_at: twoDaysAgo,
-			assets,
-		};
-		const releases = [latest, { ...latest, tag_name: "v1.0.0", created_at: "2020-01-01T00:00:00Z" }];
->>>>>>> 899836acd5f0
 		using server = serveJson(pathname =>
 			pathname.endsWith("/releases/latest") ? latest : pathname.endsWith("/releases") ? releases : undefined,
 		);

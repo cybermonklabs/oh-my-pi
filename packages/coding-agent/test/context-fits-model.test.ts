@@ -107,27 +107,19 @@ function maintenance(
 		nonMessageTokenSource: () => ({}),
 		providerSessionState: options.providerSessionState,
 		sessionManager,
-<<<<<<< HEAD
-		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
-		getContextBreakdown: () => (options.usageTokens === undefined ? undefined : { usedTokens: options.usageTokens }),
-||||||| 571236a1085b
-		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
-		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
-			options.usageTokens === undefined
-				? undefined
-				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 },
-=======
 		buildDisplaySessionContext: (model: Model = activeModel) => sessionManager.buildSessionContext({ model }),
+		getContextBreakdown: () => (options.usageTokens === undefined ? undefined : { usedTokens: options.usageTokens }),
 		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
 			options.usageTokens === undefined
 				? undefined
 				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 },
 		getContextAnswer: () => undefined,
 		...(stats && {
+			getContextBreakdown: (breakdownOptions: { contextWindow?: number; pendingMessages?: AgentMessage[] }) =>
+				stats.getContextBreakdown(breakdownOptions),
 			getContextUsage: (usageOptions: { contextWindow: number }) => stats.getContextUsage(usageOptions),
 			getContextAnswer: (reader: ContextAnswerReader) => stats.getContextAnswer(reader),
 		}),
->>>>>>> 899836acd5f0
 	} as unknown as SessionMaintenanceHost;
 	return new SessionMaintenance(host);
 }

@@ -600,96 +600,6 @@ describe("structured subagent dispatch", () => {
 		expect(options[1]?.allowRestrictedExtensionTools).toBeFalsy();
 	});
 
-<<<<<<< HEAD
-	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
-		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
-		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
-		mockDiscovery();
-		const roots = { explicit: [], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const extensionRoots = () => roots;
-		// createAgentSession gives every tool session its own protocol options; the fallback built from a
-		// bare test session would close over that session.
-		const localProtocolOptions = { getArtifactsDir: () => null, getSessionId: () => null };
-		const parameters = { type: "object", properties: {} };
-		const descriptor = {
-			name: "review_echo",
-			description: "Echo a review note.",
-			parameters,
-			language: "python" as const,
-		};
-		// What the executor carries past the run; these four end with it.
-		const runScoped = new Set(["onProgress", "onToolResult", "onCleanupDeferred", "signal"]);
-		const kept: Array<Partial<executorModule.ExecutorOptions>> = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async executorOptions => {
-			kept.push(Object.fromEntries(Object.entries(executorOptions).filter(([key]) => !runScoped.has(key))));
-			return result();
-		});
-		const spawners: WeakRef<ToolSession>[] = [];
-		for (let i = 0; i < 3; i++) {
-			const parent = session();
-			cfgEvalToolsEnabled.set(parent.settings, true);
-			Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
-			spawners.push(new WeakRef(parent));
-			await settle({ session: parent, customTools: createEvalCustomTools(parent, [descriptor]) });
-		}
-		// The spy's call log holds each run's whole options; keep only `kept`.
-		vi.restoreAllMocks();
-
-		// A leak pins every spawner; the conservative stack scan may pin the last one dropped (see liveAfterGc).
-		expect(await liveAfterGc(spawners)).toBeLessThanOrEqual(1);
-		expect(kept).toHaveLength(3);
-		for (const options of kept) {
-			expect(options.extensionRoots?.()).toBe(roots);
-			expect(options.customTools?.map(tool => tool.name)).toEqual(["review_echo"]);
-		}
-		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
-		const outcome = await kept[0]!.customTools![0]!.execute("call-1", {}, undefined, undefined as never, undefined);
-		expect(outcome.content).toEqual([
-||||||| 571236a1085b
-	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
-		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
-		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
-		mockDiscovery();
-		const roots = { explicit: [], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const extensionRoots = () => roots;
-		// createAgentSession gives every tool session its own protocol options; the fallback built from a
-		// bare test session would close over that session.
-		const localProtocolOptions = { getArtifactsDir: () => null, getSessionId: () => null };
-		const parameters = { type: "object", properties: {} };
-		const descriptor = {
-			name: "review_echo",
-			description: "Echo a review note.",
-			parameters,
-			language: "python" as const,
-		};
-		// What the executor carries past the run; these four end with it.
-		const runScoped = new Set(["onProgress", "onToolResult", "onCleanupDeferred", "signal"]);
-		const kept: Array<Partial<executorModule.ExecutorOptions>> = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async executorOptions => {
-			kept.push(Object.fromEntries(Object.entries(executorOptions).filter(([key]) => !runScoped.has(key))));
-			return result();
-		});
-		const spawners: WeakRef<ToolSession>[] = [];
-		for (let i = 0; i < 3; i++) {
-			const parent = session();
-			cfgEvalToolsEnabled.set(parent.settings, true);
-			Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
-			spawners.push(new WeakRef(parent));
-			await settle({ session: parent, customTools: createEvalCustomTools(parent, [descriptor]) });
-		}
-		// The spy's call log holds each run's whole options; keep only `kept`.
-		vi.restoreAllMocks();
-
-		expect(await liveAfterGc(spawners)).toBe(0);
-		expect(kept).toHaveLength(3);
-		for (const options of kept) {
-			expect(options.extensionRoots?.()).toBe(roots);
-			expect(options.customTools?.map(tool => tool.name)).toEqual(["review_echo"]);
-		}
-		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
-		const outcome = await kept[0]!.customTools![0]!.execute("call-1", {}, undefined, undefined as never, undefined);
-		expect(outcome.content).toEqual([
-=======
 	/**
 	 * A parked child keeps its spawn options (its revive capture) for as long as it can be revived.
 	 * Nothing in them may hold the session that spawned it: a lead whose lanes spawn reviewers would
@@ -711,7 +621,6 @@ describe("structured subagent dispatch", () => {
 				path.join(import.meta.dir, "../fixtures/structured-subagent-spawner-release-probe.ts"),
 				reference,
 			],
->>>>>>> 899836acd5f0
 			{
 				cwd: path.join(import.meta.dir, "../../../.."),
 				env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },

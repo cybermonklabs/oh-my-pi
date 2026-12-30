@@ -218,69 +218,11 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
-<<<<<<< HEAD
-	async function tui(
+	function tui(
 		extra?: ExtensionFactory,
 		settings?: Record<string, unknown>,
 		beforeInit?: (session: AgentSession) => void,
 	) {
-		const events: ModeChangedEvent[] = [];
-		let ctx: ExtensionContext | undefined;
-		const { session, provider } = await createSession(pi => {
-			// First, so the case's own handlers observe state at emit time.
-			extra?.(pi);
-			pi.on("session_start", (_event, context) => {
-				ctx = context;
-			});
-			pi.on("mode_changed", event => {
-				events.push(event);
-			});
-		}, settings);
-		const mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
-		cleanups.push(() => mode.stop());
-		beforeInit?.(session);
-		await mode.init();
-		const modes = ctx?.sessionModes;
-		if (!modes) throw new Error("TUI context must expose sessionModes");
-		return { session, provider, mode, modes, events };
-||||||| 571236a1085b
-	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
-		const events: ModeChangedEvent[] = [];
-		let ctx: ExtensionContext | undefined;
-		const { session, provider } = await createSession(pi => {
-			// First, so the case's own handlers observe state at emit time.
-			extra?.(pi);
-			pi.on("session_start", (_event, context) => {
-				ctx = context;
-			});
-			pi.on("mode_changed", event => {
-				events.push(event);
-			});
-		}, settings);
-		const mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
-		cleanups.push(() => mode.stop());
-		await mode.init();
-		const modes = ctx?.sessionModes;
-		if (!modes) throw new Error("TUI context must expose sessionModes");
-		return { session, provider, mode, modes, events };
-=======
-	function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
 		return start(async (cleanups, ended) => {
 			const events: ModeChangedEvent[] = [];
 			let ctx: ExtensionContext | undefined;
@@ -312,12 +254,12 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				if (ended()) throw new Error(CASE_ENDED);
 			};
 			cleanups.push(() => mode.stop());
+			beforeInit?.(session);
 			await mode.init();
 			const modes = ctx?.sessionModes;
 			if (!modes) throw new Error("TUI context must expose sessionModes");
 			return { session, provider, mode, modes, events };
 		});
->>>>>>> 899836acd5f0
 	}
 
 	function command(name: string, mode: "plan" | "loop"): ExtensionFactory {

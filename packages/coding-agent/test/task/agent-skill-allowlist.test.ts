@@ -204,7 +204,6 @@ it("loads an autoloaded skill the allowlist leaves out, unlisted but still resol
 	}
 }, 60_000);
 
-<<<<<<< HEAD
 // If this regresses, `/reload tree` hands a subagent skills its agent's allowlist leaves out, or a subagent parked
 // after the reload comes back with the skills of its spawn.
 it("narrows skills handed down by a reload to the allowlist and keeps them through a warm revive", async () => {
@@ -242,8 +241,11 @@ it("narrows skills handed down by a reload to the allowlist and keeps them throu
 		const revived = await child("Reloaded").inheritableContext();
 		expect(revived.rules?.map(rule => rule.name)).toEqual(["added"]);
 		expect(revived.contextFiles).toEqual(contextFiles);
-||||||| 571236a1085b
-=======
+	} finally {
+		await parent.close();
+	}
+}, 60_000);
+
 // SDK skill records are mutable even when their array is readonly. A cached hidden overlay must not make the
 // next child read the previous file after its caller updates the record; a child already spawned keeps its copy.
 it("resolves a hidden skill's updated file in later children and preserves earlier children", async () => {
@@ -289,7 +291,6 @@ it("resolves a hidden skill's updated file in later children and preserves earli
 		await spawnTask(parent, "inherits", "UnchangedSkill");
 		const unchanged = localSession(AgentRegistry.global().get("UnchangedSkill")?.session);
 		expect(unchanged.skills).toBe(after.skills);
->>>>>>> 899836acd5f0
 	} finally {
 		await parent.close();
 	}
