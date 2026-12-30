@@ -1209,20 +1209,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * (PR #2327 review). Cwd rebinding passes `{ retain: false }` to drain
 	 * existing extractions without capturing a transcript after its cwd changed.
 	 *
-	 * The user-visible `/quit`, `/exit`, and print paths pass `timeoutMs`. When
-	 * it is positive and dispose consolidates, dispose first sets each owned
-	 * bank's SQLite busy timeout to `timeoutMs` (rounded down, at least 1 ms)
-	 * instead of Mnemopi's default 5 s. When SQLite invokes its busy handler,
-	 * the timeout applies separately to each lock attempt and counts retry
-	 * sleep time; scheduling delays can extend the elapsed wait. The
-	 * asynchronous consolidation drain then races the time left. Lock waits and
-	 * other synchronous work block the JS thread, so the race settles only
-	 * after they finish, and consolidation can still win after the deadline.
-	 * When the timer wins, or the time is already spent before the race,
-	 * dispose returns and leaves consolidation running in the background.
-	 * Dispose defers closing the SQLite handles until the consolidation promise
-	 * settles, so consolidation's writes do not race a closed handle. Process
-	 * exit can interrupt work that is still pending.
+	 * The user-visible `/quit`, `/exit`, and print paths pass `timeoutMs` as a
+	 * best-effort shutdown budget. `dispose` tries to set each owned bank's
+	 * SQLite busy timeout to `timeoutMs`. It uses the time left to wait for
+	 * consolidation. If `dispose` stops waiting early, it returns and tries to
+	 * close the banks once consolidation settles. If the process exits
+	 * during consolidation, it can lose the final transcript write and any
+	 * fact extraction still running. The timeout itself leaves intact the
+	 * turns `maybeRetainOnAgentEnd` already saved.
 	 */
 	async dispose(options: { consolidate?: boolean; timeoutMs?: number; retain?: boolean } = {}): Promise<void> {
 		this.#recallGeneration++;
