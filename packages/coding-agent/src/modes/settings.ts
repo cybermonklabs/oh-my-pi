@@ -1181,6 +1181,14 @@ export const cfgDisplayCollapseCompacted = register({
 	},
 });
 
+export const cfgDisplayHistoryReplayMessages = register({
+	id: "display.historyReplayMessages",
+	type: "number",
+	default: 1000,
+	description:
+		"With compacted history shown inline (display.collapseCompacted off), how many stored messages from before the latest compaction's kept region the live transcript draws (default 1000), starting at a turn's first message; it reaches back further only to the turn of a task call whose background job still runs. Set to 0 to draw the whole history, which on a long session blocks input for as long as building and painting it takes.",
+});
+
 export const cfgShowHardwareCursor = register({
 	id: "showHardwareCursor",
 	type: "boolean",

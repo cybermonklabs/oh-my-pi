@@ -135,6 +135,7 @@ compaction:
 | `contextPromotion.enabled` | `false` | Promotes to a model's larger-context target on overflow before compacting. |
 | `extendedContext` | `false` | Uses larger advertised context windows where supported (may incur premium pricing). |
 | `display.collapseCompacted` | `true` | Collapses pre-compaction history behind the divider in the live transcript. |
+| `display.historyReplayMessages` | `1000` | With `display.collapseCompacted` off, how many stored messages from before the latest compaction's kept region the live transcript draws (`0` draws the whole history). |
 
 ## Keep sessions lean
 
