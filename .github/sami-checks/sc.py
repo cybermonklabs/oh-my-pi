@@ -1636,8 +1636,11 @@ def identity_at_base(mine, upstream, base, fork, blocks):
     opened there is the fork's). A base finding the tree no longer reports there (an insertion
     fixed it, or a skip attribute hid it) is no fork finding's, wherever the same identity is. Nor is
     one on lines the fork rewrote or only removed: a fork finding with its identity elsewhere is a
-    copy the fork wrote, on lines it added. A finding with no site (forbidden line endings, whose
-    identity names its file) is at the base's finding with its identity and no site."""
+    copy the fork wrote, on lines it added. A fork finding with no site (forbidden line endings, whose
+    identity names only its file) is never at the base: sort_rustfmt_places reads one as the fork's
+    only when the base does not fail that file or a line whose ending the tree forbids is no line of
+    the base whose ending the base forbids, so the fork wrote that ending or its newline_style
+    forbids it (upstream's one fixed and another written elsewhere in the file: the fork's change)."""
     def opened(side, path, n):
         got = blocks(side, path) or [()]
         return got[min(max(n, 0), len(got) - 1)]
@@ -1672,7 +1675,7 @@ def identity_at_base(mine, upstream, base, fork, blocks):
 
     for i, sites in upstream:
         at_kept(i, sites, False)
-    return {n: i for n, i, sites in mine if at_kept(i, sites, True)}
+    return {n: i for n, i, sites in mine if sites and at_kept(i, sites, True)}
 
 
 def lint_blocks(tree, base_tree):
@@ -3642,6 +3645,22 @@ def selftest():
     r = fr(crlf_run(), 1, base=at_base_crlf, bex="1", fork=diff(("sdk/w/src/c.rs", ["@@ -1 +1 @@", "@@ -2 +2 @@"])))
     check("rustfmt: upstream's forbidden line ending fixed and another written: a fork change's", (r["status"], r["failures"]),
           ("FAIL", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style)"]))
+    # The builtins-lint row's KNOWN: a fork finding with no site is never at the base (a reader's
+    # newline-style probe, CFO-7r5). The base's only forbidden ending is its line 2; the fork fixed it
+    # and wrote one at its line 4. The finding is the fork's, and the base's finding with its identity
+    # gives it no place. The control: the fork left line 2 as it is, so the finding is upstream's own.
+    crlf_kept = {root: open(os.path.join(root, "sdk", "w", "src", "c.rs"), "rb").read() for root in (ftree, fbase)}
+    open(os.path.join(fbase, "sdk", "w", "src", "c.rs"), "wb").write(b"a\nb\r\nc\nd\n")
+    open(os.path.join(ftree, "sdk", "w", "src", "c.rs"), "wb").write(b"a\nb\nc\nd\r\n")
+    r = frb(crlf_run(), diff(("sdk/w/src/c.rs", ["@@ -2 +2 @@", "@@ -4 +4 @@"])), base=at_base_crlf)
+    open(os.path.join(ftree, "sdk", "w", "src", "c.rs"), "wb").write(b"a\nb\r\nc\nd\n")
+    r0 = frb(crlf_run(), diff(("sdk/w/src/c.rs", [])), base=at_base_crlf)
+    check("builtins-lint rustfmt: upstream's only forbidden line ending fixed and another written: the fork's, not at the base",
+          (r["status"], r["failures"], r.get("at_base"), r0["status"], r0["upstream_places"]),
+          ("FAIL", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style)"], {},
+           "KNOWN", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style)"]))
+    for root, body in crlf_kept.items():
+        open(os.path.join(root, "sdk", "w", "src", "c.rs"), "wb").write(body)
     r = fr(roots + crlf, 1, base=at_base_crlf, bex="1")
     check("rustfmt: line endings in a file the tree's run named no config for are unsorted", (r["status"], r["unsorted_places"]),
           ("UNKNOWN", ["sdk/w/src/c.rs: newline style (rustfmt.toml's newline_style) (the tree's run named no config for "
