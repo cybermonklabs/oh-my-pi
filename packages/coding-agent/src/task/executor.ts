@@ -1767,6 +1767,18 @@ async function judgeSubagentAutoPrewalk(
 	return false;
 }
 
+/**
+ * Log text for a rejection reason. Never throws: a rejection can carry any thrown value, and converting
+ * some values to a string throws, such as an object whose `toString` and `valueOf` are not functions.
+ */
+function rejectionText(reason: unknown): string {
+	try {
+		return String(reason);
+	} catch {
+		return `<${typeof reason} that cannot be converted to a string>`;
+	}
+}
+
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const {
 		index,
@@ -2165,6 +2177,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		return keys !== Object.keys(last).length;
 	};
 
+	// Set once a progress call failed, so a run warns about that once.
+	let progressRefused = false;
 	/** Publishes progress; unless forced, skips a snapshot whose only change is the clock until the heartbeat is due. */
 	const emitProgressNow = (force = false) => {
 		refreshRecentOutput();
@@ -2184,7 +2198,22 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
-		onProgress?.({ ...progress });
+		// In a worker, `onProgress` is the caller's callback imported over the thread link: the call returns a
+		// promise that rejects when the link cannot send the snapshot (a class instance or a detached buffer
+		// in extracted tool data) or when the caller's callback throws. Unhandled, that rejection ends the
+		// worker and every run on it. Drop the snapshot and warn once per run; later snapshots still go out,
+		// and the result still goes back on the run's own reply.
+		const delivered: unknown = onProgress?.({ ...progress });
+		if (delivered instanceof Promise) {
+			delivered.catch((error: unknown) => {
+				if (progressRefused) return;
+				progressRefused = true;
+				logger.warn("Subagent progress callback failed; snapshot dropped", {
+					id,
+					error: rejectionText(error),
+				});
+			});
+		}
 		const progressPayload = {
 			index,
 			agent: agent.name,
