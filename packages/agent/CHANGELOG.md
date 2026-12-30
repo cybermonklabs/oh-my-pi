@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- `/pause` holds every request the agent loop sends, a provider's retries of a failed request included, until resume; a held request that its run aborts is never sent. `SummaryOptions.beforeDispatch` holds remote compaction requests the same way.
+- `/pause` holds every request the agent loop sends until resume, including a provider's retries of a failed request sent over HTTP (not over a WebSocket); a held request that its run aborts is never sent. `SummaryOptions.beforeDispatch` holds remote compaction requests the same way.
 - `Tokenizer.countsAlike` now also compares the model's identity (API, provider and id), which decides which turns a model that filters reasoning history takes for its own, and its deployment (an Anthropic `officialEndpoint` or prefix-bound thinking), which decides whether another Claude model's signed thinking can be replayed natively (the request may still drop it, for example after a history rewrite). Two identities never compare equal unless all three fields are equal, whatever characters a provider or id holds. `Agent.setModel` and every caller that keeps a Tokenizer while `countsAlike` holds counted a model that differs only there with the rules of the model before it
 - Added `CustomMessage.startedTurn`, set on a custom message that a run took as its input.
 - `Agent.setRouteHook` lets a host choose the model that serves each run once, before the run records or sends anything, make the run wait, or end it with a reason (`agent_end.stop`), and hand a task to another model at a turn boundary.
@@ -1611,7 +1611,7 @@
 
 ### Added
 
-- Added a non-interrupting "aside" message channel to the agent loop (`AgentLoopConfig.getAsideMessages` / `Agent.setAsideMessageProvider`). Asides are drained at each step boundary (after a tool batch, before the next model call) and at the yield check, so passive notifications (e.g. background-job completions, late LSP diagnostics) reach the model _between requests_ without waiting for the agent to stop and without aborting in-flight tools the way steering does.
+- Added a non-interrupting "aside" message channel to the agent loop (`AgentLoopConfig.getAsideMessages` / `Agent.setAsideMessageProvider`). Asides are drained at each step boundary (after a tool batch, before the next model call) and at the yield check, so passive notifications (e.g. background-job completions, late LSP diagnostics) reach the model *between requests* without waiting for the agent to stop and without aborting in-flight tools the way steering does.
 
 ### Changed
 
@@ -2207,14 +2207,14 @@ Initial release under @oh-my-pi scope. See previous releases at [badlogic/pi-mon
 ### Breaking Changes
 
 - **Queue API replaced with steer/followUp**: The `queueMessage()` method has been split into two methods with different delivery semantics ([#403](https://github.com/badlogic/pi-mono/issues/403)):
-   - `steer(msg)`: Interrupts the agent mid-run. Delivered after current tool execution, skips remaining tools.
-   - `followUp(msg)`: Waits until the agent finishes. Delivered only when there are no more tool calls or steering messages.
+  - `steer(msg)`: Interrupts the agent mid-run. Delivered after current tool execution, skips remaining tools.
+  - `followUp(msg)`: Waits until the agent finishes. Delivered only when there are no more tool calls or steering messages.
 - **Queue mode renamed**: `queueMode` option renamed to `steeringMode`. Added new `followUpMode` option. Both control whether messages are delivered one-at-a-time or all at once.
 - **AgentLoopConfig callbacks renamed**: `getQueuedMessages` split into `getSteeringMessages` and `getFollowUpMessages`.
 - **Agent methods renamed**:
-   - `queueMessage()` → `steer()` and `followUp()`
-   - `clearMessageQueue()` → `clearSteeringQueue()`, `clearFollowUpQueue()`, `clearAllQueues()`
-   - `setQueueMode()`/`getQueueMode()` → `setSteeringMode()`/`getSteeringMode()` and `setFollowUpMode()`/`getFollowUpMode()`
+  - `queueMessage()` → `steer()` and `followUp()`
+  - `clearMessageQueue()` → `clearSteeringQueue()`, `clearFollowUpQueue()`, `clearAllQueues()`
+  - `setQueueMode()`/`getQueueMode()` → `setSteeringMode()`/`getSteeringMode()` and `setFollowUpMode()`/`getFollowUpMode()`
 
 ### Fixed
 
@@ -2226,9 +2226,9 @@ Initial release under @oh-my-pi scope. See previous releases at [badlogic/pi-mon
 
 - **Transport abstraction removed**: `ProviderTransport`, `AppTransport`, and `AgentTransport` interface have been removed. Use the `streamFn` option directly for custom streaming implementations.
 - **Agent options renamed**:
-   - `transport` → removed (use `streamFn` instead)
-   - `messageTransformer` → `convertToLlm`
-   - `preprocessor` → `transformContext`
+  - `transport` → removed (use `streamFn` instead)
+  - `messageTransformer` → `convertToLlm`
+  - `preprocessor` → `transformContext`
 - **`AppMessage` renamed to `AgentMessage`**: All references to `AppMessage` have been renamed to `AgentMessage` for consistency.
 - **`CustomMessages` renamed to `CustomAgentMessages`**: The declaration merging interface has been renamed.
 - **`UserMessageWithAttachments` and `Attachment` types removed**: Attachment handling is now the responsibility of the `convertToLlm` function.
