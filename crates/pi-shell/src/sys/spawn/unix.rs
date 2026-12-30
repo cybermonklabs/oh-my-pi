@@ -2923,3 +2923,10 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 mod tests;
 #[cfg(target_os = "linux")]
 mod vfork;
+
+/// A planted clippy finding (scratch commit, never merged).
+#[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "a planted clippy finding")]
+fn pc_clippy_plant_macos(v: &[u8]) -> bool {
+	v.len() == 0
+}
