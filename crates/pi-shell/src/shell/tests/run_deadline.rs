@@ -9,8 +9,9 @@
 //! machine's, and each line of output is read as a chunk of its own
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
 //! bytes happen to be read. The close tests at the end are the exception
-//! (see there). Where the deadline must pass only once the command has
-//! ended, the clock is held until then ([`ClockHold`]).
+//! (see there). Where the deadline must pass only once the command (or a
+//! chain's first segment) has ended, the clock is held until then
+//! ([`ClockHold`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -136,23 +137,27 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// here takes well under a second.
 const HOLD_GIVE_UP: Duration = Duration::from_secs(60);
 
-/// Keeps the paused clock still until the command has taken its last step:
-/// a task in flight on tokio's blocking pool keeps a paused clock from
-/// moving, and the hold is one.
+/// Keeps the paused clock still until the command (or the part of it a test
+/// waits for) has taken its last step: a task in flight on tokio's blocking
+/// pool keeps a paused clock from moving, and the hold is one.
 ///
 /// Without it the clock moves on to the run's deadline whenever every task
 /// waits, and a task can wait, while the command still runs, for a thread
 /// the clock does not wait for: on macOS and Windows, the writer thread of
 /// the run's output pipe (`sys::fs::BlockingWriter`). The command, still
 /// running at the deadline, then times out.
+///
+/// While the hold keeps the clock still, a held command must not sleep on
+/// that clock (the `sleep` builtin): the sleep would end only once the hold
+/// gives up (`HOLD_GIVE_UP`), and the row would fail.
 struct ClockHold {
 	saw_end:  tokio::task::JoinHandle<bool>,
 	released: Arc<AtomicBool>,
 }
 
 impl ClockHold {
-	/// Holds the clock until `done` says the command has taken its last
-	/// step, [`Self::release`] is called, or `HOLD_GIVE_UP` of real time has
+	/// Holds the clock until `done` says the step it waits for has been
+	/// taken, [`Self::release`] is called, or `HOLD_GIVE_UP` of real time has
 	/// passed.
 	fn until(done: impl Fn() -> bool + Send + 'static) -> Self {
 		let released = Arc::new(AtomicBool::new(false));
@@ -170,8 +175,8 @@ impl ClockHold {
 		Self { saw_end, released }
 	}
 
-	/// Lets the clock go and says whether the hold saw the command's last
-	/// step. Call it once the run has returned: the runtime's end waits for
+	/// Lets the clock go and says whether the hold saw the step it waited
+	/// for. Call it once the run has returned: the runtime's end waits for
 	/// the hold's thread.
 	async fn release(self) -> bool {
 		self.released.store(true, Ordering::SeqCst);
@@ -351,25 +356,80 @@ async fn a_command_running_at_the_deadline_times_out() {
 
 /// A chain's next segment does not start once the deadline has passed in
 /// the drain of the segment before it: the chain times out.
+///
+/// The first segment is a call of the function `first`, whose last step
+/// writes the file `first-segment-ended`, and the clock is held until then
+/// ([`ClockHold`]): the deadline passes in that segment's drain, not while
+/// the segment still runs. A run that times out while its first segment
+/// runs never reaches the second segment, whatever the shell would do there.
+/// A segment of a chain is a simple command, so `printf` cannot be followed
+/// by that write in the segment itself; a run of its own defines `first`.
+/// The second segment is a `printf`: the shell splits a chain into segments
+/// only when one segment is a program the minimizer knows (one with a filter,
+/// or a common utility such as `printf`), and a shell function is not one.
 #[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn a_chain_segment_after_the_deadline_does_not_start() {
+async fn the_chain_times_out_before_its_second_segment() {
 	let root = unique_temp_dir("run-deadline-chain");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
 	let shell = Shell::new(Some(ShellOptions { minimizer: Some(minimizer), ..Default::default() }));
+	let first_ended = root.join("first-segment-ended");
 	let marker = root.join("second-segment-ran");
-	let command = format!("printf 'one\\n'; : > '{}'", marker.display());
+	let defined = shell
+		.run(
+			ShellRunOptions {
+				command: format!("first() {{ printf 'one\\n'; : > '{}'; }}", first_ended.display()),
+				..Default::default()
+			},
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.expect("define first");
+	assert_eq!(defined.exit_code, Some(0), "the definition of first");
+	let command = format!("first; printf '' > '{}'", marker.display());
 	// Nobody takes the first segment's output: its drain is still waiting
 	// when the deadline passes.
 	let (tx, _rx) = flume::bounded::<String>(0);
+	let hold = ClockHold::until(move || first_ended.exists());
 	let result = shell
 		.run(ShellRunOptions { command, ..Default::default() }, Some(tx), deadline())
-		.await
-		.expect("run");
+		.await;
+	let saw_end = hold.release().await;
+	let result = result.expect("run");
 	let ran = marker.exists();
 	let _ = std::fs::remove_dir_all(&root);
 	assert_eq!((result.exit_code, result.timed_out), (None, true));
+	assert!(saw_end, "the hold never saw the first segment's last step");
 	assert!(!ran, "the second segment started after the deadline");
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_chain_segment_after_the_deadline_does_not_start() {
+	the_chain_times_out_before_its_second_segment().await;
+}
+
+/// The same on the writer-thread route, Darwin's only one, forced on Linux
+/// in this test's child process (`sys::in_blocking_writer_process`): the
+/// first segment's write waits for a thread the paused clock does not wait
+/// for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chain_segment_after_the_deadline_does_not_start_on_the_writer_thread_route() {
+	crate::sys::in_blocking_writer_process(
+		concat!(
+			module_path!(),
+			"::a_chain_segment_after_the_deadline_does_not_start_on_the_writer_thread_route"
+		),
+		|| {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.start_paused(true)
+				.build()
+				.expect("a paused runtime")
+				.block_on(the_chain_times_out_before_its_second_segment());
+		},
+	);
 }
 
 /// Closing a file the command dropped is part of the command: a provider
