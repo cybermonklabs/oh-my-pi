@@ -18,6 +18,7 @@ import {
 	type MessageAttribution,
 	type Model,
 	type OneshotRetryOptions,
+	oneshotRetryDelayMs,
 	type ProviderPayload,
 	type ProviderSessionState,
 	type SimpleStreamOptions,
@@ -43,7 +44,7 @@ import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, sleepLong, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun, fitOutputTokensToContextWindow } from "../output-budget";
 import { isExcludedFromContext } from "../message-context";
@@ -1117,7 +1118,15 @@ export async function generateSummary(
 	return carriedSummary ?? "";
 }
 
-/** Summarizes `promptText` through the configured remote compaction endpoint. */
+/** The attempts `retryTransientCompletion` makes when its options name none; the remote summary keeps the same count. */
+const REMOTE_SUMMARY_DEFAULT_ATTEMPTS = 3;
+
+/**
+ * Summarizes `promptText` through the configured remote compaction endpoint. An answer without text is a failed
+ * request: it is sent again within the summary's retry budget and after its backoff ({@link summaryOneshotRetry}), as a
+ * local summary's answer without text is, and a caller that owns the retries (`oneshotRetry: false`) gets it after the
+ * first.
+ */
 async function requestRemoteSummary(
 	endpoint: string,
 	promptText: string,
@@ -1127,25 +1136,52 @@ async function requestRemoteSummary(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
 ): Promise<string> {
-	const remote = await withAuth(
-		apiKey,
-		key =>
-			requestRemoteCompaction(
-				endpoint,
-				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-				signal,
-				{
-					fetch: options.fetch,
-					model,
-					apiKey: key,
-					onPayload: options.onPayload,
-					beforeDispatch: options.beforeDispatch,
-					onAnswer: options.onRemoteAnswer,
-				},
-			),
-		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
-	);
-	return remote.summary;
+	const retry = summaryOneshotRetry(options);
+	const maxAttempts = retry ? Math.max(1, retry.maxAttempts ?? REMOTE_SUMMARY_DEFAULT_ATTEMPTS) : 1;
+	for (let attempt = 1; ; attempt++) {
+		const remote = await withAuth(
+			apiKey,
+			key =>
+				requestRemoteCompaction(
+					endpoint,
+					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
+					signal,
+					{
+						fetch: options.fetch,
+						model,
+						apiKey: key,
+						onPayload: options.onPayload,
+						beforeDispatch: options.beforeDispatch,
+						onAnswer: options.onRemoteAnswer,
+					},
+				),
+			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+		);
+		if (remote.summary.trim()) return remote.summary;
+		const error = new AIError.ProviderResponseError("Remote compaction returned no summary text", {
+			kind: "empty-output",
+		});
+		if (attempt >= maxAttempts || signal?.aborted) throw error;
+		// The retry loop's backoff: an endpoint that stays blank for a moment does not spend every attempt at once.
+		const delayMs = oneshotRetryDelayMs(attempt, retry);
+		// Reported as the retry loop reports its own, so a caller that counts them does not send the request again.
+		retry?.onRetry?.({
+			attempt,
+			maxAttempts,
+			delayMs,
+			fromRetryHint: false,
+			errorMessage: error.message,
+			errorId: AIError.classify(error),
+		});
+		// A cancel ends the wait, and the summary is not asked for again. It rejects with the caller's reason, as the
+		// retry loop's wait does; a running timer's rejection carries the reason only as its cause.
+		try {
+			await sleepLong(delayMs, signal);
+		} catch (error) {
+			if (signal?.aborted) throw signal.reason ?? error;
+			throw error;
+		}
+	}
 }
 
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
@@ -1187,6 +1223,7 @@ function completeSummaryPrompt(
 			oneshotKind,
 			completeImpl: options?.completeImpl,
 			retry: summaryOneshotRetry(options),
+			requireText: true,
 		},
 	);
 }

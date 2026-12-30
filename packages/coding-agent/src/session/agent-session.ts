@@ -25610,6 +25610,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Set up abort controller for summarization
 		this.#branchSummaryAbortController = new AbortController();
+		// However the move ends, a failure included, no summary is left running: a controller left set reads as a busy
+		// session.
+		using _summary = {
+			[Symbol.dispose]: () => {
+				this.#branchSummaryAbortController = undefined;
+			},
+		};
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
@@ -25688,7 +25695,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { cancelled: true, aborted: true };
 			}
 			if (result.error) {
-				throw new Error(result.error);
+				// The failed answer's flags (transient, empty response) stay on the error the move fails with.
+				const error = new Error(result.error);
+				if (result.errorId !== undefined) AIError.attach(error, result.errorId);
+				throw error;
 			}
 			summaryText = result.summary;
 			summaryDetails = {

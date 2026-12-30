@@ -50,6 +50,8 @@ export interface BranchSummaryResult {
 	modifiedFiles?: string[];
 	aborted?: boolean;
 	error?: string;
+	/** The `AIError` flags of the failed answer behind {@link error}, when it had them (an answer without text has). */
+	errorId?: number;
 }
 
 /** Details stored in BranchSummaryEntry.details for file tracking */
@@ -346,7 +348,13 @@ export async function generateBranchSummary(
 			model,
 			{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
 			{ apiKey, signal, maxTokens: 2048, metadata },
-			{ telemetry: options.telemetry, oneshotKind: "branch_summary", completeImpl: options.completeImpl, retry: {} },
+			{
+				telemetry: options.telemetry,
+				oneshotKind: "branch_summary",
+				completeImpl: options.completeImpl,
+				retry: {},
+				requireText: true,
+			},
 		);
 	} catch (error) {
 		if (signal.aborted) return { aborted: true };
@@ -358,7 +366,7 @@ export async function generateBranchSummary(
 		return { aborted: true };
 	}
 	if (response.stopReason === "error") {
-		return { error: response.errorMessage || "Summarization failed" };
+		return { error: response.errorMessage || "Summarization failed", errorId: response.errorId };
 	}
 	if (response.stopReason === "length") {
 		return { error: incompleteOutputError("Summarization failed") };
