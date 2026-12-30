@@ -13,6 +13,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as loggerModule from "@oh-my-pi/pi-utils/logger";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
@@ -396,5 +397,77 @@ describe("notices of a changed system prompt", () => {
 		expect(notices[0]).toContain(PRAGMATIC);
 		expect(notices[0]).toContain(ROLE);
 		expect(continuesCachedPrompt(asked, step)).toBe(true);
+	}, 60_000);
+
+	it("keeps a prepared notice for the run's next step while a later refresh renders its own", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const cached = { cacheWriteTokens: 100, cacheWriteTtl: "1h" } as const;
+		// A setting change proposes a head refresh of its own after the caller's. Hold that second refresh's notice
+		// render open until the run's step boundary has taken its notices.
+		const time = loggerModule.time as (
+			op: string,
+			fn: (...args: unknown[]) => unknown,
+			...args: unknown[]
+		) => unknown;
+		let holding = false;
+		let held = 0;
+		let releasedAtStep = false;
+		const step = Promise.withResolvers<void>();
+		const holdStarted = Promise.withResolvers<void>();
+		vi.spyOn(loggerModule, "time").mockImplementation(((op: string, fn: (...args: unknown[]) => unknown, ...args) => {
+			const render = op === "resolveActiveRepoContext" && new Error().stack?.includes("renderPromptChangeNotice");
+			if (holding && held === 0 && render) {
+				held++;
+				holdStarted.resolve();
+				return step.promise.then(() => time(op, fn, ...args));
+			}
+			return time(op, fn, ...args);
+		}) as typeof loggerModule.time);
+		let changeSetting: (() => Promise<void>) | undefined;
+		const run = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			async (session, settings) => {
+				await session.prompt("first");
+				// The step boundary drains the yield queue, then takes the step notices in the same synchronous pass:
+				// releasing the render here lets it finish only after that pass.
+				const drainLazy = session.yieldQueue.drainLazy.bind(session.yieldQueue);
+				vi.spyOn(session.yieldQueue, "drainLazy").mockImplementation(() => {
+					if (held === 1 && !releasedAtStep) {
+						releasedAtStep = true;
+						step.resolve();
+					}
+					return drainLazy();
+				});
+				changeSetting = async () => {
+					cfgPersonality.set(settings, "pragmatic");
+					await session.proposeHeadRefresh();
+					holding = true;
+				};
+				await session.prompt("read the notes");
+				await session.prompt("after the run");
+			},
+			async turn => {
+				if (turn !== 2) return answer(turn, cached);
+				await changeSetting?.();
+				// The tool call, and so the step, comes once the second refresh holds its render open.
+				await holdStarted.promise;
+				return toolCallAnswer(turn, "read", { i: "read the notes", path: "notes.md" }, cached);
+			},
+		);
+
+		// Precondition: the second refresh was rendering its notice when the step took its notices.
+		expect(held).toBe(1);
+		expect(releasedAtStep).toBe(true);
+		const [, asked, stepRequest, after] = run.requests;
+		if (!asked || !stepRequest || !after) throw new Error("Expected four requests");
+		expect(promptChangeNotices(asked)).toEqual([]);
+		const notices = promptChangeNotices(stepRequest);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(PRAGMATIC);
+		// Told once: the next turn carries it from the history, and the second render prepared no copy.
+		expect(promptChangeNotices(after)).toEqual(notices);
 	}, 60_000);
 });

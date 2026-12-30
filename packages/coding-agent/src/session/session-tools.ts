@@ -716,6 +716,11 @@ export class SessionTools {
 	#promptChangeNotice:
 		| { modelKey: string; headHash: string; notice: CustomMessage<SystemPromptChangeDetails> | undefined }
 		| undefined;
+	/**
+	 * The newest notice a turn start or step took ({@link takePromptChangeNotice}). Until its message is in the
+	 * context, a preparation counts it as told; {@link returnPromptChangeNotice} gives it back.
+	 */
+	#takenPromptChangeNotice: CustomMessage<SystemPromptChangeDetails> | undefined;
 	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
 	readonly #carryRefused = new Set<string>();
 	/** Models whose provider refused to redefine a declared tool, as `provider\0id`. */
@@ -2885,8 +2890,10 @@ export class SessionTools {
 
 	/** {@link #renderPromptChangeNotice} under the tool registry's mutation lock, where a notice may be due. */
 	async #preparePromptChangeNotice(): Promise<void> {
-		this.#promptChangeNotice = undefined;
-		if (!this.#untoldPromptChangeHead()) return;
+		if (!this.#untoldPromptChangeHead()) {
+			this.#promptChangeNotice = undefined;
+			return;
+		}
 		try {
 			await this.runToolRegistryMutation(() => this.#renderPromptChangeNotice());
 		} catch (error) {
@@ -2910,22 +2917,39 @@ export class SessionTools {
 	/**
 	 * Renders the live instructions with the tools and surface the current head's prompt was rendered with, where
 	 * the head may hold a prompt change its model was not told, and prepares the notice of it. The caller holds the
-	 * tool registry's mutation lock.
+	 * tool registry's mutation lock. An earlier preparation's notice stays takeable until this one has its own: a
+	 * turn start or a step that comes while this renders takes that one.
 	 */
 	async #renderPromptChangeNotice(): Promise<void> {
-		this.#promptChangeNotice = undefined;
 		const head = this.#untoldPromptChangeHead();
-		if (!head) return;
+		if (!head) {
+			this.#promptChangeNotice = undefined;
+			return;
+		}
 		try {
 			const rendered = await this.#renderHead([...head.promptToolNames], head.surface, head.signature ?? "");
 			if (!rendered) return;
 			const mask = this.#host.sessionManager.storeMask();
-			const messages = this.#host.agent.state.messages;
-			const notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, messages, mask);
+			const notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, this.#promptChangeContext(), mask);
 			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 		} catch (error) {
 			logger.debug("Prompt render for the change notice failed", { error: String(error) });
 		}
+	}
+
+	/**
+	 * What a new notice is told over: the context, and the newest taken notice while its message is not in it yet
+	 * (a turn that starts takes its input into the context only as its first request goes out).
+	 */
+	#promptChangeContext(): readonly AgentMessage[] {
+		const messages = this.#host.agent.state.messages;
+		const taken = this.#takenPromptChangeNotice;
+		if (!taken) return messages;
+		if (messages.includes(taken)) {
+			this.#takenPromptChangeNotice = undefined;
+			return messages;
+		}
+		return [...messages, taken];
 	}
 
 	/**
@@ -2939,7 +2963,26 @@ export class SessionTools {
 		if (!prepared || prepared.modelKey !== head?.modelKey || prepared.headHash !== head.promptHash) return undefined;
 		// Held drift the next model call folds is told by that fold.
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
+		if (prepared.notice) this.#takenPromptChangeNotice = prepared.notice;
 		return prepared.notice;
+	}
+
+	/**
+	 * Gives back the notice {@link takePromptChangeNotice} returned, where it is one of `unsent`, the input of a turn
+	 * that did not start: the next turn start or step takes it. Nothing changes where its message reached the context,
+	 * or where a later preparation holds a notice of its own, which holds the whole newer prompt.
+	 */
+	returnPromptChangeNotice(unsent: readonly AgentMessage[]): void {
+		const notice = this.#takenPromptChangeNotice;
+		if (!notice || !unsent.includes(notice)) return;
+		this.#takenPromptChangeNotice = undefined;
+		if (this.#host.agent.state.messages.includes(notice)) return;
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head || head.promptHash !== notice.details?.headHash) return;
+		const prepared = this.#promptChangeNotice;
+		if (prepared?.notice && prepared.modelKey === head.modelKey && prepared.headHash === head.promptHash) return;
+		this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
+		this.#stepNoticesDue = true;
 	}
 
 	/**
@@ -3442,6 +3485,8 @@ export class SessionTools {
 				if (this.#headDrift) {
 					this.#stepNoticesDue = true;
 					await this.#renderPromptChangeNotice();
+					// A step that came while the notice rendered took the earlier one, or none: this one goes at the next.
+					if (this.#promptChangeNotice?.notice) this.#stepNoticesDue = true;
 				}
 				return;
 			}
