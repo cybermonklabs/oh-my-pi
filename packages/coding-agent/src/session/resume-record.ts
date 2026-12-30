@@ -25,7 +25,7 @@ import {
 	type SessionEntry,
 } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import { changesBeforeCut, decodeReducerState, foldSessionReducers } from "./session-reducers";
+import { changesBeforeCut, decodeReducerState, encodeReducerState, foldSessionReducers } from "./session-reducers";
 import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
@@ -104,8 +104,32 @@ export interface ResumeRecordSource {
 	readonly maskRulesChanged?: (stored: string) => boolean;
 	/** Search a private decode of a base state for literals, including encoded copied text; never change the state. */
 	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
+	/**
+	 * The state the record stores for each state this build made, before the check below: a replacement where a state
+	 * names something the record stores masked (a Hindsight scope), else undefined. A build folds the entries' own
+	 * encoded text, which entry masking leaves as it is. `state` decodes the state on first call, so a hook that needs
+	 * only some states decodes no other. `refused` holds what the compactions on the path after the base this build
+	 * composes on (every one, where it composes on none) stored masked ({@link RefusedMasking}), which must stay masked
+	 * in this one.
+	 */
+	readonly recordStateMask?: (id: string, state: () => unknown, refused: RefusedMasking) => unknown | undefined;
+	/**
+	 * Search a private decode of each state this build made, after {@link recordStateMask}, the way a base's states are
+	 * searched, before the record is stored; true omits the record.
+	 */
+	readonly recordStateMaskChanged?: (id: string, state: unknown) => boolean;
 	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */
 	readonly baseProvenanceInvalid?: (base: CompactionEntry) => boolean;
+}
+
+/**
+ * What the compactions on a build's path after its base stored masked, newest first and as stored: the record of each,
+ * which the build refused, and the policy a write or a copy that left a record out kept in its place
+ * ({@link CompactionEntry.resumeMaskPolicy}).
+ */
+export interface RefusedMasking {
+	readonly records: readonly unknown[];
+	readonly policies: readonly unknown[];
 }
 
 /** Where a compaction's cut lies: the index on the path and in the file of the first entry its context keeps. */
@@ -210,7 +234,8 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		}
 		if (changed) {
 			if (source.holdsEveryEntry === false) return undefined;
-			// A whole manager can rebuild under the entry-identity and write-epoch checks. Never reuse or mask a rejected base.
+			// A whole manager can rebuild under the entry-identity and write-epoch checks, and the states it builds are
+			// searched again before the record is stored (below). Never reuse or mask a rejected base.
 			base = undefined;
 		}
 	}
@@ -292,13 +317,27 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		return kept;
 	});
 	const idSet = ids?.finish();
+	const reducers = foldSessionReducers(folded, onPath, now, base?.record.reducers);
+	if (source.recordStateMask || source.recordStateMaskChanged) {
+		const refused = source.recordStateMask ? refusedMasking(path, base?.compaction) : NOTHING_REFUSED;
+		for (const id of Object.keys(reducers.states)) {
+			let decoded: { state: unknown } | undefined;
+			const state = () => (decoded ??= { state: decodeReducerState(reducers, id) }).state;
+			const masked = source.recordStateMask?.(id, state, refused);
+			if (masked !== undefined) {
+				decoded = { state: masked };
+				reducers.states[id] = encodeReducerState(masked);
+			}
+			if (source.recordStateMaskChanged?.(id, state())) return undefined;
+		}
+	}
 	return {
 		version: RESUME_RECORD_VERSION,
 		sessionId,
 		rules,
 		storeMaskRules: source.storeMaskRules ?? "off",
 		builtAt: now,
-		reducers: foldSessionReducers(folded, onPath, now, base?.record.reducers),
+		reducers,
 		entryCount: (base?.record.entryCount ?? 0) + (cut.fileIndex - from),
 		cutEntryId: cut.fileIndex < entries.length ? entries[cut.fileIndex]!.id : source.compaction.id,
 		...(idSet && { ids: idSet }),
@@ -506,6 +545,27 @@ function cutOf(
 	const pathIndex = compactionKeptStart(path, compaction, compactionIndex);
 	const fileIndex = pathIndex < path.length ? entries.indexOf(path[pathIndex]!) : entries.length;
 	return fileIndex === -1 ? undefined : { pathIndex, fileIndex };
+}
+
+const NOTHING_REFUSED: RefusedMasking = { records: [], policies: [] };
+
+/**
+ * What each compaction on `path` after `base` stored masked, newest first, as stored ({@link RefusedMasking}): the
+ * records a build composed on `base` (on none, where it is undefined) did not take, for whatever reason it refused
+ * each, and the policies kept where records were left out, `base`'s own too. A policy before `base` is in `base`'s
+ * state: the build that wrote it read that compaction's record, or the policy kept in its place.
+ */
+function refusedMasking(path: readonly SessionEntry[], base: CompactionEntry | undefined): RefusedMasking {
+	const records: unknown[] = [];
+	const policies: unknown[] = [];
+	for (let index = path.length - 1; index >= 0; index--) {
+		const entry = path[index]!;
+		if (entry.type !== "compaction") continue;
+		if (entry.resumeMaskPolicy !== undefined) policies.push(entry.resumeMaskPolicy);
+		if (entry === base) break;
+		if (entry.resume !== undefined) records.push(entry.resume);
+	}
+	return { records, policies };
 }
 
 /**
