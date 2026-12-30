@@ -6,7 +6,7 @@ import {
 	resolveRequestCompression,
 } from "@oh-my-pi/pi-catalog/compat/request-compression";
 import { $flag, logger } from "@oh-my-pi/pi-utils";
-import { isCyberPolicyRefusal } from "../error/flags";
+import { bodyNamesCyberPolicyRefusal } from "../error/http-body";
 import type { FetchImpl, Model } from "../types";
 
 const gzip = promisify(zlib.gzip);
@@ -112,7 +112,7 @@ async function suspectEncodingRejection(
 ): Promise<RejectionSuspect | undefined> {
 	if (response.status !== 400 && response.status !== 403 && response.status !== 415) return undefined;
 	const body = await bodyText(response);
-	if (body === undefined || isCyberPolicyRefusal(body)) return undefined;
+	if (body === undefined || bodyNamesCyberPolicyRefusal(body)) return undefined;
 	if (!isJson(body)) return "proxy";
 	if (response.status === 403) return undefined;
 	return (policy.rejection?.test(body) ?? true) ? "host" : undefined;

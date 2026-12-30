@@ -295,14 +295,9 @@ const CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS = Number($env.PI_CODEX_WEBSOCKET_FI
 const CODEX_WEBSOCKET_RETRY_BUDGET = Number($env.PI_CODEX_WEBSOCKET_RETRY_BUDGET || CODEX_MAX_RETRIES);
 const CODEX_WEBSOCKET_RETRY_DELAY_MS = Number($env.PI_CODEX_WEBSOCKET_RETRY_DELAY_MS || CODEX_RETRY_DELAY_MS);
 const CODEX_WEBSOCKET_TRANSPORT_ERROR_PREFIX = "Codex websocket transport error";
-// The native-lane steering rejection is replayable: the session stops steering
-// first, so the replay cannot trip it again.
-const CODEX_RETRYABLE_EVENT_CODES = new Set([
-	"model_error",
-	"server_error",
-	"internal_error",
-	AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
-]);
+// The retryable event codes are the shared table (`AIError.namesRetryableServerError`), so the body reader, the
+// refusal classifier and this retry read one list. The native-lane steering rejection is replayable: the session
+// stops steering first, so the replay cannot trip it again.
 /**
  * Turn lanes (see `#steeringLaneKey`) that refused a steer, shared across sessions so each new
  * session queues follow-ups instead of losing a response to the same refusal. Entries expire so
@@ -4355,8 +4350,10 @@ async function openCodexSseEventStream(
 			defaultDelayMs: attempt => CODEX_RETRY_DELAY_MS * (attempt + 1),
 			maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
 			// An OpenAI `cyber_policy` refusal, even one a gateway relays as a 5xx, is never
-			// sent again: each copy adds a refusal to the organization's record.
-			shouldRetryResponse: (_response, bodyText) => !AIError.isCyberPolicyRefusal(bodyText),
+			// sent again: each copy adds a refusal to the organization's record. The body is read
+			// through the shared reader, so a refusal the gateway relays in the error's `message`
+			// alone counts as one, where the raw JSON text reads as a phrase the body quotes.
+			shouldRetryResponse: (_response, bodyText) => !AIError.bodyNamesCyberPolicyRefusal(bodyText),
 			fetch: fetchAttempt,
 			timeout: false,
 		});
@@ -4862,13 +4859,31 @@ const codexFailureEventSchema = type("unknown").pipe(raw => {
 });
 
 export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>): boolean {
+	// No credential, route or retry cures a refusal (`isCyberPolicyRefusal`), so a frame the shared reader names
+	// one is final, whichever of its messages says so and whatever code its nested error carries. The reader hands
+	// the code on as the provider spells it, so the shared classifier reads it here too: `CYBER_POLICY` is that
+	// same refusal.
+	const failure = AIError.responseFailure(rawEvent);
+	const readerCode = failure?.code;
+	if (readerCode !== undefined && AIError.isCyberPolicyRefusal({ code: readerCode })) {
+		return false;
+	}
+	// A frame the reader could not read to its end may hold a refusal, so it is not replayed.
+	if (failure?.unread) {
+		return false;
+	}
+	// The reader's server-error code is retryable wherever the frame carries it: `response.status_details.error`
+	// as well as `response.error`, so this verdict and the stream error's code describe one failure.
+	if (readerCode !== undefined && AIError.namesRetryableServerError(readerCode)) {
+		return true;
+	}
 	const event = codexFailureEventSchema(rawEvent);
 	if (event instanceof type.errors) {
 		return false;
 	}
 	const error = event.error ?? event.response?.error;
 	const code = error?.code ?? error?.type ?? event.code;
-	if (code && CODEX_RETRYABLE_EVENT_CODES.has(code.toLowerCase())) {
+	if (code && AIError.namesRetryableServerError(code)) {
 		return true;
 	}
 	const message = error?.message ?? event.message ?? event.response?.message;

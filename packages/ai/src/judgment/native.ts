@@ -591,13 +591,25 @@ export class NativeJudge implements Judge {
 			}
 			if (response.ok) return await response.json();
 			const text = await response.text();
+			// The body's machine code through the shared reader, so the error carries the provider's verdict: a
+			// refusal the gateway relays with its words alone is a refusal to the caller, the credential rotation
+			// and the model-call guard, not an ordinary failure they may send again on a sibling key.
+			const code = AIError.responseErrorCode(text);
 			const error = new JudgmentApiError(`${this.label} API error (${response.status}): ${text}`, response.status, {
 				headers: response.headers,
+				code,
 			});
 			const transient = response.status === 408 || response.status === 429 || response.status >= 500;
 			// A cyber_policy refusal is never sent again, whatever its status (a gateway relays it as a 5xx): it
-			// ends here, and the model-call guard around `judge` records it.
-			if (!transient || AIError.isCyberPolicyRefusal(text) || attempt + 1 >= MAX_ATTEMPTS) throw error;
+			// ends here, and the model-call guard around `judge` records it. Neither is a body the shared reader
+			// could not read to its end, whose refusal is unknown.
+			if (
+				!transient ||
+				AIError.isCyberPolicyRefusal(error) ||
+				AIError.bodyNamesCyberPolicyRefusal(text) ||
+				attempt + 1 >= MAX_ATTEMPTS
+			)
+				throw error;
 			await Bun.sleep(backoffMs(attempt, response.headers));
 		}
 	}
