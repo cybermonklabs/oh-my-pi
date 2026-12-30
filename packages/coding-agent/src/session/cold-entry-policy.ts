@@ -10,6 +10,7 @@
  * by entry type and, for a `custom` entry, by `customType` ({@link coldKindOf});
  * the position rules follow it.
  */
+import { compactionKeptIndex } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesEntriesRead } from "./context-notes";
@@ -294,43 +295,22 @@ function newestBefore(positions: readonly number[], before: number): number {
  * Index on `path` of the first entry the context keeps from `compaction`, which
  * sits at `compactionIndex`: its `firstKeptEntryId`, or the entry after
  * `providerReplayThroughEntryId` when `firstKeptEntryId` is empty; the
- * compaction itself when neither lies before it. Entries before this index
- * reach the context only through the compaction's summary. The search runs
- * back from the compaction: what it keeps lies just before it, while the
- * history it summarized can be long.
+ * compaction itself when it keeps none ({@link compactionKeptIndex}). Entries
+ * before this index reach the context only through the compaction's summary.
+ * `facts` as in {@link readCompactions}.
  */
 function compactionKeptStart(
 	path: readonly SessionEntry[],
 	compaction: CompactionEntry,
 	compactionIndex: number,
-): number {
-	const { firstKeptEntryId, providerReplayThroughEntryId } = compaction;
-	const keptId = firstKeptEntryId === "" ? providerReplayThroughEntryId : firstKeptEntryId;
-	if (!keptId) return compactionIndex;
-	for (let index = compactionIndex - 1; index >= 0; index--) {
-		if (path[index].id === keptId) return keptId === firstKeptEntryId ? index : index + 1;
-	}
-	return compactionIndex;
-}
-
-/**
- * Index in `path` of the first entry the context keeps from `compaction`, at `compactionIndex` on `path`:
- * {@link compactionKeptStart}, looked up in `facts` when given. Ids are unique on a path, so the kept entry found
- * before the compaction there is the one the backward search finds.
- */
-function keptStartOf(
-	path: readonly SessionEntry[],
-	compaction: CompactionEntry,
-	compactionIndex: number,
 	facts: BranchFacts | undefined,
 ): number {
-	if (!facts) return compactionKeptStart(path, compaction, compactionIndex);
 	const { firstKeptEntryId, providerReplayThroughEntryId } = compaction;
-	const keptId = firstKeptEntryId === "" ? providerReplayThroughEntryId : firstKeptEntryId;
-	if (!keptId) return compactionIndex;
-	const at = facts.positions.get(keptId);
-	if (at === undefined || at >= compactionIndex) return compactionIndex;
-	return keptId === firstKeptEntryId ? at : at + 1;
+	const index =
+		firstKeptEntryId === ""
+			? compactionKeptIndex(path, compactionIndex, "after", providerReplayThroughEntryId, facts?.positions)
+			: compactionKeptIndex(path, compactionIndex, "from", firstKeptEntryId, facts?.positions);
+	return index ?? compactionIndex;
 }
 
 /**
@@ -347,7 +327,7 @@ export function coldCutPathIndex(
 	let start = path.length;
 	for (const compaction of compactions.distinct) {
 		if (!compaction) return 0;
-		start = Math.min(start, keptStartOf(path, compaction.entry, compaction.index, facts));
+		start = Math.min(start, compactionKeptStart(path, compaction.entry, compaction.index, facts));
 	}
 	return start;
 }
@@ -357,7 +337,8 @@ export function coldCutPathIndex(
  * of `entries`, for a load that has read the transcript up to that compaction:
  * the entry {@link compactionKeptStart} would find, searched only from `from`
  * on. A kept start before `from` gives `from`; a compaction whose kept entry
- * was not loaded keeps only itself.
+ * was not loaded keeps only itself, until the load's last {@link coldBoundary}
+ * makes whole what a cut branch keeps.
  */
 export function streamedKeptStart(
 	entries: readonly SessionEntry[],
