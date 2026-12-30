@@ -1069,10 +1069,12 @@ const streamOpenAIResponsesOnce = (
 							onChainResult: accepted => lease.recordChainResult(accepted),
 							onSend: input => {
 								sentInput = input;
+								options?.onSend?.(model);
 							},
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
+					options?.onSend?.(model);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,

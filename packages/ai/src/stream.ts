@@ -1641,6 +1641,16 @@ function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "
 	});
 }
 
+/**
+ * Whether a request to `model` reports its send through `onSend`. OpenAI Responses calls `onPayload` before the
+ * WebSocket handshake it may await, and a pi-native request never calls it on this side of the wire. A provider hook
+ * that takes over OpenAI Responses requests reports nothing.
+ */
+export function reportsSend(model: Model<Api>): boolean {
+	if (model.transport === "pi-native") return true;
+	return model.api === "openai-responses" && !getProviderHooks(model.provider)?.stream;
+}
+
 function mapOptionsForApi<TApi extends Api>(
 	model: Model<TApi>,
 	rawOptions?: SimpleStreamOptions,
@@ -1691,6 +1701,7 @@ function mapOptionsForApi<TApi extends Api>(
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
 		onPayload: options?.onPayload,
+		onSend: options?.onSend,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,

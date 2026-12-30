@@ -760,6 +760,42 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 4, http: 2 });
 	}, 3_000);
 
+	it("reports a send once the handshake is done, and none for a handshake the caller cuts", async () => {
+		const stalled = stalledUpgrade();
+		const handshaking = Promise.withResolvers<void>();
+		const f = endpoint(undefined, {
+			rejectUpgrade: () => {
+				if (f.upgrades.length === 1) {
+					handshaking.resolve();
+					return stalled;
+				}
+				return f.upgrades.length === 3 ? new Response("SSE only", { status: 404 }) : undefined;
+			},
+		});
+		const heard: string[] = [];
+		const hooks = (signal?: AbortSignal): OpenAIResponsesOptions => ({
+			signal,
+			onPayload: () => void heard.push("payload"),
+			onSend: () => void heard.push("send"),
+		});
+		const controller = new AbortController();
+		const cutting = f.run(hooks(controller.signal));
+		await handshaking.promise;
+		controller.abort();
+		expect((await cutting).stopReason).toBe("aborted");
+		expect(heard).toEqual(["payload"]);
+
+		heard.length = 0;
+		expectText(await f.run({ ...hooks(), cacheRetention: "none" }), "WS");
+		expect(heard).toEqual(["payload", "send"]);
+
+		// An endpoint without WebSockets: the HTTP candidate gets its own payload call, then goes out.
+		heard.length = 0;
+		expectText(await f.run({ ...hooks(), cacheRetention: "none", sessionId: "other" }), "HTTP");
+		expect(heard).toEqual(["payload", "payload", "send"]);
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 3, http: 1 });
+	});
+
 	it("does not turn pre-exchange queue overflow into session-wide SSE downgrade", async () => {
 		const f = endpoint();
 		const failed = await f.run({

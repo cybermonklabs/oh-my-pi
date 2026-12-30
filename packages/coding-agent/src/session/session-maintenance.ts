@@ -675,7 +675,7 @@ export interface SessionMaintenanceHost {
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	disconnectFromAgent(): void;
-	/** Whether the run aborted since {@link disconnectFromAgent} had not sent the prompt that opened it to the model. */
+	/** Whether the transcript holds input that no request carried to the model yet, as a cut run leaves it. */
 	interruptedUnsentPrompt(): boolean;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;

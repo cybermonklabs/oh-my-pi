@@ -941,6 +941,12 @@ export interface StreamOptions {
 		signal?: AbortSignal,
 	) => unknown | undefined | Promise<unknown | undefined>;
 	/**
+	 * Called as a request attempt goes to the transport: after `onPayload`, and after a connection handshake the
+	 * provider awaits itself. Only a request to a model for which `reportsSend` is true calls it; for any other model,
+	 * the return of `onPayload` is that moment.
+	 */
+	onSend?: (model?: Model<Api>) => void;
+	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with
 	 * metadata.transport="websocket" and metadata.phase="handshake", not each

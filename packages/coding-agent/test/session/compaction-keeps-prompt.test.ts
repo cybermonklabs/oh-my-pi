@@ -6,6 +6,7 @@
  */
 import * as fs from "node:fs";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -16,6 +17,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { endpoint, sse, textEvents } from "../../../ai/test/fixtures/openai-responses-server";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 
@@ -75,13 +77,23 @@ class Rig {
 
 	private constructor(readonly outcome: Outcome) {}
 
+	/**
+	 * Opens a session on `model` (MODEL by default) that answered three turns. `opening: false` opens one that has
+	 * answered none.
+	 */
 	static async open(
 		outcome: Outcome,
-		settings: { autoContinue?: boolean; extension?: ExtensionFactory } = {},
+		settings: {
+			autoContinue?: boolean;
+			extension?: ExtensionFactory;
+			model?: Model;
+			opening?: boolean;
+			responsesWebsockets?: boolean;
+		} = {},
 	): Promise<Rig> {
 		const rig = new Rig(outcome);
 		rig.#auth.keys.setRuntime("openai", "test-key");
-		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch((_input, init) => rig.#answer(init)));
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch((input, init) => rig.#answer(input, init)));
 		rig.manager = SessionManager.create(rig.#dir.path(), rig.#dir.path());
 		({ session: rig.session } = await createAgentSession({
 			cwd: rig.#dir.path(),
@@ -93,8 +105,9 @@ class Rig {
 				"compaction.keepRecentTokens": 100,
 				"compaction.methodOrder": ["soft"],
 				"compaction.autoContinue": settings.autoContinue ?? true,
+				"providers.openaiResponsesWebsockets": settings.responsesWebsockets ?? false,
 			}),
-			model: MODEL,
+			model: settings.model ?? MODEL,
 			disableExtensionDiscovery: true,
 			extensions: settings.extension ? [settings.extension] : [],
 			skills: [],
@@ -112,7 +125,13 @@ class Rig {
 				return "test-key";
 			},
 		}));
-		for (const text of outcome === "has nothing to compact" ? ["EARLIER"] : ["EARLIER", "more", "again"]) {
+		const opening =
+			settings.opening === false
+				? []
+				: outcome === "has nothing to compact"
+					? ["EARLIER"]
+					: ["EARLIER", "more", "again"];
+		for (const text of opening) {
 			await rig.session.prompt(outcome === "has nothing to compact" ? text : `${text} ${FILLER}`);
 			await rig.session.waitForIdle();
 		}
@@ -130,7 +149,8 @@ class Rig {
 		return rig;
 	}
 
-	async #answer(init: RequestInit | undefined): Promise<Response> {
+	async #answer(input: string | URL | Request, init: RequestInit | undefined): Promise<Response> {
+		const url = input instanceof Request ? input.url : String(input);
 		const body = String(init?.body ?? "");
 		const untilAborted = (): Promise<never> => {
 			const aborted = Promise.withResolvers<never>();
@@ -154,6 +174,13 @@ class Rig {
 				held.resolve();
 				return untilAborted();
 			}
+		}
+		if (url.endsWith("/responses")) return sse(textEvents("ok", `resp_${this.requests.length}`));
+		if (url.endsWith("/v1/pi/stream")) {
+			const message = { ...createAssistantMessage("ok"), api: MODEL.api, provider: MODEL.provider, model: MODEL.id };
+			return new Response(`data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
 		}
 		const chunk = {
 			choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
@@ -675,4 +702,160 @@ describe("input that waits to be stored behind the report of a refused reply", (
 		await rig.session.waitForIdle();
 		expect(JSON.stringify(rig.manager.buildSessionContext().messages)).not.toContain("SECOND");
 	});
+});
+
+/** A compaction that fails, started from an extension as the `n`th request after it is armed goes out. */
+function compactOnRequest(n: number): { extension: ExtensionFactory; arm(rig: Rig): Promise<string> } {
+	const compacted = Promise.withResolvers<string>();
+	let rig: Rig | undefined;
+	let seen = 0;
+	return {
+		extension: api =>
+			api.on("before_provider_request", () => {
+				if (!rig || ++seen !== n) return;
+				rig.session.compact().then(
+					() => compacted.resolve("done"),
+					(error: Error) => compacted.resolve(error.name),
+				);
+			}),
+		arm(target) {
+			rig = target;
+			return compacted.promise;
+		},
+	};
+}
+
+describe("input that a cut turn leaves to the model", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("is sent once, and not again after a failed compaction, when a pi-native request went out", async () => {
+		const model: Model = { ...MODEL };
+		await using rig = await Rig.open("fails", { model });
+		// The opening turns used plain HTTP; this one goes through the gateway, which calls no payload hook here.
+		model.transport = "pi-native";
+		const { compaction } = await rig.interrupt("its request is out", () => rig.session.prompt("SECOND"));
+		expect(compaction).not.toBe("done");
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+		expect(rig.entriesWith("SECOND")).toHaveLength(1);
+	});
+
+	it("is answered after a failed compaction cuts its WebSocket handshake", async () => {
+		const stalled = Promise.withResolvers<Response>();
+		const handshaking = Promise.withResolvers<void>();
+		const wire = endpoint(undefined, {
+			rejectUpgrade: () => {
+				if (wire.upgrades.length > 1) return new Response("SSE only", { status: 404 });
+				handshaking.resolve();
+				return stalled.promise;
+			},
+		});
+		try {
+			const model: Model = {
+				...MODEL,
+				id: "gpt-5-mini",
+				name: "gpt-5-mini",
+				api: "openai-responses",
+				baseUrl: `http://127.0.0.1:${wire.server.port}/v1`,
+				// The opening turns use HTTP: an explicit false vetoes the setting.
+				preferWebsockets: false,
+			};
+			await using rig = await Rig.open("fails", { model, responsesWebsockets: true });
+			model.preferWebsockets = true;
+			const prompting = rig.session.prompt("SECOND");
+			await handshaking.promise;
+			expect(await rig.session.compact().catch((error: Error) => error.name)).not.toBe("done");
+			await prompting;
+			await rig.session.waitForIdle();
+			expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+		} finally {
+			stalled.resolve(new Response("Late upgrade rejection", { status: 426 }));
+			await wire.server.stop(true);
+		}
+	});
+
+	it.each(["steer", "followUp"] as const)(
+		"is answered when a failed compaction cuts the request that takes a %s, after a reply in the run",
+		async kind => {
+			const cut = compactOnRequest(2);
+			await using rig = await Rig.open("fails", { extension: cut.extension });
+			const unsubscribe = rig.session.subscribe(event => {
+				if (event.type !== "message_start" || event.message.role !== "assistant") return;
+				unsubscribe();
+				void rig.session[kind]("SECOND");
+			});
+			const compacted = cut.arm(rig);
+			await rig.session.prompt("PREVIOUS");
+			expect(await compacted).toBe(ENDS.fails);
+			await rig.session.waitForIdle();
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			expect(rig.requests.map(body => count(body, "SECOND")).filter(Boolean)).toEqual([1]);
+		},
+	);
+
+	it("is answered when a second failed compaction cuts the turn the first resumed", async () => {
+		await using rig = await Rig.open("fails");
+		let again: Promise<string> | undefined;
+		const { compaction } = await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+			before: async () => {
+				const unsubscribe = rig.session.subscribe(event => {
+					if (event.type !== "agent_start") return;
+					unsubscribe();
+					again = rig.session.compact().then(
+						() => "done",
+						(error: Error) => error.name,
+					);
+				});
+			},
+		});
+		expect(compaction).toBe(ENDS.fails);
+		expect(await again).toBe(ENDS.fails);
+		await rig.session.waitForIdle();
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([1]);
+		expect(rig.entriesWith("SECOND")).toHaveLength(1);
+	});
+
+	it("is not sent when an explicit abort comes while the compaction stops its turn", async () => {
+		await using rig = await Rig.open("succeeds");
+		const { compaction } = await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+			during: () => rig.session.abort(),
+		});
+		expect(compaction).toBe("CompactionCancelledError");
+		expect(rig.requests).toEqual([]);
+		expect(rig.entriesWith("SECOND")).toHaveLength(1);
+		await rig.session.prompt("THIRD");
+		await rig.session.waitForIdle();
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "THIRD")])).toEqual([[1, 1]]);
+	});
+
+	it("stays verbatim through a compaction when larger input follows it", async () => {
+		await using rig = await Rig.open("succeeds");
+		const unsubscribe = rig.session.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "user") return;
+			unsubscribe();
+			rig.record(`BESIDE ${FILLER}`);
+		});
+		const { compaction } = await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"));
+		expect(compaction).toBe("done");
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "BESIDE")])).toEqual([[1, 1]]);
+	});
+
+	it.each(["/new", "a session switch"] as const)(
+		"stays in the session that %s leaves before any turn was answered",
+		async by => {
+			await using rig = await Rig.open("succeeds", { opening: false });
+			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+			const left = rig.manager.getSessionFile()!;
+			const target = by === "a session switch" ? await sessionIn(otherProject) : undefined;
+			await rig.interrupt("its credential is awaited", () => rig.session.prompt("SECOND"), {
+				by: () =>
+					target ? rig.session.switchSession(target, { onCwdChange: async () => true }) : rig.session.newSession(),
+			});
+			expect(rig.manager.getSessionFile()).not.toBe(left);
+			expect(rig.requests).toEqual([]);
+			expect(count(JSON.stringify(await contextIn(left)), "SECOND")).toBe(1);
+		},
+	);
 });

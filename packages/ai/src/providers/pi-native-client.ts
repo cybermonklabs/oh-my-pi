@@ -217,6 +217,7 @@ export function streamPiNative<TApi extends Api>(
 				timeout: false,
 			};
 			try {
+				options?.onSend?.(model as Model<Api>);
 				response = await fetchImpl(url, init);
 				if (!response.ok) {
 					stream.fail(await decodeGatewayError(response));
