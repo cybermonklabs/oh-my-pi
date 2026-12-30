@@ -9,11 +9,21 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AgentRef, AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	defer,
 	hostContext,
@@ -62,7 +72,9 @@ function liveSession(id: string, sessionId: string): AgentSession {
 }
 
 async function register(input: RegisterInput): Promise<AgentRef> {
-	if (input.sessionFile) await Bun.write(input.sessionFile, transcriptOf(input.id));
+	const { sessionFile, sessionStorage } = input;
+	const text = transcriptOf(input.id);
+	if (sessionFile) await (sessionStorage ? sessionStorage.writeText(sessionFile, text) : Bun.write(sessionFile, text));
 	return AgentRegistry.global().register(input);
 }
 
@@ -90,12 +102,15 @@ function registerSub(id: string, sessionId: string, over: Partial<RegisterInput>
 	});
 }
 
-/** Host the session {@link SHARED}; `saved: false` shares one that has no file. */
-function shareSession(saved = true): Promise<CollabHost> {
+/** Host the session {@link SHARED}, kept in `storage`; `saved: false` shares one that has no file. */
+function shareSession(saved = true, storage: SessionStorage = new FileSessionStorage()): Promise<CollabHost> {
 	return startHost(
 		hostContext(
 			{
-				sessionManager: { getSessionFile: () => (saved ? sessionFileOf(SHARED) : undefined) },
+				sessionManager: {
+					getSessionFile: () => (saved ? sessionFileOf(SHARED) : undefined),
+					getStorage: () => storage,
+				},
 				subagentEventBus: bus,
 			},
 			{ header: sessionHeader(SHARED), entries: [] },
@@ -187,17 +202,85 @@ describe.each(["view", "full"] as const)("a guest on a %s link", kind => {
 		expect(await guest.read("TheirsByFile")).toEqual(NOT_AVAILABLE);
 	});
 
+	it("keeps to the store of the shared session where another holds the same paths or a copy of that session", async () => {
+		const own = { sessionStorage: new MemorySessionStorage() };
+		const backup = { sessionStorage: new MemorySessionStorage() };
+		await registerSub("Mine", SHARED, own);
+		await registerSub("MineByFile", SHARED, { ...own, history: undefined });
+		await registerSub("Copied", SHARED, backup);
+		await registerSub("CopiedByFile", SHARED, { ...backup, history: undefined });
+		await registerSub("OnDisk", SHARED);
+		const guest = await join(linkOf(await shareSession(true, own.sessionStorage)));
+
+		expect(guest.listed()).toEqual(["Mine", "MineByFile"]);
+		for (const id of ["Mine", "MineByFile"]) expect(await guest.read(id)).toEqual(read(id));
+		for (const id of ["Copied", "CopiedByFile", "OnDisk"]) expect(await guest.read(id)).toEqual(NOT_AVAILABLE);
+	});
+
 	it("keeps to that when the shared session has no file", async () => {
 		await registerMain("Main", SHARED, false);
 		await registerSub("Mine", SHARED, { sessionFile: null });
+		// Such a session holds its entries in memory; its subagents write to a temporary folder in the default store.
+		await registerSub("MineOnDisk", SHARED);
 		await registerMain("OtherMain", OTHER);
 		await registerMain("OtherUnsaved", "session-other-unsaved", false);
 		await registerSub("Theirs", OTHER);
-		const guest = await join(linkOf(await shareSession(false)));
+		const guest = await join(linkOf(await shareSession(false, new MemorySessionStorage())));
 
-		expect(guest.listed()).toEqual(["Main", "Mine"]);
+		expect(guest.listed()).toEqual(["Main", "Mine", "MineOnDisk"]);
+		expect(await guest.read("MineOnDisk")).toEqual(read("MineOnDisk"));
 		for (const id of ["OtherMain", "Theirs"]) expect(await guest.read(id)).toEqual(NOT_AVAILABLE);
 	});
+
+	it.each(["a new session", "a switch to a saved one"])(
+		"reads the transcript the main session writes now after %s, not the one it left",
+		async change => {
+			const saved = async (manager: SessionManager, content: string): Promise<void> => {
+				manager.appendMessage({ role: "user", content, timestamp: 1 });
+				await manager.ensureOnDisk();
+				await manager.flush();
+			};
+			const authStorage = createInMemoryAuthStorage();
+			defer(() => authStorage.close());
+			const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+			const { session } = await createAgentSession({
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				authStorage,
+				modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				toolNames: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			defer(() => session.dispose());
+			await saved(manager, "left behind");
+			if (change === "a new session") {
+				expect(await session.newSession()).toBe(true);
+			} else {
+				const other = SessionManager.create(dir.path(), dir.join("sessions"));
+				await saved(other, "saved before");
+				await other.close();
+				expect(await session.switchSession(other.getSessionFile()!)).toBe(true);
+			}
+			await saved(manager, "shared now");
+			const guest = await join(linkOf(await startHost(hostContext({ session, sessionManager: manager }))));
+
+			const { text } = await guest.read("Main");
+			expect({ left: text.includes("left behind"), shared: text.includes("shared now") }).toEqual({
+				left: false,
+				shared: true,
+			});
+			expect(AgentRegistry.global().get("Main")?.sessionFile).toBe(manager.getSessionFile()!);
+		},
+	);
 
 	it("gets the progress of the shared session's subagents only", async () => {
 		await registerSub("Theirs", OTHER);

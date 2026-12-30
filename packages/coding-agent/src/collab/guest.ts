@@ -32,7 +32,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { maskSessionEntry } from "../session/session-entry-mask";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
@@ -568,6 +568,13 @@ export class CollabGuestLink {
 			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
+		// Older hosts linked entries through runtime-only parents guests never receive.
+		const held = new Set(pending.entries.map(entry => entry.id));
+		let leafId: string | null = null;
+		for (const entry of pending.entries) {
+			if (entry.parentId !== null && !held.has(entry.parentId)) entry.parentId = leafId;
+			leafId = sessionEntryLeafId(entry);
+		}
 		// The replica is this guest's session store, so its own session's setting and agent dir mask it.
 		const mask = settingsStoreMask(this.#ctx.settings, this.#ctx.sessionManager.getCwd());
 		const lines = [header, ...pending.entries].map(entry => JSON.stringify(maskSessionEntry(entry, mask))).join("\n");

@@ -7168,6 +7168,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		// A switch, `/new`, `/fork`, `/move` and a write that finds the file owned elsewhere give a live agent
+		// another transcript. The rest of the process reads which one from the ref's `sessionFile`: left at the
+		// file of construction, a guest of the new session could read the one it left.
+		session.addDisposer(
+			sessionManager.onLocationChanged(() => {
+				if (session.isDisposed) return;
+				agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null, session);
+			}),
+		);
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
 		// explicit-dispose (SDK embedders that reuse the process across sessions) and

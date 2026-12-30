@@ -6,28 +6,35 @@
  * it inline, and no guest shows the record as an entry.
  *
  * And: the host's session holds entries it never sends (the
- * `tool_execution_start` record before each tool result, `/clear`
- * boundaries, other `custom` entries, `entry_patch` records in a welcome
- * snapshot). The TUI guest's model context holds what the host's holds
- * after a record, a compaction, a `/clear`, a `/tree` move and a custom
- * message.
- *
- * A real host `SessionManager` broadcasts through `CollabHost`; the real TUI
- * `CollabGuestLink` and the real web `GuestClient` apply the frames. The
- * in-memory relay (./helpers/in-memory-relay) runs the real sockets.
+ * `tool_execution_start` record before each tool result, other `custom`
+ * entries, `entry_patch` records in a welcome snapshot). The TUI guest's model
+ * context holds what the host's holds after a record, a compaction, a
+ * `/clear`, the notebook, a `/tree` move and a custom message. A host of an
+ * older release links each entry it sends to the parent its session gives it,
+ * one guests may never get; the TUI guest's context holds what the host's holds
+ * from such a host too.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import {
+	COLLAB_PROMPT_MESSAGE_TYPE,
+	COLLAB_PROTO,
+	type CollabFrame,
+	formatCollabLink,
+} from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
@@ -253,6 +260,84 @@ async function joinTuiGuest(hostManager: SessionManager): Promise<GuestHarness> 
 	return harness;
 }
 
+/** The entry types a host of an older release sends: no `/clear` boundary, notebook or record. */
+const OLDER_HOST_ENTRY_TYPES: Record<string, true> = {
+	message: true,
+	custom_message: true,
+	compaction: true,
+	branch_summary: true,
+	model_change: true,
+	thinking_level_change: true,
+};
+
+/**
+ * Host `hostManager` as an older release does and join one TUI guest
+ * to it. That host sends its entries of {@link OLDER_HOST_ENTRY_TYPES}, in its
+ * welcome snapshot and live, each as its session holds it: an entry whose
+ * parent is one the host never sends (the `tool_execution_start` record before
+ * a tool result) names that parent.
+ */
+async function joinOlderHost(hostManager: SessionManager): Promise<GuestHarness> {
+	const roomId = "older-host-room";
+	const roomKey = generateRoomKey();
+	const socket = new CollabSocket({
+		wsUrl: `ws://localhost:8788/r/${roomId}`,
+		role: "host",
+		key: await importRoomKey(roomKey),
+	});
+	const opened = Promise.withResolvers<void>();
+	socket.onOpen = () => opened.resolve();
+	socket.onFrame = (frame, fromPeer) => {
+		if (frame.t !== "hello") return;
+		const snapshot = hostManager.snapshotForReplication();
+		const entries = snapshot.entries.filter(entry => entry.type in OLDER_HOST_ENTRY_TYPES);
+		const state: Extract<CollabFrame, { t: "welcome" }>["state"] = {
+			isStreaming: false,
+			queuedMessageCount: 0,
+			sessionName: "older host session",
+			cwd: "/tmp",
+			participants: [{ name: "Host", role: "host" }],
+		};
+		const welcome: CollabFrame = {
+			t: "welcome",
+			proto: COLLAB_PROTO,
+			header: snapshot.header,
+			state,
+			agents: [],
+			entryCount: entries.length,
+		};
+		socket.send(welcome, fromPeer);
+		if (entries.length > 0) socket.send({ t: "snapshot-chunk", entries, final: true }, fromPeer);
+	};
+	hostManager.onEntryAppended = entry => {
+		if (entry.type in OLDER_HOST_ENTRY_TYPES) socket.send({ t: "entry", entry });
+	};
+	cleanups.push(async () => {
+		hostManager.onEntryAppended = undefined;
+		socket.close();
+	});
+	socket.connect();
+	await opened.promise;
+	const harness = makeGuestHarness();
+	cleanups.push(harness.dispose);
+	await harness.guest.join(formatCollabLink("ws://localhost:8788", roomId, roomKey));
+	return harness;
+}
+
+/**
+ * The probe that found the older host's links dropping a guest's history: a
+ * tool turn, a guest's prompt (as `CollabHost` has the host's session write
+ * it), then a user message. Returns the user message's id.
+ */
+function toolTurnThenGuestPrompt(manager: SessionManager): string {
+	appendToolTurn(manager, HEAVY);
+	manager.appendCustomMessageEntry(COLLAB_PROMPT_MESSAGE_TYPE, "a guest's prompt", true, { from: "guest" }, "user");
+	return manager.appendMessage({ role: "user", content: "after the guest's prompt", timestamp: 9 });
+}
+
+/** The roles of the context {@link toolTurnThenGuestPrompt} leaves after a seed message. */
+const PROBE_ROLES: AgentMessage["role"][] = ["user", "user", "assistant", "toolResult", "assistant", "custom", "user"];
+
 /** Run every step in order, each even when one before it throws; then throw the failures together. */
 async function runEach(steps: readonly (() => unknown)[]): Promise<void> {
 	const failures: unknown[] = [];
@@ -287,7 +372,7 @@ beforeEach(() => {
 	model = bundled;
 });
 
-/** Stops a host and disposes a guest after each test, newest first. */
+/** Stops a host or an older host's socket and disposes a guest after each test, newest first. */
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
 	await runEach([
@@ -553,12 +638,20 @@ describe("collab host → TUI guest model context, past entries guests never get
 	}, 30_000);
 });
 
-describe("collab host → TUI guest model context, the host's after a live entry that does not only add a message", () => {
-	/** Once the guest holds `lastId`: its agent messages equal the host's model context. */
+describe("collab host → TUI guest model context, the host's after each live entry", () => {
+	/**
+	 * Once the guest holds `lastId`: its agent messages (`/dump`, context
+	 * estimates) and a context rebuild from its replica both equal the host's
+	 * model context.
+	 */
 	async function expectHostContext(harness: GuestHarness, hostManager: SessionManager, lastId: string): Promise<void> {
 		await settleFrames(() => harness.session.sessionManager.getEntry(lastId) !== undefined);
-		expect(contextView(harness.session.messages)).toEqual(contextView(hostManager.buildSessionContext().messages));
+		const host = contextView(hostManager.buildSessionContext().messages);
+		expect(contextView(harness.session.messages)).toEqual(host);
+		expect(contextView(harness.session.buildDisplaySessionContext().messages)).toEqual(host);
 	}
+
+	const NOTES = { version: 1, text: "Keep the rollback plan." };
 
 	it("adds a live custom message to the context", async () => {
 		const hostManager = SessionManager.inMemory();
@@ -574,7 +667,9 @@ describe("collab host → TUI guest model context, the host's after a live entry
 		hostManager.appendMessage({ role: "user", content: "before the clear", timestamp: 0 });
 		hostManager.appendMessage(createAssistantMessage("reply"));
 		const harness = await joinTuiGuest(hostManager);
-		hostManager.appendResetBoundary();
+		const boundaryId = hostManager.appendResetBoundary();
+		await expectHostContext(harness, hostManager, boundaryId);
+		expect(harness.session.messages).toEqual([]);
 		const lastId = hostManager.appendMessage({ role: "user", content: "after the clear", timestamp: 1 });
 		await expectHostContext(harness, hostManager, lastId);
 		expect(contextView(harness.session.messages)).toEqual([{ role: "user", content: "after the clear" }]);
@@ -592,5 +687,68 @@ describe("collab host → TUI guest model context, the host's after a live entry
 			{ role: "user", content: "first" },
 			{ role: "user", content: "after the move" },
 		]);
+	}, 30_000);
+
+	it.each([
+		["after a preceding prompt", true, ["user", "custom", "user"]],
+		["before subsequent prompts", false, ["custom", "user", "user"]],
+	] as const)(
+		"adds the context notebook a live entry writes %s",
+		async (_placement, seeded, roles) => {
+			const hostManager = SessionManager.inMemory();
+			if (seeded) hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+			const prefix = contextView(hostManager.buildSessionContext().messages);
+			const harness = await joinTuiGuest(hostManager);
+			const notesId = hostManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, NOTES);
+			await expectHostContext(harness, hostManager, notesId);
+			const withNotes = contextView(harness.session.messages);
+			expect(withNotes.slice(0, prefix.length)).toEqual(prefix);
+			expect(withNotes[prefix.length]?.role).toBe("custom");
+			expect(withNotes[prefix.length]?.content).toContain(NOTES.text);
+			if (!seeded) hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+			const lastId = hostManager.appendMessage({ role: "user", content: "after the notes", timestamp: 1 });
+			await expectHostContext(harness, hostManager, lastId);
+			expect(harness.session.messages.map(message => message.role)).toEqual([...roles]);
+		},
+		30_000,
+	);
+
+	it("gives a joining guest the context of a session with a /clear boundary and a notebook", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "before the clear", timestamp: 0 });
+		hostManager.appendMessage(createAssistantMessage("reply"));
+		hostManager.appendResetBoundary();
+		hostManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, NOTES);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after the clear", timestamp: 1 });
+		const harness = await joinTuiGuest(hostManager);
+		await expectHostContext(harness, hostManager, lastId);
+		expect(harness.session.messages.map(message => message.role)).toEqual(["custom", "user"]);
+	}, 30_000);
+
+	it("keeps the whole context after a tool turn and a guest's prompt from an older host, whose links name entries it never sends", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const harness = await joinOlderHost(hostManager);
+		const lastId = toolTurnThenGuestPrompt(hostManager);
+		await expectHostContext(harness, hostManager, lastId);
+		expect(harness.session.messages.map(message => message.role)).toEqual(PROBE_ROLES);
+	}, 30_000);
+
+	it("keeps the whole context after a tool turn and a guest's prompt from a host that links each entry to one it sends", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const harness = await joinTuiGuest(hostManager);
+		const lastId = toolTurnThenGuestPrompt(hostManager);
+		await expectHostContext(harness, hostManager, lastId);
+		expect(harness.session.messages.map(message => message.role)).toEqual(PROBE_ROLES);
+	}, 30_000);
+
+	it("gives a joining guest the whole context of a session with a tool turn and a guest's prompt from an older host", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+		const lastId = toolTurnThenGuestPrompt(hostManager);
+		const harness = await joinOlderHost(hostManager);
+		await expectHostContext(harness, hostManager, lastId);
+		expect(harness.session.messages.map(message => message.role)).toEqual(PROBE_ROLES);
 	}, 30_000);
 });

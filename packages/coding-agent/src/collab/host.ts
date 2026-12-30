@@ -14,6 +14,7 @@ import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -35,9 +36,9 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
-import { readSessionTextFrom } from "../session/session-storage";
+import { customSessionStorage, readSessionTextFrom, sessionTreeStorage } from "../session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
-import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
+import { type CollabFrameRefusedError, generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
 import {
 	type AgentSnapshot,
@@ -131,6 +132,7 @@ const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom
 	branch_summary: true,
 	model_change: true,
 	thinking_level_change: true,
+	reset_boundary: true,
 };
 const COLLAB_BUS_CHANNELS = [
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
@@ -142,28 +144,43 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 }
 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
-	return entry.type in WIRE_SESSION_ENTRY_TYPES;
+	return entry.type === "custom"
+		? entry.customType === CONTEXT_NOTES_ENTRY_TYPE
+		: entry.type in WIRE_SESSION_ENTRY_TYPES;
 }
 
 /**
- * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
- * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
- * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
- * hold and where the host's own walks stop too.
+ * The nearest ancestor guests receive; an unknown id stays unchanged and a
+ * parent cycle ends at null. Patch records are skipped even in live links,
+ * so older guests and guests that missed an oversized patch keep their chain.
+ * `anchors` keeps each skipped id's answer, `null` included, for one snapshot.
  */
-function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+function wireAncestorId(
+	id: string | null,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+	anchors?: Map<string, string | null>,
+): string | null {
 	let current = id;
-	let seen: Set<string> | undefined;
+	let skipped: Set<string> | undefined;
 	while (current !== null) {
+		const known = anchors?.get(current);
+		if (known !== undefined) {
+			current = known;
+			break;
+		}
 		const entry = getEntry(current);
-		if (!entry || isWireSessionEntry(entry)) return current;
-		if (entry.type === "reset_boundary") return null;
-		seen ??= new Set();
-		if (seen.has(current)) return null;
-		seen.add(current);
+		if (!entry || isWireSessionEntry(entry)) break;
+		skipped ??= new Set();
+		if (skipped.has(current)) {
+			current = null;
+			break;
+		}
+		skipped.add(current);
 		current = entry.parentId;
 	}
-	return null;
+	// Every skipped id leads to the same answer: the same wire entry, unknown id, root or cycle.
+	if (anchors && skipped) for (const skippedId of skipped) anchors.set(skippedId, current);
+	return current;
 }
 
 /**
@@ -171,24 +188,26 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
  * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
  * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
  * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
- * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
- * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move.
+ * Guests receive `/clear` boundaries and apply their usual context-reset rule.
  * A compaction's `firstKeptEntryId` and `providerReplayThroughEntryId` are links too: naming an entry no guest
  * holds, they would drop the turns the compaction keeps from the context a guest builds.
- * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`. `anchors` is the
+ * {@link wireAncestorId} memo of one snapshot.
  */
 function linkToWireAncestors<E extends StoredSessionEntry>(
 	entry: E,
 	getEntry: (id: string) => StoredSessionEntry | undefined,
+	anchors?: Map<string, string | null>,
 ): E {
-	const parentId = wireAncestorId(entry.parentId, getEntry);
+	const parentId = wireAncestorId(entry.parentId, getEntry, anchors);
 	const { activeLeafId: leaf } = entry;
-	const activeLeafId = typeof leaf === "string" ? wireAncestorId(leaf, getEntry) : leaf;
+	const activeLeafId = typeof leaf === "string" ? wireAncestorId(leaf, getEntry, anchors) : leaf;
 	const linked = parentId === entry.parentId && activeLeafId === leaf ? entry : { ...entry, parentId, activeLeafId };
 	if (linked.type !== "compaction") return linked;
 	const { providerReplayThroughEntryId: through } = linked;
 	const firstKeptEntryId = firstKeptIdForGuests(linked, getEntry);
-	const providerReplayThroughEntryId = through && (wireAncestorId(through, getEntry) ?? through);
+	const providerReplayThroughEntryId = through && (wireAncestorId(through, getEntry, anchors) ?? through);
 	if (firstKeptEntryId === linked.firstKeptEntryId && providerReplayThroughEntryId === through) return linked;
 	return { ...linked, firstKeptEntryId, providerReplayThroughEntryId };
 }
@@ -616,6 +635,7 @@ export class CollabHost {
 		socket.onRoomRecreated = () => this.#handleRoomRecreated();
 		socket.onPeerOverload = peer => this.#handlePeerOverload(peer);
 		socket.onFrame = (frame, fromPeer) => this.#handleFrame(frame, fromPeer);
+		socket.onRefusedFrame = (refused, fromPeer) => this.#handleRefusedFrame(refused, fromPeer);
 		socket.onControl = msg => {
 			if (msg.t === "peer-left") this.#handlePeerLeft(msg.peer);
 		};
@@ -1033,6 +1053,19 @@ export class CollabHost {
 		}
 	}
 
+	/**
+	 * A guest's request the decoder refused (a `fetch-transcript` whose `fromByte` is not a safe integer): answered
+	 * with the fixed reason under the request's `reqId`, reading nothing, so the guest neither waits out its timeout
+	 * nor reads from an offset the session reads do not take. A request without a safe-integer `reqId` names none
+	 * a guest waits on, so it goes unanswered.
+	 */
+	#handleRefusedFrame(refused: CollabFrameRefusedError, fromPeer: number): void {
+		if (!this.#socket?.isServing(fromPeer) || !this.#guestTrafficAllowed()) return;
+		const { reqId } = refused;
+		if (reqId === undefined || !Number.isSafeInteger(reqId)) return;
+		this.#send({ t: "transcript", reqId, text: "", newSize: 0, error: refused.message }, fromPeer);
+	}
+
 	/** Timing-safe write-token check; peers without a valid token are read-only. */
 	#verifyWriteToken(token: string | undefined): boolean {
 		const expected = this.#writeToken;
@@ -1086,10 +1119,13 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+		const anchors = new Map<string, string | null>();
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
 				.filter(isWireSessionEntry)
-				.map(entry => withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)))),
+				.map(entry =>
+					withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id), anchors)),
+				),
 		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
@@ -1552,10 +1588,14 @@ export class CollabHost {
 	 * Stricter than the Agent Hub's `inSession`: the hub shows its own user what nothing places, a guest must not see it.
 	 */
 	#belongsToSession(ref: AgentRef): boolean {
+		const { sessionManager } = this.#ctx;
+		const sessionFile = sessionManager.getSessionFile();
+		// Another store can hold the same path, or a copy of this session under its id.
+		const storage = sessionTreeStorage({ getSessionFile: () => sessionFile ?? null, sessionManager });
+		if (ref.sessionFile && agentTranscriptStorage(ref) !== customSessionStorage(storage)) return false;
 		const rootSessionId =
 			ref.history?.rootSessionId ?? (ref.kind === "main" ? ref.session?.sessionManager.getSessionId() : undefined);
 		if (rootSessionId !== undefined) return rootSessionId === this.#sessionId;
-		const sessionFile = this.#ctx.sessionManager.getSessionFile();
 		return !!ref.sessionFile && !!sessionFile?.endsWith(".jsonl") && isSessionTreeRef(ref, sessionFile);
 	}
 
