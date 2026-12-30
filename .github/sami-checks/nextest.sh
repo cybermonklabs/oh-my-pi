@@ -105,11 +105,12 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
 	unit "$rj" "$SC/res/logs/$safe.retry$try.log"
+	rrc=$?
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
-			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who")
-		echo "RETRY $row $unit $who $t: try $try of 2 (the whole unit): $got"
+			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who" "$rrc" nextest)
+		echo "RETRY $row $unit $who $t: try $try of 2 (the whole unit), exit $rrc: $got"
 		[ "$got" = pass ] || left+=("$t")
 	done
 	flaky=(${left[@]+"${left[@]}"})

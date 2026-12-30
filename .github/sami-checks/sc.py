@@ -28,8 +28,9 @@
   sc.py skip-lines-list NOT_MARKERS        reads NOT_MARKERS alone, the gate input every run needs, and says how many
                                            entries it holds; a list it cannot read stops it by name, as skip-lines does
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
-  sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
-                                           SCOPE whole-unit (the default) or own-process (nextest)
+  sc.py retried RESULT TEST REPORT SHAPE EXIT KIND [BUN_LOG]   adds one retry (pass, partial, skip, fail or
+                                           unread) to RESULT; EXIT is the retry command's exit, KIND libtest,
+                                           nextest or bun (BUN_LOG: bun's own log, for bun only)
   sc.py junit-merge OUT JUNIT...           one JUnit report of several (nextest.sh's two passes)
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p pi-shell`: each broken intra-doc link (docs.sh)
@@ -800,6 +801,39 @@ def not_run_names(text):
     return [(m.group(1), m.group(0).strip()) for m in NOT_RUN.finditer(text)]
 
 
+# The ok and fail exits of each runner whose record a reader reads: libtest (101: a test failed),
+# nextest (100) and bun (1). The scripts pass the kind of each retry by these names.
+LIBTEST_EXITS = ((0,), (101,))
+RETRY_EXITS = {"libtest": LIBTEST_EXITS, "nextest": ((0,), (100,)), "bun": ((0,), (1,))}
+
+
+def exit_unfinished(exit_code, ok_exits, fail_exits, what, bound=None):
+    """Why a run whose command exited EXIT_CODE did not finish, or None: an exit outside the runner's
+    ok and fail exits (a signal, the time bound, a crash after the run's last line). Every reader of a
+    run, a first attempt or a retry, reads the exit by this one rule; BOUND names exit 124."""
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = None
+    if code in ok_exits + fail_exits:
+        return None
+    if code == 124 and bound:
+        return f"exit 124: {bound}"
+    return f"exit {exit_code}: the {what} did not finish"
+
+
+def exit_disagrees(exit_code, ok_exits, failed):
+    """`exit N with M failed` when the exit and the failures read disagree (an ok exit with a failure,
+    a fail exit with none), else None: the record then does not hold what ended the run."""
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = None
+    if (code in ok_exits) != (failed == 0):
+        return f"exit {exit_code} with {failed} failed"
+    return None
+
+
 def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
@@ -842,10 +876,6 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
                     failures.append(name)
                 if "exec_time" in ev:
                     times[name] = float(ev["exec_time"])
-    try:
-        code = int(exit_code)
-    except ValueError:
-        code = None
     tests = sorted(times.items())
     unfinished = sorted(started - ended)
     # A test that writes "NOT-RUN <its name>: <why>" straight to the binary's stderr, past libtest's
@@ -868,10 +898,8 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
         return result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
                       partial, skip_lines)
 
-    if code not in (0, 101):
-        note = f"exit {exit_code}: the binary did not finish"
-        if code == 124:
-            note = "exit 124: the hang bound ended it"
+    note = exit_unfinished(exit_code, LIBTEST_EXITS[0], LIBTEST_EXITS[1], "binary", "the hang bound ended it")
+    if note:
         if unfinished:
             note += "; started and never ended: " + ", ".join(unfinished[:10])
         return r("UNKNOWN", note)
@@ -890,8 +918,9 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
     if (suite_end.get("passed"), suite_end.get("failed")) != (passed, failed):
         return r("UNKNOWN", f"the suite says passed={suite_end.get('passed')} failed={suite_end.get('failed')}, "
                             f"the events {passed} and {failed}")
-    if (code == 0) != (failed == 0):
-        return r("UNKNOWN", f"exit {exit_code} with {failed} failed")
+    disagree = exit_disagrees(exit_code, LIBTEST_EXITS[0], failed)
+    if disagree:
+        return r("UNKNOWN", disagree)
     if unmatched and not failed:
         return r("UNKNOWN", "NOT-RUN line(s) that name no one passing test: " + ", ".join(unmatched[:10]))
     res = r("FAIL" if failed else "PASS")
@@ -985,10 +1014,6 @@ def junit_merge(out, paths):
 
 
 def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=None):
-    try:
-        code = int(exit_code)
-    except ValueError:
-        code = None
     if not os.path.exists(junit):
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"exit {exit_code}, and no JUnit report")
     try:
@@ -1024,8 +1049,9 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
         return result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
                       partial, skip_lines, retries)
 
-    if code not in ok_exits + fail_exits:
-        return r("UNKNOWN", f"exit {exit_code}: the run did not finish")
+    unfinished = exit_unfinished(exit_code, ok_exits, fail_exits, "run")
+    if unfinished:
+        return r("UNKNOWN", unfinished)
     if not cases:
         return r("UNKNOWN", "the JUnit report names no test")
     # Each of nextest's retry elements of a case has its retry record: else the reading of them is
@@ -1033,8 +1059,9 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     unrecorded = [c[0] for c in cases if len(retries.get(c[0], [])) != c[4][2]]
     if unrecorded:
         return r("UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(unrecorded[:12]))
-    if (code in ok_exits) != (not hard):
-        return r("UNKNOWN", f"exit {exit_code} with {len(hard)} failed")
+    disagree = exit_disagrees(exit_code, ok_exits, len(hard))
+    if disagree:
+        return r("UNKNOWN", disagree)
     return skip_verdict(r("FAIL" if failures else "PASS"))
 
 
@@ -1043,19 +1070,26 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         text = open(log, encoding="utf-8", errors="replace").read()
     except OSError:
         text = ""
-    res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,))
-    m = re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
-    if res["status"] != "UNKNOWN" and not m:
-        res["status"] = "UNKNOWN"
-        res["note"] = "bun ended without its summary line (`Ran N tests across M files.`), so the files after its last output never ran"
-        return res
-    # bun's own counts must agree with what the JUnit reader counted.
-    own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
-    if res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != (res["passed"] + len(res["self_skipped"]), res["failed"]):
-        res["status"] = "UNKNOWN"
-        res["note"] = (f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report "
-                       f"{res['passed'] + len(res['self_skipped'])} and {res['failed']}")
+    res = parse_junit(junit, exit_code, secs, row, unit, "runner", RETRY_EXITS["bun"][0], RETRY_EXITS["bun"][1])
+    if res["status"] != "UNKNOWN":
+        why = bun_unfinished(text, res["passed"] + len(res["self_skipped"]), res["failed"])
+        if why:
+            res["status"] = "UNKNOWN"
+            res["note"] = why
     return res
+
+
+def bun_unfinished(text, passed, failed):
+    """Why bun's own log says its run did not finish, or does not agree with its JUnit report, or
+    None: no summary line (`Ran N tests across M files.`: the files after its last output never ran),
+    or its pass and fail counts against the report's (PASSED counts each case that passed, a skip
+    print's too, as bun does). parse_bun reads a first attempt by it, record_retry a retry."""
+    if not re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M):
+        return "bun ended without its summary line (`Ran N tests across M files.`), so the files after its last output never ran"
+    own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
+    if (own.get("pass"), own.get("fail", 0)) != (passed, failed):
+        return f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report {passed} and {failed}"
+    return None
 
 
 def parse_plain(exit_code, secs, row, unit, log):
@@ -1974,12 +2008,14 @@ def flaky_failed(result_path, known_path):
             if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
 
 
-def record_retry(result_path, test, report, shape, scope="whole-unit"):
+def record_retry(result_path, test, report, shape, exit_code, kind, scope="whole-unit", log=None):
     """Reads one retry and adds to the result's `retries` for `test`: the outcome, how many of the
-    unit's tests the retry ran, `shape` (the script's words for how it ran) and `scope`. REPORT is a
-    libtest log or a JUnit report (nextest, bun). The outcome is `pass`, `partial`, `skip` (it passed
-    after a skip marker, or was skipped), `fail` (it failed, is not in the report, or is in it more
-    than once with results that agree) or `unread` (the retry cannot be read whole, below).
+    unit's tests the retry ran, `shape` (the script's words for how it ran) and `scope`. KIND names the
+    runner (RETRY_EXITS: libtest, nextest or bun), REPORT is its record (a libtest log, or a JUnit
+    report), EXIT_CODE is the retry command's own exit, and LOG is bun's own log (its summary line).
+    The outcome is `pass`, `partial`, `skip` (it passed after a skip marker, or was skipped), `fail`
+    (it failed, is not in the report, or is in it more than once with results that agree) or `unread`
+    (the retry cannot be read whole, below).
     With scope `whole-unit`, the retry is the unit's command again (the same binary or filter,
     threads and user), and a pass in it that did not run every test the unit ran is `partial`: a
     test alone or at another size is not the same race. With scope `own-process`, the runner gives
@@ -1989,23 +2025,56 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     disagree with its events, a `not_run` that is not the integer 0, an event after the end, or a
     NOT-RUN line of the test itself, and in either kind of report two results for the test that
     disagree, make the retry `unread` and the unit UNKNOWN by name; the entry's `unread` says why.
+    Every retry is read by its exit as that runner's first attempt is (exit_unfinished,
+    exit_disagrees), whatever its record says: a retry that wrote a whole passing record and then
+    crashed is no pass. A report that cannot be read (not there, not XML, a case time that is no
+    number) or names no test, and a bun log with no summary line or other counts, are `unread` too.
     Returns the outcome."""
     if scope not in ("whole-unit", "own-process"):
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
+    if kind not in RETRY_EXITS:
+        sys.exit(f"retried: kind {kind!r} is none of {', '.join(RETRY_EXITS)}")
+    if (kind == "libtest") == report.endswith(".xml"):
+        sys.exit(f"retried: a {kind} retry's record is " + ("its log, not a JUnit report" if kind == "libtest" else
+                                                           "a JUnit report (.xml)") + f": {report}")
+    if (kind == "bun") != (log is not None):
+        sys.exit("retried: a bun retry, and only a bun retry, names bun's own log")
+    ok_exits, fail_exits = RETRY_EXITS[kind]
     outcome, ran = "fail", set()
     after_end, not_run, recovered, incomplete, self_skip, counts = [], None, False, None, [], None
     # Each result the retry holds for TEST, in order: two that disagree make the test UNKNOWN, and a
     # later `ok` never erases a failure of the same attempt.
     results = []
-    if report.endswith(".xml"):
+    # The failures the retry's record holds, of any test: the exit must agree with them.
+    failed = 0
+    if kind != "libtest":
+        cases = []
         try:
-            for name, kind, _, out, _ in junit_cases(report):
-                if kind != "skipped":
-                    ran.add(name)
-                if name == test:
-                    results.append("fail" if kind == "failed" else "skip" if kind == "skipped" else passed_attempt(out))
-        except (OSError, ET.ParseError, ValueError):
-            results = ["fail"]
+            cases = list(junit_cases(report))
+        except OSError as e:
+            incomplete = f"its report {os.path.basename(report)} could not be read ({e.strerror or e})"
+        except ET.ParseError as e:
+            incomplete = f"its report {os.path.basename(report)} does not parse ({e})"
+        except ValueError as e:
+            incomplete = f"its report {os.path.basename(report)} could not be read ({e})"
+        else:
+            if not cases:
+                incomplete = f"its report {os.path.basename(report)} names no test"
+        for name, case_kind, _, out, _ in cases:
+            if case_kind != "skipped":
+                ran.add(name)
+            if case_kind == "failed":
+                failed += 1
+            if name == test:
+                results.append("fail" if case_kind == "failed" else "skip" if case_kind == "skipped" else passed_attempt(out))
+        if kind == "bun" and incomplete is None:
+            try:
+                text = open(log, encoding="utf-8", errors="replace").read()
+            except OSError as e:
+                incomplete = f"bun's log {os.path.basename(log)} could not be read ({e.strerror})"
+            else:
+                incomplete = bun_unfinished(text, sum(1 for c in cases if c[1] == "ok"),
+                                            sum(1 for c in cases if c[1] in ("failed", "flaky")))
     else:
         try:
             lines = open(report, encoding="utf-8", errors="replace").read().splitlines()
@@ -2016,6 +2085,7 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
         # a test.
         record, end, after = libtest_record(lines)
         after_end = [what for _, what in after]
+        failed = sum(ev.get("event") == "failed" for ev in record)
         if end is None and incomplete is None:
             incomplete = "its record has no suite end, so the binary did not finish the run"
         elif end is not None:
@@ -2052,6 +2122,12 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
         # event twice) cannot say which of them is the test that failed: no pass is read from them.
         outcome = "fail"
     disagree = len(set(results)) > 1
+    # The retry command's own exit, as the first attempt's reader reads it: an exit outside the
+    # runner's ok and fail exits did not finish, and one that disagrees with the failures read ended
+    # on something the record does not hold. A whole passing record does not stand for either.
+    exited = (exit_unfinished(exit_code, ok_exits, fail_exits, *(("binary", "the hang bound ended it") if kind == "libtest"
+                                                                 else ("run",)))
+              or exit_disagrees(exit_code, ok_exits, failed))
     r = json.load(open(result_path, encoding="utf-8"))
     unit = {n for n, _ in r["tests"]} | set(r["failures"])
     of = len(unit)
@@ -2059,6 +2135,8 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     if outcome == "pass" and n < of and scope == "whole-unit":
         outcome = "partial"
     why = []
+    if exited:
+        why.append(exited)
     if incomplete:
         why.append(incomplete)
     if counts:
@@ -2075,14 +2153,15 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     if len(results) > 1:
         why.append(f"the report holds {len(results)} results named {test} ({', '.join(results)}), so none "
                    "of them is read as its retry")
-    unknown = incomplete or counts or not_run or after_end or self_skip or disagree
+    unknown = exited or incomplete or counts or not_run or after_end or self_skip or disagree
     if unknown:
-        # A retry that did not finish its run, whose counts disagree with its events, that reported
-        # tests it never ran, holds events it did not write, whose test skipped itself, or that
-        # holds two results for the test that disagree, tested this unit no better than the
-        # attempt before it. It reports `unread`, never a pass, a failure or a skip: the unit is
-        # UNKNOWN by that reason, as a first attempt with the same record is, and no retry of it
-        # makes a failure known.
+        # A retry whose exit says it did not finish or disagrees with its failures, whose report or
+        # log could not be read, that did not finish its record, whose counts disagree with its
+        # events, that reported tests it never ran, holds events it did not write, whose test
+        # skipped itself, or that holds two results for the test that disagree, tested this unit no
+        # better than the attempt before it. It reports `unread`, never a pass, a failure or a skip:
+        # the unit is UNKNOWN by that reason, as a first attempt with the same record is, and no
+        # retry of it makes a failure known.
         outcome = "unread"
     entry = {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
     if why:
@@ -2698,9 +2777,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
 
     def failure_reason(r, row, f):
         """(the reason, how the summary shows it) for failure f of result r; no reason when the
-        failure is NEW. A flaky entry gives its reason only when the test passed in a retry of the
-        shape it failed in, in the same job: the whole unit again (set.sh, nextest.sh, ts.sh), or,
-        where each test has a process of its own (nextest), that process again (record_retry's
+        failure is NEW, or when a retry of a `flaky: ` failure could not be read (the line then says
+        UNKNOWN, as the unit does). A flaky entry gives its reason only when the test passed in a retry
+        of the shape it failed in, in the same job: the whole unit again (set.sh, nextest.sh, ts.sh),
+        or, where each test has a process of its own (nextest), that process again (record_retry's
         scope): a retry of a test alone from a shared process does not show the race of the full run."""
         why = known_reason(known, row, r["who"], r["unit"], f)
         if why is None and row in BASE_COMPARED and base_index is not None and (row, r["unit"], f) in base_index:
@@ -2708,10 +2788,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             why = f"it fails at the merge base with E9 as well ({base_from})"
             return why, f"KNOWN ({why})"
         tries = r.get("retries", {}).get(f, [])
-        # A retry record_retry could not read whole (its `unread`: no suite end, tests never run,
-        # events after the end, a NOT-RUN line of the test, a result from --logfile, the name twice)
-        # is no evidence at all, whatever its outcome says: every reader here (the unit's KNOWN, the
-        # first-seen comparison, the failure's line) reads it as no pass.
+        # A retry record_retry could not read whole (its `unread`: an exit outside the runner's, a
+        # report that does not parse, no suite end, tests never run, events after the end, a NOT-RUN
+        # line of the test, a result from --logfile, the name twice) is no evidence at all, whatever
+        # its outcome says: every reader here (the unit's KNOWN, the first-seen comparison, the
+        # failure's line) reads it as no pass.
         outcomes = ["unread" if t.get("unread") else t["outcome"] for t in tries]
 
         def told(t):
@@ -2729,6 +2810,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             return None, "**NEW**"
         if not why.startswith("flaky: "):
             return why, f"KNOWN ({why})"
+        # A retry that could not be read (its outcome `unread`: it did not finish, crashed, or its
+        # report could not be read) leaves the failure UNKNOWN: a pass of another retry does not
+        # stand for the one that was not read, so the failure is neither KNOWN nor NEW.
+        lost = [i for i, t in enumerate(tries) if t["outcome"] == "unread"]
+        if lost:
+            t = tries[lost[0]]
+            passed = f"; retry {outcomes.index('pass') + 1} passed, which does not stand for it" if "pass" in outcomes else ""
+            return None, (f"UNKNOWN (listed as `{why}`, but retry {lost[0] + 1} of {len(tries)} could not be read: "
+                          f"{t['unread']}{passed})")
         if "pass" in outcomes:
             t = tries[outcomes.index("pass")]
             return why, f"KNOWN ({why}; it passed on retry {outcomes.index('pass') + 1} of {len(tries)}, {told(t)}{first(t)})"
@@ -3272,30 +3362,53 @@ def cmd_unreadable_pass(summary_md, verdict_path, why):
 def selftest_in_temp(body):
     """Runs BODY in a temporary directory of its own and removes that directory however BODY ends:
     a pass, a failure (`sys.exit`), an error, or SIGTERM or SIGHUP (a cancelled CI job, `timeout`, a
-    closed terminal), which for the run raise SystemExit(128 + the signal) so the removal runs; the
-    old handlers come back after it. Every file the selftest writes goes under that one directory
-    (each of its own `mkdtemp` calls passes `dir=`), so the one removal takes them all. A run that
-    kept its directory left about 31 MB of fixtures in $TMPDIR each time. SIGKILL cannot be caught."""
+    closed terminal), which during BODY raise SystemExit(128 + the signal) so the removal runs; one
+    that lands while the directory is made or removed is noted, that work finishes, and the run then
+    exits 128 + the signal. The old handlers come back after it (a SIGHUP that `nohup` ignored too:
+    for the run the selftest ends on it, with its exit). Every file the selftest writes goes under
+    that one directory (each of its own `mkdtemp` calls passes `dir=`), so the one removal takes them
+    all. A run that kept its directory left about 31 MB of fixtures in $TMPDIR each time. SIGKILL
+    cannot be caught."""
     import shutil
     import signal
     import tempfile
 
+    sigs = (signal.SIGTERM, signal.SIGHUP)
+    caught = []
+
+    def note(signum, frame):
+        # While the directory is made or removed, a signal is only noted, so that work finishes.
+        caught.append(signum)
+
     def stop(signum, frame):
-        # A second signal while the directory is removed is ignored, so the removal finishes.
-        for s in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(s, signal.SIG_IGN)
+        caught.append(signum)
         raise SystemExit(128 + signum)
 
-    kept = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP)}
+    kept = {s: signal.signal(s, note) for s in sigs}
     d = None
     try:
         d = tempfile.mkdtemp(prefix="sc-selftest-")
+        for s in sigs:
+            signal.signal(s, stop)
+        if caught:
+            raise SystemExit(128 + caught[0])
         return body(d)
     finally:
+        while True:
+            # A signal that lands before both handlers only note again raises here (`stop`): switch
+            # again, so it cannot end the removal before it starts.
+            try:
+                for s in sigs:
+                    signal.signal(s, note)
+                break
+            except SystemExit:
+                pass
         if d is not None:
             shutil.rmtree(d, ignore_errors=True)
         for s, h in kept.items():
             signal.signal(s, h)
+        if caught:
+            raise SystemExit(128 + caught[0])
 
 
 def selftest():
@@ -5652,6 +5765,59 @@ def selftest_body(d):
                "no list in the tested commit": {k: "stopped 1" for k in call_names},
                "the tree's list through a link": {k: "stopped 1" for k in call_names}})
 
+        # Each row script's retry passes the retry command's own exit, and the reader's kind, to
+        # `sc.py retried`: each `for try in 1 2` loop (set.sh, nextest.sh, ts.sh, and gvisor-run.sh's
+        # two), run with its retry command stubbed to write a whole passing record of the failed test
+        # and then exit 139, records each retry `unread` and the unit UNKNOWN; the control, the same
+        # stub exiting 0, records one pass and leaves the unit FAIL (the summary then reads it KNOWN).
+        loop_sites = (("set.sh", "\tfor try in 1 2; do", "\tdone", "res/fixture.json"),
+                      ("gvisor-run.sh", "\t\tfor try in 1 2; do", "\t\tdone", "guest/fixture.json"),
+                      ("gvisor-run.sh", "for try in 1 2; do", "done", "guest/gv-builtins.json"),
+                      ("nextest.sh", "for try in 1 2; do", "done", "res/fixture.json"),
+                      ("ts.sh", "\tfor try in 1 2; do", "\tdone", "res/fixture.json"))
+        loops = []
+        for name, start, end, rel in loop_sites:
+            src = open(os.path.join(scripts_dir, name), encoding="utf-8").read().splitlines()
+            for i, ln in enumerate(src):
+                j = next((k for k in range(i + 1, len(src)) if src[k] == end), None) if ln == start else None
+                if j is not None:
+                    loops.append((f"{name}:{rel}", rel, "\n".join(src[i:j + 1])))
+        check("row retries: one retry loop in set.sh, nextest.sh and ts.sh, and two in gvisor-run.sh",
+              [n for n, _, _ in loops], ["set.sh:res/fixture.json", "gvisor-run.sh:guest/fixture.json",
+                                         "gvisor-run.sh:guest/gv-builtins.json", "nextest.sh:res/fixture.json", "ts.sh:res/fixture.json"])
+        loop_stubs = "\n".join([
+            'run() { cp "$OK_LOG" "$1"; return "$RETRY_EXIT"; }',
+            'run_bin() { cp "$OK_LOG" "$1"; return "$RETRY_EXIT"; }',
+            'unit() { cp "$OK_XML" "$1"; return "$RETRY_EXIT"; }',
+            'bunrun() { cp "$OK_XML" "$3"; cp "$OK_BUN" "$4"; return "$RETRY_EXIT"; }',
+            "threads=(--test-threads=4)", "flaky=(selftest::flaky)", "set -- fixture.test.ts", ""])
+
+        def run_loop(block, rel, code):
+            """(each retry's outcome, the unit's status) after one retry loop whose retries exit CODE."""
+            w = tempfile.mkdtemp(prefix="row-retry-loop-", dir=d)
+            for sub in ("res/logs", "guest/logs"):
+                os.makedirs(os.path.join(w, sub))
+            put(w, rel, json.dumps(result("checkts", "check:ts", "runner", "FAIL", 1, 1, failed=1, failures=["selftest::flaky"])))
+            put(w, "ok.log", json.dumps({"type": "test", "event": "ok", "name": "selftest::flaky", "stdout": ""}) + "\n"
+                + json.dumps({"type": "suite", "event": "ok", "passed": 1, "failed": 0}) + "\n")
+            put(w, "ok.xml", '<testsuites><testsuite name="selftest"><testcase classname="selftest" name="flaky" time="1"/>'
+                             "</testsuite></testsuites>")
+            put(w, "ok-bun.log", "(pass) selftest > flaky\n\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00s]\n")
+            env = dict(os.environ, tool=scripts_dir, SC=w, res=os.path.join(w, "guest"), safe="fixture", who="runner",
+                       ident="fixture", SC_BIN_BOUND="60", row="checkts", unit="check:ts", part="", dir=".", bound="60",
+                       RETRY_EXIT=str(code), OK_LOG=os.path.join(w, "ok.log"), OK_XML=os.path.join(w, "ok.xml"),
+                       OK_BUN=os.path.join(w, "ok-bun.log"))
+            subprocess.run(["bash", "--noprofile", "--norc", "-u", "-o", "pipefail", "-c", loop_stubs + block], cwd=w, env=env,
+                           capture_output=True, text=True)
+            r = json.load(open(os.path.join(w, rel)))
+            return [e["outcome"] for e in r.get("retries", {}).get("selftest::flaky", [])], r["status"]
+
+        check("row retries: each retry loop passes the retry's exit, so a retry that crashed after a whole passing "
+              "record is unread and its unit UNKNOWN",
+              {f"{n}, exit {code}": run_loop(block, rel, code) for n, rel, block in loops for code in (139, 0)},
+              dict({f"{n}, exit 139": (["unread", "unread"], "UNKNOWN") for n, _, _ in loops},
+                   **{f"{n}, exit 0": (["pass"], "FAIL") for n, _, _ in loops}))
+
         # The clippy row's step (clippy.sh) judges each crate against the tested commit's
         # clippy-baseline.txt. A baseline that is not there, or one reached through a link, leaves the
         # crate with no result: the step stops there by name, rather than ending 0 with an empty file
@@ -5882,22 +6048,23 @@ def selftest_body(d):
             ("not_run null", zle_whole + zle_end.replace('"failed": 0', '"failed": 0, "not_run": null'))):
         json.dump(zle_runner, open(os.path.join(res, "zle-runner.json"), "w"))
         open(zle_log, "w").write(text)
-        record_retry(os.path.join(res, "zle-runner.json"), "k", zle_log, "the binary again, --test-threads=4")
+        record_retry(os.path.join(res, "zle-runner.json"), "k", zle_log, "the binary again, --test-threads=4",
+                     101 if zev("k", "failed") in text else 0, "libtest")
         rc, out = summary()
         row = next((s for s in ("KNOWN", "UNKNOWN", "FAIL", "PASS") if f"| pi-shell set (runner) | **{s}** |" in out), None)
-        no_evidence[case] = ("FAILED `k`: KNOWN" in out, "FAILED `k`: **NEW**" in out, row, rc)
+        no_evidence[case] = (next((s for s in ("KNOWN", "**NEW**", "UNKNOWN") if f"FAILED `k`: {s}" in out), None), row, rc)
     check("a retry that gives no evidence never makes a flaky failure KNOWN or PASS, by any reader", no_evidence,
-          {"a finished, whole retry (the control)": (True, False, "KNOWN", 0),
-           "the test's own NOT-RUN line": (False, True, "UNKNOWN", 2),
-           "an inline skip marker": (False, True, "FAIL", 1),
-           "no suite end": (False, True, "UNKNOWN", 2),
-           "not_run=7": (False, True, "UNKNOWN", 2),
-           "an ok after the end": (False, True, "UNKNOWN", 2),
-           "a result from --logfile": (False, True, "FAIL", 1),
-           "the test twice": (False, True, "UNKNOWN", 2),
-           "an ok after the failure, before the end": (False, True, "UNKNOWN", 2),
-           "suite counts that disagree": (False, True, "UNKNOWN", 2),
-           "not_run null": (False, True, "UNKNOWN", 2)})
+          {"a finished, whole retry (the control)": ("KNOWN", "KNOWN", 0),
+           "the test's own NOT-RUN line": ("UNKNOWN", "UNKNOWN", 2),
+           "an inline skip marker": ("**NEW**", "FAIL", 1),
+           "no suite end": ("UNKNOWN", "UNKNOWN", 2),
+           "not_run=7": ("UNKNOWN", "UNKNOWN", 2),
+           "an ok after the end": ("UNKNOWN", "UNKNOWN", 2),
+           "a result from --logfile": ("**NEW**", "FAIL", 1),
+           "the test twice": ("UNKNOWN", "UNKNOWN", 2),
+           "an ok after the failure, before the end": ("UNKNOWN", "UNKNOWN", 2),
+           "suite counts that disagree": ("UNKNOWN", "UNKNOWN", 2),
+           "not_run null": ("UNKNOWN", "UNKNOWN", 2)})
     # The summary reads a retry entry by its `unread` reason before its outcome: an entry that says
     # `pass` and carries a reason (a writer that kept the event's outcome) is no pass. The control is
     # the same entry without the reason, which reads KNOWN.
@@ -5911,6 +6078,45 @@ def selftest_body(d):
     check("a retry entry that says pass and carries an unread reason is no pass in the summary", pass_unread,
           {"the entry without a reason (the control)": (True, False, "KNOWN", 0),
            "the same entry with an unread reason": (False, True, "FAIL", 1)})
+    # A retry that could not be read leaves the failure UNKNOWN in every reader, whatever another
+    # retry of the same test did: a pass of retry 2 does not stand for a retry 1 that crashed after a
+    # whole record (exit 139), whose JUnit report does not parse, or whose record has no suite end,
+    # nor a pass of retry 1 for a retry 2 that could not be read. The failure's line says UNKNOWN and
+    # names the retry and its reason. The controls are a failed retry then a pass, and one retry that
+    # exited 0, which read KNOWN.
+    zle_xml = os.path.join(d, "zle-retry.xml")
+    zle_pass = zle_whole + zle_end
+    zle_fail = zev("p") + zev("k", "failed") + zle_end.replace('"ok", "passed": 2, "failed": 0', '"failed", "passed": 1, "failed": 1')
+    lost_then = {}
+    for case, tries, named in (
+            ("a failed retry, then a passing one (the control)", [(zle_fail, 101, "libtest"), (zle_pass, 0, "libtest")],
+             "it passed on retry 2 of 2"),
+            ("one retry that exited 0 (the control)", [(zle_pass, 0, "libtest")], "it passed on retry 1 of 1"),
+            ("a retry that exited 139 after a whole record, then a passing one",
+             [(zle_pass, 139, "libtest"), (zle_pass, 0, "libtest")],
+             "retry 1 of 2 could not be read: exit 139: the binary did not finish; retry 2 passed, which does not stand for it"),
+            ("a retry whose JUnit report does not parse, then a passing one", [("<testsuites", 0, "nextest"), (zle_pass, 0, "libtest")],
+             "retry 1 of 2 could not be read: its report zle-retry.xml does not parse ("),
+            ("a retry with no suite end, then a passing one", [(zle_whole, 0, "libtest"), (zle_pass, 0, "libtest")],
+             "retry 1 of 2 could not be read: its record has no suite end"),
+            ("a passing retry, then one with no suite end", [(zle_pass, 0, "libtest"), (zle_whole, 0, "libtest")],
+             "retry 2 of 2 could not be read: its record has no suite end")):
+        json.dump(zle_runner, open(os.path.join(res, "zle-runner.json"), "w"))
+        for text, code, kind in tries:
+            path = zle_xml if kind == "nextest" else zle_log
+            open(path, "w").write(text)
+            record_retry(os.path.join(res, "zle-runner.json"), "k", path, "the binary again, --test-threads=4", code, kind)
+        rc, out = summary()
+        row = next((s for s in ("KNOWN", "UNKNOWN", "FAIL", "PASS") if f"| pi-shell set (runner) | **{s}** |" in out), None)
+        lost_then[case] = (next((s for s in ("KNOWN", "**NEW**", "UNKNOWN") if f"FAILED `k`: {s}" in out), None),
+                           named in out, row, rc)
+    check("a retry that could not be read is not cleared by a pass of another retry, in either order", lost_then,
+          {"a failed retry, then a passing one (the control)": ("KNOWN", True, "KNOWN", 0),
+           "one retry that exited 0 (the control)": ("KNOWN", True, "KNOWN", 0),
+           "a retry that exited 139 after a whole record, then a passing one": ("UNKNOWN", True, "UNKNOWN", 2),
+           "a retry whose JUnit report does not parse, then a passing one": ("UNKNOWN", True, "UNKNOWN", 2),
+           "a retry with no suite end, then a passing one": ("UNKNOWN", True, "UNKNOWN", 2),
+           "a passing retry, then one with no suite end": ("UNKNOWN", True, "UNKNOWN", 2)})
     json.dump(zle_runner, open(os.path.join(res, "zle-runner.json"), "w"))
     json.dump(dict(zle_runner, retries={"k": [rt("pass")]}), open(os.path.join(res, "zle-runner.json"), "w"))
     open(known_file, "a").write("set-runner\trunner\tpi-shell::zle_pty\tgone\tflaky: a race\n")
@@ -5937,13 +6143,13 @@ def selftest_body(d):
                            "failed": failed}) + "\n"
 
     open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + ev("q", "failed") + end_ev(1, 2))
-    o1 = record_retry(rj, "k", rl, "4 threads")
+    o1 = record_retry(rj, "k", rl, "4 threads", 101, "libtest")
     open(rl, "w").write(ev("k", "ok") + end_ev(1, 0))
-    o2 = record_retry(rj, "k", rl, "alone")
+    o2 = record_retry(rj, "k", rl, "alone", 0, "libtest")
     # An event glued behind a child's unfinished line is read by nobody, so the retry that holds
     # one did not report that test: `fail`, never a pass on a line of another shape.
     open(rl, "w").write(ev("a", "ok") + "test k ... " + ev("k", "ok") + ev("q", "failed") + end_ev(1, 1))
-    o3 = record_retry(rj, "k", rl, "4 threads")
+    o3 = record_retry(rj, "k", rl, "4 threads", 101, "libtest")
     check("record_retry of the whole unit and of the test alone", (o1, o2, o3, json.load(open(rj))["retries"]["k"]),
           ("fail", "partial", "fail", [{"outcome": "fail", "ran": 3, "of": 3, "shape": "4 threads", "scope": "whole-unit"},
                                        {"outcome": "partial", "ran": 1, "of": 3, "shape": "alone", "scope": "whole-unit"},
@@ -5952,7 +6158,8 @@ def selftest_body(d):
     # result either: the retry failed, and reading JSON nested in output would have passed it.
     nested = json.dumps({"type": "log", "replayed_result": json.loads(ev("k", "ok"))})
     open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + nested + "\n" + ev("q", "failed") + end_ev(1, 2))
-    check("record_retry with an ok event nested in a child's record", record_retry(rj, "k", rl, "4 threads"), "fail")
+    check("record_retry with an ok event nested in a child's record", record_retry(rj, "k", rl, "4 threads", 101, "libtest"),
+          "fail")
 
     def fresh_retry(name):
         """A result of the same failed unit, for a row that reads what the retry wrote into it."""
@@ -5972,11 +6179,11 @@ def selftest_body(d):
     recovery = ("This result comes from libtest's --logfile (libtest-bound.py): its event on stdout "
                 "was cut.\n")
     open(rl, "w").write(ev("a", "ok") + ev("k", "ok", recovery) + ev("q", "ok") + suite_ev(passed=3, failed=0))
-    o_rec = record_retry(rjr, "k", rl, "4 threads")
+    o_rec = record_retry(rjr, "k", rl, "4 threads", 0, "libtest")
     got_rec = json.load(open(rjr))
     rjc = fresh_retry("retry-recovered-control.json")
     open(rl, "w").write(ev("a", "ok") + ev("k", "ok", "ordinary output\n") + ev("q", "ok") + suite_ev(passed=3, failed=0))
-    o_ctl = record_retry(rjc, "k", rl, "4 threads")
+    o_ctl = record_retry(rjc, "k", rl, "4 threads", 0, "libtest")
     check("record_retry of a result the runner took from --logfile, and of the same event with the test's own output",
           (o_rec, "--logfile" in got_rec["retries"]["k"][0].get("unread", ""), got_rec.get("status"), o_ctl,
            json.load(open(rjc))["status"]),
@@ -5986,11 +6193,11 @@ def selftest_body(d):
     # attempt with the same record is. The control is the same retry with none left to run.
     rjn = fresh_retry("retry-not-run.json")
     open(rl, "w").write(ev("a", "ok") + ev("k", "ok") + ev("q", "ok") + suite_ev("failed", passed=3, failed=0, not_run=7))
-    o_nr = record_retry(rjn, "k", rl, "4 threads")
+    o_nr = record_retry(rjn, "k", rl, "4 threads", 0, "libtest")
     got_nr = json.load(open(rjn))
     rjn0 = fresh_retry("retry-not-run-none.json")
     open(rl, "w").write(ev("a", "ok") + ev("k", "ok") + ev("q", "ok") + suite_ev(passed=3, failed=0, not_run=0))
-    o_nr0 = record_retry(rjn0, "k", rl, "4 threads")
+    o_nr0 = record_retry(rjn0, "k", rl, "4 threads", 0, "libtest")
     check("record_retry of a retry whose runner reported 7 tests it never ran, and of the same retry with none left to run",
           (o_nr, got_nr["status"], "not_run=7" in got_nr.get("note", ""),
            "not_run=7" in got_nr["retries"]["k"][0].get("unread", ""), o_nr0, json.load(open(rjn0))["status"]),
@@ -6001,11 +6208,11 @@ def selftest_body(d):
     rja = fresh_retry("retry-after-end.json")
     open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + ev("q", "failed")
                         + suite_ev("failed", passed=1, failed=2) + ev("k", "ok"))
-    o_af = record_retry(rja, "k", rl, "4 threads")
+    o_af = record_retry(rja, "k", rl, "4 threads", 101, "libtest")
     got_af = json.load(open(rja))
     rjg = fresh_retry("retry-genuine-failed.json")
     open(rl, "w").write(ev("a", "ok") + ev("k", "failed") + ev("q", "failed") + suite_ev("failed", passed=1, failed=2))
-    o_gf = record_retry(rjg, "k", rl, "4 threads")
+    o_gf = record_retry(rjg, "k", rl, "4 threads", 101, "libtest")
     check("record_retry with an ok after the retry's own end, and the same failed retry without it",
           (o_af, got_af["status"], "after the retry's own end: k" in got_af.get("note", ""), o_gf,
            json.load(open(rjg))["status"]),
@@ -6015,10 +6222,10 @@ def selftest_body(d):
     # its own to stderr skipped itself: neither retry is evidence, and the unit is UNKNOWN by name.
     # A `not_run` of `false` is no count, so it is named too. Each control is the same retry
     # finished, or with the NOT-RUN line of another test, which leaves the unit FAIL.
-    def retry_of(name, text):
+    def retry_of(name, text, code=0):
         path = fresh_retry(name)
         open(rl, "w").write(text)
-        out = record_retry(path, "k", rl, "4 threads")
+        out = record_retry(path, "k", rl, "4 threads", code, "libtest")
         got = json.load(open(path))
         return out, got["status"], got["retries"]["k"][0].get("unread", ""), got.get("note", "")
 
@@ -6045,7 +6252,7 @@ def selftest_body(d):
     # right (pass, above) and the failed retry alone (fail, above).
     got_counts = retry_of("retry-counts.json", whole + suite_ev(passed=2, failed=0))
     got_second = retry_of("retry-second-result.json", ev("a", "ok") + ev("k", "failed") + ev("q", "failed") + ev("k", "ok")
-                          + suite_ev("failed", passed=1, failed=2))
+                          + suite_ev("failed", passed=1, failed=2), 101)
     check("record_retry of a retry whose suite counts disagree with its events, and of an ok after the test's failure "
           "before the end",
           [(o, s, w.split("; ")[0], "2 results named k" in w) for o, s, w, _ in (got_counts, got_second)],
@@ -6061,7 +6268,7 @@ def selftest_body(d):
     # An `ok` of the test written only after the retry's own end (no result of it before) is no
     # result of the retry: the retry is `unread` and the unit UNKNOWN, never a pass of the test.
     got_lone = retry_of("retry-after-end-only.json", ev("a", "ok") + ev("q", "failed")
-                        + suite_ev("failed", passed=1, failed=1) + ev("k", "ok"))
+                        + suite_ev("failed", passed=1, failed=1) + ev("k", "ok"), 101)
     check("record_retry of a retry that reports the test only after its own end",
           (got_lone[0], got_lone[1], "after the retry's own end: k" in got_lone[2]), ("unread", "UNKNOWN", True))
     # Two results under the test's name (two files' cases of the same class and name, or one test's
@@ -6079,16 +6286,16 @@ def selftest_body(d):
         json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, failed=1, failures=["p::t"],
                          tests=[("p::t", 1.0)]), open(rjd, "w"))
         open(jd, "w").write(dup_xml(first, second))
-        got_dup.append((record_retry(rjd, "p::t", jd, "the unit"),
+        got_dup.append((record_retry(rjd, "p::t", jd, "the unit", 100 if "failure" in first + second else 0, "nextest"),
                         "2 results named p::t" in json.load(open(rjd))["retries"]["p::t"][0].get("unread", ""),
                         json.load(open(rjd))["status"]))
     json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, failed=1, failures=["p::t"],
                      tests=[("p::t", 1.0)]), open(rjd, "w"))
     open(jd, "w").write('<testsuites><testsuite name="p"><testcase classname="p" name="t" file="a.rs" time="1"/>'
                         "</testsuite></testsuites>")
-    got_dup.append((record_retry(rjd, "p::t", jd, "the unit"), False, json.load(open(rjd))["status"]))
+    got_dup.append((record_retry(rjd, "p::t", jd, "the unit", 0, "nextest"), False, json.load(open(rjd))["status"]))
     got_dup.append(retry_of("retry-dup-log.json", ev("a", "ok") + ev("k", "failed") + ev("k", "ok") + ev("q", "ok")
-                            + suite_ev(passed=3, failed=1))[0])
+                            + suite_ev(passed=3, failed=1), 101)[0])
     check("record_retry of a report that names the test twice: results that disagree, in either order, are "
           "UNKNOWN; two that agree are no pass; against the name once",
           got_dup, [("unread", True, "UNKNOWN"), ("unread", True, "UNKNOWN"), ("fail", True, "FAIL"),
@@ -6100,17 +6307,22 @@ def selftest_body(d):
     rjb = os.path.join(d, "retry-bun.json")
     json.dump(result("ts-ca", "shard 1/10", "runner", "FAIL", 1, 1, failed=1, failures=["PDF pages::paints (each) page."],
                      tests=[("PDF pages::paints (each) page.", 1.0)]), open(rjb, "w"))
+    jbl = os.path.join(d, "bun-retry.log")
+    open(jbl, "w").write("(pass) PDF pages > paints (each) page.\n\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00s]\n")
     rjn = os.path.join(d, "retry-nextest.json")
     json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, passed=1, failed=1, failures=["pi-builtins::t2"],
                      tests=[("pi-builtins::t1", 1.0), ("pi-builtins::t2", 1.0)]), open(rjn, "w"))
-    check("record_retry from a JUnit report", (record_retry(rjb, "PDF pages::paints (each) page.", jb, "the shard"),
-          record_retry(rjn, "pi-builtins::t2", ju, "the unit"), record_retry(rjn, "absent", jb, "the unit")),
+    check("record_retry from a JUnit report",
+          (record_retry(rjb, "PDF pages::paints (each) page.", jb, "the shard", 0, "bun", log=jbl),
+           record_retry(rjn, "pi-builtins::t2", ju, "the unit", 100, "nextest"),
+           record_retry(rjn, "absent", jb, "the unit", 0, "nextest")),
           ("pass", "fail", "fail"))
     jo = os.path.join(d, "own-retry.xml")
     open(jo, "w").write('<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t2" time="1"/>'
                         '</testsuite></testsuites>')
     check("record_retry of a nextest test alone: partial for a whole-unit scope, pass in its own process",
-          (record_retry(rjn, "pi-builtins::t2", jo, "alone"), record_retry(rjn, "pi-builtins::t2", jo, "alone", "own-process")),
+          (record_retry(rjn, "pi-builtins::t2", jo, "alone", 0, "nextest"),
+           record_retry(rjn, "pi-builtins::t2", jo, "alone", 0, "nextest", scope="own-process")),
           ("partial", "pass"))
     # A retry that passed after a skip marker checked nothing: `skip`, from a libtest log and from a
     # JUnit report.
@@ -6118,8 +6330,144 @@ def selftest_body(d):
     jsk = os.path.join(d, "skip-retry.xml")
     open(jsk, "w").write('<testsuites><testsuite name="p"><testcase classname="p" name="t" time="1"><system-err>'
                          'p: the host half is skipped: names do not fold\n</system-err></testcase></testsuite></testsuites>')
-    check("record_retry of a retry that skipped itself", (record_retry(rj, "k", rl, "4 threads"),
-          record_retry(rj, "p::t", jsk, "the unit")), ("skip", "skip"))
+    check("record_retry of a retry that skipped itself", (record_retry(rj, "k", rl, "4 threads", 101, "libtest"),
+          record_retry(rj, "p::t", jsk, "the unit", 0, "nextest")), ("skip", "skip"))
+    # The retry command's exit is read as the first attempt's reader reads it (exit_unfinished,
+    # exit_disagrees): a whole passing record from a binary that then crashed (139), that the hang
+    # bound ended (124), whose fail exit holds no failure, whose ok exit holds one, or an exit that is
+    # no number, is `unread` and the unit UNKNOWN by name, in the words parse_libtest gives the same
+    # log as a first attempt. The controls are the same record at exit 0, and a record with another
+    # test failed at exit 101.
+    passed_all = whole + suite_ev(passed=3, failed=0)
+    q_failed = ev("a", "ok") + ev("k", "ok") + ev("q", "failed") + suite_ev("failed", passed=2, failed=1)
+    lt_exits = {}
+    for i, (case, text, code) in enumerate((("a whole passing record, exit 0 (the control)", passed_all, 0),
+                                            ("the same record, exit 139", passed_all, 139),
+                                            ("the same record, exit 124", passed_all, 124),
+                                            ("the same record, exit 101", passed_all, 101),
+                                            ("q failed, exit 101 (the control)", q_failed, 101),
+                                            ("q failed, exit 0", q_failed, 0),
+                                            ("the same record, an exit that is no number", passed_all, "-"))):
+        got = retry_of(f"retry-exit-{i}.json", text, code)
+        first = parse_libtest(rl, code, 1, "set-runner", "pi-shell::zle_pty", "runner")
+        lt_exits[case] = (got[0], got[1], got[2], first["status"], got[2] == first.get("note") if got[2] else None)
+    check("record_retry reads a libtest retry's exit as parse_libtest reads a first attempt's", lt_exits,
+          {"a whole passing record, exit 0 (the control)": ("pass", "FAIL", "", "PASS", None),
+           "the same record, exit 139": ("unread", "UNKNOWN", "exit 139: the binary did not finish", "UNKNOWN", True),
+           "the same record, exit 124": ("unread", "UNKNOWN", "exit 124: the hang bound ended it", "UNKNOWN", True),
+           "the same record, exit 101": ("unread", "UNKNOWN", "exit 101 with 0 failed", "UNKNOWN", True),
+           "q failed, exit 101 (the control)": ("pass", "FAIL", "", "FAIL", None),
+           "q failed, exit 0": ("unread", "UNKNOWN", "exit 0 with 1 failed", "UNKNOWN", True),
+           "the same record, an exit that is no number": ("unread", "UNKNOWN", "exit -: the binary did not finish", "UNKNOWN", True)})
+    # The same for nextest's JUnit retries (0, or 100 with a failure) and bun's (0, or 1 with one), in
+    # the words parse_junit and parse_bun give the same report as a first attempt. bun's own log must
+    # hold its summary line and agree with the report, as parse_bun asks of a first attempt; a bun
+    # retry whose log is not there is named so (parse_bun reads such a log as empty text).
+    jx = os.path.join(d, "exit-retry.xml")
+    open(jx, "w").write('<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t1" time="1"/>'
+                        '<testcase classname="pi-builtins" name="t2" time="1"/></testsuite></testsuites>')
+
+    def junit_retry(name, kind, report, code, log=None):
+        """(outcome, the unit's status, the entry's unread reason) of one retry of the failed unit."""
+        path = os.path.join(d, name)
+        if kind == "bun":
+            test = "PDF pages::paints (each) page."
+            json.dump(result("ts-ca", "shard 1/10", "runner", "FAIL", 1, 1, failed=1, failures=[test], tests=[(test, 1.0)]),
+                      open(path, "w"))
+        else:
+            test = "pi-builtins::t2"
+            json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, passed=1, failed=1, failures=[test],
+                             tests=[("pi-builtins::t1", 1.0), (test, 1.0)]), open(path, "w"))
+        out = record_retry(path, test, report, "the unit", code, kind, log=log)
+        got = json.load(open(path))
+        return out, got["status"], got["retries"][test][0].get("unread", "")
+
+    jbl_none = os.path.join(d, "bun-retry-no-summary.log")
+    open(jbl_none, "w").write("(pass) PDF pages > paints (each) page.\n\n 1 pass\n 0 fail\n")
+    jbl_two = os.path.join(d, "bun-retry-two.log")
+    open(jbl_two, "w").write("(pass) PDF pages > paints (each) page.\n\n 2 pass\n 0 fail\nRan 2 tests across 1 file. [1.00s]\n")
+    junit_exits = {}
+    for i, (case, kind, report, code, log) in enumerate((
+            ("nextest, exit 0 (the control)", "nextest", jx, 0, None),
+            ("nextest, exit 139", "nextest", jx, 139, None),
+            ("nextest, exit 100 with no failure", "nextest", jx, 100, None),
+            ("nextest, exit 1", "nextest", jx, 1, None),
+            ("bun, exit 0 (the control)", "bun", jb, 0, jbl),
+            ("bun, exit 139", "bun", jb, 139, jbl),
+            ("bun, exit 1 with no failure", "bun", jb, 1, jbl),
+            ("bun, no summary line", "bun", jb, 0, jbl_none),
+            ("bun, its counts and the report's disagree", "bun", jb, 0, jbl_two),
+            ("bun, its log is not there", "bun", jb, 0, os.path.join(d, "bun-retry-absent.log")))):
+        got = junit_retry(f"retry-junit-exit-{i}.json", kind, report, code, log)
+        first = (parse_bun(report, log, code, 1, "ts-ca", "shard 1/10") if kind == "bun" else
+                 parse_junit(report, code, 1, "builtins", "pi-builtins", "runner", (0,), (100,)))
+        junit_exits[case] = got + (first["status"], got[2] == first.get("note") if got[2] else None)
+    check("record_retry reads a JUnit retry's exit, and bun's log, as parse_junit and parse_bun read a first attempt's",
+          junit_exits,
+          {"nextest, exit 0 (the control)": ("pass", "FAIL", "", "PASS", None),
+           "nextest, exit 139": ("unread", "UNKNOWN", "exit 139: the run did not finish", "UNKNOWN", True),
+           "nextest, exit 100 with no failure": ("unread", "UNKNOWN", "exit 100 with 0 failed", "UNKNOWN", True),
+           "nextest, exit 1": ("unread", "UNKNOWN", "exit 1: the run did not finish", "UNKNOWN", True),
+           "bun, exit 0 (the control)": ("pass", "FAIL", "", "PASS", None),
+           "bun, exit 139": ("unread", "UNKNOWN", "exit 139: the run did not finish", "UNKNOWN", True),
+           "bun, exit 1 with no failure": ("unread", "UNKNOWN", "exit 1 with 0 failed", "UNKNOWN", True),
+           "bun, no summary line": ("unread", "UNKNOWN", "bun ended without its summary line (`Ran N tests across M files.`), so "
+                                    "the files after its last output never ran", "UNKNOWN", True),
+           "bun, its counts and the report's disagree": ("unread", "UNKNOWN", "bun counts 2 pass and 0 fail, the JUnit report 1 "
+                                                         "and 0", "UNKNOWN", True),
+           "bun, its log is not there": ("unread", "UNKNOWN", "bun's log bun-retry-absent.log could not be read (No such file or "
+                                         "directory)", "UNKNOWN", False)})
+    # A JUnit retry report that cannot be read is `unread` and the unit UNKNOWN, and the entry names
+    # the report and why: one that does not parse, one that is not there, a case time that is no
+    # number, one that names no test. A later pass does not clear it (the summary row above). The
+    # control is a report that holds the test failed: `fail`, and the unit stays FAIL.
+    read_errors = {}
+    for i, (case, text) in enumerate((
+            ("one that does not parse", "<testsuites"),
+            ("one that is not there", None),
+            ("a case time that is no number",
+             '<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t2" time="x"/></testsuite></testsuites>'),
+            ("one that names no test", "<testsuites/>"),
+            ("one that holds the test failed (the control)",
+             '<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t2" time="1"><failure message="x"/>'
+             '</testcase></testsuite></testsuites>'))):
+        rep = os.path.join(d, f"unreadable-{i}.retry1.xml")
+        if text is not None:
+            open(rep, "w").write(text)
+        o, s, w = junit_retry(f"retry-unreadable-{i}.json", "nextest", rep, 100 if text and "<failure" in text else 0)
+        read_errors[case] = (o, s, w.split(" (")[0])
+    check("record_retry of a JUnit retry report that cannot be read names it, and leaves the unit UNKNOWN", read_errors,
+          {"one that does not parse": ("unread", "UNKNOWN", "its report unreadable-0.retry1.xml does not parse"),
+           "one that is not there": ("unread", "UNKNOWN", "its report unreadable-1.retry1.xml could not be read"),
+           "a case time that is no number": ("unread", "UNKNOWN", "its report unreadable-2.retry1.xml could not be read"),
+           "one that names no test": ("unread", "UNKNOWN", "its report unreadable-3.retry1.xml names no test"),
+           "one that holds the test failed (the control)": ("fail", "FAIL", "")})
+    # `sc.py retried` needs the retry's exit and its kind: a script that drops the exit, or names a
+    # kind its report is not, stops there by name (the step's retry then reads no pass), and a bun
+    # retry, and only one, names bun's own log. The control is the full call.
+    cli_rj = fresh_retry("retry-cli.json")
+    open(rl, "w").write(passed_all)
+
+    def retried_cli(phrase, *args):
+        cp = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "retried", cli_rj, "k", *args],
+                            capture_output=True, text=True)
+        return cp.returncode != 0, cp.stdout.strip(), phrase in cp.stderr
+
+    check("sc.py retried stops by name without the retry's exit, or with a kind its report is not",
+          {"no exit (the call before round 13)": retried_cli("usage: sc.py retried RESULT TEST REPORT SHAPE EXIT KIND", rl, "4 threads"),
+           "a log named as a nextest retry": retried_cli("a nextest retry's record is a JUnit report", rl, "4 threads", "0", "nextest"),
+           "a kind that is none": retried_cli("kind 'cargo' is none of libtest, nextest, bun", rl, "4 threads", "0", "cargo"),
+           "a bun retry without bun's log": retried_cli("a bun retry, and only a bun retry, names bun's own log", jb, "4 threads", "0",
+                                                         "bun"),
+           "a libtest retry with a bun log": retried_cli("a bun retry, and only a bun retry, names bun's own log", rl, "4 threads", "0",
+                                                         "libtest", jbl),
+           "the full call (the control)": retried_cli("", rl, "4 threads", "0", "libtest")},
+          {"no exit (the call before round 13)": (True, "", True),
+           "a log named as a nextest retry": (True, "", True),
+           "a kind that is none": (True, "", True),
+           "a bun retry without bun's log": (True, "", True),
+           "a libtest retry with a bun log": (True, "", True),
+           "the full call (the control)": (False, "pass", True)})
     # Known self-skips (`skips: `, a sixth field: the skip line's start): a self-skip reads KNOWN only
     # when each of its lines starts as an entry of its row and user says; one user's entry never
     # covers the other user.
@@ -7951,6 +8299,73 @@ def selftest_body(d):
         killed[sig.name] = (ready, code, len(os.listdir(private)))
     check("the selftest removes the directory it makes when SIGTERM or SIGHUP ends it", killed,
           {"SIGTERM": ("ready", 128 + signal.SIGTERM, 0), "SIGHUP": ("ready", 128 + signal.SIGHUP, 0)})
+    # A signal that lands while the directory is made (inside mkdtemp, before its name is kept) or
+    # while it is removed (after BODY ended) is only noted: that work finishes, nothing is left, and
+    # the run exits 128 + the signal. A third child sends itself SIGTERM at the finally's switch to
+    # the noting handler, which switches again. Each child waits at its point until the parent has
+    # sent the signal, so the signal lands there and nowhere else.
+    import time
+    window_code = ("import importlib.util, os, shutil, signal, sys, tempfile, time\n"
+                   "spec = importlib.util.spec_from_file_location('sc', sys.argv[1])\n"
+                   "sc = importlib.util.module_from_spec(spec)\n"
+                   "spec.loader.exec_module(sc)\n"
+                   "mode, sent = sys.argv[2], sys.argv[3]\n"
+                   "def wait_sent():\n"
+                   "    for _ in range(300):\n"
+                   "        if os.path.exists(sent):\n"
+                   "            return\n"
+                   "        time.sleep(0.1)\n"
+                   "if mode == 'removal':\n"
+                   "    real_rm = shutil.rmtree\n"
+                   "    def rmtree(p, *a, **k):\n"
+                   "        print('removing', flush=True)\n"
+                   "        wait_sent()\n"
+                   "        return real_rm(p, *a, **k)\n"
+                   "    shutil.rmtree = rmtree\n"
+                   "if mode == 'mkdtemp':\n"
+                   "    real_mk = tempfile.mkdtemp\n"
+                   "    def mkdtemp(*a, **k):\n"
+                   "        made = real_mk(*a, **k)\n"
+                   "        print('made', flush=True)\n"
+                   "        wait_sent()\n"
+                   "        return made\n"
+                   "    tempfile.mkdtemp = mkdtemp\n"
+                   "def body(w):\n"
+                   "    open(w + '/fixture', 'w').write('x')\n"
+                   "    if mode == 'switch':\n"
+                   "        real_sig = signal.signal\n"
+                   "        def first(s, h):\n"
+                   "            signal.signal = real_sig\n"
+                   "            os.kill(os.getpid(), signal.SIGTERM)\n"
+                   "            return real_sig(s, h)\n"
+                   "        signal.signal = first\n"
+                   "    return 0\n"
+                   "sc.selftest_in_temp(body)\n")
+    windows = {}
+    for mode in ("mkdtemp", "removal", "switch"):
+        private = tempfile.mkdtemp(prefix=f"selftest-window-{mode}-", dir=d)
+        tmp = os.path.join(private, "tmp")
+        os.mkdir(tmp)
+        sent = os.path.join(private, "sent")
+        child = subprocess.Popen([sys.executable, "-I", "-c", window_code, os.path.abspath(__file__), mode, sent],
+                                 env=dict(os.environ, TMPDIR=tmp), stdout=subprocess.PIPE, text=True)
+        said = ""
+        if mode != "switch":
+            said = child.stdout.readline().strip()
+            child.send_signal(signal.SIGTERM)
+            time.sleep(0.2)
+            open(sent, "w").close()
+        try:
+            code = child.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            code = child.wait()
+        child.stdout.close()
+        windows[mode] = (said, code, len(os.listdir(tmp)))
+    check("the selftest removes its directory when SIGTERM lands while it is made, while it is removed, and at the "
+          "finally's handler switch", windows,
+          {"mkdtemp": ("made", 128 + signal.SIGTERM, 0), "removal": ("removing", 128 + signal.SIGTERM, 0),
+           "switch": ("", 128 + signal.SIGTERM, 0)})
 
     if fails:
         for f in fails:
@@ -9403,7 +9818,12 @@ def main(argv):
         for f in flaky_failed(*a):
             print(f)
     elif c == "retried":
-        print(record_retry(*a))
+        # retried RESULT TEST REPORT SHAPE EXIT KIND [BUN_LOG]: the retry command's exit is required, so
+        # a script that drops it stops here by name rather than reading the record alone.
+        if len(a) not in (6, 7):
+            sys.exit("usage: sc.py retried RESULT TEST REPORT SHAPE EXIT KIND [BUN_LOG] "
+                     "(KIND: " + ", ".join(RETRY_EXITS) + "; BUN_LOG for bun only)")
+        print(record_retry(*a[:6], log=a[6] if len(a) == 7 else None))
     elif c == "junit-merge":
         print(f"{junit_merge(a[0], a[1:])} test cases in {a[0]}")
     elif c == "docs":

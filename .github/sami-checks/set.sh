@@ -72,10 +72,11 @@ while IFS=$'\t' read -r ident bin; do
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rlog=$SC/res/logs/$safe.retry$try.log
 		run "$rlog" "${threads[@]}"
+		rrc=$?
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who")
-			echo "RETRY $ident $who $t: try $try of 2 (the whole binary): $got"
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who" "$rrc" libtest)
+			echo "RETRY $ident $who $t: try $try of 2 (the whole binary), exit $rrc: $got"
 			[ "$got" = pass ] || left+=("$t")
 		done
 		flaky=(${left[@]+"${left[@]}"})
