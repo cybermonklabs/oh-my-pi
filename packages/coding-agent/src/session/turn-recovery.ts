@@ -2930,7 +2930,12 @@ export class TurnRecovery {
 					// that threw before the write started has no write to wait for, so the wait carries its error,
 					// named as the preparation's: nothing was written and nothing was refused.
 					if (stampsWritten) marks?.resolve(stampsWritten);
-					else marks?.reject(new KeptTurnMarksUnpreparedError(recordFailure?.error ?? outcomeUnread?.error ?? "no stamps were written"));
+					else
+						marks?.reject(
+							new KeptTurnMarksUnpreparedError(
+								recordFailure?.error ?? outcomeUnread?.error ?? "no stamps were written",
+							),
+						);
 				}
 				let publishFailure: { error: unknown } | undefined;
 				try {
