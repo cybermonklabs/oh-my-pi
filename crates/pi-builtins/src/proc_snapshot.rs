@@ -139,7 +139,9 @@ pub mod sys {
 		/// A pidfd of whichever process holds the pid now; callers pin
 		/// identity by re-checking [`start_time`] after the open.
 		Open(OwnedFd),
-		/// No process has the pid (`ESRCH`).
+		/// No thread-group leader has the pid: `ESRCH`, or for a positive pid
+		/// `EINVAL` or `ENOENT`, which a live thread's id also gives
+		/// ([`pidfd_open`] says when this means the process is gone).
 		Gone,
 		/// This system gives no pidfd: `ENOSYS` (kernels before 5.3) or
 		/// `EPERM` (a seccomp or LSM filter).
@@ -147,8 +149,26 @@ pub mod sys {
 	}
 
 	/// `pidfd_open(pid, 0)`: a pidfd of whichever process holds `pid` now, or
-	/// what kept it from one ([`Pidfd::Gone`] on `ESRCH`,
-	/// [`Pidfd::Unavailable`] on `ENOSYS` or `EPERM`).
+	/// what kept it from one ([`Pidfd::Gone`] on `ESRCH`, and for a positive
+	/// pid on `EINVAL` or `ENOENT`; [`Pidfd::Unavailable`] on `ENOSYS` or
+	/// `EPERM`).
+	///
+	/// With flags 0 and a positive pid, Linux answers `EINVAL` (before 6.16)
+	/// or `ENOENT` (6.16 on, "pidfd: improve uapi when task isn't found")
+	/// only for a pid that names no thread-group leader. There are two such
+	/// pids. One is the pid of a process already reaped while its process
+	/// group or session, which has its number, still has another member
+	/// (6.16 says `ESRCH` for that one): no process has it. The other is the
+	/// id of a live thread that does not lead its group: its process runs,
+	/// and `kill(2)` on that id reaches it.
+	///
+	/// So [`Pidfd::Gone`] says only that no thread-group leader has the pid.
+	/// It means the process is gone only for a pid read from a list of
+	/// leaders, such as the top level of `/proc` ([`pids`]), which lists no
+	/// thread that does not lead its group. The KILL sweep's pids come from
+	/// there: `pi-shell`'s `sys::proc::sys::list` reads that level only. A
+	/// caller that takes a pid from a user, or from `/proc/<pid>/task`, must
+	/// not read `Gone` as gone.
 	///
 	/// # Errors
 	///
@@ -163,6 +183,7 @@ pub mod sys {
 		let error = io::Error::last_os_error();
 		match error.raw_os_error() {
 			Some(libc::ESRCH) => Ok(Pidfd::Gone),
+			Some(libc::EINVAL | libc::ENOENT) if pid > 0 => Ok(Pidfd::Gone),
 			Some(libc::ENOSYS | libc::EPERM) => Ok(Pidfd::Unavailable),
 			_ => Err(error),
 		}
@@ -2225,6 +2246,37 @@ mod tests {
 		let negative = [&(-1i32).to_ne_bytes()[..], b"/bin/sleep\0sleep\0"].concat();
 		assert!(parse_procargs2(&negative).is_empty());
 		assert!(parse_procargs2(&[1, 0]).is_empty(), "a truncated header has no arguments");
+	}
+
+	/// A process group's leader that was reaped while another member of its
+	/// group lives on is gone: the group keeps the leader's pid, and Linux
+	/// before 6.16 answers its `pidfd_open` with `EINVAL`, not `ESRCH`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_group_leader_reaped_while_its_group_lives_on_is_gone() {
+		use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+		use super::sys::{Pidfd, pidfd_open};
+
+		let sleep = |group: i32| {
+			std::process::Command::new("/bin/sleep")
+				.arg("600")
+				.process_group(group)
+				.spawn()
+				.unwrap()
+		};
+		let mut leader = sleep(0);
+		let pid = i32::try_from(leader.id()).unwrap();
+		let mut member = sleep(pid);
+		leader.kill().unwrap();
+		leader.wait().unwrap();
+		// SAFETY: plain call with a scalar argument.
+		let group = unsafe { libc::getpgid(i32::try_from(member.id()).unwrap()) };
+		let opened = pidfd_open(pid);
+		member.kill().unwrap();
+		assert_eq!(member.wait().unwrap().signal(), Some(libc::SIGKILL));
+		assert_eq!(group, pid, "the control: the member holds the reaped leader's group");
+		assert!(matches!(opened, Ok(Pidfd::Gone)), "{opened:?}");
 	}
 
 	#[cfg(target_os = "macos")]
