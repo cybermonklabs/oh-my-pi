@@ -463,3 +463,31 @@ it("settles a background result's receipt when its own turn takes it, after a ru
 	expect(starts).toEqual([WAKE, WAKE]);
 	expect(systemPrompts.at(-1)).toEqual([OVERRIDE]);
 });
+
+it("asks no hook for a run a synthetic follow-up starts, nor for agent messages that join it", async () => {
+	const firstCall = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const { session, agent, systemPrompts, starts } = createSession();
+	let calls = 0;
+	agent.addBeforeModelCallHook(async () => {
+		if (calls++ > 0) return;
+		firstCall.resolve();
+		await release.promise;
+	});
+	await session.followUp("Carry on with the plan.", undefined, { synthetic: true });
+	await withTimeout(firstCall.promise, 8_000, "No turn started");
+	agent.steer({
+		role: "custom",
+		customType: "note",
+		content: "A note for this run.",
+		display: false,
+		attribution: "agent",
+		timestamp: Date.now(),
+	});
+	release.resolve();
+	await session.waitForIdle();
+
+	// The run keeps the prompt the agent holds, also for the agent message the loop takes inside it.
+	expect(starts).toEqual([]);
+	expect(systemPrompts).toEqual([["base"], ["base"]]);
+});
