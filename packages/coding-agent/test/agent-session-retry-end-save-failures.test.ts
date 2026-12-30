@@ -562,7 +562,7 @@ describe("a retry's end, or the run's, that cannot save what it records", () => 
 		expect(run.publication).toBe("resolved");
 		expect(run.notices.filter(notice => notice.source === "retry").map(notice => notice.message)).toEqual([
 			expect.stringMatching(
-				/^The retry ended, but the session could not find its failed turns in its saved conversation \(storage refused the read of the answered retry's failed turns\)\. So it did not save that the failed turn \(.*rate_limit_error.*\) was recovered and continued from\. /,
+				/^The retry ended, but the session could not find its failed turns in its saved conversation \(storage refused the read of the answered retry's failed turns\)\. So it did not save that the failed turn \(.*rate_limit_error.*\) was recovered\. A reloaded session does not show that outcome\. It tries again at its next mark to save that the answer continued from the failed turn \(.*rate_limit_error.*\)\.$/,
 			),
 		]);
 		expect(run.observed).toEqual(control.observed);
