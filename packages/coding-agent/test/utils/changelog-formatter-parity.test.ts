@@ -15,9 +15,11 @@
  * not read that way, never clean. It reads the changelogs as committed, or where a file on disk
  * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; no
  * GIT_* variable but those that locate the repository reaches its git calls, and git reads no
- * replacement object. A changelog whose bytes are not UTF-8 text is UNKNOWN, and never rewritten.
+ * replacement object. A changelog whose bytes are not UTF-8 text is UNKNOWN, and never rewritten,
+ * also when its copy at the baseline, or at a tag `--recover` reads, is not UTF-8 text.
  * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it. A CRLF or
- * a lone CR is a line break, as LF is, and write mode keeps a changelog's CRLF line breaks.
+ * a lone CR is a line break, as LF is, write mode keeps a changelog's CRLF line breaks, and the
+ * size ceiling is that of the file as written.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -36,7 +38,7 @@ import { parseChangelog, RECENT_CHANGELOG_ENTRY_LIMIT } from "../../src/utils/ch
 
 const changelogPath = "packages/coding-agent/CHANGELOG.md";
 
-type Git = (...args: string[]) => Promise<{ text(): string }>;
+type Git = (...args: string[]) => Promise<{ text(): string; stdout: Buffer }>;
 
 const formerPath = "packages/z-old/CHANGELOG.md";
 const lateNote = "- A note added after the release went out.";
@@ -66,7 +68,7 @@ const withLateNote = shipped.replace(/(- Already-shipped note 25 [^\n]*\n)/, `$1
  * given), tagged as a release; `file` is coding-agent's CHANGELOG path in it.
  */
 async function withChangelogRepo(
-	content: string,
+	content: string | Uint8Array,
 	run: (repoRoot: string, file: string, git: Git) => Promise<void>,
 	taggedPath = changelogPath,
 ) {
@@ -1448,4 +1450,119 @@ describe("the gate's late-note baseline and what it reads", () => {
 			`Line 5 of the diff of the changelog at ${changelogPath} reads \`${lateNote}\`, but that line of the file reads \`## [1.4.0] - 2026-01-01\``,
 		);
 	});
+});
+
+/** `head`, `marker` and `tail` as one file's bytes: `marker` may be bytes that are not UTF-8 text. */
+function bytesWith(head: string, marker: Uint8Array, tail: string): Buffer {
+	return Buffer.concat([Buffer.from(head), marker, Buffer.from(tail)]);
+}
+
+describe("a changelog whose history is not UTF-8 text is UNKNOWN, and stays as it is", () => {
+	const markers: [string, Uint8Array, string | undefined][] = [
+		["valid UTF-8 (the control)", Buffer.from("é"), undefined],
+		["not UTF-8", Buffer.from([0xff]), "it is not valid UTF-8"],
+		["a NUL byte", Buffer.from([0]), "it holds a NUL byte"],
+	];
+
+	for (const [name, marker, refusal] of markers) {
+		test(`--recover reads each tagged snapshot as it reads the changelog: ${name}`, async () => {
+			const header = "# Changelog\n\n## [Unreleased]\n\n## [1.4.0] - 2026-01-01\n\n### Fixed\n\n";
+			const tagged = bytesWith(`${header}- Historical marker `, marker, ".\n");
+			const current = `${header}- Current release marker.\n`;
+			await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+				await Bun.write(file, current);
+				await git("commit", "-am", "a valid current changelog");
+				// The instrument: the tag holds the marker's bytes.
+				expect((await git("cat-file", "blob", `v1.5.0:${changelogPath}`)).stdout.equals(tagged)).toBe(true);
+
+				const result = await runChangelogFixer({ repoRoot, recover: true });
+
+				const written = await Bun.file(file).text();
+				if (refusal === undefined) {
+					expect(result.unreadChangelogs).toEqual([]);
+					expect(written).toContain("- Historical marker é.");
+				} else {
+					expect(
+						result.unreadChangelogs.map(({ path, reason }) => [
+							path,
+							reason.startsWith("its text at v1.5.0 "),
+							reason.includes(refusal),
+						]),
+					).toEqual([[changelogPath, true, true]]);
+					expect(result.changedFiles).toEqual([]);
+					expect(written).toBe(current);
+				}
+			});
+		}, 60_000);
+
+		test(`a late note's baseline copy is read as the changelog is: ${name}`, async () => {
+			// The tag's note 10 holds the marker; HEAD writes it as UTF-8 and adds a late note above note 3.
+			const [head, tail = ""] = shipped.split("note 10 with");
+			const tagged = bytesWith(`${head}note 10 `, marker, ` with${tail}`);
+			const current = shipped
+				.replace("note 10 with", "note 10 é with")
+				.replace("- Already-shipped note 3 with", `${lateNote}\n- Already-shipped note 3 with`);
+			await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+				await Bun.write(file, current);
+				await git("commit", "-am", "a late note, and note 10 as UTF-8");
+				expect((await git("cat-file", "blob", `v1.5.0:${changelogPath}`)).stdout.equals(tagged)).toBe(true);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+				const result = await runChangelogFixer({ repoRoot });
+
+				const written = await Bun.file(file).text();
+				if (refusal === undefined) {
+					expect(checked.exitCode).toBe(1);
+					expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+					expect(result.unreadChangelogs).toEqual([]);
+					expect(written.split("## [1.4.0]")[0]).toContain(lateNote);
+				} else {
+					expect(checked.exitCode).toBe(2);
+					expect(checked.stdout).toContain(
+						`UNKNOWN: ${changelogPath}: late notes not read: its text at v1.5.0 could not be read: ${refusal}`,
+					);
+					expect(checked.stdout).not.toContain("promoted item(s)");
+					expect(result.unreadChangelogs.map(({ path }) => path)).toEqual([changelogPath]);
+					expect(result.changedFiles).toEqual([]);
+					expect(written).toBe(current);
+				}
+			});
+		}, 60_000);
+	}
+});
+
+describe("the size ceiling is that of the file as written, in its line break", () => {
+	const oldNote = "- A note of an old release.";
+	const withOldRelease = `${shipped}\n## [0.9.0] - 2025-02-01\n\n### Fixed\n\n${oldNote}\n${"A paragraph on release history.\n".repeat(160)}`;
+	// LF: 3 bytes below the file. CRLF: 3 bytes above the file's LF copy, so only a collapse fits.
+	const cases: [string, "\n" | "\r\n", number][] = [
+		["LF (the control)", "\n", Buffer.byteLength(withOldRelease) - 3],
+		["CRLF", "\r\n", Buffer.byteLength(withOldRelease) + 3],
+		["CRLF, below the retention floor: only the old release goes", "\r\n", 100],
+	];
+	for (const [name, lineBreak, maxBytes] of cases) {
+		test(`a file over the ceiling collapses its oldest release: ${name}`, async () => {
+			const input = withOldRelease.replaceAll("\n", lineBreak);
+			expect(Buffer.byteLength(input)).toBeGreaterThan(maxBytes);
+			await withChangelogRepo(input, async (repoRoot, file) => {
+				const result = await runChangelogFixer({ repoRoot, maxBytes });
+
+				const written = await Bun.file(file).text();
+				expect({
+					collapsed: result.changedFiles.map(changed => changed.collapsedReleases),
+					withinCeiling: Buffer.byteLength(written) <= maxBytes,
+					oldRelease: written.includes(oldNote),
+					keptRelease: written.includes("- Already-shipped note 25 with"),
+					footer: written.includes("Older entries are archived in"),
+				}).toEqual({
+					collapsed: [1],
+					withinCeiling: maxBytes > 100,
+					oldRelease: false,
+					keptRelease: true,
+					footer: true,
+				});
+				expect(lineBreak === "\r\n" ? /\r(?!\n)|(?<!\r)\n/.test(written) : written.includes("\r")).toBe(false);
+			});
+		}, 60_000);
+	}
 });

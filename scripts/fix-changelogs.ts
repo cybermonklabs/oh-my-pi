@@ -646,6 +646,11 @@ function appendArchiveFooter(body: string, archiveLink: string): string {
  */
 const MIN_KEPT_RELEASES_BY_PATH: Partial<Record<string, number>> = { "packages/coding-agent/CHANGELOG.md": 4 };
 
+/** The bytes of `text`, whose line breaks are LF, when it is written with `lineBreak` for each LF. */
+function serializedBytes(text: string, lineBreak: "\n" | "\r\n"): number {
+	return Buffer.byteLength(lineBreak === "\n" ? text : text.replaceAll("\n", lineBreak), "utf8");
+}
+
 /**
  * Collapse the oldest sections of a rendered changelog until the file
  * (including the `archiveLink` footer) fits in `maxBytes`. The first section
@@ -653,17 +658,19 @@ const MIN_KEPT_RELEASES_BY_PATH: Partial<Record<string, number>> = { "packages/c
  * heading after it are always kept, so the result may exceed `maxBytes` when
  * those alone are over budget. Only a release heading counts toward that floor:
  * a section such as `## [Upgrade notes]` is kept with its neighbours but is no
- * release, so the application still shows `minKeptReleases` releases. Returns
- * the body without the footer appended.
+ * release, so the application still shows `minKeptReleases` releases. The size is
+ * that of the file as written, with `lineBreak` for each line break. Returns
+ * the body without the footer appended, with LF line breaks.
  */
 export function collapseChangelogTail(
 	content: string,
 	archiveLink: string,
 	maxBytes: number = MAX_CHANGELOG_BYTES,
 	minKeptReleases = 1,
+	lineBreak: "\n" | "\r\n" = "\n",
 ): { content: string; collapsedReleases: number } {
-	const footerBytes = Buffer.byteLength(`\n${archiveLink}\n`, "utf8");
-	if (Buffer.byteLength(content, "utf8") + footerBytes <= maxBytes) {
+	const footerBytes = serializedBytes(`\n${archiveLink}\n`, lineBreak);
+	if (serializedBytes(content, lineBreak) + footerBytes <= maxBytes) {
 		return { content, collapsedReleases: 0 };
 	}
 
@@ -678,12 +685,13 @@ export function collapseChangelogTail(
 	}
 	if (headingLines.length <= minKeptSections) return { content, collapsedReleases: 0 };
 
-	// cumulativeBytes[i] = byte length of lines[0..i) with a trailing newline per line.
+	// cumulativeBytes[i] = byte length of lines[0..i) as written, with a line break after each line.
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const cumulativeBytes = new Array<number>(lines.length + 1);
 	cumulativeBytes[0] = 0;
 	for (let index = 0; index < lines.length; index++) {
-		cumulativeBytes[index + 1] = (cumulativeBytes[index] ?? 0) + Buffer.byteLength(lines[index] ?? "", "utf8") + 1;
+		cumulativeBytes[index + 1] =
+			(cumulativeBytes[index] ?? 0) + serializedBytes(`${lines[index] ?? ""}\n`, lineBreak);
 	}
 
 	const bodyEndBeforeLine = (headingLine: number): number => {
@@ -1197,16 +1205,56 @@ async function gitMaybe(args: readonly string[], cwd: string): Promise<string | 
 	return result.text();
 }
 
+/** A changelog blob in history whose bytes are not UTF-8 text: that changelog is unread, never rewritten. */
+class HistoricalTextError extends Error {}
+
+/**
+ * The changelog at `changelogPath` in commit `rev`, read as the run reads the changelog itself
+ * ({@link changelogText}): only UTF-8 text with no NUL byte, else a {@link HistoricalTextError} that
+ * names `rev`. Undefined when `rev` holds no such file.
+ */
+async function historicalChangelogText(
+	repoRoot: string,
+	rev: string,
+	changelogPath: string,
+): Promise<string | undefined> {
+	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${["cat-file", "blob", `${rev}:${changelogPath}`]}`
+		.cwd(repoRoot)
+		.env(gitEnvironment())
+		.quiet()
+		.nothrow();
+	if (result.exitCode !== 0) return undefined;
+	try {
+		return changelogText(result.stdout);
+	} catch (error) {
+		throw new HistoricalTextError(`its text at ${rev} could not be read: ${(error as Error).message}`);
+	}
+}
+
+/**
+ * The releases `--recover` restores, from every tag's snapshot of each changelog. A changelog whose
+ * snapshot at some tag is not UTF-8 text is in `unread`, with the reason that names the tag, and has
+ * no recovery: the run never rewrites it.
+ */
 async function collectHistoricalReleaseRecovery(
 	repoRoot: string,
 	paths: readonly string[],
+	unread: Map<string, string>,
 ): Promise<Map<string, HistoricalReleaseRecovery>> {
 	const tags = await recoveryTags(repoRoot);
 	const recoveryByPath = new Map<string, HistoricalReleaseRecovery>();
 
 	for (const tag of tags) {
 		for (const changelogPath of paths) {
-			const content = await gitMaybe(["cat-file", "blob", `${tag}:${changelogPath}`], repoRoot);
+			if (unread.has(changelogPath)) continue;
+			let content: string | undefined;
+			try {
+				content = await historicalChangelogText(repoRoot, tag, changelogPath);
+			} catch (error) {
+				unread.set(changelogPath, (error as Error).message);
+				recoveryByPath.delete(changelogPath);
+				continue;
+			}
 			if (content === undefined) continue;
 
 			const document = parseChangelog(content);
@@ -1363,11 +1411,11 @@ async function changelogOwnDiff(
 /**
  * The identities ({@link releaseIdentity}) of the releases the changelog held at `since`, read from
  * `baselinePath`, its path there; none when it did not exist there (or git cannot read it), so then
- * no item of it is promoted.
+ * no item of it is promoted. Bytes there that are not UTF-8 text throw a {@link HistoricalTextError}.
  */
 async function baselineReleaseIdentities(repoRoot: string, since: string, baselinePath: string): Promise<Set<string>> {
 	const identities = new Set<string>();
-	const content = await gitMaybe(["cat-file", "blob", `${since}:${baselinePath}`], repoRoot);
+	const content = await historicalChangelogText(repoRoot, since, baselinePath);
 	if (content === undefined) return identities;
 	for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
 		if (isReleaseHeading(section.heading)) identities.add(releaseIdentity(section.heading));
@@ -1549,13 +1597,20 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			}
 		}
 	}
+	// A changelog whose snapshot at a tag is not UTF-8 text: never rewritten.
+	const historicalUnread = new Map<string, string>();
 	const historicalRecoveryByPath = options.recover
-		? await collectHistoricalReleaseRecovery(repoRoot, paths)
+		? await collectHistoricalReleaseRecovery(repoRoot, paths, historicalUnread)
 		: new Map<string, HistoricalReleaseRecovery>();
 	const changedFiles: ChangedChangelogSummary[] = [];
 	const differOnDisk: string[] = [];
 
 	for (const changelogPath of paths) {
+		const historicalReason = historicalUnread.get(changelogPath);
+		if (historicalReason !== undefined) {
+			unread.set(changelogPath, historicalReason);
+			continue;
+		}
 		const absolutePath = path.join(repoRoot, changelogPath);
 		let rawContent: string;
 		try {
@@ -1604,6 +1659,11 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			} catch (error) {
 				promotable = new Set<number>();
 				baselineReleases = undefined;
+				if (error instanceof HistoricalTextError) {
+					// The baseline's text cannot be read: the changelog is unread and never rewritten.
+					unread.set(changelogPath, error.message);
+					continue;
+				}
 				unread.set(changelogPath, `its diff against ${since} could not be read: ${gitErrorLine(error)}`);
 			}
 		}
@@ -1617,9 +1677,13 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		let body = result.content;
 		let archiveLink = existingArchiveLink;
 		let collapsedReleases = 0;
+		// The formatter's text breaks lines with LF; the file keeps its own line break: CRLF when each
+		// of its line breaks is CRLF, else LF (a lone CR, a line break by the same rule, becomes LF).
+		// The size ceiling is that of the file as written, in that line break.
+		const lineBreak = rawContent.includes("\r\n") && !/\r(?!\n)|(?<!\r)\n/.test(rawContent) ? "\r\n" : "\n";
 		const maxBytes = options.maxBytes ?? MAX_CHANGELOG_BYTES;
 		const projectedBytes =
-			Buffer.byteLength(body, "utf8") + (archiveLink ? Buffer.byteLength(`\n${archiveLink}\n`, "utf8") : 0);
+			serializedBytes(body, lineBreak) + (archiveLink ? serializedBytes(`\n${archiveLink}\n`, lineBreak) : 0);
 		if (projectedBytes > maxBytes) {
 			// The last commit touching this file still holds every section being
 			// collapsed (plus any earlier footer, chaining further back).
@@ -1631,6 +1695,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 					candidateLink,
 					maxBytes,
 					MIN_KEPT_RELEASES_BY_PATH[changelogPath],
+					lineBreak,
 				);
 				if (collapsed.collapsedReleases > 0) {
 					body = collapsed.content;
@@ -1640,9 +1705,6 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			}
 		}
 
-		// The formatter's text breaks lines with LF; the file keeps its own line break: CRLF when each
-		// of its line breaks is CRLF, else LF (a lone CR, a line break by the same rule, becomes LF).
-		const lineBreak = rawContent.includes("\r\n") && !/\r(?!\n)|(?<!\r)\n/.test(rawContent) ? "\r\n" : "\n";
 		const formatted = (archiveLink ? appendArchiveFooter(body, archiveLink) : body).replace(/\r\n?/g, "\n");
 		const finalContent = lineBreak === "\n" ? formatted : formatted.replaceAll("\n", "\r\n");
 		if (finalContent === rawContent) continue;
@@ -1755,16 +1817,19 @@ function usage(): string {
 		"Every diff is between two trees, never against the working tree, so no clean or smudge",
 		"filter changes it, and no GIT_* variable but those that locate the repository reaches git.",
 		"Git reads no replacement object (git replace). A changelog whose bytes are not UTF-8 text (a",
-		"working-tree-encoding such as UTF-16) is named on an UNKNOWN line, and never rewritten.",
-		"A CRLF or a lone CR is a line break, as LF is: each diff compares the changelogs with LF line",
-		"breaks, and a write keeps a file's CRLF line breaks when each of its line breaks is one.",
+		"working-tree-encoding such as UTF-16) is named on an UNKNOWN line, and never rewritten; so is",
+		"one with a late note whose copy at the baseline is not UTF-8 text. A CRLF or a lone CR is a",
+		"line break, as LF is: each diff compares the changelogs with LF line breaks, and a write keeps",
+		"a file's CRLF line breaks when each of its line breaks is one. The size ceiling is that of the",
+		"file as written, in its line break.",
 		"",
 		"With --recover, the fixer scans every tagged changelog snapshot in HEAD's history from the",
 		"baseline forward and treats every historically released bullet as authoritative, so stale",
 		"[Unreleased] items copied forward by past bad releases are pruned even if the current file no",
 		"longer contains a matching released copy. A release missing from the file comes back, except",
-		"one behind its archive footer, which stays collapsed. After committing a recovery, run --pin",
-		"to mark it.",
+		"one behind its archive footer, which stays collapsed. A changelog whose snapshot at a tag is",
+		"not UTF-8 text is named, with the tag, on an UNKNOWN line, and never rewritten. After",
+		"committing a recovery, run --pin to mark it.",
 		"",
 		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing.`,
 		"",

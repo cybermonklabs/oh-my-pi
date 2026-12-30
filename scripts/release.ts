@@ -179,6 +179,11 @@ function removeEmptyVersionEntries(content: string): string {
 	return content.replace(/## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}\s*\n(?=## \[|\s*$)/g, "");
 }
 
+/**
+ * Renames each changelog's `[Unreleased]` section to `version` when it has content, and adds an
+ * empty `[Unreleased]` heading below `# Changelog`, with the line break that follows that line: the
+ * formatter keeps a changelog's CRLF line breaks (scripts/fix-changelogs.ts).
+ */
 async function updateChangelogsForRelease(version: string): Promise<void> {
 	const date = new Date().toISOString().split("T")[0];
 
@@ -193,7 +198,15 @@ async function updateChangelogsForRelease(version: string): Promise<void> {
 		// Only create version entry if [Unreleased] has content
 		if (hasUnreleasedContent(content)) {
 			content = content.replace("## [Unreleased]", `## [${version}] - ${date}`);
-			content = content.replace(/^(# Changelog\n\n)/, `$1## [Unreleased]\n\n`);
+			const header = content.match(/^# Changelog(\r\n|\n|\r)(?:\r\n|\n|\r)/);
+			if (header) {
+				const lineBreak = header[1];
+				content = `${header[0]}## [Unreleased]${lineBreak}${lineBreak}${content.slice(header[0].length)}`;
+			} else {
+				console.warn(
+					`  WARNING: ${changelog}: no "# Changelog" line and blank line, so no new [Unreleased] heading`,
+				);
+			}
 		}
 
 		// Clean up any existing empty version entries
@@ -490,6 +503,9 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		process.exit(1);
 	}
 }
+
+// The changelog step, for its test (packages/coding-agent/test/utils/changelog-release-step.test.ts).
+export { updateChangelogsForRelease };
 
 // =============================================================================
 // Main

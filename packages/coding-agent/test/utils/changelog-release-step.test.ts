@@ -1,0 +1,73 @@
+/**
+ * The release's changelog step (scripts/release.ts): the formatter's write mode, then
+ * `updateChangelogsForRelease`, which renames a populated `[Unreleased]` to the new version and adds
+ * a new, empty `[Unreleased]` heading above it. Write mode keeps a changelog's CRLF line breaks, so
+ * the step adds that heading with the file's own line break.
+ */
+import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { $ } from "bun";
+import { runChangelogFixer } from "../../../../scripts/fix-changelogs";
+import { updateChangelogsForRelease } from "../../../../scripts/release";
+
+const changelogPath = "packages/ai/CHANGELOG.md";
+const released = "# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2025-03-01\n\n### Fixed\n\n- Shipped item.\n";
+const prepared = released.replace("## [Unreleased]\n\n", "## [Unreleased]\n\n### Fixed\n\n- Unreleased item.\n\n");
+
+/** Whether each line break of `text` is `lineBreak`. */
+function onlyLineBreak(text: string, lineBreak: "\n" | "\r\n"): boolean {
+	return lineBreak === "\r\n" ? !/\r(?!\n)|(?<!\r)\n/.test(text) : !text.includes("\r");
+}
+
+for (const [name, lineBreak] of [
+	["LF (the control)", "\n"],
+	["CRLF", "\r\n"],
+] as const) {
+	test(`the release step adds a new [Unreleased] heading above the release it cuts: ${name}`, async () => {
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-release-step-"));
+		const file = path.join(repoRoot, changelogPath);
+		const cwd = process.cwd();
+		const git = (...args: string[]) =>
+			$`git ${args}`
+				.cwd(repoRoot)
+				.quiet()
+				.env({
+					...process.env,
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_SYSTEM: "/dev/null",
+					GIT_AUTHOR_NAME: "t",
+					GIT_AUTHOR_EMAIL: "t@t",
+					GIT_COMMITTER_NAME: "t",
+					GIT_COMMITTER_EMAIL: "t@t",
+				});
+		try {
+			await git("init", "-b", "main");
+			await Bun.write(file, released);
+			await git("add", "-A");
+			await git("commit", "-m", "release 1.0.0");
+			await git("tag", "v1.0.0");
+			await Bun.write(file, prepared.replaceAll("\n", lineBreak));
+
+			const fixed = await runChangelogFixer({ repoRoot });
+			// The instrument: write mode read the file and kept its line breaks.
+			expect(fixed.unreadChangelogs).toEqual([]);
+			expect(onlyLineBreak(await Bun.file(file).text(), lineBreak)).toBe(true);
+			process.chdir(repoRoot);
+			await updateChangelogsForRelease("1.1.0");
+
+			const text = await Bun.file(file).text();
+			expect(text.match(/^## \[[^\]]+\]/gm)).toEqual(["## [Unreleased]", "## [1.1.0]", "## [1.0.0]"]);
+			const [, cut = "", older = ""] = text.split(/^## \[1\.[01]\.0\].*$/m);
+			expect({ cut: cut.includes("- Unreleased item."), older: older.includes("- Shipped item.") }).toEqual({
+				cut: true,
+				older: true,
+			});
+			expect(onlyLineBreak(text, lineBreak)).toBe(true);
+		} finally {
+			process.chdir(cwd);
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	}, 60_000);
+}
