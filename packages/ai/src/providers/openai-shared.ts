@@ -1168,6 +1168,19 @@ export function shouldDropAutoToolChoiceForReasoning(
 	);
 }
 
+/**
+ * Whether a model reads its Responses input append-only: it binds reasoning to the prompt prefix
+ * (`thinking.prefixBinding`) and takes the system prompt as `developer` items. Every earlier input item
+ * of such a model stays unchanged until a compaction; prompt, tool and effort changes are appended.
+ */
+export function isAppendOnlyModel(
+	model: Pick<Model, "api" | "thinking" | "reasoning" | "compat"> | undefined,
+): boolean {
+	if (model?.api !== "openai-responses" || model.thinking?.prefixBinding !== true || !model.reasoning) return false;
+	const compat = model.compat;
+	return !!compat && "supportsDeveloperRole" in compat && compat.supportsDeveloperRole === true;
+}
+
 export function resolveOpenAICompatPolicy<TApi extends Api>(
 	model: Model<TApi>,
 	options: ResolveOpenAICompatPolicyOptions,
@@ -2744,7 +2757,9 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				// An append-only model takes a changed system prompt as a system-role item where it was told.
+				role:
+					msg.role === "developer" && msg.promptChange && isAppendOnlyModel(options.model) ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens

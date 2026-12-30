@@ -10,6 +10,7 @@ import {
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
 import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { sameActiveTools } from "@oh-my-pi/pi-agent-core/wire-tools";
 import {
 	isRecord,
@@ -106,6 +107,11 @@ import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
+import {
+	hasSystemPromptChangeNotice,
+	type SystemPromptChangeDetails,
+	systemPromptChangeNotice,
+} from "./prompt-change-notice";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 import { carriesToolChanges, redefinableTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
@@ -532,6 +538,8 @@ interface CommittedHead {
 	readonly routedToolCommandNames: ReadonlySet<string>;
 	/** Active tool names the head declares. */
 	readonly activeToolNames: readonly string[];
+	/** Active tool names the system prompt was rendered with: a carried tool change moves the declared ones alone. */
+	readonly promptToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
@@ -570,6 +578,8 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** {@link CommittedHead.promptToolNames}. Absent in older entries. */
+	readonly promptToolNames?: readonly string[];
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -592,6 +602,10 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const promptToolNames =
+		Array.isArray(data.promptToolNames) && data.promptToolNames.every(name => typeof name === "string")
+			? (data.promptToolNames as string[])
+			: undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -600,6 +614,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			promptToolNames,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -621,6 +636,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		promptToolNames,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -641,6 +657,8 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.promptToolNames}. */
+	readonly promptToolNames?: readonly string[];
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -694,6 +712,15 @@ export class SessionTools {
 	#headModelKey: string | undefined;
 	/** Live state changed since the current head was folded, and the change is held. */
 	#headDrift = false;
+	/** The prompt-change notice prepared over the current head, for {@link takePromptChangeNotice}. */
+	#promptChangeNotice:
+		| { modelKey: string; headHash: string; notice: CustomMessage<SystemPromptChangeDetails> | undefined }
+		| undefined;
+	/**
+	 * The newest notice a turn start or step took ({@link takePromptChangeNotice}). Until its message is in the
+	 * context, a preparation counts it as told; {@link returnPromptChangeNotice} gives it back.
+	 */
+	#takenPromptChangeNotice: CustomMessage<SystemPromptChangeDetails> | undefined;
 	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
 	readonly #carryRefused = new Set<string>();
 	/** Models whose provider refused to redefine a declared tool, as `provider\0id`. */
@@ -2211,7 +2238,7 @@ export class SessionTools {
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2219,6 +2246,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptToolNames,
 		};
 	}
 
@@ -2230,7 +2258,11 @@ export class SessionTools {
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		restored?: {
+			foldedAtSeq: number;
+			parameterHashes: Readonly<Record<string, string>> | undefined;
+			promptToolNames: readonly string[] | undefined;
+		},
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2245,6 +2277,7 @@ export class SessionTools {
 			toolCommandNames: this.#basePromptToolCommandNames,
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
 			activeToolNames: [...activeToolNames],
+			promptToolNames: [...(restored?.promptToolNames ?? activeToolNames)],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
@@ -2272,7 +2305,11 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
+			{
+				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+				parameterHashes: restored.parameterHashes,
+				promptToolNames: restored.promptToolNames,
+			},
 		);
 		this.#headDrift = true;
 	}
@@ -2695,7 +2732,8 @@ export class SessionTools {
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
 	 * the next user prompt. Same message types as the user-prompt path, so nothing is
-	 * announced twice. Empty when no tool-surface apply ran since the last call.
+	 * announced twice. A prompt change held during the run goes first. Empty when no
+	 * tool-surface apply or held prompt change happened since the last call.
 	 */
 	takeStepNotices(): CustomMessage[] {
 		if (!this.#stepNoticesDue) return [];
@@ -2704,6 +2742,7 @@ export class SessionTools {
 		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
 		if (mount) this.#consumeToolCommandMountProjection(mount);
 		const notices: Array<CustomMessage | undefined> = [
+			this.takePromptChangeNotice(),
 			mount?.notice,
 			this.takePendingToolRosterNotice(),
 			this.takeEvalPreludeNotice(),
@@ -2837,12 +2876,124 @@ export class SessionTools {
 	}
 
 	/**
+	 * Prepares the notice the next turn start takes ({@link takePromptChangeNotice}) for a turn that runs no
+	 * `before_agent_start` preparation, such as a wake that an agent or an extension message starts.
+	 */
+	preparePromptChangeNotice(): Promise<void> {
+		return this.#preparePromptChangeNotice();
+	}
+
+	/** Whether the current head may hold a prompt change its model was not told: preparing a notice may find one. */
+	get promptChangeNoticeMayBeDue(): boolean {
+		return this.#untoldPromptChangeHead() !== undefined;
+	}
+
+	/** {@link #renderPromptChangeNotice} under the tool registry's mutation lock, where a notice may be due. */
+	async #preparePromptChangeNotice(): Promise<void> {
+		if (!this.#untoldPromptChangeHead()) {
+			this.#promptChangeNotice = undefined;
+			return;
+		}
+		try {
+			await this.runToolRegistryMutation(() => this.#renderPromptChangeNotice());
+		} catch (error) {
+			logger.debug("Prompt render for the change notice failed", { error: String(error) });
+		}
+	}
+
+	/**
+	 * The current head where it may hold a prompt change its model was not told: held drift, or a notice told over
+	 * the head that may no longer hold.
+	 */
+	#untoldPromptChangeHead(): CommittedHead | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head) return undefined;
+		if (!this.#headDrift && !hasSystemPromptChangeNotice(head.promptHash, this.#host.agent.state.messages)) {
+			return undefined;
+		}
+		return head;
+	}
+
+	/**
+	 * Renders the live instructions with the tools and surface the current head's prompt was rendered with, where
+	 * the head may hold a prompt change its model was not told, and prepares the notice of it. The caller holds the
+	 * tool registry's mutation lock. An earlier preparation's notice stays takeable until this one has its own: a
+	 * turn start or a step that comes while this renders takes that one.
+	 */
+	async #renderPromptChangeNotice(): Promise<void> {
+		const head = this.#untoldPromptChangeHead();
+		if (!head) {
+			this.#promptChangeNotice = undefined;
+			return;
+		}
+		try {
+			const rendered = await this.#renderHead([...head.promptToolNames], head.surface, head.signature ?? "");
+			if (!rendered) return;
+			const mask = this.#host.sessionManager.storeMask();
+			const notice = systemPromptChangeNotice(head, rendered.built.systemPrompt, this.#promptChangeContext(), mask);
+			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
+		} catch (error) {
+			logger.debug("Prompt render for the change notice failed", { error: String(error) });
+		}
+	}
+
+	/**
+	 * What a new notice is told over: the context, and the newest taken notice while its message is not in it yet
+	 * (a turn that starts takes its input into the context only as its first request goes out).
+	 */
+	#promptChangeContext(): readonly AgentMessage[] {
+		const messages = this.#host.agent.state.messages;
+		const taken = this.#takenPromptChangeNotice;
+		if (!taken) return messages;
+		if (messages.includes(taken)) {
+			this.#takenPromptChangeNotice = undefined;
+			return messages;
+		}
+		return [...messages, taken];
+	}
+
+	/**
+	 * The hidden notice holding the whole prompt the live instructions render, when the head holds a change of it
+	 * that its model was not told (see `prompt-change-notice.ts`). None where the next model call folds the change.
+	 */
+	takePromptChangeNotice(): CustomMessage<SystemPromptChangeDetails> | undefined {
+		const prepared = this.#promptChangeNotice;
+		this.#promptChangeNotice = undefined;
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!prepared || prepared.modelKey !== head?.modelKey || prepared.headHash !== head.promptHash) return undefined;
+		// Held drift the next model call folds is told by that fold.
+		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
+		if (prepared.notice) this.#takenPromptChangeNotice = prepared.notice;
+		return prepared.notice;
+	}
+
+	/**
+	 * Gives back the notice {@link takePromptChangeNotice} returned, where it is one of `unsent`, the input of a turn
+	 * that did not start: the next turn start or step takes it. Nothing changes where its message reached the context,
+	 * or where a later preparation holds a notice of its own, which holds the whole newer prompt.
+	 */
+	returnPromptChangeNotice(unsent: readonly AgentMessage[]): void {
+		const notice = this.#takenPromptChangeNotice;
+		if (!notice || !unsent.includes(notice)) return;
+		this.#takenPromptChangeNotice = undefined;
+		if (this.#host.agent.state.messages.includes(notice)) return;
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head || head.promptHash !== notice.details?.headHash) return;
+		const prepared = this.#promptChangeNotice;
+		if (prepared?.notice && prepared.modelKey === head.modelKey && prepared.headHash === head.promptHash) return;
+		this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
+		this.#stepNoticesDue = true;
+	}
+
+	/**
 	 * Builds the hidden notice of skills the live registry has gained, changed or lost since the system
 	 * prompt and the notices still in context listed them. A changed description is announced again
 	 * because the model routes on it. Gated like the prompt's skill list: `skillful` on and an enabled
 	 * tool, top-level or mounted as a command, that reads `skill://`.
 	 */
 	takeSkillNotice(): CustomMessage<SkillNoticeDetails> | undefined {
+		// An append-only model is told a changed skill list with its whole prompt ({@link takePromptChangeNotice}).
+		if (isAppendOnlyModel(this.#host.model())) return undefined;
 		if (cfgSkillful.get(this.#host.settings) !== true) return undefined;
 		if (!this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)))) return undefined;
 		const promptHidden = this.#promptSurface.hiddenSkillNames;
@@ -3329,8 +3480,14 @@ export class SessionTools {
 				// Held only when it would change what the head sends: a theme or keybinding change
 				// renders the same bytes, and reverting a setting clears what it held.
 				this.#headDrift = await this.#liveHeadDiffers();
-				// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
-				if (this.#headDrift) this.#stepNoticesDue = true;
+				// A held input change can reshape declared tools (e.g. a setting rewrites a schema), and a
+				// run in progress tells a held prompt change at its next step (see `takeStepNotices`).
+				if (this.#headDrift) {
+					this.#stepNoticesDue = true;
+					await this.#renderPromptChangeNotice();
+					// A step that came while the notice rendered took the earlier one, or none: this one goes at the next.
+					if (this.#promptChangeNotice?.notice) this.#stepNoticesDue = true;
+				}
 				return;
 			}
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
@@ -3446,6 +3603,7 @@ export class SessionTools {
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
 	): Promise<SystemPromptPreparation> {
+		await this.#preparePromptChangeNotice();
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 

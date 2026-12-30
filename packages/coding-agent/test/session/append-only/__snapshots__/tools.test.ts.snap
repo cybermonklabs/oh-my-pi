@@ -1,0 +1,6750 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`tool-added / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After adding the tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "After adding the tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "One more turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "lookup_record": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "i": {
+            "type": "string",
+          },
+          "key": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "i",
+          "key",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`tool-added / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After adding the tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After adding the tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "One more turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "pty",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`tool-added-with-pattern / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After adding the tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "After adding the tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "One more turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "lookup_record": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "i": {
+            "type": "string",
+          },
+          "key": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "i",
+          "key",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After adding the tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After adding the tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "One more turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "pty",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`tool-removed / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "lookup_record",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Try the removed tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_removal",
+              },
+            ],
+            "role": "system",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "lookup_record",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "Try the removed tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_removal",
+              },
+            ],
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "id": "toolu_2",
+                "input": {
+                  "i": "Look up a record",
+                  "key": "A",
+                },
+                "name": "lookup_record",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "content": [
+                  {
+                    "text": "Tool lookup_record not found",
+                    "type": "text",
+                  },
+                ],
+                "is_error": true,
+                "tool_use_id": "toolu_2",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "lookup_record",
+        "goal",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "lookup_record": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "i": {
+            "type": "string",
+          },
+          "key": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "i",
+          "key",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`tool-removed / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+          {
+            "definition": "lookup_record",
+            "name": "lookup_record",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+        "lookup_record",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e4ba6534e3a6567a (183 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Try the removed tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+          {
+            "definition": "lookup_record",
+            "name": "lookup_record",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+        "lookup_record",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "function_call",
+        "function_call_output",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e4ba6534e3a6567a (183 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Try the removed tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Look up a record","key":"A"}",
+            "call_id": "call_2",
+            "name": "lookup_record",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_2",
+            "output": "Tool lookup_record not found",
+            "type": "function_call_output",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+          {
+            "definition": "lookup_record",
+            "name": "lookup_record",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+        "lookup_record",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "pty",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "lookup_record": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "i": {
+            "type": "string",
+          },
+          "key": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "i",
+          "key",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`tool-added-by-settings / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "definition": "edit",
+            "name": "edit",
+          },
+          {
+            "definition": "eval",
+            "name": "eval",
+          },
+          {
+            "definition": "glob",
+            "name": "glob",
+          },
+          {
+            "definition": "grep",
+            "name": "grep",
+          },
+          {
+            "definition": "task",
+            "name": "task",
+          },
+          {
+            "definition": "wait",
+            "name": "wait",
+          },
+          {
+            "definition": "web_search",
+            "name": "web_search",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "write",
+            "name": "write",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 5,
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "eval",
+        "glob",
+        "grep",
+        "task",
+        "wait",
+        "web_search",
+        "write",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After enabling the todo tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "todo",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "definition": "edit",
+            "name": "edit",
+          },
+          {
+            "definition": "eval",
+            "name": "eval",
+          },
+          {
+            "definition": "glob",
+            "name": "glob",
+          },
+          {
+            "definition": "grep",
+            "name": "grep",
+          },
+          {
+            "definition": "task",
+            "name": "task",
+          },
+          {
+            "definition": "wait",
+            "name": "wait",
+          },
+          {
+            "definition": "web_search",
+            "name": "web_search",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "write",
+            "name": "write",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "todo",
+            "name": "todo",
+          },
+        ],
+      },
+      "systemBlocks": 5,
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "eval",
+        "glob",
+        "grep",
+        "task",
+        "wait",
+        "web_search",
+        "write",
+        "goal",
+        "todo",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "After enabling the todo tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "todo",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After the hold deadline.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "definition": "edit",
+            "name": "edit",
+          },
+          {
+            "definition": "eval",
+            "name": "eval",
+          },
+          {
+            "definition": "glob",
+            "name": "glob",
+          },
+          {
+            "definition": "grep",
+            "name": "grep",
+          },
+          {
+            "definition": "task",
+            "name": "task",
+          },
+          {
+            "definition": "wait",
+            "name": "wait",
+          },
+          {
+            "definition": "web_search",
+            "name": "web_search",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "write",
+            "name": "write",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "todo",
+            "name": "todo",
+          },
+        ],
+      },
+      "systemBlocks": 5,
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "eval",
+        "glob",
+        "grep",
+        "task",
+        "wait",
+        "web_search",
+        "write",
+        "goal",
+        "todo",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "edit": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "input",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "eval": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "language": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "py",
+              "js",
+            ],
+            "type": "string",
+          },
+          "reset": {
+            "description": "<authored prose 1>",
+            "type": "boolean",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+          "title": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "language",
+          "code",
+        ],
+        "type": "object",
+      },
+    },
+    "glob": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "gitignore": {
+            "type": "boolean",
+          },
+          "hidden": {
+            "type": "boolean",
+          },
+          "limit": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+          "path": {
+            "type": "string",
+          },
+        },
+        "required": [],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "grep": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "case": {
+            "type": "boolean",
+          },
+          "gitignore": {
+            "type": "boolean",
+          },
+          "path": {
+            "type": "string",
+          },
+          "pattern": {
+            "type": "string",
+          },
+          "skip": {
+            "type": [
+              "number",
+              "null",
+            ],
+          },
+        },
+        "required": [
+          "pattern",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+    "task": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "string",
+          },
+          "tasks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "agent": {
+                  "type": "string",
+                },
+                "name": {
+                  "type": "string",
+                },
+                "solutionSpace": {
+                  "type": "string",
+                },
+                "task": {
+                  "type": "string",
+                },
+                "wake": {
+                  "enum": [
+                    "each",
+                    "all",
+                  ],
+                  "type": "string",
+                },
+              },
+              "required": [
+                "task",
+                "solutionSpace",
+              ],
+              "type": "object",
+            },
+            "type": "array",
+          },
+          "wake": {
+            "enum": [
+              "each",
+              "all",
+            ],
+            "type": "string",
+          },
+        },
+        "required": [
+          "context",
+          "tasks",
+        ],
+        "type": "object",
+      },
+    },
+    "todo": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "type": "string",
+            },
+            "type": "array",
+          },
+          "list": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "items": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "minItems": 1,
+                  "type": "array",
+                },
+                "phase": {
+                  "type": "string",
+                },
+              },
+              "required": [
+                "phase",
+                "items",
+              ],
+              "type": "object",
+            },
+            "type": "array",
+          },
+          "op": {
+            "enum": [
+              "init",
+              "start",
+              "done",
+              "rm",
+              "drop",
+              "append",
+              "view",
+            ],
+            "type": "string",
+          },
+          "phase": {
+            "type": "string",
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "items": {
+                  "type": "string",
+                },
+                "type": "array",
+              },
+            ],
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "wait": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object",
+      },
+    },
+    "web_search": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "type": "number",
+          },
+          "max_tokens": {
+            "type": "number",
+          },
+          "num_search_results": {
+            "type": "number",
+          },
+          "query": {
+            "type": "string",
+          },
+          "recency": {
+            "enum": [
+              "day",
+              "week",
+              "month",
+              "year",
+            ],
+            "type": "string",
+          },
+          "temperature": {
+            "type": "number",
+          },
+        },
+        "required": [
+          "query",
+        ],
+        "type": "object",
+      },
+    },
+    "write": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string",
+          },
+          "path": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+          "content",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+          {
+            "definition": "edit",
+            "name": "edit",
+            "type": "custom",
+          },
+          {
+            "definition": "eval",
+            "name": "eval",
+            "type": "function",
+          },
+          {
+            "definition": "glob",
+            "name": "glob",
+            "type": "function",
+          },
+          {
+            "definition": "grep",
+            "name": "grep",
+            "type": "function",
+          },
+          {
+            "definition": "task",
+            "name": "task",
+            "type": "function",
+          },
+          {
+            "definition": "wait",
+            "name": "wait",
+            "type": "function",
+          },
+          {
+            "definition": "web_search",
+            "name": "web_search",
+            "type": "function",
+          },
+          {
+            "definition": "write",
+            "name": "write",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "eval",
+        "glob",
+        "grep",
+        "task",
+        "wait",
+        "web_search",
+        "write",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:c527e8e43ccc9bce (197 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After enabling the todo tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+          {
+            "definition": "edit",
+            "name": "edit",
+            "type": "custom",
+          },
+          {
+            "definition": "eval",
+            "name": "eval",
+            "type": "function",
+          },
+          {
+            "definition": "glob",
+            "name": "glob",
+            "type": "function",
+          },
+          {
+            "definition": "grep",
+            "name": "grep",
+            "type": "function",
+          },
+          {
+            "definition": "task",
+            "name": "task",
+            "type": "function",
+          },
+          {
+            "definition": "wait",
+            "name": "wait",
+            "type": "function",
+          },
+          {
+            "definition": "web_search",
+            "name": "web_search",
+            "type": "function",
+          },
+          {
+            "definition": "write",
+            "name": "write",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "eval",
+        "glob",
+        "grep",
+        "task",
+        "wait",
+        "web_search",
+        "write",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:c527e8e43ccc9bce (197 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After enabling the todo tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "After the hold deadline.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+          {
+            "definition": "edit",
+            "name": "edit",
+            "type": "custom",
+          },
+          {
+            "definition": "eval",
+            "name": "eval",
+            "type": "function",
+          },
+          {
+            "definition": "glob",
+            "name": "glob",
+            "type": "function",
+          },
+          {
+            "definition": "grep",
+            "name": "grep",
+            "type": "function",
+          },
+          {
+            "definition": "task",
+            "name": "task",
+            "type": "function",
+          },
+          {
+            "definition": "wait",
+            "name": "wait",
+            "type": "function",
+          },
+          {
+            "definition": "web_search",
+            "name": "web_search",
+            "type": "function",
+          },
+          {
+            "definition": "write",
+            "name": "write",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "eval",
+        "glob",
+        "grep",
+        "task",
+        "wait",
+        "web_search",
+        "write",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "pty",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "edit": {
+      "description": "<authored prose 1>",
+      "format": {
+        "definition": "sha256:b42ccb1b9a5e8d97 (450 chars)",
+        "syntax": "lark",
+        "type": "grammar",
+      },
+    },
+    "eval": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "language": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "py",
+              "js",
+            ],
+            "type": "string",
+          },
+          "reset": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+        },
+        "required": [
+          "language",
+          "code",
+          "title",
+          "timeout",
+          "reset",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "glob": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "gitignore": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "hidden": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+        },
+        "required": [
+          "path",
+          "hidden",
+          "gitignore",
+          "limit",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "grep": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "case": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "gitignore": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pattern": {
+            "type": "string",
+          },
+          "skip": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+        },
+        "required": [
+          "pattern",
+          "path",
+          "case",
+          "gitignore",
+          "skip",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "task": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "string",
+          },
+          "tasks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "agent": {
+                  "type": "string",
+                },
+                "name": {
+                  "type": "string",
+                },
+                "solutionSpace": {
+                  "type": "string",
+                },
+                "task": {
+                  "type": "string",
+                },
+                "wake": {
+                  "enum": [
+                    "each",
+                    "all",
+                  ],
+                  "type": "string",
+                },
+              },
+              "required": [
+                "task",
+                "solutionSpace",
+              ],
+              "type": "object",
+            },
+            "type": "array",
+          },
+          "wake": {
+            "enum": [
+              "each",
+              "all",
+            ],
+            "type": "string",
+          },
+        },
+        "required": [
+          "context",
+          "tasks",
+        ],
+        "type": "object",
+      },
+      "strict": false,
+    },
+    "wait": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "web_search": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "max_tokens": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "num_search_results": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "query": {
+            "type": "string",
+          },
+          "recency": {
+            "anyOf": [
+              {
+                "enum": [
+                  "day",
+                  "week",
+                  "month",
+                  "year",
+                ],
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+        },
+        "required": [
+          "query",
+          "recency",
+          "limit",
+          "max_tokens",
+          "temperature",
+          "num_search_results",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "write": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string",
+          },
+          "path": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+          "content",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`declaration-changed / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:b178c9b3dec98ec0 (297 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After changing the bash timeout.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:b178c9b3dec98ec0 (297 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After changing the bash timeout.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After the hold deadline.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`declaration-changed / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:b178c9b3dec98ec0 (297 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After changing the bash timeout.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:b178c9b3dec98ec0 (297 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "After changing the bash timeout.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "After the hold deadline.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "pty",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`strict-fallback / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First request with strict tools.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Request with the new tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Request rejected for its strict tools.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "system",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "tool": {
+                  "name": "lookup_record",
+                  "type": "tool_reference",
+                },
+                "type": "tool_addition",
+              },
+            ],
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "Request rejected for its strict tools.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 3",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Request after the fallback.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+          {
+            "defer_loading": true,
+            "definition": "lookup_record",
+            "name": "lookup_record",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+        "lookup_record",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "lookup_record": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "i": {
+            "type": "string",
+          },
+          "key": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "i",
+          "key",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`strict-fallback / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Request rejected for its strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Request rejected for its strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read (2)",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash (2)",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Request rejected for its strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 4",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Request after the fallback.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "stream_options": {
+          "include_obfuscation": false,
+        },
+        "tools": [
+          {
+            "definition": "read (2)",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash (2)",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "pty",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "bash (2)": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "pattern": "^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read (2)": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;

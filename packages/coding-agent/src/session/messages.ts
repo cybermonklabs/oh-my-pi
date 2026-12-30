@@ -489,6 +489,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
 
+/** Custom message type of the hidden notice that tells the model its whole system prompt after a held change. */
+export const SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE = "system-prompt-change";
+
 /** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
 export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
 
@@ -1378,6 +1381,9 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;
 			const converted = convertMessageToLlm(m);
+			if (converted?.role === "developer" && m.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) {
+				return [{ ...converted, promptChange: true }];
+			}
 			return converted ? [converted] : [];
 		}
 		case "hookMessage": {

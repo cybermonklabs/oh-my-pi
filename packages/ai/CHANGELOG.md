@@ -7,6 +7,7 @@
 - `UserMessage` has an optional `tag`, a caller's correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `LiveSteerClaim` has an optional `markSent()`, called once live steering was sent to the provider ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `StreamOptions.onSend` tells when a request goes out, for each model that `reportsSend()` names.
+- `DeveloperMessage.promptChange` marks a hidden developer message that restates the system prompt. A model that reads its Responses input append-only (`isAppendOnlyModel` in `providers/openai-shared`: the GPT-6.2 class, which binds reasoning to the prompt prefix) receives it as a `developer` item; other models receive it as a user item, as before.
 
 ### Fixed
 
