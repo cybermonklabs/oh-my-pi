@@ -19,6 +19,8 @@ mod env_cwd;
 mod output_drain;
 mod process_control;
 mod redirections;
+mod read_runaway;
+mod read_runaway_kit;
 mod session;
 mod urlmap;
 
