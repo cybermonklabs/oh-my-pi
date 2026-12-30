@@ -436,6 +436,23 @@ describe("worker model registry mirror", () => {
 		expect(await probe.find(registry, DYNAMIC_PROVIDER, "static-dyn")).toBeUndefined();
 	});
 
+	it("shares one record of cooling models: each side passes over what the other cooled, and the later end stands", async () => {
+		const start = Date.now();
+		const route = "openai/gpt-4o";
+		registry.suppressSelector(route, start + 60_000, { cause: "usage: weekly limit" });
+		expect(await probe.cooldown(registry, route)).toEqual({ untilMs: start + 60_000, cause: "usage: weekly limit" });
+
+		// A shorter end the worker records answers with main's longer one, before any update of main's.
+		registry.suppressSelector(route, start + 3_600_000, { cause: "usage: weekly limit" });
+		expect((await probe.suppress(registry, route, start + 300_000)).untilMs).toBe(start + 3_600_000);
+
+		await probe.suppress(registry, "openai/gpt-4o-mini", start + 300_000);
+		expect(registry.selectorSuppression("openai/gpt-4o-mini")).toEqual({
+			untilMs: start + 300_000,
+			cause: "error: 502",
+		});
+	});
+
 	it("keeps main the only source of runtime registrations", async () => {
 		expect(await probe.registerLocally(registry, "unit-worker-local")).toBe(false);
 		expect(registry.find("unit-worker-local", "worker-local-model")).toBeUndefined();

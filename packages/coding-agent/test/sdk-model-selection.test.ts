@@ -47,7 +47,10 @@ import {
 	installRetryFallbackRole,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -967,6 +970,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 		expect(modelKey(revived.model)).toBe(RUNTIME);
 		expect(chainFor(revived)).toEqual(empty);
+	});
+
+	test("a resume asks for the model picked for the session, not the fallback that served last", async () => {
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		const env = authed(["anthropic", "openai"]);
+		const PICKED = "openai/gpt-4o";
+		sessionManager.appendModelChange(SONNET, "default");
+		sessionManager.appendModelChange(PICKED, TEMPORARY_MODEL_CHANGE_ROLE);
+		sessionManager.appendModelChange(SONNET, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: PICKED, trigger: "request-error" },
+		});
+		const { session } = await start({ ...env, settings: withRoles({ default: SONNET }), sessionManager });
+		expect(modelKey(session.model)).toBe(PICKED);
 	});
 
 	test.each(["pending", "failed"])(

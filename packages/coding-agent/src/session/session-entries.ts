@@ -329,9 +329,10 @@ export interface ModelFallbackCause {
 	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
 	 * - `usage-preflight`: usage health moved the request before it was sent.
 	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `effort-cap`: `from` has no effort at or under the session's effort cap.
 	 */
-	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential";
-	/** The failed turn's error, or the usage or credential condition. */
+	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential" | "effort-cap";
+	/** The failed turn's error, or the usage, credential or effort-cap condition. */
 	reason?: string;
 }
 
@@ -341,10 +342,34 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a retry-fallback model rather than the configured model. */
+	/**
+	 * True when this transition selected a model other than the requested one: a run's route moving onto a fallback
+	 * (an older build's transcript may also flag a model that replaced the requested one at startup). The return to
+	 * the requested model is recorded unflagged under the same fallback role, with {@link fallbackReturn}.
+	 */
 	resolvedModelIsFallback?: boolean;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;
+	/**
+	 * Set on the entry a run's route writes when it goes back to the requested model after a recorded move to a
+	 * fallback: unflagged, under the fallback role, naming the requested model. A context promotion writes the same
+	 * role unflagged without it, so restores tell the two apart by this field alone ({@link isRouterModelChange}).
+	 */
+	fallbackReturn?: true;
+}
+
+/**
+ * Whether the router wrote `entry` for its route: under the fallback role ({@link EPHEMERAL_MODEL_CHANGE_ROLE}), a
+ * move to a fallback (flagged `resolvedModelIsFallback`) or the return to the requested model
+ * ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested model's own entry, under its
+ * own role, decides what a resumed or revived session uses. A flagged entry of another role (an older build's
+ * startup replacement under the role it was started for) is no router record: restores read it as before.
+ */
+export function isRouterModelChange(entry: ModelChangeEntry): boolean {
+	return (
+		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+		(entry.resolvedModelIsFallback === true || entry.fallbackReturn === true)
+	);
 }
 
 /** Agent sampling knobs that users can override for one session. */

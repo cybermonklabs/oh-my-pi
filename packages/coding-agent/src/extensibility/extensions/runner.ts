@@ -35,12 +35,13 @@ import { isProjectTrusted, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
-import { type Settings, withActiveSettings } from "../../config/settings";
+import { Settings, withActiveSettings } from "../../config/settings";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import { ModelRouter } from "../../session/model-router";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker, type ApprovalMode } from "../../tools/approval";
@@ -698,6 +699,7 @@ export class ExtensionRunner {
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
 	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
+	#modelRouter?: ModelRouter;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
@@ -1024,6 +1026,20 @@ export class ExtensionRunner {
 	 */
 	get cwd(): string {
 		return this.sessionManager.getCwd();
+	}
+
+	/** Binds the session's router, which writes what `ctx.models.recordFailure` records to its transcript. */
+	setModelRouter(router: ModelRouter): void {
+		this.#modelRouter = router;
+	}
+
+	/** The bound router; before a session binds one, a router over this runner's registry. */
+	#router(): ModelRouter {
+		this.#modelRouter ??= new ModelRouter({
+			registry: this.modelRegistry,
+			settings: this.settings ?? Settings.isolated(),
+		});
+		return this.#modelRouter;
 	}
 
 	/**
@@ -2291,7 +2307,7 @@ export class ExtensionRunner {
 			get model() {
 				return getModel();
 			},
-			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, () => this.#router()),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),

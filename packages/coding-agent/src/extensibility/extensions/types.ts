@@ -673,15 +673,16 @@ export interface CompactOptions {
 // access). Field overlap is incidental; merging into a base would require
 // hooks to widen their public contract.
 /**
- * Read-only model query facade exposed at `ctx.models`. Lets an extension select a
+ * Model query facade exposed at `ctx.models`. Lets an extension select a
  * model the same way core does — list authenticated models, read the session model,
  * resolve a model string or role alias, and compare model families — without reaching
- * into the mutable registry or re-implementing matching/family heuristics.
+ * into the mutable registry or re-implementing matching/family heuristics. Its one write,
+ * {@link recordFailure}, switches nothing.
  */
 export interface ExtensionModelQuery {
 	/** Authenticated models available this session (the same set `--model` selection sees). */
 	list(): Model[];
-	/** The current session model, if one is set. */
+	/** The model serving the session, if one is set: the one it asked for, or a fallback of it. */
 	current(): Model | undefined;
 	/**
 	 * Resolve a model string (`provider/id`, bare id) or role alias (`@slow`, a
@@ -696,6 +697,16 @@ export interface ExtensionModelQuery {
 	 * identity. Compare it; do not persist it (the vocabulary tracks new releases).
 	 */
 	family(model: Model): string;
+	/**
+	 * Records a failure of `model` that Oh My Pi did not classify itself, for example a content filter that ended a
+	 * reply after it sent text. The model cools until `untilMs` (epoch ms), else for as long as `reason` reads as
+	 * (5 minutes when it names no known limit), and a longer cooldown it already has stands. The session's next run
+	 * then goes to the next model of its chain, and back once the cooldown ends. The other sessions of the process
+	 * read the same record. Returns the cooldown's end.
+	 */
+	recordFailure(model: Model, failure: { reason: string; untilMs?: number }): number;
+	/** When the cooldown that keeps requests off `model` ends (epoch ms), or undefined while none runs. */
+	cooldownUntil(model: Model): number | undefined;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */

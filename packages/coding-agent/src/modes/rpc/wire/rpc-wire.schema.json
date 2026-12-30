@@ -4475,6 +4475,11 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"stop": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
 				}
 			},
 			"required": [
@@ -5376,8 +5381,21 @@
 					"type": "integer"
 				},
 				"code": {
-					"const": "cost_cap",
-					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request."
+					"enum": [
+						"cost_cap",
+						"model_cooldown",
+						"no_route"
+					],
+					"type": "string",
+					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing."
+				},
+				"route": {
+					"type": "string",
+					"description": "For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for."
+				},
+				"retryAtMs": {
+					"type": "integer",
+					"description": "When to try again (epoch ms): for `model_cooldown`, when that cooldown ends."
 				}
 			},
 			"required": [

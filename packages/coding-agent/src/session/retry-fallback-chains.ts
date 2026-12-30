@@ -15,7 +15,6 @@ import {
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
-import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -51,18 +50,6 @@ export interface RetryFallbackResolutionContext {
 	chains: RetryFallbackChains;
 	getModelRole(role: string): string | undefined;
 	modelLookup: RetryFallbackModelLookup;
-}
-
-/** Active retry fallback state retained until the primary can be restored. */
-export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
-	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
-	pinned: boolean;
-	/**
-	 * Set once a turn on the fallback target settles successfully. Until then the
-	 * switch is only a routing decision — nothing has been produced by the new
-	 * model, so no observer may report the run as having used it.
-	 */
-	served?: boolean;
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */

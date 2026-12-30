@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- A prompt that no model can serve ends with a reason a host can act on: RPC `prompt_result` and ACP errors carry `code: "model_cooldown"` with the model's `route` and `retryAtMs`, or `code: "no_route"`, and `agent_end` carries the same `stop`.
+
+- Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
+
+### Changed
+
+- A session keeps the model you asked for apart from the fallback that serves it: `/model`, saved defaults, prewalk, resume and new subagents use the model you asked for, and your thinking level survives fallbacks and returns.
+- After a fallback, a running task goes back to the model you asked for at the first turn after its cooldown ends, in the same prompt. `retry.fallbackRevertPolicy: never` still keeps the fallback.
+- A model you pick while a task runs takes over at the task's next turn instead of its next request.
+- A session returns to a model that refused its content 5 minutes after the refusal instead of staying on the fallback.
+- When every model of a turn is cooling, the turn waits for the first one within `retry.maxDelayMs` instead of failing.
+- A model that failed in one session is skipped by the other sessions and subagents of the process until its cooldown ends, also after a resume. Refreshing the model list or picking the model no longer lifts the cooldown. A session with no other model is not held back by a cooldown whose end the provider did not state.
+
+### Fixed
+
+- `retry.usageAwareFallback` checks the model a `before_agent_start` handler switched to instead of the one before it, for prompts and for custom messages that start a turn. A prompt the check refuses no longer loses the context queued for it.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

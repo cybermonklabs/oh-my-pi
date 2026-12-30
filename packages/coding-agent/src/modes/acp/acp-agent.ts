@@ -85,6 +85,7 @@ import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../se
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
+import { routeStopError } from "../rpc/rpc-prompt-results";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
@@ -2579,6 +2580,7 @@ export class AcpAgent implements Agent {
 		if (cancelRequested) {
 			return "cancelled";
 		}
+		if (event.stop) return RequestError.internalError(routeStopError(event.stop), event.stop.reason);
 		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
 		switch (lastAssistant?.stopReason) {
 			case "aborted":
@@ -2731,7 +2733,7 @@ export class AcpAgent implements Agent {
 		];
 
 		const models = session.getAvailableModels();
-		const currentModel = session.model;
+		const currentModel = session.requestedModel ?? session.model;
 		if (models.length > 0) {
 			configOptions.push({
 				id: MODEL_CONFIG_ID,
@@ -2753,7 +2755,7 @@ export class AcpAgent implements Agent {
 			category: "thought_level",
 			type: "select",
 			currentValue: this.#toThinkingConfigValue(
-				session.model?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
+				currentModel?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
 			),
 			options: this.#buildThinkingOptions(session),
 		});
@@ -2888,8 +2890,9 @@ export class AcpAgent implements Agent {
 			const model = resolveExactModelIdentity(identity, session.modelRegistry);
 			try {
 				if (!model) logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
-				else if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
-				else await session.setModelTemporary(model, thinkingLevel);
+				else if (routedModelsAreEqual(session.requestedModel ?? session.model, model)) {
+					session.setThinkingLevel(thinkingLevel);
+				} else await session.setModelTemporary(model, thinkingLevel);
 			} catch (error) {
 				// Keep the session loadable when the pre-plan model lost its credentials.
 				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
@@ -2929,7 +2932,7 @@ export class AcpAgent implements Agent {
 		const { session } = record;
 		const state = session.getPlanModeState();
 		if (state?.enabled) {
-			const current = session.model;
+			const current = session.requestedModel ?? session.model;
 			const resolved = session.resolveRoleModelWithThinking("plan");
 			if (!resolved.model) return;
 			if (current && !record.prePlanModel) {
@@ -2945,7 +2948,7 @@ export class AcpAgent implements Agent {
 			}
 		} else if (record.prePlanModel) {
 			const { model, thinkingLevel } = record.prePlanModel;
-			if (routedModelsAreEqual(session.model, model)) {
+			if (routedModelsAreEqual(session.requestedModel ?? session.model, model)) {
 				session.setThinkingLevel(thinkingLevel);
 			} else {
 				await session.setModelTemporary(model, thinkingLevel);

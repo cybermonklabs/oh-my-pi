@@ -600,7 +600,10 @@ export async function resolveEffectiveSubagentPolicy(
 		settingsOverride: agentModelOverrides[agentName],
 		agentModel: effectiveAgent.model,
 		settings: request.session.settings,
-		activeModelPattern: parentActiveModelPattern,
+		// A spawn that inherits its model asks for what this session asks for, not for a fallback serving it now.
+		activeModelPattern: perCallModelGrants
+			? undefined
+			: (request.session.getRequestedModelString?.() ?? parentActiveModelPattern),
 		fallbackModelPattern: request.session.getModelString?.(),
 	};
 	// Role identity and patterns come from one call so they cannot be derived

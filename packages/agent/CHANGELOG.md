@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Agent.setRouteHook` lets a host choose the model that serves each run once, before the run records or sends anything, make the run wait, or end it with a reason (`agent_end.stop`), and hand a task to another model at a turn boundary.
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed

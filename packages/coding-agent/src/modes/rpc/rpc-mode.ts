@@ -1027,9 +1027,11 @@ type RpcSessionLookup = Pick<AgentSession["sessionManager"], "getCwd" | "getSess
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "messages" | "model" | "setModel"
-> & {
-	sessionManager: RpcSessionLookup & Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
-};
+> &
+	Partial<Pick<AgentSession, "requestedModel">> & {
+		sessionManager: RpcSessionLookup &
+			Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
+	};
 
 /** Where `open_session` lands, decided by {@link findRpcOpenSessionTarget} before anything changes. */
 export interface RpcOpenSessionTarget {
@@ -1109,7 +1111,9 @@ export async function openRpcSession(
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await session.setModel(model);
+	if (!cancelled && model && !routedModelsAreEqual(session.requestedModel ?? session.model, model)) {
+		await session.setModel(model);
+	}
 	return {
 		cancelled,
 		resumed: !cancelled && resume !== null,
@@ -2445,7 +2449,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								});
 							},
 							notifyConfigChanged: async () => {
-								output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+								output({
+									type: "config_update",
+									model: session.requestedModel ?? session.model,
+									thinkingLevel: session.thinkingLevel,
+								});
 							},
 						});
 						if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);

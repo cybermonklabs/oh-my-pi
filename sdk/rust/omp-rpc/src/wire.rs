@@ -4242,6 +4242,8 @@ pub struct AgentEndEvent {
 	pub telemetry: Option<Map<String, Value>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub coverage: Option<Map<String, Value>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4724,9 +4726,15 @@ pub struct PromptError {
 	pub model: Option<String>,
 	#[serde(rename = "httpStatus", default, skip_serializing_if = "Option::is_none")]
 	pub http_status: Option<i64>,
-	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
+	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub code: Option<LitCostCap>,
+	pub code: Option<PromptErrorCode>,
+	/// For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub route: Option<String>,
+	/// When to try again (epoch ms): for `model_cooldown`, when that cooldown ends.
+	#[serde(rename = "retryAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub retry_at_ms: Option<i64>,
 }
 
 /// Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.
@@ -6691,23 +6699,23 @@ impl LogoutAccountType {
 	}
 }
 
-/// The constant `"cost_cap"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct LitCostCap;
-
-impl Serialize for LitCostCap {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		serializer.serialize_str("cost_cap")
-	}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptErrorCode {
+	#[serde(rename = "cost_cap")]
+	CostCap,
+	#[serde(rename = "model_cooldown")]
+	ModelCooldown,
+	#[serde(rename = "no_route")]
+	NoRoute,
 }
 
-impl<'de> Deserialize<'de> for LitCostCap {
-	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		let value = Value::deserialize(deserializer)?;
-		if value.as_str() == Some("cost_cap") {
-			Ok(Self)
-		} else {
-			Err(D::Error::custom(format!("expected \"cost_cap\", got {value}")))
+impl PromptErrorCode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::CostCap => "cost_cap",
+			Self::ModelCooldown => "model_cooldown",
+			Self::NoRoute => "no_route",
 		}
 	}
 }

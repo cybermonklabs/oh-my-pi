@@ -136,6 +136,55 @@ export type AgentBeforeModelCall = (
 	signal?: AbortSignal,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
+/**
+ * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`). The run's `agent_end` carries it
+ * (`stop`), so every caller that started the run reads one code:
+ * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
+ *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
+ * - `no_route`: no route the run may take can serve it and none is cooling: each is above the run's effort cap or
+ *   held back by the host's own tests, and none lacks only a key. `route` names the model the run was asked for.
+ */
+export interface AgentRouteStop {
+	code: "model_cooldown" | "no_route";
+	/** Owner-facing text naming the route, and its deadline for a cooldown. */
+	reason: string;
+	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
+	retryable: boolean;
+	/** The route the stop names (`provider/id` with its `@upstream`): the one cooling, or the model asked for. */
+	route: string;
+	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
+	retryAtMs?: number;
+}
+
+/**
+ * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
+ * - `model`: every request of the run goes to `model`.
+ * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
+ * - `blocked`: no route can serve within the host's bound; the run ends where it would send its first request, on an
+ *   error turn with the stop's reason: its input is recorded and nothing is sent (a resumed tail of
+ *   unpaired tool calls runs first, so their results pair with them). Its `agent_end` carries the stop.
+ */
+export type AgentRouteChoice = { model: Model } | { wait: number } | { blocked: AgentRouteStop };
+
+/** A host's choice of the route that serves each run. */
+export interface AgentRouteHook {
+	/**
+	 * Asked once per run, before its first request, with the run's abort signal. A
+	 * host whose state follows the model (provider sessions, prompt, history) switches it here: the run goes on
+	 * from the messages the agent holds when the hook answers another model than the one the run started on. An answer
+	 * given at once (not a `Promise`) adds no asynchronous step before that request.
+	 */
+	choose(signal: AbortSignal): AgentRouteChoice | Promise<AgentRouteChoice>;
+	/** Whether the run leaves its route before the request that opens its next turn ({@link AgentLoopConfig.leavesRoute}). */
+	leaves?(signal: AbortSignal): boolean | Promise<boolean>;
+}
+
+/**
+ * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed, is
+ * the history the run goes on from: its context becomes that followed by the run's new messages.
+ */
+export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
+
 /** The tool-call shape a {@link SoftToolRequirement} inspects. */
 export type SoftToolCall = { name: string; arguments?: Record<string, unknown> };
 
@@ -534,6 +583,28 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * handed to the tool as-is.
 	 */
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
+
+	/**
+	 * Chooses the route that serves this run, once, before anything else the run does that a route bears on: before
+	 * the run's first steering dequeue, the tool calls of a resumed tail and its first provider call, so the run has
+	 * recorded and emitted none of its messages yet. The route then stays fixed for the run: provider state, the
+	 * prompt cache key, tools and the system prompt follow the model. `wait` sleeps under the run's signal and asks
+	 * again; `blocked` ends the run where it would make its first provider call, as a gate stop does (its input
+	 * recorded, nothing sent), after the tool calls of a resumed tail, so their results pair with them: the steering
+	 * and follow-ups queued for it are taken and recorded as its input too, after those results, and its `agent_end`
+	 * carries the stop ({@link AgentRouteStop}); `history` replaces
+	 * the run's starting history, so the context becomes `history` followed by the run's new messages. An answer given
+	 * at once (not a `Promise`) is read in the same step, so the run takes no asynchronous step for it.
+	 */
+	chooseRoute?: (signal: AbortSignal | undefined) => AgentRunRoute | Promise<AgentRunRoute>;
+
+	/**
+	 * Asked before each request that opens a new turn after a turn of this run ended: not the run's first request, nor
+	 * the rest of a turn a reply left open ({@link AgentTurnEndContext.continuesTurn}, a Harmony re-sample). True ends
+	 * the run there, as a `beforeModelCall` stop does: the turn's input is recorded, no turn is left open, and the host
+	 * goes on in a new run, whose {@link chooseRoute} chooses again.
+	 */
+	leavesRoute?: (signal: AbortSignal | undefined) => boolean | Promise<boolean>;
 
 	/**
 	 * Refreshes prompt/tool context from live session state before each model call.
@@ -1355,6 +1426,8 @@ export type AgentEvent =
 			/** Present iff `AgentTelemetryConfig` was supplied on this run. */
 			telemetry?: AgentRunSummary;
 			coverage?: AgentRunCoverage;
+			/** Set when the run's route hook let no request go out ({@link AgentRouteStop}). */
+			stop?: AgentRouteStop;
 	  }
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }

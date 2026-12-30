@@ -456,6 +456,8 @@ export interface ToolSession {
 	getModelString?: () => string | undefined;
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
+	/** Get the model string this session asked for, while a fallback of it may be serving ({@link getActiveModelString}). */
+	getRequestedModelString?: () => string | undefined;
 	/**
 	 * Replace configured secrets in `text` with this session's placeholders before
 	 * the tool reports text outside the session.

@@ -1400,7 +1400,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET]);
 	});
 
-	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
+	it("checks fail-closed usage health on the model prompt setup left", async () => {
 		const setupTarget = bundled("anthropic/claude-sonnet-4-6");
 		const { health, checks } = spyReserveForModel(h, setupTarget.id);
 		const created = Promise.withResolvers<AgentSession>();
@@ -1416,10 +1416,10 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested } = h.fallback({ settings: FAIL_CLOSED, session: { extensionRunner } });
 		created.resolve(session);
 
-		await session.prompt("Change models during setup");
+		await expect(session.prompt("Change models during setup")).rejects.toThrow("Usage preflight blocked");
 
-		expect(health).toHaveBeenCalledTimes(2);
-		expect(checks).toEqual(["claude-sonnet-4-5", setupTarget.id]);
+		expect(health).toHaveBeenCalledTimes(1);
+		expect(checks).toEqual([setupTarget.id]);
 		expect(requested).toEqual([]);
 	});
 
@@ -2301,7 +2301,7 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	it("falls back on structured classifier refusals, and returns once the refusal's cooldown ends", async () => {
 		const { session, requested, events } = h.fallback({
 			chains: [MINI],
 			settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
@@ -2326,8 +2326,8 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(MINI);
 
 		now += 10 * 60 * 1000;
-		await turn(session, "Next turn stays pinned on fallback");
-		expect(requested).toEqual([SONNET, MINI, MINI]);
+		await turn(session, "Next turn returns to the primary");
+		expect(requested).toEqual([SONNET, MINI, SONNET, MINI]);
 	});
 
 	describe("reasoning_extraction refusal of other models' reasoning", () => {
@@ -2720,7 +2720,8 @@ describe("AgentSession retry fallback", () => {
 		const declined = "Classifier declined this fallback turn.";
 		const { session, requested, events } = h.fallback({
 			chains: [MINI, GPT4O],
-			settings: { "retry.maxRetries": 1 },
+			// The primary still cools when the last fallback declines: past this bound the turn ends rather than wait.
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 },
 			respond: {
 				[SONNET]: { throw: "overloaded_error: provider returned error 503" },
 				[MINI]: cyberRefusal(declined),
@@ -2738,11 +2739,13 @@ describe("AgentSession retry fallback", () => {
 			`${MINI} -> ${GPT4O}`,
 		]);
 		const ends = events("auto_retry_end");
-		expect(ends).toMatchObject([{ success: false, attempt: 1, finalError: `Refusal (cyber): ${declined}` }]);
-		// Both superseded attempts are aggregated onto the one terminal event, so the transcript
+		expect(ends).toMatchObject([
+			{ success: false, attempt: 2, finalError: expect.stringContaining(`${SONNET} (error:`) },
+		]);
+		// Every superseded attempt is aggregated onto the one terminal event, so the transcript
 		// renders a single error rather than a row per model the walk tried.
 		const superseded = expect.objectContaining({ kind: "auto-retry", recovery: "model", status: "superseded" });
-		expect(ends[0].retryErrors?.map(error => error.retryRecovery)).toEqual([superseded, superseded]);
+		expect(ends[0].retryErrors?.map(error => error.retryRecovery)).toEqual([superseded, superseded, superseded]);
 	});
 
 	it.each([{ thinkingLevel: undefined }, { thinkingLevel: Effort.High }])(
@@ -2756,21 +2759,24 @@ describe("AgentSession retry fallback", () => {
 				settings: { "retry.maxRetries": 0 },
 				session: { thinkingLevel },
 				respond: {
-					[SONNET]: [cyberRefusal(), { content: ["answered request 4"] }, cyberRefusal()],
-					[MINI]: [cyberRefusal(), cyberRefusal(), { content: ["answered request 6"] }],
+					[SONNET]: [cyberRefusal(), cyberRefusal(), cyberRefusal()],
+					[MINI]: [cyberRefusal(), { content: ["answered request 4"] }, { content: ["answered request 6"] }],
 				},
 			});
+			const advance = frozenClock();
 
 			await turn(session, "Both chains point at each other");
 			expect(requested).toEqual([SONNET, MINI]);
 
 			// A turn that ended on the walk's last refusal must not carry its record into the next
 			// prompt: the other model, which would now answer, has to be asked rather than skipped.
+			advance(10 * 60_000);
 			await turn(session, "Ask again");
-			expect(requested.slice(2)).toEqual([MINI, SONNET]);
+			expect(requested.slice(2)).toEqual([SONNET, MINI]);
 			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "answered request 4" }]);
 
 			// The same holds for an extension-started turn, which skips prompt()'s per-prompt reset.
+			advance(10 * 60_000);
 			await session.sendCustomMessage(
 				{ customType: "test-nudge", content: "Carry on", display: false },
 				{ triggerTurn: true },
@@ -2838,19 +2844,21 @@ describe("AgentSession retry fallback", () => {
 			},
 		});
 
+		const advance = frozenClock();
 		const firstPrompt = run.session.prompt("Refused, then aborted on the fallback");
 		await fallbackRequestStarted.promise;
 		await run.session.abort();
 		await firstPrompt;
 		expect(run.requested).toEqual([SONNET, MINI]);
 
+		advance(10 * 60_000);
 		await run.session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
 		);
 		await run.session.waitForIdle();
 
-		expect(run.requested.slice(2)).toEqual([MINI, SONNET]);
+		expect(run.requested.slice(2)).toEqual([SONNET, MINI]);
 		expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "answered after the abort" }]);
 	});
 
@@ -3094,7 +3102,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {
-		const { session, requested } = h.fallback({
+		const { session, agent, requested } = h.fallback({
 			chains: [MINI],
 			roles: { default: `${SONNET}:high` },
 			settings: COOLDOWN_REVERT,
@@ -3106,7 +3114,8 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "First prompt triggers bare-selector fallback");
 		expect(requested).toEqual([SONNET, MINI]);
 		expect(sel(session.model!)).toBe(MINI);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(agent.state.thinkingLevel).toBeUndefined();
 
 		session.setThinkingLevel(Effort.Low);
 		await turn(session, "Immediate second prompt should stay on fallback");
@@ -3116,9 +3125,13 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Third prompt restores the model but keeps the user thinking change");
 		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
 		expect(sel(session.model!)).toBe(SONNET);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect([session.thinkingLevel, agent.state.thinkingLevel]).toEqual([Effort.Low, Effort.Low]);
 		// The restored primary answered, so attribution moves back with it.
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual({
+			...servedBy(SONNET, false),
+			selector: `${SONNET}:low`,
+			thinkingLevel: Effort.Low,
+		});
 	});
 
 	it("keeps credit with the fallback when a restored primary fails without serving", async () => {
@@ -3381,7 +3394,7 @@ describe("AgentSession retry fallback", () => {
 		it("keeps a model chosen with /model while the lookup runs", async () => {
 			const run = await pendingTurnEndRestore();
 			await run.session.setModel(bundled(GPT4O));
-			expect(sel(run.session.model!)).toBe(GPT4O);
+			expect(sel(run.session.requestedModel!)).toBe(GPT4O);
 
 			run.release.resolve();
 			await run.prompting;
@@ -3599,35 +3612,36 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	// The session's own level is the requested model's; the effort a chain entry names is its route's alone.
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
 		suffix: string;
-		expected: ConfiguredThinkingLevel;
+		served: Effort;
 		ceiling?: Effort;
 	}>([
 		{
-			name: "switches fixed effort to auto for an explicit :auto fallback",
-			primary: Effort.High,
+			name: "runs an explicit :auto fallback at its auto level and keeps the session's fixed effort",
+			primary: Effort.Low,
 			suffix: ":auto",
-			expected: "auto",
+			served: Effort.High,
 		},
-		{ name: "preserves auto thinking for a bare fallback", primary: "auto", suffix: "", expected: "auto" },
+		{ name: "preserves auto thinking for a bare fallback", primary: "auto", suffix: "", served: Effort.High },
 		{
-			name: "applies an explicit concrete fallback effort instead of auto",
+			name: "runs an explicit concrete fallback effort and keeps the session's auto thinking",
 			primary: "auto",
 			suffix: ":low",
-			expected: Effort.Low,
+			served: Effort.Low,
 		},
 		{
 			name: "clamps a fallback selector's explicit thinking level to the session effort ceiling",
 			primary: Effort.Low,
 			suffix: ":high",
-			expected: Effort.Low,
+			served: Effort.Low,
 			ceiling: Effort.Low,
 		},
-	])("$name", async ({ primary, suffix, expected, ceiling }) => {
-		const { session, requested } = h.fallback({
+	])("$name", async ({ primary, suffix, served, ceiling }) => {
+		const { session, agent, requested } = h.fallback({
 			chains: [`${CODEX}${suffix}`],
 			roles: { default: `${SONNET}:${primary}` },
 			session: { thinkingLevel: primary, thinkingLevelCeiling: ceiling },
@@ -3637,9 +3651,9 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Recover with the configured fallback thinking");
 
 		expect(requested).toEqual([SONNET, CODEX]);
-		expect(session.isAutoThinking).toBe(expected === "auto");
-		expect(session.configuredThinkingLevel()).toBe(expected);
-		if (ceiling) expect(session.thinkingLevel).toBe(ceiling);
+		expect(session.isAutoThinking).toBe(primary === "auto");
+		expect(session.configuredThinkingLevel()).toBe(primary);
+		expect(agent.state.thinkingLevel).toBe(served);
 	});
 
 	it("skips usage fallbacks whose effort floor exceeds the session ceiling", async () => {
@@ -3992,14 +4006,14 @@ describe("AgentSession retry fallback", () => {
 		expect(events("config_warnings_changed")).toHaveLength(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector, and a model refresh ends none", async () => {
 		h.registry.suppressSelector("openai/gpt-4o:max", Date.now() + 60_000);
 		for (const selector of ["openai/gpt-4o", "openai/gpt-4o:low", "openai/gpt-4o:xhigh", "openai/gpt-4o:max"]) {
 			expect(h.registry.isSelectorSuppressed(selector)).toBe(true);
 		}
 
 		await h.registry.refresh("offline");
-		expect(h.registry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
+		expect(h.registry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
 	});
 
 	it("auto-retries Gemini MALFORMED_FUNCTION_CALL after an unexecuted tool call", async () => {
@@ -4193,7 +4207,8 @@ describe("AgentSession retry fallback", () => {
 	it("withholds the fallback selector until the target has served a turn", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
-			settings: { "retry.maxRetries": 1 },
+			// The primary still cools when its fallback fails: past this bound the turn ends rather than wait.
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 },
 			respond: (model, { attempt }) =>
 				sel(model) === SONNET && attempt === 0 ? { content: ["primary did the work"] } : { throw: OVERLOADED_503 },
 		});
@@ -4257,7 +4272,8 @@ describe("AgentSession retry fallback", () => {
 	it("keeps attribution on a served fallback while the next candidate is unproven", async () => {
 		const { session } = h.fallback({
 			chains: [MINI, FLASH],
-			settings: { "retry.maxRetries": 1 },
+			// Every model cools once the last candidate fails: past this bound the turn ends rather than wait.
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 },
 			respond: (model, { attempt }) =>
 				sel(model) === MINI && attempt === 0
 					? { content: ["candidate A did the work"] }

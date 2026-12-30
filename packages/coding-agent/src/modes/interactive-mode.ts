@@ -4732,8 +4732,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.syncIdleMaintenanceView();
 	}
 
+	/** The model plan mode leaves, restores and executes on: the one the session asked for, not a fallback serving it. */
+	get #requestedModel(): Model | undefined {
+		return this.session.requestedModel ?? this.session.model;
+	}
+
 	async #applyPlanModeModel(): Promise<void> {
-		const currentModel = this.session.model;
+		const currentModel = this.#requestedModel;
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
 		// Only an entry captures this; role changes while planning must not overwrite it.
@@ -4753,7 +4758,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#clearPendingPlanModelSwitch();
 			return;
 		}
-		await this.#applyPlanModelTransition(this.session.model, resolved);
+		await this.#applyPlanModelTransition(this.#requestedModel, resolved);
 	}
 
 	/** Drop a stale deferred switch queued for a previous plan-role assignment (others stay). */
@@ -5020,10 +5025,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #restorePlanPreviousModel(prev: PlanPreModelState): Promise<void> {
 		if (!prev.model) return;
-		if (
-			this.session.model &&
-			formatModelStringWithRouting(this.session.model) === formatModelStringWithRouting(prev.model)
-		) {
+		const requested = this.#requestedModel;
+		if (requested && formatModelStringWithRouting(requested) === formatModelStringWithRouting(prev.model)) {
 			// Same model: setModelTemporary() would reset provider-side sessions.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
@@ -5060,8 +5063,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planModeState = this.session.getPlanModeState();
 		const planModeTools = this.session.getEnabledToolNames();
 		const planModeMountedTools = this.session.getMountedToolCommandNames();
-		const planModeModelState = this.session.model
-			? { model: this.session.model, thinkingLevel: this.session.configuredThinkingLevel() }
+		const requested = this.#requestedModel;
+		const planModeModelState = requested
+			? { model: requested, thinkingLevel: this.session.configuredThinkingLevel() }
 			: undefined;
 		try {
 			await this.#restorePrePlanToolPresentation();
@@ -5074,7 +5078,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setPlanModeState(planModeState);
 			if (
 				planModeModelState &&
-				(!routedModelsAreEqual(this.session.model, planModeModelState.model) ||
+				(!routedModelsAreEqual(this.#requestedModel, planModeModelState.model) ||
 					this.session.configuredThinkingLevel() !== planModeModelState.thinkingLevel)
 			) {
 				try {
@@ -5669,7 +5673,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.setPlanReferencePath(options.planFilePath);
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
+					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.#requestedModel;
 				compactOutcome = await this.handleCompactCommand(undefined, undefined, transitionModel, {
 					internalGuidance: compactionPrompt,
 					readerModel,
@@ -6417,7 +6421,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				: undefined;
 		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
 		// keep Refine (an extension brings its own feedback).
-		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
+		const restoredModel = this.#planModePreviousModelState?.model ?? this.#requestedModel;
 		const choicesAt = (tierIndex: number): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
 			const keep = this.#planKeepContextChoice(slider ? cycle!.models[tierIndex]?.model : restoredModel);
 			return {

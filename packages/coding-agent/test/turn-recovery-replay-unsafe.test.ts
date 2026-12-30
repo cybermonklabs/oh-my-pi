@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -135,6 +136,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 	});
 	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
 	const state = { messages: options.messages ?? [] };
+	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
 		agent: {
 			state,
@@ -156,7 +158,9 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		textOutput: () => options.textOutput ?? "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
-		setThinkingLevel: () => {},
+		servingThinkingLevel: () => undefined,
+		requestedModel: () => current,
+		modelRouter: () => router,
 		thinkingLevelCeiling: () => undefined,
 		isDisposed: () => false,
 		isStreaming: () => false,
@@ -171,9 +175,6 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
 		sessionMessageAlreadyPersisted: () => false,
-		setModelWithProviderSessionReset: async () => {},
-		resolveActiveEditMode: () => "hashline",
-		reconcileHead: async () => {},
 		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
@@ -201,6 +202,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
 		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
 	});
 
@@ -210,75 +212,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	afterEach(() => mock.restore());
-
-	describe("fallback application races", () => {
-		function fallbackSetup(blockOn: "reconcile" | "event") {
-			const state = {
-				active: model,
-				modelChanges: [] as string[],
-				events: [] as string[],
-				thinking: [] as unknown[],
-			};
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const block = async () => {
-				entered.resolve();
-				await release.promise;
-			};
-			const host = createHost();
-			host.model = () => state.active;
-			host.sessionManager = {
-				appendModelChange: (selector: string) => state.modelChanges.push(selector),
-				getSessionId: () => "replay-unsafe-session",
-			} as never;
-			host.setThinkingLevel = level => state.thinking.push(level);
-			host.setModelWithProviderSessionReset = async next => {
-				state.active = next;
-				if (blockOn === "reconcile" && next.id === mini.id) await block();
-			};
-			host.emitSessionEvent = async event => {
-				state.events.push(event.type);
-				if (blockOn === "event" && event.type === "retry_fallback_applied") await block();
-			};
-			const controller = new AbortController();
-			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
-				"default",
-				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
-				SONNET,
-				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
-			);
-			return { state, entered: entered.promise, release: release.resolve, controller, applying };
-		}
-
-		it("rolls back a usage fallback cancelled during model reconciliation", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("reconcile");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toMatchObject({ active: model, modelChanges: [], events: [] });
-		});
-
-		it("does not commit a fallback superseded during model reconciliation", async () => {
-			const { state, entered, release, applying } = fallbackSetup("reconcile");
-			const selected = { ...mini, baseUrl: "https://user-selected-route.example" };
-			await entered;
-			state.active = selected;
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
-		});
-
-		it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("event");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(true);
-			expect(state.active).toMatchObject({ provider: mini.provider, id: mini.id });
-			expect(state.modelChanges).toEqual([MINI]);
-		});
-	});
 
 	it.each<[string, Block[], Partial<AssistantMessage>, boolean]>([
 		["partial visible text", [TEXT], {}, false],

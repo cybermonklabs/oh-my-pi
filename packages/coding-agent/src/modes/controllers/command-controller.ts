@@ -1692,7 +1692,7 @@ export class CommandController {
 
 		try {
 			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
+			const activeModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
 			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
 			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();

@@ -143,6 +143,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("model");
 	}
 
+	get requestedModel(): Model | undefined {
+		return this.#field("requestedModel");
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#field("thinkingLevel");
 	}

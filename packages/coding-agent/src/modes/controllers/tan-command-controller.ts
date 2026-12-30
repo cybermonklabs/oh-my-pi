@@ -150,7 +150,7 @@ export class TanCommandController {
 
 		const session = this.ctx.session;
 
-		const model = session.model;
+		const model = session.requestedModel ?? session.model;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;

@@ -308,8 +308,18 @@ export interface RpcPromptError {
 	httpStatus?: number;
 	/** The failure is classified transient: resubmitting later may succeed. OMP's own retries are already exhausted. */
 	retryable: boolean;
-	/** `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. */
-	code?: "cost_cap";
+	/**
+	 * `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
+	 * `model_cooldown` (retryable): every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent
+	 * nothing; resubmit after `retryAtMs`.
+	 * `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and
+	 * none is cooling, so omp sent nothing.
+	 */
+	code?: "cost_cap" | "model_cooldown" | "no_route";
+	/** For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for. */
+	route?: string;
+	/** When to try again (epoch ms): for `model_cooldown`, when that cooldown ends. */
+	retryAtMs?: number;
 }
 
 /**

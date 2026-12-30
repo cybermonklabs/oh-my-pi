@@ -1058,6 +1058,7 @@ export interface AgentEndEvent {
 	awaitingAsyncWork?: boolean;
 	telemetry?: Record<string, unknown>;
 	coverage?: Record<string, unknown>;
+	stop?: Record<string, unknown>;
 }
 
 export interface TurnStartEvent {
@@ -1327,8 +1328,12 @@ export interface PromptError {
 	provider?: string;
 	model?: string;
 	httpStatus?: number;
-	/** `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. */
-	code?: "cost_cap";
+	/** `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing. */
+	code?: "cost_cap" | "model_cooldown" | "no_route";
+	/** For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for. */
+	route?: string;
+	/** When to try again (epoch ms): for `model_cooldown`, when that cooldown ends. */
+	retryAtMs?: number;
 }
 
 /** Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`. */
