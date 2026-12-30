@@ -51,6 +51,7 @@ import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { nextSlice, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -6126,6 +6127,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				signal?: AbortSignal,
 				request?: ProviderContextRequest,
 			): Promise<Context> => {
+				// Opens the slice of the event loop that the wait for the credential ends once it is used up.
+				sliceExpired();
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				const messages = await sessionManager.resolveRequestImages(
@@ -6392,7 +6395,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			interruptMode: cfgInterruptMode.get(settings),
 			...cfgSampling.get(settings),
 			getToolContext: tc => toolContextStore.getContext(tc),
-			getApiKey: effectiveGetApiKey,
+			getApiKey: async requestModel => {
+				// The first request of a long session walked its entries in the transform and builds its body next. Once the
+				// transform has used up its slice, timers and sockets run between the two: here, where the loop takes any
+				// wait, not in the transform, whose callers read settings on both sides of it.
+				while (sliceExpired()) await nextSlice();
+				return effectiveGetApiKey(requestModel);
+			},
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequest = undefined;
 				requestCaptureTurn = undefined;
