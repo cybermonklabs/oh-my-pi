@@ -23,19 +23,37 @@ import {
 
 const MEMORIES = "<memories>\nRelevant memories:\n\n- The deploy host is alpha-7.\n</memories>";
 
+/** Test handles on {@link recallingBackend}. */
+interface RecallControl {
+	/** While set, a prompt build waits for it after reading the adopted recall, and calls `held` first. */
+	hold?: Promise<void>;
+	held?: () => void;
+	/** Adopts the recall outside any turn, as Mnemopi's background recall at `agent_start` does. */
+	adopt?: () => void;
+}
+
 /**
  * A memory backend that retries a failed recall at each turn until one succeeds; once one is adopted, the memory
  * instructions of every later prompt build carry it. The first `failures` recalls fail. With `repeats`, every later
- * turn offers the adopted recall again, as a backend that resends a transcript's recall does.
+ * turn offers the adopted recall again, as a backend that resends a transcript's recall does. A turn that gives its
+ * recall back leaves it unadopted, so the next turn is offered it again.
  */
-function recallingBackend(failures: number, repeats = false): MemoryBackend {
+function recallingBackend(failures: number, repeats = false, control: RecallControl = {}): MemoryBackend {
 	let attempts = 0;
 	let adopted: string | undefined;
+	control.adopt = () => {
+		adopted = MEMORIES;
+	};
 	return {
 		id: "hindsight",
 		async start() {},
 		async buildDeveloperInstructions() {
-			return adopted ? `Memory instructions.\n\n${adopted}` : "Memory instructions.";
+			const instructions = adopted ? `Memory instructions.\n\n${adopted}` : "Memory instructions.";
+			if (control.hold) {
+				control.held?.();
+				await control.hold;
+			}
+			return instructions;
 		},
 		async clear() {},
 		async enqueue() {},
@@ -46,6 +64,9 @@ function recallingBackend(failures: number, repeats = false): MemoryBackend {
 				commit: () => {
 					adopted = MEMORIES;
 					return true;
+				},
+				rollback: () => {
+					adopted = undefined;
 				},
 			};
 		},
@@ -219,6 +240,86 @@ describe("memory recall in a conversation whose prompt is bound", () => {
 		expect(copiesIn(second.system, "alpha-7")).toBe(1);
 		expect(copiesIn(second.messages, "alpha-7")).toBe(0);
 		expect(continuesCachedPrompt(first, second)).toBe(true);
+	}, 30_000);
+	it("delivers a recall again after a fold that was rendering when its turn was cancelled", async () => {
+		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
+		const control: RecallControl = {};
+		const { requests } = await runProcess(tempDir, recallingBackend(1, false, control), [
+			"first",
+			async session => {
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async () => {
+						const { promise: hold, resolve: release } = Promise.withResolvers<void>();
+						const { promise: rendering, resolve: held } = Promise.withResolvers<void>();
+						control.hold = hold;
+						control.held = held;
+						// The fold has read the turn's recall when the turn is cancelled.
+						const fold = session.forceHeadFold();
+						await rendering;
+						await session.abort();
+						control.hold = undefined;
+						release();
+						await fold;
+					},
+				);
+			},
+			"second",
+			"third",
+		]);
+		const third = requests.at(-1);
+		if (!third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
+
+		// The fold left the recall out for the cancelled turn; the next turn is offered it again.
+		expect(copiesIn(third.system, "alpha-7") + copiesIn(third.messages, "alpha-7")).toBe(1);
+	}, 30_000);
+
+	it("delivers a recall once after a setup failure, past later folds", async () => {
+		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
+		const { requests } = await runProcess(tempDir, recallingBackend(1), [
+			"first",
+			async session => {
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async () => {
+						throw new Error("maintenance failed");
+					},
+				);
+				await expect(session.prompt("second")).rejects.toThrow("maintenance failed");
+			},
+			session => session.forceHeadFold(),
+			"third",
+			session => session.forceHeadFold(),
+			"fourth",
+		]);
+		const [, third, fourth] = requests;
+		if (!third || !fourth || requests.length !== 3)
+			throw new Error("Expected the first, third and fourth turns' requests");
+
+		expect(copiesIn(third.system, "alpha-7") + copiesIn(third.messages, "alpha-7")).toBe(1);
+		expect(copiesIn(fourth.system, "alpha-7") + copiesIn(fourth.messages, "alpha-7")).toBe(1);
+	}, 30_000);
+
+	it("keeps a recall adopted outside a turn in a fold after a setup failure", async () => {
+		using tempDir = TempDir.createSync("@pi-late-memory-recall-");
+		const control: RecallControl = {};
+		const { requests } = await runProcess(tempDir, recallingBackend(1, false, control), [
+			"first",
+			async session => {
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async () => {
+						throw new Error("maintenance failed");
+					},
+				);
+				await expect(session.prompt("second")).rejects.toThrow("maintenance failed");
+				control.adopt?.();
+			},
+			session => session.forceHeadFold(),
+			"third",
+		]);
+		const third = requests.at(-1);
+		if (!third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
+
+		expect(copiesIn(third.system, "alpha-7")).toBe(1);
+		expect(copiesIn(third.messages, "alpha-7")).toBe(0);
 	}, 30_000);
 });
 

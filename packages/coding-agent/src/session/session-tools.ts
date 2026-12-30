@@ -713,6 +713,12 @@ interface ToolCommandMountNoticeProjection {
 	announcedMounts: Set<string>;
 }
 
+/** A recall a committed turn will deliver as a hidden message, and whether that turn is still current. */
+interface StagedRecall {
+	readonly recall: string;
+	readonly isCurrent: () => boolean;
+}
+
 /** The hidden message that delivers `recall` after the turn's newest content ({@link MEMORY_RECALL_MESSAGE_TYPE}). */
 function memoryRecallMessage(recall: string): CustomMessage {
 	return {
@@ -785,9 +791,10 @@ export class SessionTools {
 	#rosterAdvertised: ToolRosterNoticeDetails = NO_ROSTER_DIFFERENCE;
 	/**
 	 * A recall a committed turn preparation will deliver as a hidden message, until the message reaches the
-	 * conversation or the turn stops being current: a fold in between must leave it out of the prompt too.
+	 * conversation, the turn stops being current or gives the recall back: a fold in between must leave it out
+	 * of the prompt too.
 	 */
-	#stagedRecall: { readonly recall: string; readonly isCurrent: () => boolean } | undefined;
+	#stagedRecall: StagedRecall | undefined;
 	/**
 	 * The unsent head a request captured ({@link noteHeadInFlight}) and has not sent yet: replacing it
 	 * would change bytes that request is about to send, so it counts as sent until the request goes
@@ -3940,6 +3947,7 @@ export class SessionTools {
 					injected && !carried && !this.#baseSystemPrompt.some(block => block.includes(injected))
 						? memoryRecallMessage(injected)
 						: undefined;
+				let staged: StagedRecall | undefined;
 				let headAtCommit: CommittedHead | undefined;
 				return {
 					systemPrompt: this.#baseSystemPrompt,
@@ -3947,11 +3955,16 @@ export class SessionTools {
 					memoryRecall: hidden,
 					commit: () => {
 						if (!isCurrent() || !memory.commit()) return false;
-						if (injected && hidden) this.#stagedRecall = { recall: injected, isCurrent };
+						if (injected && hidden) {
+							staged = { recall: injected, isCurrent };
+							this.#stagedRecall = staged;
+						}
 						headAtCommit = this.#currentHead();
 						return true;
 					},
+					// A turn that never reached the agent leaves nothing for a fold to hold back.
 					rollback: () => {
+						if (staged && this.#stagedRecall === staged) this.#stagedRecall = undefined;
 						memory.rollback?.();
 						this.#refoldUnsentHeadSince(headAtCommit);
 					},
