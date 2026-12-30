@@ -7,6 +7,7 @@ import * as ownership from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { ISOLATION_OWNER_FILE, writeIsolationOwner } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { markerText } from "../helpers/isolation-marker";
 import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 /** The pid of a process that has exited: a marker naming it names a run that is gone. */
@@ -165,7 +166,7 @@ describe.skipIf(process.platform === "win32")("omp worktree clear takes a slot's
 		const slot = taskIsolationBaseDir(path.join(base, "repo"), "after-last-read");
 		const fresh = path.join(slot, "m", "fresh.txt");
 		await fs.mkdir(path.join(slot, "m"), { recursive: true });
-		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await gonePid(), id: "after" }));
+		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: await gonePid(), id: "after" }));
 		// The scan reads the marker's liveness once, then `clear` once more under the slot's lease.
 		const underLease = 2;
 		const live = ownership.hasLiveIsolationOwner;
@@ -199,7 +200,7 @@ describe.skipIf(process.platform === "win32")("omp worktree clear takes a slot's
 		const work = path.join(slot, "m", "work.txt");
 		await fs.mkdir(path.dirname(work), { recursive: true });
 		await Bun.write(work, "work in the slot\n");
-		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await gonePid(), id }));
+		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: await gonePid(), id }));
 		let judged = 0;
 		vi.spyOn(ownership.slotTestHooks, "afterSlotSnapshot").mockImplementation(async dir => {
 			if (dir !== slot) return;
@@ -207,7 +208,7 @@ describe.skipIf(process.platform === "win32")("omp worktree clear takes a slot's
 			// Another run that is gone too: only the second read can tell the marker changed.
 			if (changes) {
 				const later = { pid: await gonePid(), id, launch: "a later run" };
-				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify(later));
+				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText(later));
 			}
 		});
 		const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });

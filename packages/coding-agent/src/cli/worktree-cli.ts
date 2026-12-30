@@ -12,8 +12,9 @@
  *     marker naming the live omp process; a
  *     sandbox whose owner is still running is reported `live` and never
  *     removed without `--all`, so `clear` reclaims only crashed leftovers. A
- *     marker that names a process in another PID namespace, whose liveness
- *     this process cannot read, keeps its sandbox too, named as such.
+ *     marker whose process this process cannot judge (one in another PID
+ *     namespace, or an older build's that names no namespace and was written
+ *     since this host booted) keeps its sandbox too, named as such.
  *     A dir named as a slot (`isTaskIsolationSlot`), whatever it holds or looks
  *     like (a `.git` file too), is removed only under the slot's lease, `--all`
  *     too: one a run holds the lease of is refused by name, and a dry run does
@@ -41,7 +42,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import {
 	captureSlot,
-	describeForeignNamespaceOwner,
+	describeUnjudgedOwner,
 	describeSlotMarker,
 	hasLiveBaselineOwner,
 	hasLiveIsolationOwner,
@@ -448,7 +449,9 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 		// A running subagent's sandbox stays live so `clear` won't delete it.
 		orphanReason: live ? undefined : "task-isolation leftover (no live task owns it)",
 		...(marker?.liveness === "unknown"
-			? { keptReason: `liveness unknown: ${await describeForeignNamespaceOwner(marker.owner)}` }
+			? {
+					keptReason: `liveness unknown: ${await describeUnjudgedOwner(marker.owner)}; \`omp worktree clear --all\` removes it`,
+				}
 			: {}),
 	};
 }
@@ -519,7 +522,7 @@ async function underSlotLease(dir: string, all: boolean, remove: () => Promise<v
 				const marker = await isolationOwnerLiveness(dir);
 				throw new Error(
 					marker?.liveness === "unknown"
-						? `a process that holds no lease may write in the slot ${dir} (${await describeForeignNamespaceOwner(marker.owner)}); its workspace stays as it is`
+						? `a process that holds no lease may write in the slot ${dir} (${await describeUnjudgedOwner(marker.owner)}); its workspace stays as it is, and \`omp worktree clear --all\` removes it`
 						: `a live process that holds no lease writes in the slot ${dir} (${await describeSlotMarker(dir)}); its workspace stays as it is`,
 				);
 			}

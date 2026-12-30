@@ -7,6 +7,7 @@ import { ISOLATION_OWNER_FILE, writeIsolationOwner } from "@oh-my-pi/pi-coding-a
 import { cleanupIsolation, ensureIsolation, taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
 import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { markerText } from "../helpers/isolation-marker";
 
 async function git(repo: string, args: string[]): Promise<void> {
 	const proc = Bun.spawn(["git", ...args], { cwd: repo, stdout: "pipe", stderr: "pipe" });
@@ -71,12 +72,16 @@ describe.skipIf(process.platform !== "linux")("a native reclaim and the marker o
 		});
 	}
 
-	async function plant(id: string, marker: object | undefined): Promise<{ slot: string; lesson: string }> {
+	/** Plant agent `id`'s slot with work, and a marker naming `marker` in this process's PID namespace. */
+	async function plant(
+		id: string,
+		marker: Parameters<typeof markerText>[0] | undefined,
+	): Promise<{ slot: string; lesson: string }> {
 		const slot = taskIsolationBaseDir(repo, id);
 		const lesson = path.join(slot, "m", "lesson.txt");
 		await fs.mkdir(path.dirname(lesson), { recursive: true });
 		await Bun.write(lesson, "work in the slot\n");
-		if (marker) await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify(marker));
+		if (marker) await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText(marker));
 		return { slot, lesson };
 	}
 
@@ -172,7 +177,7 @@ describe.skipIf(process.platform !== "linux")("a native reclaim and the marker o
 					const token = await startToken(other.pid);
 					await Bun.write(
 						path.join(slot, ISOLATION_OWNER_FILE),
-						JSON.stringify({ pid: other.pid, id, startToken: token, launch: "before-capture" }),
+						await markerText({ pid: other.pid, id, startToken: token, launch: "before-capture" }),
 					);
 					await Bun.write(fresh, "the live process's fresh file\n");
 				}

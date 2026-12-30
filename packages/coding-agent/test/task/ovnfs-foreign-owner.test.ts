@@ -13,6 +13,7 @@ import { PROTOCOL_VERSION } from "../../src/ovnfs/client";
 import { ISOLATION_OWNER_FILE } from "../../src/task/isolation-ownership";
 import { OVNFS_CHECKOUT_FILE, ovnfsWorkspace } from "../../src/task/ovnfs";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
+import { markerText } from "../helpers/isolation-marker";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -253,7 +254,7 @@ console.log(${JSON.stringify(daemonInfo(root))});
 	const slot = taskIsolationBaseDir(root, id);
 	// A leftover slot of a run that is gone: its marker names a dead pid and it records no checkout.
 	await fs.mkdir(slot, { recursive: true });
-	await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id }));
+	await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: await deadPid(), id }));
 	const script = `
 		import { ovnfsWorkspace } from ${JSON.stringify(new URL("../../src/task/ovnfs.ts", import.meta.url).pathname)};
 		const line = await ovnfsWorkspace(${JSON.stringify(slowCommand)})(${JSON.stringify(root)}, ${JSON.stringify(id)}).then(

@@ -22,6 +22,7 @@ import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
 import { whenLateCleanupSettled } from "../../src/utils/late-cleanup";
+import { markerText } from "../helpers/isolation-marker";
 import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 const COMMAND = "/opt/ovnfs/ovnfs";
@@ -82,7 +83,7 @@ describe("ovnfs checkout recovery", () => {
 		const baseDir = taskIsolationBaseDir(repo, agentId);
 		await fs.mkdir(baseDir, { recursive: true });
 		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout }));
-		await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify({ pid, id: agentId }));
+		await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), await markerText({ pid, id: agentId }));
 		return baseDir;
 	}
 
@@ -677,7 +678,8 @@ describe("ovnfs checkout recovery", () => {
 			await fs.mkdir(slot, { recursive: true });
 			await Bun.write(path.join(slot, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout: STALE }));
 			const other = await holdSlotLeaseElsewhere(slot);
-			const publish = () => Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
+			const publish = async () =>
+				Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: other.pid, id }));
 			const ops: string[] = [];
 			mockDaemon(op => {
 				ops.push(op.op);
@@ -841,7 +843,7 @@ describe("ovnfs checkout recovery", () => {
 					: taskIsolationBaseDir(repo, id);
 			if (action === "remove") {
 				await fs.mkdir(slot, { recursive: true });
-				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id }));
+				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: await deadPid(), id }));
 			}
 			const foreign = JSON.stringify({
 				command: COMMAND,

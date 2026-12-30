@@ -10,6 +10,7 @@ import {
 	takeIsolationSlot,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { isFileLockHeld, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { markerText } from "../helpers/isolation-marker";
 import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 const { IsoBackendKind } = natives;
@@ -195,7 +196,7 @@ describe("a slot's lease", () => {
 		const slot = path.join(temp.path(), "slot");
 		const other = await holdSlotLeaseElsewhere(slot);
 		await fs.mkdir(slot, { recursive: true });
-		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id: "Other" }));
+		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: other.pid, id: "Other" }));
 		let refusal: string;
 		try {
 			refusal = await attempt(slot, "Second");

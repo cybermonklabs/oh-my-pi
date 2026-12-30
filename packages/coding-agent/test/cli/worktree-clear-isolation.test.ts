@@ -18,6 +18,7 @@ import {
 import { OVNFS_CHECKOUT_FILE } from "@oh-my-pi/pi-coding-agent/task/ovnfs";
 import { taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { markerText } from "../helpers/isolation-marker";
 import { type ForeignSlotLease, holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 /**
@@ -69,7 +70,10 @@ describe("worktree clear task-isolation ownership", () => {
 		await writeIsolationOwner(live, "live0001"); // marker names this test process
 
 		const dead = await makeSandbox("tdead0002");
-		await Bun.write(path.join(dead, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id: "dead0002" }));
+		await Bun.write(
+			path.join(dead, ISOLATION_OWNER_FILE),
+			await markerText({ pid: await deadPid(), id: "dead0002" }),
+		);
 
 		const orphan = await makeSandbox("tnone0003"); // no marker at all (crashed pre-marker run)
 
@@ -87,7 +91,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const recycled = await makeSandbox("trecyc06");
 		await Bun.write(
 			path.join(recycled, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: process.pid, id: "recyc06", startToken: "not-the-current-token" }),
+			await markerText({ pid: process.pid, id: "recyc06", startToken: "not-the-current-token" }),
 		);
 
 		await clearWorktrees({ all: false, dryRun: false, json: true });
@@ -111,7 +115,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const retained = await makeSandbox("tret0007");
 		await Bun.write(
 			path.join(retained, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: await deadPid(), id: "ret0007" }),
+			await markerText({ pid: await deadPid(), id: "ret0007" }),
 		);
 		await writeRetainedBackend(retained, natives.IsoBackendKind.Overlayfs);
 		const isoStopSpy = vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
@@ -124,7 +128,10 @@ describe("worktree clear task-isolation ownership", () => {
 
 	it("removes sandboxes without a retained-mount sidecar without unmounting", async () => {
 		const plain = await makeSandbox("tplain08");
-		await Bun.write(path.join(plain, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id: "plain08" }));
+		await Bun.write(
+			path.join(plain, ISOLATION_OWNER_FILE),
+			await markerText({ pid: await deadPid(), id: "plain08" }),
+		);
 		const isoStopSpy = vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
 
 		await clearWorktrees({ all: false, dryRun: false, json: true });
@@ -137,7 +144,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const retained = await makeSandbox("tbusy0009");
 		await Bun.write(
 			path.join(retained, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: await deadPid(), id: "busy0009" }),
+			await markerText({ pid: await deadPid(), id: "busy0009" }),
 		);
 		await writeRetainedBackend(retained, natives.IsoBackendKind.Overlayfs);
 		vi.spyOn(natives, "isoStop").mockRejectedValue(new Error("umount EBUSY"));
@@ -152,7 +159,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const retained = await makeSandbox("tbad0010");
 		await Bun.write(
 			path.join(retained, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: await deadPid(), id: "bad0010" }),
+			await markerText({ pid: await deadPid(), id: "bad0010" }),
 		);
 		await Bun.write(path.join(retained, RETAINED_BACKEND_FILE), "{ not json");
 		const isoStopSpy = vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
@@ -176,14 +183,17 @@ describe("worktree clear task-isolation ownership", () => {
 		const live = await makeSandbox("tlive0011");
 		await writeIsolationOwner(live, "live0011");
 		const dead = await makeSandbox("tdead0012");
-		await Bun.write(path.join(dead, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id: "dead0012" }));
+		await Bun.write(
+			path.join(dead, ISOLATION_OWNER_FILE),
+			await markerText({ pid: await deadPid(), id: "dead0012" }),
+		);
 		// A retained workspace moved its sandbox away, so nothing is at the name its baseline was made beside.
 		const moved = path.join(base, "tgone0013");
 		const baselines = {
 			live: await baseline(live),
 			// A killed run's, beside the sandbox a new run with its id holds now.
-			killed: await baseline(live, JSON.stringify({ pid: await deadPid(), id: "live0011" })),
-			dead: await baseline(dead, JSON.stringify({ pid: await deadPid(), id: "dead0012" })),
+			killed: await baseline(live, await markerText({ pid: await deadPid(), id: "live0011" })),
+			dead: await baseline(dead, await markerText({ pid: await deadPid(), id: "dead0012" })),
 			// Its run withdrew its record, being done with it.
 			moved: await baseline(moved),
 		};
@@ -267,7 +277,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const slot = taskIsolationBaseDir(path.join(base, "repo"), "leased");
 		await fs.mkdir(path.join(slot, "m"), { recursive: true });
 		await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
-		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id: "leased" }));
+		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: await deadPid(), id: "leased" }));
 		const holder = await holdSlotLeaseElsewhere(slot);
 		try {
 			const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
@@ -288,7 +298,7 @@ describe("worktree clear task-isolation ownership", () => {
 		await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
 		await Bun.write(
 			path.join(slot, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: await deadPid(), id: "late-lease" }),
+			await markerText({ pid: await deadPid(), id: "late-lease" }),
 		);
 		// A run takes the slot's lease while the scan reads the marker, after the scan looked at the lease.
 		let holder: ForeignSlotLease | undefined;
@@ -343,7 +353,7 @@ describe("worktree clear task-isolation ownership", () => {
 				if (args[0] === slot && !scanned) {
 					scanned = true;
 					if (holder) {
-						await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: holder.pid, id }));
+						await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: holder.pid, id }));
 						await Bun.write(work, "uncaptured\n");
 					}
 				}
@@ -385,7 +395,7 @@ describe("worktree clear task-isolation ownership", () => {
 			await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
 		}
 		const holder = await holdSlotLeaseElsewhere(leased);
-		await Bun.write(path.join(leased, ISOLATION_OWNER_FILE), JSON.stringify({ pid: holder.pid, id: "all-leased" }));
+		await Bun.write(path.join(leased, ISOLATION_OWNER_FILE), await markerText({ pid: holder.pid, id: "all-leased" }));
 		// The marker names this live process, which holds no lease of the slot: `--all` removes it all the same.
 		await writeIsolationOwner(unleased, "all-unleased");
 		try {
@@ -415,7 +425,7 @@ describe("worktree clear task-isolation ownership", () => {
 		await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
 		await Bun.write(
 			path.join(slot, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: await deadPid(), id: "late-marker" }),
+			await markerText({ pid: await deadPid(), id: "late-marker" }),
 		);
 		// A live process (this one) that takes no lease writes its marker while the scan reads the slot's marker.
 		let rewritten = false;

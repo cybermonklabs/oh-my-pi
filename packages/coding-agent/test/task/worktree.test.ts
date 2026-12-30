@@ -29,6 +29,7 @@ import { type RetainedWorkspace, retainIsolationWorkspace } from "@oh-my-pi/pi-c
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { markerText } from "../helpers/isolation-marker";
 import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 const tempDirs: string[] = [];
@@ -364,7 +365,7 @@ describe("worktree isolation helpers", () => {
 			await fs.mkdir(path.dirname(lesson), { recursive: true });
 			await Bun.write(lesson, "the earlier run's work\n");
 			const pid = await deadPid();
-			await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid, id }));
+			await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid, id }));
 			return { slot, lesson, pid };
 		}
 
@@ -378,7 +379,7 @@ describe("worktree isolation helpers", () => {
 				const work = path.join(baseDir, "m", "lesson.txt");
 				await fs.mkdir(path.dirname(work), { recursive: true });
 				await Bun.write(work, "the other run's work\n");
-				await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
+				await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), await markerText({ pid: other.pid, id }));
 
 				const refusal = await ensureIsolation(repo, id).then(
 					() => "opened",
@@ -505,7 +506,7 @@ describe("worktree isolation helpers", () => {
 				const lesson = path.join(slot, "m", "lesson.txt");
 				await fs.mkdir(path.dirname(lesson), { recursive: true });
 				await Bun.write(lesson, "the live process's work\n");
-				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
+				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), await markerText({ pid: other.pid, id }));
 
 				const refusal = await ensureIsolation(repo, id).then(
 					async handle => {
@@ -590,7 +591,7 @@ describe("worktree isolation helpers", () => {
 			try {
 				const id = "native-changed";
 				const { slot, lesson } = await plantLeftover(id);
-				const foreign = JSON.stringify({ pid: process.pid, id: "native-foreign" });
+				const foreign = await markerText({ pid: process.pid, id: "native-foreign" });
 				vi.spyOn(ownership.slotTestHooks, "beforeSlotAction").mockImplementation(async (dir, action) => {
 					if (dir === slot && action === "remove") await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), foreign);
 				});

@@ -10,12 +10,14 @@ import * as ownership from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { OVNFS_CHECKOUT_FILE, ovnfsWorkspace } from "@oh-my-pi/pi-coding-agent/task/ovnfs";
 import { cleanupIsolation, ensureIsolation, taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { setWorktreesDir, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import { dateBeforeBoot, markerText, ownPidNamespace } from "../helpers/isolation-marker";
 
 /**
  * What a run that reclaims a slot, and `omp worktree clear`, may remove of a slot whose marker names a process that
  * does not take the slot's lease (an older build, or a run that lost its lease): such a process writes there, and the
  * lease does not keep it out. The marker is judged as the snapshot the removal acts on holds it; a pid is judged only
- * in the PID namespace it is a pid of; and a slot a run holds the lease of is never removed, whatever it looks like.
+ * in the PID namespace it is a pid of, so a marker an older build wrote, which names none, is judged only when it was
+ * written before this host booted; and a slot a run holds the lease of is never removed, whatever it looks like.
  */
 
 const work = "uncaptured work of a process that holds no lease";
@@ -62,14 +64,6 @@ function liveProcess() {
 		stdout: "ignore",
 		stderr: "inherit",
 	});
-}
-
-/** The inode of this process's PID namespace, or `undefined` where the OS has none to read. */
-async function ownPidNamespace(): Promise<number | undefined> {
-	return fs
-		.stat("/proc/self/ns/pid")
-		.then(stat => stat.ino)
-		.catch(() => undefined);
 }
 
 /** A PID namespace that is not this process's. */
@@ -146,10 +140,10 @@ describe("a run that reclaims a slot whose marker names a process that holds no 
 					const owner = liveProcess();
 					let published = false;
 					try {
-						const writeMarker = () =>
+						const writeMarker = async () =>
 							fs.writeFile(
 								marker,
-								JSON.stringify({
+								await markerText({
 									pid: owner.pid,
 									id,
 									...(mode === "reused-pid" ? { startToken: "fixture-recycled-pid" } : {}),
@@ -216,49 +210,77 @@ describe("a run that reclaims a slot whose marker names a process that holds no 
 		}
 
 		// If this regresses, a run reclaims the slot of a live process in another PID namespace (another container, a
-		// run under `unshare --pid`): there its pid answers ESRCH here, as a dead one's does, and its work is removed.
-		for (const namespace of ["foreign", "own"] as const) {
-			it.skipIf(process.platform !== "linux")(
-				`${backend}: ${namespace === "foreign" ? "keeps by name a slot whose marker names a pid in another PID namespace" : "reclaims a slot whose marker names a dead pid in its own PID namespace"}`,
-				async () => {
-					await withRoot(async (_root, repo) => {
-						const id = `${backend}-${namespace}-namespace`;
-						const slot = taskIsolationBaseDir(repo, id);
-						const file = await makeWork(slot);
-						const ownNamespace = await ownPidNamespace();
-						if (namespace === "own" && ownNamespace === undefined) {
-							throw new Error("UNKNOWN: this process cannot read its PID namespace");
-						}
-						const pidNamespace = namespace === "foreign" ? await foreignPidNamespace() : ownNamespace;
-						await Bun.write(
-							path.join(slot, ownership.ISOLATION_OWNER_FILE),
-							JSON.stringify({ pid: await deadPid(), id, pidNamespace }),
+		// run under `unshare --pid`): there its pid answers ESRCH here, as a dead one's does, and its work is removed. A
+		// marker an older build wrote names no PID namespace, so its pid may be another namespace's too: written since
+		// this host booted, it is refused the same way; written before the boot, its process is gone, and the slot goes.
+		// A marker of another namespace is refused however old it is: that namespace may be another kernel's, whose
+		// processes this host's boot does not date. The marker that names its own PID namespace is the control: its dead
+		// pid is judged, and the slot goes.
+		for (const namespace of [
+			"foreign",
+			"foreign-before-boot",
+			"own",
+			"older-build-since-boot",
+			"older-build-before-boot",
+		] as const) {
+			const foreign = namespace === "foreign" || namespace === "foreign-before-boot";
+			const kept = foreign || namespace === "older-build-since-boot";
+			const title = {
+				foreign: "keeps by name a slot whose marker names a pid in another PID namespace",
+				"foreign-before-boot":
+					"keeps by name a slot whose marker names a pid in another PID namespace, written before this host booted",
+				own: "reclaims a slot whose marker names a dead pid in its own PID namespace",
+				"older-build-since-boot":
+					"keeps by name a slot whose marker names a dead pid and no PID namespace, written since this host booted",
+				"older-build-before-boot":
+					"reclaims a slot whose marker names no PID namespace, written before this host booted",
+			}[namespace];
+			it.skipIf(process.platform !== "linux")(`${backend}: ${title}`, async () => {
+				await withRoot(async (_root, repo) => {
+					const id = `${backend}-${namespace}-namespace`;
+					const slot = taskIsolationBaseDir(repo, id);
+					const file = await makeWork(slot);
+					const ownNamespace = await ownPidNamespace();
+					if (!foreign && ownNamespace === undefined) {
+						throw new Error("UNKNOWN: this process cannot read its PID namespace");
+					}
+					const pidNamespace = foreign
+						? await foreignPidNamespace()
+						: namespace === "own"
+							? ownNamespace
+							: undefined;
+					const markerFile = path.join(slot, ownership.ISOLATION_OWNER_FILE);
+					await Bun.write(markerFile, JSON.stringify({ pid: await deadPid(), id, pidNamespace }));
+					if (namespace.endsWith("before-boot")) await dateBeforeBoot(markerFile);
+					const { opened, error, backendCalls } = await open(backend, repo, id, slot);
+					const workText = await Bun.file(file)
+						.text()
+						.catch(() => null);
+					await opened?.cleanup();
+					if (kept) {
+						expect({ opened: !!opened, workText, backendCalls, error }).toEqual({
+							opened: false,
+							workText: work,
+							backendCalls: 0,
+							error: expect.stringContaining(
+								`the slot ${slot} may be in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id "${id}", pid `,
+							),
+						});
+						expect(error).toContain(
+							foreign
+								? `in the PID namespace ${pidNamespace}, which is not this process's`
+								: "and names no PID namespace (an older build's marker, written since this host booted)",
 						);
-						const { opened, error, backendCalls } = await open(backend, repo, id, slot);
-						const workText = await Bun.file(file)
-							.text()
-							.catch(() => null);
-						await opened?.cleanup();
-						if (namespace === "foreign") {
-							expect({ opened: !!opened, workText, backendCalls, error }).toEqual({
-								opened: false,
-								workText: work,
-								backendCalls: 0,
-								error: expect.stringContaining(
-									`the slot ${slot} may be in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id "${id}", pid `,
-								),
-							});
-							expect(error).toContain(`in the PID namespace ${pidNamespace}, which is not this process's`);
-						} else {
-							expect({ opened: !!opened, workText, backendCalls }).toEqual({
-								opened: true,
-								workText: null,
-								backendCalls: backend === "native" ? 1 : 2,
-							});
-						}
-					});
-				},
-			);
+						expect(error).toContain("once that run is gone, `omp worktree clear --all` removes the slot.");
+					} else {
+						expect({ opened: !!opened, workText, backendCalls }).toEqual({
+							opened: true,
+							workText: null,
+							backendCalls: backend === "native" ? 1 : 2,
+						});
+					}
+				});
+			});
 		}
 	}
 
@@ -349,10 +371,27 @@ describe("omp worktree clear and a slot whose lease a run holds or whose owner i
 	});
 
 	// If this regresses, `clear` removes the work of a live process in another PID namespace, whose pid answers ESRCH
-	// here as a dead one's does. A marker without a PID namespace (an older build's) is judged by its pid, as before.
-	for (const marker of ["foreign", "own", "none"] as const) {
+	// here as a dead one's does, however old its marker is, or of one an older build's marker names with no PID
+	// namespace since this host booted, whose pid may be another namespace's. An older build's marker from before the
+	// boot names a process that is gone.
+	for (const marker of [
+		"foreign",
+		"foreign-before-boot",
+		"own",
+		"older-build-since-boot",
+		"older-build-before-boot",
+	] as const) {
+		const foreign = marker === "foreign" || marker === "foreign-before-boot";
+		const kept = foreign || marker === "older-build-since-boot";
+		const named = {
+			foreign: "in another PID namespace",
+			"foreign-before-boot": "in another PID namespace, written before this host booted",
+			own: "in its own PID namespace",
+			"older-build-since-boot": "with no PID namespace, written since this host booted",
+			"older-build-before-boot": "with no PID namespace, written before this host booted",
+		}[marker];
 		it.skipIf(process.platform !== "linux")(
-			`${marker === "foreign" ? "keeps by name" : "removes"} a slot whose marker names a pid that answers ESRCH ${marker === "foreign" ? "in another PID namespace" : marker === "own" ? "in its own PID namespace" : "with no PID namespace"}`,
+			`${kept ? "keeps by name" : "removes"} a slot whose marker names a pid that answers ESRCH ${named}`,
 			async () => {
 				await withRoot(async (_root, repo) => {
 					const owner = liveProcess();
@@ -362,18 +401,23 @@ describe("omp worktree clear and a slot whose lease a run holds or whose owner i
 					const messages: string[] = [];
 					try {
 						const ownNamespace = await ownPidNamespace();
-						if (marker === "own" && ownNamespace === undefined) {
+						if (!foreign && ownNamespace === undefined) {
 							throw new Error("UNKNOWN: this process cannot read its PID namespace");
 						}
-						const pidNamespace =
-							marker === "foreign" ? await foreignPidNamespace() : marker === "own" ? ownNamespace : undefined;
+						const pidNamespace = foreign
+							? await foreignPidNamespace()
+							: marker === "own"
+								? ownNamespace
+								: undefined;
 						const slotWork = await makeWork(slot);
 						const leasedWork = await makeWork(leased);
 						for (const dir of [slot, leased]) {
+							const markerFile = path.join(dir, ownership.ISOLATION_OWNER_FILE);
 							await Bun.write(
-								path.join(dir, ownership.ISOLATION_OWNER_FILE),
+								markerFile,
 								JSON.stringify({ pid: owner.pid, id: path.basename(dir), pidNamespace }),
 							);
+							if (marker.endsWith("before-boot")) await dateBeforeBoot(markerFile);
 						}
 						const lease = tryAcquireFileLock(leased, { removeOnRelease: true });
 						if (lease === null) throw new Error("UNKNOWN: the fixture could not take the slot's lease");
@@ -396,15 +440,26 @@ describe("omp worktree clear and a slot whose lease a run holds or whose owner i
 									.catch(() => null);
 							const printed = JSON.parse(messages.at(-1) ?? "{}");
 							expect({ result, slot: await read(slotWork), leased: await read(leasedWork) }).toEqual({
-								result: marker === "foreign" ? { removed: 0, failed: 0 } : { removed: 1, failed: 0 },
-								slot: marker === "foreign" ? work : null,
+								result: kept ? { removed: 0, failed: 0 } : { removed: 1, failed: 0 },
+								slot: kept ? work : null,
 								leased: work,
 							});
 							expect(printed.livenessUnknown).toEqual(
-								marker === "foreign"
-									? [{ path: slot, reason: expect.stringContaining(`in the PID namespace ${pidNamespace}`) }]
+								kept
+									? [
+											{
+												path: slot,
+												reason: expect.stringContaining(
+													foreign
+														? `in the PID namespace ${pidNamespace}`
+														: "and names no PID namespace (an older build's marker, written since this host booted)",
+												),
+											},
+										]
 									: undefined,
 							);
+							if (kept)
+								expect(printed.livenessUnknown[0].reason).toContain("`omp worktree clear --all` removes it");
 						} finally {
 							lease.release();
 						}
