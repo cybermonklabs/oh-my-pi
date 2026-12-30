@@ -7519,9 +7519,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
 		this.#headerBlocks = [];
-		this.shell.transcript.clear();
-		this.#frame.showWelcome();
-		this.#syncHeaderExtras();
+		const live = this.#presenter.liveExecRuns();
+		this.shell.transcript.abort();
+		this.shell.transcript.retain(live);
+		this.shell.transcript.setInsertionPoint(this.shell.transcript.blocks()[0]);
+		try {
+			this.#frame.showWelcome();
+			this.#syncHeaderExtras();
+			// What is stored behind the boundary was drawn before the clear, or not at all.
+			this.renderSessionContext(
+				this.session.buildTranscriptSessionContext({ collapseCompactedHistory: true, includeLiveTranscript: true }),
+			);
+		} finally {
+			this.shell.transcript.setInsertionPoint(undefined);
+		}
 		this.#commandController.clearCommandReport();
 	}
 

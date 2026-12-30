@@ -2133,6 +2133,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: isCurrent => presentation.admitted?.(isCurrent),
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
@@ -2243,6 +2244,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executePython(code, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: isCurrent => presentation.admitted?.(isCurrent),
 				onRecorded: message => presentation.record(message),
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();

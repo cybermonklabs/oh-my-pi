@@ -304,6 +304,8 @@ export interface ExecRunPresentation {
 	 * from now on (before, a provisional one built from the run).
 	 */
 	record(message: BashExecutionMessage | PythonExecutionMessage): void;
+	/** The run started; `isCurrent` says whether the conversation it started in is still the current one. */
+	admitted?(isCurrent: () => boolean): void;
 }
 
 /** Options of {@link InteractiveModeContext.presentAssistant}. */

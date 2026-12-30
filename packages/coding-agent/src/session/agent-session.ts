@@ -3549,6 +3549,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
 			admitCommand: signal => this.#admitUserCommand(signal),
+			commandPresentationScope: () => {
+				const generation = this.#sessionGeneration;
+				return () => generation === this.#sessionGeneration;
+			},
 			recordIdle: record => this.recordIdle(record),
 		};
 		this.#bash = new BashRunner(bashHost);
@@ -3561,6 +3565,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
 			admitCommand: signal => this.#admitUserCommand(signal),
+			commandPresentationScope: () => {
+				const generation = this.#sessionGeneration;
+				return () => generation === this.#sessionGeneration;
+			},
 			appendSessionMessage: message =>
 				this.recordIdle({
 					make: () => this.agent.appendMessage(message),

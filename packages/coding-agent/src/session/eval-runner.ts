@@ -29,6 +29,7 @@ export interface EvalRunnerHost {
 	isStreaming(): boolean;
 	/** Undefined admits the cell at once; otherwise resolves once it may start, or false when it never may. */
 	admitCommand(signal: AbortSignal): Promise<boolean> | undefined;
+	commandPresentationScope(): () => boolean;
 	appendSessionMessage(message: PythonExecutionMessage): void;
 }
 
@@ -36,6 +37,8 @@ export interface PythonExecuteOptions {
 	excludeFromContext?: boolean;
 	/** Receives the `pythonExecution` message the cell is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: PythonExecutionMessage) => void;
+	/** The run starts now; the answer says whether its conversation is still the current one. */
+	onAdmitted?: (isCurrentConversation: () => boolean) => void;
 }
 
 /** Owns user-initiated Python execution and retained eval-kernel lifecycle. */
@@ -78,6 +81,7 @@ export class EvalRunner {
 		} finally {
 			this.#waitingControllers.delete(abortController);
 		}
+		options?.onAdmitted?.(this.#host.commandPresentationScope());
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		const execution = (async (): Promise<PythonResult> => {

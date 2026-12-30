@@ -45,6 +45,8 @@ export interface BashExecuteOptions {
 	pty?: BashPtyOptions;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
+	/** The run starts now; the answer says whether its conversation is still the current one. */
+	onAdmitted?: (isCurrentConversation: () => boolean) => void;
 }
 
 /** Ownership snapshot spanning a session or branch transition. */
@@ -68,6 +70,7 @@ export interface BashRunnerHost {
 	isStreaming(): boolean;
 	/** Undefined admits the command at once; otherwise resolves once it may start, or false when it never may. */
 	admitCommand(signal: AbortSignal): Promise<boolean> | undefined;
+	commandPresentationScope(): () => boolean;
 	recordIdle(record: IdleRecord): void;
 }
 
@@ -123,6 +126,7 @@ export class BashRunner {
 		this.#abortControllers.set(abortController, "active");
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
+		options?.onAdmitted?.(this.#host.commandPresentationScope());
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		try {
