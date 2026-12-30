@@ -15,6 +15,9 @@ set -uo pipefail
 row=$1 unit=$2 who=$3 filter=$4 part=${5:-}
 folded=${SC_FOLDED:-}
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
+# known-failures.txt is the tested commit's (the tree's), the list the summary reads: a `flaky: `
+# entry of that commit retries its unit here, and an entry only the dispatch branch has does not.
+known=$SC_TREE/.github/sami-checks/known-failures.txt
 mkdir -p "$SC/res/logs"
 if [ -n "$folded" ] && [ -n "$part" ]; then
 	echo "::error::nextest.sh: SC_FOLDED with a partition is not supported"
@@ -140,7 +143,8 @@ python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" 0 "${nothing:-$rc}" "$log
 # When a test that known-failures.txt names `flaky: ` fails, the whole unit runs again (the same
 # filter, partition, passes, threads and user), at most twice, while such a test has not passed;
 # the summary reads its failure KNOWN only when it passed in such a retry.
-mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$tool/known-failures.txt")
+flaky_read=$(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of $unit to retry is not known"; exit 1; }
+mapfile -t flaky < <(printf '%s' "$flaky_read")
 for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
@@ -151,8 +155,8 @@ for try in 1 2; do
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
-			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who")
-		echo "RETRY $row $unit $who $t: try $try of 2 (the whole unit): $got"
+			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who" "$rrc" nextest)
+		echo "RETRY $row $unit $who $t: try $try of 2 (the whole unit), exit $rrc: $got"
 		[ "$got" = pass ] || left+=("$t")
 	done
 	flaky=(${left[@]+"${left[@]}"})
