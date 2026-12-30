@@ -749,6 +749,12 @@ export interface CreateAgentSessionOptions {
 	cwd?: string;
 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
 	additionalDirectories?: string[];
+	/**
+	 * Project directories whose `.omp/secrets.yml` the secret mask loads besides cwd's (each directory once, cwd
+	 * included; the global secrets load once either way): a subagent revived from its file whose live inputs come
+	 * from a session in another directory passes that directory, so the secrets of both projects stay masked.
+	 */
+	secretsProjectDirs?: string[];
 	/** Global config directory. Default: ~/.omp/agent */
 	agentDir?: string;
 	/** Spawns to allow. Default: "*" */
@@ -2700,7 +2706,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
-	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	// Besides the session cwd's, the mask loads the `.omp/secrets.yml` of each `secretsProjectDirs` project.
+	const secrets = new SessionSecrets(
+		settings,
+		agentDir,
+		() => sessionManager.getCwd(),
+		secretKeyDir,
+		undefined,
+		options.secretsProjectDirs,
+	);
 	startupCleanup.defer(() => secrets.dispose());
 
 	// Read before this launch appends to the session, as the interrupted-turn records below do.

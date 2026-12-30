@@ -1721,6 +1721,62 @@ describe("loadSecrets", () => {
 		expect(entries[0]?.friendlyName).toBe("tok_abc123");
 		expect(new SecretObfuscator(entries).obfuscate("use tok_abc123 now")).toMatch(/^use \$\$[A-Z0-9]+:L\$\$ now$/);
 	});
+
+	async function withProjects(
+		run: (dirs: { a: string; b: string; agentDir: string }) => Promise<void>,
+		files: { a: string; b: string; global?: string },
+	): Promise<void> {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-secret-projects-"));
+		try {
+			const a = path.join(root, "a");
+			const b = path.join(root, "b");
+			const agentDir = path.join(root, "agent");
+			await Bun.write(path.join(a, ".omp", "secrets.yml"), files.a);
+			await Bun.write(path.join(b, ".omp", "secrets.yml"), files.b);
+			await fs.mkdir(agentDir, { recursive: true });
+			if (files.global) await Bun.write(path.join(agentDir, "secrets.yml"), files.global);
+			await run({ a, b, agentDir });
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}
+
+	it("adds each extra project's entries once, with cwd's project winning a shared content", async () => {
+		await withProjects(
+			async ({ a, b, agentDir }) => {
+				const entries = await loadSecrets(a, agentDir, [b, a, `${b}${path.sep}`]);
+				expect(entries.map(entry => [entry.content, entry.friendlyName])).toEqual([
+					["global-only-secret", undefined],
+					["shared-secret", "FROM_A"],
+					["a-only-secret", undefined],
+					["b-only-secret", undefined],
+				]);
+				// Without extra projects only cwd's project loads.
+				expect((await loadSecrets(a, agentDir)).map(entry => entry.content)).not.toContain("b-only-secret");
+			},
+			{
+				a: "- type: plain\n  content: shared-secret\n  friendlyName: FROM_A\n- type: plain\n  content: a-only-secret\n",
+				b: "- type: plain\n  content: shared-secret\n  friendlyName: FROM_B\n- type: plain\n  content: b-only-secret\n",
+				global: "- type: plain\n  content: global-only-secret\n- type: plain\n  content: shared-secret\n",
+			},
+		);
+	});
+
+	it("reads no project file, extra ones included, in an untrusted project", async () => {
+		const previous = process.env.OMP_UNTRUSTED_PROJECT;
+		process.env.OMP_UNTRUSTED_PROJECT = "1";
+		try {
+			await withProjects(
+				async ({ a, b, agentDir }) => {
+					expect(await loadSecrets(a, agentDir, [b])).toEqual([]);
+				},
+				{ a: "- type: plain\n  content: a-only-secret\n", b: "- type: plain\n  content: b-only-secret\n" },
+			);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_UNTRUSTED_PROJECT;
+			else process.env.OMP_UNTRUSTED_PROJECT = previous;
+		}
+	});
 });
 
 describe("SecretObfuscator cross-turn cache stability", () => {
