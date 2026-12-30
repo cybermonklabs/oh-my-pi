@@ -9,6 +9,7 @@ import type { AgentMessage, AgentRouteCommit } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isSameServingRoute } from "../../config/model-resolver";
 import type { AgentSessionEvent } from "../agent-session-events";
+import { compactionSummaryEntry } from "../compaction-summary-entry";
 import type { CommitPointHost, RouteReports, TransitionSteps } from "./commit-point";
 import { type DependencyChange, dependencyChanges } from "./dependencies";
 import { effortFor } from "./prepare";
@@ -17,6 +18,7 @@ import type {
 	CommittedRoute,
 	PreparedSelection,
 	PublishedSelection,
+	RouteContext,
 	SelectionDependencies,
 	SelectionRecordDraft,
 	Ticket,
@@ -181,7 +183,9 @@ export function commitSelection(
 		const context = hold ? prepared.contexts.staged : prepared.contexts.live;
 		if (installs && context) {
 			steps.run(() => {
-				writers.installContext(context);
+				// A selection in this conversation keeps the archive summaries the agent holds; what a hold stages is the
+				// target's context whole.
+				writers.installContext(hold ? context : keepInstalledSummaries(context, host.agent.state.messages));
 				host.sessionManager.adoptColdCutModel(context.route);
 				target.contextInstalled();
 			});
@@ -338,4 +342,37 @@ function liveSelection(target: CommitTarget, generation: number): PublishedSelec
 		configured: target.writers.effortState.configured,
 		generation,
 	};
+}
+
+/**
+ * `context` as a selection in one conversation installs it: a compaction summary the agent already holds for the same
+ * compaction entry, of the same journal and the same archive, stays the message the agent holds. The agent keeps the
+ * archive it was built with, and each request caps its frames for the model it goes to; every other message is the
+ * journal's, as `context` built it for its route (design section 3b, step 4: the commit installs a prepared value only
+ * where it differs from the installed one). A summary of another compaction (a route that reads another one) is the
+ * one `context` built, at its route's frame budget.
+ */
+function keepInstalledSummaries(context: RouteContext, installed: readonly AgentMessage[]): RouteContext {
+	const held = installed.flatMap(message => {
+		if (message.role !== "compactionSummary") return [];
+		const link = compactionSummaryEntry(message);
+		return link ? [{ link, message }] : [];
+	});
+	if (held.length === 0) return context;
+	let kept = false;
+	const messages = context.messages.map(message => {
+		if (message.role !== "compactionSummary") return message;
+		const link = compactionSummaryEntry(message);
+		if (!link) return message;
+		const same = held.find(
+			candidate =>
+				candidate.link.journal === link.journal &&
+				candidate.link.entryId === link.entryId &&
+				candidate.link.archive === link.archive,
+		);
+		if (!same) return message;
+		kept = true;
+		return same.message;
+	});
+	return kept ? { ...context, messages } : context;
 }

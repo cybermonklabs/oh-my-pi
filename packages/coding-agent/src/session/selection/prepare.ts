@@ -18,6 +18,7 @@ import {
 	shouldDisableReasoning,
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
+import { frameDataBytesBudget } from "@oh-my-pi/snapcompact";
 import { formatModelString, formatModelStringWithRouting } from "../../config/model-resolver";
 import {
 	type BuildSessionContextOptions,
@@ -63,10 +64,15 @@ export interface PrepareInputs {
 
 /**
  * The context of `manager`'s journal for `route`, built read-only: `measureOnly` leaves the cold cut where it is, so
- * a preparation moves nothing a reader sees. Its journal revision is read in the same step as the build.
+ * a preparation moves nothing a reader sees. Its journal revision is read in the same step as the build. Its archive
+ * frames take `route`'s own byte budget, as the session's own builds for a model do.
  */
 export function readRouteContext(manager: SessionManager, route: Model): RouteContext {
-	const context = manager.buildSessionContext({ model: route, measureOnly: true });
+	const context = manager.buildSessionContext({
+		model: route,
+		measureOnly: true,
+		maxFrameDataBytes: frameDataBytesBudget(route),
+	});
 	return { route, messages: context.messages, builtFrom: manager.journalRevision() };
 }
 
@@ -84,7 +90,12 @@ export function readSnapshotRouteContext(
 	revision: JournalRevision,
 	resolveFrameData: NonNullable<BuildSessionContextOptions["resolveFrameData"]>,
 ): RouteContext {
-	const options: BuildSessionContextOptions = { model: route, journal: snapshot.journal, resolveFrameData };
+	const options: BuildSessionContextOptions = {
+		model: route,
+		journal: snapshot.journal,
+		resolveFrameData,
+		maxFrameDataBytes: frameDataBytesBudget(route),
+	};
 	if (snapshot.history === undefined) {
 		const context = buildSessionContext(snapshot.entries, snapshot.leafId, undefined, options);
 		return { route, messages: context.messages, builtFrom: revision };
