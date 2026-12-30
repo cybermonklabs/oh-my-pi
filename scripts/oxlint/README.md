@@ -14,6 +14,19 @@ here instead. `oxlint .` runs these rules with the others, so `bun run lint:tool
 | `fixtures/<name>/<tree>/` | Each rule's fixture trees. `oxlint .` ignores them (`ignorePatterns`). |
 | `packages/coding-agent/test/oxlint/<name>.test.ts` | Each rule's test; the helper is `packages/coding-agent/test/oxlint/oxlint.ts`. |
 
+## The rules
+
+Each file's header says what the rule holds, which forms it reads and what it cannot see. In name order:
+
+| Rule | Holds | Reads |
+|---|---|---|
+| `omp/agent-selection-writes` | The agent's route, effort and context (`.agent.setModel/replaceMessages/setThinkingLevel/installPrepared`, `.installPrepared`, assignments to `.state.model/messages/thinkingLevel`) are written only by the selection commit, or by a holder its table lists with a count and a reason. | `packages/coding-agent/src`, except `src/session/selection/` |
+| `omp/model-route-census` | Every route-hook agent (a plain route hook or the session's own) and every `AgentBeforeModelCall` writer and reader is in the census, and the session keeps its return to the requested model. | `packages/*/src` |
+| `omp/provider-send` | Every model request leaves through a send module, and coding-agent's through its send point (`session/provider-send.ts`), whose send functions each take a ticket; a no-conversation ticket names its use in `NO_CONVERSATION_REQUESTS`, and every value export of pi-ai and pi-agent-core is classified as a send or a non-send. | `packages/*/src` (in pi-ai's own files, only the classification of its exports) |
+| `omp/selection-commit-sync` | The selection commit is one synchronous step (no `await`, async function, promise callback, timer or microtask), and no `SelectionWriters` reference it is handed is returned or stored. | `packages/coding-agent/src/session/selection/commit.ts` |
+| `omp/selection-effort-in-commit` | An effort chosen with a model goes into that selection: no effort setter after a selection's await earlier in the same function (closed blocks included) or in a selection's `.then/.catch/.finally` callback. Its table of exceptions is empty. | `packages/coding-agent/src` |
+| `omp/sql-store-error` | Every error authored with a `SqlSessionStorage:` message is a `StoreError`, so the SQL session store keeps its message. | `packages/*/src` |
+
 ## Write a rule
 
 Add `rules/<name>.mjs`. Its default export is an ESLint-shaped rule:

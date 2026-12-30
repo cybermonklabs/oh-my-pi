@@ -33,8 +33,11 @@
 		{
 			"files": ["packages/*/src/**/*.{ts,tsx}"],
 			"rules": {
+				"omp/agent-selection-writes": "error",
 				"omp/model-route-census": "error",
 				"omp/provider-send": "error",
+				"omp/selection-commit-sync": "error",
+				"omp/selection-effort-in-commit": "error",
 				"omp/sql-store-error": "error"
 			}
 		}
