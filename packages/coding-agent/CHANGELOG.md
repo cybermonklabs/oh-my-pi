@@ -50,6 +50,7 @@
 
 ### Fixed
 
+- The subagent completion probe no longer writes the agent's whole prompt into the cache again: a probe is skipped, and the progress line keeps its last estimate, when the agent's prompt cache entry has expired or ends within 30 seconds, when its lifetime is unknown, or when less than 95% of the probe's prompt would be read from the cache.
 - The HTML export (`/export`, `omp --export`) shows the images of subagent transcripts, which came out as broken pictures. Images that a transcript holds by reference are read in, and nothing is written back to the session store.
 - `/share` and `omp share` replace held secrets in every field of a session that its viewer does not link by, the workspace path and a provider's reason for rewriting the input among them. The session store keeps those fields as they are.
 - While `/new`, `/clear`, a session switch or a reload replaces the conversation, no turn starts. A prompt, a steer or a follow-up sent meanwhile is refused, and its text goes back into the editor; before, it could be answered from the old conversation and stored in neither session. A `!` or `$` command waits and runs in the session that follows. A finished job's result is saved in the session that is left. A message that asks for a turn gets it if its session goes on, and a peer's message is delivered afterwards.
