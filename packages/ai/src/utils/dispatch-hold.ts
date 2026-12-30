@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { DispatchHold, Model } from "../types";
+import type { DispatchHold, DispatchWrite, Model } from "../types";
 import { raceWithSignal } from "./abort";
 
 /**
@@ -116,6 +116,23 @@ export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | un
 			held.onDispatch?.();
 		} catch (error) {
 			logger.warn("Dispatch hold's onDispatch threw after its request went out", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+}
+
+/**
+ * Tell each hold of one request that its write happened ({@link DispatchHold.onWritten}). A hold whose callback throws
+ * is logged, and the others are still told.
+ */
+export function reportWritten(hold: DispatchHold | readonly DispatchHold[] | undefined, write: DispatchWrite): void {
+	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
+	for (const held of holds) {
+		try {
+			held.onWritten?.(write);
+		} catch (error) {
+			logger.warn("Dispatch hold's onWritten threw after its request was written", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}

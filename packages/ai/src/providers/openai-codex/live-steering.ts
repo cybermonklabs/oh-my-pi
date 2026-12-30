@@ -27,7 +27,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { modelCallHoldReason } from "../../model-call-guard";
 import type { Api, DispatchHold, LiveSteering, Model, UserMessage } from "../../types";
-import { dispatchWhenOpen } from "../../utils/dispatch-hold";
+import { dispatchWhenOpen, reportWritten } from "../../utils/dispatch-hold";
 import type { InputItem } from "./request-transformer";
 
 /** The request a pump steers on behalf of, as its submissions see it. */
@@ -183,6 +183,8 @@ export class CodexSteerPump {
 							// A notification cannot turn a successful wire send into a rejection.
 							logger.warn("Codex steering send notification failed", { responseId });
 						}
+						// A steer frame has no reply of its own that proves the provider read it.
+						reportWritten(this.#dispatch.hold, { transport: "websocket", accepted: false, steer: true });
 					});
 				});
 				if (!submitted || held) {

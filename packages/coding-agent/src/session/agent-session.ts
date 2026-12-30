@@ -1691,9 +1691,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Empties the hidden next-prompt queue for a transcript change: what it held goes with the transcript it was queued
 	 *  for, and so does what a prompt took from it before this clear and does not send, which a rolled-back switch can
 	 *  still restore ({@link #endNextTurnTake}). A switch that can still roll back passes `rollback`: the extension
-	 *  sends it held keep their wait until it commits (and cancels them) or puts them back. */
+	 *  sends it held keep their wait until it commits (and cancels them) or puts them back. Without a rollback, the
+	 *  sends still undelivered in the outgoing history go too: no request of the replacement is built from it. */
 	#clearPendingNextTurnMessages(rollback?: "rollback"): void {
-		if (!rollback) this.#extensionSends.cancel(this.#pendingNextTurnMessages, "transcript-replaced");
+		if (!rollback) {
+			this.#extensionSends.cancel(this.#pendingNextTurnMessages, "transcript-replaced");
+			this.#extensionSends.cancel(this.#extensionSends.historySends(), "transcript-replaced");
+		}
 		this.#pendingNextTurnMessages = [];
 		this.#nextTurnQueueClear = Symbol("nextTurn queue clear");
 	}
@@ -2103,13 +2107,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `startedTurn`.
 	 */
 	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
-	/**
-	 * Extension sends handed to the transcript writer without a request, until `#persistMessageEnd` delivers or
-	 * withdraws each: a fold (`#recordWithoutTurn`) and a run's record-only input (a turn that stopped before its
-	 * request). The dispatch that sent one does not cancel it when it fails after that, a run's end does not put it back
-	 * in a queue, and a disposal cancels those its sealed writer will never append.
-	 */
-	readonly #sendsAwaitingAppend = new Set<ExtensionSend>();
 	#postPromptTasksAbortController = new AbortController();
 	/**
 	 * Cancels each turn's pre-dispatch setup (memory-backend auto-recall and other awaited
@@ -2634,14 +2631,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `agent_end` behind it nor publish one another carrier still owes.
 		const custody = this.#takeRecordCustody();
 		try {
+			// A running turn takes what is queued at its next step boundary, and calls this again when it settles.
+			if (this.isStreaming) return;
+			// A disposed session resumes nothing: this resume is the consumer the extension sends still pending in the
+			// IRC queues wait for, so it cancels them. IrcBridge lends its queues to predicates only, so one that never
+			// matches visits each record; the IRC records themselves stay as they are.
+			if (this.#isDisposed) {
+				this.#irc.somePending(record => {
+					this.#extensionSends.cancel(record, "disposed");
+					return false;
+				});
+				return;
+			}
 			// Each refusal below leaves the records where they were queued, waiting for the event their queue entry
 			// already named, except the ACP one: that branch moves them to another queue, so it parks them again.
-			if (
-				this.#modeExitDrainSuppressionDepth > 0 ||
-				this.#isDisposed ||
-				this.isStreaming ||
-				!this.#irc.hasPending()
-			) {
+			if (this.#modeExitDrainSuppressionDepth > 0 || !this.#irc.hasPending()) {
 				return;
 			}
 			// A pooled yield contract means a pool turn owns this worker (installed,
@@ -2772,10 +2776,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  context and notifies event listeners — #persistMessageEnd handles custom-role persistence
 	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
-	 *  (extension-ui-controller's #applyCustomMessageDisplay). A background delivery's receipt settles
-	 *  here, where its record reaches the transcript. An extension send among them is delivered only by
-	 *  that append: #persistMessageEnd settles it there, or withdraws it when the append fails
-	 *  (#withdrawUnrecordedSend). */
+	 *  here, where its record reaches the transcript. An extension send among them waits in the agent's history: a
+	 *  written request that carries it delivers it, or #persistMessageEnd's append does. */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;
 		if (!this.#unsubscribeAgent) {
@@ -3418,13 +3420,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#discardIrcRecords(records: readonly AgentMessage[], error: Error): void {
 		this.#discardInputReservations(records);
 		discardRecordReceipts(records, error);
-		// The extension asides among them are not coming back either. A fold already handed to its append
-		// ({@link #recordWithoutTurn}) is not discarded here: that append delivers it or withdraws it.
+		// The extension asides among them are not coming back either. A fold already in the agent's history
+		// ({@link #recordWithoutTurn}) is not discarded here: a request that carries it or its append delivers it.
 		this.#extensionSends.cancel(
-			records.filter(record => {
-				const send = this.#extensionSends.of(record);
-				return !send || !this.#sendsAwaitingAppend.has(send);
-			}),
+			records.filter(record => !this.#extensionSends.inHistory(record)),
 			error.message === RECORDS_LEFT_WITH_DISPOSED_SESSION
 				? "disposed"
 				: error.message === RECORDS_LEFT_WITH_SESSION
@@ -7030,9 +7029,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
-		// A fold's send is decided here, before any await: the append below delivers it, or it is withdrawn.
-		const folded = this.#extensionSends.of(message);
-		if (folded) this.#sendsAwaitingAppend.delete(folded);
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -7058,8 +7054,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return;
 			}
-			// A fold whose record this guard keeps out of the transcript is never delivered.
-			this.#withdrawUnrecordedSend(message);
+			// A send whose record this guard keeps out of the replacement transcript stays in the agent's history,
+			// undelivered: the transition's commit cancels it, and a rollback leaves it for a request that carries it.
+			this.#extensionSends.unrecorded(message, "transcript-generation-changed");
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -7093,34 +7090,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						startedTurn || undefined,
 					);
 				} catch (error) {
-					this.#withdrawUnrecordedSend(message);
+					this.#extensionSends.unrecorded(message, "append-failed");
 					throw error;
 				}
 			}
-			// A fold ({@link #recordWithoutTurn}) delivers its extension send here, when the transcript holds the entry
-			// its append returned. A fold the transcript skips (a one-run instruction above) or a writer that recorded
-			// nothing withdraws it. A run's input was delivered at its commit, before its message_end, so both calls
-			// skip it.
+			// The transcript append delivers an extension send that no written request carried first. One the transcript
+			// skips (a one-run instruction above) or a writer that recorded nothing leaves it in the agent's history,
+			// where the next request that carries it delivers it.
 			if (entryId !== undefined && this.sessionManager.getEntry(entryId)) this.#extensionSends.settle(message);
-			else this.#withdrawUnrecordedSend(message);
+			else this.#extensionSends.unrecorded(message, "append-skipped");
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
 			}
 			return;
 		}
 		await this.#persistSessionMessageIfMissing(message, promptGeneration);
-	}
-
-	/**
-	 * An extension send whose record did not reach the transcript: a fold ({@link #recordWithoutTurn}) or an idle append
-	 * ({@link #appendIdleExtensionMessage}), which only that append delivers. The send is cancelled with `why`, and the
-	 * record leaves the agent's context too, so no later request sends what the transcript does not hold. A send a run
-	 * took as input was delivered at its commit, and its record stays.
-	 */
-	#withdrawUnrecordedSend(message: AgentMessage, why: ExtensionSendCancellation = "send-failed"): void {
-		if (this.#extensionSends.outstanding([message]).length === 0) return;
-		this.agent.replaceMessages(this.agent.state.messages.filter(kept => kept !== message));
-		this.#extensionSends.cancel(message, why);
 	}
 
 	/**
@@ -10514,9 +10498,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// entries too (see SessionManager.seal); after a close that lands, the
 		// release below still drops them.
 		this.sessionManager.seal({ keepEntries: options.keepTranscriptAfterFailedClose === true });
-		// A fold whose append has not run yet: the sealed writer records nothing after this point.
-		this.#extensionSends.cancel([...this.#sendsAwaitingAppend], "disposed");
-		this.#sendsAwaitingAppend.clear();
+		// Sends in the agent's history that no request delivered and no append recorded: the sealed writer records
+		// nothing after this point, and the disposed session sends no request.
+		this.#extensionSends.cancel(this.#extensionSends.historySends(), "disposed");
 		let closeError: { error: unknown } | undefined;
 		try {
 			await this.sessionManager.close();
@@ -16044,9 +16028,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Prepares the turn a triggered message starts. A user-authored message starts user work, so it gets the same
 	 * before_agent_start preparation as a prompt; an agent-attributed wake gets the wake preparation, which applies the
 	 * handlers' system prompt alone. A preparation that fails keeps the message in the transcript without a turn
-	 * (dropped only when the session it belonged to is gone). An extension send waits there, parked, when the
-	 * preparation can wait on something outside this session ({@link #turnPreparationCanWait}); the wait ends as the
-	 * preparation settles, before anything decides the send.
+	 * (dropped only when the session it belonged to is gone). An extension send waits there, parked, for as long as the
+	 * preparation's await runs (a deferred extension load, MCP discovery, a memory recall or a memory backend's
+	 * transition, before_agent_start handlers); the wait ends as the preparation settles, before anything decides it.
 	 */
 	async #prepareTriggeredTurn(
 		message: CustomMessage,
@@ -16058,9 +16042,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!userAuthored || typeof message.content === "string"
 				? []
 				: message.content.filter((part): part is ImageContent => part.type === "image");
-		if (this.#turnPreparationCanWait(userAuthored)) {
-			this.#extensionSends.park(message, "turn-preparation", "turn-preparation");
-		}
+		this.#extensionSends.park(message, "turn-preparation", "turn-preparation");
 		try {
 			return await this.#prepareAgentStart(
 				message,
@@ -16077,20 +16059,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else this.#recordWithoutTurn([message]);
 			throw error;
 		}
-	}
-
-	/**
-	 * Whether a turn's preparation ({@link #prepareAgentStart}) can wait on something outside this session: the MCP
-	 * discovery the first turn waits for, a before_agent_start handler, or the memory recall of a user-authored message
-	 * (a backend that recalls nothing answers at once, and its hold closes at once). The startup-deferred extension load
-	 * is not among them: a send waited for it at its entry, or was sent from inside it, where it does not wait.
-	 */
-	#turnPreparationCanWait(userAuthored: boolean): boolean {
-		return (
-			this.#pendingMCPDiscovery !== undefined ||
-			this.#extensionRunner?.hasHandlers("before_agent_start") === true ||
-			(userAuthored && cfgMemoryBackend.get(this.settings) !== "off")
-		);
 	}
 
 	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
@@ -16251,10 +16219,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			// A send that failed before any queue took it is not coming back: one still in its startup wait too, whose
 			// extension load threw before the dispatch that takes that wait ran. A queued send keeps its wait; a delivered
-			// one stays delivered (cancel skips it); a folded one is delivered or withdrawn by its append.
+			// one stays delivered (cancel skips it); one in the agent's history waits there for a request or its append.
 			if (
 				(!send.episode || send.episode.release === "startup-extension-load") &&
-				!this.#sendsAwaitingAppend.has(send)
+				!this.#extensionSends.inHistory(send)
 			) {
 				this.#extensionSends.cancel(send, "send-failed");
 			}
@@ -16476,7 +16444,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 				return outcome.sessionClaimed;
 			}
-			this.#appendIdleExtensionMessage(normalizedAppMessage);
+			this.#appendIdleExtensionMessage(normalizedAppMessage, () =>
+				this.sessionManager.appendCustomMessage(normalizedAppMessage),
+			);
 			return false;
 		}
 
@@ -16594,7 +16564,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return outcome.sessionClaimed;
 		}
 
-		if (!this.#appendIdleExtensionMessage(normalizedAppMessage)) return false;
+		this.#appendIdleExtensionMessage(normalizedAppMessage, () =>
+			this.sessionManager.appendCustomMessageEntry(
+				normalizedAppMessage.customType,
+				normalizedAppMessage.content,
+				normalizedAppMessage.display,
+				normalizedAppMessage.details,
+				normalizedAppMessage.attribution,
+				// Its own timestamp, as `#persistMessageEnd` keeps one: a view rebuilt while its events are
+				// queued matches the entry to them by it.
+				normalizedAppMessage.timestamp,
+			),
+		);
 		if (normalizedAppMessage.display === true) {
 			// Idle display append with no turn: notify session listeners so the interactive
 			// transcript paints it now instead of on the next rebuild. The entry is persisted
@@ -16614,19 +16595,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The idle append of an extension send's record: the send is delivered when the transcript holds the entry the
-	 * append returned, and only then does the record enter the agent's context. A writer that recorded nothing (one a
-	 * disposal sealed) withdraws the send instead. Returns whether the record was delivered.
+	 * The idle append of an extension send's record, in the parent's order: the agent's context first, then the
+	 * transcript entry. The send waits in the agent's history from the first step; the append delivers it when the
+	 * transcript holds the entry it returned. A writer that recorded nothing, or one that threw, leaves the record in
+	 * context, as before, and the send undelivered there, for a request that carries it.
 	 */
-	#appendIdleExtensionMessage(message: CustomMessage): boolean {
-		const entryId = this.sessionManager.appendCustomMessage(message);
-		if (!this.sessionManager.getEntry(entryId)) {
-			this.#withdrawUnrecordedSend(message, this.#isDisposed ? "disposed" : "send-failed");
-			return false;
-		}
-		this.#extensionSends.settle(message);
+	#appendIdleExtensionMessage(message: CustomMessage, append: () => string): void {
 		this.agent.appendMessage(message);
-		return true;
+		this.#extensionSends.enterHistory(message);
+		let entryId: string;
+		try {
+			entryId = append();
+		} catch (error) {
+			this.#extensionSends.unrecorded(message, "append-failed");
+			throw error;
+		}
+		if (this.sessionManager.getEntry(entryId)) this.#extensionSends.settle(message);
+		else this.#extensionSends.unrecorded(message, "append-skipped");
 	}
 
 	/**
@@ -17002,14 +16987,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * turn for them, leaves them to a queued follow-up's run, or, in an ACP session, parks them on the client's next
 	 * prompt. A transition that replaces the transcript aborts and waits for this run to end before it clears the
 	 * queues, so the queue an aside goes back to is still its transcript's: that clear cancels it, a rollback keeps it.
-	 * A disposed session resumes nothing, so there it is cancelled. One the run recorded without a request is not
-	 * returned: its append decides it ({@link #sendsAwaitingAppend}).
+	 * A disposed session resumes nothing, so there it is cancelled. One the run committed or recorded is not returned:
+	 * it waits in the agent's history ({@link ExtensionSendHolds.enterHistory}).
 	 */
 	#returnUncommittedAsides(taken: readonly AgentMessage[]): void {
-		const records = this.#extensionSends.outstanding(taken).filter(record => {
-			const send = this.#extensionSends.of(record);
-			return !send || !this.#sendsAwaitingAppend.has(send);
-		});
+		const records = this.#extensionSends
+			.outstanding(taken)
+			.filter(record => !this.#extensionSends.inHistory(record));
 		if (this.#isDisposed) {
 			this.#extensionSends.cancel(records, "disposed");
 			return;
@@ -17642,17 +17626,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#extensionSends.cancel(messages, this.#isDisposed ? "disposed" : "transcript-replaced");
 			return;
 		}
-		// Delivered: the run commits them as its model input. Recorded without a request, an extension send is delivered
-		// only once the transcript append that records it succeeds ({@link #persistMessageEnd}): until then it is out of
-		// its queue's wait and awaits that append.
-		if (delivery === "committed") this.#extensionSends.settle(messages);
-		else {
-			for (const record of this.#extensionSends.outstanding(messages)) {
-				const send = this.#extensionSends.of(record)!;
-				this.#extensionSends.take(send);
-				this.#sendsAwaitingAppend.add(send);
-			}
-		}
+		// Committed as a request's input or recorded without a request, an extension send leaves its queue's wait for the
+		// agent's history, where a written request that carries it, or its transcript append, delivers it.
+		this.#extensionSends.enterHistory(messages);
 		const asides = this.#drainedAsideRun?.pending;
 		// The loop commits these inputs before it sends a request. This hook also runs when
 		// a queued input folds into the transcript without a request.
@@ -21131,11 +21107,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
 			this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
 			this.#settleDiscardedIrcRecords(previousIrcPending);
-			// The queued extension sends of the outgoing transcript went with it.
+			// The queued extension sends of the outgoing transcript went with it, and so did those still undelivered in
+			// its history: the run that could carry them was aborted before this commit.
 			this.#extensionSends.cancel(
 				[...previousNextTurnQueue.messages, ...previousSteeringMessages, ...previousFollowUpMessages],
 				"transcript-replaced",
 			);
+			this.#extensionSends.cancel(this.#extensionSends.historySends(), "transcript-replaced");
 			if (modelFallbackWarning) {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);

@@ -559,6 +559,24 @@ export interface DispatchHold {
 	onDispatch?: () => void;
 	/** Observe the exact body handed to the sender for this dispatch, not nested requests. */
 	onWireRequest?: WireRequestObserver;
+	/**
+	 * Told once for each request this hold held, after its write happened: on HTTP when the transport fetch got a
+	 * response to the POST, on the Responses and Codex websockets at the first event of the response the frame started,
+	 * and for a Codex live steer as its frame is handed to the socket (`steer`). `accepted` says whether the provider
+	 * took the request (an HTTP 2xx, or a first event that is not an error). A request whose write failed first (a
+	 * rejected fetch, a socket that closed before any event) reports nothing. A throw from it is logged and does not
+	 * fail the request.
+	 */
+	onWritten?: (write: DispatchWrite) => void;
+}
+
+/** One written request, as {@link DispatchHold.onWritten} reports it. */
+export interface DispatchWrite {
+	transport: "http" | "websocket";
+	/** Whether the provider took the request: an HTTP 2xx, or a first websocket event that is not an error. */
+	accepted: boolean;
+	/** A Codex live steer frame, which the provider reports nothing about. */
+	steer?: true;
 }
 
 export type WireRequestObserver = (

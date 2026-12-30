@@ -3,7 +3,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, observeWireRequest, reportDispatch } from "./dispatch-hold";
+import { dispatchWhenOpen, observeWireRequest, reportDispatch, reportWritten } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -286,6 +286,8 @@ function buildTransportFetch(
 					wireInit = await authorize(prepared ?? {});
 				}),
 		);
+		// A response proves the provider read the request; a write that failed first rejected above and reports nothing.
+		if (method === "POST" && !skipDispatchReport) reportWritten(holds, { transport: "http", accepted: response.ok });
 		return debug ? debug.wrapResponse(response) : response;
 	};
 	// Outermost: an attempt the caller's wrapper declines never reaches the

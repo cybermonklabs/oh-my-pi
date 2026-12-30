@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import * as AIError from "../error";
 import { assertModelCallAllowed } from "../model-call-guard";
 import type { Api, DispatchHold, Model, RawSseEvent } from "../types";
-import { dispatchWhenOpen, observeWireRequest, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, observeWireRequest, reportDispatch, reportWritten } from "../utils/dispatch-hold";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -530,6 +530,14 @@ export class ResponsesWebSocketConnection {
 						);
 					}
 					lastSequence = frameSequence;
+				}
+				// `socket.send` only queued the frame. The first event of the response it started is the provider having
+				// read it; a socket that closes before any event reports nothing.
+				if (!sawFirstEvent && "send" in exchange) {
+					reportWritten(exchange.hold, {
+						transport: "websocket",
+						accepted: eventType !== "error" && eventType !== "response.failed",
+					});
 				}
 				sawFirstEvent = true;
 				lastEventAt = Date.now();
