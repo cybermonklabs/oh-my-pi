@@ -1,0 +1,13 @@
+{
+	"$schema": "../node_modules/oxlint/configuration_schema.json",
+	"categories": {
+		"correctness": "off"
+	},
+	"options": {
+		"respectEslintDisableDirectives": false
+	},
+	"jsPlugins": ["./test-temp-census-rule.mjs"],
+	"rules": {
+		"census/temp-census": "error"
+	}
+}

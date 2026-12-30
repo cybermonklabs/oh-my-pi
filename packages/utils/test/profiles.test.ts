@@ -65,9 +65,8 @@ describe("profile directories", () => {
 			OMP_CONFIG_ROOT: process.env.OMP_CONFIG_ROOT,
 			OMP_DOWNLOAD_ROOT: process.env.OMP_DOWNLOAD_ROOT,
 		};
-		tempRoot = path.join(os.tmpdir(), "pi-utils-profiles", Snowflake.next());
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-profiles-"));
 		configDir = `.omp-profile-test-${Snowflake.next()}`;
-		await fs.mkdir(tempRoot, { recursive: true });
 		// The config root is `<home>/<configDir>`: a home of this test's own, not the one
 		// the test process runs in (whose root the preload replaced).
 		homedirSpy = spyOn(os, "homedir").mockReturnValue(path.join(tempRoot, "home"));

@@ -496,8 +496,11 @@ describe("history:// protocol", () => {
 			getBranch: () => branch,
 			getSessionId: () => "current-session",
 		} as unknown as NonNullable<ToolSession["sessionManager"]>;
+		// The caller's session file and artifacts sit in a dir of this case's own: under the shared temp dir
+		// the lookup would list `<tmp>/session/`, where another process's transcript could answer for an agent.
+		using tmp = TempDir.createSync("@history-protocol-caller-");
 		const tool = new ReadTool(
-			makeToolSession(os.tmpdir(), undefined, {
+			makeToolSession(tmp.path(), undefined, {
 				settings,
 				getSessionId: () => "current-session",
 				sessionManager: manager,
@@ -521,7 +524,8 @@ describe("history:// protocol", () => {
 			session: fakeLiveSession([{ role: "user", content: "hello from live", timestamp: 1 }]),
 			status: "idle",
 		});
-		const tool = new ReadTool(makeToolSession(os.tmpdir()));
+		using tmp = TempDir.createSync("@history-protocol-caller-");
+		const tool = new ReadTool(makeToolSession(tmp.path()));
 
 		const result = await tool.execute("history-range", { path: "history://HubAgent:1-1" });
 		const output = result.content.find(content => content.type === "text");
@@ -541,7 +545,8 @@ describe("history:// protocol", () => {
 			status: "idle",
 		});
 		const resource = await InternalUrlRouter.instance().resolve("history://HubAgent");
-		const result = await new ReadTool(makeToolSession(os.tmpdir())).execute("history-raw-range", {
+		using tmp = TempDir.createSync("@history-protocol-caller-");
+		const result = await new ReadTool(makeToolSession(tmp.path())).execute("history-raw-range", {
 			path: "history://HubAgent:raw:1-2",
 		});
 		const output = result.content.find(content => content.type === "text");
@@ -689,6 +694,8 @@ describe("history:// protocol", () => {
 	});
 
 	it("omits advisor refs from history:// completions", async () => {
+		// Completion lists every ref's `<sessionFile minus .jsonl>/` dir: this one is the case's own.
+		using tmp = TempDir.createSync("@history-protocol-advisor-");
 		AgentRegistry.global().register({
 			id: "HubAgent",
 			displayName: "task",
@@ -701,7 +708,7 @@ describe("history:// protocol", () => {
 			displayName: "advisor",
 			kind: "advisor",
 			session: null,
-			sessionFile: "/tmp/x/__advisor.jsonl",
+			sessionFile: tmp.join("x", "__advisor.jsonl"),
 			status: "parked",
 		});
 

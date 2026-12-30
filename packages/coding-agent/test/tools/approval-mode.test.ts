@@ -41,6 +41,10 @@ describe("tools.approvalMode setting", () => {
 	let tempDir: string;
 	let session: AgentSession;
 	let authStorage: AuthStorage;
+	// The critical `rm -f /...` command really runs, so its target lives in this file's temp dir, not
+	// at a fixed name in the shared /tmp. It stays an absolute path, unquoted, so it still matches the
+	// critical-command pattern.
+	const criticalRm = () => `rm -f ${path.join(tempDir, "bun-fake-timer-probe.test.ts")}`;
 
 	beforeAll(async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-approval-mode-${Snowflake.next()}-`));
@@ -158,15 +162,9 @@ describe("tools.approvalMode setting", () => {
 			"tools.approvalMode": "yolo",
 			"tools.approval": { bash: "allow" },
 		});
-		const result = await bashTool().execute(
-			"critical",
-			{ command: "rm -f /tmp/bun-fake-timer-probe.test.ts" },
-			undefined,
-			undefined,
-			{
-				settings,
-			} as AgentToolContext,
-		);
+		const result = await bashTool().execute("critical", { command: criticalRm() }, undefined, undefined, {
+			settings,
+		} as AgentToolContext);
 		expect(textOf(result)).toContain("(no output, exit code 0)");
 	});
 
@@ -193,16 +191,10 @@ describe("tools.approvalMode setting", () => {
 
 	it("CLI --auto-approve also bypasses safety-override patterns", async () => {
 		const settings = approvalSettings({ "tools.approvalMode": "always-ask" });
-		const result = await bashTool().execute(
-			"cli-critical",
-			{ command: "rm -f /tmp/bun-fake-timer-probe.test.ts" },
-			undefined,
-			undefined,
-			{
-				settings,
-				autoApprove: true,
-			} as AgentToolContext,
-		);
+		const result = await bashTool().execute("cli-critical", { command: criticalRm() }, undefined, undefined, {
+			settings,
+			autoApprove: true,
+		} as AgentToolContext);
 		expect(textOf(result)).toContain("(no output, exit code 0)");
 	});
 
@@ -263,12 +255,12 @@ describe("tools.approvalMode setting", () => {
 		const overrideSettings = approvalSettings({ "tools.approvalMode": "always-ask" });
 		const overrideResult = await bashTool().execute(
 			"acp-tool-override",
-			{ command: "rm -f /tmp/bun-fake-timer-probe.test.ts" },
+			{ command: criticalRm() },
 			undefined,
 			undefined,
 			{
 				settings: overrideSettings,
-				acpApprovedArgs: { command: "rm -f /tmp/bun-fake-timer-probe.test.ts" },
+				acpApprovedArgs: { command: criticalRm() },
 			} as AgentToolContext,
 		);
 		expect(textOf(overrideResult)).toContain("(no output, exit code 0)");
