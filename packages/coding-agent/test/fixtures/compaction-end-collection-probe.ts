@@ -1,13 +1,18 @@
 /**
  * Child process for test/session/compaction-end-collection.test.ts. Writes a long session file: message entries with
- * large bodies, then an old compaction, which keeps the last entries, and a few turns after it. Opening the file
- * turns every entry before the old compaction's kept start cold. A real `AgentSession` (`createAgentSession` with a
- * mock model) runs `session.compact()` on it.
+ * large bodies, then an old compaction, which keeps the last entries, and a few turns after it. Custom entries of
+ * filler data sit just before the kept entries. Opening the file turns every entry before the old compaction's
+ * kept start cold. A real `AgentSession` (`createAgentSession` with a mock model) runs `session.compact()` on it.
  *
- * It reads the process's memory (`process.memoryUsage()`, which starts no collection) when the
- * `manual_compaction_end` event is delivered, and every 100 ms for 10 s after `compact()` returns, and the live
- * memory after two full collections at the end. It prints one JSON line. The parent runs it with HOME and
- * PI_CODING_AGENT_DIR under a temp dir.
+ * It reads the process's memory (`process.memoryUsage()`, which starts no collection) after two full collections
+ * just before `compact()` (the live memory the compaction starts from), when the `manual_compaction_end` event is
+ * delivered, about every 100 ms after `compact()` returns until a reading at 10 s or later, and after two full
+ * collections at the end. Then it names the older bodies whose text is still reachable from a heap snapshot: every
+ * older body starts with a mark and its entry index, and the snapshot names each string by its first 1,024
+ * characters. Reading the filler data just before the snapshot pushes the older bodies out of the store's small cache
+ * of records it read back; the count of records the store loads for those reads shows each read reached the store.
+ * Marked strings the probe keeps itself show the snapshot still names strings that way. It prints one JSON line. The
+ * parent runs it with HOME and PI_CODING_AGENT_DIR under a temp dir.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -31,6 +36,39 @@ const BODY_BYTES = 8 * 1024;
 const OLD_KEPT = 2;
 const SAMPLE_EVERY_MS = 100;
 const SAMPLE_FOR_MS = 10_000;
+/** An older body's mark: the word, its entry index and the start of its random text, as a heap snapshot names it. */
+const OLDER_BODY = /older-body-(\d+)-[0-9a-f]{16}/g;
+/**
+ * Custom entries of random filler data, no message body, before the entries the old compaction keeps. The store keeps
+ * the last few records it read back for the next read (eight now); the probe reads these last, before the heap
+ * snapshot, so the store keeps no older body and the snapshot finds only the bodies something else holds.
+ */
+const FILLERS = 64;
+/** A custom type that goes cold like a message, which older builds stored and nothing here reads. */
+const FILLER_TYPE = "system-prompt";
+/** Marked strings the probe keeps itself through the snapshot, at indices past every entry's. */
+const CONTROLS = 16;
+const CONTROL_FROM = ENTRIES * 10;
+
+/** Random text, as long as a body. */
+function randomText(): string {
+	return Buffer.from(crypto.getRandomValues(new Uint8Array(BODY_BYTES))).toString("hex");
+}
+
+/** The body of the message entry `index`; an older one, which the file's open turns cold, starts with its mark. */
+function body(index: number): string {
+	const text = randomText();
+	const marked = index < ENTRIES - OLD_KEPT || index >= CONTROL_FROM;
+	return marked ? `older-body-${index}-${text}`.slice(0, text.length) : text;
+}
+
+/** The entry indices of the marked bodies whose text a heap snapshot finds reachable. */
+function reachableOlderBodies(): number[] {
+	const { strings } = JSON.parse(Bun.generateHeapSnapshot("v8")) as { strings: string[] };
+	const indices = new Set<number>();
+	for (const text of strings) for (const match of text.matchAll(OLDER_BODY)) indices.add(Number(match[1]));
+	return [...indices].sort((a, b) => a - b);
+}
 
 const usage = {
 	input: 1_000,
@@ -96,9 +134,15 @@ async function writeSession(): Promise<number> {
 			}),
 		];
 	};
-	const body = (): string => Buffer.from(crypto.getRandomValues(new Uint8Array(BODY_BYTES))).toString("hex");
 	const ids: string[] = [];
-	for (let pair = 0; pair < ENTRIES / 2; pair++) ids.push(...turn(body(), body()));
+	for (let pair = 0; pair < ENTRIES / 2; pair++) {
+		if (2 * pair === ENTRIES - OLD_KEPT) {
+			for (let filler = 0; filler < FILLERS; filler++) {
+				append({ type: "custom", customType: FILLER_TYPE, data: randomText() });
+			}
+		}
+		ids.push(...turn(body(2 * pair), body(2 * pair + 1)));
+	}
 	append({
 		type: "compaction",
 		summary: "An old summary.",
@@ -156,6 +200,11 @@ const { session } = await createAgentSession({
 });
 
 const coldEntries = sessionManager.coldStoreStats().coldEntries;
+for (let round = 0; round < 2; round++) {
+	await Bun.sleep(0);
+	Bun.gc(true);
+}
+const before = memory();
 let atEnd: Memory | undefined;
 let endedAt = 0;
 const unsubscribe = session.subscribe(event => {
@@ -167,15 +216,32 @@ await session.compact();
 const returned = performance.now();
 unsubscribe();
 const samples: (Memory & { ms: number })[] = [];
-while (performance.now() - returned < SAMPLE_FOR_MS) {
-	samples.push({ ...memory(), ms: Math.round(performance.now() - returned) });
-	await Bun.sleep(SAMPLE_EVERY_MS);
+for (;;) {
+	const ms = Math.round(performance.now() - returned);
+	samples.push({ ...memory(), ms });
+	if (ms >= SAMPLE_FOR_MS) break;
+	await Bun.sleep(Math.min(SAMPLE_EVERY_MS, SAMPLE_FOR_MS - ms));
 }
 for (let round = 0; round < 2; round++) {
 	await Bun.sleep(0);
 	Bun.gc(true);
 }
 const live = memory();
+const controls = Array.from({ length: CONTROLS }, (_, offset) => body(CONTROL_FROM + offset));
+const fillers = sessionManager
+	.getEntries()
+	.flatMap(entry => (entry.type === "custom" && entry.customType === FILLER_TYPE ? [entry] : []));
+// Each filler read loads the filler's record from the store, so its cache then holds fillers only. The count starts
+// after the entries are listed, so it holds the filler reads alone.
+const loadsBefore = sessionManager.coldStoreStats().materializations;
+for (const entry of fillers) void entry.data;
+const fillerLoads = sessionManager.coldStoreStats().materializations - loadsBefore;
+const reachable = reachableOlderBodies();
+// The snapshot misses a few strings in thousands; it names most of the probe's own.
+const controlsNamed = reachable.filter(index => index >= CONTROL_FROM).length;
+const snapshotNamesBodies =
+	controlsNamed * 2 > CONTROLS && controls.every(control => control.length === BODY_BYTES * 2);
+const olderBodiesHeld = reachable.filter(index => index < CONTROL_FROM);
 
 await session.dispose();
 authStorage.close();
@@ -183,11 +249,18 @@ authStorage.close();
 process.stdout.write(
 	`${JSON.stringify({
 		entries: ENTRIES,
+		fillers: FILLERS,
+		fillerLoads,
 		fileBytes,
 		coldEntries,
+		before,
 		atEnd,
 		endToReturnMs: Math.round(returned - endedAt),
 		samples,
 		live,
+		snapshotNamesBodies,
+		controlsNamed,
+		olderBodiesHeld: olderBodiesHeld.length,
+		olderBodiesHeldFirst: olderBodiesHeld.slice(0, 8),
 	})}\n`,
 );

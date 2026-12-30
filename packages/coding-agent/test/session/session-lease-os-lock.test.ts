@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -18,6 +18,18 @@ const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/ses
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 
 const uniqueId = (label: string) => `lease-probe-${label}-${process.pid}-${Bun.nanoseconds()}`;
+
+/** Sets `name` to `value` in the environment until the returned value is disposed, which puts back what was there. */
+function setEnv(name: string, value: string): Disposable {
+	const previous = process.env[name];
+	process.env[name] = value;
+	return {
+		[Symbol.dispose]() {
+			if (previous === undefined) delete process.env[name];
+			else process.env[name] = previous;
+		},
+	};
+}
 
 /**
  * Runs `body` in another process with `env` (the test's env by default, so it meets the same session-owner directory); argv: id, session path.
@@ -355,33 +367,22 @@ describe("session lock on the operating system", () => {
 		const shared = tempDir.join("owners");
 		fs.mkdirSync(shared);
 		fs.chmodSync(shared, 0o755);
-		vi.stubEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
-		try {
-			const id = uniqueId("unavailable");
-			const claim = { draftCwd: tempDir.path(), draftDirectories: [], writer: true };
-			const storage = new FileSessionStorage();
-			expect(() => storage.claimSession(id, tempDir.join("new.jsonl"), claim)).toThrow("is not a private directory");
-			// The journal on the disk tells a second start of a stored session what it holds.
-			const stored = tempDir.join("stored.jsonl");
-			fs.writeFileSync(stored, `${JSON.stringify({ type: "session", version: 3, id, timestamp: "", cwd: "/" })}\n`);
-			const release = storage.claimSession(id, stored, claim);
-			expect(release).toBeFunction();
-			release?.();
-		} finally {
-			vi.unstubAllEnvs();
-		}
+		using _ownersDir = setEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
+		const id = uniqueId("unavailable");
+		const claim = { draftCwd: tempDir.path(), draftDirectories: [], writer: true };
+		const storage = new FileSessionStorage();
+		expect(() => storage.claimSession(id, tempDir.join("new.jsonl"), claim)).toThrow("is not a private directory");
+		// The journal on the disk tells a second start of a stored session what it holds.
+		const stored = tempDir.join("stored.jsonl");
+		fs.writeFileSync(stored, `${JSON.stringify({ type: "session", version: 3, id, timestamp: "", cwd: "/" })}\n`);
+		const release = storage.claimSession(id, stored, claim);
+		expect(release).toBeFunction();
+		release?.();
 	});
 });
 
 describe("`omp --continue` and a session's lock", () => {
 	useTempAgentDir("omp-continue-lock-");
-	beforeEach(() => {
-		// The terminal's record of its last session is this test's own.
-		vi.stubEnv("TMUX_PANE", "%continue-lock");
-	});
-	afterEach(() => {
-		vi.unstubAllEnvs();
-	});
 
 	/** Two stored sessions of one directory, the second one last written. */
 	function storedSessions(tempDir: TempDir): { dir: string; older: string; newest: string; newestId: string } {
@@ -404,13 +405,15 @@ describe("`omp --continue` and a session's lock", () => {
 	}
 
 	it("opens the newest session when nobody can say who holds it, and saves its next turn there", async () => {
+		// The terminal's record of its last session is this test's own.
+		using _pane = setEnv("TMUX_PANE", "%continue-lock");
 		using tempDir = TempDir.createSync("omp-continue-lock-");
 		const { dir, newest, newestId } = storedSessions(tempDir);
 		// A directory others can enter holds no trusted lock, so the look at the lock throws.
 		const shared = tempDir.join("owners");
 		fs.mkdirSync(shared);
 		fs.chmodSync(shared, 0o755);
-		vi.stubEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
+		using _ownersDir = setEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
 		expect(isSessionLeaseHeld(newestId)).toBeNull();
 		const manager = await SessionManager.continueRecent(tempDir.path(), dir, new FileSessionStorage());
 		expect(manager.getSessionFile()).toBe(newest);
@@ -421,6 +424,8 @@ describe("`omp --continue` and a session's lock", () => {
 	});
 
 	it("passes over the newest session while another process holds it", async () => {
+		// The terminal's record of its last session is this test's own.
+		using _pane = setEnv("TMUX_PANE", "%continue-lock");
 		using tempDir = TempDir.createSync("omp-continue-lock-");
 		const { dir, older, newestId } = storedSessions(tempDir);
 		const owner = await spawnOwner(tempDir, newestId);
@@ -525,12 +530,15 @@ describe("the lock of each write of a journal", () => {
 		const shared = tempDir.join("owners");
 		fs.mkdirSync(shared);
 		fs.chmodSync(shared, 0o755);
-		vi.stubEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
-		try {
-			await expectRefusedDuringRewrite(storedJournal(tempDir).file, appendElsewhere(tempDir));
-		} finally {
-			vi.unstubAllEnvs();
-		}
+		using _ownersDir = setEnv("PI_TEST_SESSION_OWNERS_DIR", shared);
+		// The owners directory supplies no lease here: nobody can say who holds a session, and a new claim is refused.
+		const id = uniqueId("journal-owners");
+		expect(isSessionLeaseHeld(id)).toBeNull();
+		const claim = { draftCwd: tempDir.path(), draftDirectories: [], writer: true };
+		expect(() => new FileSessionStorage().claimSession(id, tempDir.join("new.jsonl"), claim)).toThrow(
+			"is not a private directory",
+		);
+		await expectRefusedDuringRewrite(storedJournal(tempDir).file, appendElsewhere(tempDir));
 	}, 60_000);
 
 	it.each([
