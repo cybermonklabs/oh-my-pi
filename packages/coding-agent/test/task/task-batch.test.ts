@@ -26,6 +26,8 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
+import { SpawnRun, type SpawnRunOwner } from "@oh-my-pi/pi-coding-agent/task/spawn-run";
 import { type AgentDefinition, getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
@@ -1720,4 +1722,118 @@ describe("batch model placement", () => {
 		expect(options.outputSchemaOverridesAgent).toBe(true);
 		expect(options.outputSchema).toBeNull();
 	});
+});
+
+describe("member S task batch", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	const unprintable = "[unprintable thrown value]";
+	const rows = [
+		{
+			name: "preserves the sibling when reading a revoked Proxy rejection",
+			reason: () => {
+				const { proxy, revoke } = Proxy.revocable({}, {});
+				revoke();
+				return proxy;
+			},
+			text: unprintable,
+		},
+		{
+			name: "preserves the sibling when interpolating a Symbol message",
+			reason: () => Object.defineProperty(new Error(), "message", { value: Symbol("message") }),
+			text: unprintable,
+		},
+		{
+			name: "preserves the sibling when interpolating a throwing toPrimitive message",
+			reason: () =>
+				Object.defineProperty(new Error(), "message", {
+					value: {
+						[Symbol.toPrimitive]() {
+							throw new Error("cannot interpolate message");
+						},
+					},
+				}),
+			text: unprintable,
+		},
+		{
+			name: "preserves the sibling without the global Error",
+			reason: () => new Error("ordinary"),
+			text: "Error: ordinary",
+			deleteError: true,
+		},
+		{
+			name: "keeps ordinary rejection text",
+			reason: () => new Error("ordinary"),
+			text: "ordinary",
+		},
+	];
+
+	for (const { name, reason, text, deleteError } of rows) {
+		it(name, async () => {
+			mockDiscovery();
+			vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(
+				makeResult("Sibling", { output: "Sibling completed." }),
+			);
+			const tool = await TaskTool.create(
+				createSession({ settings: { "task.batch": true, "async.enabled": false } }),
+			);
+			const thrown = reason();
+			const errorDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Error")!;
+			const siblingReady = Promise.withResolvers<AgentToolResult<unknown>>();
+			const mergedPayloads: unknown[] = [];
+
+			// Reject the first spawn's permit after the sibling finishes, so deleting
+			// Error cannot interfere with the sibling's execution or payload creation.
+			vi.spyOn(Semaphore.prototype, "acquire").mockImplementationOnce(async () => {
+				await siblingReady.promise;
+				if (deleteError) Reflect.deleteProperty(globalThis, "Error");
+				throw thrown;
+			});
+			const attach = SpawnRun.prototype.attach;
+			vi.spyOn(SpawnRun.prototype, "attach")
+				.mockImplementationOnce(attach)
+				.mockImplementation(function (this: SpawnRun, owner: SpawnRunOwner) {
+					attach.call(this, owner);
+					void this.result
+						.then(payload => {
+							const { content } = payload;
+							// A copied payload loses this non-enumerable member.
+							Object.defineProperty(payload, "content", {
+								enumerable: false,
+								get() {
+									mergedPayloads.push(this);
+									return content;
+								},
+							});
+							siblingReady.resolve(payload);
+						})
+						.catch(siblingReady.reject);
+				});
+
+			const result = await tool
+				.execute("member-s-task-batch", {
+					context: "Shared context",
+					tasks: [
+						{ name: "Rejected", task: "Reject this spawn." },
+						{ name: "Sibling", task: "Complete this spawn." },
+					],
+				})
+				.finally(() => {
+					if (deleteError) Object.defineProperty(globalThis, "Error", errorDescriptor);
+				});
+			expect(getFirstText(result).split("\n\n")[0]).toBe(`Task Rejected failed: ${text}`);
+			expect(result.details?.results.map(item => item.output)).toEqual(["Sibling completed."]);
+			expect(mergedPayloads).toHaveLength(1);
+			expect(mergedPayloads[0]).toBe(await siblingReady.promise);
+		});
+	}
 });

@@ -56,7 +56,7 @@
  * ```
  */
 import { receiveMessageOnPort } from "node:worker_threads";
-import { logger } from "@oh-my-pi/pi-utils";
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 
 /** One RPC method: argument tuple and result. */
 export interface RpcMethod<A extends unknown[], R> {
@@ -169,6 +169,8 @@ export class RpcTimeoutError extends Error {
 
 const DEFAULT_SYNC_TIMEOUT_MS = 120_000;
 const TAG = "__rpc";
+const atomicsAdd = Atomics.add;
+const atomicsNotify = Atomics.notify;
 const FN_METHOD = "\u0000fn";
 const OBJ_METHOD = "\u0000obj";
 
@@ -635,31 +637,57 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		}, fail);
 	}
 
+	#encodeErrorOrText(error: unknown): unknown {
+		try {
+			return this.#encodeError(error);
+		} catch {
+			return { [TAG]: "err", name: "Error", message: errorText(error), stack: undefined } satisfies ErrorTag;
+		}
+	}
+
 	#serveSync(id: number, method: string, wireArgs: unknown[], raw: boolean): void {
 		const channel = this.#syncReplies;
 		if (!channel) {
 			logger.error("Sync RPC received without a reply channel", { link: this.name, method });
 			return;
 		}
-		let reply: SyncReply;
 		try {
-			const result = this.#dispatch(method, this.#decodeArgs(wireArgs, raw));
-			if (result instanceof Promise) {
-				result.catch(() => {});
-				throw new Error(`Sync RPC ${method} has an async handler`);
+			let reply: SyncReply;
+			try {
+				const result = this.#dispatch(method, this.#decodeArgs(wireArgs, raw));
+				if (result instanceof Promise) {
+					result.catch(() => {});
+					throw new Error(`Sync RPC ${method} has an async handler`);
+				}
+				const encoded = this.#encode(result);
+				reply = { id, ok: true, v: encoded, raw: encoded === result };
+			} catch (error) {
+				reply = { id, ok: false, e: this.#encodeErrorOrText(error) };
 			}
-			const encoded = this.#encode(result);
-			reply = { id, ok: true, v: encoded, raw: encoded === result };
-		} catch (error) {
-			reply = { id, ok: false, e: this.#encodeError(error) };
+			try {
+				channel.port.postMessage(reply);
+			} catch (error) {
+				try {
+					channel.port.postMessage({ id, ok: false, e: this.#encodeErrorOrText(error) } satisfies SyncReply);
+				} catch (error) {
+					try {
+						channel.port.postMessage({
+							id,
+							ok: false,
+							e: { [TAG]: "err", name: "Error", message: errorText(error), stack: undefined } satisfies ErrorTag,
+						} satisfies SyncReply);
+					} catch (e) {
+						try {
+							logger.error("Sync RPC reply could not be sent", { link: this.name, method, error: errorText(e) });
+						} catch {}
+						return;
+					}
+				}
+			}
+		} finally {
+			atomicsAdd(channel.counter, 0, 1);
+			atomicsNotify(channel.counter, 0);
 		}
-		try {
-			channel.port.postMessage(reply);
-		} catch (error) {
-			channel.port.postMessage({ id, ok: false, e: this.#encodeError(error) } satisfies SyncReply);
-		}
-		Atomics.add(channel.counter, 0, 1);
-		Atomics.notify(channel.counter, 0);
 	}
 
 	#dispatch(method: string, args: unknown[]): unknown {
