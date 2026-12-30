@@ -1,6 +1,11 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import { type Agent, type AgentMessage, unpairedToolCallTail } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	filterProviderReplayMessages,
+	unpairedToolCallTail,
+} from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -202,7 +207,8 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Converts side-request messages through the session's secret boundary. With `withImageDescriptions`, each
+	 * Converts side-request messages through the session's secret boundary, without the refusals a live request leaves
+	 * out as well: a summary request that quotes one is refused itself. With `withImageDescriptions`, each
 	 * image with a description {@link prepareImageDescriptions} made is replaced by it, before obfuscation so
 	 * secrets read off an image are redacted too.
 	 */
@@ -212,7 +218,7 @@ export class SessionProviderBoundary {
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
 		const obfuscator = this.#host.obfuscator();
-		let converted = convertToLlm(messages, reader, obfuscator);
+		let converted = filterProviderReplayMessages(convertToLlm(messages, reader, obfuscator));
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {
 			converted = converted.map(message => descriptions.withDescriptions(message));

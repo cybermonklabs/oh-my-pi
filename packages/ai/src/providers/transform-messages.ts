@@ -448,6 +448,17 @@ function hasMalformedToolCalls(
 }
 
 /**
+ * Whether `message` is the placeholder of a tool call that never ran. It holds no tool output, so without its call it
+ * says nothing worth sending. The agent package's `SyntheticToolResultDetails` types this shape; it sits above this
+ * package and cannot be imported here.
+ */
+function isSyntheticNotExecutedToolResult(message: ToolResultMessage): boolean {
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null) return false;
+	return Reflect.get(details, "__synthetic") === true && Reflect.get(details, "executed") === false;
+}
+
+/**
  * Drop assistant `toolCall` blocks with an empty / whitespace-only `id` or a `name`
  * the target provider cannot declare (see {@link isMalformedToolCallName}),
  * the `toolResult` messages they point at, and any assistant turn that has no
@@ -1816,6 +1827,7 @@ export function transformMessages<TApi extends Api>(
 				// `user` role is mapped to plain user content by every provider, so the
 				// content survives without ever being treated as an instruction the
 				// model should obey.
+				if (isSyntheticNotExecutedToolResult(msg)) continue;
 				const textParts: string[] = [];
 				for (const part of msg.content) {
 					if (part.type === "text" && part.text.trim() !== "") textParts.push(part.text);
