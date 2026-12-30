@@ -20,6 +20,7 @@ export type { ExecOptions, ExecResult, HookCommandContext };
 export interface CustomCommandContext extends HookCommandContext {
 	ui: ExtensionUIContext;
 	withdrawQueued?: ExtensionContext["withdrawQueued"];
+	readonly withdrawsQueuedCards?: ExtensionContext["withdrawsQueuedCards"];
 }
 
 /**

@@ -279,7 +279,7 @@ Related APIs:
 - `sendUserMessage(content, { deliverAs?, attribution?, origin? })`
 - `steer(text, images?, { attribution?, origin? })`
 - `followUp(text, images?, { synthetic?, attribution?, origin? })`
-- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn?, origin? })`
+- `sendCustomMessage({ customType, content, tag?, ... }, { deliverAs?, triggerTurn?, origin? })`
 - `prompt(text, { ..., origin? })`, `resume({ origin? })`
 - `abort()`
 

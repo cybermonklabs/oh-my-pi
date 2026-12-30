@@ -17,11 +17,15 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
+import type {
+	CustomCommandContext,
+	LoadedCustomCommand,
+} from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionAPI,
+	ExtensionContext,
 	InputEvent,
 	InputEventResult,
 	SendUserInputResult,
@@ -264,7 +268,7 @@ describe("pi.sendUserInput", () => {
 			skillsSettings: { enableSkillCommands: true },
 			promptTemplates: options?.promptTemplates,
 			customCommands:
-				options?.host === "no-runner"
+				options?.host === "no-runner" && !options.customCommands
 					? [
 							{
 								path: "inspect-withdrawal.ts",
@@ -441,15 +445,45 @@ describe("pi.sendUserInput", () => {
 		}
 	});
 
-	it.each(["handler", "command"] as const)(
+	/** A custom command that hands over the context it runs with. */
+	function contextCommand(onRun: (ctx: CustomCommandContext) => void): LoadedCustomCommand {
+		return {
+			path: "read-context.ts",
+			resolvedPath: path.resolve("read-context.ts"),
+			source: "user",
+			command: {
+				name: "read-context",
+				description: "Read the command's context",
+				execute: (_args, ctx) => {
+					onRun(ctx);
+					return undefined;
+				},
+			},
+		};
+	}
+
+	it.each(["handler", "command", "custom command"] as const)(
 		"withdraws only from the current session when a %s context survives rebinding",
 		async kind => {
-			const { session: former } = await start();
+			let commandContext: CustomCommandContext | undefined;
+			const { session: former } = await start({
+				customCommands: [
+					contextCommand(ctx => {
+						commandContext = ctx;
+					}),
+				],
+			});
 			try {
 				const { session: current } = await start();
 				const formerRunner = former.extensionRunner!;
 				const currentRunner = current.extensionRunner!;
-				const retained = kind === "handler" ? formerRunner.createContext() : formerRunner.createCommandContext();
+				await former.prompt("/read-context");
+				const retained =
+					kind === "handler"
+						? formerRunner.createContext()
+						: kind === "command"
+							? formerRunner.createCommandContext()
+							: commandContext!;
 				const initialize = currentRunner.initialize.bind(currentRunner);
 				let removeWithdrawal = false;
 				const rebind = spyOn(currentRunner, "initialize").mockImplementation((actions, context, ...rest) => {
@@ -477,9 +511,11 @@ describe("pi.sendUserInput", () => {
 					]);
 					expect(former.getQueuedMessages().steering).toEqual(["former input"]);
 					expect(current.getQueuedMessages().steering).toEqual([]);
+					expect(retained.withdrawsQueuedCards).toBe(true);
 					removeWithdrawal = true;
 					await initializeExtensions(current, options);
 					expect(retained.withdrawQueued).toBeUndefined();
+					expect(retained.withdrawsQueuedCards).toBeUndefined();
 				} finally {
 					rebind.mockRestore();
 				}
@@ -1027,6 +1063,52 @@ describe("pi.sendUserInput", () => {
 			resolver.mockRestore();
 			getApiKey.mockRestore();
 			list.mockRestore();
+		}
+	});
+
+	it("C16: a card a Stop withdraws while a plugin reload holds it is never sent, and the cards beside it are sent once", async () => {
+		const { api, session, manager, mock, started } = await start({ inspectWithdrawal: true });
+		const reloading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		api.on("resources_discover", async () => {
+			reloading.resolve();
+			await release.promise;
+		});
+		const reload = api.sendUserInput("/reload-plugins");
+		try {
+			await waitForPhase(reloading.promise, reload, "its discovery round held the cards");
+			for (const [content, tag] of [
+				[TARGET, TAG],
+				[OTHER, OTHER_TAG],
+				[TYPED, undefined],
+			] as const) {
+				await api.sendMessage(
+					{ customType: "bridge-card", content, display: true, tag },
+					{ deliverAs: "aside", triggerTurn: true },
+				);
+			}
+			const result = session.withdrawQueued([TAG], { forInterrupt: true });
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			await reload;
+			await session.extensionRunner?.sends.drain();
+			await session.waitForIdle();
+
+			const requests = mock.calls.map(call => JSON.stringify(call.context.messages));
+			expect(requests.filter(request => request.includes(TARGET))).toEqual([]);
+			expect([OTHER, TYPED].map(text => (requests.at(-1) ?? "").split(text).length - 1)).toEqual([1, 1]);
+			expect(persistedTranscript(manager).filter(({ text }) => [TARGET, OTHER, TYPED].includes(text))).toEqual([
+				{ text: OTHER, tag: OTHER_TAG },
+				{ text: TYPED, tag: undefined },
+			]);
+			expect(started.map(tagOf)).not.toContain(TAG);
+			expect(result).toEqual({
+				withdrawn: [{ tag: TAG, queue: "aside", state: "admitting", companions: [] }],
+				taken: [],
+			});
+		} finally {
+			release.resolve();
+			await reload;
 		}
 	});
 
@@ -2384,6 +2466,48 @@ describe("pi.sendUserInput", () => {
 		const { withdrawAction } = await start({ host: "unwired", inspectWithdrawal: true });
 		expect(await withdrawAction()).toBeUndefined();
 	});
+
+	it.each([
+		{ host: "runtime-init", cards: true },
+		{ host: "interactive", cards: true },
+		{ host: "interactive-reinit", cards: true },
+		{ host: "acp", cards: true },
+		{ host: "no-runner", cards: true },
+		{ host: "unwired", cards: undefined },
+	] as const)(
+		"M6: every context of a $host session has withdrawsQueuedCards exactly where it has withdrawQueued",
+		async ({ host, cards }) => {
+			const seen: { context: string; withdrawsInput: boolean; withdrawsCards: true | undefined }[] = [];
+			const see = (context: string, ctx: Pick<ExtensionContext, "withdrawQueued" | "withdrawsQueuedCards">) => {
+				seen.push({
+					context,
+					withdrawsInput: typeof ctx.withdrawQueued === "function",
+					withdrawsCards: ctx.withdrawsQueuedCards,
+				});
+			};
+			const { api, session } = await start({
+				host,
+				customCommands: [contextCommand(ctx => see("custom command", ctx))],
+			});
+			api.on("before_agent_start", (_event, ctx) => {
+				see("handler", ctx);
+				return undefined;
+			});
+			api.registerCommand("read-extension-context", {
+				handler: async (_args, ctx) => see("extension command", ctx),
+			});
+			await session.prompt("/read-context");
+			if (host !== "no-runner") {
+				await session.prompt("/read-extension-context");
+				await session.prompt("hello there");
+			}
+			const contexts =
+				host === "no-runner" ? ["custom command"] : ["custom command", "extension command", "handler"];
+			expect(seen).toEqual(
+				contexts.map(context => ({ context, withdrawsInput: cards === true, withdrawsCards: cards })),
+			);
+		},
+	);
 
 	it.each(["interactive", "interactive-reinit"] as const)(
 		"withdraws dequeued input with forInterrupt and aborts through the %s extension context",

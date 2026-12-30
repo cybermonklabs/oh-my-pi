@@ -116,4 +116,62 @@ describe("AgentSession session_stop willContinue", () => {
 			expect(last.stopReason).toBe("stop");
 		}
 	});
+
+	it("runs the continuation, and ends once, when a card is withdrawn from the continuation's prompt", async () => {
+		const mock = createMockModel({ responses: [{ content: ["first settle"] }, { content: ["continued"] }] });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: {
+				model: getBundledModel("openai", "gpt-5")!,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: mock.stream,
+		});
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const ends: boolean[] = [];
+		let starts = 0;
+		let stops = 0;
+		const extensionRunner = {
+			emit: async (event: { type: string; willContinue?: boolean }) => {
+				if (event.type === "agent_end") ends.push(event.willContinue === true);
+			},
+			emitBeforeAgentStart: async () => {
+				if (++starts !== 2) return undefined;
+				preparing.resolve();
+				await release.promise;
+				return undefined;
+			},
+			hasHandlers: (eventType: string) => eventType === "session_stop",
+			emitSessionStop: async () => {
+				if (++stops > 1) return undefined;
+				await created.sendCustomMessage(
+					{ customType: "bridge-card", content: "withdrawn", display: true, tag: "bridge-msg-1" },
+					{ deliverAs: "nextTurn" },
+				);
+				return { continue: true, additionalContext: "hook says continue" };
+			},
+		} as unknown as ExtensionRunner;
+		const created = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			extensionRunner,
+		});
+		session = created;
+
+		const running = created.prompt("Trigger session_stop continuation");
+		await preparing.promise;
+		const { withdrawn } = created.withdrawQueued(["bridge-msg-1"]);
+		release.resolve();
+		await running;
+		await created.waitForIdle();
+
+		expect(withdrawn).toHaveLength(1);
+		expect(mock.calls).toHaveLength(2);
+		expect(ends).toEqual([true, false]);
+	});
 });

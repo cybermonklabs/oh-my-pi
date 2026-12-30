@@ -835,7 +835,8 @@ export interface ExtensionLiveSession {
 
 export interface WithdrawnQueuedInput {
 	readonly tag: string;
-	readonly queue: "steering" | "followUp" | "aside";
+	/** `nextTurn` holds only `sendMessage` cards: those sent for the next turn and those an ACP session defers. */
+	readonly queue: "steering" | "followUp" | "aside" | "nextTurn";
 	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
 	/** Absent when the input was still being admitted. */
 	readonly message?: AgentMessage;
@@ -884,6 +885,8 @@ export interface ExtensionContext {
 	hasPendingMessages(): boolean;
 	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
 	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
+	/** Present where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`. */
+	readonly withdrawsQueuedCards?: true;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -2278,6 +2281,9 @@ export interface ExtensionAPI {
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session.
+	 *
+	 * `message.tag` is recorded on the message and its session entry, and lets `ctx.withdrawQueued` take the
+	 * message back while it waits.
 	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
 	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every

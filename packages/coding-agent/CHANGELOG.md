@@ -38,6 +38,7 @@
 
 ### Added
 
+- Extensions can set `tag` on a `pi.sendMessage` card and take the card back with `ctx.withdrawQueued` while it waits, including cards held for the next turn or by a plugin reload. `ctx.withdrawsQueuedCards` is `true` where that works. A steer, follow-up or next-turn card sent with `triggerTurn` to an idle session is no longer lost when `/compact`, or a session switch that then fails, cancels its turn before it starts.
 - `retry.fallbackReturn: compaction` keeps a session that a rate limit or an overload moved to a fallback model on that fallback until a compaction its own model can read, a `/clear`, or a person's model choice, so the return sends the compacted context instead of the whole one; `retry.fallbackReturnMaxTokens` lets it return sooner while the own model's prompt cache still holds its last prompt and little was added. A provider's own 429 resends, and the route and wait of a retry after a failure, are decided as before. The default, `cooldown`, returns as before.
 - Set `session.captureProviderRequests: true` to keep screened HTTP and Responses WebSocket request bytes for replay, with a capture status on the assistant turn.
 - An extension can set `replaceSystemPromptPrefix` with a `before_agent_start` system prompt override. On prefix-bound Responses models, a changed override starts a fresh chain with the new policy and normal conversation history, without the previous chain's reasoning items.
