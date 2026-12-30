@@ -6,7 +6,7 @@ import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthStorage, formatZeroAllowanceNotice, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -1889,6 +1889,41 @@ describe("ACP agent", () => {
 			});
 			expectAcpNotifications(harness.updates);
 			expect(chunkTexts(harness, sessionId)).toEqual(errorMessage === undefined ? [] : [errorMessage]);
+		},
+	);
+
+	it.each([
+		{
+			name: "a dropped connection",
+			errorMessage: "connection lost after 0.0s, no response received (ECONNRESET)",
+			errorStatus: undefined,
+			retryable: true,
+		},
+		{
+			name: "an unavailable service",
+			errorMessage: "503 upstream unavailable (type=server_error)",
+			errorStatus: 503,
+			retryable: true,
+		},
+		{ name: "a bad request", errorMessage: "400 bad request", errorStatus: 400, retryable: false },
+		{
+			// Waiting cannot help: only another model or plan can.
+			name: "a model the plan grants no allowance for",
+			errorMessage: `429 Rate limit exceeded ${formatZeroAllowanceNotice("x-ratelimit-limit-requests")}`,
+			errorStatus: 429,
+			retryable: false,
+		},
+	])(
+		"tells the client whether it can send the prompt again after $name",
+		async ({ errorMessage, errorStatus, retryable }) => {
+			const { harness, sessionId, session } = await openSession();
+			const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage, errorStatus };
+			scriptPrompt(session, () => session.finishTurn(message, []));
+
+			await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
+				code: -32603,
+				data: { retryable },
+			});
 		},
 	);
 

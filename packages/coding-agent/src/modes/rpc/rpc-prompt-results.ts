@@ -15,12 +15,12 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
+import { isRetryableFailure } from "../utils/prompt-failure";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
 
@@ -314,21 +314,11 @@ function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
 }
 
 function promptError(message: AssistantMessage): RpcPromptError {
-	const errorId = AIError.classifyMessage({
-		api: message.api,
-		provider: message.provider,
-		model: message.model,
-		errorId: message.errorId,
-		errorMessage: message.errorMessage,
-		errorClassificationMessage: message.errorClassificationMessage,
-		errorStatus: message.errorStatus,
-		errorRequiresCompaction: message.errorRequiresCompaction,
-	});
 	const error: RpcPromptError = {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",
 		provider: message.provider,
 		model: message.model,
-		retryable: AIError.is(errorId, AIError.Flag.Transient),
+		retryable: isRetryableFailure(message),
 	};
 	if (message.errorStatus !== undefined) error.httpStatus = message.errorStatus;
 	return error;

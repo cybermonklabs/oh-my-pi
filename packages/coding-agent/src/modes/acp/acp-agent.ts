@@ -93,6 +93,7 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
+import { isRetryableFailure } from "../utils/prompt-failure";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
@@ -2694,6 +2695,7 @@ export class AcpAgent implements Agent {
 						provider: lastAssistant.provider,
 						model: lastAssistant.model,
 						httpStatus: lastAssistant.errorStatus,
+						retryable: isRetryableFailure(lastAssistant),
 					},
 					errorMessage ? `${failure}: ${stripRawHttpRequestDiagnostics(errorMessage)}` : failure,
 				);
