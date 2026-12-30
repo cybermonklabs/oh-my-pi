@@ -17,7 +17,7 @@ use bstr::{BString, ByteSlice};
 use super::{
 	super::jobctl,
 	Control, Ctx, Need, Outcome, R, done, options,
-	zsh_args::{Func, Ops, isset, pattern_arg, zerr, zx},
+	zsh_args::{Func, Ops, builtin_pattern_arg, isset, zerr, zx},
 	zsh_print::charset,
 	zsh_typeset::{PM_ARRAY, PRINT_NAMEONLY, pm_type, print_params},
 };
@@ -213,7 +213,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		let mut returnval = 0;
 		let mut matched = 0;
 		for s in args {
-			let Some(pat) = pattern_arg(ctx, s)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, s)? else {
 				returnval = 1;
 				continue;
 			};

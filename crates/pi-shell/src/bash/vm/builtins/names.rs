@@ -295,7 +295,7 @@ fn hashed(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<BString>, Need> {
 	}
 	match ctx.record(Key::CmdHash(BStr::new(name)))? {
 		Some(Record::CmdHash { path, hits }) => {
-			let rec = Record::CmdHash { path: path.clone(), hits: hits.saturating_add(1) };
+			let rec = Record::CmdHash { path: path.clone(), hits: Record::cmd_hit(hits) };
 			ctx.store_record(KeyBuf::CmdHash(name.into()), Some(rec));
 			Ok(Some(path))
 		},
@@ -777,7 +777,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 		for (name, path) in entries {
 			let hits = match ctx.record(Key::CmdHash(BStr::new(&name)))? {
-				Some(Record::CmdHash { hits, .. }) => hits,
+				Some(Record::CmdHash { hits, .. }) => Record::cmd_hits(hits),
 				_ => 0,
 			};
 			let line = if reusable {

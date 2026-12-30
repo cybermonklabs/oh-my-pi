@@ -502,7 +502,9 @@ pub enum Record {
 	CmdHash {
 		/// The command's path.
 		path: BString,
-		/// Lookups that found it (bash's `hits` column).
+		/// Lookups that found it (bash's `hits` column), in the low bits;
+		/// [`Record::CMD_PINNED`] marks zsh's `HASHED` entry. One `u32`,
+		/// so a saved store keeps its layout.
 		hits: u32,
 	},
 	/// A scalar [`MiscKey`] value.
@@ -513,6 +515,34 @@ pub enum Record {
 	/// A root job's [`JobFact`]s ([`Key::JobFacts`]): a record of their
 	/// own, so that [`Record::Job`] keeps its layout.
 	JobFacts(Vec<JobFact>),
+}
+
+impl Record {
+	/// The bit of [`Record::CmdHash`]'s `hits` that marks zsh's `HASHED`
+	/// entry: one `hash NAME=PATH` made, which zsh's `whence -v` reports as
+	/// `NAME is hashed to PATH` and `whence -w` as `NAME: hashed`. An entry
+	/// a search or `hash NAME` made has it clear (`NAME is PATH`, `NAME:
+	/// command`).
+	pub const CMD_PINNED: u32 = 1 << 31;
+
+	/// [`Record::CmdHash`]'s `hits` after one more lookup: the count goes
+	/// up to its largest value and stops, and the mark stays.
+	#[must_use]
+	pub const fn cmd_hit(hits: u32) -> u32 {
+		let count = hits & !Self::CMD_PINNED;
+		let next = if count == !Self::CMD_PINNED {
+			count
+		} else {
+			count + 1
+		};
+		(hits & Self::CMD_PINNED) | next
+	}
+
+	/// [`Record::CmdHash`]'s lookup count, without the mark.
+	#[must_use]
+	pub const fn cmd_hits(hits: u32) -> u32 {
+		hits & !Self::CMD_PINNED
+	}
 }
 
 /// zsh sticky emulation (zsh `struct emulation_options`): the emulation
