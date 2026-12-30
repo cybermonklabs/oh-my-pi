@@ -31,6 +31,30 @@ use process_support::{
 };
 use pty_support::{Spawn, TIMEOUT};
 
+/// `/bin/sh` code that sets `s` to the state letters of the process `$p`,
+/// read as [`pty_support::wait_blocked`] reads them: on Linux one letter for
+/// each of its threads (each `/proc/$p/task/TID/stat`), as `ps -o stat`
+/// gives the first thread's alone, which sleeps while obash's spawn launcher
+/// still runs; elsewhere, as before, the letter `ps -o stat` gives. `s` is
+/// empty once the process is gone, and `?` while it is there but no
+/// thread's state could be read, so that a wait does not pass blind. Run it
+/// in a process of its own: a thread that reads its own process is running.
+macro_rules! thread_states {
+	() => {
+		"s=; if [ -d /proc/$p/task ]; then for t in /proc/$p/task/*/stat; do { read -r l <\"$t\"; } \
+		 2>/dev/null && { l=${l##*)}; l=${l# }; s=$s${l%% *}; }; done; [ -n \"$s\" ] || ! [ -e \
+		 /proc/$p ] || s=?; else s=$(ps -o stat= -p $p 2>/dev/null | tr -d \" \" | cut -c1); fi"
+	};
+}
+
+/// `/bin/sh` code that is true once each state letter of the process `$p`
+/// ([`thread_states!`]) is one of `letters`, or the process is gone.
+macro_rules! each_thread_in {
+	($letters:literal) => {
+		concat!("{ ", thread_states!(), "; case $s in *[!", $letters, "]*) false;; *) true;; esac; }")
+	};
+}
+
 /// A `TRAPNAL` function is the signal's trap (zsh `settrap` with
 /// `ZSIG_FUNC`): a real `SIGUSR1` sent to the shell calls `TRAPUSR1` with
 /// the signal's number, and the shell goes on.
@@ -2571,19 +2595,22 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	use stage::{E0, PF, R0};
 	const TRAP: &str = "trap 'echo chld; echo >>\"$F\"' CHLD; ";
 	// The shell has gone, or is a zombie its runner has not reaped yet.
-	const GONE: &str =
-		"case $(ps -o stat= -p $PPID 2>/dev/null | tr -d \" \") in Z*|\"\") true;; *) false;; esac";
-	// Until the shell `pid` names sleeps, is a zombie or is gone.
-	let sleeps = |pid: &str| {
+	const GONE: &str = concat!("{ p=$PPID; ", each_thread_in!("Z"), "; }");
+	// Until each thread of the shell sleeps, or the shell is a zombie or is
+	// gone.
+	let sleeps = format!("until p=$PPID; {}; do sleep 0.01; done", each_thread_in!("SZ"));
+	// A first stage: a program that ends so once the shell sleeps, and a
+	// group (the shell's own fork, whose `$$` is the shell's). The group's
+	// wait reads the shell from a `/bin/sh` of its own: obash runs the group
+	// in its own process, as a green thread, whose OS thread would read
+	// itself running.
+	let first = |end: &str| format!("/bin/sh -c '{sleeps}; {end}'");
+	let group = |cmd: &str| {
 		format!(
-			"until case $(ps -o stat= -p {pid} 2>/dev/null | tr -d \" \") in S*|Z*|\"\") true;; *) \
-			 false;; esac; do sleep 0.01; done"
+			"{{ until /bin/sh -c 'p=$1; {}' sh $$; do sleep 0.01; done; {cmd}; }}",
+			each_thread_in!("SZ")
 		)
 	};
-	// A first stage: a program that ends so once the shell sleeps, and a
-	// group (the shell's own fork, whose `$$` is the shell's).
-	let first = |end: &str| format!("/bin/sh -c '{}; {end}'", sleeps("$PPID"));
-	let group = |cmd: &str| format!("{{ {}; {cmd}; }}", sleeps("$$"));
 	let e0 = first("exit 0");
 	let k = first("kill -KILL $$");
 	let echo = group("echo x");
@@ -4130,11 +4157,11 @@ fn bash_reports_a_subshell_as_the_processes_bash_forks() {
 /// What job `a` of
 /// [`bash_writes_a_waited_jobs_notice_before_it_waits_for_the_next`]
 /// runs (`/bin/sh -c "$KILLER"`): it kills itself with `SIGKILL` once its
-/// parent, the shell, has blocked (its state, `ps -o stat`, starts with
-/// `S`) or is gone. The shell then waits for it already: a plain `wait`
-/// skips a job that ended before it looked.
-const KILLER: &str = "until case $(ps -o stat= -p $PPID 2>/dev/null | tr -d \" \") in S*|\"\") \
-                      true;; *) false;; esac; do sleep 0.01; done; kill -KILL $$";
+/// parent, the shell, has blocked (each of its threads sleeps,
+/// [`each_thread_in!`]) or is gone. The shell then waits for it already: a
+/// plain `wait` skips a job that ended before it looked.
+const KILLER: &str =
+	concat!("until p=$PPID; ", each_thread_in!("S"), "; do sleep 0.01; done; kill -KILL $$");
 
 /// How long a row of
 /// [`bash_writes_a_waited_jobs_notice_before_it_waits_for_the_next`]
