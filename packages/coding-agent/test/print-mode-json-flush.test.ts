@@ -40,6 +40,7 @@ function createFlushHarness(dispose: () => Promise<void> = async () => {}): Flus
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: () => () => {},
 		},
 		settings: Settings.isolated(),
 		getLastAssistantMessage: () => undefined,
