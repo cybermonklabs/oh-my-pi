@@ -14661,6 +14661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			if (!overrideIsCurrent()) continue;
 			const messages: AgentMessage[] = [];
+			if (basePreparation.memoryRecall) messages.push(basePreparation.memoryRecall);
 			if (basePreparation.memoryNotice) {
 				messages.push({
 					role: "custom",
