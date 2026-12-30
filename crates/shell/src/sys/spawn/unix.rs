@@ -2177,19 +2177,19 @@ fn busy_wait(ms: u64) {
 /// program will (not another job's pipe, nor a program another session is
 /// writing). Async-signal-safe, without allocation: on Linux it reads the
 /// list of `/proc/self/fd`; elsewhere, or without `/proc`, it asks each
-/// number below `fd_bound`.
+/// number below `bound` ([`count_bound`]).
 ///
 /// # Safety
 ///
 /// For the forked child only: it closes descriptors other code of this
 /// process may hold.
-unsafe fn close_on_exec(fd_bound: i32) {
+unsafe fn close_on_exec(bound: i32) {
 	#[cfg(target_os = "linux")]
 	// SAFETY: as this function's.
 	if unsafe { close_listed_on_exec() } {
 		return;
 	}
-	for fd in 0..fd_bound {
+	for fd in 0..bound {
 		// SAFETY: as this function's.
 		unsafe { close_if_on_exec(fd) };
 	}
@@ -2201,12 +2201,9 @@ unsafe fn close_on_exec(fd_bound: i32) {
 ///
 /// As [`close_on_exec`]'s.
 unsafe fn close_if_on_exec(fd: i32) {
-	// SAFETY: fcntl and close take scalars.
-	unsafe {
-		let flags = libc::fcntl(fd, libc::F_GETFD);
-		if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
-			libc::close(fd);
-		}
+	if has_cloexec(fd) {
+		// SAFETY: close takes a scalar.
+		unsafe { libc::close(fd) };
 	}
 }
 
@@ -2303,14 +2300,6 @@ fn fork_redirs(
 	let exec_diag = redirs.exec_diag.to_vec();
 	let busy = busy.map(|(text, status)| (text.to_vec(), i32::from(status)));
 	let texts: &[Vec<u8>] = &ERRNO_TEXT;
-	// The bound of the child's close loop where `/proc` cannot list its
-	// descriptors ([`close_on_exec`]), read here: the child must not
-	// allocate.
-	// SAFETY: sysconf takes a constant and reads no memory of ours.
-	let fd_bound = i32::try_from(unsafe { libc::sysconf(libc::_SC_OPEN_MAX) })
-		.ok()
-		.filter(|&n| n > 0)
-		.unwrap_or(1 << 16);
 	let ignore = ignored(prog.ign);
 	#[cfg(all(
 		target_os = "linux",
@@ -2325,7 +2314,12 @@ fn fork_redirs(
 	// What the child keeps of the descriptors it inherits from the host
 	// ([`close_all_but`]), how it closes the rest, and the bound of its
 	// counting loop, decided here: the child must not allocate.
-	let keep = kept_fds(&raw, closed, &open_without_cloexec());
+	let listed = list_host_fds();
+	let keep = kept_fds(&raw, closed, listed.as_ref().map_or(&[], |l| l.inherited.as_slice()));
+	// Without the list, the numbers do not tell the host's inherited
+	// descriptors from the rest: the child tests each one it would close
+	// ([`close_unkept`]).
+	let unlisted = listed.is_none();
 	// The kept ones that are the host's own, not placed: listed before the
 	// fork, so the child checks each again ([`close_reused`]).
 	let inherited: Vec<i32> = keep
@@ -2346,7 +2340,9 @@ fn fork_redirs(
 		}
 		keep
 	};
-	let open_max = open_max();
+	// Also the bound of [`close_on_exec`]'s count, where `/proc` cannot list
+	// the child's descriptors.
+	let bound = count_bound(listed.as_ref().map(|l| l.highest));
 	let sweep = sweep();
 	#[cfg(test)]
 	if let Some(f) = BEFORE_FORK.with(|b| b.borrow_mut().take()) {
@@ -2424,7 +2420,7 @@ fn fork_redirs(
 			// would otherwise hold the host's own descriptors until the exec,
 			// other jobs' pipe ends among them, so their readers would wait for
 			// this open (bash's parent keeps no end of another job's pipe).
-			close_all_but(&keep, open_max, sweep);
+			close_all_but(&keep, bound, sweep, unlisted);
 			close_reused(&inherited);
 			// The parent does not wait for this child's exec, so the child sets
 			// its own nice value; only now that it holds none of the host's
@@ -2508,7 +2504,7 @@ fn fork_redirs(
 				},
 				|ms| {
 					if !closed_on_exec {
-						close_on_exec(fd_bound);
+						close_on_exec(bound);
 						closed_on_exec = true;
 					}
 					busy_wait(ms);
@@ -2578,13 +2574,18 @@ fn kept_fds(targets: &[(i32, RawFd)], closed: &[i32], inherited: &[i32]) -> Vec<
 /// Only in the forked child of [`fork_redirs`].
 unsafe fn close_reused(inherited: &[i32]) {
 	for &fd in inherited {
-		// SAFETY: F_GETFD only reads the descriptor's flags.
-		let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-		if flags != -1 && flags & libc::FD_CLOEXEC != 0 {
+		if has_cloexec(fd) {
 			// SAFETY: closes a descriptor of the child's own table.
 			unsafe { libc::close(fd) };
 		}
 	}
+}
+
+/// Whether `fd` is open with close-on-exec. Async-signal-safe.
+fn has_cloexec(fd: i32) -> bool {
+	// SAFETY: F_GETFD only reads the descriptor's flags.
+	let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+	flags != -1 && flags & libc::FD_CLOEXEC != 0
 }
 
 #[cfg(test)]
@@ -2601,10 +2602,26 @@ fn before_fork(f: impl FnOnce() + 'static) {
 	BEFORE_FORK.with(|b| *b.borrow_mut() = Some(Box::new(f)));
 }
 
-/// The host's open descriptors above 2 without close-on-exec, now (Linux:
-/// `/proc/self/fd`; elsewhere `/dev/fd`). None where neither can be read:
-/// the child then closes those too.
-fn open_without_cloexec() -> Vec<i32> {
+/// What the host's descriptor directory showed before the fork
+/// ([`list_host_fds`]).
+struct HostFds {
+	/// The descriptors above 2 without close-on-exec.
+	inherited: Vec<i32>,
+	/// The highest descriptor listed, whatever its flags.
+	highest:   i32,
+}
+
+/// The host's open descriptors, now (Linux: `/proc/self/fd`; elsewhere
+/// `/dev/fd`). None where the directory cannot be read to its end, or
+/// (Linux) where it does not list the descriptor that reads it: Linux shows
+/// it empty, with no error, once the process's main thread has exited
+/// (proc(5)), while the process runs on. The child then tests each
+/// descriptor's close-on-exec itself ([`close_unkept`]).
+fn list_host_fds() -> Option<HostFds> {
+	#[cfg(test)]
+	if FORCED_UNLISTED.with(std::cell::Cell::get) {
+		return None;
+	}
 	let mut fds = Vec::new();
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
@@ -2612,47 +2629,119 @@ fn open_without_cloexec() -> Vec<i32> {
 		let dir = unsafe {
 			libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
 		};
-		if dir >= 0 {
-			let mut buf = [0u8; 1024];
+		if dir < 0 {
+			return None;
+		}
+		let mut buf = [0u8; 1024];
+		let read = loop {
 			// SAFETY: `dir` is an open directory descriptor of ours.
-			while let Some(n) = unsafe { fd_batch(dir, &mut buf, |fd| fds.push(fd)) }
-				&& n > 0
-			{}
-			// SAFETY: closes the descriptor opened above.
-			unsafe { libc::close(dir) };
-			fds.retain(|&fd| fd != dir);
+			match unsafe { fd_batch(dir, &mut buf, |fd| fds.push(fd)) } {
+				Some(0) => break true,
+				Some(_) => {},
+				None => break false,
+			}
+		};
+		// SAFETY: closes the descriptor opened above.
+		unsafe { libc::close(dir) };
+		if !read {
+			return None;
+		}
+		// The listing holds the descriptor that read it, unless the
+		// directory showed empty (the main thread has exited): then it is
+		// no list of the host's descriptors.
+		let listed = fds.len();
+		fds.retain(|&fd| fd != dir);
+		if fds.len() == listed {
+			return None;
 		}
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
-	if let Ok(entries) = std::fs::read_dir("/dev/fd") {
-		fds.extend(entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()));
+	for entry in std::fs::read_dir("/dev/fd").ok()? {
+		if let Some(fd) = entry
+			.ok()?
+			.file_name()
+			.to_str()
+			.and_then(|n| n.parse::<i32>().ok())
+		{
+			fds.push(fd);
+		}
 	}
+	let highest = fds.iter().copied().max().unwrap_or(2);
 	fds.retain(|&fd| {
 		// SAFETY: F_GETFD only reads the descriptor flags (fails for the
 		// listing's own descriptor, closed by now).
 		let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
 		fd > 2 && flags != -1 && flags & libc::FD_CLOEXEC == 0
 	});
-	fds
+	Some(HostFds { inherited: fds, highest })
 }
 
-/// The bound of [`count_close`]'s loop: the process's descriptor limit.
-fn open_max() -> i32 {
+#[cfg(test)]
+thread_local! {
+	static FORCED_UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: the spawns this thread makes next find the host's descriptor
+/// directory unreadable ([`list_host_fds`]) while `on`.
+#[cfg(test)]
+fn force_unlisted(on: bool) {
+	FORCED_UNLISTED.with(|u| u.set(on));
+}
+
+/// The largest bound [`count_bound`] takes from a descriptor limit, soft or
+/// hard: Linux's default `fs.nr_open`, so a count makes at most about a
+/// million calls (about 0.1 s on Linux) unless the host's list holds a
+/// higher descriptor.
+const MAX_COUNT: i32 = 1 << 20;
+
+/// The bound of [`count_close`]'s loop (and of [`close_on_exec`]'s): a
+/// number above every descriptor the host may hold. The soft descriptor
+/// limit (`_SC_OPEN_MAX`) alone is not one, as a descriptor opened before
+/// the limit was lowered stays open above it. With the host's list
+/// (`highest`, its highest descriptor), one above that, or the soft limit
+/// where higher: open, dup and fcntl give no number at or above the soft
+/// limit, so one opened after the list is below it. Without the list, the
+/// hard limit, which the soft one cannot pass. Each limit counts as at most
+/// [`MAX_COUNT`] (also where it is infinite; some containers set both near
+/// 2^30); a descriptor above a hard limit lowered after its open, or above
+/// that cap, is reached only through a list (the walk, or the parent's).
+fn count_bound(highest: Option<i32>) -> i32 {
 	// SAFETY: sysconf takes a constant and reads no memory of ours.
-	let n = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-	if n <= 0 {
+	let soft = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+	bound_above(soft, highest.map_or_else(hard_limit, |h| h.saturating_add(1)))
+}
+
+/// [`count_bound`] from the soft limit `soft`, as `_SC_OPEN_MAX` gives it,
+/// and `floor`: one above the host's highest listed descriptor, or the hard
+/// limit.
+fn bound_above(soft: libc::c_long, floor: i32) -> i32 {
+	let soft = if soft <= 0 {
 		1 << 16
 	} else {
-		i32::try_from(n).unwrap_or(i32::MAX)
+		i32::try_from(soft).unwrap_or(i32::MAX).min(MAX_COUNT)
+	};
+	soft.max(floor)
+}
+
+/// The hard descriptor limit, at most [`MAX_COUNT`].
+fn hard_limit() -> i32 {
+	let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+	// SAFETY: getrlimit writes one rlimit into `lim`.
+	if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } != 0
+		|| lim.rlim_max == libc::RLIM_INFINITY
+	{
+		return MAX_COUNT;
 	}
+	i32::try_from(lim.rlim_max).map_or(MAX_COUNT, |max| max.min(MAX_COUNT))
 }
 
 /// How the child of [`fork_redirs`] closes the host's descriptors:
 /// `close_range` over the gaps between the kept ones (Linux 5.9 and later);
 /// else each descriptor `/proc/self/fd` lists (a kernel without
 /// `close_range`, or a seccomp profile that refuses it); else every number
-/// below the descriptor limit (no `/proc`, and macOS). Tests force the
-/// slower ways (`force_sweep`).
+/// below [`count_bound`] (no `/proc`, and macOS). Without the host's list
+/// the sweep starts at the walk ([`close_all_but`]). Tests force the slower
+/// ways ([`force_sweep`], [`force_unlisted`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sweep {
 	CloseRange,
@@ -2687,29 +2776,50 @@ fn sweep() -> Sweep {
 }
 
 /// Close every descriptor above 2 but those in `keep` (sorted), in the
-/// forked child of [`fork_redirs`], starting at `sweep` ([`Sweep`]).
-/// Async-signal-safe, without allocation.
+/// forked child of [`fork_redirs`], starting at `sweep` ([`Sweep`]), the
+/// count up to `bound`. With `unlisted` (the host's descriptors could not
+/// be listed before the fork, so `keep` holds only the placed ones), close
+/// only those with close-on-exec ([`close_unkept`]): `close_range` cannot
+/// tell them apart, so the sweep starts at the walk then. Async-signal-safe,
+/// without allocation.
 ///
 /// # Safety
 ///
 /// For the forked child only: it closes descriptors other code of this
 /// process may hold.
-unsafe fn close_all_but(keep: &[i32], open_max: i32, sweep: Sweep) {
+unsafe fn close_all_but(keep: &[i32], bound: i32, sweep: Sweep, unlisted: bool) {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
 		// SAFETY: as this function's.
-		if sweep == Sweep::CloseRange && unsafe { close_range_all_but(keep) } {
+		if sweep == Sweep::CloseRange && !unlisted && unsafe { close_range_all_but(keep) } {
 			return;
 		}
 		// SAFETY: as this function's.
-		if sweep != Sweep::Count && unsafe { walk_close(keep) } {
+		if sweep != Sweep::Count && unsafe { walk_close(keep, unlisted) } {
 			return;
 		}
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	let _ = sweep;
 	// SAFETY: as this function's.
-	unsafe { count_close(keep, open_max) };
+	unsafe { count_close(keep, bound, unlisted) };
+}
+
+/// Close `fd`, a descriptor the child of [`fork_redirs`] does not keep;
+/// with `unlisted` ([`close_all_but`]) only if it has close-on-exec, so one
+/// the host inherited without it (a make jobserver's pipe) stays, as the
+/// exec leaves it. True if it closed `fd`. Async-signal-safe.
+///
+/// # Safety
+///
+/// As [`close_all_but`]'s.
+unsafe fn close_unkept(fd: i32, unlisted: bool) -> bool {
+	if unlisted && !has_cloexec(fd) {
+		return false;
+	}
+	// SAFETY: close takes a scalar.
+	unsafe { libc::close(fd) };
+	true
 }
 
 /// `close_range` over each gap between the descriptors in `keep` (sorted);
@@ -2740,16 +2850,17 @@ unsafe fn close_range_all_but(keep: &[i32]) -> bool {
 }
 
 /// Close each descriptor above 2 that `/proc/self/fd` lists but those in
-/// `keep` (sorted), reading the directory with `getdents64` into a buffer on
-/// the stack (glibc's `closefrom` fallback works this way); false when the
-/// directory cannot be read. A pass that closed something reads the
+/// `keep` (sorted), with `unlisted` only those with close-on-exec
+/// ([`close_unkept`]), reading the directory with `getdents64` into a buffer
+/// on the stack (glibc's `closefrom` fallback works this way); false when
+/// the directory cannot be read. A pass that closed something reads the
 /// directory again from the start, so no entry is skipped.
 ///
 /// # Safety
 ///
 /// As [`close_all_but`]'s.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-unsafe fn walk_close(keep: &[i32]) -> bool {
+unsafe fn walk_close(keep: &[i32], unlisted: bool) -> bool {
 	// SAFETY: the path is terminated; open makes a descriptor of ours.
 	let dir = unsafe {
 		libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -2761,12 +2872,15 @@ unsafe fn walk_close(keep: &[i32]) -> bool {
 	let read = loop {
 		let mut closed = false;
 		let pass = loop {
-			// SAFETY: `dir` is an open directory descriptor; close takes a
-			// scalar.
+			// SAFETY: `dir` is an open directory descriptor; close_unkept is
+			// called as its own safety section requires (the forked child).
 			let batch = unsafe {
 				fd_batch(dir, &mut buf, |fd| {
-					if fd > 2 && fd != dir && keep.binary_search(&fd).is_err() {
-						libc::close(fd);
+					if fd > 2
+						&& fd != dir
+						&& keep.binary_search(&fd).is_err()
+						&& close_unkept(fd, unlisted)
+					{
 						closed = true;
 					}
 				})
@@ -2832,21 +2946,23 @@ unsafe fn fd_batch(dir: RawFd, buf: &mut [u8], mut each: impl FnMut(i32)) -> Opt
 	Some(n)
 }
 
-/// Close every number above 2 below `open_max` but those in `keep`
-/// (sorted): the last resort, where no descriptor list can be read.
+/// Close every number above 2 below `bound` ([`count_bound`]) but those in
+/// `keep` (sorted), with `unlisted` only those with close-on-exec
+/// ([`close_unkept`]): the last resort, where no descriptor list can be
+/// read.
 ///
 /// # Safety
 ///
 /// As [`close_all_but`]'s.
-unsafe fn count_close(keep: &[i32], open_max: i32) {
+unsafe fn count_close(keep: &[i32], bound: i32, unlisted: bool) {
 	let mut kept = keep.iter().peekable();
-	for fd in 3..open_max {
+	for fd in 3..bound {
 		while kept.next_if(|&&k| k < fd).is_some() {}
 		if kept.peek() == Some(&&fd) {
 			continue;
 		}
-		// SAFETY: close takes a scalar.
-		unsafe { libc::close(fd) };
+		// SAFETY: as this function's.
+		unsafe { close_unkept(fd, unlisted) };
 	}
 }
 

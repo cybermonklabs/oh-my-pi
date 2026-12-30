@@ -7,17 +7,19 @@
 
 #[path = "obash_support/executable.rs"]
 mod executable;
+mod owned_shell;
 mod real_bash;
 
 use std::{
 	io::{BufRead, BufReader, Write},
 	path::{Path, PathBuf},
-	process::{Child, Command, Stdio},
+	process::{Command, Stdio},
 	sync::mpsc,
 	time::Duration,
 };
 
 use omp_shell::testkit::child::Gate;
+use owned_shell::start;
 
 /// A wait that only names a hang: every event here comes within
 /// milliseconds when it comes at all.
@@ -31,87 +33,6 @@ fn shells() -> Vec<(&'static str, PathBuf)> {
 		shells.push(("bash", bash));
 	}
 	shells
-}
-
-/// The shell leads a process group of its own, which the test owns
-/// ([`Owned`]).
-fn start(shell: &Path, script: &str, dir: &Path) -> Owned {
-	use std::os::unix::process::CommandExt;
-
-	let child = Command::new(shell)
-		.args(["-c", script])
-		.env("D", dir)
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.process_group(0)
-		.spawn()
-		.expect("start the shell");
-	let group = libc::pid_t::try_from(child.id()).unwrap();
-	Owned { child: Some(child), group }
-}
-
-/// A shell the test started ([`start`]) and its process group: everything
-/// the shell starts that stays in it. However the test leaves it (the shell
-/// ended, the test failed or timed out), the group is killed while the shell
-/// is not reaped yet, so no process of it outlives the test, and the group's
-/// number cannot name another group meanwhile.
-struct Owned {
-	child: Option<Child>,
-	group: libc::pid_t,
-}
-
-impl Owned {
-	/// Once the shell has ended (still unreaped), kill its group, reap it,
-	/// and return what it wrote to whichever of its pipes the test did not
-	/// take.
-	fn end(mut self) -> std::process::Output {
-		let mut child = self.child.take().expect("the shell is still the test's");
-		let stdout = drain(child.stdout.take());
-		let stderr = drain(child.stderr.take());
-		let pid = libc::id_t::try_from(child.id()).unwrap();
-		// SAFETY: siginfo_t is plain data; waitid with WNOWAIT waits for the
-		// child's end and leaves it unreaped.
-		unsafe {
-			let mut info = std::mem::zeroed::<libc::siginfo_t>();
-			libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOWAIT);
-		}
-		kill_group(self.group);
-		let status = child.wait().expect("reap the shell");
-		std::process::Output {
-			status,
-			stdout: stdout.join().unwrap(),
-			stderr: stderr.join().unwrap(),
-		}
-	}
-}
-
-impl Drop for Owned {
-	fn drop(&mut self) {
-		if let Some(mut child) = self.child.take() {
-			kill_group(self.group);
-			let _ = child.wait();
-		}
-	}
-}
-
-/// SIGKILL to every process of `group`, a shell's own group ([`Owned`]).
-fn kill_group(group: libc::pid_t) {
-	// SAFETY: a signal to a process group the test owns; its leader is not
-	// reaped yet, so the number names no other group.
-	unsafe { libc::killpg(group, libc::SIGKILL) };
-}
-
-/// Everything `pipe` yields up to end of file, read on a thread of its own
-/// (nothing for a pipe the test took).
-fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-	std::thread::spawn(move || {
-		let mut bytes = Vec::new();
-		if let Some(mut pipe) = pipe {
-			let _ = pipe.read_to_end(&mut bytes);
-		}
-		bytes
-	})
 }
 
 fn mkfifo(path: &Path) {
@@ -183,7 +104,10 @@ fn a_child_waiting_in_a_fifo_open_holds_no_other_jobs_pipe() {
 			 pipe)"
 		);
 		assert_eq!(next("all done"), "all done", "{name}");
-		let status = shell.end().status;
+		let status = shell
+			.end_within(HANG, |_| format!("{name}: no end within {HANG:?}"))
+			.unwrap_or_else(|e| panic!("{e}"))
+			.status;
 		assert!(status.success(), "{name}: {status}");
 	}
 }
@@ -262,33 +186,18 @@ const ROWS: &[(&str, &str, &str)] = &[
 
 /// One run of `script` under `shell`, in a directory `$D` holding a FIFO
 /// `fifo` and a file `in`. `Err` only for a run that does not end within
-/// [`HANG`]: it is killed with its process group ([`Owned`]), and the `Err`
-/// lists those processes and their fds first ([`processes`]), so the hang
-/// can be traced.
+/// [`HANG`]: it is killed with its process group ([`owned_shell::Owned`]),
+/// and the `Err` lists those processes and their fds first ([`processes`]),
+/// so the hang can be traced.
 fn run(shell: &Path, script: &str) -> Result<std::process::Output, String> {
 	let dir = tempfile::tempdir().unwrap();
 	mkfifo(&dir.path().join("fifo"));
 	std::fs::write(dir.path().join("in"), "in-text\n").unwrap();
-	let owned = start(shell, script, dir.path());
-	let group = owned.group;
-	let (tx, done) = mpsc::channel();
-	std::thread::spawn(move || tx.send(owned.end()));
-	match done.recv_timeout(HANG) {
-		Ok(out) => Ok(out),
-		Err(mpsc::RecvTimeoutError::Timeout) => {
-			let held = processes(group);
-			eprintln!("{}: no end within {HANG:?}; its processes:\n{held}", shell.display());
-			// The shell is not reaped yet: `end` waits for it.
-			kill_group(group);
-			let _ = done.recv_timeout(HANG);
-			Err(format!("no end within {HANG:?}; its processes:\n{held}"))
-		},
-		// `end` panicked (the reap failed, or a pipe's reader thread did not
-		// start or panicked): no hang.
-		Err(mpsc::RecvTimeoutError::Disconnected) => {
-			panic!("{}: the thread that waits for the shell ended with no result", shell.display())
-		},
-	}
+	start(shell, script, dir.path()).end_within(HANG, |group| {
+		let held = processes(group);
+		eprintln!("{}: no end within {HANG:?}; its processes:\n{held}", shell.display());
+		format!("no end within {HANG:?}; its processes:\n{held}")
+	})
 }
 
 /// The processes of process group `group`, each with its state, kernel
