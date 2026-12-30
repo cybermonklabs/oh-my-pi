@@ -11,12 +11,8 @@ import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-<<<<<<< HEAD
-import { applyModelPreset, defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
-||||||| 571236a1085b
-=======
 import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
->>>>>>> 899836acd5f0
+import { applyModelPreset, defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -447,31 +443,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			pattern: "runtime-provider/runtime-modl",
 			messageParts: ['Model "runtime-provider/runtime-modl" not found', `Did you mean ${RUNTIME}`],
 		},
-<<<<<<< HEAD
 		{
 			name: "reports a deferred pattern with a thinking suffix whose base stays unresolved",
 			pattern: "runtime-provider/runtime-modl:high",
 			messageParts: ['Model "runtime-provider/runtime-modl:high" not found', `Did you mean ${RUNTIME}`],
 		},
-		{
-			name: "uses auth fallback when a deferred subagent pattern resolves without working credentials",
-			keyed: ["anthropic"],
-			pattern: RUNTIME,
-			parent: SONNET,
-			anthropicAuthOnly: true,
-			model: SONNET,
-		},
-||||||| 571236a1085b
-		{
-			name: "uses auth fallback when a deferred subagent pattern resolves without working credentials",
-			keyed: ["anthropic"],
-			pattern: RUNTIME,
-			parent: SONNET,
-			anthropicAuthOnly: true,
-			model: SONNET,
-		},
-=======
->>>>>>> 899836acd5f0
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
 		if (modelsYml) await Bun.write(modelsPath(), modelsYml);
@@ -5152,76 +5128,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test.each([
 		["depleted", "runtime-model"],
 		["reserve", "runtime-m"],
-<<<<<<< HEAD
-	] as const)("resolves the source selector when skipping a %s startup model", async (state, pattern) => {
-		mockUsage(state);
-		const { session, modelFallbackMessage } = await deferred("task", {
-			settings: usageSettings("confirm", `${pattern},${RUNTIME_FALLBACK}`),
-			modelPatternFallbackRole: "subagent:usage-aware",
-			hasUI: false,
-		});
-		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(modelFallbackMessage).toContain(`${RUNTIME} -> ${RUNTIME_FALLBACK}`);
-		expect(modelFallbackMessage).toMatch(/preflight/i);
-		expect(modelFallbackMessage).toMatch(/no request.*source model/i);
-		// A pattern list carries no chain back to the skipped model.
-		expect(modelFallbackMessage).not.toMatch(/returns to it/);
-	});
-
-	test("returns to the resolved model when a role's bare selector was depleted at startup", async () => {
-		mockUsage("depleted");
-		const settings = withRoles(
-			{ task: "runtime-model" },
-			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
-		);
-		const { session } = await deferred("task", { settings, hasUI: false });
-		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: undefined });
-	});
-
-	test("returns to a skipped role primary, with its own reset, after an earlier selector also ran out", async () => {
-		const reset = Date.UTC(2100, 0, 1);
-		mockUsage("depleted").mockImplementation(async (_provider, options) => {
-			if (options.modelId === "runtime-fallback-model") return usage("healthy");
-			const depleted = usage("depleted");
-			const resetsAt = options.modelId === "runtime-model" ? reset : reset + 60_000;
-			return { ...depleted, accounts: depleted.accounts.map(account => ({ ...account, resetsAt })) };
-		});
-		const settings = withRoles(
-			{ task: RUNTIME },
-			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
-		);
-		const earlier: ExtensionFactory = pi => {
-			pi.registerProvider("earlier", {
-				baseUrl: "https://earlier.example.com/v1",
-				apiKey: "RUNTIME_KEY",
-				api: "openai-completions",
-				models: [inlineModel("first")],
-			});
-		};
-		const { session, modelFallbackMessage } = await deferred("earlier/first,task", {
-			settings,
-			hasUI: false,
-			extensions: [providerExtension, earlier],
-		});
-		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: reset });
-		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
-	});
-||||||| 571236a1085b
-	] as const)("resolves the source selector when skipping a %s startup model", async (state, pattern) => {
-		mockUsage(state);
-		const { session, modelFallbackMessage } = await deferred("task", {
-			settings: usageSettings("confirm", `${pattern},${RUNTIME_FALLBACK}`),
-			modelPatternFallbackRole: "subagent:usage-aware",
-			hasUI: false,
-		});
-		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(modelFallbackMessage).toContain(`${RUNTIME} -> ${RUNTIME_FALLBACK}`);
-		expect(modelFallbackMessage).toMatch(/preflight/i);
-		expect(modelFallbackMessage).toMatch(/no request.*source model/i);
-	});
-=======
 	] as const)(
 		"passes over a %s requested model at its first run, to the next model of its list",
 		async (state, pattern) => {
@@ -5236,7 +5142,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(await promptModels(session)).toEqual([RUNTIME_FALLBACK]);
 		},
 	);
->>>>>>> 899836acd5f0
 
 	test("sends nothing to a depleted fallback when every model of the list is depleted", async () => {
 		mockUsage("depleted", "depleted");

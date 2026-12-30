@@ -21,8 +21,6 @@ import {
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
-import type { SessionBridgeClient } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
-import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -118,27 +116,19 @@ afterEach(async () => {
 	await disposeTestSessions();
 }, 50_000);
 
-<<<<<<< HEAD
 /**
  * Session whose only prune candidate is a big useless result inside the cache-warm window.
- * `seed` appends more history behind it before the session starts.
+ * `seed` appends more history behind it before the session starts; `kept` names where the session is stored.
  */
-function setup(options: { seed?: (sessionManager: SessionManager) => void } = {}) {
-	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
-||||||| 571236a1085b
-/** Session whose only prune candidate is a big useless result inside the cache-warm window. */
-function setup() {
-	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
-=======
-/** Session whose only prune candidate is a big useless result inside the cache-warm window. */
-function setup(kept: "in a file" | "in memory" = "in a file") {
+function setup(
+	options: { seed?: (sessionManager: SessionManager) => void; kept?: "in a file" | "in memory" } = {},
+) {
 	const storage = new InstrumentedFileSessionStorage();
 	const sessionManager =
-		kept === "in memory"
+		options.kept === "in memory"
 			? SessionManager.inMemory()
 			: SessionManager.create(harnessDir().path(), harnessDir().path(), storage);
 	onDispose(() => sessionManager.close());
->>>>>>> 0937feb22ad2
 	[
 		user(FIRST_PROMPT),
 		grepCall(BIG_CALL_ID, "TODO"),
@@ -186,11 +176,6 @@ function runtimeOver(snapshotMessages: () => AgentMessage[], prompt = async (_in
 }
 
 describe("AgentSession per-turn prune persistence", () => {
-<<<<<<< HEAD
-	it("persists the prune as a branch-local delta without overwriting the transcript or sibling branches", async () => {
-||||||| 571236a1085b
-	it("persists the pruned rewrite so a from-disk rebuild matches the live context", async () => {
-=======
 	async function rebuiltResultText(
 		sessionManager: SessionManager,
 		toolCallId = BIG_CALL_ID,
@@ -226,8 +211,7 @@ describe("AgentSession per-turn prune persistence", () => {
 		};
 	}
 
-	it("persists the prune so every whole-file reader rebuilds the live context", async () => {
->>>>>>> 0937feb22ad2
+	it("persists the prune as a branch-local delta without overwriting the transcript or sibling branches", async () => {
 		const { session, sessionManager } = setup();
 		const prePruneLeafId = sessionManager.getLeafId()!;
 		const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
@@ -237,7 +221,13 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(resultText(sessionManager.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
 
 		await sessionManager.flush();
-<<<<<<< HEAD
+		expect(await wholeFileReaderTexts(sessionManager)).toEqual({
+			// Readers of the model context replay the delta; readers of the transcript keep the original result.
+			resume: USELESS_NOTICE,
+			fork: USELESS_NOTICE,
+			readOnly: BIG_TEXT,
+			htmlSubSession: BIG_TEXT,
+		});
 		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
 		expect(resultText(reloaded.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
@@ -245,20 +235,8 @@ describe("AgentSession per-turn prune persistence", () => {
 		// Rewinding to before the prune delta restores the original tool result on the new branch.
 		reloaded.branch(prePruneLeafId);
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
-||||||| 571236a1085b
-		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
-		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
-=======
-		expect(await wholeFileReaderTexts(sessionManager)).toEqual({
-			resume: USELESS_NOTICE,
-			fork: USELESS_NOTICE,
-			readOnly: USELESS_NOTICE,
-			htmlSubSession: USELESS_NOTICE,
-		});
->>>>>>> 0937feb22ad2
 	});
 
-<<<<<<< HEAD
 	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
 		const { session } = setup({
 			seed: sessionManager => {
@@ -280,54 +258,6 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
 	});
 
-	it("settles the run and keeps the result intact when persisting the prune delta fails", async () => {
-		const { session, sessionManager } = setup();
-		const append = vi.spyOn(sessionManager, "appendShakeDelta").mockRejectedValueOnce(new Error("append failed"));
-||||||| 571236a1085b
-	it("settles the run and restores the result when persisting the prune fails", async () => {
-		const { session, sessionManager } = setup();
-		const rewrite = vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("rewrite failed"));
-=======
-	it("replaces already-published worker transcript entries when a turn prunes them in place", async () => {
-		const { session } = setup();
-		const notify = vi.fn();
-		const publisher = new SessionPublisher(session, { remote: { notify } } as unknown as SessionBridgeClient);
-		try {
-			publisher.watch(true);
-			expect(notify).toHaveBeenCalledWith(
-				"view",
-				session.instanceKey,
-				expect.anything(),
-				expect.objectContaining({ entries: expect.any(Array) }),
-				expect.anything(),
-			);
-			expect(resultText(session.buildTranscriptSessionContext().messages)).toBe(BIG_TEXT);
-			notify.mockClear();
-
-			await commitTurn(session);
-			publisher.flush();
-
-			expect(notify).toHaveBeenCalledWith(
-				"entries",
-				session.instanceKey,
-				expect.objectContaining({
-					kind: "replace",
-					entries: expect.arrayContaining([
-						expect.objectContaining({
-							type: "message",
-							message: expect.objectContaining({
-								role: "toolResult",
-								toolCallId: BIG_CALL_ID,
-								content: [{ type: "text", text: USELESS_NOTICE }],
-							}),
-						}),
-					]),
-				}),
-			);
-		} finally {
-			publisher.close();
-		}
-	});
 
 	it("persists a prune in bytes that do not grow with the transcript", async () => {
 		const { session, sessionManager, storage } = setup();
@@ -353,21 +283,19 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(await rebuiltResultText(sessionManager, lateCallId)).toBe(USELESS_NOTICE);
 	});
 
-	it("settles the run and lands the prune durably after its write fails", async () => {
-		const { session, sessionManager, storage } = setup();
-		storage.failNextAppendContaining = "tool_result_prune";
-		const persistenceErrors: string[] = [];
-		const unsubscribePersistence = sessionManager.onPersistenceError(error => persistenceErrors.push(error.message));
->>>>>>> 0937feb22ad2
+
+	it("settles the run and keeps the result intact when persisting the prune delta fails", async () => {
+		const { session, sessionManager } = setup();
+		const append = vi.spyOn(sessionManager, "appendShakeDelta").mockRejectedValueOnce(new Error("append failed"));
 		const settles: string[] = [];
+		const notices: string[] = [];
 		session.subscribeRunState(state => settles.push(state));
 		session.subscribe(event => {
 			if (event.type === "agent_end" || event.type === "agent_pause") settles.push(event.type);
+			if (event.type === "notice") notices.push(event.message);
 		});
-		try {
-			await commitTurn(session);
+		await commitTurn(session);
 
-<<<<<<< HEAD
 		// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
 		expect(append).toHaveBeenCalledTimes(1);
 		expect(settles).toEqual(["running", "idle", "agent_end"]);
@@ -379,29 +307,6 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(
 			entry?.type === "message" && entry.message.role === "toolResult" ? entry.message.prunedAt : null,
 		).toBeUndefined();
-||||||| 571236a1085b
-		// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
-		expect(rewrite).toHaveBeenCalledTimes(1);
-		expect(settles).toEqual(["running", "idle", "agent_end"]);
-		expect(notices.some(message => message.includes("rewrite failed"))).toBe(true);
-		// The blanked result was restored: live context matches durable history.
-		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
-		const entry = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
-		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }], prunedAt: undefined } });
-=======
-			// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
-			expect(settles).toEqual(["running", "idle", "agent_end"]);
-			expect(persistenceErrors).toEqual(["injected append failure"]);
-			expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
-
-			// The next entry recovers the store, and the file then rebuilds to the live (pruned) context.
-			sessionManager.appendCustomEntry("prune-persistence-probe");
-			await sessionManager.flush();
-			expect(await rebuiltResultText(sessionManager)).toBe(USELESS_NOTICE);
-		} finally {
-			unsubscribePersistence();
-		}
->>>>>>> 0937feb22ad2
 	});
 
 	/** Advisor enabled; `reviewedTurn` runs a real primary turn (advisor delta + prune pass). */
@@ -683,7 +588,7 @@ describe("AgentSession per-turn prune persistence", () => {
 		])(
 			"starts at the newest compaction the model can read when a newer one is OpenAI's, with $after between them",
 			async ({ cleared }) => {
-				const { session, sessionManager } = setup("in memory");
+				const { session, sessionManager } = setup({ kept: "in memory" });
 				const summarizedId = seededResultId(sessionManager);
 				const keptId = sessionManager.appendMessage(user("Look for the others."));
 				sessionManager.appendCompaction("Nothing found yet.", undefined, keptId, 10_000);
@@ -734,7 +639,7 @@ describe("AgentSession per-turn prune persistence", () => {
 		it.each(Object.keys(RETURNS))(
 			"prunes a useless result that %s brings back into the context",
 			async change => {
-				const { session, sessionManager } = setup("in memory");
+				const { session, sessionManager } = setup({ kept: "in memory" });
 				const resultId = seededResultId(sessionManager);
 				const bringBack = RETURNS[change]!(sessionManager);
 				rebuildContext(session);

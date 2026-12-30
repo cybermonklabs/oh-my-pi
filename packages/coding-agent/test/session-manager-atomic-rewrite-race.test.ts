@@ -908,7 +908,6 @@ describe("SessionManager atomic entry batches", () => {
 		await manager.close();
 	});
 
-<<<<<<< HEAD
 	it("names the first failure in every later failed repair instead of nesting the previous report", async () => {
 		const { storage, manager } = await batchManager("root");
 		storage.behaviors.push(
@@ -927,8 +926,8 @@ describe("SessionManager atomic entry batches", () => {
 			expect(failure.message, repair).toBe(first.message);
 		}
 		await expect(manager.close()).rejects.toMatchObject({ message: first.message });
-||||||| 571236a1085b
-=======
+	});
+
 	/** A session whose atomic batch and the repair after it both failed; `concurrentId`, recorded meanwhile, is unstored. */
 	async function indeterminateBatch() {
 		const { storage, manager, sessionFile } = await batchManager();
@@ -1002,7 +1001,6 @@ describe("SessionManager atomic entry batches", () => {
 		await manager.flush();
 		expect(announced).toEqual([otherId, concurrentId, nextId]);
 		await manager.close();
->>>>>>> 0937feb22ad2
 	});
 });
 
