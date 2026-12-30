@@ -574,7 +574,10 @@ mod platform {
 	/// taken as given: every process's stat file is read. The check is read
 	/// before the first process and again after the last: when a filter, or
 	/// a tracer that is still there, came during the scan, each process
-	/// passed over has its stat file read after all.
+	/// passed over has its stat file read after all. A tracer that attaches,
+	/// changes an answer and leaves between the two reads shows in neither:
+	/// the scan then passes over the member whose answer it changed, which a
+	/// scan of every stat file finds unless the tracer changes that read too.
 	///
 	/// In a debug test build, with 20,900 to 22,600 processes (15,300 to
 	/// 16,600 of them kernel threads) at a load of 690 to 730 on 288 CPUs, a
@@ -677,16 +680,21 @@ mod platform {
 	/// place (`SECCOMP_RET_ERRNO`). A filter that passes the call to a
 	/// supervisor (`SECCOMP_RET_USER_NOTIF`), and a tracer, can make it
 	/// return any value. A tracer that came and left between two reads of
-	/// this file shows in neither, but one that can change what `getpgid`
-	/// returns can change what a read of a stat file returns, and `kill`, as
-	/// well.
+	/// this file shows in neither.
 	pub(super) fn getpgid_answers_are_the_kernels() -> bool {
-		let Ok(status) = read_lossy("/proc/thread-self/status") else {
-			return false;
-		};
+		read_lossy("/proc/thread-self/status").is_ok_and(|status| no_filter_and_no_tracer(&status))
+	}
+
+	/// Whether a status file's text says `Seccomp: 0` and `TracerPid: 0`.
+	/// The last line of each field is the kernel's, as for `traced`: gVisor
+	/// writes the thread's name, the first line, as it is, so a name that
+	/// holds a newline can write a field line of its own before the real one
+	/// (Linux escapes the newline).
+	pub(super) fn no_filter_and_no_tracer(status: &str) -> bool {
 		let field = |name: &str| {
 			status
 				.lines()
+				.rev()
 				.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
 				.map(str::trim)
 		};
@@ -4454,27 +4462,38 @@ mod tests {
 		assert!(unsafe { libc::getpgid(0) } > 0, "the filter answers getpgid of this process too");
 	}
 
-	/// Puts a seccomp filter on the calling thread, and on it alone, that
-	/// passes `getpgid` of `pid` to a supervisor (`SECCOMP_RET_USER_NOTIF`)
-	/// and lets every other call through. The supervisor, a thread of its
-	/// own, answers each such call with `group`, as a sandbox's supervisor
-	/// may answer for a process it maps, and ends once no thread has the
-	/// filter. The filter lasts as long as the thread, so the caller runs this
-	/// on a thread of its own. It then checks that the filter took: `getpgid`
-	/// of `pid` gives `group`, and that of this process still works.
-	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-	fn answer_getpgid_through_a_supervisor(pid: i32, group: i32) {
-		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+	/// Whether this process runs under gVisor: the release uname(2) gives
+	/// ends in `-gvisor`, as pi-vfs's `on_gvisor` reads it.
+	#[cfg(target_os = "linux")]
+	fn on_gvisor() -> bool {
+		let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+		// SAFETY: uname fills the struct it is handed, which outlives the call.
+		if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+			return false;
+		}
+		// SAFETY: uname succeeded, so it filled the struct.
+		let name = unsafe { name.assume_init() };
+		// SAFETY: uname's `release` is a NUL-terminated string in the struct.
+		let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+		release.to_bytes().ends_with(b"-gvisor")
+	}
 
-		let mut program = getpgid_program(pid, libc::SECCOMP_RET_USER_NOTIF);
+	/// Puts `program` on the calling thread, and on it alone, with
+	/// `SECCOMP_FILTER_FLAG_NEW_LISTENER`: the supervisor's descriptor, or
+	/// the errno of the refusal.
+	#[cfg(target_os = "linux")]
+	fn filter_with_a_listener(
+		program: &mut [libc::sock_filter],
+	) -> Result<std::os::fd::OwnedFd, libc::c_int> {
+		use std::os::fd::FromRawFd;
+
 		let filter = libc::sock_fprog {
 			len:    u16::try_from(program.len()).unwrap(),
 			filter: program.as_mut_ptr(),
 		};
 		// SAFETY: `no_new_privs` and a filter for this thread alone, from a
-		// program the kernel copies and that outlives the call; the call
-		// returns the supervisor's descriptor, owned from here on.
-		let listener = unsafe {
+		// program the kernel copies and that outlives the call.
+		unsafe {
 			assert_eq!(
 				libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
 				0,
@@ -4487,48 +4506,79 @@ mod tests {
 				libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
 				&raw const filter,
 			);
-			assert!(fd >= 0, "the seccomp filter: {}", std::io::Error::last_os_error());
-			OwnedFd::from_raw_fd(i32::try_from(fd).unwrap())
-		};
-		std::thread::spawn(move || {
-			loop {
-				let mut ready =
-					libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-				// SAFETY: one pollfd that outlives the call.
-				if unsafe { libc::poll(&raw mut ready, 1, -1) } < 0 {
-					if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-						continue;
-					}
-					return;
-				}
-				// POLLHUP alone: no thread has the filter any more.
-				if ready.revents & libc::POLLIN == 0 {
-					return;
-				}
-				// SAFETY: the kernel wants the request zeroed; all zeroes is a
-				// valid `seccomp_notif`.
-				let mut request: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-				// SAFETY: the request outlives the call.
-				if unsafe {
-					libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_RECV, &raw mut request)
-				} != 0
-				{
-					// The caller is gone (`ENOENT`), or a signal came.
-					continue;
-				}
-				let mut response = libc::seccomp_notif_resp {
-					id:    request.id,
-					val:   i64::from(group),
-					error: 0,
-					flags: 0,
-				};
-				// SAFETY: the response outlives the call. A caller that went
-				// away in between makes it fail, which changes nothing.
-				unsafe {
-					libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_SEND, &raw mut response)
-				};
+			if fd < 0 {
+				return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+			}
+			// SAFETY: the call returned a new descriptor, owned from here on.
+			Ok(std::os::fd::OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()))
+		}
+	}
+
+	/// Whether a supervisor row can run here: this kernel accepts
+	/// `SECCOMP_FILTER_FLAG_NEW_LISTENER`, tried on a thread of its own.
+	/// gVisor refuses it with `EINVAL` (release 20261116.0, the gate's): there,
+	/// and only there, `test` writes the gate's skip line and does not run.
+	/// Any other refusal, and `EINVAL` where [`on_gvisor`] is false, fails the
+	/// test, so a skip cannot hide a kernel that lost the flag.
+	#[cfg(target_os = "linux")]
+	fn user_notification_runs_here(test: &str) -> bool {
+		let refused = std::thread::spawn(|| {
+			let mut program = [libc::sock_filter {
+				code: u16::try_from(libc::BPF_RET | libc::BPF_K).unwrap(),
+				jt:   0,
+				jf:   0,
+				k:    libc::SECCOMP_RET_ALLOW,
+			}];
+			filter_with_a_listener(&mut program).err()
+		})
+		.join()
+		.expect("the thread that tries the flag");
+		match refused {
+			None => true,
+			Some(libc::EINVAL) if on_gvisor() => {
+				use std::io::Write as _;
+				// Past libtest's capture, where the gate reads it.
+				let _ = writeln!(
+					std::io::stderr(),
+					"NOT-RUN {test}: gVisor refuses SECCOMP_FILTER_FLAG_NEW_LISTENER (EINVAL), so no \
+					 supervisor can answer a call"
+				);
+				false
+			},
+			Some(errno) => panic!(
+				"SECCOMP_FILTER_FLAG_NEW_LISTENER is refused off gVisor: {}",
+				std::io::Error::from_raw_os_error(errno)
+			),
+		}
+	}
+
+	/// Puts a seccomp filter on the calling thread, and on it alone, that
+	/// passes `getpgid` of `pid` to a supervisor (`SECCOMP_RET_USER_NOTIF`)
+	/// and lets every other call through. The supervisor answers each such
+	/// call with `group`, as a sandbox's supervisor may answer for a process
+	/// it maps. It is a thread started before the filter, so it does not
+	/// carry the filter: once the calling thread has ended, no thread has the
+	/// filter, the listener hangs up, and the supervisor ends and closes it.
+	/// The filter lasts as long as the thread, so the caller runs this on a
+	/// thread of its own, in a row that [`user_notification_runs_here`]
+	/// allows. It then checks that the filter took: `getpgid` of `pid` gives
+	/// `group`, and that of this process still works. Returns the
+	/// supervisor's thread.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn answer_getpgid_through_a_supervisor(pid: i32, group: i32) -> std::thread::JoinHandle<()> {
+		let (hand_over, handed) = std::sync::mpsc::channel::<std::os::fd::OwnedFd>();
+		let supervisor = std::thread::spawn(move || {
+			if let Ok(listener) = handed.recv() {
+				supervise(&listener, group);
 			}
 		});
+		let mut program = getpgid_program(pid, libc::SECCOMP_RET_USER_NOTIF);
+		let listener = filter_with_a_listener(&mut program).unwrap_or_else(|errno| {
+			panic!("the seccomp filter: {}", std::io::Error::from_raw_os_error(errno))
+		});
+		hand_over
+			.send(listener)
+			.expect("the supervisor waits for its descriptor");
 		// SAFETY: getpgid takes a scalar and reads no caller memory.
 		assert_eq!(
 			unsafe { libc::getpgid(pid) },
@@ -4537,6 +4587,58 @@ mod tests {
 		);
 		// SAFETY: as above.
 		assert!(unsafe { libc::getpgid(0) } > 0, "the filter answers getpgid of this process too");
+		supervisor
+	}
+
+	/// The supervisor's loop: answers each call the filter passes to
+	/// `listener` with `group`, until the listener hangs up (no thread has
+	/// the filter any more).
+	#[cfg(target_os = "linux")]
+	fn supervise(listener: &std::os::fd::OwnedFd, group: i32) {
+		use std::os::fd::AsRawFd;
+
+		let interrupted = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+		loop {
+			let mut ready =
+				libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+			// SAFETY: one pollfd that outlives the call.
+			if unsafe { libc::poll(&raw mut ready, 1, -1) } < 0 {
+				if interrupted() {
+					continue;
+				}
+				return;
+			}
+			// POLLHUP alone: no thread has the filter any more.
+			if ready.revents & libc::POLLIN == 0 {
+				return;
+			}
+			// SAFETY: the kernel wants the request zeroed; all zeroes is a
+			// valid `seccomp_notif`.
+			let mut request: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+			// SAFETY: the request outlives the call.
+			if unsafe {
+				libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_RECV, &raw mut request)
+			} != 0
+			{
+				// The caller is gone (`ENOENT`), or a signal came.
+				continue;
+			}
+			let mut response = libc::seccomp_notif_resp {
+				id:    request.id,
+				val:   i64::from(group),
+				error: 0,
+				flags: 0,
+			};
+			// A signal can interrupt the reply (`EINTR`), and the caller then
+			// still waits for it: send it again. A caller that went away in
+			// between (`ENOENT`) changes nothing.
+			// SAFETY: the response outlives each call.
+			while unsafe {
+				libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_SEND, &raw mut response)
+			} != 0
+				&& interrupted()
+			{}
+		}
 	}
 
 	/// A positive group other than `pgid`: this test process's own.
@@ -4615,6 +4717,11 @@ mod tests {
 	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	#[test]
 	fn the_group_scan_counts_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group() {
+		if !user_notification_runs_here(
+			"the_group_scan_counts_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group",
+		) {
+			return;
+		}
 		let mut other = 0;
 		let counted = scan_with_getpgid_answered(|pid| {
 			answer_getpgid_through_a_supervisor(pid, another_group(pid));
@@ -4713,6 +4820,11 @@ mod tests {
 	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	#[test]
 	fn a_hard_wait_kills_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group() {
+		if !user_notification_runs_here(
+			"a_hard_wait_kills_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group",
+		) {
+			return;
+		}
 		a_hard_wait_kills_a_live_member_whose_getpgid_is_answered(|pid| {
 			answer_getpgid_through_a_supervisor(pid, another_group(pid));
 		});
@@ -4798,9 +4910,118 @@ mod tests {
 	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	#[test]
 	fn a_filter_that_comes_during_the_scan_has_its_positive_answers_read() {
+		if !user_notification_runs_here(
+			"a_filter_that_comes_during_the_scan_has_its_positive_answers_read",
+		) {
+			return;
+		}
 		a_filter_that_comes_during_the_scan_has_its_answers_read(|pid| {
 			answer_getpgid_through_a_supervisor(pid, another_group(pid));
 		});
+	}
+
+	/// gVisor writes a thread's name into its status file as it is, so a name
+	/// that holds a newline can write a `Seccomp: 0` or `TracerPid: 0` line
+	/// before the kernel's own (Linux escapes the newline).
+	/// [`platform::no_filter_and_no_tracer`] reads the last line of each
+	/// field, the kernel's.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_field_line_that_a_thread_name_writes_is_not_taken_for_the_kernels() {
+		let status = |name: &str, tracer: &str, seccomp: &str| {
+			[
+				format!("Name:\t{name}"),
+				"Umask:\t0022".to_owned(),
+				"State:\tR (running)".to_owned(),
+				format!("TracerPid:\t{tracer}"),
+				"Uid:\t1000\t1000\t1000\t1000".to_owned(),
+				format!("Seccomp:\t{seccomp}"),
+				"Seccomp_filters:\t1".to_owned(),
+			]
+			.join("\n")
+		};
+		assert!(
+			platform::no_filter_and_no_tracer(&status("omp", "0", "0")),
+			"the control: a status with no filter and no tracer"
+		);
+		assert!(
+			!platform::no_filter_and_no_tracer(&status("x\nSeccomp:\t0", "0", "2")),
+			"a Seccomp line that the name wrote was taken for the kernel's, which says the thread \
+			 has a filter"
+		);
+		assert!(
+			!platform::no_filter_and_no_tracer(&status("x\nTracerPid:\t0", "4242", "0")),
+			"a TracerPid line that the name wrote was taken for the kernel's, which says the thread \
+			 has a tracer"
+		);
+	}
+
+	/// The same on a real thread: one with a seccomp filter, whose name
+	/// writes `Seccomp: 0` on a line of its own. Linux escapes the newline in
+	/// the name and gVisor does not, so this row can fail only on gVisor.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_filtered_thread_whose_name_writes_seccomp_0_has_its_filter_seen() {
+		let (mut child, process) = spawn_sleep_in_own_group();
+		let _group = GroupGuard(process.pid());
+		let pid = process.pid();
+		let (lines, trusted) = std::thread::spawn(move || {
+			answer_getpgid_on_this_thread(pid, 0);
+			// The kernel keeps at most 15 bytes of a name.
+			let name = c"x\nSeccomp:\t0";
+			// SAFETY: PR_SET_NAME reads a NUL-terminated string that outlives
+			// the call.
+			let named = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+			assert_eq!(named, 0, "PR_SET_NAME: {}", std::io::Error::last_os_error());
+			let status =
+				std::fs::read_to_string("/proc/thread-self/status").expect("/proc/thread-self/status");
+			let lines = status
+				.lines()
+				.filter(|line| line.starts_with("Seccomp:"))
+				.count();
+			(lines, platform::getpgid_answers_are_the_kernels())
+		})
+		.join()
+		.expect("the named thread");
+		let _ = child.kill();
+		let _ = reap(&mut child);
+		assert!(
+			!trusted,
+			"a thread with a filter took the getpgid answers as given: its name wrote `Seccomp: 0` \
+			 ({lines} Seccomp lines in its status)"
+		);
+	}
+
+	/// The supervisor of [`answer_getpgid_through_a_supervisor`] ends, and
+	/// closes its listener, once the thread with the filter has ended: it was
+	/// started before the filter, so it does not carry the filter itself.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_supervisor_ends_once_the_thread_it_answers_for_has_ended() {
+		if !user_notification_runs_here("a_supervisor_ends_once_the_thread_it_answers_for_has_ended")
+		{
+			return;
+		}
+		let (mut child, process) = spawn_sleep_in_own_group();
+		let _group = GroupGuard(process.pid());
+		let pid = process.pid();
+		let supervisor =
+			std::thread::spawn(move || answer_getpgid_through_a_supervisor(pid, another_group(pid)))
+				.join()
+				.expect("the filtered thread");
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while !supervisor.is_finished() && std::time::Instant::now() < deadline {
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		let ended = supervisor.is_finished();
+		let _ = child.kill();
+		let _ = reap(&mut child);
+		assert!(
+			ended,
+			"the supervisor still runs 10 s after the filtered thread ended: it carries the filter, \
+			 so its listener never hangs up"
+		);
+		supervisor.join().expect("the supervisor");
 	}
 
 	/// [`terminate_in_group_mode_ends_a_member_that_joins_after_the_kill`],
