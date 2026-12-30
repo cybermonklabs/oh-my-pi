@@ -7999,7 +7999,8 @@ fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
 	// `output()` captures the child's stdio instead of inheriting the TUI's.
 	c.current_dir(host.native_cwd()?);
 	c.env_clear().envs(host.env());
-	// On Linux `sh` gets the OOM adjustment and the nice value of tool processes.
+	// On Linux `sh` gets the OOM adjustment and the nice value of tool
+	// processes.
 	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
 	Ok(c)
 }

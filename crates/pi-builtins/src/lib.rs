@@ -16,10 +16,10 @@ mod file_backup;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
-#[cfg(target_os = "linux")]
-pub use host::{TOOL_NICE, lower_tool_priority, prefer_oom_kill};
 #[cfg(unix)]
 pub use host::read_process_umask;
+#[cfg(target_os = "linux")]
+pub use host::{TOOL_NICE, lower_tool_priority, prefer_oom_kill};
 mod openfile;
 mod stdio;
 /// The shell's locale categories, shared by the locale-aware utilities.
