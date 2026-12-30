@@ -1,28 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-<<<<<<< HEAD
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, ToolChoice, Usage } from "@oh-my-pi/pi-ai";
 import {
 	armClaudeCacheKeepalive,
 	resetClaudeCacheKeepaliveForTesting,
 	settleClaudeCacheKeepalive,
 } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
-||||||| 571236a1085b
-import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
-=======
-import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, ToolChoice, Usage } from "@oh-my-pi/pi-ai";
->>>>>>> 899836acd5f0
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-<<<<<<< HEAD
-||||||| 571236a1085b
-import { factoryModel } from "../../ai/test/helpers/factory-droid";
-=======
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { factoryModel } from "../../ai/test/helpers/factory-droid";
->>>>>>> 899836acd5f0
 import {
 	type CacheBridgeCompactor,
 	type CacheBridgeOutcome,
@@ -965,25 +953,6 @@ describe("cache warmer rent and buy-out", () => {
 		expect(h.replays[0]?.options).toMatchObject({ prewarm: true, maxTokens: 4_096 });
 		expect(h.warmer.status.state).toBe("scheduled");
 
-<<<<<<< HEAD
-		// The endpoint refuses a pre-warm with a forced tool choice, and nothing else refreshes it.
-		const forced = harness();
-		start(forced, { toolChoice: "any" });
-		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
-		await advance(SHORT_DELAY_MS);
-		expect(forced.replays).toHaveLength(0);
-
-||||||| 571236a1085b
-		// The endpoint refuses a pre-warm with a forced tool choice: such a request replays.
-		const forced = harness();
-		start(forced, { toolChoice: "any" });
-		expect(forced.warmer.status.decision?.method).toBe("replay");
-		await advance(SHORT_DELAY_MS);
-		expect(forced.replays[0]?.options).toMatchObject({ maxTokens: 1 });
-		expect(forced.replays[0]?.options?.prewarm).toBeUndefined();
-
-=======
->>>>>>> 899836acd5f0
 		const sent: string[] = [];
 		const refused = harness({
 			stream: (_model, _context, options) => {
@@ -1112,7 +1081,6 @@ describe("cache warmer rent and buy-out", () => {
 		expect(h.replays).toHaveLength(0);
 	});
 
-<<<<<<< HEAD
 	test.each([
 		{
 			label: "declines after silent compaction despite high billing",
@@ -1460,8 +1428,7 @@ describe("cache warmer rent and buy-out", () => {
 			await prompt;
 		}
 	});
-||||||| 571236a1085b
-=======
+
 	// A refresh replays the request that was just sent. When OpenAI refused that request for cyber
 	// policy, a replay is the same refused content sent again. Synthetic refusal text only.
 	test("never replays a request OpenAI refused for cyber policy", async () => {
@@ -1647,19 +1614,6 @@ describe("cache warmer rent and buy-out", () => {
 		},
 	);
 
-	// A wrapper transport sends the request as a model of its own: Factory Droid's Claude route as an Anthropic model,
-	// whose provider sends no `tool_choice` for a forced choice the model line takes none of.
-	test("arms a forced tool choice Factory Droid's Claude Opus 5.5 route sends as no tool_choice", () => {
-		const h = harness();
-		const model = { ...factoryModel("claude-opus-5-5"), promptCache: { short: 300, long: 3600 } };
-		// Precondition: the model line takes no forced tool choice on any host.
-		expect(getBundledModel("anthropic", "claude-opus-5-5").compat).toMatchObject({ supportsForcedToolChoice: false });
-		const toolChoice: ToolChoice = { type: "tool", name: "write" };
-		const dispatched = h.warmer.start({ model, context: { messages: [] }, options: { toolChoice } }, () => change(h));
-		expect(dispatched).toBeDefined();
-		h.warmer.cancel();
-	});
-
 	// An `openrouter` model goes out on Responses, which sends no `tool_choice` to a model that takes none.
 	test.each([
 		{ choice: "a forced tool", toolChoice: { type: "tool", name: "write" } },
@@ -1678,5 +1632,4 @@ describe("cache warmer rent and buy-out", () => {
 			h.warmer.cancel();
 		},
 	);
->>>>>>> 899836acd5f0
 });
