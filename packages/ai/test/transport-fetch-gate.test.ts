@@ -86,3 +86,35 @@ it.each([
 	expect(beforeHttpAttempt).toHaveBeenCalledTimes(2);
 	expect(order).toEqual(built ? ["own", "option", "own", "option"] : ["option", "option"]);
 });
+
+it.each([
+	{ name: "sends once the hold is over and the check passes", refuses: false },
+	{ name: "sends nothing when the check refuses after the hold", refuses: true },
+])("holds an attempt before its last check: $name", async ({ refuses }) => {
+	const steps: string[] = [];
+	const pause = Promise.withResolvers<void>();
+	const { model } = transportFixture(`held-${refuses}`, () => {});
+	const { fetch } = withTransportFetch(model, {
+		fetch: mock(async () => {
+			steps.push("send");
+			return new Response("ok");
+		}),
+		beforeDispatch: () => {
+			steps.push("hold");
+			return pause.promise;
+		},
+		beforeHttpAttempt: () => {
+			steps.push("check");
+			if (refuses) throw new Error("expired while held");
+		},
+	});
+	const sending = Promise.resolve(fetch(`${model.baseUrl}/chat/completions`, { method: "POST" })).then(
+		() => "sent",
+		(error: Error) => error.message,
+	);
+	await Bun.sleep(5);
+	expect(steps).toEqual(["hold"]);
+	pause.resolve();
+	expect(await sending).toBe(refuses ? "expired while held" : "sent");
+	expect(steps).toEqual(refuses ? ["hold", "check"] : ["hold", "check", "send"]);
+});
