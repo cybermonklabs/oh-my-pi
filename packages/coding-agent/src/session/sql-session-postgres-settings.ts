@@ -16,7 +16,8 @@
  *   login, the database and the server give it, and nothing of it stays on the
  *   connection after the transaction.
  * - `begin-clause`: the opening's `BEGIN ISOLATION LEVEL READ COMMITTED READ
- *   WRITE` (`READ ONLY` for a read) sets it.
+ *   WRITE` (`READ ONLY` for a read, and `BEGIN ISOLATION LEVEL REPEATABLE
+ *   READ READ ONLY` for a snapshot read) sets it.
  * - `no-longer-used`: the store depended on it before and does not now.
  * - `exempt`: it cannot change a result, an error or the durability of a store
  *   statement, or it acts only while no transaction of the store runs.
@@ -667,17 +668,27 @@ export const PG_CONDITIONAL_PARAMETERS: readonly string[] = [
 const READ_BEGIN = `${READ_COMMITTED_BEGIN} READ ONLY`;
 
 /**
+ * The `BEGIN` of a snapshot read: a read of several statements that must all read one state (the cover check of a
+ * session whose items pass one statement). At REPEATABLE READ the transaction's first statement fixes the snapshot
+ * every later one reads; a `READ ONLY` transaction at that level never fails with a serialization error.
+ */
+const SNAPSHOT_BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+/**
  * The opening the store sends as one simple query: the statements of
  * {@link PG_OPENING} joined with `"; "`, without each statement whose
- * parameter is not in `present`, and with `READ ONLY` for a read. With
+ * parameter is not in `present`, with `READ ONLY` for a read, and with
+ * {@link SNAPSHOT_BEGIN} for a snapshot read. With
  * `capMs`, a write applies the least of that bound, the backend's own
  * positive idle-in-transaction timeout default, and the setting's maximum.
- * A read ignores the cap.
+ * A read and a snapshot read ignore the cap.
  */
-export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>, capMs?: number): string {
+export function pgOpening(mode: "write" | "read" | "snapshot", present: ReadonlySet<string>, capMs?: number): string {
 	const statements = PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
 	if (mode === "read") {
 		statements[0] = READ_BEGIN;
+	} else if (mode === "snapshot") {
+		statements[0] = SNAPSHOT_BEGIN;
 	} else if (capMs !== undefined) {
 		if (!Number.isSafeInteger(capMs) || capMs < 1) {
 			throw new Error(`pgOpening: capMs must be a positive safe integer in milliseconds (got ${capMs})`);

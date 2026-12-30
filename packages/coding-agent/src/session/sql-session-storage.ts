@@ -576,7 +576,7 @@ interface DialectQueries {
 	 */
 	readChunksDigest: Statement | undefined;
 	/**
-	 * {@link SessionStorageBackend.readCover} in one statement: the session row (`k` `'s'`) with its `byte_len`,
+	 * {@link SessionStorageBackend.readCover}'s first statement: the session row (`k` `'s'`) with its `byte_len`,
 	 * `mtime_ms` and title columns, then one row per item a {@link readChunksStart} read from `@offset` with its
 	 * first `@lead` bytes and no limit covers, as that read selects it: `'h'`, the row's own content up to `@lead`
 	 * (with `@lead` over 0) and each part that starts before `@lead` and where that content ends or later, each up
@@ -590,9 +590,24 @@ interface DialectQueries {
 	 * rows of whole parts, which would hand the whole session over in one answer: the session row's `o` is the start
 	 * of the part the read starts at (-1 for none), and {@link readCoverParts} reads the parts from there in pages.
 	 * Every row says the path it is stored under (`path`, {@link PathRow}), and an item is read only beside the
-	 * session row.
+	 * session row. On PostgreSQL and MySQL every row also says its place in the check's order (`ord`): the items 1
+	 * and 2 the head's (the row's own content, then its parts), 3 and 4 the rest's, each in `o` order; the session
+	 * row 0, or -1 when its title columns pass {@link COVER_TITLE_BYTES}, and then the statement holds none of
+	 * the items. The rows come in that order, at most `limit` of them, so the statement returns at most the
+	 * session row and `limit - 1` items, whose rows are all {@link COVER_ITEM_BYTES} long beside their path:
+	 * the read picks `limit` so that they stay within {@link COVER_PAGE_BYTES}, and reads the items past them
+	 * with {@link readCoverItems}. On SQLite `limit` is not used: the items there are the head's and the row's
+	 * own content, and the parts come from {@link readCoverParts}.
 	 */
-	readCover: Statement;
+	readCover(limit: number): Statement;
+	/**
+	 * PostgreSQL and MySQL only: a page of the items of {@link readCover}, those past the place `@ord`, `@at` in
+	 * the check's order (the last item the read has), in that order, at most `limit` of them, each with its kind
+	 * (`k`), start (`o`), digest (`d`), path and place (`ord`). Every row is {@link COVER_ITEM_BYTES} long beside
+	 * its path, and the read picks `limit` so that a page stays within {@link COVER_PAGE_BYTES}. Undefined on
+	 * SQLite, whose parts come from {@link readCoverParts}.
+	 */
+	readCoverItems: ((limit: number) => Statement) | undefined;
 	/**
 	 * SQLite only: a page of the `'r'` parts of {@link readCover}, the session's bytes from `@from` up to `@end`, each
 	 * cut from the part that holds them: one row per part that starts from `@first` (the part that holds `@from`)
@@ -1373,7 +1388,23 @@ interface CoverRow extends TitleColumns, PathRow {
 	byte_len: number | bigint | string | null;
 	mtime_ms: number | bigint | string | null;
 	d: string | Uint8Array | null;
+	/** PostgreSQL and MySQL: the row's place in the check's order (see `DialectQueries.readCover`). */
+	ord?: number | bigint | string;
 }
+
+/** `readCoverItems` row (PostgreSQL and MySQL): an item's kind, start, digest and place in the check's order. */
+interface CoverItemRow extends PathRow {
+	k: string;
+	o: number | bigint | string;
+	d: string | null;
+	ord: number | bigint | string;
+}
+
+/**
+ * What a pass of {@link SqlSessionStorageBackend.readCover} outside a snapshot answers when its first statement may
+ * have left items out, so that the check reads again in one snapshot.
+ */
+const COVER_PAST_FIRST: unique symbol = Symbol("cover items past the first statement");
 
 /** `readCoverParts` row (SQLite): a part's start, and its bytes in the page's range, a slice of it or all of it. */
 interface CoverSliceRow extends PathRow {
@@ -1861,14 +1892,17 @@ const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
  */
 const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
 /**
- * Most bytes one statement of the SQLite cover check's pages
- * (`DialectQueries.readCoverParts`) returns, every column of every row
- * counted: {@link PAGE_SPAN_BYTES} of the session, and 4 KiB for what each
- * row says beside its bytes, the path it is stored under (its UTF-8 bytes)
- * and its start ({@link ROW_INTEGER_BYTES}). A page whose rows would return
- * more stops at the row before the one that would pass this bound, and the
- * next page starts where it stopped, so the bound holds whatever length the
- * path has and however many parts a page spans.
+ * Most bytes one page of the cover check returns, every column of every row
+ * counted. On SQLite (`DialectQueries.readCoverParts`): {@link PAGE_SPAN_BYTES}
+ * of the session, and 4 KiB for what each row says beside its bytes, the path
+ * it is stored under (its UTF-8 bytes) and its start ({@link ROW_INTEGER_BYTES}).
+ * A page whose rows would return more stops at the row before the one that
+ * would pass this bound, and the next page starts where it stopped, so the
+ * bound holds whatever length the path has and however many parts a page
+ * spans. On PostgreSQL and MySQL, whose check returns digests and no byte of
+ * the session, each statement of it (`DialectQueries.readCover`,
+ * `DialectQueries.readCoverItems`) holds at most as many items as fit this
+ * bound ({@link COVER_ITEM_BYTES}), however many parts the session has.
  */
 const COVER_PAGE_BYTES = PAGE_SPAN_BYTES + 4 * 1024;
 /**
@@ -1877,6 +1911,29 @@ const COVER_PAGE_BYTES = PAGE_SPAN_BYTES + 4 * 1024;
  * which a driver may answer it as.
  */
 const ROW_INTEGER_BYTES = 20;
+/**
+ * PostgreSQL and MySQL: what a cover item's row (`DialectQueries.readCover`,
+ * `DialectQueries.readCoverItems`) counts for in {@link COVER_PAGE_BYTES}
+ * beside its path: its kind (`k`, one byte), its digest (`d`, 64 hex digits),
+ * and its start and its place in the check's order (`o`, `ord`), each
+ * {@link ROW_INTEGER_BYTES}. Its other columns are null.
+ */
+const COVER_ITEM_BYTES = 1 + 64 + 2 * ROW_INTEGER_BYTES;
+/**
+ * PostgreSQL and MySQL: what the session row of the cover check's first
+ * statement counts for in {@link COVER_PAGE_BYTES} beside its path and its
+ * title columns: its kind, and its start, size, time and place
+ * ({@link ROW_INTEGER_BYTES} each).
+ */
+const COVER_SESSION_ROW_BYTES = 1 + 4 * ROW_INTEGER_BYTES;
+/**
+ * PostgreSQL and MySQL: the UTF-8 bytes of the session row's title columns
+ * (`title`, `title_source`, `title_updated_at`) that the cover check's first
+ * statement keeps room for beside its items. A session row whose title
+ * columns are longer comes back alone, and the check reads every item in
+ * pages; that row is the one row the bound cannot cut.
+ */
+const COVER_TITLE_BYTES = 16 * 1024;
 /**
  * Characters MySQL's `path` columns hold (`VARCHAR(512)` in both tables).
  * PostgreSQL and SQLite store `path` as `TEXT`, with no such limit.
@@ -2630,11 +2687,18 @@ const PG_PRESENT_PARAMETERS = statement(
 	`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${inList("p", PG_CONDITIONAL_PARAMETERS.length)})`,
 );
 /**
- * The read and write openings on a server with conditional parameters `present`. When given, `capMs`
+ * The read, snapshot read and write openings on a server with conditional parameters `present`. When given, `capMs`
  * bounds the write's idle time without raising the backend's own positive default (see {@link pgOpening}).
  */
-function pgOpenings(present: ReadonlySet<string>, capMs?: number): { readonly read: string; readonly write: string } {
-	return { read: pgOpening("read", present), write: pgOpening("write", present, capMs) };
+function pgOpenings(
+	present: ReadonlySet<string>,
+	capMs?: number,
+): { readonly read: string; readonly snapshot: string; readonly write: string } {
+	return {
+		read: pgOpening("read", present),
+		snapshot: pgOpening("snapshot", present),
+		write: pgOpening("write", present, capMs),
+	};
 }
 /** The openings until the probe has read which conditional parameters the server has: with none of their statements. */
 const PG_PROBE_OPENINGS = pgOpenings(new Set());
@@ -3125,6 +3189,41 @@ function buildQueries(
 			: mysql
 				? partDigestOf(offset, bytes)
 				: bytes;
+	// PostgreSQL and MySQL: the UTF-8 bytes of the title columns of the session row `row`, as the cover check counts
+	// them against COVER_TITLE_BYTES.
+	const coverTitleBytes = (row: string): string =>
+		["title", "title_source", "title_updated_at"]
+			.map(column =>
+				adapter === "postgres"
+					? `coalesce(octet_length(convert_to(${row}.${column}, 'UTF8')), 0)`
+					: `coalesce(${byteLengthOf(`${row}.${column}`)}, 0)`,
+			)
+			.join(" + ");
+	// PostgreSQL and MySQL: the items of DialectQueries.readCover, each a SELECT of its kind, start, the columns
+	// `between` (the session row's that an item has null), digest, path and place in the check's order (`ord`), with
+	// `also(ord, start)`, more conditions on the items of that place, whose start is `start` when items of it differ by
+	// it: the head's (1, the row's own content up to `@lead`; 2, each part that starts before `@lead` and where that
+	// content ends or later, up to `@lead`), then the rest's (3, the row's own content from `@offset` on when that is
+	// inside it; 4, each part from the one the read starts at to the size, whole). An item is read only beside the
+	// session row, and each says the path it is stored under.
+	const coverItems = (between: string, also: (ord: number, start: string | undefined) => string): string[] => [
+		`SELECT 'h' AS k, 0 AS o${between}, ` +
+			`${coverDigestOf("0", `substr(${contentBytes}, 1, ${position("@lead")})`)} AS d, path, 1 AS ord ` +
+			`FROM ${table} WHERE path = @path AND ${bigint("@lead")} > 0${also(1, undefined)}`,
+		`SELECT 'h' AS k, l.start_offset AS o${between}, ` +
+			`${coverDigestOf("l.start_offset", `substr(${bytesOf("l.content")}, 1, ${position(leadLeft)})`)} AS d, ` +
+			`l.path, 2 AS ord FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} ` +
+			`AND l.start_offset >= ${sessionRowOf(byteLengthOf("s.content"))}${also(2, "l.start_offset")}`,
+		`SELECT 'r' AS k, ${offsetInt} AS o${between}, ` +
+			`${coverDigestOf(offsetInt, `substr(${contentBytes}, ${position("@row_from")}, ${position("@take")})`)} AS d, ` +
+			`path, 3 AS ord FROM ${table} WHERE path = @path AND ${bigint("@offset")} < ${contentByteLength}${also(3, undefined)}`,
+		`SELECT 'r' AS k, p.start_offset AS o${between}, ${coverDigestOf("p.start_offset", bytesOf("p.content"))} AS d, ` +
+			`p.path, 4 AS ord FROM ${parts} AS p WHERE p.path = @path AND p.start_offset < ${sessionRowOf("s.byte_len")} ` +
+			`AND ${bigint("@offset")} < ${sessionRowOf("s.byte_len")} ` +
+			`AND p.start_offset >= (SELECT coalesce(max(q.start_offset), -1) FROM ${parts} AS q ` +
+			`WHERE q.path = @path AND q.start_offset <= ` +
+			`${greatest}(${bigint("@offset")}, ${sessionRowOf(byteLengthOf("s.content"))}))${also(4, "p.start_offset")}`,
+	];
 	// SQLite's DialectQueries.readCover: the start of the part a read from `@offset` of the row `r` starts at, the last
 	// that starts there or before, or where `r`'s own content ends when that is later; -1 for none.
 	const coverStartPart =
@@ -3622,29 +3721,54 @@ function buildQueries(
 				`AND q.start_offset >= ${bigint("@lead")} AND q.start_offset = ` +
 				`(SELECT min(m.start_offset) FROM ${parts} AS m WHERE m.path = @path) ORDER BY 1`,
 		),
-		readCover: sql(
-			`SELECT 's' AS k, ${adapter === "sqlite" ? coverStartPart : "0"} AS o, r.byte_len, r.mtime_ms, r.title, ` +
-				`r.title_source, r.title_updated_at, NULL AS d, r.path FROM ${table} AS r WHERE r.path = @path ` +
-				`UNION ALL SELECT 'h', 0, NULL, NULL, NULL, NULL, NULL, ` +
-				`${coverDigestOf("0", `substr(${contentBytes}, 1, ${position("@lead")})`)}, path ` +
-				`FROM ${table} WHERE path = @path AND ${bigint("@lead")} > 0 ` +
-				`UNION ALL SELECT 'h', l.start_offset, NULL, NULL, NULL, NULL, NULL, ` +
-				`${coverDigestOf("l.start_offset", `substr(${bytesOf("l.content")}, 1, ${position(leadLeft)})`)}, l.path ` +
-				`FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} ` +
-				`AND l.start_offset >= ${sessionRowOf(byteLengthOf("s.content"))} ` +
-				`UNION ALL SELECT 'r', ${offsetInt}, NULL, NULL, NULL, NULL, NULL, ` +
-				`${coverDigestOf(offsetInt, `substr(${contentBytes}, ${position("@row_from")}, ${position("@take")})`)}, path ` +
-				`FROM ${table} WHERE path = @path AND ${bigint("@offset")} < ${contentByteLength}` +
-				(adapter === "sqlite"
-					? ""
-					: ` UNION ALL SELECT 'r', p.start_offset, NULL, NULL, NULL, NULL, NULL, ` +
-						`${coverDigestOf("p.start_offset", bytesOf("p.content"))}, p.path ` +
-						`FROM ${parts} AS p WHERE p.path = @path AND p.start_offset < ${sessionRowOf("s.byte_len")} ` +
-						`AND ${bigint("@offset")} < ${sessionRowOf("s.byte_len")} ` +
-						`AND p.start_offset >= (SELECT coalesce(max(q.start_offset), -1) FROM ${parts} AS q ` +
-						`WHERE q.path = @path AND q.start_offset <= ` +
-						`${greatest}(${bigint("@offset")}, ${sessionRowOf(byteLengthOf("s.content"))}))`),
-		),
+		readCover: (() => {
+			if (adapter === "sqlite") {
+				const first = sql(
+					`SELECT 's' AS k, ${coverStartPart} AS o, r.byte_len, r.mtime_ms, r.title, ` +
+						`r.title_source, r.title_updated_at, NULL AS d, r.path FROM ${table} AS r WHERE r.path = @path ` +
+						`UNION ALL SELECT 'h', 0, NULL, NULL, NULL, NULL, NULL, ` +
+						`${coverDigestOf("0", `substr(${contentBytes}, 1, ${position("@lead")})`)}, path ` +
+						`FROM ${table} WHERE path = @path AND ${bigint("@lead")} > 0 ` +
+						`UNION ALL SELECT 'h', l.start_offset, NULL, NULL, NULL, NULL, NULL, ` +
+						`${coverDigestOf("l.start_offset", `substr(${bytesOf("l.content")}, 1, ${position(leadLeft)})`)}, l.path ` +
+						`FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} ` +
+						`AND l.start_offset >= ${sessionRowOf(byteLengthOf("s.content"))} ` +
+						`UNION ALL SELECT 'r', ${offsetInt}, NULL, NULL, NULL, NULL, NULL, ` +
+						`${coverDigestOf(offsetInt, `substr(${contentBytes}, ${position("@row_from")}, ${position("@take")})`)}, path ` +
+						`FROM ${table} WHERE path = @path AND ${bigint("@offset")} < ${contentByteLength}`,
+				);
+				return () => first;
+			}
+			// The session row, its place 0 while its title columns leave room for items, then the items in the check's
+			// order, each only while they do: at most `limit` rows.
+			return (limit: number) =>
+				sql(
+					`SELECT 's' AS k, 0 AS o, r.byte_len, r.mtime_ms, r.title, r.title_source, r.title_updated_at, ` +
+						`NULL AS d, r.path, CASE WHEN ${coverTitleBytes("r")} <= ${COVER_TITLE_BYTES} THEN 0 ELSE -1 END AS ord ` +
+						`FROM ${table} AS r WHERE r.path = @path` +
+						coverItems(
+							", NULL, NULL, NULL, NULL, NULL",
+							() => ` AND ${sessionRowOf(coverTitleBytes("s"))} <= ${COVER_TITLE_BYTES}`,
+						)
+							.map(item => ` UNION ALL ${item}`)
+							.join("") +
+						` ORDER BY ord, o LIMIT ${limit}`,
+				);
+		})(),
+		readCoverItems:
+			adapter === "sqlite"
+				? undefined
+				: (limit: number) =>
+						sql(
+							// Past the place `@ord`, `@at`: each kind of item after it, and of its own kind those that start
+							// after `@at`.
+							coverItems("", (ord, start) => {
+								const later = `${bigint("@ord")} < ${ord}`;
+								return start === undefined
+									? ` AND ${later}`
+									: ` AND (${later} OR (${bigint("@ord")} = ${ord} AND ${start} > ${bigint("@at")}))`;
+							}).join(" UNION ALL ") + ` ORDER BY ord, o LIMIT ${limit}`,
+						),
 		readCoverParts:
 			adapter === "sqlite"
 				? sql(
@@ -8147,7 +8271,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * 1. `reserve()` a connection.
 	 * 2. The opening of `mode` ({@link #openings}) as one simple query: `BEGIN
 	 *    ISOLATION LEVEL READ COMMITTED`, `READ ONLY` for a read and `READ
-	 *    WRITE` otherwise, then `SET LOCAL` of every session setting the
+	 *    WRITE` otherwise, or `BEGIN ISOLATION LEVEL REPEATABLE READ READ
+	 *    ONLY` for a `snapshot` (a read of several statements that must all
+	 *    read the state its first one read), then `SET LOCAL` of every session setting the
 	 *    store's statements depend on (see `sql-session-postgres-settings.ts`;
 	 *    a store that claims sessions sets a write's
 	 *    `idle_in_transaction_session_timeout` at the least of its lease-based
@@ -8258,14 +8384,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #postgres<T>(
 		operation: PgOperation,
-		mode: "read" | "write" | "start-up",
+		mode: "read" | "snapshot" | "write" | "start-up",
 		work:
 			| ((transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>)
 			| undefined,
 		after?: readonly string[] | (() => readonly string[]),
 		leaseRelease?: PgLeaseRelease,
 	): Promise<T> {
-		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
+		const opening =
+			mode === "read" ? this.#openings.read : mode === "snapshot" ? this.#openings.snapshot : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
 		let endedOnce = false;
 		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
@@ -8306,7 +8433,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (resolvedAfter === undefined) {
 					await reserved.unsafe(opening);
 					state = "open";
-					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
+					if (mode !== "read" && mode !== "snapshot") {
+						[readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
+					}
 				} else {
 					// With no `work` the transaction is that one round trip, `COMMIT` included: nothing of it waits
 					// for the client, so the server can never end it for idleness.
@@ -9761,6 +9890,42 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * MySQL: `work`, its statements run in one transaction at REPEATABLE READ on a connection `reserve()` gives it,
+	 * as {@link #inReadSnapshot} runs a chunked read's, so every statement of it reads the snapshot its first one
+	 * fixed; the transaction ends with `COMMIT` (it wrote nothing), and the connection goes back, when `work` ends or
+	 * fails. A client without `reserve()` runs it in `transaction()`, at the server's default level.
+	 */
+	async #inMysqlSnapshot<T>(work: (snapshot: SqlSessionStorageTransaction) => Promise<T>): Promise<T> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) {
+			let result: { value: T } | undefined;
+			await this.#client.transaction(async snapshot => {
+				result = { value: await work(snapshot) };
+			});
+			if (!result) throw new StoreError("SqlSessionStorage: a MySQL read transaction ended without its answer");
+			return result.value;
+		}
+		const connection = await reserving;
+		try {
+			await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
+			await connection.unsafe("START TRANSACTION");
+		} catch (err) {
+			await connection.close();
+			throw err;
+		}
+		let value: T;
+		try {
+			value = await work(connection);
+		} catch (err) {
+			// The read's own error is the one thrown, whatever the end of its transaction gives.
+			await endReadSnapshot(connection).catch(() => undefined);
+			throw err;
+		}
+		await endReadSnapshot(connection);
+		return value;
+	}
+
+	/**
 	 * {@link #inReadSnapshot} on a client without `reserve()`: one
 	 * `transaction()`, open until the read ends, fails, or its consumer closes
 	 * it, at the server's default level.
@@ -10201,9 +10366,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * {@link SessionStorageBackend.readCover}: `DialectQueries.readCover`, one statement, whose rows give the size,
-	 * the time, the title and each item's digest the server computed; on SQLite each item's bytes, which the client
-	 * digests here as a read digests what it fetched ({@link partDigest}). SQLite reads the parts in pages of
+	 * {@link SessionStorageBackend.readCover}: `DialectQueries.readCover`, whose rows give the size, the time, the
+	 * title and each item's digest the server computed; on SQLite each item's bytes, which the client digests here
+	 * as a read digests what it fetched ({@link partDigest}). On PostgreSQL and MySQL that statement holds as many
+	 * items as fit {@link COVER_PAGE_BYTES} beside the session row, and for most sessions that is every item. When
+	 * it may have left items out (it holds as many as it may, or the session row's title leaves no room for them),
+	 * the check reads again in one snapshot: on PostgreSQL one `READ ONLY` transaction at REPEATABLE READ
+	 * ({@link #postgres}'s `snapshot`), on MySQL one at REPEATABLE READ ({@link #inMysqlSnapshot}), in which that
+	 * statement and then pages of `DialectQueries.readCoverItems`, each past the last item the read has and each
+	 * within the same bound, read the state the first statement read. A page that does not start past the last
+	 * item, or holds its items out of order, is the client's and is refused. SQLite reads the parts in pages of
 	 * `DialectQueries.readCoverParts`, after that statement and in one read transaction with it (a deferred `BEGIN`,
 	 * {@link #sqliteTransaction}), so every page reads the state the statement read, as one statement does. Each
 	 * page is at most the next {@link PAGE_SPAN_BYTES} of the session from where the last one stopped, cut from the
@@ -10220,9 +10392,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<(SessionStoredCover & { mtimeMs: number }) | null> {
 		const { row_from, take } = readFromBounds(fromByte, undefined);
 		const pages = this.#q.readCoverParts;
-		const read = async (): Promise<(SessionStoredCover & { mtimeMs: number }) | null> => {
-			const values = { path, offset: fromByte, row_from, take, lead: headBytes };
-			const rows = (await this.#readOne("readCover", this.#q.readCover, values)) as CoverRow[];
+		const itemPages = this.#q.readCoverItems;
+		// PostgreSQL and MySQL: how many items the first statement holds beside the session row, and a page, so that
+		// each stays within COVER_PAGE_BYTES: every item's row is COVER_ITEM_BYTES and the path long.
+		const pathBytes = Buffer.byteLength(path);
+		const itemBytes = pathBytes + COVER_ITEM_BYTES;
+		const firstItems = Math.floor(
+			(COVER_PAGE_BYTES - pathBytes - COVER_SESSION_ROW_BYTES - COVER_TITLE_BYTES) / itemBytes,
+		);
+		const pageItems = Math.floor(COVER_PAGE_BYTES / itemBytes);
+		if (itemPages && firstItems < 1) {
+			throw new StoreError(
+				`SqlSessionStorage: a path of ${pathBytes} bytes leaves no room for the session's items in a cover ` +
+					`statement of ${COVER_PAGE_BYTES} bytes`,
+			);
+		}
+		const values = { path, offset: fromByte, row_from, take, lead: headBytes };
+		// One pass of the check, each statement through `query`. `whole`: it may read past the first statement, which
+		// it does only in one snapshot; a pass that may not answers COVER_PAST_FIRST where that statement may have
+		// left items out.
+		const read = async (
+			query: (statement: Statement, values: StatementValues) => Promise<SqlSessionStorageResult>,
+			whole: boolean,
+		): Promise<(SessionStoredCover & { mtimeMs: number }) | null | typeof COVER_PAST_FIRST> => {
+			const rows = (await query(this.#q.readCover(1 + firstItems), values)) as CoverRow[];
 			let session: CoverRow | undefined;
 			const items: SessionCoverItem[] = [];
 			const add = (kind: "h" | "r", offset: CoverRow["o"], stored: CoverRow["d"]): void => {
@@ -10234,10 +10427,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						: Buffer.from(value).toString("utf8").toLowerCase();
 				items.push({ kind, at, digest });
 			};
+			// PostgreSQL and MySQL: the place in the check's order of the last item read, which each later one must pass:
+			// rows out of that order, or a page that does not start past it, are the client's.
+			let place = { ord: 0, at: -1 };
+			const passes = (ord: number, at: number, column: string): void => {
+				if (ord < place.ord || (ord === place.ord && at <= place.at)) columnRefused(CLIENT_ROWS_OVERLAP, column);
+				place = { ord, at };
+			};
+			let sessionOrd = 0;
+			let firstHeld = 0;
 			for (const row of rows) {
 				rowOfPath(row.path, path, "readCover.path");
-				if (row.k === "s") session = row;
-				else add(row.k === "h" ? "h" : "r", row.o, row.d);
+				if (row.k === "s") {
+					session = row;
+					if (itemPages) sessionOrd = rowInteger(row.ord, "readCover.ord", CLIENT_COLUMN_NOT_A_COUNT, -1);
+					continue;
+				}
+				if (itemPages) passes(rowCount(row.ord, "readCover.ord"), rowCount(row.o, "readCover.o"), "readCover.ord");
+				add(row.k === "h" ? "h" : "r", row.o, row.d);
+				firstHeld++;
 			}
 			// The statement reads every item only beside the session row: items without it are the client's answer,
 			// refused rather than read as a file that is not there ({@link refuseOrphanParts}).
@@ -10295,6 +10503,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				close();
 			}
+			// PostgreSQL and MySQL: a first statement that held as many items as it may, or none past a long title, may
+			// have left items out. Only a pass in one snapshot reads them, in pages past the last item it has.
+			if (itemPages && (sessionOrd !== 0 || firstHeld === firstItems)) {
+				if (!whole) return COVER_PAST_FIRST;
+				for (let full = true; full;) {
+					const page = (await query(itemPages(pageItems), {
+						...values,
+						ord: place.ord,
+						at: place.at,
+					})) as CoverItemRow[];
+					for (const row of page) {
+						rowOfPath(row.path, path, "readCoverItems.path");
+						passes(
+							rowCount(row.ord, "readCoverItems.ord"),
+							rowCount(row.o, "readCoverItems.o"),
+							"readCoverItems.ord",
+						);
+						add(row.k === "h" ? "h" : "r", row.o, row.d);
+					}
+					full = page.length === pageItems;
+				}
+			}
 			return {
 				size,
 				mtimeMs: rowTime(session.mtime_ms ?? 0, "readCover.mtime_ms"),
@@ -10302,7 +10532,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				items,
 			};
 		};
-		return pages ? this.#sqliteTransaction("BEGIN", read) : this.#exclusive(read);
+		if (pages) {
+			return this.#sqliteTransaction("BEGIN", async () => {
+				const cover = await read((statement, bound) => this.#readOne("readCover", statement, bound), true);
+				return cover === COVER_PAST_FIRST ? null : cover;
+			});
+		}
+		return this.#exclusive(async () => {
+			const first = await read((statement, bound) => this.#readOne("readCover", statement, bound), false);
+			if (first !== COVER_PAST_FIRST) return first;
+			// The session's items pass one statement: the check reads again, every statement in one snapshot.
+			const inSnapshot = async (executor: SqlSessionStorageTransaction) => {
+				const cover = await read((statement, bound) => run(executor, statement, bound), true);
+				return cover === COVER_PAST_FIRST ? null : cover;
+			};
+			return this.#adapter === "postgres"
+				? this.#postgres("readCover", "snapshot", inSnapshot)
+				: this.#inMysqlSnapshot(inSnapshot);
+		});
 	}
 
 	#unmeasured(path: string): Error {

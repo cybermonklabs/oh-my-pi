@@ -1309,14 +1309,15 @@ export interface SessionStorage {
 	/**
 	 * What the store holds now of the session at `path` for a read from `fromByte` with its first `headBytes` bytes
 	 * ({@link SessionStoredCover}): its size, its title metadata and the digest of each stored unit such a read covers,
-	 * from one statement (PostgreSQL, MySQL, MariaDB, SQLite) or one script (Redis) whose server computes the digests
-	 * over the stored bytes (SQLite reads them on its own machine), so none of the session's bytes cross a wire. The
-	 * view takes the path's stored size and time from the same answer. It equals the `cover` a read of the same
-	 * `fromByte` and `headBytes` gave ({@link SessionStorageChunksStart.cover}, {@link SessionStorageFullRead.cover})
-	 * exactly while the store holds that read's bytes and title. With `byRevision`, for a read whose cover names the
-	 * revision its store gave the bytes (a `"v"` item: Redis's generation token), a store that still holds a revision
-	 * answers with it and hashes nothing. Undefined when the path holds no session. Optional: a store without it
-	 * (file, memory storage) gives its reads no cover. Wrappers must forward it.
+	 * from one statement, or for a session of many stored units one read snapshot of several (PostgreSQL, MySQL,
+	 * MariaDB, SQLite), or one script (Redis), whose server computes the digests over the stored bytes (SQLite reads
+	 * them on its own machine), so none of the session's bytes cross a wire. The view takes the path's stored size
+	 * and time from the same answer. It equals the `cover` a read of the same `fromByte` and `headBytes` gave
+	 * ({@link SessionStorageChunksStart.cover}, {@link SessionStorageFullRead.cover}) exactly while the store holds
+	 * that read's bytes and title. With `byRevision`, for a read whose cover names the revision its store gave the
+	 * bytes (a `"v"` item: Redis's generation token), a store that still holds a revision answers with it and hashes
+	 * nothing. Undefined when the path holds no session. Optional: a store without it (file, memory storage) gives its
+	 * reads no cover. Wrappers must forward it.
 	 */
 	readStoredCover?(
 		path: string,

@@ -1595,15 +1595,15 @@ function cutHeadDigest(head: Uint8Array, title: SessionStorageReadTitle): string
 
 /**
  * Whether the session at `filePath` still holds the snapshot `proof` names. A `"cover"` proof asks the store what it
- * holds now for the same read ({@link SessionStorage.readStoredCover}: one statement or script, whose server digests
- * the stored units, so none of the session's bytes cross a wire), and the session holds the snapshot exactly where
- * the size, the title and every unit's digest are the ones the read computed. This compare is the one place a
- * store's revision (the SQL revision design's, which every write changes) takes the place of the cover. Any other
- * proof is checked by one more read of the kind that took it, on the machine that holds the store: for a cut, one
- * more {@link SessionStorage.readChunksWithHead} from the same byte, whose head and title, size and bytes must be
- * the ones the cut read gave; for a whole read, one more whole read of its kind, whose fingerprint must be the one
- * the load took. False for a session gone, cut short or rewritten during this read (`SessionReadConflictError`);
- * another error rejects.
+ * holds now for the same read ({@link SessionStorage.readStoredCover}: one statement, one read snapshot of several or
+ * one script, whose server digests the stored units, so none of the session's bytes cross a wire), and the session
+ * holds the snapshot exactly where the size, the title and every unit's digest are the ones the read computed. This
+ * compare is the one place a store's revision (the SQL revision design's, which every write changes) takes the place
+ * of the cover. Any other proof is checked by one more read of the kind that took it, on the machine that holds the
+ * store: for a cut, one more {@link SessionStorage.readChunksWithHead} from the same byte, whose head and title, size
+ * and bytes must be the ones the cut read gave; for a whole read, one more whole read of its kind, whose fingerprint
+ * must be the one the load took. False for a session gone, cut short or rewritten during this read
+ * (`SessionReadConflictError`); another error rejects.
  */
 export async function sessionSnapshotHolds(
 	filePath: string,

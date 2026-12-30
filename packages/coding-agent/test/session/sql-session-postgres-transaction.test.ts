@@ -178,8 +178,9 @@ const CHUNKS_START = /^SELECT 0 AS lead_at, byte_len, octet_length\(content\) AS
  */
 const CHUNKS_PAGE = /^SELECT start_offset, octet_length\(content\) AS len, CASE WHEN start_offset >= /;
 /**
- * What the store holds of a session for a read, in one statement (`DialectQueries.readCover`): the row's size, time
- * and title, and the server's digest of each part the read covers; none of its bytes.
+ * What the store holds of a session for a read, in the cover check's first statement (`DialectQueries.readCover`): the
+ * row's size, time and title, and the server's digest of each part the read covers, each row with its place in the
+ * check's order (`ord`); none of its bytes.
  */
 const COVER_READ = /^SELECT 's' AS k, 0 AS o, r\.byte_len, r\.mtime_ms, /;
 /** The digest of the fake server's one part of a session of `size` bytes, at offset 0, as the server computes it. */
@@ -584,13 +585,25 @@ function answer(
 		]);
 	}
 	if (COVER_READ.test(sql)) {
-		// The session's bytes are one part at offset 0, none in the row: its row, then that part's digest.
+		// The session's bytes are one part at offset 0, none in the row: its row (place 0), then that part's digest
+		// (place 4).
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
-			{ k: "s", o: 0, byte_len: size, mtime_ms: 1, ...UNTITLED, d: null, path: session },
+			{ k: "s", o: 0, byte_len: size, mtime_ms: 1, ...UNTITLED, d: null, path: session, ord: 0 },
 			...(size > 0
-				? [{ k: "r", o: 0, byte_len: null, mtime_ms: null, ...UNTITLED, d: partDigestOf(size), path: session }]
+				? [
+						{
+							k: "r",
+							o: 0,
+							byte_len: null,
+							mtime_ms: null,
+							...UNTITLED,
+							d: partDigestOf(size),
+							path: session,
+							ord: 4,
+						},
+					]
 				: []),
 		]);
 	}

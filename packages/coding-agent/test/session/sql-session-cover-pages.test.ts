@@ -11,6 +11,12 @@
  * - The digest of a part SQLite reads in slices is the one a chunked read computes of the whole part, also where a
  *   slice ends inside a character or inside bytes that are not UTF-8, so the check holds for the read that covered
  *   the session while the store holds what that read read.
+ * - No statement of PostgreSQL's or MySQL's check returns more than 12 MiB and 4 KiB in all either, every column of
+ *   every row counted, however many parts the session has: its first statement holds as many items (a row each, with
+ *   the part's digest and the path) as fit beside the session row, none beside a title too long to leave room for
+ *   them, and the rest come in pages, each past the last item the check has and read in one snapshot with that
+ *   statement. A write another connection commits between them is not in the check's answer, and a client's page
+ *   that answers an item again is refused.
  * - No statement of a chunked read (`readChunks`) returns more than 12 MiB of the session either, on any of the three
  *   databases: its pages hold whole parts, leave a part that would run past 12 MiB to the next page and cut only a
  *   part longer than a page, and the read still gives the session's bytes as stored, with one digest of each part
@@ -346,6 +352,242 @@ describe("SQL session cover check pages, every byte counted (sqlite)", () => {
 		TIMEOUT,
 	);
 });
+
+/**
+ * A path of 504 characters and 1,944 bytes in UTF-8 (four bytes a character between its ends): MySQL's `path` column
+ * holds 512 characters, and this is about as long as a path there goes in bytes.
+ */
+const LONG_PATH = `/cover-items/${"𐍈".repeat(480)}/name.jsonl`;
+/** Lines {@link storeItems} appends, each alone, so each is a part of its own. */
+const ITEM_LINES = 6500;
+/** How long a case that stores {@link ITEM_LINES} parts, one append each, may take. */
+const ITEMS_TIMEOUT = 600_000;
+/** Starts each statement of PostgreSQL's and MySQL's check that reads a page of its items past its first statement. */
+const ITEMS_PAGE = "SELECT 'h' AS k, 0 AS o, ";
+/** The first statement of PostgreSQL's and MySQL's check, and of SQLite's. */
+const COVER_FIRST = "SELECT 's' AS k, ";
+const OVERLAP = "a client's rows overlap in the window the statement read";
+
+/** Line `n` of {@link storeItems}: 31 copies of its last digit and a newline, 32 bytes. */
+function itemLine(n: number): string {
+	return `${String(n % 10).repeat(31)}\n`;
+}
+
+/** Store `file` as session `id`'s header, then {@link ITEM_LINES} lines appended alone: as many parts and one more. */
+async function storeItems(writer: SqlSessionStorage, file: string, id: string): Promise<void> {
+	await writer.writeText(file, sessionHeader(id));
+	await appendLines(
+		writer,
+		file,
+		Array.from({ length: ITEM_LINES }, (_, n) => itemLine(n)),
+	);
+}
+
+/**
+ * `client` behind a wrapper whose answers `change` may replace: those of the client's own statements, its
+ * transactions' and each connection's it reserves, where the store sends its PostgreSQL statements and runs MySQL's
+ * read snapshots.
+ */
+function changingClient(
+	client: SqlSessionStorageClient,
+	change: (query: string, rows: SqlSessionStorageResult) => SqlSessionStorageResult,
+): SqlSessionStorageClient {
+	const exec = async (
+		executor: SqlSessionStorageTransaction,
+		query: string,
+		values: unknown[] | undefined,
+	): Promise<SqlSessionStorageResult> => change(query, await executor.unsafe(query, values));
+	const changing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => exec(executor, query, values),
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client, query, values),
+		transaction: callback => client.transaction(transaction => callback(changing(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, changing),
+	};
+}
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url || adapter === "sqlite")(
+		`SQL session cover check statements, every byte counted (${adapter})`,
+		() => {
+			// 6,501 parts under a path of 1,944 bytes: a row per part, each with its digest and the path, comes to 13 MB.
+			// The check's first statement stops at the bound, and the items past it come in pages.
+			it(
+				"6501 parts under a 1,944-byte path: no statement of the check returns more than 12 MiB and 4 KiB in all, as under a 26-byte path, and the check holds",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const writer = await db.open({ claims: false });
+					const files = ["/cover-items/control.jsonl", LONG_PATH];
+					const observed: unknown[] = [];
+					for (const file of files) {
+						await storeItems(writer, file, `cover-items-${observed.length}`);
+						const parts = await storedParts(db, file);
+						const { holds, items, answer, whole } = await measuredCheck(db, file, 0, 0);
+						observed.push({
+							pathBytes: Buffer.byteLength(file),
+							parts: parts.length,
+							items,
+							holds,
+							answer,
+							whole,
+						});
+					}
+					expect(observed).toEqual(
+						[26, 1944].map(pathBytes => ({
+							pathBytes,
+							parts: ITEM_LINES + 1,
+							items: ITEM_LINES + 1,
+							holds: true,
+							answer: expect.any(Number),
+							whole: true,
+						})),
+					);
+				},
+				ITEMS_TIMEOUT,
+			);
+
+			// The pages read the state the first statement read, in one snapshot with it. Between the first statement
+			// and the first page another connection puts the last part back as the read covered it and changes a part
+			// the first statement read: a check whose statements each read on their own would find every item as the
+			// read covered it.
+			it(
+				"a write committed between the check's first statement and its first page of items: the page reads the state the first statement read",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const writer = await db.open({ claims: false });
+					await storeItems(writer, LONG_PATH, "cover-items-snapshot");
+					const parts = await storedParts(db, LONG_PATH);
+					const second = parts[1]!;
+					const last = parts.at(-1)!;
+					let race: (() => Promise<void>) | undefined;
+					let pages = 0;
+					const reader = await db.open({
+						claims: false,
+						wrap: client =>
+							recordClient(client, new Longest(), async query => {
+								if (!query.startsWith(ITEMS_PAGE)) return;
+								pages++;
+								const run = race;
+								race = undefined;
+								await run?.();
+							}),
+					});
+					const setPart = (at: number, content: string) =>
+						db.sql(`UPDATE ${db.table}_parts SET content = @1 WHERE path = @2 AND start_offset = @3`, [
+							content,
+							LONG_PATH,
+							at,
+						]);
+					const proof = { kind: "cover" as const, cover: await readCovered(reader, LONG_PATH, 0, 0) };
+					const holds = () => sessionSnapshotHolds(LONG_PATH, reader, proof);
+					const before = await holds();
+					const pagedBefore = pages > 0;
+					// The last part changed: the store no longer holds what the read covered.
+					await setPart(last.at, `${"y".repeat(31)}\n`);
+					const changed = !(await holds());
+					pages = 0;
+					let raced = false;
+					race = async () => {
+						await setPart(last.at, itemLine(ITEM_LINES - 1));
+						await setPart(second.at, `${"z".repeat(31)}\n`);
+						raced = true;
+					};
+					const after = await holds();
+					const pagedAfter = pages > 0;
+					// Both parts back as the read covered them: the check holds again.
+					await setPart(second.at, itemLine(0));
+					const restored = await holds();
+					expect({
+						lens: [second.len, last.len],
+						before,
+						pagedBefore,
+						changed,
+						raced,
+						pagedAfter,
+						after,
+						restored,
+					}).toEqual({
+						lens: [32, 32],
+						before: true,
+						pagedBefore: true,
+						changed: true,
+						raced: true,
+						pagedAfter: true,
+						after: false,
+						restored: true,
+					});
+				},
+				ITEMS_TIMEOUT,
+			);
+
+			// A title of 60,000 bytes leaves no room for items beside it in the first statement: that statement answers
+			// the session row alone, and every item comes in pages.
+			it(
+				"a 60,000-byte title beside 6501 parts under a 1,944-byte path: no statement of the check returns more than 12 MiB and 4 KiB in all, and the check holds",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const writer = await db.open({ claims: false });
+					await storeItems(writer, LONG_PATH, "cover-items-title");
+					await db.sql(
+						`UPDATE ${db.table} SET title = @1, title_source = @2, title_updated_at = @3 WHERE path = @4`,
+						["t".repeat(60_000), "user", TIMESTAMP, LONG_PATH],
+					);
+					const stored = await db.row(LONG_PATH);
+					const { holds, items, answer, whole } = await measuredCheck(db, LONG_PATH, 0, 0);
+					expect({ title: stored?.title?.length, items, holds, answer, whole }).toEqual({
+						title: 60_000,
+						items: ITEM_LINES + 1,
+						holds: true,
+						answer: expect.any(Number),
+						whole: true,
+					});
+				},
+				ITEMS_TIMEOUT,
+			);
+
+			// Each page of items starts past the last item the check has, so the check reads every item once and ends: a
+			// client's page that answers an item again is refused, not read as a session that holds it twice.
+			it(
+				"a client whose first page of items answers again the last item the first statement gave: the check is refused",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const writer = await db.open({ claims: false });
+					await storeItems(writer, LONG_PATH, "cover-items-again");
+					let armed = false;
+					let repeated = 0;
+					let lastItem: Record<string, unknown> | undefined;
+					const reader = await db.open({
+						claims: false,
+						wrap: client =>
+							changingClient(client, (query, rows) => {
+								if (query.startsWith(COVER_FIRST) && rows.length > 0)
+									lastItem = rows.at(-1) as Record<string, unknown>;
+								if (!armed || !query.startsWith(ITEMS_PAGE) || !lastItem) return rows;
+								armed = false;
+								repeated++;
+								return [lastItem, ...rows];
+							}),
+					});
+					const control = await reader.readStoredCover!(LONG_PATH, 0, 0);
+					armed = true;
+					const refused = await reader.readStoredCover!(LONG_PATH, 0, 0).then(
+						cover => `read ${cover?.items.length} items`,
+						(error: unknown) => (error instanceof Error ? error.message : String(error)),
+					);
+					expect({ items: control?.items.length, repeated, refused }).toEqual({
+						items: ITEM_LINES + 1,
+						repeated: 1,
+						refused: expect.stringContaining(`${OVERLAP}: readCoverItems.ord`),
+					});
+				},
+				ITEMS_TIMEOUT,
+			);
+		},
+	);
+}
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SQL session chunked read pages (${adapter})`, () => {
