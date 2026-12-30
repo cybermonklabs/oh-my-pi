@@ -252,6 +252,15 @@ const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, tr
 	),
 );
 
+/** The headers that describe a request body; fetch drops them where a redirect drops the body. */
+const REQUEST_BODY_HEADERS = [
+	"content-encoding",
+	"content-language",
+	"content-length",
+	"content-location",
+	"content-type",
+];
+
 /**
  * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
  * A hop that stays on the request's origin keeps every header and TLS option; from the first hop to
@@ -259,7 +268,9 @@ const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, tr
  * (`authorization`, `x-api-key`, a signed request's headers, a cookie) follows it, even if a later
  * hop returns; fetch adds its own defaults. Nor do a TLS client certificate, its key or its
  * passphrase: the rest of `tls`, the certificate authorities it trusts included, goes on. fetch
- * itself strips only `authorization` there.
+ * itself strips only `authorization` there. As in fetch, a 303 (other than of a GET or HEAD) and a
+ * 301 or 302 of a POST go on as a GET without the body, so on those a key in a POST body (Devin's
+ * list) stays behind.
  */
 function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -281,6 +292,16 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 			await response.body?.cancel();
 			if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
 				throw new Error("invalid model list redirect");
+			}
+			const method = options.method?.toUpperCase() ?? "GET";
+			if (
+				status === 303
+					? method !== "GET" && method !== "HEAD"
+					: (status === 301 || status === 302) && method === "POST"
+			) {
+				const kept = new Headers(options.headers);
+				for (const name of REQUEST_BODY_HEADERS) kept.delete(name);
+				options = { ...options, method: "GET", body: undefined, headers: kept };
 			}
 			if (!left && next.origin !== origin) {
 				left = true;
