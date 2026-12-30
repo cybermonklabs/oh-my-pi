@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Fixed `Shell` on macOS leaving external programs that share a process substitution or piped input waiting forever at its end.
 - A PTY program that cannot be started (a `#!` interpreter that is missing, a loader that fails) now fails its `PtySession` start with the error of its exec, such as `Failed to spawn PTY command: /path/zsh: No such file or directory (os error 2)`. PTY-backed `!` commands and interactive bash runs now report the start error at once. Before, the spawn closed every descriptor above stdio before exec, also the one that reports a failed exec, so the forked copy of the host aborted: it printed the host's crash report, reported exit 1, and where core dumps are on it wrote a core of the host's memory and waited for that dump to end, past the session's timeout on a slow core handler. Descriptors above stdio are now marked close-on-exec instead, so the program still inherits none of them.
 - Fixed an aborted or timed-out `xargs`, `find -exec`, `env` or `ifne` in the bash tool leaving a task and a thread behind for the life of the process when the abort caught a command it had just asked to run: that command now never starts, and the utility ends
 - Fixed the process aborting when a `globalThis.queueMicrotask` getter, read during an IPC send, flushed the pending IPC writes and sent again.

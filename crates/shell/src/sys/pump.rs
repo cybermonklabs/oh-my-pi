@@ -601,6 +601,12 @@ impl Drop for Pumps {
 /// cat "$1"; }; f <(echo x)` and `exec 4< <(echo x); /bin/echo; read v <&4`
 /// then see `x`. (A grandchild still holding the read end may race the recall
 /// for bytes, as two readers of one pipe do.)
+///
+/// On macOS the end of the input may reach only some of the children that wait
+/// for it ([`os::Channel::end_again`]). So the feed repeats it for as long as
+/// it has holders ([`Ended`]). A process that outlives them all and still waits
+/// in the pipe then is not served. And a process that reads on and on past the
+/// end can take the repeats from one that waits.
 pub struct Feed(Arc<Bridge>);
 
 /// What a [`Feed`] shares with the engine object it is fed from.
@@ -622,6 +628,8 @@ struct FeedState {
 	/// Our write end, the pipe's only one; `None` once the pump ended (the
 	/// children read end of file).
 	pipe:    Option<OsPipe>,
+	/// The pipe ended, and the end is to be repeated.
+	ended:   Option<Ended>,
 	/// The children's end, and the way back out of the pipe.
 	channel: os::Channel,
 	/// Bytes taken from the engine object that are not in the pipe.
@@ -630,6 +638,40 @@ struct FeedState {
 	filled:  bool,
 	/// What no child read is back in the engine object.
 	over:    bool,
+}
+
+/// The next repeat of a pipe's end of file.
+struct Ended {
+	since: Instant,
+	due:   Instant,
+	timer: os::Timer,
+}
+
+impl Ended {
+	/// The next repeat for a pipe that ended at `since`. Each may serve one
+	/// child only, and nothing tells whether another still waits. So they are
+	/// frequent at first, for many children, and rare later, for a child that
+	/// lives on.
+	fn next(since: Instant) -> Self {
+		let wait = (since.elapsed() / 8).clamp(Duration::from_millis(1), Duration::from_secs(1));
+		Self { since, due: Instant::now() + wait, timer: os::Timer::after(wait) }
+	}
+
+	/// Whether the repeat is due; else the waker of `cx` is woken when it is.
+	/// A timer that cannot be set is ready early and wakes nobody. With no
+	/// descriptor left for one, this waits a little itself and asks for the
+	/// next poll, which tries again.
+	fn poll_due(&mut self, cx: &Context<'_>) -> bool {
+		if self.timer.poll(cx).is_pending() {
+			return false;
+		}
+		let due = self.due <= Instant::now();
+		if !due {
+			std::thread::sleep(Duration::from_millis(1));
+			cx.waker().wake_by_ref();
+		}
+		due
+	}
 }
 
 /// The engine side of a feed's pump: the object past the feed itself.
@@ -704,6 +746,7 @@ impl Feed {
 			fd,
 			state: Mutex::new(FeedState {
 				pipe: Some(pipe),
+				ended: None,
 				channel,
 				chunk: Chunk::new(),
 				filled: false,
@@ -755,7 +798,7 @@ impl FeedState {
 				return;
 			}
 		}
-		let Self { pipe, channel, chunk, filled, .. } = self;
+		let Self { pipe, ended, channel, chunk, filled, .. } = self;
 		if let Some(p) = pipe {
 			*filled = true;
 			let mut cx = Context::from_waker(waker);
@@ -779,6 +822,26 @@ impl FeedState {
 				// file. A refused write cannot happen while we hold the read end;
 				// any other failure keeps the unwritten bytes for the drop.
 				*pipe = None;
+				*ended = channel.end_again().then(|| Ended::next(Instant::now()));
+			}
+		}
+		if self.pipe.is_none() {
+			self.end_again(waker);
+		}
+	}
+
+	/// Repeat the end of the pipe when that is due; `waker` is woken when it
+	/// is due next.
+	fn end_again(&mut self, waker: &Waker) {
+		let Some(ended) = &mut self.ended else {
+			return;
+		};
+		let cx = Context::from_waker(waker);
+		if ended.poll_due(&cx) {
+			self.channel.end_again();
+			*ended = Ended::next(ended.since);
+			if ended.poll_due(&cx) {
+				waker.wake_by_ref();
 			}
 		}
 	}
@@ -1117,6 +1180,57 @@ mod feed_tests {
 					}
 				}
 				assert!(got[..] == data[..], "child read {len}, {} bytes in all", got.len());
+			}
+		}
+	}
+
+	/// Every child asleep in one pipe when the input ends reads end of file,
+	/// though a FIFO on macOS gives it to one of them at a time. The holder
+	/// polls the feed only when the feed wakes it.
+	#[test]
+	fn every_child_asleep_in_the_pipe_reads_its_end() {
+		const CHILDREN: usize = 24;
+
+		struct Holder(thread::Thread);
+
+		impl Wake for Holder {
+			fn wake(self: Arc<Self>) {
+				self.0.unpark();
+			}
+		}
+
+		let holder = Waker::from(Arc::new(Holder(thread::current())));
+		for channel in channels()
+			.into_iter()
+			.take(if cfg!(windows) { 1 } else { 3 })
+		{
+			let (input, writer) = crate::bash::mem::pipe();
+			let feed = Feed::over(FdRef::from_file(Box::new(input)), channel);
+			feed.poll(&Context::from_waker(&holder));
+			let (done, ends) = std::sync::mpsc::channel();
+			for _ in 0..CHILDREN {
+				let mut child = feed.child_end().unwrap();
+				let (done, holder) = (done.clone(), holder.clone());
+				thread::spawn(move || {
+					done.send(child.read(&mut [0; 1]).unwrap()).unwrap();
+					holder.wake();
+				});
+			}
+			// Time for all of them to sleep in their reads; one that comes later
+			// finds the end at once.
+			thread::sleep(Duration::from_millis(200));
+			drop(writer);
+			let limit = Instant::now() + Duration::from_secs(30);
+			let mut ended = 0;
+			while ended < CHILDREN {
+				let left = limit.saturating_duration_since(Instant::now());
+				assert!(!left.is_zero(), "{ended} of {CHILDREN} children read the end within 30 s");
+				feed.poll(&Context::from_waker(&holder));
+				thread::park_timeout(left);
+				for read in ends.try_iter() {
+					assert_eq!(read, 0);
+					ended += 1;
+				}
 			}
 		}
 	}

@@ -562,6 +562,24 @@ mod imp {
 			open_writer(&self.path).ok()
 		}
 
+		/// Bring end of file once more to the children asleep in the pipe,
+		/// whose write end closed; `false` where that close reached them all.
+		///
+		/// The close of a FIFO's last writer does not on macOS (XNU's
+		/// `fifo_vnops.c` and `soreceive`): it wakes every reader, but the
+		/// first to return takes the end of file away from the others, and it
+		/// misses a reader that is just about to sleep. A writer that comes and
+		/// goes ends one more read, unless a read that comes just then takes the
+		/// end first.
+		pub fn end_again(&self) -> bool {
+			let again = cfg!(target_os = "macos") && self.fifo;
+			if again {
+				// One that cannot be opened now may be at the next repeat.
+				drop(open_writer(&self.path));
+			}
+			again
+		}
+
 		/// Close the write end `pipe`, the only one, and return what no child
 		/// read, then what the pump had not written of `held`.
 		#[allow(clippy::needless_pass_by_ref_mut, reason = "same shape as the Windows channel")]
@@ -1307,6 +1325,12 @@ mod imp {
 		#[allow(clippy::unused_self, reason = "same shape as the Unix channel")]
 		pub const fn writer(&self) -> Option<OsPipe> {
 			None
+		}
+
+		/// Never needed: a closed pipe ends every read.
+		#[allow(clippy::unused_self, reason = "same shape as the Unix channel")]
+		pub const fn end_again(&self) -> bool {
+			false
 		}
 
 		/// Close the write end `pipe`, the only one, and return what no child
