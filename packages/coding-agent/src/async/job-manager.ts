@@ -15,6 +15,8 @@ import {
 	type OwnerConversation,
 	sendLostOwnerReportNotice,
 	sendUnconfirmedOwnerReport,
+	type WithdrawnResult,
+	warnOfUntoldLosses,
 } from "../irc/owner-report";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
@@ -56,17 +58,47 @@ const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
 const DEFAULT_MAX_RUNNING_JOBS = 15;
 /**
  * How many results the promises of lost reports hold here at once ({@link AsyncJobManager.#holdLostResult}). It is
- * the bus's own mailbox cap less the slot this manager keeps for its withdrawals ({@link
- * AsyncJobManager.#withdrawResult}), so a full mailbox never drops a promise of its own making, and an owner whose
- * notices wait elsewhere — for a session to admit them, or in the send itself — costs no more than the same.
+ * the bus's own mailbox cap less the one slot this manager's withdrawal notice takes in an owner's mailbox: an owner
+ * has one such notice of this manager's at a time, whatever children its jobs came from ({@link
+ * AsyncJobManager.#withdraw}). So a full mailbox never drops a promise or a withdrawal of this manager's own making,
+ * and an owner whose notices wait elsewhere — for a session to admit them, or in the send itself — costs no more than
+ * the same.
  */
 const HELD_RESULT_BUDGET = 99;
 /**
- * How many times one withdrawal of this manager's is sent again after a mailbox dropped it unread ({@link
- * AsyncJobManager.#withdrawResult}). After the last try the jobs it names stay in the owner's record, so the next
- * withdrawal that fits names them too: no result of a lost report ends up neither readable nor named.
+ * How many times an owner's withdrawal notice is sent again after a mailbox dropped it unread ({@link
+ * AsyncJobManager.#withdraw}). After the last try the person sees a warning that names each job, and the jobs stay
+ * in the owner's record: the next delivery that reaches the owner, or the next withdrawal, names them again. No
+ * result of a lost report ends up neither readable nor named with nobody told.
  */
 const WITHDRAWAL_RESENDS = 3;
+/** One result an owner's withdrawal names ({@link AsyncJobManager.#withdraw}): the row's names, never the row. */
+interface WithdrawnEntry {
+	jobId: string;
+	registration: string | undefined;
+	agentId: string;
+	conversation?: OwnerConversation;
+}
+/** The key of a withdrawn result: its registration, so a later row under a reused id is another result. */
+function withdrawnKey(entry: WithdrawnEntry): string {
+	return entry.registration ?? `\u0000${entry.jobId}`;
+}
+/** What one manager has withdrawn from one owner, and the one notice that says it ({@link AsyncJobManager.#withdraw}). */
+interface WithdrawalRecord {
+	ownerId: string;
+	/** The withdrawn results, each under its own registration ({@link withdrawnKey}). */
+	results: Map<string, WithdrawnEntry>;
+	/** The notice the owner has now, so the next withdrawal takes back that one and nothing else. */
+	messageId?: string;
+	/** What that notice says: a withdrawal that would say the same leaves it where it is. */
+	said?: string;
+	/** The sends of this notice a mailbox dropped unread, up to {@link WITHDRAWAL_RESENDS}. */
+	tries: number;
+	/** Every send was dropped and the person warned: the next delivery that reaches the owner sends it again. */
+	untold?: boolean;
+	/** The last send of the notice, which the next one waits for. */
+	sending?: Promise<void>;
+}
 /**
  * Abort reason of a shutdown: the owning session shutting down the entire manager, or a
  * session that goes away without a stop cutting its own jobs off. The task executor parks
@@ -1085,21 +1117,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #unsaidPromises = new Set<AsyncJob>();
 	/** The notices of each held row still on their way out, so a withdrawal never passes the promise it withdraws. */
 	readonly #lostNoticeSends = new Map<AsyncJob, Set<LostNoticeSend>>();
-	/** What this manager has withdrawn from each owner, named together in that owner's one withdrawal notice. */
-	readonly #withdrawals = new Map<
-		string,
-		{
-			ownerId: string;
-			agentId: string;
-			/** The withdrawn rows, each by its own instance: a later row under a reused id is another result. */
-			jobs: Map<string, string | undefined>;
-			conversation?: OwnerConversation;
-			/** The notice the owner has now, so the next withdrawal takes back that one and nothing else. */
-			messageId?: string;
-			tries: number;
-			sending?: Promise<void>;
-		}
-	>();
+	/**
+	 * What this manager has withdrawn from each owner, by owner: every job of every child, named together in that
+	 * owner's one withdrawal notice ({@link #withdraw}).
+	 */
+	readonly #withdrawals = new Map<string, WithdrawalRecord>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
@@ -1641,6 +1663,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// retention and cleanup own it again ({@link #reportEnded}). A custody the bus's receipt already ended
 		// settled this claim itself, and does not run its end twice.
 		if (held.custody && !held.custody.ended) held.custody.delivered();
+		this.#ownerReached(job?.ownerId);
 	}
 
 	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
@@ -1789,10 +1812,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			},
 		);
 		if (report.ownerId !== undefined && report.agentId !== undefined) {
+			if (!job) {
+				// The result went with its row: the owner hears it in this manager's one withdrawal notice of its own,
+				// which goes again where a mailbox drops it and names the job until the owner reads it ({@link
+				// #withdraw}).
+				this.#withdraw(report.ownerId, {
+					jobId: report.jobId,
+					registration: ref.registration,
+					agentId: report.agentId,
+					...(report.ownerConversation ? { conversation: report.ownerConversation } : {}),
+				});
+				return;
+			}
 			// The notice holds the row's names, never the row: a send that stalls on an owner's admission must not
 			// keep an evicted result and its payload reachable.
 			const jobId = report.jobId;
-			const registration = job?.registration;
+			const registration = job.registration;
 			// Who the notice went to, read as it went: what the owner reads is the owner's, and a read by anyone
 			// else is a read of its own copy alone.
 			let sentTo: string | undefined;
@@ -1805,7 +1840,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				},
 				jobId,
 				{
-					resultGone: job === undefined,
 					// A notice holds the result only while it waits to be read: the read itself, a refusal no mailbox
 					// kept, and a kept copy dropped unread all end the wait and the hold with it ({@link
 					// #releaseLostResult}).
@@ -1818,14 +1852,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 							// the row now ({@link #handoffMessageJobs}).
 							this.#releaseLostResult(row, read && sentTo !== undefined && sentTo === row.ownerId);
 						}
+						if (read) this.#ownerReached(sentTo);
 					},
 				},
 			);
-			if (job) {
-				const sends = this.#lostNoticeSends.get(job) ?? new Set<LostNoticeSend>();
-				sends.add(send);
-				this.#lostNoticeSends.set(job, sends);
-			}
+			const sends = this.#lostNoticeSends.get(job) ?? new Set<LostNoticeSend>();
+			sends.add(send);
+			this.#lostNoticeSends.set(job, sends);
 		}
 	}
 
@@ -1855,6 +1888,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						this.#lostNoticeSends.get(row)?.delete(send);
 						this.#releaseLostResult(row, read && sentTo !== undefined && sentTo === row.ownerId);
 					}
+					if (read) this.#ownerReached(sentTo);
 				},
 			},
 		);
@@ -1951,80 +1985,142 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Tell the owner of `row` that the result a notice of ours promised no longer waits for it. One notice holds
-	 * every withdrawn job of that owner's, from this manager and this child: the next withdrawal takes back that
-	 * notice by its own name ({@link IrcBusApi.retract}) and says the same thing about one job more, so the
-	 * withdrawals here never cost the owner more than the one slot the budget keeps for them, and no message of
-	 * anyone else's is taken for one of ours. A withdrawal never passes the promise it withdraws: a notice still
-	 * here is taken back instead, and one already on its way is waited for. The record is the owner's word of
-	 * what went: it is forgotten once the owner reads it, and a mailbox that drops it unread has it again.
+	 * Tell the owner of `row` that the result a notice of ours promised no longer waits for it ({@link #withdraw}).
+	 * A withdrawal never passes the promise it withdraws: a notice still here is taken back instead, and one already
+	 * on its way is waited for.
 	 */
 	#withdrawResult(row: AsyncJob): void {
-		const ownerId = row.ownerId;
-		const agentId = row.agentId;
 		const sends = this.#lostNoticeSends.get(row);
 		this.#lostNoticeSends.delete(row);
 		const pending = [...(sends ?? [])].filter(send => !send.cancel());
-		if (ownerId === undefined || agentId === undefined) return;
-		// One record per owner and child: a withdrawal of one child's jobs never speaks for another's.
-		const key = `${ownerId}\u0000${agentId}`;
-		const withdrawn = this.#withdrawals.get(key) ?? {
-			ownerId,
-			agentId,
-			jobs: new Map<string, string | undefined>(),
-			tries: 0,
-			...(row.ownerConversation ? { conversation: row.ownerConversation } : {}),
+		if (row.ownerId === undefined || row.agentId === undefined) return;
+		this.#withdraw(
+			row.ownerId,
+			{
+				jobId: row.id,
+				registration: row.registration,
+				agentId: row.agentId,
+				...(row.ownerConversation ? { conversation: row.ownerConversation } : {}),
+			},
+			pending.map(send => send.done),
+		);
+	}
+
+	/**
+	 * Tell `ownerId` that `result` no longer waits for it. One notice holds every result this manager withdrew from
+	 * that owner, from every child: the next withdrawal takes back that notice by its own name ({@link
+	 * IrcBusApi.retract}) and says the same with one result more, so the withdrawals here never cost the owner more
+	 * than the one slot the budget keeps for them, and no message of anyone else's is taken for one of ours. The
+	 * record is the owner's word of what went. A read forgets the results the notice it read named and nothing else,
+	 * a later registration under one of their ids included; a mailbox that drops the notice unread has it again; and
+	 * when every try is dropped, the person sees a warning that names each job and the next delivery that reaches
+	 * the owner has the notice again ({@link #ownerReached}). `waitFor` is what the notice must not pass: the sends
+	 * of the promise it withdraws.
+	 */
+	#withdraw(ownerId: string, result: WithdrawnEntry, waitFor: readonly Promise<void>[] = []): void {
+		const record: WithdrawalRecord = this.#withdrawals.get(ownerId) ?? { ownerId, results: new Map(), tries: 0 };
+		record.results.set(withdrawnKey(result), result);
+		// A loss more is news of its own: the notice that says it has every resend again.
+		record.tries = 0;
+		record.untold = false;
+		this.#withdrawals.set(ownerId, record);
+		this.#tellWithdrawals(record, waitFor);
+	}
+
+	/** Something of this manager's reached `ownerId`: a withdrawal every mailbox dropped goes to it again now. */
+	#ownerReached(ownerId: string | undefined): void {
+		const record = ownerId === undefined ? undefined : this.#withdrawals.get(ownerId);
+		if (!record?.untold) return;
+		record.untold = false;
+		record.tries = 0;
+		this.#tellWithdrawals(record);
+	}
+
+	/**
+	 * Send `record`'s notice once the one before it is where it can be replaced and `waitFor` has settled: one
+	 * withdrawal of an owner's at a time.
+	 */
+	#tellWithdrawals(record: WithdrawalRecord, waitFor: readonly Promise<void>[] = []): void {
+		const after = Promise.all([record.sending ?? Promise.resolve(), ...waitFor]);
+		record.sending = after.then(() => this.#sayWithdrawals(record));
+	}
+
+	/** Replace `record`'s notice with one that names every result in it, unless the owner has those words already. */
+	async #sayWithdrawals(record: WithdrawalRecord): Promise<void> {
+		const ownerId = record.ownerId;
+		if (this.#disposed || this.#withdrawals.get(ownerId) !== record || record.results.size === 0) return;
+		const named = [...record.results];
+		const results = named.map(([, entry], index) => this.#withdrawnResult(ownerId, entry, named.slice(index + 1)));
+		const body = lostOwnerResultsWithdrawnBody(results);
+		if (record.messageId !== undefined && record.said === body) return;
+		const previous = record.messageId;
+		// The notice taken back here is replaced, not lost: its end must not read as a mailbox drop.
+		record.messageId = undefined;
+		if (previous !== undefined) IrcBus.global().retract(ownerId, previous);
+		const messageId = `wake-withdrawal-${randomUUID()}`;
+		record.messageId = messageId;
+		record.said = body;
+		const newest = named[named.length - 1]![1];
+		await sendLostOwnerReportNotice(newest.agentId, { ownerId }, newest.jobId, {
+			resultGone: true,
+			messageId,
+			body,
+			noticeEnded: read => {
+				if (record.messageId !== messageId) return;
+				record.messageId = undefined;
+				record.said = undefined;
+				if (read) {
+					// The owner has the word: what this notice named is the owner's now, and is not said twice.
+					for (const [key, entry] of named) {
+						if (record.results.get(key) === entry) record.results.delete(key);
+					}
+					if (record.results.size === 0 && this.#withdrawals.get(ownerId) === record) {
+						this.#withdrawals.delete(ownerId);
+					}
+					return;
+				}
+				// Nobody read it and nobody can: it goes again, and what it named waits for the notice that does
+				// reach the owner.
+				if (this.#disposed || this.#withdrawals.get(ownerId) !== record) return;
+				if (record.tries >= WITHDRAWAL_RESENDS) {
+					record.untold = true;
+					const jobIds = results.map(result => result.jobId);
+					logger.error("A withdrawal of lost results reached no owner; the person is warned", {
+						ownerId,
+						jobIds,
+						tries: record.tries,
+					});
+					warnOfUntoldLosses(ownerId, jobIds, body);
+					return;
+				}
+				record.tries++;
+				this.#tellWithdrawals(record);
+			},
+		}).done;
+	}
+
+	/**
+	 * How `ownerId`'s notice names `entry`: "an earlier job" where a later job of the owner's holds its id now, or a
+	 * later registration under its id comes `after` it in the same notice.
+	 */
+	#withdrawnResult(
+		ownerId: string,
+		entry: WithdrawnEntry,
+		after: readonly [string, WithdrawnEntry][],
+	): WithdrawnResult {
+		const live = this.#jobs.get(entry.jobId);
+		const later =
+			live !== undefined && live.registration !== entry.registration && live.ownerId === ownerId
+				? "stands"
+				: after.some(([, next]) => next.jobId === entry.jobId)
+					? "named"
+					: undefined;
+		return {
+			jobId: entry.jobId,
+			agentId: entry.agentId,
+			...(entry.conversation ? { conversation: entry.conversation } : {}),
+			...(later ? { later } : {}),
 		};
-		withdrawn.jobs.set(row.id, row.registration);
-		this.#withdrawals.set(key, withdrawn);
-		const tell = async (): Promise<void> => {
-			if (this.#disposed || this.#withdrawals.get(key) !== withdrawn || withdrawn.jobs.size === 0) return;
-			const previous = withdrawn.messageId;
-			if (previous !== undefined) IrcBus.global().retract(ownerId, previous);
-			const messageId = `wake-withdrawal-${randomUUID()}`;
-			withdrawn.messageId = messageId;
-			const jobIds = [...withdrawn.jobs.keys()];
-			await sendLostOwnerReportNotice(
-				withdrawn.agentId,
-				{ ownerId, ...(withdrawn.conversation ? { conversation: withdrawn.conversation } : {}) },
-				jobIds[0] ?? "",
-				{
-					resultGone: true,
-					messageId,
-					body: lostOwnerResultsWithdrawnBody(withdrawn.agentId, jobIds, withdrawn.conversation),
-					noticeEnded: read => {
-						if (withdrawn.messageId !== messageId) return;
-						withdrawn.messageId = undefined;
-						if (read) {
-							// The owner has the word: the record of what went is its own now, and says nothing twice.
-							for (const id of jobIds) withdrawn.jobs.delete(id);
-							if (withdrawn.jobs.size === 0 && this.#withdrawals.get(key) === withdrawn) {
-								this.#withdrawals.delete(key);
-							}
-							return;
-						}
-						// Nobody read it and nobody can: it goes again, and what it named waits for the notice that
-						// does reach the owner.
-						if (this.#disposed || this.#withdrawals.get(key) !== withdrawn) return;
-						if (withdrawn.tries >= WITHDRAWAL_RESENDS) {
-							logger.error("A withdrawal of lost results reached no owner; the next notice names them", {
-								ownerId,
-								agentId: withdrawn.agentId,
-								jobIds,
-								tries: withdrawn.tries,
-							});
-							return;
-						}
-						withdrawn.tries++;
-						withdrawn.sending = (withdrawn.sending ?? Promise.resolve()).then(tell);
-					},
-				},
-			).done;
-		};
-		// One withdrawal of an owner's at a time: the next one replaces the notice this one leaves, so it waits
-		// for this one to be where it can be replaced.
-		const after = Promise.all([withdrawn.sending ?? Promise.resolve(), ...pending.map(send => send.done)]);
-		withdrawn.sending = after.then(tell);
 	}
 
 	/** Whether the row under `jobId` is one whose result a lost report's notice promised ({@link #holdLostResult}). */
@@ -3119,6 +3215,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
 				}
 			}
+			// The result reached the owner: a withdrawal no mailbox kept for it goes with it ({@link #ownerReached}).
+			if (outcome !== "failed" && outcome !== DELIVERY_REFUSED) this.#ownerReached(delivery.ownerId);
 			this.#notifyDeliverySettled(delivery);
 		})();
 		delivery.promise = promise;

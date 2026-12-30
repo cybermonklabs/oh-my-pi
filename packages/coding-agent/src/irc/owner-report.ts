@@ -14,9 +14,10 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { ResultClaim } from "../async/job-manager";
-import { AgentRegistry, refInstanceId } from "../registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID, refInstanceId } from "../registry/agent-registry";
 import { addressedRecord } from "../registry/persisted-agents";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { CustomMessage } from "../session/messages";
 import { type PeerStateField, readSessionFields, type SessionMirrorState } from "../thread/session-mirror";
 import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
 
@@ -296,21 +297,91 @@ export interface LostNoticeSend {
 	readonly done: Promise<void>;
 }
 
-/** What one notice tells an owner about results of its own that no longer wait: it names every one of them. */
-export function lostOwnerResultsWithdrawnBody(
-	agentId: string,
-	jobIds: readonly string[],
-	conversation?: OwnerConversation,
-): string {
-	const of = conversation
-		? `for your conversation ${describeConversation(conversation)}`
-		: "for a conversation of yours";
-	if (jobIds.length === 1) return lostOwnerReportBody(agentId, jobIds[0]!, conversation, true);
+/**
+ * One result a withdrawal names ({@link lostOwnerResultsWithdrawnBody}): the job, the child whose report of it was
+ * lost, and the conversation it was for. `later` says whether another job holds the same id: one of the owner's
+ * that `stands` (its result is not this one), or one this same notice names after it (`named`).
+ */
+export interface WithdrawnResult {
+	jobId: string;
+	agentId: string;
+	conversation?: OwnerConversation;
+	later?: "stands" | "named";
+}
+
+/**
+ * What one notice tells an owner about results of its own that no longer wait: it names every one of them, with the
+ * child each came from where they came from more than one. A job under an id that a later job holds now is "an
+ * earlier job", so the notice never says that the job the owner can wait for now lost its result.
+ */
+export function lostOwnerResultsWithdrawnBody(results: readonly WithdrawnResult[]): string {
+	const only = results.length === 1 ? results[0] : undefined;
+	if (only && only.later === undefined) {
+		return lostOwnerReportBody(only.agentId, only.jobId, only.conversation, true);
+	}
+	const conversationOf = (result: WithdrawnResult): string =>
+		result.conversation
+			? `for your conversation ${describeConversation(result.conversation)}`
+			: "for a conversation of yours";
+	const children = [...new Set(results.map(result => result.agentId))];
+	const conversations = [...new Set(results.map(conversationOf))];
+	const of = conversations.length === 1 ? conversations[0]! : "for conversations of yours";
+	const names = results.map(result => {
+		const notes: string[] = [];
+		if (children.length > 1) notes.push(`from ${result.agentId}`);
+		if (conversations.length > 1) notes.push(conversationOf(result));
+		if (result.later === "stands") notes.push(`not the job ${result.jobId} there is now`);
+		const name = result.later === undefined ? result.jobId : `an earlier job ${result.jobId}`;
+		return notes.length === 0 ? name : `${name} (${notes.join("; ")})`;
+	});
+	if (only) {
+		const name = names[0]!;
+		return (
+			`A report from ${only.agentId} ${of} was lost before it was read. ` +
+			`${name.charAt(0).toUpperCase()}${name.slice(1)} no longer keeps its result.`
+		);
+	}
 	return (
-		`Reports from ${agentId} ${of} were lost before they were read. These jobs no longer keep their results: ` +
-		`${jobIds.join(", ")}.`
+		`Reports from ${children.join(", ")} ${of} were lost before they were read. These jobs no longer keep their ` +
+		`results: ${names.join(", ")}.`
 	);
 }
+
+/**
+ * Show the person that no message could tell `ownerId` that these results went: its mailbox dropped the withdrawal
+ * that names them every time it was sent ({@link lostOwnerResultsWithdrawnBody} is `body`). The warning goes to the
+ * owner's session and to the main one, display only: it reaches no model, and the owner hears it by IRC from the next
+ * delivery that reaches it.
+ */
+export function warnOfUntoldLosses(ownerId: string, jobIds: readonly string[], body: string): void {
+	const content =
+		`Warning: ${ownerId} could not be told that results of lost reports are gone. Its mailbox dropped every ` +
+		`notice of it, and the next delivery that reaches ${ownerId} tells it again.\n\n${body}`;
+	const record: CustomMessage = {
+		role: "custom",
+		customType: UNTOLD_LOSSES_MESSAGE_TYPE,
+		content,
+		display: true,
+		details: { ownerId, jobIds: [...jobIds], body },
+		attribution: "agent",
+		timestamp: Date.now(),
+	};
+	const registry = AgentRegistry.global();
+	for (const name of new Set([ownerId, MAIN_AGENT_ID])) {
+		try {
+			registry.get(name)?.session?.emitIrcRelayObservation(record);
+		} catch (error) {
+			logger.warn("The warning of untold lost results reached no session", {
+				ownerId,
+				session: name,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+}
+
+/** The custom message type of {@link warnOfUntoldLosses}. */
+export const UNTOLD_LOSSES_MESSAGE_TYPE = "async-jobs:untold-losses";
 
 /**
  * The notice's own sends. A refusal by the session that holds the owner's name is the state that loses reports in
