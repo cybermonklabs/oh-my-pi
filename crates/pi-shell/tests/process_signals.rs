@@ -4246,17 +4246,8 @@ fn bash_reports_a_subshell_as_the_processes_bash_forks() {
 /// where every thread sleeps. A child that is still there (a job, a
 /// pipeline's next stage) proves nothing: the shell may not have blocked
 /// yet.
-const KILLER: &str = concat!(
-	"p=$PPID; ",
-	children_of!(),
-	"; o=\" $c $$ \"; e=; until ",
-	each_thread_in!("S"),
-	" || { ",
-	children_of!(),
-	"; g=; for x in $e; do case \" $c \" in *\" $x \"*) ;; *) g=1;; esac; done; for x in $c; do \
-	 case \"$o$e \" in *\" $x \"*) ;; *) e=\"$e $x\";; esac; done; [ -n \"$g\" ]; }; do sleep \
-	 0.01; done; kill -KILL $$"
-);
+const KILLER: &str =
+	concat!("p=$PPID; until ", each_thread_in!("S"), "; do sleep 0.01; done; kill -KILL $$");
 
 /// How long a row of
 /// [`bash_writes_a_waited_jobs_notice_before_it_waits_for_the_next`]
