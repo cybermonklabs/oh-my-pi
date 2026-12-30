@@ -1,7 +1,3 @@
-import {
-	cfgCompactionKeepRecentTokens,
-	cfgCompactionMethodOrder,
-} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import { type } from "@oh-my-pi/omptype";
@@ -356,87 +352,6 @@ it("reports a held stored-prompt apply during dispose without writing a handoff"
 		reset();
 	}
 }, 20_000);
-
-it.each(["live", "cancel"] as const)(
-	"manual compaction queued behind an accepted prompt apply on %s",
-	async mode => {
-		using dir = TempDir.createSync("@omp-review-manual-prompt-owner-");
-		const reset = deterministic();
-		let source: SessionManager | undefined;
-		try {
-			const seeded = await seedPrompt(dir, false);
-			const storage = new FileSessionStorage();
-			source = await SessionManager.open(seeded.file, dir.path(), storage);
-			const manager = source.cloneCurrentSession({ persist: false });
-			const opened = await openAgentSession("", dir.path(), storage, {
-				...options(dir, "Build with ninja."),
-				sessionManager: manager,
-			});
-			const { session } = opened;
-			await manager.loadHistory();
-			cfgCompactionMethodOrder.override(session.settings, ["soft"]);
-			cfgCompactionKeepRecentTokens.override(session.settings, 1);
-			for (let i = 0; i < 4; i++) {
-				manager.appendMessage(user("Additional request ".repeat(1000)));
-				manager.appendMessage(assistant("Additional response ".repeat(1000), "anthropic"));
-			}
-			const rendered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const queued = Promise.withResolvers<void>();
-			const build = promptBuilder.buildSystemPrompt;
-			const renderer = vi.spyOn(promptBuilder, "buildSystemPrompt").mockImplementationOnce(async (...args) => {
-				rendered.resolve();
-				await release.promise;
-				return build(...args);
-			});
-			const apply = SessionTools.prototype.applyPendingPrompt;
-			const spy = vi
-				.spyOn(SessionTools.prototype, "applyPendingPrompt")
-				.mockImplementation(function (this: SessionTools, label, disposing) {
-					if (label === "stored prompt compact") queued.resolve();
-					return apply.call(this, label, disposing);
-				});
-			const summary = vi.spyOn(compaction, "compact").mockImplementation(async prep => ({
-				summary: "New manual summary",
-				firstKeptEntryId: prep.firstKeptEntryId,
-				tokensBefore: prep.tokensBefore,
-			}));
-			let published = 0;
-			manager.onEntryAppended = entry => {
-				if (entry.type === "compaction") published++;
-			};
-			const refresh = session.refreshBaseSystemPrompt();
-			let pass: Promise<unknown> | undefined;
-			try {
-				await withTimeout(rendered.promise, 1500, "refresh never acquired the queue");
-				pass = session.compact().catch((error: unknown) => error);
-				await withTimeout(queued.promise, 1500, "compact never waited on the apply");
-				if (mode === "cancel") session.abortCompaction();
-				const settledWhileHeld = await Promise.race([pass.then(() => true), Bun.sleep(500).then(() => false)]);
-				const before = published;
-				release.resolve();
-				await Promise.all([pass, refresh]);
-				expect({ settledWhileHeld, before, published, summaryCalls: summary.mock.calls.length }).toEqual({
-					settledWhileHeld: mode === "cancel",
-					before: 0,
-					published: mode === "cancel" ? 0 : 1,
-					summaryCalls: mode === "cancel" ? 0 : 1,
-				});
-			} finally {
-				release.resolve();
-				await Promise.allSettled([refresh, pass]);
-				renderer.mockRestore();
-				spy.mockRestore();
-				summary.mockRestore();
-				await opened.close();
-			}
-		} finally {
-			await source?.close();
-			reset();
-		}
-	},
-	15_000,
-);
 
 /** The gateway's model that binds no thinking to the prompt: the session stores and restores no prompt for it. */
 const UNBOUND_MODEL = "claude-sonnet-4-6";

@@ -26,6 +26,13 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
+import {
+	type JournalMutationRecorder,
+	type JournalSnapshot,
+	type JournalSubmit,
+	JournalWriteRefusedError,
+	sameJournalRevision,
+} from "./journal-publication";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
@@ -52,6 +59,8 @@ import {
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
+
+class PostgresCommitRolledBackError extends Error {}
 
 /**
  * Supported `bun:sql` adapter dialects. `Bun.SQL` reports this string on
@@ -383,7 +392,7 @@ interface DialectQueries {
 	 * hashes it locked, null for none) and, with `idRows`, `stale` and
 	 * `undecided` (null for bytes outside the header window).
 	 */
-	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, identifyMutation: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
@@ -474,6 +483,7 @@ interface DialectQueries {
 	 * statement so they come from one snapshot.
 	 */
 	readFull: Statement;
+	readJournal: Statement;
 	/** Bounded head and tail bytes from the session row and the parts covering each window, and the row's title columns and `byte_len`. */
 	readSlices: Statement;
 	/** {@link readSlices}' head windows of `count` paths in one statement, each row with its path. */
@@ -975,6 +985,7 @@ interface PgAppendRow {
 	size: number | bigint | string | null;
 	byte_len: number | bigint | string | null;
 	locked: string[] | null;
+	mutation?: string | null;
 	/**
 	 * With `idRows`, for bytes that land past 0 within the header window: true when the statement's snapshot did
 	 * not hold the session row it locked, so it applied no id row rule to them; null for bytes outside the window.
@@ -2303,6 +2314,7 @@ function buildQueries(
 			`CASE WHEN p.rowid BETWEEN ${-Number.MAX_SAFE_INTEGER} AND ${Number.MAX_SAFE_INTEGER} THEN p.rowid ` +
 			"ELSE CAST(p.rowid AS text) END",
 	}[adapter];
+
 	const emptyBytes = { postgres: "''::bytea", mysql: "cast('' AS binary)", sqlite: "x''" }[adapter];
 	const greatest = adapter === "sqlite" ? "max" : "greatest";
 	const least = adapter === "sqlite" ? "min" : "least";
@@ -2409,8 +2421,8 @@ function buildQueries(
 	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule (see
 	// DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean): Statement => {
-		const key = `${rung}:${idRows}`;
+	const pgAppend = (rung: number, idRows: boolean, identifyMutation: boolean): Statement => {
+		const key = `${rung}:${idRows}:${identifyMutation}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -2465,7 +2477,8 @@ function buildQueries(
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
-				`SELECT CAST(@path AS text), ${start} + v.o, v.c FROM grown, v WHERE v.c IS NOT NULL), ` +
+				`SELECT CAST(@path AS text), ${start} + v.o, v.c FROM grown, v WHERE v.c IS NOT NULL` +
+				`${identifyMutation ? " RETURNING xmin::text AS mutation" : ""}), ` +
 				(idRows ? idRule : "") +
 				`locked AS (SELECT sha256 FROM ${blobs} WHERE sha256 = ANY (CAST(@hashes AS text[])) ` +
 				"AND EXISTS (SELECT 1 FROM grown) ORDER BY sha256 FOR SHARE), " +
@@ -2477,7 +2490,8 @@ function buildQueries(
 					? ", (SELECT NOT e.fresh FROM earlier AS e) AS stale, (SELECT h.undecided FROM header AS h " +
 						`UNION ALL SELECT true FROM grown WHERE grown.byte_len = ${len} AND ${len} > 0 AND NOT ${sidRead}) ` +
 						"AS undecided"
-					: ""),
+					: "") +
+				(identifyMutation ? ", (SELECT mutation FROM appended LIMIT 1) AS mutation" : ""),
 		);
 		pgAppends.set(key, made);
 		return made;
@@ -2594,7 +2608,7 @@ function buildQueries(
 								? `INSERT INTO ${parts} (path, start_offset, content) ` +
 										`SELECT path, byte_len - @len, @content FROM ${table} WHERE path = @path AND @len > 0`
 								: `INSERT INTO ${parts} (rowid, path, start_offset, content) ` +
-										`SELECT (SELECT ${nextRowid} FROM ${parts}), path, byte_len - @len, @content ` +
+										`SELECT COALESCE(CAST(@journal_rowid AS INTEGER), (SELECT ${nextRowid} FROM ${parts})), path, byte_len - @len, @content ` +
 										`FROM ${table} WHERE path = @path AND @len > 0`,
 						),
 					],
@@ -2649,6 +2663,13 @@ function buildQueries(
 			`SELECT 0 AS kind, 0 AS start_offset, content, title, title_source, title_updated_at, byte_len FROM ${table} ` +
 				`WHERE path = @path UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL, NULL FROM ${parts} ` +
 				"WHERE path = @path",
+		),
+		readJournal: sql(
+			`SELECT 0 AS kind, 0 AS start_offset, ${contentBytes} AS bytes, byte_len, mtime_ms, ` +
+				`CASE WHEN ${contentByteLength} = 0 THEN ${partId ? `(SELECT ${partId} FROM ${parts} AS p WHERE p.path = r.path AND p.start_offset = 0)` : "NULL"} ELSE NULL END AS first_id, NULL AS part_mutation ` +
+				`FROM ${table} AS r WHERE path = @path UNION ALL SELECT 1, start_offset, ${contentBytes}, NULL, NULL, NULL, ` +
+				`${adapter === "postgres" ? "CAST(p.xmin AS text)" : adapter === "sqlite" ? "CAST(p.rowid AS text)" : "NULL"} ` +
+				`FROM ${parts} AS p WHERE path = @path ORDER BY kind, start_offset`,
 		),
 		// The session row holds bytes [0, length(content)), its parts the rest.
 		// A head part starts before `@prefix`; the tail starts in the last part
@@ -5592,7 +5613,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			await reserved.release();
 			if (committed.command === "ROLLBACK") {
-				throw new Error(
+				throw new PostgresCommitRolledBackError(
 					`SqlSessionStorage: PostgreSQL rolled back the ${operation} transaction; its COMMIT answered ROLLBACK`,
 				);
 			}
@@ -6172,6 +6193,90 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const sink = new ConcatSink();
 		for (const row of rows) if (row.bytes?.byteLength) sink.append(row.bytes);
 		return sink.flush() ?? new Uint8Array(0);
+	}
+
+	async #readJournal(transaction: SqlSessionStorageTransaction, path: string): Promise<JournalSnapshot | null> {
+		const rows = (await run(transaction, this.#q.readJournal, { path })) as Array<{
+			kind: number | bigint;
+			start_offset: number | bigint | string;
+			bytes: Uint8Array;
+			byte_len: number | bigint | string | null;
+			mtime_ms: number | bigint | string | null;
+			first_id: number | bigint | string | null;
+			part_mutation?: string | null;
+		}>;
+		const head = rows[0];
+		if (!head || rowNumber(head.kind) !== 0) return null;
+		const size = this.#measured(path, head.byte_len);
+		let offset = 0;
+		const partMutations = new Map<number, string>();
+		for (const row of rows) {
+			if (rowNumber(row.start_offset) !== offset) throw new SessionReadConflictError(path);
+			if (row.part_mutation != null) partMutations.set(offset, row.part_mutation);
+			offset += row.bytes.byteLength;
+		}
+		if (offset !== size) throw new SessionReadConflictError(path);
+		return {
+			identity: String(head.first_id ?? ""),
+			revision: String(head.mtime_ms),
+			partMutations,
+			bytes: Buffer.concat(
+				rows.map(row => row.bytes),
+				size,
+			),
+		};
+	}
+
+	async readJournalSnapshot(path: string, independent = false): Promise<JournalSnapshot | null> {
+		if (independent && this.#sqliteFile) {
+			const reader = new Bun.SQL({ adapter: "sqlite", filename: this.#sqliteFile, readonly: true });
+			try {
+				await reader.unsafe("PRAGMA busy_timeout = 0");
+				return await this.#readJournal(reader, path);
+			} finally {
+				await reader.end();
+			}
+		}
+		return this.#exclusive(() => this.#read("readRange", transaction => this.#readJournal(transaction, path)));
+	}
+
+	withJournalSnapshot<T>(path: string, consume: (snapshot: JournalSnapshot | null) => T): Promise<T> {
+		const result = Promise.withResolvers<T>();
+		let consumed = false;
+		const read = async (transaction: SqlSessionStorageTransaction) => {
+			if (consumed) return;
+			await this.#lockSize(transaction, path);
+			const value = consume(await this.#readJournal(transaction, path));
+			consumed = true;
+			result.resolve(value);
+		};
+		const transaction = this.#sqliteFile
+			? this.#withSqliteJournalRead(this.#sqliteFile, read)
+			: this.#transaction("append", read);
+		// Installation is already complete when COMMIT or ROLLBACK goes on the wire.
+		void transaction.catch(error => {
+			if (consumed) logger.warn("Could not end the transaction that read the handoff journal", { path, error });
+			else result.reject(error);
+		});
+		return result.promise;
+	}
+
+	async #withSqliteJournalRead(
+		file: string,
+		read: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+	): Promise<void> {
+		const reader = new Bun.SQL({ adapter: "sqlite", filename: file });
+		try {
+			await reader.unsafe("PRAGMA busy_timeout = 1000");
+			await reader.unsafe("BEGIN IMMEDIATE");
+			try {
+				await read(reader);
+			} finally {
+				await reader.unsafe("ROLLBACK");
+			}
+		} finally {
+			await reader.end();
+		}
 	}
 
 	async readFrom(
@@ -6922,7 +7027,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		});
 	}
 
-	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
+	async appendJournal(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expected: JournalSnapshot,
+		submit: JournalSubmit,
+	): Promise<void> {
+		try {
+			await this.append(path, lines.join(""), mtimeMs, expected.bytes.byteLength, { expected, submit });
+		} catch (error) {
+			if (error instanceof PostgresCommitRolledBackError) {
+				throw new JournalWriteRefusedError(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
+	async append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		journal?: { expected: JournalSnapshot; submit: JournalSubmit },
+	): Promise<void> {
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -6932,19 +7060,40 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#awaitClaims(fences);
 		await this.#withBlobRefs(named, allowGone =>
 			this.#appendTransaction("append", fences, async transaction => {
+				let journalRowid: string | null = null;
+				let recordMutation: JournalMutationRecorder | undefined;
+				if (journal) {
+					await this.#lockSize(transaction, path);
+					if (!sameJournalRevision(journal.expected, await this.#readJournal(transaction, path))) {
+						throw new JournalWriteRefusedError("The active journal changed before publication");
+					}
+					if (this.#adapter === "sqlite") {
+						// Reserve negative rowids for random IDs. Normal appends allocate positive, ordered rowids.
+						journalRowid = String(crypto.getRandomValues(new BigInt64Array(1))[0] | -(1n << 63n));
+					}
+					recordMutation = journal.submit(
+						undefined,
+						journalRowid ? { kind: "part", value: journalRowid } : undefined,
+					);
+				}
 				if (this.#adapter === "postgres") {
 					// A line appended alone is one part of its own length.
 					const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
-					await this.#pgAppendRows(transaction, {
-						path,
-						parts,
-						len: values.len,
-						mtimeMs,
-						expectedSize,
-						named,
-						allowGone,
-						head: () => line,
-					});
+					const mutation = await this.#pgAppendRows(
+						transaction,
+						{
+							path,
+							parts,
+							len: values.len,
+							mtimeMs,
+							expectedSize,
+							named,
+							allowGone,
+							head: () => line,
+						},
+						recordMutation !== undefined,
+					);
+					if (mutation != null) recordMutation?.({ kind: "part", value: mutation });
 					return;
 				}
 				this.#wrote(path);
@@ -6952,7 +7101,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
 				const answers: SqlSessionStorageResult[] = [];
 				for (const query of this.#q.append)
-					answers.push(await run(transaction, query, { ...values, now: Date.now() }));
+					answers.push(await run(transaction, query, { ...values, now: Date.now(), journal_rowid: journalRowid }));
 				// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
 				if (this.#ids && values.len > 0) {
 					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
@@ -6985,7 +7134,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * does, and {@link BlobsGoneError} for a blob of this store's that a
 	 * delete took, unless `allowGone`, as {@link #addRefs} does.
 	 */
-	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
+	async #pgAppendRows(
+		transaction: SqlSessionStorageTransaction,
+		append: PgAppend,
+		identifyMutation = false,
+	): Promise<string | null | undefined> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
 		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
@@ -7016,7 +7169,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
+		const [row] = (await run(transaction, build(rung, this.#ids, identifyMutation), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			throw new SessionWriteConflictError(
@@ -7032,6 +7185,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
+		return row.mutation;
 	}
 
 	/**
