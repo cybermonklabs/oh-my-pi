@@ -7,6 +7,10 @@
 //! names, and with the drive letter it was given. Each row spells the
 //! repository or the target otherwise, and its control shows the spelling is
 //! what the row says.
+#![expect(
+	clippy::unnecessary_debug_formatting,
+	reason = "rows about path spelling show each failing path quoted and escaped"
+)]
 
 use std::{
 	fs,

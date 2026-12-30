@@ -1395,6 +1395,9 @@ function shownInNotice(text: string): string {
 	return `"${shown}"`;
 }
 
+/** The row whose `gitdir` is a symlink that leads nowhere, in place of the file git writes. */
+const DANGLING_GITDIR = "its gitdir is a symlink that leads nowhere";
+
 /**
  * The text each row writes in the dead writer's `gitdir`, given the writer's checkout, the registration and a foreign
  * checkout whose `.git` names it; `null` for the rows of an older intent, which write their own.
@@ -1416,6 +1419,10 @@ const GITDIR_TEXTS: Record<string, ((own: string, admin: string, foreign: string
 	"its gitdir holds its checkout with a NUL in it": own => `${path.join(own, ".git")}\0\n`,
 	"its gitdir holds its checkout after a control character": own => `\x1b${path.join(own, ".git")}\n`,
 	"its gitdir holds its checkout through a .. part": own => `${own}/sub/../.git\n`,
+	"its gitdir holds its checkout through a . part": own => `${own}/./.git\n`,
+	"its gitdir holds its checkout's .git and a . part after it": own => `${path.join(own, ".git")}/.\n`,
+	"its gitdir holds its checkout with no newline": own => path.join(own, ".git"),
+	[DANGLING_GITDIR]: () => "",
 	"its gitdir holds its checkout relative to the registration": (own, admin) =>
 		`${path.relative(admin, path.join(own, ".git"))}\n`,
 	"control: an older intent names the checkout through a symlink that is there": null,
@@ -1425,14 +1432,16 @@ const GITDIR_TEXTS: Record<string, ((own: string, admin: string, foreign: string
 /**
  * A registration is removed only on a reading that proves it the dead writer's. Git writes the absolute path of
  * `<checkout>/.git` and a newline in a registration's `gitdir` (a relative one only where the repository sets
- * `extensions.relativeWorktrees`), so any other text proves nothing: white space at either end, a control character, a
- * `..` part, a relative path, a path with no parent or one whose last part is not `.git`. A foreign checkout whose
- * `.git` names the registration stands for whoever it may belong to. An intent written before omp recorded a checkout
- * as git does names it as the start was given it, through a symlink: once that symlink is gone, nothing proves the two
- * spellings one. Each registration left so is told in the start's notices and, as the start of a task fails on it, in
- * the error the task's result shows, with the command that removes it. The probe child makes `<iso>/a` and `<iso>/b`
- * itself, so those rows move the writer's checkout to `<iso>/x`, which no later start makes, as a start makes only
- * its own.
+ * `extensions.relativeWorktrees`), in a regular file, so any other text proves nothing: white space at either end, a
+ * control character, a `.` or `..` part, no newline at its end, a relative path, a path with no parent or one whose
+ * last part is not `.git`; nor does a `gitdir` that is a symlink, which an open follows to wherever it leads, or,
+ * where it leads nowhere, reads as nothing written yet. A foreign checkout whose `.git` names the registration stands
+ * for whoever it may belong to. An intent written before omp recorded a checkout as git does names it as the start
+ * was given it, through a symlink: once that symlink is gone, nothing proves the two spellings one. Each registration
+ * left so is told in the start's notices and, as the start of a task fails on it, in the error the task's result
+ * shows, with the command that removes it; the start fails as git dies on the registration it left, except where git
+ * itself skips it (a `gitdir` it cannot read). The probe child makes `<iso>/a` and `<iso>/b` itself, so those rows
+ * move the writer's checkout to `<iso>/x`, which no later start makes, as a start makes only its own.
  */
 describe.skipIf(process.platform !== "linux")("a dead omp writer's registration a start cannot prove its own", () => {
 	for (const state of Object.keys(GITDIR_TEXTS)) {
@@ -1493,6 +1502,13 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's registration 
 					);
 					written = GITDIR_TEXTS[state]?.(ownCheckout, admin, foreign) ?? "";
 					await fs.writeFile(gitdir, written);
+					if (state === DANGLING_GITDIR) {
+						await fs.rm(gitdir);
+						await fs.symlink(path.join(root, "nowhere", ".git"), gitdir);
+						await expect(fs.stat(gitdir), "control: the symlink leads nowhere").rejects.toMatchObject({
+							code: "ENOENT",
+						});
+					}
 				}
 				const intentBefore = await fs.readFile(intentFile, "utf8");
 				const writersRecord = intentBefore.split("\n").slice(0, 4);
@@ -1519,7 +1535,9 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's registration 
 					`^cannot tell which checkout the worktree registration \\S*/worktrees/${name} belongs to: ${
 						older
 							? `it records the checkout ${quoted(recorded)}, and the omp process that died was writing ${quoted(legacy)}; ${quoted(path.join(iso, "x"))}, on the way to the second, is gone`
-							: `its gitdir holds ${quoted(shownInNotice(written))}, which names no checkout: `
+							: state === DANGLING_GITDIR
+								? `its gitdir is a symlink to ${quoted(shownInNotice(path.join(root, "nowhere", ".git")))}, where git writes a file`
+								: `its gitdir holds ${quoted(shownInNotice(written))}, which names no checkout: `
 					}`,
 				);
 				if (state === "control: its gitdir names another checkout whose .git names the registration") {
@@ -1539,6 +1557,22 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's registration 
 						originalLeft: false,
 						blocked: "ok",
 					});
+				} else if (state === DANGLING_GITDIR) {
+					// Git skips a registration whose gitdir it cannot read, so the starts after it may go on.
+					const removal = `\`rm -rf -- '${admin}'\``;
+					expect({
+						originalLeft: observed.originalLeft,
+						afterBlocked,
+						blamesNoIntent: observed.blockedNotices.some(notice =>
+							notice.includes("no intent of an omp process that died names it"),
+						),
+						told: observed.blockedNotices.some(notice => cannotTell.test(notice) && notice.includes(removal)),
+					}).toEqual({
+						originalLeft: true,
+						afterBlocked: writersRecord,
+						blamesNoIntent: false,
+						told: true,
+					});
 				} else {
 					const removal = `\`rm -rf -- '${admin}'\``;
 					expect({
@@ -1549,6 +1583,7 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's registration 
 							notice.includes("no intent of an omp process that died names it"),
 						),
 						told: observed.blockedNotices.some(notice => cannotTell.test(notice) && notice.includes(removal)),
+						blockedOk: observed.blocked === "ok",
 						ensuredFailed: ensured.startsWith("failed: "),
 						ensuredTells: ensured.split("\n").some(line => cannotTell.test(line) && line.includes(removal)),
 					}).toEqual({
@@ -1557,12 +1592,123 @@ describe.skipIf(process.platform !== "linux")("a dead omp writer's registration 
 						blockedNotices: expect.arrayContaining([expect.stringMatching(cannotTell)]),
 						blamesNoIntent: false,
 						told: true,
+						blockedOk: false,
 						ensuredFailed: true,
 						ensuredTells: true,
 					});
 				}
 			} finally {
 				await fs.writeFile(path.join(probe.state, "release"), "");
+				const deadline = Date.now() + 5_000;
+				while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+			}
+		}, 60_000);
+	}
+});
+
+/**
+ * The repository sets `extensions.relativeWorktrees`, and the dead writer's registration holds a relative `gitdir` that
+ * goes through a symlink and then `..`. Git reads a relative `gitdir` through the file system
+ * (`strbuf_realpath_forgiving` of `<registration>/<text>`), which leads it to a foreign checkout whose `.git` names the
+ * registration; a reading of the text alone leads to the writer's own checkout. Git writes all of a relative path's
+ * `..` parts first, so a `..` after a name proves nothing: the registration and the intent stay, the start says why,
+ * and, as git dies on the registration left, the start does not go on. Controls in the same row: the writer's intent
+ * was written; the file system leads the text to the foreign checkout; and, in the control row, the relative text git
+ * writes for the writer's own checkout removes the registration.
+ */
+describe.skipIf(process.platform !== "linux")("a dead omp writer's relative gitdir that climbs after a name", () => {
+	for (const state of [
+		"control: the relative text git writes for its own checkout",
+		"its relative gitdir leads through a symlink then .. to a foreign checkout",
+	] as const) {
+		it(`is left with its intent, and the start says so, unless ${state}`, async () => {
+			const probe = await makeRepo(PAUSE_GIT);
+			git(probe, "config", "extensions.relativeWorktrees", "true");
+			const writer = spawnProbe(probe, "start", "a", {
+				PROBE_PARTIAL: "1",
+				PROBE_REPO: probe.repo,
+				PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+			});
+			let pidOfGit = 0;
+			try {
+				await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), writer);
+				pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+				const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+				const admin = path.join(probe.repo, ".git", "worktrees", name);
+				const gitdir = path.join(admin, "gitdir");
+				const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+				const ownCheckout = path.dirname((await fs.readFile(gitdir, "utf8")).trim());
+				writer.process.kill("SIGKILL");
+				await writer.process.exited;
+				await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+				const original = path.join(admin, "original-registration");
+				await fs.writeFile(original, String(writer.pid));
+				await fs.mkdir(ownCheckout, { recursive: true });
+				const realAdmin = await fs.realpath(admin);
+				const realOwn = await fs.realpath(ownCheckout);
+				const fromRoot = path.relative(root, realOwn);
+				const up = path.relative(realAdmin, root);
+				const far = path.join(root, "far");
+				await fs.mkdir(path.join(far, "sub"), { recursive: true });
+				await fs.symlink(path.join(far, "sub"), path.join(root, "link"), "dir");
+				const foreign = path.join(far, fromRoot);
+				await fs.mkdir(foreign, { recursive: true });
+				await fs.writeFile(path.join(foreign, ".git"), `gitdir: ${admin}\n`);
+				const viaLink = `${up}/link/../${fromRoot}`;
+				const written = state.startsWith("control")
+					? `${path.relative(realAdmin, path.join(realOwn, ".git"))}\n`
+					: `${viaLink}/.git\n`;
+				await fs.writeFile(gitdir, written);
+				// Not path.join, which drops `link/..` as text: realpath(3) of the joined string reads it as git does.
+				const fsReads = await fs.realpath(`${realAdmin}/${viaLink}`);
+				const intentBefore = await fs.readFile(intentFile, "utf8");
+				const writersRecord = intentBefore.split("\n").slice(0, 4);
+				const blocked = await spawnProbe(probe, "start", "b").done;
+				const afterBlocked = ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 4);
+				const observed = {
+					written,
+					fsReads,
+					foreign: await fs.realpath(foreign),
+					own: realOwn,
+					blocked: resultOf(blocked),
+					blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+					originalLeft: (await readIfExists(original)) === String(writer.pid),
+				};
+				console.log("READER-PROVE", state, JSON.stringify(observed));
+				expect(writersRecord.slice(0, 2), "control: the writer's intent was written").toEqual([
+					name,
+					String(writer.pid),
+				]);
+				expect(fsReads, "control: the file system leads the symlink text to the foreign checkout").toBe(
+					observed.foreign,
+				);
+				expect(observed.foreign, "control: the foreign checkout is another").not.toBe(realOwn);
+				if (state.startsWith("control")) {
+					expect({ originalLeft: observed.originalLeft, blocked: observed.blocked }).toEqual({
+						originalLeft: false,
+						blocked: "ok",
+					});
+				} else {
+					const told = `/worktrees/${name} belongs to: its gitdir holds ${shownInNotice(written)}, which names no checkout: it holds a \`..\` part after a name`;
+					expect({
+						originalLeft: observed.originalLeft,
+						afterBlocked,
+						blockedOk: observed.blocked === "ok",
+						told: observed.blockedNotices.some(
+							notice =>
+								notice.startsWith("cannot tell which checkout the worktree registration ") &&
+								notice.includes(told),
+						),
+					}).toEqual({
+						originalLeft: true,
+						afterBlocked: writersRecord,
+						blockedOk: false,
+						told: true,
+					});
+				}
+			} finally {
+				await fs.writeFile(path.join(probe.state, "release"), "");
+				// The paused git is another process, whose exit no promise of this test resolves on.
 				const deadline = Date.now() + 5_000;
 				while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
 			}

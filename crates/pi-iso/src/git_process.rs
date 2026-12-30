@@ -24,9 +24,10 @@ use std::{
 };
 
 /// The repository-local Git variables: what `git rev-parse --local-env-vars`
-/// prints (Git 2.47.3). A test reads the list from the installed git and
-/// fails on a name missing here. Without `GIT_CONFIG_COUNT`, git reads no
-/// `GIT_CONFIG_KEY_<n>`.
+/// prints (Git 2.47.3).
+///
+/// A test reads the list from the installed git and fails on a name missing
+/// here. Without `GIT_CONFIG_COUNT`, git reads no `GIT_CONFIG_KEY_<n>`.
 pub const LOCAL_GIT_ENV: [&str; 15] = [
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 	"GIT_CONFIG",

@@ -1428,10 +1428,12 @@ pub fn vcs_git_clone<'e>(
 		pi_vcs::git::clone(&url, Path::new(&target), &options, cancel).await
 	})
 }
-/// Detach copied Git metadata. When the copy is a registered worktree of the
-/// source, its registration is deleted under the source's worktree
-/// registration lock: an abort of `signal` ends a wait for it, and
-/// `onNotice` hears what the wait says (see `isoStart`).
+/// Detach copied Git metadata.
+///
+/// When the copy is a registered worktree of the source, its registration is
+/// deleted under the source's worktree registration lock: an abort of `signal`
+/// ends a wait for it, and `onNotice` hears what the wait says (see
+/// `isoStart`).
 #[napi]
 pub fn vcs_detach_git_dir(
 	worktree_root: String,

@@ -1,10 +1,11 @@
 //! Cross-platform fallback isolation: git worktree, or plain recursive copy.
 //!
 //! When `lower` is a git working tree, [`start`](IsolationBackend::start)
-//! registers `merged` via `git worktree add --detach --no-checkout <merged>
-//! <HEAD>` under the repository's registration lock (`crate::registration`),
-//! then checks it out with `git reset --hard` outside the lock and runs the
-//! `post-checkout` hook as that add would have (`crate::hooks`).
+//! registers `merged` via
+//! `git worktree add --detach --no-checkout <merged> <HEAD>` under the
+//! repository's registration lock (`crate::registration`), then checks it out
+//! with `git reset --hard` outside the lock and runs the `post-checkout` hook
+//! as that add would have (`crate::hooks`).
 //! Stop tears it down with `git worktree remove --force`. This lets git
 //! itself manage refs/index/HEAD inside `merged`, keeping
 //! [`diff`](IsolationBackend::diff) on the `git diff` path. Every git call
