@@ -206,6 +206,17 @@ function noRawRecords(text: string, secrets: readonly string[] = [SECRET, JOINED
 	}
 }
 
+/** No compaction record in `text` holds `value` as the UTF-16 code array a Hindsight entry stores, in any decoded state. */
+function noCodedRecords(text: string, value: string): void {
+	const codes = JSON.stringify(toCodes(value));
+	for (const entry of rows(text)) {
+		if (entry.type !== "compaction" || !entry.resume) continue;
+		for (const id of Object.keys(entry.resume.reducers.states)) {
+			expect(JSON.stringify(decodeReducerState(entry.resume.reducers, id))).not.toContain(codes);
+		}
+	}
+}
+
 function logs() {
 	return (["warn", "info", "debug", "error"] as const).map(level =>
 		vi.spyOn(logger, level).mockImplementation(() => {}),
@@ -939,6 +950,84 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await manager.close();
 			const reopened = await fullParity(store.target, store.storage, dir, configuration, true);
 			const memory = await readMemoryTranscript(reopened, { scope: JOINED });
+			expect(memory.newestPending).toBe(pending);
+			expect(memory.unfinished?.data.scopeCodes).toEqual(toCodes(JOINED));
+			expect(memory.unfinishedRetain?.transcript).toBe(transcript);
+		}, 120_000);
+
+		it("a whole manager stores a newly masked Hindsight UTF-16 scope masked in the record it rebuilds from every entry, as a full open does, with full-open answers", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const transcript = "retained question\nretained answer";
+			let pending = "";
+			const data = await seed(dir, configuration, {
+				extra: manager => {
+					const first = manager.appendMessage(user("retained question"));
+					const last = manager.appendMessage(assistant("retained answer", "anthropic", "claude-sonnet-4-6"));
+					pending = persistRetainPending(manager, {
+						version: 1,
+						scopeCodes: toCodes(JOINED),
+						firstEntryCodes: toCodes(first),
+						lastEntryCodes: toCodes(last),
+						transcriptParts: cutParts(transcript),
+						documentTime: Date.now(),
+						sourceTime: Date.now(),
+						sessionIdCodes: toCodes(manager.getSessionId()),
+					});
+				},
+			});
+			const original = new TextDecoder().decode(data.bytes);
+			const codes = JSON.stringify(toCodes(JOINED));
+			// Control: the seeded record's state holds the scope as codes, so the searches below can see it.
+			const base = record(original, data.compaction!).resume!;
+			expect(JSON.stringify(decodeReducerState(base.reducers, memoryTranscriptReducer.id))).toContain(codes);
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			await manager.loadHistory();
+			expect(manager.isHistoryLoaded()).toBe(true);
+			await joinMask(dir);
+			const omitted = { ...SessionManager.storeMaskRecordOmissions };
+			const rebuilt = SessionManager.storeMaskRecordFallbacks["encoded-state-literal"];
+			const masked = SessionManager.storeMaskRecordMaskedScopes;
+			const kept = manager.appendMessage(user("kept after the encoded Hindsight scope"));
+			const id = manager.appendCompaction("UTF-16 scope summary", undefined, kept, 100);
+			await manager.flush();
+			const stored = (await store.storage.readText(store.target))!;
+			// The base's state holds the scope, so the whole manager rebuilds from every entry; the pending entry
+			// still holds it as codes, which entry masking leaves as they are, so the record stores the scope masked.
+			expect(SessionManager.storeMaskRecordFallbacks["encoded-state-literal"]).toBe(rebuilt + 1);
+			expect(record(stored, id).resume).toBeDefined();
+			expect(SessionManager.storeMaskRecordMaskedScopes).toBe(masked + 1);
+			expect(SessionManager.storeMaskRecordOmissions).toEqual(omitted);
+			noCodedRecords(stored.slice(original.length), JOINED);
+			noRawRecords(stored.slice(original.length), [JOINED]);
+			// A full open has no record to start from: it builds from every entry and stores the scope masked too.
+			const full = await openFullReference(store.target, dir.path(), stored);
+			cleanup.push(() => full.close());
+			bind(full, dir, configuration);
+			expect(full.isHistoryLoaded()).toBe(true);
+			const fullKept = full.appendMessage(user("kept by the full open"));
+			const fullId = full.appendCompaction("UTF-16 scope summary of the full open", undefined, fullKept, 100);
+			await full.flush();
+			const fullStored = (await full.getStorage().readText(store.target))!;
+			expect(record(fullStored, fullId).resume).toBeDefined();
+			expect(SessionManager.storeMaskRecordMaskedScopes).toBe(masked + 2);
+			expect(SessionManager.storeMaskRecordOmissions).toEqual(omitted);
+			noCodedRecords(fullStored, JOINED);
+			await manager.close();
+			// The next open resumes on the masked record and answers a read of the scope as a full read does.
+			const reopened = await fullParity(store.target, store.storage, dir, configuration, false);
+			const reference = await openFullReference(
+				store.target,
+				dir.path(),
+				(await store.storage.readText(store.target))!,
+			);
+			cleanup.push(() => reference.close());
+			bind(reference, dir, configuration);
+			const memory = await readMemoryTranscript(reopened, { scope: JOINED });
+			expect(JSON.parse(JSON.stringify(memory))).toEqual(
+				JSON.parse(JSON.stringify(await readMemoryTranscript(reference, { scope: JOINED }))),
+			);
 			expect(memory.newestPending).toBe(pending);
 			expect(memory.unfinished?.data.scopeCodes).toEqual(toCodes(JOINED));
 			expect(memory.unfinishedRetain?.transcript).toBe(transcript);

@@ -210,6 +210,24 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	 * pass its size cap.
 	 */
 	resume?: ResumeRecord;
+	/**
+	 * What a resume record a write or a copy left out of this compaction stored masked, kept in the record's place:
+	 * the record's body may go, its masking may not. A later record stores each such scope masked again
+	 * (`refusedRecordsMaskedScopes` in `hindsight/memory-transcript.ts`). It holds no part of any scope.
+	 */
+	resumeMaskPolicy?: ResumeMaskPolicy;
+}
+
+/**
+ * The masking a left-out resume record stored ({@link CompactionEntry.resumeMaskPolicy}): the masked form of each
+ * Hindsight scope it stored masked, of whatever key; or, where it stored every scope masked or could not be read for
+ * the scopes it stored masked, that every scope stays masked.
+ */
+export interface ResumeMaskPolicy {
+	/** Masked forms (`[REDACTED:hindsight-scope#<key id>:<HMAC>]`), sorted. */
+	maskedScopes?: string[];
+	/** Every scope is stored masked, in each later record. */
+	maskedEveryScope?: true;
 }
 
 /**
