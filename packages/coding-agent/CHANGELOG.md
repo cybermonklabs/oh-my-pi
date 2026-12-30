@@ -292,6 +292,9 @@
 ### Fixed
 
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
+### Fixed
+
+- The `bash` tool takes its `cwd` argument again: the command runs in that directory instead of the session directory. A relative `cwd` resolves against the session directory and `/` names the workspace root; a missing directory or a file is an error, and nothing runs. An internal URL directory such as `skill://name` runs through the embedded shell. A leading `cd <path> && …` still selects the directory when `cwd` is omitted. Approval judges a call with `cwd` as `cd <cwd> && <command>`: no `bash.patterns` allow rule approves it outright, and the prompt shows the directory.
 
 ## [19.9.0] - 2026-12-29
 
