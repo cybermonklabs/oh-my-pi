@@ -949,7 +949,8 @@ function bringsPlan(entry: SessionEntry): boolean {
  * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
  * system prompt, with `systemPrompt`, the override. `at` is the timestamp of the newest assistant reply before the
  * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
- * earlier ones, also after a resume.
+ * earlier ones, also after a resume. A later run that moves the prompt off that override without opting in writes one
+ * with `systemPrompt: null`, keeping `at`.
  */
 const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
@@ -2273,7 +2274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| {
 				branch: WeakRef<object>;
 				length: number;
-				replacement: { at: number | undefined; systemPrompt: string[] } | undefined;
+				replacement: { at: number | undefined; systemPrompt: string[] | undefined } | undefined;
 		  }
 		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
@@ -9757,40 +9758,60 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A run committed an opted-in `before_agent_start` override (`replaceSystemPromptPrefix`). When it replaced the
-	 * leading system prompt, the replies so far were reasoned under the old prompt: a prefix-bound Responses model
-	 * replays none of their reasoning. The replacement is recorded on the branch with the override, so a resume, a switch
-	 * back and a `/tree` move read it. `changed` is undefined when the previous run's override is not known (after a
-	 * resume or a transcript change): the newest record's override stands for it.
+	 * Records a committed `before_agent_start` override against the replacements on the branch. An opted-in override
+	 * (`replaceSystemPromptPrefix`) that replaced the leading system prompt means the replies so far were reasoned under
+	 * the old prompt: a prefix-bound Responses model replays none of their reasoning. The replacement is recorded on the
+	 * branch with the override, so a resume, a switch back and a `/tree` move read it. A run that moves the prompt off the
+	 * recorded override without opting in is recorded too, with `systemPrompt: null` and the cutoff kept, so an opted-in
+	 * return to it later reads as a replacement. `changed` is undefined when the previous run's override is not known
+	 * (after a resume or a transcript change): the newest record's override stands for it.
 	 */
-	#noteOptedInSystemPrompt(override: string[], changed: boolean | undefined): void {
+	#noteSystemPromptReplacement(override: string[] | undefined, optedIn: boolean, changed: boolean | undefined): void {
 		const recorded = this.#systemPromptReplacement();
-		if (!(changed ?? !(recorded && samePromptBlocks(recorded.systemPrompt, override)))) return;
+		const recordedOverride = recorded?.systemPrompt;
+		const sameAsRecorded =
+			override !== undefined && recordedOverride !== undefined && samePromptBlocks(recordedOverride, override);
+		if (!optedIn || override === undefined) {
+			if (recordedOverride === undefined || sameAsRecorded) return;
+			this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+				...(recorded?.at === undefined ? {} : { at: recorded.at }),
+				systemPrompt: null,
+			});
+			return;
+		}
+		if (!(changed ?? !sameAsRecorded)) return;
 		let at = recorded?.at;
 		for (const message of this.agent.state.messages) {
 			if (message.role === "assistant" && (at === undefined || message.timestamp > at)) at = message.timestamp;
 		}
-		if (recorded && recorded.at === at && samePromptBlocks(recorded.systemPrompt, override)) return;
+		if (recorded?.at === at && sameAsRecorded) return;
 		this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
 			...(at === undefined ? {} : { at }),
 			systemPrompt: override,
 		});
 	}
 
-	/** The newest replacement {@link #noteOptedInSystemPrompt} recorded on this branch since its last reset. */
-	#systemPromptReplacement(): { at: number | undefined; systemPrompt: string[] } | undefined {
+	/**
+	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `systemPrompt` is
+	 * undefined when that record says the prompt moved off an opted-in override.
+	 */
+	#systemPromptReplacement(): { at: number | undefined; systemPrompt: string[] | undefined } | undefined {
 		const branch = this.sessionManager.getBranchView();
 		const memo = this.#systemPromptReplacedMemo;
 		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
-		let replacement: { at: number | undefined; systemPrompt: string[] } | undefined;
+		let replacement: { at: number | undefined; systemPrompt: string[] | undefined } | undefined;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
 			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
 			const data = entry.data as { at?: unknown; systemPrompt?: unknown } | undefined;
 			const systemPrompt = data?.systemPrompt;
-			if (!Array.isArray(systemPrompt) || !systemPrompt.every(block => typeof block === "string")) continue;
-			replacement = { at: typeof data?.at === "number" ? data.at : undefined, systemPrompt };
+			const opted = Array.isArray(systemPrompt) && systemPrompt.every(block => typeof block === "string");
+			if (!opted && systemPrompt !== null) continue;
+			replacement = {
+				at: typeof data?.at === "number" ? data.at : undefined,
+				systemPrompt: opted ? systemPrompt : undefined,
+			};
 			break;
 		}
 		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };
@@ -14993,9 +15014,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
 					const overrideChanged = this.#noteTurnSystemPromptOverride(result?.systemPrompt);
-					if (result?.systemPrompt !== undefined && result.replaceSystemPromptPrefix) {
-						this.#noteOptedInSystemPrompt(result.systemPrompt, overrideChanged);
-					}
+					this.#noteSystemPromptReplacement(
+						result?.systemPrompt,
+						result?.replaceSystemPromptPrefix === true,
+						overrideChanged,
+					);
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
