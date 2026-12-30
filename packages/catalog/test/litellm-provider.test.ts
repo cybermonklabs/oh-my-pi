@@ -445,6 +445,80 @@ describe("LiteLLM provider discovery", () => {
 				"gpt-5.4-team": "openai-completions",
 			},
 		},
+		{
+			name: "an alias naming no provider whose bare deployment serves a model the Responses heuristic excludes",
+			group: [{ model_group: "gpt-5.4-team", mode: "chat", supports_vision: false }],
+			v2: deployments("gpt-5.4-team", ["gpt-realtime"]),
+			apis: { "gpt-5.4-team": "openai-completions" },
+		},
+		{
+			name: "a bare deployment of an OpenAI model whose api_base is another host or OpenAI's",
+			group: [
+				{ model_group: "azure/team-gpt", mode: "chat", supports_vision: false },
+				{ model_group: "compatible-gpt", mode: "chat", supports_vision: false },
+				{ model_group: "direct-gpt", mode: "chat", supports_vision: false },
+			],
+			v2: [
+				["azure/team-gpt", "https://team.openai.azure.com"],
+				["compatible-gpt", "http://vllm.example:8000/v1"],
+				["direct-gpt", "https://api.openai.com/v1"],
+			].map(([id, apiBase]) => ({
+				model_name: id,
+				litellm_params: { model: "gpt-5.4", api_base: apiBase },
+				model_info: { supports_vision: false },
+			})),
+			apis: {
+				"azure/team-gpt": "openai-completions",
+				"compatible-gpt": "openai-completions",
+				"direct-gpt": "openai-responses",
+			},
+		},
+		{
+			// LiteLLM may send any call to any deployment of a group, in whatever order the proxy lists them: a bare
+			// deployment on OpenAI's API does not speak for one on another host, or for one serving another model.
+			name: "a group of bare deployments on OpenAI's API and elsewhere",
+			group: ["balanced-chat", "balanced-chat-reversed", "balanced-mix", "direct-pair"].map(id => ({
+				model_group: id,
+				mode: "chat",
+				supports_vision: false,
+			})),
+			v2: [
+				["balanced-chat", "gpt-5.4"],
+				["balanced-chat", "gpt-5.4", "http://vllm.example:8000/v1"],
+				["balanced-chat-reversed", "gpt-5.4", "http://vllm.example:8000/v1"],
+				["balanced-chat-reversed", "gpt-5.4"],
+				["balanced-mix", "claude-sonnet-4-5"],
+				["balanced-mix", "gpt-5.4"],
+				["direct-pair", "gpt-5.4"],
+				["direct-pair", "gpt-5.4", "https://api.openai.com/v1"],
+			].map(([id, model, apiBase]) => ({
+				model_name: id,
+				litellm_params: { model, api_base: apiBase },
+				model_info: { supports_vision: false },
+			})),
+			apis: {
+				"balanced-chat": "openai-completions",
+				"balanced-chat-reversed": "openai-completions",
+				"balanced-mix": "openai-completions",
+				"direct-pair": "openai-responses",
+			},
+		},
+		{
+			name: "a bare deployment on another host that only the last model-info endpoint names",
+			group: [{ model_group: "late-balanced", mode: "chat", supports_vision: false }],
+			v2: [
+				...deployments("late-balanced", ["gpt-5.4"]),
+				{ model_name: "late-balanced", model_info: { supports_vision: false } },
+			],
+			info: [
+				{ model_name: "late-balanced", litellm_params: { model: "gpt-5.4" } },
+				{
+					model_name: "late-balanced",
+					litellm_params: { model: "gpt-5.4", api_base: "http://vllm.example:8000/v1" },
+				},
+			],
+			apis: { "late-balanced": "openai-completions" },
+		},
 	];
 	test.each(routingCases)(
 		"routes only OpenAI-backed rich models through Responses: $name",
@@ -496,6 +570,17 @@ describe("LiteLLM provider discovery", () => {
 		expect(routesOf(models)).toEqual([{ id: "gpt-realtime", api: "openai-responses", kind: undefined }]);
 	});
 
+	test.each(["openai-responses", "openai-completions"] as const)(
+		"routes a model-info-only alias by its bare deployment's model under a %s fallback",
+		async fallback => {
+			const { models } = await rich(
+				{ [V2]: rows(...deployments("gpt-realtime-team", ["gpt-5.4"])) },
+				{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, fallback) },
+			);
+			expect(routesOf(models)).toEqual([{ id: "gpt-realtime-team", api: "openai-responses", kind: undefined }]);
+		},
+	);
+
 	test.each([
 		{ order: ["azure/gpt-5.4", "gpt-realtime", "openai/gpt-5.4"] },
 		{ order: ["gpt-realtime", "openai/gpt-5.4", "azure/gpt-5.4"] },
@@ -531,7 +616,7 @@ describe("LiteLLM provider discovery", () => {
 		{ model: "gpt-realtime", api: "openai-completions" },
 		{ model: "gpt-5.4", api: "openai-responses" },
 	])("reads a later endpoint for an OpenAI group's unnamed deployment: $model", async ({ model, api }) => {
-		const { models } = await rich(
+		const { models, calls } = await rich(
 			{
 				[GROUP]: rows(openAIGroup("openai-team")),
 				[V2]: rows(...deployments("openai-team", ["openai/gpt-5.4"]), {
@@ -542,6 +627,7 @@ describe("LiteLLM provider discovery", () => {
 			},
 			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
 		);
+		expect(calls).toContain(INFO);
 		expect(routesOf(models)).toEqual([{ id: "openai-team", api, kind: undefined }]);
 	});
 

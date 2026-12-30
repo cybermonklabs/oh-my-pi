@@ -3995,6 +3995,11 @@ type LiteLLMRichEndpointModel<TApi extends Api> = LiteLLMRouteEvidence & {
 	hasDeploymentModelInfo: boolean;
 	/** Whether some per-deployment row of the group named no model. */
 	deploymentModelUnknown: boolean;
+	/**
+	 * Whether some row of the group names its deployment's model but no provider, and is not shown to be on OpenAI's
+	 * API: its model is of no OpenAI family, or its `api_base` is another host.
+	 */
+	deploymentOffOpenAI: boolean;
 	effortLevels: LiteLLMEffortLevels | undefined;
 	reportedCost: Partial<ModelSpec<Api>["cost"]>;
 };
@@ -4177,7 +4182,16 @@ function liteLLMModelProviderPrefix(value: unknown): string | undefined {
 	return model && separator > 0 ? model.slice(0, separator).toLowerCase() : undefined;
 }
 
-/** The model a LiteLLM row's deployment serves: its `litellm_params.model`, else its `base_model`. */
+/** Whether a LiteLLM deployment's `api_base` leaves its requests on OpenAI's API: none (LiteLLM's default), or OpenAI's host. */
+function isOpenAIApiBase(apiBase: string | undefined): boolean {
+	if (apiBase === undefined) return true;
+	try {
+		return new URL(apiBase).hostname.toLowerCase() === "api.openai.com";
+	} catch {
+		return false;
+	}
+}
+
 function liteLLMDeploymentModel(entry: LiteLLMRichModelEntry): string | undefined {
 	return (
 		toNonEmptyString(getLiteLLMParams(entry)?.model) ?? toNonEmptyString(getLiteLLMMetadataValue(entry, "base_model"))
@@ -4213,6 +4227,16 @@ function classifyLiteLLMApiRoute(
 			liteLLMModelProviderPrefix(params?.model) ??
 			liteLLMModelProviderPrefix(getLiteLLMMetadataValue(entry, "base_model"));
 		if (provider) return provider === "openai" ? openAI : other;
+		// By the rule the group id meets below, a bare deployment model of an OpenAI family is OpenAI's, and the
+		// deployment's own model outranks a guess from the group id, unless the deployment sends it to another host
+		// (an Azure or OpenAI-compatible `api_base`). The row names no provider to lend its group.
+		if (
+			deploymentModel !== undefined &&
+			isOpenAIModelFamilyId(openAIModel) &&
+			isOpenAIApiBase(toNonEmptyString(params?.api_base))
+		) {
+			return { ...openAI, provider: undefined };
+		}
 	}
 	const openAIPrefixed = id.toLowerCase().startsWith("openai/");
 	const modelId = openAIPrefixed ? id.slice("openai/".length) : id;
@@ -4248,10 +4272,22 @@ function liteLLMRouteRank(evidence: LiteLLMRouteEvidence): number {
 	}
 }
 
-/** The stronger of two pending OpenAI routes (`liteLLMRouteRank`). */
 function strongerLiteLLMOpenAIRoute<T extends LiteLLMRouteEvidence>(a: T | undefined, b: T | undefined): T | undefined {
 	if (!a || !b) return a ?? b;
 	return liteLLMRouteRank(b) > liteLLMRouteRank(a) ? b : a;
+}
+
+/**
+ * `liteLLMRouteRank` within a group. In a group that names no provider, a bare deployment's OpenAI route speaks for the
+ * group only while no deployment of it is off OpenAI's API (`deploymentOffOpenAI`), since LiteLLM may send any call to
+ * any deployment of the group; otherwise the route ranks below every other.
+ */
+function liteLLMGroupRouteRank(
+	row: LiteLLMRouteEvidence,
+	group: { openAIProvider: boolean; deploymentOffOpenAI: boolean },
+): number {
+	const bareOpenAI = row.apiRoute === "openai" && row.apiRouteFromDeployment && !group.openAIProvider;
+	return bareOpenAI && group.deploymentOffOpenAI ? -1 : liteLLMRouteRank(row);
 }
 
 /** `row`, under the OpenAI provider another row of its group names, when `row` names only deployment models. */
@@ -4432,6 +4468,9 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		hasMode: typeof getLiteLLMMetadataValue(entry, "mode") === "string",
 		hasDeploymentModelInfo: endpoint !== "/model_group/info",
 		deploymentModelUnknown: endpoint !== "/model_group/info" && liteLLMDeploymentModel(entry) === undefined,
+		// The row names its deployment's model but no provider, and the bare-deployment rule did not place it on OpenAI.
+		deploymentOffOpenAI:
+			provider === undefined && liteLLMDeploymentModel(entry) !== undefined && !apiRouteFromDeployment,
 		effortLevels: getLiteLLMEffortLevels(entry),
 		reportedCost,
 	};
@@ -4469,8 +4508,10 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 ): LiteLLMRichEndpointModel<TApi> {
 	const next = withLiteLLMGroupProvider(nextRow, existingRow);
 	const existing = withLiteLLMGroupProvider(existingRow, next);
-	const routeWinner = liteLLMRouteRank(next) >= liteLLMRouteRank(existing) ? next : existing;
 	const openAIProvider = existing.openAIProvider || next.openAIProvider;
+	const deploymentOffOpenAI = existing.deploymentOffOpenAI || next.deploymentOffOpenAI;
+	const group = { openAIProvider, deploymentOffOpenAI };
+	const routeWinner = liteLLMGroupRouteRank(next, group) >= liteLLMGroupRouteRank(existing, group) ? next : existing;
 	// Only a group's `mode` selects a runner api, so a runner api reported by either side wins.
 	const runnerApi = [next.model.api, existing.model.api].find(api => runnerApiKind(api) !== undefined);
 	const api = runnerApi ?? routeWinner.model.api;
@@ -4492,7 +4533,7 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 		apiRoute: routeWinner.apiRoute,
 		apiRouteFromDeployment: routeWinner.apiRouteFromDeployment,
 		openAIProvider,
-		// A deployment route waits until a row names the OpenAI provider; the strongest is kept.
+		deploymentOffOpenAI,
 		asOpenAI: openAIProvider ? undefined : strongerLiteLLMOpenAIRoute(existing.asOpenAI, next.asOpenAI),
 		model,
 		effortLevels: next.effortLevels ?? existing.effortLevels,
@@ -4523,7 +4564,8 @@ function liteLLMEntryNeedsMetadata<TApi extends Api>(
 /**
  * Take only a per-deployment endpoint's effort declaration, and its route when the
  * deployment's own model, or a provider the row names over a guess from the group id,
- * outranks the group's evidence (`liteLLMRouteRank`). Used for
+ * outranks the group's evidence (`liteLLMRouteRank`), or when a deployment off OpenAI's API
+ * leaves the group's route resting on a bare deployment on it (`liteLLMGroupRouteRank`). Used for
  * groups whose other axes earlier endpoints already answered: `/model/info` lists one
  * row per deployment, and those rows must not overwrite the group's aggregate
  * limits, vision, cost, or mode.
@@ -4535,20 +4577,25 @@ function mergeLiteLLMEffortLevels<TApi extends Api>(
 	const next = withLiteLLMGroupProvider(nextRow, existingRow);
 	const existing = withLiteLLMGroupProvider(existingRow, next);
 	const openAIProvider = existing.openAIProvider || next.openAIProvider;
+	const deploymentOffOpenAI = existing.deploymentOffOpenAI || next.deploymentOffOpenAI;
+	const group = { openAIProvider, deploymentOffOpenAI };
 	const merged = {
 		...existing,
 		openAIProvider,
+		deploymentOffOpenAI,
 		asOpenAI: openAIProvider ? undefined : strongerLiteLLMOpenAIRoute(existing.asOpenAI, next.asOpenAI),
 		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 		deploymentModelUnknown: existing.deploymentModelUnknown || next.deploymentModelUnknown,
 	};
-	// A route from a deployment's own model, or from a provider a row names over a guess from the group id.
+	const existingRank = liteLLMGroupRouteRank(existing, group);
 	const decides =
-		next.apiRouteFromDeployment || (hasLiteLLMProviderEvidence(next) && !hasLiteLLMProviderEvidence(existing));
+		next.apiRouteFromDeployment ||
+		(hasLiteLLMProviderEvidence(next) && !hasLiteLLMProviderEvidence(existing)) ||
+		existingRank < 0;
 	if (
 		!decides ||
-		liteLLMRouteRank(next) <= liteLLMRouteRank(existing) ||
+		liteLLMGroupRouteRank(next, group) <= existingRank ||
 		runnerApiKind(existing.model.api) !== undefined ||
 		runnerApiKind(next.model.api) !== undefined
 	) {
