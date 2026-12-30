@@ -68,6 +68,11 @@ export function runInModelCallScope<T>(scope: object | undefined, fn: () => T): 
 	return scope === undefined ? fn() : scopeStorage.run(scope, fn);
 }
 
+/** The scope the current call runs in ({@link runInModelCallScope}), if any: a host reads its own state of a scope by it. */
+export function currentModelCallScope(): object | undefined {
+	return scopeStorage.getStore();
+}
+
 function applicable(): GuardEntry[] {
 	const scope = scopeStorage.getStore();
 	const entries = Array.from(guards);
@@ -180,6 +185,25 @@ export function heldModelCall(model: Model<Api>): AssistantMessageEventStream | 
 export function assertModelCallAllowed(model: Model<Api>): void {
 	const reason = modelCallHoldReason(model);
 	if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
+}
+
+/**
+ * The method a fetch call sends, as the runtime puts it on the wire. The runtime's own `Request` decides it, so this
+ * answers what goes out for every spelling: `post` and `POST` go out as `POST`; any other spelling of a standard
+ * method (`pOsT`, `poſt` with a long s, `post ` with a space) and an empty method go out as `GET` in Bun, and are not a
+ * POST here either. No locale or Unicode case folding applies: `poſt` upper-cases to `POST` in JavaScript, but it is
+ * not sent as one. Every read of the guards that keys on the method compares this, at the step that sends, from the
+ * request as it goes out. A method the runtime refuses (its `Request` throws) sends nothing; it is answered with ASCII
+ * letters upper-cased.
+ */
+export function requestMethod(input: string | URL | Request, init?: RequestInit): string {
+	const method = init?.method;
+	if (method === undefined) return input instanceof Request ? input.method : "GET";
+	try {
+		return new Request("http://method.invalid/", { method }).method;
+	} catch {
+		return method.replace(/[a-z]/g, letter => letter.toUpperCase());
+	}
 }
 
 /**

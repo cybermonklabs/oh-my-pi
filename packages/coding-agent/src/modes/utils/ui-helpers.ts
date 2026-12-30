@@ -17,7 +17,7 @@ import type { AdvisorMessageDetails } from "../../advisor";
 import { InternalUrlRouter } from "../../internal-urls";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "../../collab/protocol";
 import { settings } from "../../config/settings";
-import { continuesConversation } from "./conversation-position";
+import { continuesConversation, conversationPosition } from "./conversation-position";
 import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { isReactionTarget, type ReactionTarget, splitReaction } from "@oh-my-pi/pi-tui/chat/reaction";
@@ -77,6 +77,7 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import type {
 	CompactionQueuedMessage,
 	InteractiveModeContext,
+	QueuedMaintenance,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ShowStatusOptions,
@@ -95,9 +96,18 @@ import {
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
+import { PromptDroppedError } from "../../session/agent-session";
+import { isRestorableQueuedMessage, toRestoredQueuedMessage } from "../../session/queued-messages";
+import type { DroppedPrompt, ManualPass, ManualPassReleaseContext } from "../../session/agent-session-types";
+import { type CompactMode, parseCompactArgs } from "../../session/compact-modes";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import { buildSkillCommandPrompt, invokeSkillCommandFromText, isKnownSkillCommand } from "../skill-command";
+import {
+	type BuiltSkillCommandPrompt,
+	buildSkillCommandPrompt,
+	invokeSkillCommandFromText,
+	isKnownSkillCommand,
+} from "../skill-command";
 import {
 	createAssistantMessageComponent,
 	getAssistantMessageLinkTargets,
@@ -272,6 +282,33 @@ function imageLinksForMessage(
 	});
 }
 
+/** How a release walk sends one queued item that becomes an agent message. */
+type ReleasedItem = { kind: "skill"; built: BuiltSkillCommandPrompt } | { kind: "command" } | { kind: "text" };
+
+/**
+ * How the item that starts a walk's turn settled: admitted into a run or a queue, consumed by a command without a
+ * model turn, or refused before admission.
+ */
+type TurnStart = "turn" | "local" | "refused";
+
+/** A queued `/compact` or `/handoff` a release walk hands to a successor record, with its parsed arguments. */
+type QueuedMaintenanceCommand =
+	| { kind: "compact"; instructions?: string; mode?: CompactMode }
+	| { kind: "handoff"; instructions?: string };
+
+/** `promise`, or `undefined` as soon as `signal` aborts. */
+function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+	if (signal.aborted) return Promise.resolve(undefined);
+	const aborted = Promise.withResolvers<undefined>();
+	const onAbort = (): void => aborted.resolve(undefined);
+	signal.addEventListener("abort", onAbort, { once: true });
+	return Promise.race([promise, aborted.promise]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. Replays swap `ctx.chatContainer` and the
@@ -295,6 +332,15 @@ export class UiHelpers {
 	#replaysInFlight = 0;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
 	#chatRenderedBeforeReplay = false;
+	/** Terminal-owned maintenance records whose release walk ran; one that settles without it hands its input back. */
+	readonly #walkedPasses = new WeakSet<ManualPass>();
+	/**
+	 * The `dropKey`s of the turn-starting prompts of walks still in flight: the walk hands such a prompt back itself
+	 * when the session drops it.
+	 */
+	readonly #releaseDropKeys = new WeakSet<object>();
+	/** A walk of the compaction queue with no record holding the session is running (see {@link onManualPassSettled}). */
+	#drainingQueue = false;
 	/**
 	 * A request stopped a history replay that was still writing, and no replay
 	 * has written the history since: the request that finally settles, the
@@ -2312,6 +2358,413 @@ export class UiHelpers {
 		} catch (error) {
 			restoreQueue(error);
 		}
+	}
+
+	/**
+	 * The release walk of a terminal-owned maintenance record (`pass.release`); see {@link #walkCompactionQueue}.
+	 * `returnToEditor` hands the batch back instead (the pass's replay or pre-release hook failed).
+	 */
+	async releaseCompactionQueue(
+		pass: ManualPass,
+		context: ManualPassReleaseContext,
+		options?: { returnToEditor?: boolean },
+	): Promise<QueuedMaintenance | undefined> {
+		this.#walkedPasses.add(pass);
+		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
+		if (this.ctx.yieldCompaction) return undefined;
+		if (options?.returnToEditor) {
+			this.ctx.restoreCompactionQueueToEditor("Queued input returned to the editor");
+			return undefined;
+		}
+		return this.#walkCompactionQueue({ pass, context });
+	}
+
+	/**
+	 * Admit the input waiting in `compactionQueuedMessages` from its head, one item at a time, each dispatched before
+	 * the next is taken; input typed meanwhile joins the tail. A builtin or extension command runs in its place. The
+	 * first item that becomes an agent message starts the turn; each later one is queued behind it.
+	 *
+	 * With `release` (a terminal-owned record's release), the walk's prompts carry the record (`releasedBy`: they skip
+	 * its barrier, and queued ones are staged on its hold, ahead of input other surfaces queued during the pass), a
+	 * queued `/compact` or `/handoff` hands the rest of the batch to a successor record and ends the walk, and a
+	 * revoked release (cancel, Esc, `/new`, dispose) stops it at once. Without it (no record holds the session), a
+	 * queued `/compact` or `/handoff` runs in its place like any builtin.
+	 *
+	 * Before each item the conversation must still be the one the batch was typed in. A failure ends the walk, and
+	 * the undelivered items go back to the editor in batch order, ahead of newer input; a revoke does the same.
+	 */
+	async #walkCompactionQueue(release?: {
+		pass: ManualPass;
+		context: ManualPassReleaseContext;
+	}): Promise<QueuedMaintenance | undefined> {
+		const session = this.ctx.session;
+		const pass = release?.pass;
+		const signal = release?.context.signal ?? new AbortController().signal;
+		const origin = this.ctx.compactionQueueOrigin ?? conversationPosition(this.ctx.sessionManager);
+		this.ctx.compactionQueueOrigin = undefined;
+		/** Items queued behind the turn-starting one, with the messages each put on a session queue. */
+		const staged: { entry: CompactionQueuedMessage; queued: readonly AgentMessage[] }[] = [];
+		/** Items already handed back, so a late failure does not hand one back twice. */
+		const handedBack = new WeakSet<CompactionQueuedMessage>();
+		/** The item in dispatch: off the batch's head and not yet admitted. */
+		let current: CompactionQueuedMessage | undefined;
+		/** The walk admits nothing more: it reached the end, handed the batch back, or handed it to a successor. */
+		let ended = false;
+		/** An item of this walk has started a model turn (a locally consumed command does not). */
+		let turnStarted = false;
+		let delivered = false;
+
+		const takeBatch = (): CompactionQueuedMessage[] => {
+			const batch = this.ctx.compactionQueuedMessages as CompactionQueuedMessage[];
+			this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
+			return batch;
+		};
+		/** Take back the queued items still queued (a run may have taken some already). */
+		const unstage = (): CompactionQueuedMessage[] => {
+			const queuedNow = new Set<AgentMessage>([
+				...session.agent.peekSteeringQueue(),
+				...session.agent.peekFollowUpQueue(),
+			]);
+			const pending = staged.filter(item => item.queued.some(message => queuedNow.has(message)));
+			staged.length = 0;
+			session.dropQueuedMessages(pending.flatMap(item => item.queued));
+			return pending.map(item => item.entry);
+		};
+		/**
+		 * End the walk and hand undelivered items back to the editor in batch order: `lead`, the queued items still
+		 * queued (`withStaged`), then, while the walk still owns them, the item in dispatch and the rest of the batch.
+		 */
+		const handBack = (status: string, lead: CompactionQueuedMessage[], withStaged: boolean): void => {
+			const owned = !ended;
+			ended = true;
+			const items = [
+				...lead,
+				...(withStaged ? unstage() : []),
+				...(owned ? [...(current ? [current] : []), ...takeBatch()] : []),
+			].filter(item => !handedBack.has(item));
+			current = undefined;
+			for (const item of items) handedBack.add(item);
+			if (items.length > 0) this.ctx.returnQueuedInputToEditor(items, status);
+			else this.ctx.updatePendingMessagesDisplay();
+		};
+		/** A failure after the release was revoked is the revoke's: nothing more is reported for it. */
+		const reportFailure = (error: unknown): void => {
+			if (!signal.aborted) this.ctx.showError(`Failed to send queued message: ${errorText(error)}`);
+		};
+		// A revoked release sends nothing more: what this walk staged and what it has not reached go back.
+		const onRevoked = (): void => {
+			if (!ended) handBack("Maintenance cancelled: queued input returned to the editor", [], true);
+		};
+		signal.addEventListener("abort", onRevoked, { once: true });
+
+		/**
+		 * Run a command in its place. During a release, input the command sends (an extension handler's
+		 * `sendUserMessage`) is admitted by this release: the walk waits on the command, so input that waited on the
+		 * record would never be admitted. A turn that input starts and that still runs when the command returns is
+		 * this walk's turn.
+		 */
+		const runInPlace = async <T>(command: () => Promise<T>): Promise<T> => {
+			const result = await (pass ? session.runReleasedBy(pass, command) : command());
+			if (session.isStreaming) turnStarted = true;
+			return result;
+		};
+
+		const prepare = async (item: CompactionQueuedMessage): Promise<ReleasedItem> => {
+			if (isKnownSkillCommand(this.ctx, item.text)) {
+				// Abortable: a hung skill read cannot hold the release once it is revoked.
+				const built = await unlessAborted(
+					buildSkillCommandPrompt(this.ctx, item.text, item.mode, item.images),
+					signal,
+				);
+				if (built) return { kind: "skill", built };
+			}
+			return this.isKnownSlashCommand(item.text) ? { kind: "command" } : { kind: "text" };
+		};
+
+		/**
+		 * Send the item that starts the turn and resolve once it is settled for the walk: "turn" when the session
+		 * admitted it into a run (or a queue), "local" when a command consumed it without a model turn, "refused" when
+		 * it was refused before admission. Refused after admission (a preflight refusal, the cost cap), it goes back to
+		 * the editor with every queued and unwalked item, in batch order, and nothing of the batch is sent; refused once
+		 * the walk has stopped (a revoke), it goes back alone.
+		 */
+		const startTurn = (item: CompactionQueuedMessage, released: ReleasedItem): Promise<TurnStart> => {
+			const settledForWalk = Promise.withResolvers<TurnStart>();
+			let admitted = false;
+			// This prompt's identity in a drop the session reports: another prompt with the same text is not it.
+			const dropKey = {};
+			this.#releaseDropKeys.add(dropKey);
+			const common = {
+				releasedBy: pass,
+				throwOnDrop: true,
+				dropKey,
+				onPromptAdmitted: () => {
+					admitted = true;
+					settledForWalk.resolve("turn");
+				},
+				// Typed by a person while the session was held: input from outside the session.
+				origin: "outside" as const,
+			};
+			let sending: Promise<boolean>;
+			let disposeLocal: () => void = () => {};
+			if (released.kind === "skill") {
+				sending = session.promptCustomMessage(released.built.message, { ...released.built.options, ...common });
+			} else {
+				if (released.kind === "text") {
+					disposeLocal = this.ctx.recordLocalSubmission(item.text, item.images?.length ?? 0);
+				}
+				sending = session.prompt(item.text, { streamingBehavior: item.mode, images: item.images, ...common });
+			}
+			void sending
+				.then(
+					// Settled without an admission: `false` is a command consumed locally (a custom command that returned
+					// no prompt), so no turn started.
+					sent => settledForWalk.resolve(sent === false ? "local" : "turn"),
+					(error: unknown) => {
+						disposeLocal();
+						// The drop's reason, if any, was shown as the session handed the prompt over.
+						if (!(error instanceof PromptDroppedError)) reportFailure(error);
+						if (!admitted && !ended) {
+							settledForWalk.resolve("refused");
+							return;
+						}
+						handBack("Queued input returned to the editor", [item], true);
+					},
+				)
+				.finally(() => {
+					this.#releaseDropKeys.delete(dropKey);
+				});
+			return settledForWalk.promise;
+		};
+
+		/**
+		 * Queue an item behind the turn-starting one (staged on the record's hold during a release, ahead of input
+		 * other surfaces queued during the pass). An item the walk handed back while it was being queued (a revoke, a
+		 * failed first prompt) leaves the session's queues again.
+		 */
+		const stage = async (item: CompactionQueuedMessage, released: ReleasedItem): Promise<void> => {
+			const queued: AgentMessage[] = [];
+			const common = {
+				releasedBy: pass,
+				onPromptQueued: (messages: readonly AgentMessage[]) => {
+					queued.push(...messages);
+				},
+				origin: "outside" as const,
+			};
+			if (released.kind === "skill") {
+				await session.promptCustomMessage(released.built.message, {
+					...released.built.options,
+					queueOnly: true,
+					...common,
+				});
+			} else if (released.kind === "command") {
+				await session.prompt(item.text, { streamingBehavior: item.mode, images: item.images, ...common });
+			} else {
+				await this.ctx.withLocalSubmission(
+					item.text,
+					() =>
+						item.mode === "followUp"
+							? session.followUp(item.text, item.images, common)
+							: session.steer(item.text, item.images, common),
+					{ imageCount: item.images?.length ?? 0 },
+				);
+			}
+			if (handedBack.has(item)) session.dropQueuedMessages(queued);
+			else staged.push({ entry: item, queued });
+		};
+
+		try {
+			while (!ended && !signal.aborted) {
+				// A record taken meanwhile (another surface's pass) owns what is left: its release, or the settle after
+				// it, admits it.
+				if (!release && session.currentManualPass) break;
+				const entry = (this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])[0];
+				if (!entry) break;
+				if (!continuesConversation(this.ctx.sessionManager, origin)) {
+					handBack("Conversation changed: queued input returned to the editor", [], false);
+					break;
+				}
+				this.ctx.compactionQueuedMessages = this.ctx.compactionQueuedMessages.slice(1);
+				this.ctx.updatePendingMessagesDisplay();
+				current = entry;
+
+				const maintenance = release ? this.#queuedMaintenanceCommand(entry, turnStarted) : undefined;
+				if (maintenance === "refused") {
+					current = undefined;
+					continue;
+				}
+				if (maintenance && release) {
+					current = undefined;
+					ended = true;
+					// The successor takes over the barrier and the rest of the batch, still at the queue's head.
+					const successor = release.context.transferTo(maintenance.kind, "terminal");
+					return { ...maintenance, pass: successor };
+				}
+
+				let item = entry;
+				if (this.#builtinCommandName(entry.text)) {
+					// A running command was dispatched: a revoke does not hand it back.
+					current = undefined;
+					const builtin = await runInPlace(() =>
+						executeBuiltinSlashCommand(entry.text, {
+							ctx: this.ctx,
+							input: entry.images ? { images: entry.images } : undefined,
+						}),
+					);
+					if (builtin === true) {
+						this.#parkLoopOnLocalConsume(entry.text, false);
+						continue;
+					}
+					if (ended || signal.aborted) break;
+					if (typeof builtin === "string") item = { ...entry, text: builtin };
+					current = item;
+				} else if (this.#isExtensionCommand(entry.text)) {
+					// An extension command runs in its place, also during a turn; the command itself starts no turn.
+					current = undefined;
+					await runInPlace(() =>
+						session.prompt(entry.text, { images: entry.images, releasedBy: pass, origin: "outside" }),
+					);
+					this.#parkLoopOnLocalConsume(entry.text, false);
+					continue;
+				}
+
+				const released: ReleasedItem = item === entry ? await prepare(item) : { kind: "text" };
+				// Stop at a revoke before each admission.
+				if (ended || signal.aborted) break;
+				if (!turnStarted) {
+					// The prompt's outcome decides this item's fate: a revoke meanwhile does not hand it back.
+					current = undefined;
+					const started = await unlessAborted(startTurn(item, released), signal);
+					if (started === undefined || ended) break;
+					if (started === "refused") {
+						// Refused before admission: it and every item after it go back to the editor.
+						handBack("Queued input returned to the editor", [item], false);
+						break;
+					}
+					if (started === "local") {
+						this.#parkLoopOnLocalConsume(item.text, false);
+						continue;
+					}
+					turnStarted = true;
+				} else {
+					const staging = stage(item, released);
+					// A revoke stops the walk at once: the admission still in flight drops what it queued, and its
+					// failure is the revoke's, not reported.
+					staging.catch(() => {});
+					try {
+						await unlessAborted(staging, signal);
+					} catch (error) {
+						reportFailure(error);
+						if (!signal.aborted) handBack("Queued input returned to the editor", [], false);
+						break;
+					}
+				}
+				if (ended) break;
+				current = undefined;
+				delivered = true;
+			}
+			if (!ended) {
+				ended = true;
+				this.ctx.updatePendingMessagesDisplay();
+				// The walk bypasses `getUserInput`, so nothing would schedule the next loop iteration.
+				if (delivered && this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
+			}
+			return undefined;
+		} catch (error) {
+			if (!ended) {
+				reportFailure(error);
+				handBack("Queued input returned to the editor", [], false);
+			}
+			return undefined;
+		} finally {
+			signal.removeEventListener("abort", onRevoked);
+		}
+	}
+
+	/**
+	 * A maintenance record settled. A terminal-owned record whose release walk never ran (cancelled during its replay,
+	 * or settled unclaimed) hands the input queued during its pass back to the editor. Input still queued otherwise
+	 * has no release left: typed during a pass another surface started, or after a release walk's last look at its
+	 * empty queue and before its record settled. It is admitted in order once no record holds the session.
+	 */
+	onManualPassSettled(pass: ManualPass): void {
+		if (this.ctx.yieldCompaction) return;
+		if (pass.releaseOwner === "terminal" && !this.#walkedPasses.has(pass)) {
+			const verb = pass.kind === "compact" ? "Compaction" : "Handoff";
+			this.ctx.restoreCompactionQueueToEditor(
+				`${verb} ${pass.outcome === "cancelled" ? "cancelled" : "ended"}: queued input returned to the editor`,
+			);
+			return;
+		}
+		// Let the settling session finish its span before the queued input reaches it. A drain already walking takes
+		// the new tail itself.
+		queueMicrotask(() => {
+			if (this.#drainingQueue || this.ctx.session.currentManualPass || this.ctx.yieldCompaction) return;
+			if (this.ctx.compactionQueuedMessages.length === 0) return;
+			this.#drainingQueue = true;
+			void this.#walkCompactionQueue().finally(() => {
+				this.#drainingQueue = false;
+			});
+		});
+	}
+
+	/**
+	 * Input a release staged that its run and its one continuation both left queued (R8.4), out of the session's
+	 * queues already: back to the editor with its text and attachments, in staging order, ahead of newer drafts.
+	 */
+	onManualPassReturnedInput(messages: readonly AgentMessage[]): void {
+		const entries = messages.filter(isRestorableQueuedMessage).map(toRestoredQueuedMessage);
+		this.ctx.returnQueuedInputToEditor(entries, "Queued input returned to the editor");
+	}
+
+	/**
+	 * Whether a prompt the session dropped is the turn-starting prompt of a release walk. The walk hands that prompt
+	 * back to the editor itself, ahead of the batch items that followed it, so the batch comes back once, in order.
+	 */
+	claimsDroppedReleasePrompt(prompt: DroppedPrompt): boolean {
+		return prompt.dropKey !== undefined && this.#releaseDropKeys.has(prompt.dropKey);
+	}
+
+	/** Whether `text` runs an extension's slash command (the session runs it locally, as `prompt` routes it). */
+	#isExtensionCommand(text: string): boolean {
+		if (!text.startsWith("/")) return false;
+		const spaceIndex = text.indexOf(" ");
+		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
+		return commandName.length > 0 && this.ctx.session.extensionRunner?.getCommand(commandName) !== undefined;
+	}
+
+	/** The builtin slash command `text` runs in the TUI, if any (as `executeBuiltinSlashCommand` matches it). */
+	#builtinCommandName(text: string): string | undefined {
+		const parsed = parseSlashCommand(text);
+		if (!parsed) return undefined;
+		const command = lookupBuiltinSlashCommand(parsed.name);
+		if (!command || (parsed.args.length > 0 && !command.allowArgs)) return undefined;
+		return command.name;
+	}
+
+	/**
+	 * A queued `/compact` or `/handoff` the release walk hands to a successor record, with its parsed arguments. One
+	 * that fails a check that needs no record is not handed over: a bad `/compact` argument or a `/handoff` with
+	 * images runs in its place (the command says why), and a `/handoff` behind a running turn is refused here.
+	 */
+	#queuedMaintenanceCommand(
+		entry: CompactionQueuedMessage,
+		turnStarted: boolean,
+	): QueuedMaintenanceCommand | "refused" | undefined {
+		const name = this.#builtinCommandName(entry.text);
+		const parsed = name ? parseSlashCommand(entry.text) : null;
+		if (!parsed) return undefined;
+		if (name === "compact") {
+			const args = parseCompactArgs(parsed.args);
+			if ("error" in args) return undefined;
+			return { kind: "compact", instructions: args.instructions, mode: args.mode };
+		}
+		if (name !== "handoff" || (entry.images?.length ?? 0) > 0) return undefined;
+		if (turnStarted || this.ctx.session.isStreaming) {
+			this.ctx.showWarning("Wait for the current response to finish or abort it before handing off.");
+			return "refused";
+		}
+		return { kind: "handoff", instructions: parsed.args || undefined };
 	}
 
 	/** Move pending bash components from pending area to chat */

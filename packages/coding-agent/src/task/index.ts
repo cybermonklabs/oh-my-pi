@@ -65,6 +65,7 @@ import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { mintSessionInstanceId } from "../session/session-instance";
 import { sessionTreeStorage } from "../session/session-storage";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
 import {
@@ -1260,7 +1261,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId?: string;
 		detached: boolean;
 		acceptedModelAlias?: AcceptedModelAlias;
+		/** Session-instance id the spawn's session starts with: its job's when a job launches it, else minted here. */
+		agentInstanceId?: string;
 	}): SpawnRun {
+		const { agentId } = spawn;
+		// Fixed before the run starts, so a job that adopts the run carries the id its session will have.
+		const agentInstanceId = spawn.agentInstanceId ?? (agentId ? mintSessionInstanceId() : undefined);
 		return new SpawnRun(
 			this.#permit,
 			run =>
@@ -1277,8 +1283,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run.tools,
 					spawn.spawnCallId,
 					spawn.acceptedModelAlias,
+					agentInstanceId,
 				),
-			{ agentId: spawn.agentId, detached: spawn.detached },
+			{ agentId, detached: spawn.detached, ...(agentInstanceId ? { agentInstanceId } : {}) },
 		);
 	}
 
@@ -1863,6 +1870,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
+		// The session-instance id this launch's agent starts with, fixed before its session exists: the adopted
+		// run's own, else one this job's run takes when it launches.
+		const agentInstanceId = run ? run.identity.agentInstanceId : mintSessionInstanceId();
 		const buildFollowUpHint = async (
 			aborted: boolean,
 			budget?: { requests: number; limit: number },
@@ -1942,6 +1952,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId,
 					detached: true,
 					acceptedModelAlias,
+					agentInstanceId,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -2053,6 +2064,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			{
 				id: agentId,
 				agentId,
+				...(agentInstanceId ? { agentInstanceId } : {}),
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				widgetInputs: createTaskWidgetInputs({
@@ -2235,6 +2247,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		tools?: TextTap,
 		spawnCallId: string = toolCallId,
 		acceptedModelAlias?: AcceptedModelAlias,
+		agentInstanceId?: string,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = (params.task ?? "").trim();
@@ -2266,7 +2279,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(evalToolDescriptors ? { customTools: createEvalCustomTools(this.session, evalToolDescriptors) } : {}),
 				// `name` is the spawn handle: keep it for id allocation when this
 				// path did not pre-reserve one. Do not treat it as a HUD description.
-				identity: { id: preAllocatedId, label: params.name },
+				identity: {
+					id: preAllocatedId,
+					label: params.name,
+					...(agentInstanceId ? { instanceId: agentInstanceId } : {}),
+				},
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				spawnCallId,

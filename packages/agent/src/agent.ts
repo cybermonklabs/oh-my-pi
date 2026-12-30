@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import * as asyncHooks from "node:async_hooks";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -45,11 +46,15 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
+	eventOrderOf,
+	modelRequestOf,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
 	steeringQueueState,
 	unpairedToolCallTail,
+	withEventOrder,
+	withModelRequest,
 } from "./agent-loop";
 import {
 	type AppendOnlyContextManager,
@@ -79,6 +84,7 @@ import type {
 	AgentRouteChange,
 	AgentRouteHook,
 	AgentRouteStop,
+	AgentRunObserver,
 	AgentRunRoute,
 	AgentState,
 	AgentTool,
@@ -89,6 +95,7 @@ import type {
 	PreparedModelCall,
 	PrepareQueuedMessages,
 	ProviderContextRequest,
+	QueuedDeliveryHold,
 	QueuedMessageGate,
 	QueuedMessageQueue,
 	SpeculativeToolExecutionConfig,
@@ -100,6 +107,8 @@ import { isSoftToolRequirement } from "./types";
 
 /** The request {@link Agent.buildSideRequestContext} passes its provider-context transform. */
 const SIDE_REQUEST: ProviderContextRequest = { sideRequest: true };
+
+const executingRun = new asyncHooks.AsyncLocalStorage<{ agent: Agent; ordinal: number }>();
 
 /**
  * Default convertToLlm: Keep only LLM-compatible replay messages.
@@ -443,6 +452,12 @@ export interface AgentContinueOptions {
 	toolChoice?: ToolChoice;
 	/** A follow-up wake: the run starts only on the follow-up batch it accepts ({@link FollowUpWake}). */
 	followUpWake?: FollowUpWake;
+	/**
+	 * Called with the ordinal the run took as it claimed the agent ({@link Agent.eventOrdinal}), before any hook, gate
+	 * or setup step: every event the run emits carries it ({@link eventOrderOf}), so the claimer can tell its run's
+	 * events from another run's.
+	 */
+	onRunClaimed?: (runOrdinal: number) => void;
 }
 
 type FollowUpWake = {
@@ -507,6 +522,21 @@ interface QueuedMessageClaim {
 	controller: AbortController;
 }
 
+/** One {@link Agent.holdQueuedDelivery} hold. */
+interface QueuedDeliveryHoldState {
+	/** {@link QueuedDeliveryHold.completeStaging} ran: the hold ends once none of its staged messages is queued. */
+	stagingComplete: boolean;
+	ended: boolean;
+	resolveEnded: () => void;
+}
+
+/** A message a hold staged: an exemption from the holds, taken in staging order. */
+interface StagedQueuedMessage {
+	message: AgentMessage;
+	queue: QueuedMessageQueue;
+	hold: QueuedDeliveryHoldState;
+}
+
 /**
  * A run in flight. `model` is its route: the model the run started on, then the one its route hook installs
  * ({@link Agent.#chooseRunRoute}), then only a refit of that route ({@link Agent.refitModel}); every request of the run
@@ -528,9 +558,18 @@ function upstreamRouting(model: Model): unknown[] {
 	];
 }
 
-/** Whether `a` and `b` are one route: the same provider, model id and upstream routing. */
+/**
+ * Whether `a` and `b` are one route: the same provider, model id, API and upstream routing. The API is part of it: the
+ * history a request reads (the compaction boundary it can replay) and the provider state follow the API, and a run's
+ * history is built for its route.
+ */
 function isSameRoute(a: Model, b: Model): boolean {
-	return a.provider === b.provider && a.id === b.id && Bun.deepEquals(upstreamRouting(a), upstreamRouting(b));
+	return (
+		a.provider === b.provider &&
+		a.id === b.id &&
+		a.api === b.api &&
+		Bun.deepEquals(upstreamRouting(a), upstreamRouting(b))
+	);
 }
 
 export class Agent {
@@ -593,6 +632,17 @@ export class Agent {
 	#repeatedPerCallMessages = new RepeatedPerCallMessages();
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
+	/** Holds on the delivery of queued input ({@link holdQueuedDelivery}). */
+	#queuedDeliveryHolds = new Set<QueuedDeliveryHoldState>();
+	/** The holds' staged messages, in staging order across holds and queues ({@link #settleStagedMessages}). */
+	#stagedQueuedMessages: StagedQueuedMessage[] = [];
+	/** Takes a hold turned away, counted so a continuation knows it found held input even after the hold ended. */
+	#heldTakes = 0;
+	/**
+	 * Per run, the messages a take of that run returned while a hold was up: handed over together with other input,
+	 * they go first. Keyed by the run, so a message parked or requeued into a later run carries no rank there.
+	 */
+	#stagedTakes = new WeakMap<AbortController, WeakSet<AgentMessage>>();
 	#queuedMessageClaims: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>> = {};
 	#retryQueuedMessageClaims?: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>>;
 	/**
@@ -708,8 +758,19 @@ export class Agent {
 	#onRouteChange?: AgentRouteChange;
 	/** The stop the last run ended with when its route hook let no request go out (`agent_end.stop`). */
 	#lastRunStop?: AgentRouteStop;
+	/** Model requests this agent's loops have made ({@link modelRequests}). */
+	#modelRequests = 0;
+	/** Ordinals this agent's runs and model requests took as each started, in one sequence ({@link eventOrdinal}). */
+	#ordinals = 0;
+	/** The ordinal a continuation's run took as it claimed the agent, until its loop starts ({@link #runLoop}). */
+	#claimedRunOrdinal: number | undefined;
+	/** The newest model request whose reply has not been emitted yet: a run that throws ends on its reply. */
+	#unansweredRequest: number | undefined;
 	/** The run in flight ({@link AgentRunState}); a run that ends clears it unless a newer run replaced it. */
 	#run?: AgentRunState;
+	/** Runs that took an ordinal and have not ended, with what the observer has heard of each ({@link setRunObserver}). */
+	readonly #liveRuns = new Map<number, { sent: boolean; retired: boolean }>();
+	#runObserver?: AgentRunObserver;
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
@@ -1442,7 +1503,8 @@ export class Agent {
 		{
 			model = this.#state.model,
 			systemPrompt = this.#state.systemPrompt,
-		}: { model?: Model; systemPrompt?: string[] } = {},
+			ticket,
+		}: { model?: Model; systemPrompt?: string[]; ticket?: object } = {},
 	): Promise<Context> {
 		if (!model) throw new Error("No active model on agent");
 		const tools = this.normalizeNativeTools(model);
@@ -1452,7 +1514,11 @@ export class Agent {
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		if (this.#transformProviderContext) {
-			context = await this.#transformProviderContext(context, model, SIDE_REQUEST);
+			context = await this.#transformProviderContext(
+				context,
+				model,
+				ticket ? { ...SIDE_REQUEST, ticket } : SIDE_REQUEST,
+			);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		const sent = this.encodeDialectHistory(context.messages, model);
@@ -1533,19 +1599,33 @@ export class Agent {
 		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
 	}
 
+	/**
+	 * `options.wake`: the take of a follow-up wake, which takes nothing when a hold began while the hooks ran (staged
+	 * input stays for the hold's owner); `options.accept` is the wake's eligibility check.
+	 */
 	async #dequeueQueuedMessagesAfterHooks(
 		queue: QueuedMessageQueue,
 		signal: AbortSignal,
-		accept?: (batch: readonly AgentMessage[]) => boolean,
+		options?: { wake?: boolean; accept?: (batch: readonly AgentMessage[]) => boolean },
 	): Promise<AgentMessage[]> {
 		const queueList = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 		if (signal.aborted || queueList.length === 0) return [];
+		// Under a hold, a take with no staged message due runs no hook: it would take nothing.
+		if (this.isQueuedDeliveryHeld && this.#stagedBatch(queue, queueList).length === 0) {
+			this.#heldTakes++;
+			return [];
+		}
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
 		if (signal.aborted) {
 			this.onEmptyQueuedMessageDequeue?.();
 			return [];
 		}
-		const messages = await this.#prepareQueuedMessageBatch(queue, signal, accept);
+		if (options?.wake && this.isQueuedDeliveryHeld) {
+			this.#heldTakes++;
+			this.onEmptyQueuedMessageDequeue?.();
+			return [];
+		}
+		const messages = await this.#prepareQueuedMessageBatch(queue, signal, options?.accept);
 		if (messages.length === 0) this.onEmptyQueuedMessageDequeue?.();
 		return messages;
 	}
@@ -1557,13 +1637,20 @@ export class Agent {
 	): Promise<AgentMessage[]> {
 		for (;;) {
 			if (this.#queuedMessageClaims[queue]) return [];
+			// Read at every take, after the hooks' awaits and on every retry: under a hold only staged messages leave.
+			const held = this.isQueuedDeliveryHeld;
 			const messages =
 				queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages(accept);
 			const prepare = this.prepareQueuedMessages;
-			if (messages.length === 0) return messages;
+			if (messages.length === 0) {
+				const left = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+				if (held && left.length > 0) this.#heldTakes++;
+				return messages;
+			}
 			const runController = this.#abortController;
 			if (!prepare) {
 				this.#trackQueuedMessageDelivery({ queue, controller: runController, messages, next: 0, additional: [] });
+				if (held) this.#markStagedTake(runController, messages);
 				this.#emitQueueChanged();
 				return messages;
 			}
@@ -1576,6 +1663,16 @@ export class Agent {
 			try {
 				const preparation = await prepare(messages, preparationSignal, queue);
 				signal.throwIfAborted();
+				// A hold that started while the batch prepared turns the claim away before it commits, unless the batch
+				// is the next staged one: the `finally` puts it back at the front of its queue, still visible and editable.
+				if (
+					this.isQueuedDeliveryHeld &&
+					this.#queuedMessageClaims[queue] === claim &&
+					!this.#isNextStagedBatch(messages)
+				) {
+					this.#heldTakes++;
+					return [];
+				}
 				if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
 					const additional = preparation?.commit();
 					if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
@@ -1604,6 +1701,7 @@ export class Agent {
 							next: 0,
 							additional: additional ?? [],
 						});
+						if (held) this.#markStagedTake(runController, messages);
 						this.#emitQueueChanged();
 						return additional?.length ? [...messages, ...additional] : messages;
 					}
@@ -1622,6 +1720,14 @@ export class Agent {
 			// Selective withdrawal can leave this queue as the only way to open a continuation.
 			if (!retry || signal.aborted) return [];
 		}
+	}
+
+	/** Record `messages` as a take the run `controller` made while a hold was up ({@link #stagedTakes}). */
+	#markStagedTake(controller: AbortController | undefined, messages: readonly AgentMessage[]): void {
+		if (!controller) return;
+		let taken = this.#stagedTakes.get(controller);
+		if (!taken) this.#stagedTakes.set(controller, (taken = new WeakSet()));
+		for (const message of messages) taken.add(message);
 	}
 
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
@@ -1800,6 +1906,17 @@ export class Agent {
 	#takeAdoptedQueuedMessages(controller: AbortController): void {
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (delivery.controller === controller) delete delivery.adopted;
+		}
+	}
+
+	/**
+	 * Park again adopted input the run has not taken into a turn (a hold began after the run adopted it): no run holds
+	 * it until a run adopts it, and it keeps its preparation.
+	 */
+	#reparkAdoptedQueuedMessages(controller: AbortController, messages: readonly AgentMessage[]): void {
+		this.#handoffQueuedMessages(controller, messages);
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (delivery.controller === controller && delivery.handoff) delete delivery.adopted;
 		}
 	}
 
@@ -2088,6 +2205,73 @@ export class Agent {
 	}
 
 	/**
+	 * How many model requests this agent's loops have made: the number of the newest. Each reply carries the number of
+	 * the request it answers on its `message_end` ({@link modelRequestOf}), so a reply whose handling ends after newer
+	 * requests went out can tell that it is older.
+	 */
+	get modelRequests(): number {
+		return this.#modelRequests;
+	}
+
+	/**
+	 * The newest ordinal a run or a model request of this agent took. Each run takes one when it starts, before any gate,
+	 * hook or setup step, and each request the next when it goes out; every event a run emits carries its place
+	 * ({@link eventOrderOf}), so one that happened before a newer run or request started can tell that it is older.
+	 */
+	get eventOrdinal(): number {
+		return this.#ordinals;
+	}
+
+	/** The run executing this work, including tool calls dispatched inside a provider request. */
+	static executingRunOrdinal(agent: Agent | undefined): number | undefined {
+		const scope = executingRun.getStore();
+		if (!agent || scope?.agent !== agent) return undefined;
+		const run = agent.#liveRuns.get(scope.ordinal);
+		return run && !run.retired ? scope.ordinal : undefined;
+	}
+
+	/**
+	 * Reports what happens to each run of this agent ({@link AgentRunObserver}), synchronously, as it happens; `undefined`
+	 * stops the reports. One observer at a time; a report that throws is logged and changes nothing for the run.
+	 */
+	setRunObserver(observer: AgentRunObserver | undefined): void {
+		this.#runObserver = observer;
+	}
+
+	#reportRun(report: keyof AgentRunObserver, run: number): void {
+		const observer = this.#runObserver;
+		if (!observer) return;
+		try {
+			observer[report](run);
+		} catch (error) {
+			logger.warn("Agent run observer threw", {
+				report,
+				run,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	#runStarted(run: number): void {
+		this.#liveRuns.set(run, { sent: false, retired: false });
+		this.#reportRun("started", run);
+	}
+
+	/** Evidence that a request of `run` left ({@link AgentLoopConfig.onRequestEvidence}): reported once per run. */
+	#runSent(run: number): void {
+		const state = this.#liveRuns.get(run);
+		if (!state || state.sent || state.retired) return;
+		state.sent = true;
+		this.#reportRun("sent", run);
+	}
+
+	/** The run is over; reported once, by whichever of its `finally` blocks runs first. */
+	#runEnded(run: number): void {
+		if (!this.#liveRuns.delete(run)) return;
+		this.#reportRun("ended", run);
+	}
+
+	/**
 	 * The run's route ({@link AgentLoopConfig.chooseRoute}). A route other than the run's is installed here for the
 	 * run (its model, with the tokenizer and context window {@link setModel} fits, and its effort, with reasoning on
 	 * or off as the choice says), the host then follows it ({@link AgentRouteChange}), and the loop gets the agent's
@@ -2111,7 +2295,7 @@ export class Agent {
 		}
 		if (choice.model === from) return {};
 		const resumedTail = unpairedToolCallTail(this.#state.messages);
-		this.setModel(choice.model);
+		this.setModel(choice.model, choice.adopted === true ? { resolved: true } : undefined);
 		const to = this.#state.model ?? choice.model;
 		run.model = to;
 		const stop = await this.#onRouteChange?.({ from, to, signal });
@@ -2195,7 +2379,19 @@ export class Agent {
 		this.#missingContextMessageProvider = fn;
 	}
 
+	/**
+	 * Applies and sends an event from outside the agent's runs. An assistant reply takes an ordinal of its own as it
+	 * arrives ({@link eventOrderOf}, marked external): it comes after every run, request and external reply before it.
+	 * An event the caller stamped stays external too: nothing from outside the runs speaks for a run.
+	 */
 	emitExternalEvent(event: AgentEvent) {
+		const stamped = eventOrderOf(event);
+		if (stamped) {
+			if (!stamped.external) withEventOrder(event, { ...stamped, external: true });
+		} else if (event.type === "message_end" && event.message.role === "assistant") {
+			const ordinal = ++this.#ordinals;
+			withEventOrder(event, { run: ordinal, ordinal, external: true });
+		}
 		switch (event.type) {
 			case "message_start":
 			case "message_update":
@@ -2226,23 +2422,35 @@ export class Agent {
 	 * and a host its route choice between runs. A run in flight keeps its route: every request of the run goes to the
 	 * model it started on or its hook installed, whatever this writes meanwhile.
 	 */
-	setModel(model: Model) {
-		// Sessions may start with no model selected (`initialState.model: undefined`).
-		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
+	setModel(model: Model, options?: { resolved?: boolean }) {
+		// Sessions may start with no model selected (`initialState.model: undefined`). `options.resolved` marks a
+		// model the caller already ran the resolver on (a route hook's `adopted` choice): resolving it again would
+		// move a non-idempotent resolver off the route the caller installed.
+		const resolved = model ? (options?.resolved ? model : this.resolveModel(model)) : model;
 		this.#state.model = resolved;
 		this.#syncTokenizer(resolved);
+	}
+
+	/**
+	 * The model the agent adopts for `model` ({@link setModel}, {@link refitModel}): `model` through the model resolver
+	 * when one is set ({@link setModelResolver}), which may put it on another route. A host that compares the route
+	 * serving with a model it asks for compares this.
+	 */
+	resolveModel(model: Model): Model {
+		return this.#modelResolver ? this.#modelResolver(model) : model;
 	}
 
 	/**
 	 * Refits the agent's model with `model`, newer metadata of the same route (a context window a setting or a probe
 	 * changed), adopted through the model resolver as {@link setModel} adopts a model; a run in flight on that route goes
 	 * on with it. Returns false, and changes nothing, when `model` or the model the resolver makes of it is another
-	 * route, or the agent holds no model: a refit never changes the route, the agent's or a run's.
+	 * route ({@link isSameRoute}: another API is one), or the agent holds no model: a refit never changes the route, the
+	 * agent's or a run's, so a run's requests always read the history built for its API.
 	 */
 	refitModel(model: Model): boolean {
 		const current = this.#state.model;
 		if (!current || !isSameRoute(current, model)) return false;
-		const refitted = this.#modelResolver ? this.#modelResolver(model) : model;
+		const refitted = this.resolveModel(model);
 		if (!isSameRoute(current, refitted)) return false;
 		this.#state.model = refitted;
 		this.#syncTokenizer(refitted);
@@ -2268,7 +2476,7 @@ export class Agent {
 	 * Route every model this agent adopts through `resolver` (e.g. to fit a
 	 * shared catalog row to this agent's own settings) from now on, and refit the
 	 * current one with it ({@link refitModel}): a resolver that would move the
-	 * current model to another route (another upstream) leaves it, and a run in
+	 * current model to another route (another upstream or API) leaves it, and a run in
 	 * flight, on its route; the next model the agent adopts takes the resolver's.
 	 * `undefined` adopts models as given from now on.
 	 */
@@ -2337,8 +2545,10 @@ export class Agent {
 
 	/** Signal after a queue transition has settled its pending, claim, and
 	 *  delivery state, so AgentSession's `queue_update` coalescing observes
-	 *  a consistent snapshot across enqueue, preparation, delivery, and restore. */
+	 *  a consistent snapshot across enqueue, preparation, delivery, and restore.
+	 *  The delivery holds follow the transition first ({@link #settleStagedMessages}). */
 	#emitQueueChanged(): void {
+		this.#settleStagedMessages();
 		for (const listener of this.#queueListeners) {
 			try {
 				listener();
@@ -2431,12 +2641,16 @@ export class Agent {
 	 * Install `followUp` as the pending follow-up queue (same claim handling as
 	 * {@link replaceQueue}) and append `promoted` to the steering queue, then notify
 	 * queue listeners once. A live steering claim is left alone. Listeners never
-	 * observe the moved messages in both queues or in neither.
+	 * observe the moved messages in both queues or in neither. A promoted message a
+	 * {@link holdQueuedDelivery} hold staged stays staged, as a steer, in its staging order.
 	 */
 	moveFollowUpsToSteering(followUp: readonly AgentMessage[], promoted: readonly AgentMessage[]): void {
 		this.#followUpQueue = followUp.slice();
 		this.#cancelQueuedMessagePreparation("followUp");
 		this.#steeringQueue.push(...promoted);
+		for (const entry of this.#stagedQueuedMessages) {
+			if (entry.queue === "followUp" && promoted.includes(entry.message)) entry.queue = "steering";
+		}
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -2588,6 +2802,160 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
+	/**
+	 * Hold back the delivery of queued steering and follow-up messages until the hold ends. The queues stay visible
+	 * and editable. While any hold is up, every take (a run's opening batch, a turn boundary, live steering, end-of-run
+	 * follow-ups) returns only staged messages ({@link QueuedDeliveryHold.stage}): the oldest one across every hold and
+	 * both queues when it is in the queue taken, with the next staged messages of that queue while each is the next
+	 * staged one in "all" mode. Unstaged input is never taken, a queued steer interrupts no tool unless it is the oldest
+	 * staged message, no run adopts a batch a stopped run parked, a follow-up wake does not run, and a continuation
+	 * that found only held input ends without a run. Input a run took before the hold started (a live-steering claim,
+	 * a batch it is preparing that already committed) stays that run's. Counted: unstaged delivery resumes when the
+	 * last hold ends, which wakes the steering waiters and emits the queue change.
+	 */
+	holdQueuedDelivery(): QueuedDeliveryHold {
+		const { promise: whenEnded, resolve: resolveEnded } = Promise.withResolvers<void>();
+		const hold: QueuedDeliveryHoldState = { stagingComplete: false, ended: false, resolveEnded };
+		this.#queuedDeliveryHolds.add(hold);
+		const stagedPending = (): number =>
+			this.#stagedQueuedMessages.filter(entry => entry.hold === hold && this.#isStagedPending(entry)).length;
+		return {
+			stage: (queue, message) => this.#stageQueuedMessage(hold, queue, message),
+			completeStaging: () => {
+				if (hold.ended || hold.stagingComplete) return;
+				hold.stagingComplete = true;
+				if (stagedPending() === 0) this.#releaseQueuedDeliveryHold(hold);
+			},
+			get stagedPending() {
+				return stagedPending();
+			},
+			release: () => this.#releaseQueuedDeliveryHold(hold),
+			get ended() {
+				return hold.ended;
+			},
+			whenEnded,
+		};
+	}
+
+	/** Whether a {@link holdQueuedDelivery} hold is up. */
+	get isQueuedDeliveryHeld(): boolean {
+		return this.#queuedDeliveryHolds.size > 0;
+	}
+
+	#stageQueuedMessage(hold: QueuedDeliveryHoldState, queue: QueuedMessageQueue, message: AgentMessage): void {
+		if (hold.ended) throw new Error("The queued delivery hold has ended");
+		// A message is queued once: staging a queued message moves it.
+		this.#stagedQueuedMessages = this.#stagedQueuedMessages.filter(entry => entry.message !== message);
+		const steering = this.#steeringQueue.filter(queued => queued !== message);
+		const followUp = this.#followUpQueue.filter(queued => queued !== message);
+		(queue === "steering" ? steering : followUp).unshift(message);
+		this.#steeringQueue = steering;
+		this.#followUpQueue = followUp;
+		this.#stagedQueuedMessages.push({ message, queue, hold });
+		// Settling puts it after the earlier staged messages and wakes the steering waiters when it is due.
+		this.#emitQueueChanged();
+	}
+
+	/** End `hold` now; the last hold's end wakes every steering waiter and emits the queue change. */
+	#releaseQueuedDeliveryHold(hold: QueuedDeliveryHoldState): void {
+		if (hold.ended) return;
+		const last = this.#endQueuedDeliveryHold(hold);
+		// While another hold is up, a steer staged behind this hold's messages may be due now.
+		this.#notifySteeringWaiters();
+		if (last) this.#emitQueueChanged();
+	}
+
+	/**
+	 * End `hold`: its staged messages still queued stay at the front of their queues as ordinary input. Returns
+	 * whether it was the last hold.
+	 */
+	#endQueuedDeliveryHold(hold: QueuedDeliveryHoldState): boolean {
+		if (hold.ended) return false;
+		this.#frontStagedMessages();
+		hold.ended = true;
+		this.#queuedDeliveryHolds.delete(hold);
+		this.#stagedQueuedMessages = this.#stagedQueuedMessages.filter(entry => entry.hold !== hold);
+		hold.resolveEnded();
+		return this.#queuedDeliveryHolds.size === 0;
+	}
+
+	/**
+	 * Bring the holds up to date after a queue transition: a staged message that left its queue by any path (taken,
+	 * replaced, removed, cleared, vetoed) leaves its hold, the staged messages still queued stay at the front of their
+	 * queues in staging order, and a hold whose staging is complete ends once none of its staged messages is queued.
+	 */
+	#settleStagedMessages(): void {
+		if (this.#queuedDeliveryHolds.size === 0) return;
+		this.#stagedQueuedMessages = this.#stagedQueuedMessages.filter(entry => this.#isStagedPending(entry));
+		this.#frontStagedMessages();
+		for (const hold of this.#queuedDeliveryHolds) {
+			if (hold.stagingComplete && !this.#stagedQueuedMessages.some(entry => entry.hold === hold)) {
+				this.#endQueuedDeliveryHold(hold);
+			}
+		}
+		// A steer that became the oldest staged message, or the last hold's end, wakes the steering waiters.
+		this.#notifySteeringWaiters();
+	}
+
+	/** Move the staged messages still queued to the front of their queues, in staging order. */
+	#frontStagedMessages(): void {
+		for (const queue of ["steering", "followUp"] as const) {
+			const queued = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+			const front: AgentMessage[] = [];
+			for (const entry of this.#stagedQueuedMessages) {
+				if (entry.queue === queue && queued.includes(entry.message)) front.push(entry.message);
+			}
+			if (front.every((message, index) => queued[index] === message)) continue;
+			const staged = new Set(front);
+			const ordered = [...front, ...queued.filter(message => !staged.has(message))];
+			if (queue === "steering") this.#steeringQueue = ordered;
+			else this.#followUpQueue = ordered;
+		}
+	}
+
+	/** Whether a staged message is still in its queue, or in the batch claimed from it while that batch prepares. */
+	#isStagedPending({ message, queue }: StagedQueuedMessage): boolean {
+		const queued = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+		return queued.includes(message) || this.#queuedMessageClaims[queue]?.messages.includes(message) === true;
+	}
+
+	/**
+	 * The batch a take of `queue` returns under a hold, from `members` (the queue, or its view with a claimed batch):
+	 * the oldest staged message still queued when it is in `queue`, then the following staged messages of `queue`
+	 * while each is the next staged one: all of them in "all" mode, the rest of its group in one-at-a-time mode.
+	 */
+	#stagedBatch(queue: QueuedMessageQueue, members: readonly AgentMessage[]): AgentMessage[] {
+		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
+		const batch: AgentMessage[] = [];
+		for (const entry of this.#stagedQueuedMessages) {
+			if (!this.#isStagedPending(entry)) continue;
+			if (entry.queue !== queue || !members.includes(entry.message)) break;
+			const previous = batch.at(-1);
+			if (previous && mode !== "all" && !this.#queuedMessageGrouping?.(previous, entry.message)) break;
+			batch.push(entry.message);
+		}
+		return batch;
+	}
+
+	/** Whether `messages` are the oldest staged messages still queued, in staging order. */
+	#isNextStagedBatch(messages: readonly AgentMessage[]): boolean {
+		let index = 0;
+		for (const entry of this.#stagedQueuedMessages) {
+			if (index === messages.length) break;
+			if (!this.#isStagedPending(entry)) continue;
+			if (entry.message !== messages[index]) return false;
+			index++;
+		}
+		return index === messages.length;
+	}
+
+	/** Whether a steering take would return input now: under a hold, only when the oldest staged message is a steer. */
+	#hasDeliverableSteering(): boolean {
+		return this.isQueuedDeliveryHeld
+			? this.#stagedBatch("steering", this.#steeringQueue).length > 0
+			: this.#steeringQueue.length > 0;
+	}
+
 	hasQueuedMessages(): boolean {
 		return (
 			this.#steeringQueue.length > 0 ||
@@ -2680,16 +3048,19 @@ export class Agent {
 
 	/**
 	 * Non-consuming view of the batch the next dequeue of `queue` takes in its delivery mode (one-at-a-time grouping
-	 * included), before any {@link queuedMessageGate} veto.
+	 * included), before any {@link queuedMessageGate} veto; under a {@link holdQueuedDelivery} hold, its staged batch.
 	 */
 	peekNextQueuedBatch(queue: QueuedMessageQueue): AgentMessage[] {
+		const pending = queue === "steering" ? this.peekSteeringQueue() : this.peekFollowUpQueue();
+		if (this.isQueuedDeliveryHeld) return this.#stagedBatch(queue, pending);
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		return this.#dequeueMessages(queue === "steering" ? this.peekSteeringQueue() : this.peekFollowUpQueue(), mode);
+		return this.#dequeueMessages(pending, mode);
 	}
 
 	/** Preview the next follow-up delivery unit without claiming it or running the queue gate. */
 	peekNextFollowUpBatch(): readonly AgentMessage[] {
 		const queue = this.peekFollowUpQueue();
+		if (this.isQueuedDeliveryHeld) return this.#stagedBatch("followUp", queue);
 		return this.#followUpMode === "all" ? queue : this.#dequeueMessages(queue, this.#followUpMode);
 	}
 
@@ -2728,7 +3099,10 @@ export class Agent {
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue, accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		// Under a hold a take returns only staged messages (see #stagedBatch).
+		const next = (pending: readonly AgentMessage[]): AgentMessage[] =>
+			this.isQueuedDeliveryHeld ? this.#stagedBatch(queue, pending) : this.#dequeueMessages(pending, mode);
+		let batch = next(queue === "steering" ? this.#steeringQueue : this.#followUpQueue);
 		const gate = this.queuedMessageGate;
 		if (!accept && !gate) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
@@ -2750,7 +3124,7 @@ export class Agent {
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
-			batch = this.#dequeueMessages(kept, mode);
+			batch = next(kept);
 		}
 		if (claimedEarlier) {
 			const final = new Set(batch);
@@ -2763,14 +3137,21 @@ export class Agent {
 
 	#dequeueSteeringMessages(): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("steering");
-		this.#steeringQueue = this.#steeringQueue.slice(messages.length);
+		this.#steeringQueue = this.#withoutTakenBatch(this.#steeringQueue, messages);
 		return messages;
 	}
 
 	#dequeueFollowUpMessages(accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("followUp", accept);
-		if (messages.length > 0) this.#followUpQueue = this.#followUpQueue.slice(messages.length);
+		if (messages.length > 0) this.#followUpQueue = this.#withoutTakenBatch(this.#followUpQueue, messages);
 		return messages;
+	}
+
+	/** `queue` without the batch a take returned: its head, or under a hold its staged messages, wherever they are. */
+	#withoutTakenBatch(queue: AgentMessage[], batch: readonly AgentMessage[]): AgentMessage[] {
+		if (!this.isQueuedDeliveryHeld) return queue.slice(batch.length);
+		const taken = new Set(batch);
+		return queue.filter(message => !taken.has(message));
 	}
 
 	/**
@@ -2820,7 +3201,9 @@ export class Agent {
 	 * tool watcher never survives the tool batch that owns it.
 	 */
 	#waitForSteeringMessages(signal?: AbortSignal): Promise<void> {
-		if (this.#steeringQueue.length > 0 || signal?.aborted) return Promise.resolve();
+		// A steer a take would not return (held) does not resolve the wait: the watcher would take nothing and wait
+		// again at once.
+		if (this.#hasDeliverableSteering() || signal?.aborted) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const onAbort = (): void => resolve();
 		this.#steeringWaiters.add(resolve);
@@ -2832,11 +3215,19 @@ export class Agent {
 	}
 
 	#notifySteeringWaiters(): void {
+		// Under a hold a waiter wakes only for a steer a take returns; the last hold's end wakes every waiter.
+		if (this.isQueuedDeliveryHeld && !this.#hasDeliverableSteering()) return;
 		const waiters = [...this.#steeringWaiters];
 		for (const resolve of waiters) resolve();
 	}
 
 	reset() {
+		// Every run still live is left behind: it sends nothing more (its dispatch hold refuses), and the observer hears it.
+		for (const [run, state] of this.#liveRuns) {
+			if (state.retired) continue;
+			state.retired = true;
+			this.#reportRun("retired", run);
+		}
 		if (this.#queuedMessageClaims.steering || this.#queuedMessageClaims.followUp) {
 			this.#abortController?.abort();
 			this.#abortController = undefined;
@@ -2931,6 +3322,10 @@ export class Agent {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
+		// Whether a hold turned away a take of this continuation (even if it has ended since) or holds what is queued.
+		const heldTakesAtStart = this.#heldTakes;
+		const foundHeldInput = (): boolean =>
+			this.#heldTakes !== heldTakesAtStart || (this.isQueuedDeliveryHeld && this.hasQueuedMessages());
 
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#runningPrompt = promise;
@@ -2940,8 +3335,13 @@ export class Agent {
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
+		// The run's ordinal, taken as it claims the agent: before the dequeue and preparation hooks below.
+		const runOrdinal = ++this.#ordinals;
+		this.#claimedRunOrdinal = runOrdinal;
+		this.#runStarted(runOrdinal);
 
 		try {
+			options?.onRunClaimed?.(runOrdinal);
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const firstTurnToolChoice = options?.toolChoice;
 			const followUpWake = options?.followUpWake;
@@ -2960,7 +3360,10 @@ export class Agent {
 					}
 				}
 			}
-			if (!followUpWake && this.hasHandedOffQueuedMessages()) {
+			if (!followUpWake && this.isQueuedDeliveryHeld && this.hasHandedOffQueuedMessages()) {
+				// A batch a stopped run parked is queued input too: a hold keeps it parked while staged input goes first.
+				this.#heldTakes++;
+			} else if (!followUpWake && this.hasHandedOffQueuedMessages()) {
 				// A model-return continuation can start on an assistant tail because
 				// its opening inputs still belong to the queue, not the transcript.
 				await this.#runLoop(unpairedToolCallTail(messages) ? undefined : [], { firstTurnToolChoice }, signal, true);
@@ -2969,14 +3372,18 @@ export class Agent {
 			if (followUpWake) {
 				// This wake is authorized only by its opening input, not by prior
 				// history or a different batch left behind after a withdrawal.
-				if (unpairedToolCallTail(messages)) return;
+				// Under a hold no wake runs: the hold's holder delivers staged input, and unstaged input waits.
+				if (unpairedToolCallTail(messages) || this.isQueuedDeliveryHeld) return;
 				const parked = this.peekHandedOffQueuedBatch("followUp");
 				if (parked) {
 					const queued = this.#followUpMode === "all" ? this.peekNextFollowUpBatch() : [];
 					if (!followUpWake.accept(queued.length ? [...parked, ...queued] : parked)) return;
 					const batch = queued.length
-						? await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal)
+						? await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, { wake: true })
 						: [];
+					// A hold that began while the take's hooks ran keeps the wake from starting: the parked batch it
+					// would open on stays parked.
+					if (this.isQueuedDeliveryHeld) return;
 					const current = this.peekHandedOffQueuedBatch("followUp");
 					const eligible = current && (batch.length ? [...current, ...batch] : current);
 					if (eligible && followUpWake.accept(eligible) && this.#abortController === continuationAbortController) {
@@ -2992,7 +3399,10 @@ export class Agent {
 					}
 					return;
 				}
-				const batch = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, followUpWake.accept);
+				const batch = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, {
+					wake: true,
+					accept: followUpWake.accept,
+				});
 				if (batch.length > 0 && this.#abortController === continuationAbortController) {
 					await this.#runLoop(
 						[],
@@ -3035,6 +3445,9 @@ export class Agent {
 					);
 					return;
 				}
+				// Input that is only held is not missing: end without a run, as a drain that found the queue empty
+				// would, so the caller neither reports a failure nor blocks the queue for the hold's end.
+				if (foundHeldInput()) return;
 				throw new Error("No messages to continue from");
 			}
 			if (messages[messages.length - 1].role === "assistant") {
@@ -3071,13 +3484,17 @@ export class Agent {
 					return;
 				}
 
+				if (foundHeldInput()) return;
 				throw new Error("Cannot continue from message role: assistant");
 			}
 
 			await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
 		} finally {
+			// The run is over, whether or not a loop ran (a claim that dequeued nothing, a throw before the loop).
+			this.#runEnded(runOrdinal);
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
+			if (this.#claimedRunOrdinal === runOrdinal) this.#claimedRunOrdinal = undefined;
 			if (this.#abortController === continuationAbortController) {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
@@ -3118,6 +3535,28 @@ export class Agent {
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
+		// The run's place among this agent's runs and requests, taken before any gate, hook or setup step (a continuation
+		// took it as it claimed the agent). Every event the run emits carries it: the run's ordinal, that of the newest
+		// request it began, and the request a reply answers.
+		const claimedOrdinal = runStateClaimed ? this.#claimedRunOrdinal : undefined;
+		this.#claimedRunOrdinal = undefined;
+		const runOrdinal = claimedOrdinal ?? ++this.#ordinals;
+		// A continuation's claim reported its run; a prompt's run starts here (see the `try` below).
+		const ownsRunReport = claimedOrdinal === undefined;
+		let runNewestOrdinal = runOrdinal;
+		const requestOrdinals = new Map<number, number>();
+		const stamp = <E extends AgentEvent>(event: E): E => {
+			const request = modelRequestOf(event);
+			if (request === undefined) return withEventOrder(event, { run: runOrdinal, ordinal: runNewestOrdinal });
+			return withEventOrder(event, {
+				run: runOrdinal,
+				ordinal: requestOrdinals.get(request) ?? runNewestOrdinal,
+				request,
+			});
+		};
+		// Every event the run emits goes through this one path, bound to the run: an emission that ends late (a Cursor
+		// result transform awaited past a reset and a newer run) still carries this run's place.
+		const emit = (event: AgentEvent): void => this.#emit(stamp(event));
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
 
@@ -3131,7 +3570,10 @@ export class Agent {
 		const resolveRun = this.#resolveRunningPrompt;
 		const loopAbortController = this.#abortController;
 		if (!loopAbortController) throw new Error("Agent run state was not initialized");
-		let handedOff = this.#adoptHandedOffQueuedMessages(loopAbortController);
+		// A hold keeps a batch a stopped run parked out of the run until the run's first poll with no hold (see
+		// #continue and getSteeringMessages below).
+		let parkedHeldBack = this.isQueuedDeliveryHeld;
+		let handedOff = parkedHeldBack ? undefined : this.#adoptHandedOffQueuedMessages(loopAbortController);
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
@@ -3334,6 +3776,14 @@ export class Agent {
 					return this.commitInputThinking?.(messages, requestModel);
 				}
 			},
+			onRequestEvidence: () => this.#runSent(runOrdinal),
+			isRunRetired: () => this.#liveRuns.get(runOrdinal)?.retired === true,
+			beginModelRequest: () => {
+				this.#unansweredRequest = ++this.#modelRequests;
+				runNewestOrdinal = ++this.#ordinals;
+				requestOrdinals.set(this.#modelRequests, runNewestOrdinal);
+				return this.#modelRequests;
+			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal, call) => {
@@ -3412,10 +3862,20 @@ export class Agent {
 				const opening = openingBatch;
 				openingBatch = undefined;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
-				const transferred = handedOff?.filter(
+				// Parked input a hold kept out of the run joins it at its first poll with no hold, in its order.
+				if (parkedHeldBack && !this.isQueuedDeliveryHeld) {
+					parkedHeldBack = false;
+					handedOff = this.#adoptHandedOffQueuedMessages(loopAbortController);
+				}
+				let transferred = handedOff?.filter(
 					message => !withdrawn?.has(message) && this.#isUndeliveredQueuedMessage(message),
 				);
-				if (handedOff) this.#takeAdoptedQueuedMessages(loopAbortController);
+				if (transferred?.length && this.isQueuedDeliveryHeld) {
+					// Adopted before a hold began and still undelivered: parked again while the hold is up.
+					this.#reparkAdoptedQueuedMessages(loopAbortController, transferred);
+					transferred = undefined;
+					parkedHeldBack = true;
+				} else if (handedOff) this.#takeAdoptedQueuedMessages(loopAbortController);
 				handedOff = undefined;
 				// A newly queued steer follows a transferred batch. Preserve the
 				// existing one-at-a-time boundary for an ordinary opening steer.
@@ -3424,8 +3884,12 @@ export class Agent {
 				if (!transferred?.length && !opening?.messages.length) return steering;
 				const inputs = [...(transferred ?? []), ...(opening?.messages ?? []), ...steering];
 				if (transferred?.length) {
+					// Input this run's takes let through under a hold goes first (a staged batch ahead of parked input);
+					// the rest keeps its queue order.
+					const stagedTakes = this.#stagedTakes.get(loopAbortController);
 					inputs.sort(
 						(a, b) =>
+							Number(!stagedTakes?.has(a)) - Number(!stagedTakes?.has(b)) ||
 							(this.#queuedMessageOrder.get(a) ?? Infinity) - (this.#queuedMessageOrder.get(b) ?? Infinity),
 					);
 				}
@@ -3475,13 +3939,17 @@ export class Agent {
 				this.onInputMessagesEmitted?.(emitted, replacements, forProvider);
 				if (omitted && this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 			},
+			// Under a hold only the oldest staged message, when it is a steer, counts as queued: no tool interrupt
+			// and no live-steering take for anything else.
 			hasSteeringMessages: () =>
-				steeringQueueState(
-					this.#steeringQueue,
-					this.#steeringMode === "one-at-a-time"
-						? Math.min(1, this.#steeringQueue.length)
-						: this.#steeringQueue.length,
-				),
+				this.isQueuedDeliveryHeld
+					? steeringQueueState(this.#stagedBatch("steering", this.#steeringQueue))
+					: steeringQueueState(
+							this.#steeringQueue,
+							this.#steeringMode === "one-at-a-time"
+								? Math.min(1, this.#steeringQueue.length)
+								: this.#steeringQueue.length,
+						),
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
 			onLiveSteeringSent: messages => this.#markLiveSteeringSent(messages),
@@ -3503,14 +3971,23 @@ export class Agent {
 		const completedToolCallIds = new Set<string>();
 		let turnOpen = false;
 
+		if (ownsRunReport) this.#runStarted(runOrdinal);
 		try {
 			options?.dequeued?.onClaimed?.();
-			const stream = messages
-				? agentLoop(messages, context, config, loopSignal, this.streamFn)
-				: agentLoopContinue(context, config, loopSignal, this.streamFn);
+			// A request a superseded run left unanswered is not this run's.
+			this.#unansweredRequest = undefined;
+			const streamFn = this.streamFn;
+			const stream = executingRun.run({ agent: this, ordinal: runOrdinal }, () =>
+				messages
+					? agentLoop(messages, context, config, loopSignal, streamFn)
+					: agentLoopContinue(context, config, loopSignal, streamFn),
+			);
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
+				// A run `reset()` left behind is not the agent's any more: what it still emits reaches neither the
+				// transcript nor the listeners (its end is still reported, in the `finally` below).
+				if (this.#liveRuns.get(runOrdinal)?.retired) continue;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (event.type === "message_start" || event.type === "message_end") {
 					if (this.#withdrawnMessages.get(loopAbortController)?.has(event.message)) continue;
@@ -3541,10 +4018,16 @@ export class Agent {
 
 					case "message_end":
 						partial = null;
+						if (modelRequestOf(event) === this.#unansweredRequest) this.#unansweredRequest = undefined;
 						// Check if this is an assistant message with buffered Cursor tool results.
 						// If so, split the message to emit tool results at the correct position.
 						if (event.message.role === "assistant" && this.#cursorToolResultBuffer.length > 0) {
-							await this.#emitCursorSplitAssistantMessage(event.message as AssistantMessage);
+							await this.#emitCursorSplitAssistantMessage(
+								event.message as AssistantMessage,
+								modelRequestOf(event),
+								emit,
+								() => this.#abortController === loopAbortController && !this.#liveRuns.get(runOrdinal)?.retired,
+							);
 							continue; // Skip default emit - split method handles everything
 						}
 						this.#state.streamMessage = null;
@@ -3574,11 +4057,17 @@ export class Agent {
 				}
 
 				// Emit to listeners
-				this.#emit(event);
+				emit(event);
 			}
 
-			// Handle any remaining partial message
-			if (partial && partial.role === "assistant" && Array.isArray(partial.content) && partial.content.length > 0) {
+			// Handle any remaining partial message (a run a reset left behind appends nothing)
+			if (
+				partial &&
+				partial.role === "assistant" &&
+				Array.isArray(partial.content) &&
+				partial.content.length > 0 &&
+				!this.#liveRuns.get(runOrdinal)?.retired
+			) {
 				const onlyEmpty = !partial.content.some(
 					c =>
 						(c.type === "thinking" && c.thinking.trim().length > 0) ||
@@ -3595,6 +4084,12 @@ export class Agent {
 			}
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
+			// A run a reset left behind (its hold refused with `RunRetiredError`, say) writes no reply into the history the
+			// reset cleared.
+			if (this.#liveRuns.get(runOrdinal)?.retired) return;
+			// The run ends on the reply to the request it was making, if it made one: that request's number goes with it.
+			const request = this.#unansweredRequest;
+			this.#unansweredRequest = undefined;
 			const stoppedForAbort = loopSignal.aborted;
 			const errorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
@@ -3621,7 +4116,11 @@ export class Agent {
 			const pendingTransforms = this.#cursorToolResultBuffer
 				.filter(entry => entry.pending !== undefined)
 				.map(entry => entry.pending);
-			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
+			if (pendingTransforms.length > 0) {
+				await Promise.all(pendingTransforms);
+				// A reset (or a newer run) during that wait: this run writes nothing more.
+				if (this.#abortController !== loopAbortController || this.#liveRuns.get(runOrdinal)?.retired) return;
+			}
 			const bufferedCursorResults = this.#cursorToolResultBuffer.map(({ toolResult }) => toolResult);
 			const bufferedCursorContext = joinAdditionalContext(
 				this.#cursorToolResultBuffer.map(({ additionalContext }) => additionalContext),
@@ -3663,24 +4162,24 @@ export class Agent {
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {
-					this.#emit({ type: "turn_start" });
+					emit({ type: "turn_start" });
 					turnOpen = true;
 				}
 				if (!hadAssistantStart) {
 					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
+					emit({ type: "message_start", message: errorMsg });
 				}
 				this.#state.streamMessage = null;
 				this.appendMessage(errorMsg);
 				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				emit(withModelRequest({ type: "message_end", message: errorMsg }, request));
 				const toolResults: ToolResultMessage[] = [];
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
 				for (const toolResult of bufferedCursorResults) {
 					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					emit({ type: "message_start", message: toolResult });
+					emit({ type: "message_end", message: toolResult });
 					toolResults.push(toolResult);
 				}
 				for (const block of errorMsg.content) {
@@ -3688,14 +4187,14 @@ export class Agent {
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
 					// The provider's text, so `details` only — never the model's view.
 					const toolResult = createSyntheticToolResultMessage(block, "error", { upstreamError: errorMessage });
-					this.#emit({
+					emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,
 						toolName: block.name,
 						args: block.arguments,
 						intent: block.intent,
 					});
-					this.#emit({
+					emit({
 						type: "tool_execution_end",
 						toolCallId: block.id,
 						toolName: block.name,
@@ -3703,34 +4202,36 @@ export class Agent {
 						isError: true,
 					});
 					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					emit({ type: "message_start", message: toolResult });
+					emit({ type: "message_end", message: toolResult });
 					toolResults.push(toolResult);
 				}
 				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults];
 				if (bufferedCursorContext !== undefined) {
-					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext));
+					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext, emit));
 				}
-				this.#emit({ type: "turn_end", message: errorMsg, toolResults });
+				emit({ type: "turn_end", message: errorMsg, toolResults });
 				turnOpen = false;
-				this.#emit({ type: "agent_end", messages: agentEndMessages });
+				emit({ type: "agent_end", messages: agentEndMessages });
 			} else {
 				// Context hooks can reject on abort before provider streaming starts.
 				// Publish the boundary just like a streaming abort so subscribers can
 				// persist it and recover the interrupted turn after a reload.
-				if (!turnOpen) this.#emit({ type: "turn_start" });
+				if (!turnOpen) emit({ type: "turn_start" });
 				if (!hadAssistantStart) {
 					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
+					emit({ type: "message_start", message: errorMsg });
 				}
 				this.#state.streamMessage = null;
 				this.appendMessage(errorMsg);
 				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
-				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
-				this.#emit({ type: "agent_end", messages: [errorMsg] });
+				emit(withModelRequest({ type: "message_end", message: errorMsg }, request));
+				emit({ type: "turn_end", message: errorMsg, toolResults: [] });
+				emit({ type: "agent_end", messages: [errorMsg] });
 			}
 		} finally {
+			// Before the prompt resolves: whoever waits on it finds the run's end reported.
+			this.#runEnded(runOrdinal);
 			this.#isPaused = false;
 			if (this.#run === run) this.#run = undefined;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
@@ -3747,7 +4248,12 @@ export class Agent {
 		}
 	}
 
+	/**
+	 * Sends `e` to the listeners, stamped with its place ({@link eventOrderOf}): a run's events come stamped through that
+	 * run's own emitter; any other event is stamped external, at the agent's newest ordinal.
+	 */
 	#emit(e: AgentEvent) {
+		if (!eventOrderOf(e)) withEventOrder(e, { run: this.#ordinals, ordinal: this.#ordinals, external: true });
 		for (const listener of this.#listeners) {
 			try {
 				const result = listener(e) as unknown;
@@ -3781,7 +4287,14 @@ export class Agent {
 	 * toolCall blocks; it also copied `preambleText` into every text block on
 	 * multi-text turns, producing duplicated text on replay.
 	 */
-	async #emitCursorSplitAssistantMessage(assistantMessage: AssistantMessage): Promise<void> {
+	async #emitCursorSplitAssistantMessage(
+		assistantMessage: AssistantMessage,
+		request: number | undefined,
+		/** The emitter of the run the message ends: it stamps that run's place ({@link eventOrderOf}). */
+		emit: (event: AgentEvent) => void,
+		/** Whether the run still owns the agent after the transforms' wait (a reset or a newer run ends that). */
+		stillOwns: () => boolean,
+	): Promise<void> {
 		const buffer = this.#cursorToolResultBuffer;
 		this.#cursorToolResultBuffer = [];
 		this.#cursorToolResultDrain = buffer;
@@ -3789,20 +4302,23 @@ export class Agent {
 			// Keep the detached batch observable while its transforms finish.
 			const pending = buffer.filter(entry => entry.pending !== undefined).map(entry => entry.pending);
 			if (pending.length > 0) await Promise.all(pending);
+			// A reset or a newer run during that wait: the retired run appends and emits nothing more.
+			if (!stillOwns()) return;
 
 			this.#state.streamMessage = null;
 			this.appendMessage(assistantMessage);
-			this.#emit({ type: "message_end", message: assistantMessage });
+			emit(withModelRequest({ type: "message_end", message: assistantMessage }, request));
 
 			for (const { toolResult } of buffer) {
-				this.#emit({ type: "message_start", message: toolResult });
+				emit({ type: "message_start", message: toolResult });
 				this.appendMessage(toolResult);
-				this.#emit({ type: "message_end", message: toolResult });
+				emit({ type: "message_end", message: toolResult });
 			}
 			const additionalContext = joinAdditionalContext(buffer.map(entry => entry.additionalContext));
-			if (additionalContext !== undefined) this.#emitCursorAdditionalContext(additionalContext);
+			if (additionalContext !== undefined) this.#emitCursorAdditionalContext(additionalContext, emit);
 		} finally {
-			this.#cursorToolResultDrain = undefined;
+			// Clear only this batch's drain record: a newer run's drain stays.
+			if (this.#cursorToolResultDrain === buffer) this.#cursorToolResultDrain = undefined;
 		}
 	}
 
@@ -3812,11 +4328,11 @@ export class Agent {
 	 * those tools server-side mid-stream, so the context reaches the next
 	 * provider request instead of the current one.
 	 */
-	#emitCursorAdditionalContext(text: string): AgentMessage {
+	#emitCursorAdditionalContext(text: string, emit: (event: AgentEvent) => void): AgentMessage {
 		const message = createAdditionalContextMessage(text);
-		this.#emit({ type: "message_start", message });
+		emit({ type: "message_start", message });
 		this.appendMessage(message);
-		this.#emit({ type: "message_end", message });
+		emit({ type: "message_end", message });
 		return message;
 	}
 }

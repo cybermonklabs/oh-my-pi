@@ -56,11 +56,18 @@ function extractionDependencies(
 	} as unknown as ModelRegistry;
 	const session = {
 		isDisposed: false,
-		messages,
 		sessionId,
 		sessionManager: { getCwd: () => cwd },
+		// The request builder's build is `messages`; its sender is `completeSimple`, which each test spies on.
+		sendFromCommitted: (_path: string, send: (request: object) => Promise<unknown>) =>
+			send({
+				messages,
+				completeImpl: (...args: Parameters<typeof ai.completeSimple>) => ai.completeSimple(...args),
+			}),
 	} as unknown as AgentSession;
-	return { modelRegistry, session, settings };
+	const message = messages.at(-1);
+	if (!message) throw new Error("Expected the prompt the extraction reads");
+	return { modelRegistry, session, settings, message };
 }
 
 afterEach(() => {
@@ -125,6 +132,7 @@ describe("maybeStartSharpshooterExtraction", () => {
 			modelRegistry: deps.modelRegistry,
 			session: deps.session,
 			settings: deps.settings,
+			message: deps.message,
 		});
 		await called.promise;
 		maybeStartSharpshooterExtraction({
@@ -132,6 +140,7 @@ describe("maybeStartSharpshooterExtraction", () => {
 			modelRegistry: deps.modelRegistry,
 			session: deps.session,
 			settings: deps.settings,
+			message: deps.message,
 		});
 
 		expect(completion).toHaveBeenCalledTimes(1);
@@ -210,6 +219,7 @@ describe("maybeStartSharpshooterExtraction", () => {
 				modelRegistry: deps.modelRegistry,
 				session: deps.session,
 				settings: deps.settings,
+				message: deps.message,
 			});
 			await flushSharpshooterExtraction(deps.session);
 
@@ -251,6 +261,7 @@ describe("maybeStartSharpshooterExtraction", () => {
 					modelRegistry: deps.modelRegistry,
 					session: deps.session,
 					settings: deps.settings,
+					message: deps.message,
 				}),
 			).not.toThrow();
 			await flushSharpshooterExtraction(deps.session);

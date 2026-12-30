@@ -20,8 +20,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
-import { getLogsDir, localDay } from "./dirs";
-import { RotatingFileSink } from "./logger/rotating-file";
+import { getLogPath, getLogsDir, localDay } from "./dirs";
+import {
+	appendLogRecord,
+	type LogFileWrite,
+	type RotationContinuation,
+	RotatingFileSink,
+} from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { setStderrRedirectTarget } from "./stderr-guard";
 import { drainModuleLoadEvents } from "./timing-buffer";
@@ -37,8 +42,41 @@ export interface LogEvent {
 	readonly timestamp: Date;
 }
 
+/**
+ * Where a record got on its way to this process's log file ({@link RotatingFileSink}'s own
+ * answer). Its full contract, and what it does NOT promise, is on the type itself; in short:
+ *
+ * - `"written"`: the whole record was appended to the descriptor the active log pathname named
+ *   around the write. IT IS NOT A GUARANTEE THAT A READER OF THAT NAME WILL FIND IT — the name
+ *   can be re-pointed around any check — so a caller needing that reads the record back from
+ *   {@link activeLogPath}.
+ * - `"failed"`: the record is not in that file, or not whole: the write threw (a directory that
+ *   cannot be written, a full disk), took less than the whole record, or the sink is closed.
+ * - `"unknown"`: nothing could be said. No file transport, a level the file does not take, a
+ *   record still buffered, a thread that forwards its records, or a replacement the sink could
+ *   neither confirm nor rule out.
+ *
+ * A caller that must not stay silent about something (a subagent's death) treats `"failed"` and
+ * `"unknown"` as "not on disk", and `"written"` as "worth reading back" — never as the reading.
+ *
+ * The asymmetry is deliberate: any of the three can accompany a record that did land whole, and
+ * a caller acting on that writes one duplicate, which is safe; silence is not. Only the file
+ * transport's own outcome decides this — a console transport that fails after the file took the
+ * record does not turn `"written"` into `"failed"`.
+ */
+export type { LogFileWrite } from "./logger/rotating-file";
+
+/**
+ * What a sink receives: the record, and where it got with this process's log file by the time the
+ * sink runs ({@link LogFileWrite}). The file write is tried before the sinks, so `file` is its
+ * outcome, not a prediction.
+ */
+export interface SinkLogEvent extends LogEvent {
+	readonly file: LogFileWrite;
+}
+
 /** Receives each structured log event after the local transport path runs. */
-export type LogSink = (event: LogEvent) => void;
+export type LogSink = (event: SinkLogEvent) => void;
 
 /**
  * Destination that takes this thread's log records in place of its own
@@ -76,6 +114,9 @@ export function setLogForwarder(forwarder: LogForwarder | undefined): void {
  * to the local transports with its own timestamp, then handed to the sinks. Its
  * context is taken as is; the caller's enclosing {@link withContext} is not
  * merged in. On a thread that forwards itself, the record is forwarded on.
+ *
+ * The sinks are told where the record got with this process's log file: a worker's record is
+ * written here, so this is the only place that can say whether it reached the file.
  */
 export function emitForeign(event: LogEvent): void {
 	const forwarder = logForwarder;
@@ -87,12 +128,14 @@ export function emitForeign(event: LogEvent): void {
 		}
 		return;
 	}
+	let file: LogFileWrite = "failed";
 	try {
-		emitLocally(event.level, event.message, event.context, event.timestamp);
+		file = emitLocally(event.level, event.message, event.context, event.timestamp);
 	} catch {
-		// Silently ignore logging failures
+		// Silently ignore logging failures; the sinks still get the record, and `file` says the
+		// log file does not hold it.
 	}
-	dispatchToSinks(event);
+	dispatchToSinks({ ...event, file });
 }
 
 /** Forward one record logged on this thread; never throws. */
@@ -145,7 +188,12 @@ export function registerLogSink(sink: LogSink): () => void {
 	};
 }
 
-function emitToSinks(level: LogLevel, message: string, context: Record<string, unknown> | undefined): void {
+function emitToSinks(
+	level: LogLevel,
+	message: string,
+	context: Record<string, unknown> | undefined,
+	file: LogFileWrite,
+): void {
 	if (logSinks.size === 0) return;
 	// The enclosing {@link withContext} fields reach sinks as they reach the file;
 	// call-site fields win, and a record outside any context keeps its own object.
@@ -158,10 +206,10 @@ function emitToSinks(level: LogLevel, message: string, context: Record<string, u
 			// A throwing getter must not turn a log call into a failure; sinks get the call's own fields.
 		}
 	}
-	dispatchToSinks({ level, message, context: merged, timestamp: new Date() });
+	dispatchToSinks({ level, message, context: merged, timestamp: new Date(), file });
 }
 
-function dispatchToSinks(event: LogEvent): void {
+function dispatchToSinks(event: SinkLogEvent): void {
 	if (logSinks.size === 0) return;
 	for (const sink of logSinks) {
 		try {
@@ -189,6 +237,11 @@ const RETAINED_STALE_LOG_DAYS = 5;
  * hash-named audits past the same window. Live PID namespaces are never
  * touched. The calendar-day boundary preserves daily diagnostic coverage while
  * bounding completed-process storage and scans.
+ *
+ * A run's parts name each other (see {@link rotationContinuationRecord}), and
+ * this sweep can remove a part two survivors point at. Every file it keeps of
+ * a run it took parts from therefore ends with one record naming what is gone,
+ * so a reader follows a pointer into a stated gap instead of into nothing.
  */
 function pruneStaleProcessLogs(dir: string): void {
 	let entries: fs.Dirent[];
@@ -206,6 +259,15 @@ function pruneStaleProcessLogs(dir: string): void {
 	const cutoffMs = cutoff.getTime();
 
 	const staleLogsByProcessDay = new Map<string, Array<{ path: string; rollover: number }>>();
+	/** Parts this sweep removed, and parts it kept, by PID: a run's chain spans its days. */
+	const removedByPid = new Map<string, string[]>();
+	const keptByPid = new Map<string, string[]>();
+	const noteRemoved = (pidText: string, filePath: string): void => {
+		removedByPid.set(pidText, [...(removedByPid.get(pidText) ?? []), path.basename(filePath)]);
+	};
+	const noteKept = (pidText: string, filePath: string): void => {
+		keptByPid.set(pidText, [...(keptByPid.get(pidText) ?? []), filePath]);
+	};
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
 		const entryPath = path.join(dir, entry.name);
@@ -233,7 +295,8 @@ function pruneStaleProcessLogs(dir: string): void {
 		}
 		if (!logMatch?.[1]) continue;
 		if (logMatch[1] < cutoffDate || logMatch[1] > currentDate) {
-			removeBestEffort(entryPath);
+			// A peer sweep may have removed it first; only what this call removed is named.
+			if (removeBestEffort(entryPath)) noteRemoved(pidText, entryPath);
 			continue;
 		}
 
@@ -246,8 +309,12 @@ function pruneStaleProcessLogs(dir: string): void {
 		staleLogsByProcessDay.set(key, staleLogs);
 	}
 
-	for (const staleLogs of staleLogsByProcessDay.values()) {
-		if (staleLogs.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) continue;
+	for (const [key, staleLogs] of staleLogsByProcessDay) {
+		const pidText = key.slice(0, key.indexOf(":"));
+		if (staleLogs.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) {
+			for (const stale of staleLogs) noteKept(pidText, stale.path);
+			continue;
+		}
 		const ranked: Array<{ path: string; mtimeMs: number; rollover: number }> = [];
 		for (const stale of staleLogs) {
 			try {
@@ -259,15 +326,52 @@ function pruneStaleProcessLogs(dir: string): void {
 		ranked.sort(
 			(a, b) => b.mtimeMs - a.mtimeMs || b.rollover - a.rollover || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
 		);
-		for (const stale of ranked.slice(RETAINED_STALE_LOGS_PER_PROCESS_DAY)) removeBestEffort(stale.path);
+		for (const stale of ranked.slice(0, RETAINED_STALE_LOGS_PER_PROCESS_DAY)) noteKept(pidText, stale.path);
+		for (const stale of ranked.slice(RETAINED_STALE_LOGS_PER_PROCESS_DAY)) {
+			if (removeBestEffort(stale.path)) noteRemoved(pidText, stale.path);
+		}
+	}
+
+	for (const [pidText, removed] of removedByPid) {
+		const kept = keptByPid.get(pidText);
+		if (!kept || kept.length === 0 || removed.length === 0) continue;
+		const line = retentionGapRecord(Number(pidText), removed);
+		// The sink's own pruning note and this one take the same path, so neither
+		// creates a file a reader removed, truncates its record, or moves an mtime.
+		for (const filePath of kept) appendLogRecord(filePath, line);
 	}
 }
 
-function removeBestEffort(filePath: string): void {
+/** Most removed file names one gap record carries; a long window can remove many. */
+const GAP_RECORD_NAMED_FILES = 10;
+
+/**
+ * The record a kept part ends with when retention removed other parts of the
+ * same run: it names them, so a reader whose `nextFile` or `previousFile` is
+ * missing reads why instead of finding nothing. Used by the shared sweep below
+ * and by each sink's own `maxFiles` pruning.
+ */
+function retentionGapRecord(pid: number, removedFiles: readonly string[]): string {
+	const named = removedFiles.slice(0, GAP_RECORD_NAMED_FILES);
+	const rest = removedFiles.length - named.length;
+	const list = rest > 0 ? `${named.join(", ")} and ${rest} more` : named.join(", ");
+	return formatLogRecord(
+		"warn",
+		`retention removed ${removedFiles.length} other part(s) of this run: ${list}`,
+		{ logRotation: "pruned", pid, removedCount: removedFiles.length, removedFiles: named },
+		formatLocalTimestamp(new Date()),
+		undefined,
+	);
+}
+
+/** Remove `filePath`; `true` only when this call is the one that removed it. */
+function removeBestEffort(filePath: string): boolean {
 	try {
-		fs.rmSync(filePath, { force: true });
+		fs.rmSync(filePath);
+		return true;
 	} catch {
 		// Retention is best-effort; another process may have pruned the same file.
+		return false;
 	}
 }
 
@@ -397,6 +501,11 @@ function formatLogRecord(
 		timestamp,
 		level,
 		pid: process.pid,
+		// A context carrying its own `message` (an Error passed as the context) is folded into the
+		// line's. Safe while the only scoped `withContext` field is `sessionId`: a forwarded record
+		// merges those fields into its context, so a scoped field named `message` would reach here
+		// as the context's and rewrite the line's message on that path and not on the local one.
+		// Anyone adding a scoped field of that name has to deal with it there first.
 		message: metadata?.message ? `${message} ${metadata.message}` : message,
 	};
 	if (scoped) {
@@ -429,6 +538,30 @@ function flushOnExit(): void {
 	flush();
 }
 
+/**
+ * One rotation record, in the same shape as every other record so existing
+ * readers parse it: `logRotation` is the side (`closing` in the part being
+ * left, `opening` in the part that continues it), and `previousFile` /
+ * `nextFile` name the two parts.
+ */
+function rotationContinuationRecord(continuation: RotationContinuation): string {
+	const message =
+		continuation.kind === "closing"
+			? `log continues in ${continuation.next}`
+			: `log continues from ${continuation.previous}`;
+	return formatLogRecord(
+		"info",
+		message,
+		{
+			logRotation: continuation.kind,
+			previousFile: continuation.previous,
+			nextFile: continuation.next,
+		},
+		formatLocalTimestamp(new Date()),
+		undefined,
+	);
+}
+
 /** Build a rotating file sink with process-local rotation and shared retention. */
 function makeFileTransport(dir?: string): RotatingFileSink {
 	const logsDir = ensureDir(dir ?? getLogsDir());
@@ -449,6 +582,14 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
 		// Keep the stderr guard's fd 2 on the file this sink is writing.
 		onRotate: setStderrRedirectTarget,
+		// A reader who holds one part must be able to reach the next: the part
+		// that fills ends by naming its successor, the successor begins by
+		// naming it. Without them a rotated file reads as a process that went
+		// silent mid-run.
+		continuationRecord: rotationContinuationRecord,
+		// This sink's own `maxFiles` pruning cuts the chain backwards; the oldest
+		// part left says which parts are gone, as the shared sweep does.
+		retentionRecord: removed => retentionGapRecord(process.pid, removed),
 	});
 }
 
@@ -483,6 +624,39 @@ export function flush(): void {
 }
 
 /**
+ * The log file this process is writing now: the part the rotating sink last
+ * opened, which after a size or local-day rotation is NOT
+ * {@link getLogPath}'s `omp.<day>.<pid>.log`. Falls back to that name while no
+ * record has been written yet, or when the file transport is off.
+ *
+ * Anything that shows an owner "the log" must resolve it here, or it shows a
+ * part the process left hours ago and reads as a process that went silent.
+ *
+ * It answers for a reader who wants to be pointed at the log, so it always
+ * names something. A caller that must READ A RECORD BACK wants
+ * {@link activeLogPath} instead: the fallback here is a name no record of this
+ * process need be in, and a forwarding thread's records are in no file of its
+ * own at all.
+ */
+export function currentLogPath(): string {
+	return activeTransports?.file?.activePath ?? getLogPath();
+}
+
+/**
+ * The pathname this process's file transport is writing, or `undefined` when no file transport
+ * is configured, when this thread forwards its records, or before the transport has chosen a
+ * name. The name is chosen before the file behind it is opened, so a record still buffered can
+ * name a file that does not exist yet: a reader of it finds nothing, which is the safe answer.
+ *
+ * For a caller that must establish, and not assume, that the log a reader opens holds a record
+ * it logged: {@link LogFileWrite} cannot say so (see its doc), and reading this file back is
+ * the only thing that can.
+ */
+export function activeLogPath(): string | undefined {
+	return logForwarder ? undefined : activeTransports?.file?.activePath;
+}
+
+/**
  * Desired transport configuration, applied when local logging is initialized.
  * Default: file ON (TUI-safe), console OFF.
  */
@@ -512,26 +686,42 @@ function getLocalTransports(): LocalTransports {
 }
 
 /**
- * Write one record to the local transports. A `foreignTimestamp` marks a record
- * another thread logged ({@link emitForeign}): it keeps that time and gets no
- * {@link withContext} fields of this call stack, while the file still rotates by
- * the current day so a late record cannot reopen an earlier day's file.
+ * Write one record to the local transports, and report where it got with the log
+ * file ({@link LogFileWrite}). A `foreignTimestamp` marks a record another thread
+ * logged ({@link emitForeign}): it keeps that time and gets no {@link withContext}
+ * fields of this call stack, while the file still rotates by the current day so a
+ * late record cannot reopen an earlier day's file.
+ *
+ * The answer is the file transport's own ({@link RotatingFileSink.write}), and only its own: a
+ * console write that fails after the file took the record leaves the answer `"written"`, because
+ * the claim is about the log file. A record with no file transport to take it, and one the
+ * transport buffered for a later batch, both read `"unknown"`. A throw from the file write is
+ * not caught here: it reaches the caller, which reads it as `"failed"`.
  */
 function emitLocally(
 	level: LogLevel,
 	message: string,
 	context: Record<string, unknown> | undefined,
 	foreignTimestamp?: Date,
-): void {
+): LogFileWrite {
 	const transports = getLocalTransports();
 	const rank = LOG_LEVEL_RANK[level];
 	const file = rank <= transports.fileLevelRank ? transports.file : undefined;
-	if (!file && !transports.console) return;
+	if (!file && !transports.console) return "unknown";
 	const now = new Date();
 	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
 	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
-	file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
-	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);
+	const flushNow = rank <= IMMEDIATE_FLUSH_RANK || exiting;
+	const wrote = file?.write(line, flushNow, localDay(now)) ?? "unknown";
+	if (transports.console) {
+		try {
+			fs.writeSync(1, `${line}${os.EOL}`);
+		} catch {
+			// The console is a side channel of its own: a broken pipe there says nothing about the
+			// file, and must not turn a record the file holds into one reported as lost.
+		}
+	}
+	return wrote;
 }
 
 /**
@@ -557,12 +747,14 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
  */
 export function error(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "error", message, context);
+	let file: LogFileWrite = "failed";
 	try {
-		emitLocally("error", message, context);
+		file = emitLocally("error", message, context);
 	} catch {
-		// Silently ignore logging failures
+		// Silently ignore logging failures; the sinks still get the record, and `file` says the
+		// log file does not hold it.
 	}
-	emitToSinks("error", message, context);
+	emitToSinks("error", message, context, file);
 }
 
 /**
@@ -572,12 +764,13 @@ export function error(message: string, context?: Record<string, unknown>): void 
  */
 export function warn(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "warn", message, context);
+	let file: LogFileWrite = "failed";
 	try {
-		emitLocally("warn", message, context);
+		file = emitLocally("warn", message, context);
 	} catch {
-		// Silently ignore logging failures
+		// Silently ignore logging failures; the sinks still get the record, and `file` says so.
 	}
-	emitToSinks("warn", message, context);
+	emitToSinks("warn", message, context, file);
 }
 
 /**
@@ -587,12 +780,13 @@ export function warn(message: string, context?: Record<string, unknown>): void {
  */
 export function info(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "info", message, context);
+	let file: LogFileWrite = "failed";
 	try {
-		emitLocally("info", message, context);
+		file = emitLocally("info", message, context);
 	} catch {
-		// Silently ignore logging failures
+		// Silently ignore logging failures; the sinks still get the record, and `file` says so.
 	}
-	emitToSinks("info", message, context);
+	emitToSinks("info", message, context, file);
 }
 
 /**
@@ -602,12 +796,13 @@ export function info(message: string, context?: Record<string, unknown>): void {
  */
 export function debug(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "debug", message, context);
+	let file: LogFileWrite = "failed";
 	try {
-		emitLocally("debug", message, context);
+		file = emitLocally("debug", message, context);
 	} catch {
-		// Silently ignore logging failures
+		// Silently ignore logging failures; the sinks still get the record, and `file` says so.
 	}
-	emitToSinks("debug", message, context);
+	emitToSinks("debug", message, context, file);
 }
 
 /**

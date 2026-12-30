@@ -12,9 +12,10 @@ import * as sdk from "../../sdk";
 import type { AgentSession } from "../../session/agent-session";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
+import { installRetryFallbackRole, type RetryFallbackRole } from "../../session/retry-fallback-chains";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
-import { followMCPTools, recordMCPToolGrants } from "../../task/executor";
+import { followMCPTools, recordMCPToolGrants, subagentRetryFallbackRole } from "../../task/executor";
 import { createSubagentSettings } from "../../task/subagent-settings";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../session/session-entries";
 import type { InteractiveModeContext } from "../types";
@@ -86,6 +87,7 @@ export class TanCommandController {
 
 		// The clone asks for the model this session asked for; its own runs choose the route that serves them.
 		const model = session.requestedModel ?? session.model;
+		const routing = session.requestedModelRouting;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;
@@ -172,6 +174,21 @@ export class TanCommandController {
 		const spawns = "*";
 		const agentRegistry = AgentRegistry.global();
 		const cloneId = `Tan-${Snowflake.next()}`;
+		const [primaryRoute, ...fallbackRoutes] = routing?.routes ?? [];
+		const retryFallback: RetryFallbackRole | undefined =
+			primaryRoute && routing
+				? {
+						primary: primaryRoute.selector,
+						chain: fallbackRoutes.map(route => route.selector),
+						exclusive: true,
+						inheritedRouting: {
+							disableModelFallback: routing.disableModelFallback,
+							disableServerSideFallback: routing.disableServerSideFallback,
+						},
+					}
+				: undefined;
+		const modelRole = subagentRetryFallbackRole(cloneId);
+		if (retryFallback) installRetryFallbackRole(settings, modelRole, retryFallback);
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 		const label = `/tan ${previewWork(trimmedWork)}`;
 
@@ -224,6 +241,10 @@ export class TanCommandController {
 								costGate: session.costGate,
 								sessionManager: cloneManager,
 								model,
+								modelRole: retryFallback && modelRole,
+								exclusiveRetryFallbackRole: retryFallback?.exclusive ? modelRole : undefined,
+								disableModelFallback: retryFallback?.inheritedRouting?.disableModelFallback,
+								disableServerSideFallback: retryFallback?.inheritedRouting?.disableServerSideFallback,
 								thinkingLevel,
 								systemPrompt,
 								tanParent: restoresParentPrompt ? session : undefined,
@@ -274,6 +295,8 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedXdevToolNames(),
+							resolvedModel: primaryRoute?.identity,
+							retryFallback,
 							spawns,
 						});
 						const abortClone = () => {

@@ -4,8 +4,7 @@
  * Boots a forward-proxy server that lets less-trusted clients (the macOS
  * usage widget, robomp containers, …) make provider API calls without ever
  * seeing the access token. The gateway is itself a broker client and
- * resolves credentials through the configured broker (via the same
- * `OMP_AUTH_BROKER_URL` / `auth.broker.url` precedence used elsewhere).
+ * resolves credentials through the same broker configuration as other clients.
  *
  * Sub-verbs:
  *   - `serve [--bind=…] [--trust-proxy-headers] [--clients=<file>]` — boots the gateway against the configured broker.
@@ -24,7 +23,6 @@ import {
 	type CompletionProbe,
 	type CompletionProbeInput,
 	type CredentialCompletionResult,
-	completeSimple,
 	type Model,
 	type OAuthRequestIdentity,
 } from "@oh-my-pi/pi-ai";
@@ -39,7 +37,6 @@ import {
 	DEFAULT_AUTH_GATEWAY_BIND,
 	type ModelResolveOptions,
 	parseAuthGatewayClients,
-	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
@@ -59,6 +56,7 @@ import {
 } from "../session/auth-broker-config";
 import { runAuthGatewayStdio } from "./auth-gateway-stdio";
 import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { noConversation, sendComplete, startTicketedAuthGateway } from "../session/provider-send";
 
 export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check";
 
@@ -374,7 +372,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(
-			"`omp auth-gateway serve` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). The gateway is itself a broker client.",
+			"`omp auth-gateway serve` needs a broker connection. Set OMP_AUTH_BROKER_TOKEN_FILE, OMP_AUTH_BROKER_URL, or auth.broker.url in config.yml.",
 		);
 	}
 	if (flags.clients !== undefined && flags.noAuth) {
@@ -451,17 +449,20 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	});
 	await rebuildCatalog();
 
-	const handle = startAuthGateway({
-		storage,
-		bind,
-		bearerTokens: gatewayToken ? [gatewayToken] : [],
-		trustProxyHeaders: flags.trustProxyHeaders,
-		version: VERSION,
-		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
-		listModels: () => index.qualified.values(),
-		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
-		clients,
-	});
+	const handle = startTicketedAuthGateway(
+		{
+			storage,
+			bind,
+			bearerTokens: gatewayToken ? [gatewayToken] : [],
+			trustProxyHeaders: flags.trustProxyHeaders,
+			version: VERSION,
+			resolveModel: (id, options) => resolveGatewayModel(id, index, options),
+			listModels: () => index.qualified.values(),
+			excludeProviders: new Set(cfgDisabledProviders.get(settings)),
+			clients,
+		},
+		noConversation("auth-gateway-http"),
+	);
 	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
 	if (gatewayToken) {
 		process.stdout.write(`bearer token: ${getTokenFilePath()} (chmod 0600)\n`);
@@ -593,7 +594,9 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 		if (flags.json) {
 			process.stdout.write(`${JSON.stringify(status)}\n`);
 		} else {
-			process.stdout.write(`${chalk.yellow("No broker configured.")} Set OMP_AUTH_BROKER_URL.\n`);
+			process.stdout.write(
+				`${chalk.yellow("No broker configured.")} Set OMP_AUTH_BROKER_TOKEN_FILE or OMP_AUTH_BROKER_URL.\n`,
+			);
 			process.stdout.write(
 				`token: ${status.tokenPresent ? chalk.green("present") : chalk.red("missing")} at ${status.tokenFile}\n`,
 			);
@@ -773,7 +776,7 @@ async function probeOneModel(
 	// are required" without it). `disableReasoning` is intentionally NOT set:
 	// providers like Fireworks reject the "none" effort it maps to, and we'd
 	// rather burn 16 reasoning tokens than misdiagnose a healthy credential.
-	const response = await completeSimple(
+	const response = await sendComplete(
 		model,
 		{
 			systemPrompt: ["Connectivity check. Reply with the single word 'pong'."],
@@ -789,6 +792,7 @@ async function probeOneModel(
 			// completion omp issues outside an agent loop goes out unheld.
 			beforeDispatch: agentPauseGate.dispatchHold(attemptSignal),
 		},
+		noConversation("auth-gateway-check-probe"),
 	);
 	const latencyMs = Date.now() - start;
 	if (response.stopReason === "error" || response.stopReason === "aborted") {
@@ -875,7 +879,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(
-			"`omp auth-gateway check` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). It probes the same credentials the gateway would serve.",
+			"`omp auth-gateway check` needs a broker connection. Set OMP_AUTH_BROKER_TOKEN_FILE, OMP_AUTH_BROKER_URL, or auth.broker.url in config.yml.",
 		);
 	}
 

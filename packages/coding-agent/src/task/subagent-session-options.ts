@@ -22,7 +22,7 @@ import type { MCPToolScope } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
@@ -133,7 +133,7 @@ export interface SubagentPromptInputs {
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
 	ircEnabled: boolean;
-	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
+	/** Session tree root for the parked peer count. Live peer rows use registry visibility. */
 	ircRoot: { sessionFile?: string };
 	/**
 	 * Peer roster each prompt block the live session rendered shows, keyed by that block. Made by each build: a warm
@@ -316,6 +316,8 @@ export interface SubagentLaunchInputs {
 	onFirstChatDispatch?: () => void;
 	/** The spawn's effort hint where it starts on no model: session creation maps it onto the model it settles on. */
 	taskEffort: TaskEffort | undefined;
+	/** Session-instance id the spawn's session starts with, fixed by its launch before it started. */
+	instanceId?: string;
 	/** The spawning session's view of the MCP manager, which the subagent's own view starts from. */
 	mcpToolScope: MCPToolScope | undefined;
 	/** The cache a warm revive of this subagent will hold; undefined where none can (a one-shot run, a seance consult). */
@@ -339,7 +341,7 @@ export interface SubagentBuildInput {
 	spec: SubagentSpawnSpec;
 	live: SubagentLiveInputs;
 	sessionManager: SessionManager;
-	/** The store the subagent's transcripts live in, whose persisted roster its prompt's peer rows scope to. */
+	/** The transcript store used to resolve the root for the parked count. Live peer rows use registry visibility. */
 	storage: SessionStorage | undefined;
 	model: SubagentBuildModel;
 	/** The model `spec.prewalk.target` names; without it the build arms no prewalk. */
@@ -423,7 +425,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			ircRenders: rosters?.renders ?? new Map(),
 			ircRecorded: rosters?.recorded,
 		};
-		await refreshSubagentIrcRoot(inputs, sessionManager, input.storage);
+		await resolveSubagentIrcRoot(inputs, sessionManager, input.storage);
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
@@ -458,6 +460,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			resolveServiceTierByFamily: launch?.resolveServiceTierByFamily,
 			onFirstChatDispatch: launch?.onFirstChatDispatch,
 			taskEffort: launch?.taskEffort,
+			...(launch?.instanceId ? { instanceId: launch.instanceId } : {}),
 			// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 			awaitingAssignment: launch !== undefined,
 			systemPrompt: subagentSystemPrompt(inputs, sessionManager, held, launch?.workPoolYieldItems, live.seance),
@@ -725,6 +728,8 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 	// the SDK turns IRC off for it. A stored LSP, IRC or MCP value never turns on what the live process has off.
 	const restricted = tools.restrictToolNames === true;
 	const enableMCP = restricted ? false : narrowedToLive(policy.enableMCP, live.policy.enableMCP);
+	const disableServerSideFallback =
+		spec.perCallModel || (spec.disableServerSideFallback ?? spec.exclusiveRetryFallbackRole !== undefined);
 	return {
 		cwd: policy.cwd,
 		// Set by a cold revive only: the cwd of the session its live inputs came from, where it is not the stored one.
@@ -744,13 +749,13 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 			? {
 					// Every request stays on an approved model that can run at or below the spawn's effort ceiling.
 					assertDispatchModel: live.assertDispatchModel,
-					disableModelFallback: true,
-					disableServerSideFallback: true,
 				}
 			: {}),
-		// A named model held to its own list: no configured chain, promotion target or server-side chain.
+		...(spec.perCallModel || spec.disableModelFallback ? { disableModelFallback: true } : {}),
+		...(disableServerSideFallback ? { disableServerSideFallback: true } : {}),
+		// An exclusive list rules out all other client-side routes and context promotion.
 		...(spec.exclusiveRetryFallbackRole !== undefined
-			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole, disableServerSideFallback: true }
+			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole }
 			: {}),
 		thinkingLevelCeiling: liveEffortCeiling(spec.thinkingLevelCeiling, live.settingsParent),
 		cacheWarming: policy.cacheWarming,
@@ -933,17 +938,17 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 }
 
 /**
- * Re-resolves the IRC roster root a subagent's prompt scopes its peer rows to,
- * scanning the persisted roster in `storage`, where the tree's transcripts live.
+ * Resolves the root used to count parked peers already in the registry. Live peer rows use registry
+ * visibility, not the root. This does not restore parked transcripts; lookups discover them on demand.
  */
-async function refreshSubagentIrcRoot(
+async function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
 	storage: SessionStorage | undefined,
 ): Promise<void> {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();
-	inputs.ircRoot.sessionFile = await ensurePersistedRoster(
+	inputs.ircRoot.sessionFile = await resolveRosterRoot(
 		registry,
 		sessionManager.getSessionFile() ??
 			registry.get(inputs.id)?.sessionFile ??

@@ -2362,6 +2362,16 @@ export class InputController {
 		this.ctx.showStatus(status);
 	}
 
+	/**
+	 * Hand queued input a maintenance release did not deliver back to the editor, oldest first and ahead of the
+	 * current draft (nothing newer is replaced), saying why.
+	 */
+	returnQueuedInputToEditor(entries: readonly { text: string; images?: ImageContent[] }[], status: string): void {
+		if (entries.length === 0) return;
+		this.#restoreEntriesToEditor(entries.map(entry => ({ text: entry.text, images: entry.images })));
+		this.ctx.showStatus(status);
+	}
+
 	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */
 	releaseStaleYieldCompaction(): void {
 		const request = this.ctx.yieldCompaction;

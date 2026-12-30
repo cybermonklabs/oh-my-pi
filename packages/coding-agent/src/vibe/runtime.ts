@@ -102,6 +102,11 @@ export interface VibeParentSession {
 	getAgentId?: () => string | null;
 	getSessionId?: () => string | null;
 	getSessionFile: () => string | null;
+	/**
+	 * The parent session's transitions (a switch, a reload): while one is pending its manager may hold a provisional
+	 * journal, and the committed one is the transition view's `publishedSessionFile`.
+	 */
+	getSessionTransitions?: ToolSession["getSessionTransitions"];
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
 			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
@@ -109,6 +114,7 @@ export interface VibeParentSession {
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
 	getRequestedModelPatterns?: () => string[] | undefined;
+	getRequestedModelRouting?: ToolSession["getRequestedModelRouting"];
 	getModelString?: () => string | undefined;
 }
 
@@ -127,6 +133,7 @@ interface ResolvedVibeWorker {
 	modelRole?: string;
 	/** {@link modelOverride} is the parent session's model: no override or agent definition named one. */
 	modelInherited?: true;
+	inheritedModelRouting?: ExecutorOptions["inheritedModelRouting"];
 }
 
 interface VibeTurn {
@@ -139,7 +146,7 @@ interface VibeTurn {
 	toolCount: number;
 }
 
-interface VibeRecord {
+interface VibeRecord extends ResolvedVibeWorker {
 	id: string;
 	cli: VibeCli;
 	ownerId: string;
@@ -148,12 +155,6 @@ interface VibeRecord {
 	childSessionFile?: string;
 	/** Storage {@link childSessionFile} lives in: the parent session's (see {@link sessionTreeStorage}). */
 	childStorage: SessionStorage;
-	agent: AgentDefinition;
-	modelOverride?: string | string[];
-	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
-	modelRole?: string;
-	/** {@link modelOverride} is the parent session's model: no override or agent definition named one. */
-	modelInherited?: true;
 	state: VibeSessionState;
 	createdAt: number;
 	lastActivityAt: number;
@@ -180,6 +181,8 @@ interface VibeRecord {
 	suspended: boolean;
 	/** True only after a terminal lifecycle event has durably flushed. */
 	terminalPersisted: boolean;
+	/** Ends this worker's wait for its parent's transition (a suspension or kill does), one per waiting report. */
+	parentWaits?: Set<() => void>;
 }
 
 type VibeTeardownStatus = "pending" | "settled" | "failed";
@@ -227,6 +230,15 @@ async function waitForVibeTeardown(tasks: readonly TrackedVibeTeardown[], deadli
 /** Normalize a text fragment to one bounded roster/trace line. */
 function firstLine(text: string, max = 100): string {
 	return oneLineLabel(text, max);
+}
+
+/**
+ * The parent journal a lifecycle event may go to: the manager's, unless a transition of the parent is pending, whose
+ * journal may be provisional (a rollback discards it); then the committed one.
+ */
+function committedParentFile(session: VibeParentSession): string | null {
+	const transitions = session.getSessionTransitions?.();
+	return transitions?.isSessionTransitioning ? (transitions.publishedSessionFile ?? null) : session.getSessionFile();
 }
 
 function scopeKey(scope: VibeOwnerScope, id: string): string {
@@ -378,30 +390,80 @@ export class VibeSessionRegistry {
 			activeModelPattern: session.getRequestedModelPatterns?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
-		return { agent, modelOverride: patterns, modelRole: role, modelInherited: inherited };
+		return {
+			agent,
+			modelOverride: patterns,
+			modelRole: role,
+			modelInherited: inherited,
+			inheritedModelRouting: inherited ? session.getRequestedModelRouting?.() : undefined,
+		};
 	}
 
+	/**
+	 * Writes `event` to the parent journal `expectedParentSessionFile` when it is both the committed journal and the one
+	 * the manager holds; a journal a pending transition of the parent loaded is provisional (a rollback discards it).
+	 *
+	 * `worker` is set for what a worker reports from its own turn: the report waits out a transition of its parent
+	 * ({@link #parentTransitionsSettled}), then goes to, or is refused by, the journal that transition published or
+	 * rolled back to. Without it (a tool call or a mode exit) nothing waits, since a transition may be waiting for that
+	 * caller (a switch aborts the running turn first).
+	 */
 	async #appendLifecycleEvent(
 		session: VibeParentSession,
 		event: VibeLifecycleEvent,
 		expectedParentSessionFile: string | null,
+		worker?: VibeRecord,
 	): Promise<boolean> {
-		if (!expectedParentSessionFile || !session.sessionManager) return false;
-		const matchesCurrentScope = (): boolean => {
+		const sessionManager = session.sessionManager;
+		if (!expectedParentSessionFile || !sessionManager) return false;
+		const matchesCommittedScope = (): boolean => {
+			const committedFile = committedParentFile(session);
 			const currentSessionFile = session.getSessionFile();
 			return (
 				session.getSessionId?.() === event.parentSessionId &&
 				(session.getAgentId?.() ?? MAIN_AGENT_ID) === event.ownerId &&
+				committedFile !== null &&
+				path.resolve(committedFile) === expectedParentSessionFile &&
 				currentSessionFile !== null &&
 				path.resolve(currentSessionFile) === expectedParentSessionFile
 			);
 		};
-		if (!matchesCurrentScope()) return false;
-		await session.sessionManager.ensureOnDisk();
-		if (!matchesCurrentScope()) return false;
-		session.sessionManager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, event);
-		await session.sessionManager.flush();
-		return true;
+		for (;;) {
+			if (worker) {
+				await this.#parentTransitionsSettled(session, worker);
+				// A suspension or kill ended the wait while the parent's journal may still be provisional.
+				if (session.getSessionTransitions?.()?.isSessionTransitioning) return false;
+			}
+			if (!matchesCommittedScope()) return false;
+			await sessionManager.ensureOnDisk();
+			// A transition began while the journal was made durable: the worker waits it out too.
+			if (worker && session.getSessionTransitions?.()?.isSessionTransitioning) continue;
+			if (!matchesCommittedScope()) return false;
+			sessionManager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, event);
+			await sessionManager.flush();
+			return true;
+		}
+	}
+
+	/**
+	 * Waits until no transition of the parent session is pending, so what `worker` reports from its turn is decided
+	 * by the journal the transition publishes or rolls back to: a rollback never ends a worker. A suspension or kill
+	 * of `worker` ends the wait at once (both call {@link VibeRecord.parentWaits}), since the commit that suspends it
+	 * waits for its turn.
+	 */
+	async #parentTransitionsSettled(session: VibeParentSession, worker: VibeRecord): Promise<void> {
+		const transitions = session.getSessionTransitions?.();
+		while (transitions?.isSessionTransitioning && !worker.killed && !worker.suspended) {
+			const woken = Promise.withResolvers<void>();
+			const waits = (worker.parentWaits ??= new Set());
+			waits.add(woken.resolve);
+			transitions.onSessionTransitionsSettled(woken.resolve);
+			try {
+				await woken.promise;
+			} finally {
+				waits.delete(woken.resolve);
+			}
+		}
 	}
 
 	#eventBase(record: VibeRecord): VibeLifecycleBase {
@@ -417,6 +479,7 @@ export class VibeSessionRegistry {
 		session: VibeParentSession,
 		record: VibeRecord,
 		reason: VibeTombstoneReason,
+		fromWorker = false,
 	): Promise<boolean> {
 		return this.#appendLifecycleEvent(
 			session,
@@ -426,6 +489,7 @@ export class VibeSessionRegistry {
 				reason,
 			},
 			record.parentSessionFile,
+			fromWorker ? record : undefined,
 		);
 	}
 
@@ -463,10 +527,13 @@ export class VibeSessionRegistry {
 			return;
 		}
 		const currentScope = this.ownerScope(session);
+		// A pending transition's journal is provisional: the committed one must be the scope's too.
+		const committedFile = committedParentFile(session);
 		if (
 			currentScope.ownerId !== scope.ownerId ||
 			currentScope.parentSessionId !== scope.parentSessionId ||
-			currentScope.parentSessionFile !== scope.parentSessionFile
+			currentScope.parentSessionFile !== scope.parentSessionFile ||
+			(committedFile === null ? null : path.resolve(committedFile)) !== scope.parentSessionFile
 		) {
 			throw new ToolError("Vibe parent session changed before mode exit could be persisted.");
 		}
@@ -780,7 +847,7 @@ export class VibeSessionRegistry {
 				existing.sessionFile === childSessionFile &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
-			const { agent, modelOverride, modelRole, modelInherited } = this.#resolveWorker(session, spawn.cli);
+			const worker = this.#resolveWorker(session, spawn.cli);
 			if (!existing) {
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -802,10 +869,7 @@ export class VibeSessionRegistry {
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
 				childStorage,
-				agent,
-				modelOverride,
-				modelRole,
-				modelInherited,
+				...worker,
 				state: "idle",
 				createdAt: spawn.createdAt,
 				lastActivityAt: candidate.lastActivityAt,
@@ -840,7 +904,7 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
 		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole, modelInherited } = this.#resolveWorker(session, args.cli);
+		const worker = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				storage: sessionTreeStorage(session),
@@ -864,10 +928,7 @@ export class VibeSessionRegistry {
 			parentSessionFile,
 			childSessionFile,
 			childStorage: sessionTreeStorage(session),
-			agent,
-			modelOverride,
-			modelRole,
-			modelInherited,
+			...worker,
 			state: "starting",
 			createdAt,
 			lastActivityAt: createdAt,
@@ -888,7 +949,7 @@ export class VibeSessionRegistry {
 						...this.#eventBase(record),
 						action: "spawn",
 						cli: args.cli,
-						agent: agent.name,
+						agent: record.agent.name,
 						childSessionFile: childSessionName,
 						createdAt,
 					},
@@ -1067,6 +1128,8 @@ export class VibeSessionRegistry {
 			record.lastActivity = "suspended for parent-session switch";
 			this.#records.delete(scopeKey(scope, record.id));
 			if (record.turn && manager) manager.cancel(record.turn.jobId, { ownerId: record.ownerId }, turnAbortReason);
+			// A turn that ended while the parent transitions waits for it to settle: suspended, it ends now.
+			for (const wake of record.parentWaits ?? []) wake();
 		}
 		const deadline = Date.now() + this.#teardownGraceMs;
 		const cleanup = teardown.map(entry => ({
@@ -1213,6 +1276,8 @@ export class VibeSessionRegistry {
 			if (job) settlingJobs.add(job);
 			cancelledTurn = manager.cancel(record.turn.jobId, { ownerId: record.ownerId }, plainTurnAbortReason("stop"));
 		}
+		// A turn waiting out its parent's transition ends now; the kill waits for it below.
+		for (const wake of record.parentWaits ?? []) wake();
 		record.state = "dead";
 		record.lastActivityAt = Date.now();
 		record.lastActivity = "killed";
@@ -1339,6 +1404,7 @@ export class VibeSessionRegistry {
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
 			modelInherited: record.modelInherited,
+			inheritedModelRouting: record.inheritedModelRouting,
 			parentActiveModelPattern: session.getRequestedModelPatterns?.()?.[0],
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
@@ -1434,6 +1500,7 @@ export class VibeSessionRegistry {
 							turn: turnIndex,
 						},
 						record.parentSessionFile,
+						record,
 					);
 					if (record.childSessionFile && !turnStartedPersisted) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
@@ -1477,6 +1544,10 @@ export class VibeSessionRegistry {
 		record: VibeRecord,
 		settledJobId: string,
 	): Promise<void> {
+		// A turn that ends while its parent transitions (a switch, a reload) is settled by the journal the transition
+		// publishes or rolls back to, not by the provisional one: a rollback keeps the worker and its report goes to the
+		// parent it had. The turn stays the record's meanwhile, so a suspension at the commit cancels it and a send queues.
+		await this.#parentTransitionsSettled(session, record);
 		record.lastJobId = settledJobId;
 		record.turn = undefined;
 		record.live = undefined;
@@ -1489,7 +1560,7 @@ export class VibeSessionRegistry {
 		const registered = this.#registeredAgent(record);
 		record.state = registered && (registered.status === "idle" || registered.status === "parked") ? "idle" : "dead";
 		if (record.state === "dead") {
-			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
+			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable", true);
 			return;
 		}
 		const settledPersisted = await this.#appendLifecycleEvent(
@@ -1500,6 +1571,7 @@ export class VibeSessionRegistry {
 				turn: record.turnCount,
 			},
 			record.parentSessionFile,
+			record,
 		);
 		if (record.childSessionFile && !settledPersisted) {
 			record.state = "dead";

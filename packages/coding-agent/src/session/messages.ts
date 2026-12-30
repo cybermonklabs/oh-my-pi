@@ -198,7 +198,7 @@ export function dedupeEphemeralReply(text: string, maxBytes = EPHEMERAL_REPLY_MA
  * follow-ups ("fix all") rarely restate the goal, so without them title models
  * name the current micro-step (a file or symbol) instead of the session goal.
  */
-export function buildReplanTitleContext(messages: AgentMessage[]): string {
+export function buildReplanTitleContext(messages: readonly AgentMessage[]): string {
 	const recent: TitleConversationTurn[] = [];
 	let i = messages.length - 1;
 	for (; i >= 0 && recent.length < REPLAN_TITLE_CONTEXT_TURN_LIMIT; i--) {

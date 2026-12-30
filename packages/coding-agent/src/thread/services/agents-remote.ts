@@ -26,12 +26,15 @@ import {
 	type AgentReviveState,
 	type ColdReviveOptions,
 	type LiveAgentTarget,
+	type LiveTargetOptions,
 	type PersistedSubagentReviverFactory,
 	runReviver,
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
+	AgentReadQuery,
+	AgentReadSnapshots,
 	AgentRef,
 	AgentRefExpectation,
 	AgentRegistryApi,
@@ -41,11 +44,12 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
-import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
+import type { IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { takePublishedMessages } from "../session-publisher";
 import { onSessionWriterRelease } from "../../session/session-storage";
 import type { RemoteObject } from "../rpc";
-import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol, UnansweredSend } from "./agents-protocol";
+import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
 /**
  * No storage instance crosses the RPC: none encodes (RpcEncodeError, file
@@ -134,14 +138,19 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
 		this[kPersistedRosterOwner] = {
-			ensure: sessionFileHint => remote.call("rosterEnsure", sessionFileHint),
+			ensure: (sessionFileHint, verifyDirectories) =>
+				remote.call("rosterEnsure", sessionFileHint, verifyDirectories),
 			lookupMark: () => remote.callSync("rosterLookupMark"),
 			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
+			settledRevision: (rootSessionFile, verifyDirectories) =>
+				remote.callSync("rosterSettledRevision", rootSessionFile, verifyDirectories),
 			restorePending: (rootSessionFile, id) => remote.callSync("rosterRestorePending", rootSessionFile, id),
 		};
 		// Main's roster cannot see this thread's journal leases: report each
 		// writer that stops or moves, once the lease is settled.
-		this.#stopWriterReports = onSessionWriterRelease(() => remote.callSync("rosterWriterChanged"));
+		this.#stopWriterReports = onSessionWriterRelease((before, after) =>
+			remote.callSync("rosterWriterChanged", before, after),
+		);
 	}
 
 	/** Stops reporting this thread's journal writer changes to main. */
@@ -197,17 +206,25 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		this.#remote.notify("setActivity", id, activity);
 	}
 
+	/**
+	 * One call: a session homed on this thread sends its live messages with the path, so main's mirror and its
+	 * registry take both in one step ({@link takePublishedMessages}).
+	 */
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 	): boolean {
-		return this.#remote.callSync("attachSession", id, session, sessionFile, expected);
+		return this.#remote.callSync("attachSession", id, session, sessionFile, expected, takePublishedMessages(session));
 	}
 
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		return this.#remote.callSync("detachSession", id, expected);
+	}
+
+	settleRunCost(id: string, cost: number, expected?: AgentRefExpectation): boolean {
+		return this.#remote.callSync("settleRunCost", id, cost, expected);
 	}
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {
@@ -232,6 +249,11 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	isRunning(ref: AgentRef): boolean {
 		return this.#remote.callSync("isRunning", ref);
+	}
+
+	/** One call: main takes every field of the snapshot in one synchronous step. */
+	readSnapshot(query: AgentReadQuery): AgentReadSnapshots {
+		return this.#remote.callSync("readSnapshot", query);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
@@ -277,12 +299,16 @@ export function reviveTableEntriesForTests(id: string): number {
  * Revive `expected` from the table entry `entry` names. Main calls it for every adoption of this thread's agents.
  * An entry that is gone leaves nothing to revive warm: main's lifecycle then revives cold.
  */
-async function reviveParked(expected: AgentRef, entry: ParkedReviveEntry): Promise<AgentSessionHandle> {
+async function reviveParked(
+	expected: AgentRef,
+	entry: ParkedReviveEntry,
+	wait?: AbortSignal,
+): Promise<AgentSessionHandle> {
 	const parked = parkedRevives.get(entry.token);
 	if (parked?.agentId !== entry.agentId) {
 		throw new WarmReviveInputsMissingError(`This worker keeps no revive state of ${entry.agentId}'s adoption`);
 	}
-	return runReviver(parked.revive, expected);
+	return runReviver(parked.revive, expected, wait);
 }
 
 /** Drop the table entry `entry` names, once main's adoption let go of it; every other adoption's entry stays. */
@@ -354,8 +380,8 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		return this.#remote.call("ensureLive", id, coldRevive);
 	}
 
-	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
-		return this.#remote.call("ensureLiveTarget", id, coldRevive);
+	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions, options?: LiveTargetOptions): Promise<LiveAgentTarget> {
+		return this.#remote.call("ensureLiveTarget", id, coldRevive, options);
 	}
 
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
@@ -380,16 +406,32 @@ export class RemoteIrcBus implements IrcBusApi {
 		this.#remote = remote;
 	}
 
-	send(msg: Omit<IrcMessage, "id" | "ts">): Promise<IrcDeliveryReceipt> {
-		return this.#remote.call("send", msg);
+	send(msg: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+		return this.#remote.call("send", msg, signal);
 	}
 
-	sentSince(from: string, to: string, sinceTs: number): boolean {
-		return this.#remote.callSync("sentSince", from, to, sinceTs);
+	sentSince(from: string, to: string, sinceTs: number, toInstance?: string): boolean {
+		return this.#remote.callSync("sentSince", from, to, sinceTs, toInstance);
+	}
+
+	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[] {
+		return this.#remote.callSync("sentRunsSince", from, to, sinceTs, sessionKey, toInstance);
 	}
 
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
 		return this.#remote.callSync("unansweredSends", from, sinceTs);
+	}
+
+	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
+		return this.#remote.callSync("pendingReplyDeliveries", from, to, sinceTs);
+	}
+
+	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number {
+		return this.#remote.callSync("trackQueuedSend", from, targets, settled, options);
+	}
+
+	onQueuedSendSettled(to: string, listener: () => void): () => void {
+		return this.#remote.callSync("onQueuedSendSettled", to, listener);
 	}
 
 	wait(
@@ -402,16 +444,16 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.call("wait", agentId, filter, timeoutMs, signal, options);
 	}
 
-	take(agentId: string, from?: string): IrcMessage | undefined {
-		return this.#remote.callSync("take", agentId, from);
+	take(agentId: string, from?: string, instanceId?: string): IrcMessage | undefined {
+		return this.#remote.callSync("take", agentId, from, instanceId);
 	}
 
 	unreadCount(agentId: string): number {
 		return this.#remote.callSync("unreadCount", agentId);
 	}
 
-	recordReply(from: string, to: string): void {
-		this.#remote.notify("recordReply", from, to);
+	recordReply(from: string, to: string, toInstance?: string): void {
+		this.#remote.notify("recordReply", from, to, toInstance);
 	}
 
 	forgetAgent(agentId: string): void {

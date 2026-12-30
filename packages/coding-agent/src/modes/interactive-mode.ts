@@ -8,7 +8,6 @@ import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type {
 	AutocompleteProvider,
@@ -139,16 +138,33 @@ import {
 import { onDownloadActivity } from "../downloads/activity";
 import { DownloadActivityHud, JudgmentBatchProgressHud } from "./progress-hud";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { resolvePlanModelTransition } from "../plan-mode/model-transition";
+import { resolvePlanModelTransition, restoredPlanCycleIndex, servesSameRoute } from "../plan-mode/model-transition";
 import guidedGoalInterviewPrompt from "../prompts/goals/guided-goal-interview.md" with { type: "text" };
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { registerPersistedSubagents } from "../registry/persisted-agents";
-import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { sumSubagentTreeCost } from "./agent-hub-runtime";
+import {
+	type AgentRef,
+	AgentRegistry,
+	agentAncestors,
+	MAIN_AGENT_ID,
+	type RegistryEvent,
+	sessionFileBelongsToRoot,
+} from "../registry/agent-registry";
+import { onTranscriptSuppressed } from "../registry/persisted-agents";
+import {
+	type AgentCostSnapshot,
+	hubFallbackStatsSession,
+	readLiveSessionCost,
+} from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
+import {
+	agentHubSessionFilter,
+	agentRunsInSessionFilter,
+	sumSubagentTreeCost,
+	treeJournalOf,
+} from "./agent-hub-runtime";
+import { SubagentSpendTracker } from "./subagent-spend-tracker";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -156,7 +172,12 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
-import type { InputOrigin } from "../session/agent-session-types";
+import type {
+	InputOrigin,
+	ManualPass,
+	ManualPassInitiator,
+	ManualPassReleaseContext,
+} from "../session/agent-session-types";
 import type { AgentViewSession, AgentViewSessionManager } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -169,7 +190,8 @@ import type { ResolveContext } from "../internal-urls/index";
 import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
-import type { SessionManager } from "../session/session-manager";
+import { LeftTranscriptWriteError, type SessionManager } from "../session/session-manager";
+import { journalIdentity } from "../session/session-storage";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
 import {
@@ -338,6 +360,7 @@ import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
 import { InputController } from "./controllers/input-controller";
 import { LiveCommandController } from "./controllers/live-command-controller";
+import type { LiveSessionController } from "../live/controller";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
 import { SelectorController } from "./controllers/selector-controller";
@@ -359,7 +382,7 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
-import { formatPersistenceNotice } from "./persistence-failure";
+import { formatLeftTranscriptWriteFailure, formatPersistenceNotice } from "./persistence-failure";
 import { resolveComposerHint } from "@oh-my-pi/pi-tui/prompt/composer-hints";
 import { hintUsage } from "../utils/usage-counter";
 import {
@@ -404,6 +427,7 @@ import type {
 	ShowStatusOptions,
 	SelectOnlyModelSelectorOptions,
 	SubmittedUserInput,
+	QueuedMaintenance,
 	YieldCompaction,
 } from "./types";
 import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
@@ -492,6 +516,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
 } from "../session/context-settings";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../session/failures-after-commit";
 
 /**
  * Settings with live interactive-UI side effects, keyed by id. One coalesced listener applies
@@ -820,34 +845,128 @@ interface RunningSegmentSpec {
 	readonly act: string;
 }
 
+/**
+ * What this process knows of the current root session's subagent tree for its `partial` label
+ * (`InteractiveMode#subagentTreeHeld`), for as long as that root is current.
+ */
+interface SubagentTreeEvidence {
+	/**
+	 * What the tree is followed by: the root's session file, or `id:<session id>` for a session with no file
+	 * (`--no-session`, an in-memory session). Its workers still bill, so they are still followed.
+	 */
+	readonly root: string;
+	/** The root's session id: an agent whose record names it is of the tree ({@link isSubagentTreeAgent}). */
+	readonly rootSessionId: string;
+	/** The tree's agents by id, as last seen, each with the live session it has had since it was attached. */
+	readonly agents: Map<string, SubagentTreeAgent>;
+	/** The tree may miss spend: it stays labelled `partial` until the root changes. */
+	revoked: boolean;
+	/**
+	 * The Agent Hub read this tree (a load of its persisted agents ran to its end with the hub open). For the HUD's
+	 * offer to load the session's agents only: it says nothing of their spend, and the label does not use it.
+	 */
+	hubRead: boolean;
+	/**
+	 * Journals of the tree a reading of fell below an earlier reading of the same journal (a rollback, a revived or
+	 * settled run that reads less than the run before it): spend that no total of that journal holds any more, so no
+	 * summary published for it covers what was spent. Resolved paths, for the rest of the visit.
+	 */
+	readonly lost: Set<string>;
+}
+
+/** Cost readings that differ by less than this are equal (float noise of `cost - subagentCost`). */
+const SPEND_EPSILON = 1e-9;
+
+/** One agent of the current tree: the ref, and what it can bill or billed. */
+interface SubagentTreeAgent {
+	ref: AgentRef;
+	/** The journal it ran on when last seen: a run that changes journal can drop the earlier one's spend. */
+	file: string | null;
+	/** The session attached to it: it can bill while it has one. Read for its spend when it is detached. */
+	session: NonNullable<AgentRef["session"]> | undefined;
+	/**
+	 * The spend its session reported when it was detached (`Infinity` when unreadable), until the run's final spend
+	 * is settled: its session drained and the park recorded that spend. Pending, the run may still bill.
+	 */
+	detached: number | undefined;
+	/** Its settled spend, the final one its park recorded once its session drained. */
+	final: number | undefined;
+	/**
+	 * The highest spend known of its journal: every live reading and every settled final. Its spend is cumulative, so
+	 * a reading below it (a rollback, a revived session that reads less) means spend the sum no longer holds.
+	 */
+	floor: number;
+}
+
+/**
+ * Whether `ref` is an agent of the subagent tree `tree` names, as the sum takes it (`sumSubagentTreeCost`): its
+ * record names the tree's session, or, naming none, its transcript sits in the tree, or, with no transcript
+ * either, this session's observers hold it. The main session and its own advisors are billed apart.
+ */
+function isSubagentTreeAgent(
+	ref: AgentRef,
+	tree: Pick<SubagentTreeEvidence, "root" | "rootSessionId">,
+	observed = false,
+): boolean {
+	if (ref.id === MAIN_AGENT_ID) return false;
+	if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) return false;
+	const rootSessionId = ref.history?.rootSessionId;
+	if (rootSessionId !== undefined) return rootSessionId === tree.rootSessionId;
+	// A ref with no transcript of its own is the sum's third branch: it bills what an observer of this session
+	// holds for it, so the tracker must follow it too, or spend could leave an unlabelled total.
+	if (!ref.sessionFile) return observed;
+	return sessionFileBelongsToRoot(ref.sessionFile, tree.root);
+}
+
+/**
+ * The spend the sum held for an agent of the tree: its live session's, the one its detach kept, or its record's. A
+ * live session whose spend cannot be read counts as unknown (`Infinity`). A spawn not attached yet holds none.
+ */
+function heldSpend(agent: SubagentTreeAgent): number {
+	if (agent.session) return readLiveSessionCost(agent.session) ?? Number.POSITIVE_INFINITY;
+	return agent.detached ?? agent.final ?? agent.ref.history?.directCost ?? 0;
+}
+
 /** The agents segment with the session's inspectable agent count it was described from. */
 interface AgentsSegment extends RunningSegment {
 	readonly inSession: number;
+	/** Whether this session's agents from before this process are not read yet. */
+	readonly countUnknown: boolean;
 }
 
 /**
  * The running count while subagents run; once none do, a muted icon while the
- * session still has agents the hub can inspect (finished, parked, killed), so
- * the click into the hub outlives the last running subagent. Undefined when
- * the session has none.
+ * session still has agents the hub can inspect (finished, parked, killed), or
+ * may have some not read yet (`countUnknown`: a resumed session before the
+ * hub has read its agents), so the click into the hub outlives the last
+ * running subagent. Undefined when the session has none.
  */
 function agentsSegment(
 	prev: AgentsSegment | undefined,
 	running: number,
 	inSession: number,
+	countUnknown: boolean,
 	spec: RunningSegmentSpec,
 ): AgentsSegment | undefined {
 	if (running > 0) {
-		return prev?.running === running ? prev : { running, inSession, node: describeRunningSegment(spec, running) };
+		return prev?.running === running
+			? prev
+			: { running, inSession, countUnknown, node: describeRunningSegment(spec, running) };
 	}
-	if (inSession === 0) return undefined;
-	if (prev?.running === 0 && prev.inSession === inSession) return prev;
-	return { running: 0, inSession, node: describeIdleAgentsSegment(spec, inSession) };
+	if (inSession === 0 && !countUnknown) return undefined;
+	if (prev?.running === 0 && prev.inSession === inSession && prev.countUnknown === countUnknown) return prev;
+	return { running: 0, inSession, countUnknown, node: describeIdleAgentsSegment(spec, inSession) };
 }
 
-/** The idle agents segment: a muted icon, no count; the hover label says how many agents the hub holds. */
+/**
+ * The idle agents segment: a muted icon, no count; the hover label says how many agents the hub holds, or, with
+ * none held yet, that opening the hub loads them.
+ */
 function describeIdleAgentsSegment(spec: RunningSegmentSpec, inSession: number): NativeNode {
-	const label = `No ${spec.noun}s running · ${inSession} in this session`;
+	const label =
+		inSession > 0
+			? `No ${spec.noun}s running · ${inSession} in this session`
+			: `No ${spec.noun}s running · open the hub to load this session's ${spec.noun}s`;
 	return node(
 		"row",
 		{
@@ -1387,6 +1506,19 @@ const CTRL_L_APPEARANCE_RESPONSE_DEADLINE_MS = 2000;
 /** Repaint cadence of the open jobs sheet: output tails, pids and list ages are polled, not pushed. */
 const JOBS_SHEET_REFRESH_MS = 250;
 
+/**
+ * What a switch or reload of the session ends once it commits, captured before it starts. Until its decision it is
+ * reversible: a rollback discards it, and the outgoing live call and Vibe workers run on as if no switch had begun.
+ */
+interface PendingSwitchCommit {
+	/** The live call running when the switch began; a call started since is not the switch's to end. */
+	readonly liveCall: LiveSessionController | undefined;
+	/** Vibe scopes the switch leaves, suspended at the commit: the outgoing one, and any its reconcile cleared. */
+	readonly suspendScopes: VibeOwnerScope[];
+	/** The reconcile ran for the switch's target, whose workers are restored from its journal at the commit. */
+	rehydrate: boolean;
+}
+
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	session: AgentSession;
@@ -1677,6 +1809,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#agentsSegment,
 			showAgents ? this.#runningSubagentCount : 0,
 			showAgents ? this.#inspectableSubagentCount : 0,
+			showAgents && this.#agentCountUnknown,
 			{
 				key: "agents",
 				icon: "users",
@@ -1840,7 +1973,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	// failure unblocks every waiter instead of hanging it.
 	#vibeSkillTail: Promise<void> = Promise.resolve();
 	#vibeSkillInFlight = 0;
-	#vibeScopeSuspendedForSwitch = false;
+	/** Set from a switch's start to its decision ({@link #commitSessionSwitch}); see {@link PendingSwitchCommit}. */
+	#pendingSwitchCommit: PendingSwitchCommit | undefined;
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
 	/** Submitted continuation turns awaiting their asynchronously delivered `agent_end`. */
 	#pendingGoalContinuationTurns = 0;
@@ -2012,7 +2146,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setHoveredClickId(id);
 	}
 
-	clearTransientSessionUi(options?: { viewOnly?: boolean }): void {
+	clearTransientSessionUi(options?: { viewOnly?: boolean; preserveQueue?: boolean }): void {
 		this.#hideSessionInfo();
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
@@ -2036,9 +2170,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingCommandOutput = [];
 		this.#pendingCommandOutputSessionId = undefined;
 		this.#pendingCommandOutputCommands = 0;
-		// A view switch leaves the main session, and the input queued for it, in place. A session reset
-		// hands a queued `/compact` and the input in the compaction queue back to the editor.
-		if (!options?.viewOnly) this.#inputController.restoreCompactionQueueToEditor();
+		// A view switch leaves the main session, and the input queued for it, in place. A handoff's own replay keeps
+		// the input queued during the handoff for the record's release. A session reset hands a queued `/compact` and
+		// the input in the compaction queue back to the editor.
+		if (options?.preserveQueue) this.updatePendingMessagesDisplay();
+		else if (!options?.viewOnly) this.#inputController.restoreCompactionQueueToEditor();
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.lastAssistantUsage = undefined;
@@ -2101,7 +2237,16 @@ export class InteractiveMode implements InteractiveModeContext {
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
 	#subagentHudKey = "";
 	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
-	#subagentCostHydratedRoot?: string;
+	/** What this process knows of the current root's subagent tree ({@link #subagentTreeHeld}). */
+	#subagentTree?: SubagentTreeEvidence;
+	/** This session may have agents from before this process that the hub has not read: the HUD keeps its control. */
+	#agentCountUnknown = false;
+	/** The current root's published subagent spend ({@link #subagentTreeSpend}); made after the first frame. */
+	#subagentSpendTracker?: SubagentSpendTracker;
+	/** The first frame is painted: the published subagent spend may be read ({@link #subagentSpendTrackerFor}). */
+	#subagentSpendReady = false;
+	/** The mode stopped: no tracker is made again until `init` runs again. */
+	#subagentSpendStopped = false;
 	#mcpStatusOrder: string[] = [];
 	#mcpPendingServers = new Set<string>();
 	#mcpConnectedServers = new Set<string>();
@@ -2399,6 +2544,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController = new InputController(this);
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
+		this.session.onManualPassSettled?.(pass => this.#uiHelpers.onManualPassSettled(pass));
+		this.session.onManualPassReturnedInput?.((_pass, messages) =>
+			this.#uiHelpers.onManualPassReturnedInput(messages),
+		);
 		this.#observerRegistry = new SessionObserverRegistry();
 	}
 
@@ -2493,6 +2642,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async init(options: InteractiveModeInitOptions = {}): Promise<void> {
 		if (this.isInitialized) return;
+		this.#subagentSpendStopped = false;
 		// A turn a `session_start`/`resources_discover` handler starts must not run
 		// before the TUI observes it: hold extension sends until init has subscribed
 		// to the session, settled its mode, restored the draft and released input.
@@ -2727,6 +2877,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#observerRegistry.subscribeToEventBus(this.#eventBus, this.#subagentEventBus ?? this.#eventBus);
 		}
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
+		this.#eventBusUnsubscribers.push(this.sessionManager.onSessionFileChanged(() => this.#noteSubagentTreeRoot()));
+		// A rollback, a lost ownership or a departure under way ends an unlabelled total at the same file: repaint. Another
+		// writer may have written the tree meanwhile: the published spend covers it again only after a new listing.
+		this.#eventBusUnsubscribers.push(
+			this.sessionManager.onStartedSessionFileLost(() => {
+				this.#subagentSpendTracker?.invalidate();
+				this.#scheduleObserverUiSync("progress");
+			}),
+		);
+		// A roster scan met a journal of this tree that another holder runs.
+		this.#eventBusUnsubscribers.push(onTranscriptSuppressed(file => this.#noteSubagentTreeSuppressed(file)));
 		this.syncRunningSubagentBadge();
 		this.#observerRegistry.onChange(kind => {
 			this.#scheduleObserverUiSync(kind);
@@ -2794,6 +2955,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		// all of which can reach setSessionName during init.
 		this.#eventBusUnsubscribers.push(
 			this.sessionManager.onPersistenceError(error => {
+				// A transcript a transition left lacks what it could not write: nothing retries it, and this session saves.
+				if (error instanceof LeftTranscriptWriteError) {
+					this.showWarning(formatLeftTranscriptWriteFailure(error));
+					return;
+				}
 				const detail = truncateToWidth(
 					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
 					TRUNCATE_LENGTHS.LINE,
@@ -2876,6 +3042,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) {
 				this.#inputController.prewarmTinyTitleModel();
 			}
+			// After the first paint: read the subagent tree's published spend for the status line.
+			if (!this.#subagentSpendStopped) {
+				this.#subagentSpendReady = true;
+				this.syncRunningSubagentBadge();
+			}
 		});
 
 		// Host the session before extension hooks run: a dialog raised from a
@@ -2931,11 +3102,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#redrawReplay = undefined;
 		});
 
-		// Restore mode from session (e.g. plan mode on resume)
+		// Restore mode from session (e.g. plan mode on resume). A switch or reload only captures, before it starts, what
+		// it ends: the live call and the Vibe scope it leaves end at its commit, and a rollback leaves both running.
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
-			await this.#liveCommandController.stop();
-			await this.#quiesceVibeForSessionSwitch();
+			const ownerScope = this.vibeModeEnabled ? this.#vibeModeOwnerScope : undefined;
+			this.#pendingSwitchCommit = {
+				liveCall: this.#liveCommandController.activeCall,
+				suspendScopes: ownerScope ? [ownerScope] : [],
+				rehydrate: false,
+			};
 		});
+		this.session.setSessionCommitReconciler?.(outcome => this.#commitSessionSwitch(outcome));
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
 		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
 		this.#modesRestored = true;
@@ -3800,7 +3977,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.session.isSessionTransitioning) {
 			if (this.#modeChangeAwaitsSessionTransition) return;
 			this.#modeChangeAwaitsSessionTransition = true;
-			void this.session.waitForSessionTransition().then(() => {
+			this.session.onSessionTransitionsSettled(() => {
 				this.#modeChangeAwaitsSessionTransition = false;
 				this.#notifyModeChanged();
 			});
@@ -4245,6 +4422,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
+		// A release walk's turn-starting prompt goes back with the batch items behind it, in order.
+		if (this.#uiHelpers.claimsDroppedReleasePrompt(prompt)) {
+			this.ui.requestRender();
+			return;
+		}
 		// The drop arrives asynchronously (after the abort settles); never clobber
 		// a draft the user has already started typing in the meantime.
 		if (!this.editor.getText().trim()) {
@@ -4954,68 +5136,360 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Refresh the running-subagents status badge from the active local or collab
-	 * registry, and the cost segment's subagent-tree spend (local sessions only:
-	 * a collab guest's registry mirrors host transcripts outside this root).
+	 * registry, and the cost segment's subagent-tree spend ({@link #subagentTreeSpend}).
 	 */
 	syncRunningSubagentBadge(options: { requestRender?: boolean } = {}): boolean {
 		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			this.#agentRegistryUnsubscribe = registry.onChange(() => {
+			this.#agentRegistryUnsubscribe = registry.onChange(event => {
+				this.#noteSubagentTreeAgent(event);
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync("progress");
 			});
 		}
-		const agentIds = getRunningSubagentBadgeAgentIds(registry);
+		const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
+		// Both counts name agents of this session only: the registry is process-global, so after a `/new` or a
+		// switch it still holds the agents of the root left behind. The inspectable count reads the Agent Hub's
+		// own roster rule ({@link agentHubSessionFilter}), so it can never name an agent the click into the hub
+		// cannot show. The running list asks the narrower question ({@link agentRunsInSessionFilter}): a fork
+		// copy makes a worker's history inspectable here, while its run belongs to the session holding the
+		// journal it writes.
+		const scope = { sessionFile: rootSessionFile ?? null, remote: this.collabGuest?.hubRemote };
+		const agentIds = getRunningSubagentBadgeAgentIds(registry, agentRunsInSessionFilter(scope));
 		this.#runningSubagentCount = agentIds.length;
-		const inspectable = getInspectableSubagentCount(registry);
-		const inspectableChanged = inspectable !== this.#inspectableSubagentCount;
+		const inspectable = getInspectableSubagentCount(registry, agentHubSessionFilter(scope));
+		const spend = this.#subagentTreeSpend(rootSessionFile);
+		// A collab guest's registry mirrors the host's agents, all of them: its count is never unknown. Published
+		// summaries make the spend known, not the agents, so the HUD follows the registry's own rule: it offers the
+		// load while agents from before this process are unread, and stops once the Agent Hub has read the tree.
+		const countUnknown = spend.countUnknown && this.#subagentTree?.hubRead !== true;
+		const inspectableChanged =
+			inspectable !== this.#inspectableSubagentCount || countUnknown !== this.#agentCountUnknown;
 		this.#inspectableSubagentCount = inspectable;
+		this.#agentCountUnknown = countUnknown;
 		const agentsChanged = this.statusLine.setRunningSubagents(agentIds);
-		let treeCost = 0;
-		if (!this.collabGuest) {
-			const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
-			this.#hydratePersistedSubagentCosts(rootSessionFile);
-			treeCost = sumSubagentTreeCost({
-				refs: AgentRegistry.global().list(),
-				observers: this.#observerRegistry,
-				rootSessionFile,
-				rootSessionId: this.sessionManager.getSessionId(),
-				sessionCosts: this.#subagentSessionCosts,
-			});
-		}
-		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
+		const costChanged = this.statusLine.setSubagentTreeCost(spend.cost, spend.partial);
 		const changed = agentsChanged || costChanged || inspectableChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
 	}
 
 	/**
-	 * Register a resumed session's persisted subagent transcripts (with usage
-	 * history) so the status line's tree cost matches the Agent Hub without it
-	 * being opened first. Once per on-disk root; registry changes re-sync the cost.
-	 * The root is taken before the on-disk check settles, so the syncs meanwhile
-	 * start no second check, and given back when it is not on disk yet, so a
-	 * later sync checks again.
+	 * The spend of the session's subagent tree the cost segment shows, and whether it may miss spend: the one place
+	 * both are decided. The amount sums the registry's refs (the agents this process ran, and those the Agent Hub
+	 * read), and, once the first frame is painted, the spend each worker of the tree published with its journal
+	 * writes ({@link SubagentSpendTracker}): a journal no live session of this process writes counts its writer's
+	 * summary in place of its ref's own, and a journal no ref names adds its summary. The cost segment keeps the root's
+	 * task results as its floor. The label clears by {@link #subagentTreeHeld}'s rule (a tree created empty in this
+	 * process), or by {@link #subagentSpendHeld}'s (every journal of the tree covered by a verified summary or this
+	 * process's live session); never on the Agent Hub's read alone. `countUnknown` follows the first rule alone, so
+	 * the HUD offers the Agent Hub while the registry may miss agents, whatever the published spend covers. Startup
+	 * reads no subagent transcript.
 	 */
-	#hydratePersistedSubagentCosts(rootSessionFile: string | undefined): void {
-		if (!rootSessionFile || this.#subagentCostHydratedRoot === rootSessionFile) return;
-		this.#subagentCostHydratedRoot = rootSessionFile;
-		const shouldContinue = (): boolean => this.sessionManager.getSessionFile() === rootSessionFile;
-		void (async () => {
-			if (!(await this.sessionManager.isSessionOnDisk()) || !shouldContinue()) {
-				if (this.#subagentCostHydratedRoot === rootSessionFile) this.#subagentCostHydratedRoot = undefined;
+	#subagentTreeSpend(rootSessionFile: string | undefined): { cost: number; partial: boolean; countUnknown: boolean } {
+		// A collab guest's registry mirrors host transcripts outside this root.
+		if (this.collabGuest) return { cost: 0, partial: false, countUnknown: false };
+		const refs = AgentRegistry.global().list();
+		const previousRoots = this.sessionManager.getHeader()?.previousSessionFiles ?? [];
+		const tracker = this.#subagentSpendTrackerFor(rootSessionFile);
+		// One journal is one entry wherever it is counted: the storage decides what names it, and every counter
+		// takes that from the same place ({@link journalIdentity}) rather than being handed a rule.
+		const storage = this.sessionManager.getStorage();
+		const keyOf = journalIdentity(storage);
+		const live = new Set<string>();
+		if (rootSessionFile) {
+			for (const ref of refs) {
+				if (!ref.sessionFile || !hubFallbackStatsSession(ref, undefined)) continue;
+				const file = treeJournalOf(ref.sessionFile, rootSessionFile, previousRoots);
+				// One journal is one entry whatever spelling a ref carries: `sumSubagentTreeCost`, the tracker and
+				// the comparisons below all name it the same way.
+				if (file) live.add(keyOf(file));
+			}
+		}
+		tracker?.noteLive(live);
+		const members = new Set<string>();
+		const summed = new Set<string>();
+		let cost = sumSubagentTreeCost({
+			refs,
+			observers: this.#observerRegistry,
+			rootSessionFile,
+			rootSessionId: this.sessionManager.getSessionId(),
+			previousRootSessionFiles: previousRoots,
+			sessionCosts: this.#subagentSessionCosts,
+			storage,
+			members,
+			exact: summed,
+			spendFor: tracker ? (file, own) => tracker.spendFor(file, own) : undefined,
+		});
+		if (tracker) {
+			// A journal no agent of the registry names counts its published spend.
+			for (const [file, spend] of tracker.summaries()) {
+				const key = keyOf(file);
+				if (members.has(key)) continue;
+				summed.add(key);
+				cost += spend;
+			}
+		}
+		// The registry's own judgement first: it takes each live reading into its journal's floor, so a reading that
+		// fell below an earlier one is known here.
+		const registryHeld = this.#subagentTreeHeld(rootSessionFile);
+		// Exact: a live session's own spend, or a summary whose writer settled the journal. A journal whose spend a
+		// falling reading lost (a rollback, a revived run below its settled total) is covered by no summary: what was
+		// spent is in no total of it any more.
+		const tree = this.#subagentTree?.root === rootSessionFile ? this.#subagentTree : undefined;
+		const exact = new Set(
+			[...summed].filter(
+				file =>
+					(live.has(file) || tracker?.exact(file) === true) &&
+					// `lost` is recorded by resolved path wherever a reading falls; a key-indexed store names a journal
+					// by its key, so both spellings are checked rather than one of them silently missing.
+					!tree?.lost.has(file) &&
+					!tree?.lost.has(path.resolve(file)),
+			),
+		);
+		const held = registryHeld || this.#subagentSpendHeld(tracker, exact, members);
+		return { cost, partial: !held, countUnknown: !registryHeld };
+	}
+
+	/**
+	 * Whether the published spend covers the whole tree exactly: the tracker's inventory (its last complete pass's
+	 * listing, and the journals live sessions of this process wrote since) is complete, and every journal in it, and
+	 * every journal of an agent of the tree the registry holds (`members`), is held `exact`ly, by a live session of
+	 * this process or by its writer's verified summary (settled, if this process wrote it). A journal with no valid
+	 * summary (an older build's, a spawn stub an older build left, a torn or lost publish, one written since by a
+	 * writer that publishes none, one the registry names that the store does not hold) keeps the label, whatever
+	 * history the registry holds for it.
+	 */
+	#subagentSpendHeld(
+		tracker: SubagentSpendTracker | undefined,
+		exact: ReadonlySet<string>,
+		members: ReadonlySet<string>,
+	): boolean {
+		const inventory = tracker?.inventory;
+		if (!inventory) return false;
+		for (const file of inventory) if (!exact.has(file)) return false;
+		for (const file of members) if (!exact.has(file)) return false;
+		return true;
+	}
+
+	/**
+	 * The tracker of `root`'s published spend, made and started on the first sync after the first frame is painted
+	 * ({@link #subagentSpendReady}); none before, after `stop`, for a collab guest, or without a root file.
+	 */
+	#subagentSpendTrackerFor(root: string | undefined): SubagentSpendTracker | undefined {
+		if (!root || !this.#subagentSpendReady || this.collabGuest) return undefined;
+		if (this.#subagentSpendTracker?.root === root) return this.#subagentSpendTracker;
+		this.#subagentSpendTracker?.dispose();
+		const tracker = new SubagentSpendTracker({
+			root,
+			storage: this.sessionManager.getStorage(),
+			onChange: () => this.#scheduleObserverUiSync("progress"),
+		});
+		this.#subagentSpendTracker = tracker;
+		tracker.start();
+		return tracker;
+	}
+
+	/**
+	 * Whether this process accounts for every spend of `root`'s subagent tree, so its total shows without the
+	 * `partial` label. Only a tree the session manager created empty in this process, and has not left, copied
+	 * into, rolled back or lost to another writer since ({@link SessionManager.startedSessionFile}), none of whose
+	 * agents that could bill lost the spend the sum held for it ({@link #noteSubagentTreeAgent}). A tree that fails
+	 * either keeps the label for the rest of the visit: a resumed, opened, forked, branched, copied, moved,
+	 * switched-to or returned-to tree never shows a total without it, and the Agent Hub raises its amount only. A
+	 * session with no file (`--no-session`) needs no mark, since no other writer can reach it, but its own agents
+	 * are followed as any other tree's: a kill or a lost reading labels it too.
+	 */
+	#subagentTreeHeld(root: string | undefined): boolean {
+		const tree = this.#subagentTreeOf(root ?? `id:${this.sessionManager.getSessionId()}`);
+		// A session with no file was made in this process and is in no store, so no other writer can hold it: only
+		// its own agents can lose spend. A persisted one needs the manager's mark as well.
+		if (!tree.revoked && root !== undefined && !this.sessionManager.startedSessionFile()) tree.revoked = true;
+		if (tree.revoked) return false;
+		let held = true;
+		for (const agent of tree.agents.values()) {
+			// A run detached but not settled yet may still bill.
+			if (agent.detached !== undefined) held = false;
+			if (!agent.session) continue;
+			// A live spend that cannot be read drops out of the sum: partial until it can be read again.
+			const reading = readLiveSessionCost(agent.session);
+			if (reading === undefined) held = false;
+			else if (!this.#noteSubagentSpendReading(tree, agent, reading)) return false;
+		}
+		return held;
+	}
+
+	/**
+	 * Take `reading`, a cumulative spend of `agent`'s journal, into its floor. A reading below the floor (a rollback, a
+	 * revived session that reads less than the run before it settled) means spend the sum no longer holds: the tree is
+	 * revoked. Returns whether the tree still holds.
+	 */
+	#noteSubagentSpendReading(tree: SubagentTreeEvidence, agent: SubagentTreeAgent, reading: number): boolean {
+		if (reading + SPEND_EPSILON < agent.floor) {
+			tree.revoked = true;
+			// No total of that journal holds what was spent: a summary published for it covers nothing lost here.
+			if (agent.file) tree.lost.add(path.resolve(agent.file));
+			return false;
+		}
+		agent.floor = Math.max(agent.floor, reading);
+		return true;
+	}
+
+	/**
+	 * A roster scan refused a journal of the current tree because another holder runs it: the spend that holder adds
+	 * is not this process's. Only an agent attached here is exempt (its own loop holds the writer claim, in a worker
+	 * thread when it is thread-hosted, so no other process can). A detached run is not, though a thread-hosted park
+	 * still draining holds its claim in its worker thread: a scan then leaves the tree `partial` (fails safe).
+	 */
+	#noteSubagentTreeSuppressed(sessionFile: string): void {
+		const tree = this.#subagentTree;
+		if (!tree || tree.revoked || !sessionFileBelongsToRoot(sessionFile, tree.root)) return;
+		const journal = path.resolve(sessionFile);
+		for (const agent of tree.agents.values()) {
+			if (agent.session && agent.file !== null && path.resolve(agent.file) === journal) return;
+		}
+		tree.revoked = true;
+		this.#scheduleObserverUiSync("progress");
+	}
+
+	/** The Agent Hub read `root`'s tree (see {@link SubagentTreeEvidence.hubRead}). */
+	#noteSubagentTreeLoaded(root: string): void {
+		if (this.#subagentTree?.root !== root) return;
+		this.#subagentTree.hubRead = true;
+		// An empty tree's load makes no registry event: repaint here.
+		this.#scheduleObserverUiSync("progress");
+	}
+
+	/** The evidence about `root`'s tree, started afresh when `root` is not the one it holds. */
+	#subagentTreeOf(root: string): SubagentTreeEvidence {
+		if (this.#subagentTree?.root !== root) {
+			const rootSessionId = this.sessionManager.getSessionId();
+			this.#subagentTree = {
+				root,
+				rootSessionId,
+				agents: new Map(),
+				revoked: false,
+				hubRead: false,
+				lost: new Set(),
+			};
+			// Agents already registered (the startup's, those a change of root found) are seen as they stand.
+			for (const ref of AgentRegistry.global().list()) this.#noteSubagentTreeRef(this.#subagentTree, ref, "seen");
+		}
+		return this.#subagentTree;
+	}
+
+	/**
+	 * At each change of session file, once the manager has made it: the evidence about the root left goes, and the
+	 * badge refreshes, so the status line shows the new root's spend and label at once.
+	 */
+	#noteSubagentTreeRoot(): void {
+		this.#subagentTree = undefined;
+		this.#subagentTreeOf(this.sessionManager.getSessionFile() ?? `id:${this.sessionManager.getSessionId()}`);
+		// The tracker of the file left reads nothing more; the next sync makes the new one's (a file-less root has none).
+		const root = this.sessionManager.getSessionFile();
+		if (this.#subagentSpendTracker?.root !== root) {
+			this.#subagentSpendTracker?.dispose();
+			this.#subagentSpendTracker = undefined;
+		}
+		this.#scheduleObserverUiSync("progress");
+	}
+
+	/**
+	 * A registry change, as it happens (the registry tells each session attach and detach): an agent of the current
+	 * tree is followed from the moment it can bill, and the tree is revoked when the sum loses spend it held for one
+	 * (see {@link #noteSubagentTreeRef}).
+	 */
+	#noteSubagentTreeAgent(event: RegistryEvent): void {
+		const tree = this.#subagentTree;
+		if (!tree || tree.revoked) return;
+		const settledCost = event.type === "metadata_changed" ? event.settledCost : undefined;
+		this.#noteSubagentTreeRef(tree, event.ref, event.type, settledCost);
+	}
+
+	/**
+	 * Follow `ref` in `tree` after a registry event of `kind` (`seen`: found in the registry as it stands). An agent
+	 * can bill once a session is attached to it; a spawn registered before that cannot, and holds no spend. A detach
+	 * leaves the run pending (the tree is shown partial) until the run's own settlement: the park records the final
+	 * spend once the session's dispose drained its billable work (`settledCost`), at or above what the session
+	 * reported at the detach. Nothing else settles a run: a kill (whose teardown can still bill), a worker's exit and
+	 * the park of a session bridged from another thread leave it pending for the rest of the visit. Revoked: a
+	 * settlement below the reported spend, a session attached while the run is pending, an agent that could have
+	 * billed leaving the registry, losing its id to another ref, changing journal (the registry resets its record's
+	 * cost, and its session may report the new journal's spend only), or leaving the tree.
+	 */
+	#noteSubagentTreeRef(
+		tree: SubagentTreeEvidence,
+		ref: AgentRef,
+		kind: RegistryEvent["type"] | "seen",
+		settledCost?: number,
+	): void {
+		const known = tree.agents.get(ref.id);
+		// A ref with no transcript is in the tree while an observer of this session holds it, as the sum has it.
+		const observed = this.#observerRegistry.getSession(ref.id) !== undefined;
+		const inTree = isSubagentTreeAgent(ref, tree, observed);
+		if (known && (kind === "removed" || known.ref !== ref)) {
+			tree.agents.delete(ref.id);
+			// A run still attached or pending may have billed more than anything read of it (a disposed session reads
+			// no entries; a mirror stops at its close): its removal loses that. A settled one loses what it kept.
+			const unsettled = known.session !== undefined || known.detached !== undefined;
+			if (unsettled || heldSpend(known) > 0) tree.revoked = true;
+		} else if (known) {
+			// Before its membership is judged again: a journal outside the tree drops the worker from the sum too.
+			const billed = known.session !== undefined || known.detached !== undefined || known.final !== undefined;
+			if (billed && ((ref.sessionFile ?? null) !== known.file || !inTree)) {
+				tree.revoked = true;
 				return;
 			}
-			await registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
-				shouldContinue,
-				storage: this.sessionManager.getStorage(),
-			});
-		})().catch(error => {
-			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
-		});
+			known.file = ref.sessionFile ?? null;
+			if (!inTree) tree.agents.delete(ref.id);
+		}
+		if (kind === "removed" || tree.revoked || !inTree) return;
+		let agent = tree.agents.get(ref.id);
+		if (!agent) {
+			agent = {
+				ref,
+				file: ref.sessionFile ?? null,
+				session: undefined,
+				detached: undefined,
+				final: undefined,
+				floor: 0,
+			};
+			tree.agents.set(ref.id, agent);
+		}
+		if (ref.session) {
+			if (ref.session !== agent.session) {
+				// A run whose end is still unsettled may have billed more than anything kept for it.
+				if (agent.detached !== undefined) {
+					tree.revoked = true;
+					return;
+				}
+				agent.session = ref.session;
+				agent.final = undefined;
+				// A revived session reads its journal's whole spend: below what the run before it settled at is lost.
+				const reading = readLiveSessionCost(ref.session);
+				if (reading !== undefined) this.#noteSubagentSpendReading(tree, agent, reading);
+			}
+			return;
+		}
+		if (agent.session) {
+			const reading = readLiveSessionCost(agent.session);
+			agent.detached = reading ?? Number.POSITIVE_INFINITY;
+			agent.session = undefined;
+			if (reading !== undefined && !this.#noteSubagentSpendReading(tree, agent, reading)) return;
+		}
+		if (agent.detached === undefined || settledCost === undefined) return;
+		// Settled only at or above every reading of the journal: the detach's and the floor.
+		if (settledCost + SPEND_EPSILON < Math.max(agent.detached, agent.floor)) {
+			tree.revoked = true;
+			if (agent.file) tree.lost.add(path.resolve(agent.file));
+		} else {
+			agent.final = settledCost;
+			agent.floor = Math.max(agent.floor, settledCost);
+		}
+		agent.detached = undefined;
 	}
 
 	/**
@@ -5878,6 +6352,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			getAgentId: () => this.session.getAgentId() ?? null,
 			getSessionId: () => this.sessionManager.getSessionId(),
 			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
+			getSessionTransitions: () => this.session,
 			sessionManager: this.sessionManager,
 			asyncJobManager: this.session.asyncJobManager,
 			settings: this.session.settings,
@@ -5886,15 +6361,45 @@ export class InteractiveMode implements InteractiveModeContext {
 			// the primary fallback in resolveAgentModelPatterns, so the `good` worker's
 			// pi/task inheritance tracks the reopened session's model.
 			getRequestedModelPatterns: () => this.session.requestedModelPatterns,
+			getRequestedModelRouting: () => this.session.requestedModelRouting,
 		};
 	}
 
-	async #quiesceVibeForSessionSwitch(): Promise<void> {
-		const ownerScope = this.#vibeModeOwnerScope;
-		if (!this.vibeModeEnabled || !ownerScope) return;
-		// A switch of the parent session stops the workers' turns and their own jobs.
-		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
-		this.#vibeScopeSuspendedForSwitch = true;
+	/**
+	 * A switch's decision ({@link PendingSwitchCommit}). A commit ends the live call that ran when the switch began,
+	 * suspends the Vibe scopes it left (their turns and the workers' own jobs stop) and restores the target's workers
+	 * from its journal; a rollback ends nothing. The Vibe steps run even when ending the call fails.
+	 */
+	async #commitSessionSwitch(outcome: "committed" | "rolledBack"): Promise<void> {
+		const pending = this.#pendingSwitchCommit;
+		this.#pendingSwitchCommit = undefined;
+		if (!pending || outcome === "rolledBack") return;
+		try {
+			await this.#liveCommandController.stopIfActive(pending.liveCall);
+		} catch (error) {
+			logger.warn("Failed to end the live call at a session switch's commit", { error: String(error) });
+		}
+		const registry = VibeSessionRegistry.global();
+		for (const scope of pending.suspendScopes) {
+			await registry.suspendScope(scope, this.session.asyncJobManager);
+		}
+		if (pending.rehydrate) await registry.rehydrate(this.#vibeParentSession());
+	}
+
+	/** Suspends `scope`'s workers now, or at the commit of the switch in progress, whose rollback keeps them. */
+	async #suspendVibeScope(scope: VibeOwnerScope): Promise<void> {
+		const pending = this.#pendingSwitchCommit;
+		if (!pending) {
+			await VibeSessionRegistry.global().suspendScope(scope, this.session.asyncJobManager);
+			return;
+		}
+		const known = pending.suspendScopes.some(
+			held =>
+				held.ownerId === scope.ownerId &&
+				held.parentSessionId === scope.parentSessionId &&
+				held.parentSessionFile === scope.parentSessionFile,
+		);
+		if (!known) pending.suspendScopes.push(scope);
 	}
 
 	#updateGoalModeStatus(): void {
@@ -6063,11 +6568,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #clearTransientModeState(options?: {
-		preserveVibe?: boolean;
-		vibeScopeAlreadySuspended?: boolean;
-		restorePlanModel?: boolean;
-	}): Promise<void> {
+	async #clearTransientModeState(options?: { preserveVibe?: boolean; restorePlanModel?: boolean }): Promise<void> {
 		if (this.planModeEnabled || this.planModePaused) {
 			const previousModel = this.#planModePreviousModelState;
 			this.session.setPlanModeState(undefined);
@@ -6125,9 +6626,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
-			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
-				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
-			}
+			if (ownerScope) await this.#suspendVibeScope(ownerScope);
 			this.#updateVibeModeStatus();
 		}
 	}
@@ -6136,8 +6635,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
 		// Report only the restored result, not the cleared state in between.
 		using _hold = this.#holdModeChanges();
-		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
-		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
 		const vibeSession = this.#vibeParentSession();
@@ -6161,10 +6658,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// pre-plan model instead. A recorded model was already restored by switchSession.
 		await this.#clearTransientModeState({
 			preserveVibe,
-			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
 		});
-		await VibeSessionRegistry.global().rehydrate(vibeSession);
+		// Inside a switch that has not committed, the restore (which can end a live worker a terminal record names)
+		// waits for its commit, as the clear's suspend does ({@link #commitSessionSwitch}).
+		const pendingSwitch = this.#pendingSwitchCommit;
+		if (pendingSwitch) pendingSwitch.rehydrate = true;
+		else await VibeSessionRegistry.global().rehydrate(vibeSession);
 		const goalEnabled = cfgGoalEnabled.get(this.session.settings);
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {
 			this.session.goalRuntime.clearAccounting();
@@ -6330,9 +6830,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #restorePlanPreviousModel(prev: { model: Model; thinkingLevel?: ConfiguredThinkingLevel }): Promise<void> {
-		if (modelsAreEqual(this.#requestedModel, prev.model)) {
-			// Same model — only thinking level may differ. Avoid setModelTemporary()
-			// which would reset provider-side sessions and break continuity.
+		if (servesSameRoute(this.#requestedModel, prev.model)) {
+			// Same route — only thinking level may differ. Avoid setModelTemporary()
+			// which would reset provider-side sessions and break continuity. A row of
+			// the model on another API is another route, so it goes the other way.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
 			this.#pendingModelSwitch = {
@@ -6429,7 +6930,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setPlanModeState(planModeState);
 			if (
 				planModeModelState &&
-				(!modelsAreEqual(this.#requestedModel, planModeModelState.model) ||
+				(!servesSameRoute(this.#requestedModel, planModeModelState.model) ||
 					this.session.configuredThinkingLevel() !== planModeModelState.thinkingLevel)
 			) {
 				try {
@@ -7053,6 +7554,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			registered: this.session.getAllToolNames(),
 		};
 
+		// The compaction's record comes before any plan-state change: a pass that holds the session refuses the
+		// approval while plan mode is still on, and from here Esc cancels the record without touching the live turn.
+		let compactPass: ManualPass | undefined;
+		if (options.preserveContext && options.compactBeforeExecute) {
+			const acquired = this.#commandController.acquireTerminalPass("compact", {
+				busyNotice: busy => `${busy}; approve the plan again when it ends.`,
+			});
+			if (typeof acquired === "string") return false;
+			compactPass = acquired;
+		}
+
 		// Mark the pending abort caused by the plan-mode → compaction transition as
 		// silent BEFORE #exitPlanMode raises it. The `finally` below clears the
 		// flag on every terminal compaction outcome (ok / cancelled / failed /
@@ -7105,10 +7617,12 @@ export class InteractiveMode implements InteractiveModeContext {
 					undefined,
 					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
 					// The pick's origin: a person's plan approval is input from outside the session.
-					{ internalGuidance: compactionPrompt, readerModel, origin: options.origin },
+					{ internalGuidance: compactionPrompt, readerModel, origin: options.origin, pass: compactPass },
 				);
 			}
 		} finally {
+			// A record this approval took but never handed to its compaction (leaving plan mode threw) settles here.
+			compactPass?.abandonIfUnclaimed();
 			// Unconditional clear. Idempotent: a no-op when the flag was never set
 			// (i.e., the !compactBeforeExecute branch), and a no-op when the flag
 			// was already consumed by AgentSession.#handleAgentEvent's aborted
@@ -7211,8 +7725,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// opened — stay safe no-ops.
 		this.#hidePlanReview(options.reviewOwner);
 		this.ui.requestRender();
-		// A user turn queued during compaction was already fired by
-		// `flushCompactionQueue` before we returned from `handleCompactCommand`; the
+		// A user turn queued during compaction was already started by the
+		// compaction record's release before we returned from `handleCompactCommand`; the
 		// old abort-then-prompt path would have discarded that operator turn AND
 		// still surfaced `AgentBusyError` when the queued turn kicked off in the
 		// synchronous gap. Preserve the in-flight work and queue the hidden
@@ -8225,14 +8739,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// through applyRoleModel, otherwise approving on the same model with a
 				// different configured thinking level silently keeps the pre-plan level.
 				const restoredState = this.#planModePreviousModelState;
-				const restoredIndex =
-					cycle && restoredState
-						? cycle.models.findIndex(entry => {
-								if (!modelsAreEqual(entry.model, restoredState.model)) return false;
-								if (!entry.explicitThinkingLevel) return true;
-								return entry.thinkingLevel === restoredState.thinkingLevel;
-							})
-						: -1;
+				const restoredIndex = cycle && restoredState ? restoredPlanCycleIndex(cycle.models, restoredState) : -1;
 				const executionModel =
 					slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
 				const executionDispatched = await this.#approvePlan(latestPlanContent, {
@@ -8427,6 +8934,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			unsubscribe();
 		}
 		this.#eventBusUnsubscribers = [];
+		this.#subagentSpendTracker?.dispose();
+		this.#subagentSpendTracker = undefined;
+		// No tracker after stop: a badge sync that runs late (the first-paint hook) reads nothing.
+		this.#subagentSpendReady = false;
+		this.#subagentSpendStopped = true;
 		this.#observerRegistry.dispose();
 		this.#agentRegistryUnsubscribe?.();
 		this.#agentRegistryUnsubscribe = undefined;
@@ -8465,11 +8977,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #quitHostOwned(code: number): Promise<void> {
+		if (postmortem.isProcessExitGuarded()) return postmortem.exitAfterCleanup(code, { exit: "native" });
 		try {
 			await postmortem.quit(code);
 		} catch {
-			// Extension loading guards process.exit; cleanup already ran before
-			// the guarded exit throws, so host shutdown can use the native exit.
+			// This host-owned exit still has to terminate if the graceful path fails.
 			postmortem.exitProcess(code);
 		}
 	}
@@ -8622,11 +9134,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (activeProfile) cmd.push("--profile", activeProfile);
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
+		// A signal can claim shutdown while stdout drains. Leave the process to its exit cleanup.
+		if (postmortem.isShutdownRequested()) return;
 		if (process.platform !== "win32") {
+			// `alarm(2)` survives exec. If exec returns, restore the time left on any suspended alarm.
+			// See `postmortem.suspendShutdownWatchdog` for the limit of the final exec window.
+			const suspended = postmortem.suspendShutdownWatchdog();
 			try {
 				execReplace(cmd); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${err instanceof Error ? err.message : err}`)}\n`);
+			} finally {
+				postmortem.resumeShutdownWatchdog(suspended);
 			}
 		}
 		try {
@@ -9356,6 +9875,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#uiHelpers.flushCompactionQueue(options);
 	}
 
+	releaseCompactionQueue(
+		pass: ManualPass,
+		context: ManualPassReleaseContext,
+		options?: { returnToEditor?: boolean },
+	): Promise<QueuedMaintenance | undefined> {
+		return this.#uiHelpers.releaseCompactionQueue(pass, context, options);
+	}
+
 	runYieldCompaction(): void {
 		if (!this.yieldCompaction) return;
 		// Not awaited by callers: the compaction outlives the event dispatch or submission that starts it.
@@ -9693,6 +10220,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			settings: this.settings,
 			registry: this.session.modelRegistry,
 			getSessionId: () => this.session.sessionId,
+			getCostGate: () => this.session.costGate,
 		});
 		return this.#sttController;
 	}
@@ -9784,7 +10312,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showAgentHub(options?: AgentHubOpenOptions): void {
-		this.#selectorController.showAgentHub(this.#observerRegistry, options);
+		this.#selectorController.showAgentHub(this.#observerRegistry, options, root =>
+			this.#noteSubagentTreeLoaded(root),
+		);
 	}
 
 	resetObserverRegistry(): void {
@@ -9814,13 +10344,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin"> & { pass?: ManualPass },
 	): Promise<CompactionOutcome> {
 		return this.#commandController.handleCompactCommand(customInstructions, mode, beforeFlush, options);
 	}
 
-	handleHandoffCommand(customInstructions?: string): Promise<void> {
-		return this.#commandController.handleHandoffCommand(customInstructions);
+	handleHandoffCommand(customInstructions?: string, options?: { pass?: ManualPass }): Promise<void> {
+		return this.#commandController.handleHandoffCommand(customInstructions, options);
 	}
 
 	handleShakeCommand(mode: ShakeMode): Promise<void> {
@@ -9830,8 +10360,17 @@ export class InteractiveMode implements InteractiveModeContext {
 	executeCompaction(
 		customInstructionsOrOptions?: string | CompactOptions,
 		isAuto?: boolean,
+		initiator?: ManualPassInitiator,
 	): Promise<CompactionOutcome> {
-		return this.#commandController.executeCompaction(customInstructionsOrOptions, isAuto);
+		return this.#commandController.executeCompaction(
+			customInstructionsOrOptions,
+			isAuto,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ initiator },
+		);
 	}
 
 	openInBrowser(urlOrPath: string): void {
@@ -9991,6 +10530,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.restoreCompactionQueueToEditor(status);
 	}
 
+	returnQueuedInputToEditor(entries: readonly { text: string; images?: ImageContent[] }[], status: string): void {
+		this.#inputController.returnQueuedInputToEditor(entries, status);
+	}
+
 	waitForSubmissionDispatches(): Promise<void> {
 		return this.#inputController.waitForSubmissionDispatches();
 	}
@@ -10072,20 +10615,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		images?: ImageContent[],
 	): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			// Shown after the transcript rebuild below, which clears a notice the session emitted while it branched.
+			const failedAfterCommit = new FailuresAfterCommit();
+			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images, {
+				failuresAfterCommit: failedAfterCommit,
+			});
 			if (result.cancelled) {
 				this.showStatus("/btw branch cancelled", { dim: true });
 				return;
 			}
-			await this.#btwController.dispose();
-			this.#omfgController.dispose();
-			this.#cleanseController.dispose();
-			await this.renderInitialMessages({ clearTerminalHistory: true });
-			this.updateEditorBorderColor();
-			this.showStatus(
-				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
-			);
+			// The branch committed: a dispose or re-render below that throws does not undo it, so it is reported with the
+			// branch's other failures after the commit, not as a branch that could not be made.
+			const moved = `Branched the /btw answer into session ${this.sessionManager.getSessionId()}`;
+			try {
+				await this.#btwController.dispose();
+				this.#omfgController.dispose();
+				this.#cleanseController.dispose();
+				await this.renderInitialMessages({ clearTerminalHistory: true });
+				this.updateEditorBorderColor();
+				this.showStatus(
+					result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
+				);
+			} catch (error) {
+				failedAfterCommit.add(failureAfterCommitMessage(moved, "branch", error));
+			} finally {
+				for (const message of failedAfterCommit.messages) this.showError(message);
+			}
 		} catch (error) {
+			// Only a branch that rejected, which did not commit.
 			this.showError(`Cannot branch /btw: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}

@@ -386,6 +386,7 @@ describe("isolated auto-learn capture", () => {
 		await sourceAgent.prompt("Earlier task");
 		const runCapture = createAutoLearnCaptureRunner({
 			sourceAgent,
+			send: capture => capture({ messages: sourceAgent.state.messages, streamFn: sourceAgent.streamFn }),
 			captureTools: () => [learnTool, manageSkillTool],
 			createAgent: options => new Agent({ ...options, convertToLlm, streamFn: mock.stream }),
 		});
@@ -428,6 +429,7 @@ describe("isolated auto-learn capture", () => {
 		});
 		const runCapture = createAutoLearnCaptureRunner({
 			sourceAgent,
+			send: capture => capture({ messages: sourceAgent.state.messages, streamFn: sourceAgent.streamFn }),
 			captureTools: () => [manageSkillTool],
 			createAgent: options => new Agent({ ...options, convertToLlm, streamFn: mock.stream }),
 		});
@@ -571,6 +573,7 @@ describe("isolated auto-learn capture", () => {
 			Object.assign(fetchMock, { preconnect: fetch.preconnect });
 			const runCapture = createAutoLearnCaptureRunner({
 				sourceAgent,
+				send: capture => capture({ messages: sourceAgent.state.messages, streamFn: sourceAgent.streamFn }),
 				captureTools: () => [learnTool, captureTool("manage_skill", "Manage skills")],
 				createAgent: options =>
 					new Agent({
@@ -660,6 +663,7 @@ describe("isolated auto-learn capture", () => {
 		let captureSessionId: string | undefined;
 		const runCapture = createAutoLearnCaptureRunner({
 			sourceAgent,
+			send: capture => capture({ messages: sourceAgent.state.messages, streamFn: sourceAgent.streamFn }),
 			captureTools: () => [manageSkillTool],
 			createSessionId: () => "0193c8f2-7b1a-7c4d-9e2f-123456789abc",
 			createAgent: options => {
@@ -734,6 +738,7 @@ describe("isolated auto-learn capture", () => {
 		});
 		const runCapture = createAutoLearnCaptureRunner({
 			sourceAgent,
+			send: capture => capture({ messages: sourceAgent.state.messages, streamFn: sourceAgent.streamFn }),
 			captureTools: () => [manageSkillTool],
 			createSessionId: () => "capture-transport",
 			createAgent: options =>
@@ -770,6 +775,7 @@ describe("isolated auto-learn capture", () => {
 		let closeCalls = 0;
 		const runCapture = createAutoLearnCaptureRunner({
 			sourceAgent,
+			send: capture => capture({ messages: sourceAgent.state.messages, streamFn: sourceAgent.streamFn }),
 			captureTools: () => [manageSkillTool],
 			createAgent: options => {
 				providerState = options.providerSessionState;

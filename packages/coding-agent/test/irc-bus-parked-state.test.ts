@@ -120,6 +120,8 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 		expect(bus.take("0-Sub")).toBeUndefined();
 	});
 
+	const wakeRun = { sessionKey: "0:parked-wake", run: 1 };
+
 	/**
 	 * `0-L` asks `0-X`, which starts a wake turn of `0-X` watched by the task executor's wake-turn monitor, as a
 	 * kept-alive subagent's is. `0-L` is adopted to park as soon as it is idle; `deliverToL` runs each delivery to
@@ -136,6 +138,7 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 		let observer: ((records: unknown[]) => ((turnError?: unknown) => Promise<void>) | undefined) | undefined;
 		const x = {
 			...createSessionDefaults(),
+			instanceKey: wakeRun.sessionKey,
 			isStreaming: false,
 			deliverIrcMessage: async () => "woken",
 			emitIrcRelayObservation: () => {},
@@ -182,13 +185,13 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 	// it already has.
 	it("keeps a live agent's answer to a waker that parked, so the wake-turn relay does not revive it", async () => {
 		const turn = await peerWakeTurn();
-		await bus.send({ from: "0-X", to: "0-L", body: "yes, leave it to me" });
+		await bus.send({ from: "0-X", to: "0-L", body: "yes, leave it to me", run: wakeRun });
 		// L goes idle, and its idle TTL parks it before X's turn ends.
 		registry.setStatus("0-L", "idle");
 		await AgentLifecycleManager.global().park("0-L");
 		expect(registry.get("0-L")?.status).toBe("parked");
 		// What the relay asks once the turn ends.
-		expect(bus.sentSince("0-X", "0-L", turn.turnStart)).toBe(true);
+		expect(bus.sentRunsSince("0-X", "0-L", turn.turnStart, wakeRun.sessionKey)).toEqual([wakeRun.run]);
 
 		await turn.turnEnded();
 
@@ -207,12 +210,12 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 			return "injected";
 		});
 
-		const answer = await bus.send({ from: "0-X", to: "0-L", body: "yes, leave it to me" });
+		const answer = await bus.send({ from: "0-X", to: "0-L", body: "yes, leave it to me", run: wakeRun });
 
 		expect(answer.outcome).toBe("injected");
 		expect(registry.get("0-L")?.status).toBe("parked");
 		// What the relay asks once the turn ends.
-		expect(bus.sentSince("0-X", "0-L", turn.turnStart)).toBe(true);
+		expect(bus.sentRunsSince("0-X", "0-L", turn.turnStart, wakeRun.sessionKey)).toEqual([wakeRun.run]);
 		// L asks nothing any more, and owes X nothing.
 		expect(bus.unansweredSends("0-X", 0)).toEqual([]);
 
@@ -229,7 +232,7 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 	it("keeps an answerer's answer while its idle TTL parks it before its wake turn ends, so the relay does not revive the waker", async () => {
 		const lifecycle = AgentLifecycleManager.global();
 		const turn = await peerWakeTurn();
-		await bus.send({ from: "0-X", to: "0-L", body: "yes, leave it to me" });
+		await bus.send({ from: "0-X", to: "0-L", body: "yes, leave it to me", run: wakeRun });
 		registry.setStatus("0-L", "idle");
 		await lifecycle.park("0-L");
 		// X's turn has ended; its observation waits for X's own job while the idle TTL runs out.
@@ -248,7 +251,7 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 		await xParked.promise;
 		unsubscribe();
 		// What the relay asks once the turn ends.
-		expect(bus.sentSince("0-X", "0-L", turn.turnStart)).toBe(true);
+		expect(bus.sentRunsSince("0-X", "0-L", turn.turnStart, wakeRun.sessionKey)).toEqual([wakeRun.run]);
 
 		await turn.turnEnded();
 

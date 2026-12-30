@@ -390,6 +390,9 @@ describe("rate-limit retry across the shapes of a refusal", () => {
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 1,
 				"retry.maxRetries": MAX_RETRIES,
+				// These cases are about which model a rate limit goes to, not how long a turn waits one out: bound
+				// the retry-later wait at the waits each case expects, so the turn still ends where they say.
+				"retry.retryAfterTotalWaitMs": MAX_RETRIES * Math.min(maxDelayMs, STATED_WAIT_SECONDS * 1_000),
 				"retry.maxDelayMs": maxDelayMs,
 				"retry.fallbackChains": { [`${PROVIDER}/${PRIMARY}`]: CHAIN.map(id => `${PROVIDER}/${id}`) },
 			}),

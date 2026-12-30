@@ -31,7 +31,7 @@ Behavior notes:
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - Extension startup (`session_start`) runs after `ready`. Every frame is dispatched as it arrives, so a command sent during startup is answered while startup still runs (a malformed line still gets its `parse` failure at once). A frame that starts a turn, changes the session, changes goal state, or drives the live voice session — `prompt`, `steer`, `follow_up`, `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, `live_start`, `live_connect`, `live_stop`, `live_mute`, and `goal` with any op but `get` — waits for startup to finish. Startup finishes once the `session_start` and `resources_discover` handlers have returned, goal state is reconciled and the first `available_commands_update` is written. It does not wait for a turn that one of those handlers started, so a waiting frame runs while that turn still streams: a `prompt` without `streamingBehavior` then fails as on any streaming turn (see [While streaming](#while-streaming)), and a `steer` goes into that turn. All four live frames wait, and the ones read while startup ran resume in the order they were read: a `live_stop` sent during startup stops the `live_start` sent before it, and a `live_start` sent after a `live_stop` is the request that survives. What orders them is that all four are dispatched off the serial queue, so each begins its wait for startup as it is read, and the four resume in that order when startup ends. Every waiting frame except those four is ordered with the other commands and keeps the place it arrived in; the four live frames take no place in the serial queue at all — after startup as well as during it, so a `live_stop` or `live_mute` sent at any time is answered without waiting behind the commands queued ahead of it. Of the waiting frames, only the four user-input ones and `new_session`, `switch_session`, `branch`, `fork`, `open_session` and `navigate_tree` are numbered as they are read, and only a numbered frame can be withdrawn by an `abort`, `abort_and_prompt` or `abort_and_restore_queue` read after it. An `abort` sent after one of the four user-input frames withdraws it; after an `abort_and_prompt` it withdraws the prompt half only, while the abort half still runs and the frame still answers success. An `abort`, `abort_and_prompt` or `abort_and_restore_queue` read while a waiting `new_session`, `switch_session`, `fork` or `navigate_tree` is still held withdraws that frame too: when startup finishes it is answered `cancelled` instead of running. The withdrawal covers exactly the frames read while startup ran, including one that comes to its turn only after startup because another held frame was ahead of it; a `new_session`, `switch_session`, `fork` or `navigate_tree` read after startup always runs, whatever abort follows it. `branch` and `open_session` are not withdrawn, because their answers carry the branch text and the opened session's id besides `cancelled`; they run when startup finishes, as do the held frames with no cancelled answer at all — `compact`, `handoff`, `goal`, and the four live frames — whether or not an `abort` followed them. A command the dispatcher serializes behind one of the waiting frames it runs inline — `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, and a `goal` that changes goal state — waits with it, while a command sent behind a waiting `prompt`, `steer`, `follow_up`, `live_start`, `live_connect`, `live_stop` or `live_mute` is answered at once, because those seven are dispatched in the background. `set_ask_dialog` is ordered with every other command rather than answered out of band, so a host that wants the ask dialog for a prompt sends it before that prompt. An `extension_ui_response` still reaches the dialog a startup handler awaits; if stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
-- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
+- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame. Closing stdin cancels every `compact` and `handoff` the client sent, direct or slash, before it commits (see [Prompt/Queue Concurrency and Ordering](#promptqueue-concurrency-and-ordering)); ordinary commands sent before the close still run, in order.
 - Responses/events are written as one JSON object per line.
 
 ## Transport and Framing
@@ -193,7 +193,13 @@ Important edge behavior from runtime:
 
 `compact` answers with the `CompactionResult` once the compaction ends. Progress
 arrives as `manual_compaction_start` and `manual_compaction_end` events (see
-[Progress events](#progress-events)).
+[Progress events](#progress-events)). While another manual compaction or
+handoff holds the session (for `handoff`, also while an automatic compaction
+runs; `compact` stops an automatic one instead), `compact` and `handoff` fail at
+once with an error that names it (`Compaction already in progress`,
+`A handoff is already in progress`); a `/compact` or `/handoff` prompt reports
+the same in a `command_output` frame instead, ending with
+`; try /compact again when it ends.` (or `/handoff`), and is not a failure.
 
 ### Cache warming
 
@@ -255,6 +261,8 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "handoff", customInstructions?: string }`
 
 `handoff` fails while a response is streaming. On success, its payload is `{ savedPath? }` or `null` when no handoff was produced. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
+
+A session transition (`new_session`, `switch_session`, `open_session`, `branch`, `fork`, `navigate_tree`, `handoff`) commits at one step: the new or switched session takes over, the leaf moves, or the handoff's compaction is published (with the conversation it leaves, which is built first, so a failure to build it fails the command). A failure before that step is the command's error response, and the session is as it was. A step after it that fails (for example, a hook, a record written after the switch, or the RPC server's own bookkeeping of the change) does not undo the transition: the command still answers `success: true`, and its `data.failuresAfterCommit: string[]` lists one message per failed step, for example `Switched to session <id>, but finishing the switch failed: <error>`. The field is present only when a step failed. The response is the only place these failures show: no `notice` frame repeats them. A transition an extension starts has no response, so its failures arrive as `{ type: "notice", level: "error" }` frames.
 
 `fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts, so kept `artifact://` references still resolve, and its header's `parentSession` is the old session file. When `entryId` sits inside an assistant tool-call batch (the assistant message itself, or one of its tool results), the cut extends through the batch's recorded tool results so the fork never ends on tool calls whose results were dropped. When the kept message is the newest of its branch, the cut also goes on through the records written after it (custom and `model_usage` entries, labels, title changes, credential pins, each the only child of the entry before it, up to the branch's end), so the copy reads the cache entry the source left with the same figures; labels are re-created after the last kept entry under new ids, and an entry written after a label hangs from the label's parent. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last entry kept under its own id (never a re-created label). Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
 
@@ -399,7 +407,7 @@ A successful `open_session` also marks still-open RPC prompt tickets aborted, ev
 
 A resumed session restores its saved model, as `--continue` does. When none of its saved models can be restored (for example, after a model id rename or with no credentials for the provider), `open_session` fails with `Could not restore model <provider/id>` rather than send the transcript to another model. The previous session stays active, and the process keeps serving, but a turn that was running in it has been aborted, as with any session switch. `switch_session` fails the same way.
 
-To bind with a specific model instead, pass `provider` and `modelId` together, as in `set_model`. Like `--model` at startup, they replace the saved model and skip its check. An unknown pair fails with `Model not found: <provider>/<modelId>` before any session change. A resumed session records the model when it differs from the saved one, and an already-open or fresh session selects it as `set_model` does. `switch_session` accepts the same pair.
+To bind with a specific model instead, pass `provider` and `modelId` together, as in `set_model`. Like `--model` at startup, they replace the saved model and skip its check. An unknown pair fails with `Model not found: <provider>/<modelId>` before any session change. A resumed session records the model when it differs from the saved one, and an already-open or fresh session selects it as `set_model` does. `switch_session` accepts the same pair. A fresh session selects the model after it starts: when that selection fails, the fresh session stays open, and the response reports the failure in `failuresAfterCommit`. For an already-open session nothing is opened, so a failed selection fails the command, as `set_model` does.
 
 ```json
 {
@@ -1358,7 +1366,28 @@ running.
 `prompt`, `steer`, `follow_up` and `steer_subagent` start in queue order but
 await admission in the background, and `dictation_start` likewise answers only
 once recording has started, so their responses may also arrive after later
-commands'.
+commands'. `compact` and `handoff` run in queue order like other commands, so
+every frame behind them waits for their answer. An `abort`,
+`abort_and_prompt` or `abort_and_restore_queue` read after one of them stops
+its pass as soon as it is read (or, if it was read while the pass still
+waited, before the pass starts), and the pass answers as cancelled in its own
+place; the abort frame itself still runs in its own place. An abort read while
+startup still runs stops nothing, as startup's own rule says.
+`abort_and_restore_queue` still takes the queued input back only in its own
+place, after any earlier frame that edits that queue (a
+`remove_queued_message` sent before it still finds its message). Until then
+nothing delivers that input: neither the stopped pass's cleanup nor a turn
+that starts meanwhile takes it.
+
+Closing stdin cancels `compact` and `handoff`, direct or slash, before they
+commit: a pass that runs or waits behind other frames when stdin closes answers
+`Compaction cancelled` or `Handoff cancelled` (a `/compact` or `/handoff` prompt
+ends without output) and appends nothing, and one still waiting for startup or
+in an extension's `input` hook is refused before it touches the session. Ordinary
+frames sent before the close still run and answer in order. A one-shot client
+that writes one frame and closes stdin, such as
+`printf '{"type":"compact"}\n' | omp --mode rpc`, therefore gets
+`Compaction cancelled`: keep stdin open until the answer arrives, then close it.
 
 ### Immediate ack vs completion
 
@@ -1390,6 +1419,15 @@ If omitted during streaming, an ordinary prompt fails with `code: "session_busy"
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.
 `follow_up` waits until the agent would otherwise stop.
+
+Input typed in the interactive terminal while its `/compact` or `/handoff` ran
+is delivered first once the pass commits, ahead of input other surfaces queued
+meanwhile, such as a `steer` or `follow_up` from this protocol, each once and
+in order. If that delivery is interrupted (Esc) while a follow-up typed during
+the pass is still queued, the follow-up keeps its place at the front, and a
+`steer` that arrives then does not start a run by itself (after any other
+interrupt, a queued steer does): it waits for the next run a person or a client
+starts, and is delivered after that follow-up.
 
 ### Queue defaults
 
@@ -1993,7 +2031,7 @@ Current helper characteristics:
 
 - Spawns `bun <cliPath> --mode rpc` by default (`cliPath` defaults to `dist/cli.js`). A `command` argv prefix receives generated agent arguments; a command builder returns complete argv. A custom `spawn` transport takes precedence.
 - Correlates responses by generated `req_<n>` ids, negotiates v2, reassembles chunks, and pages message history
-- Dispatches recognized core `AgentEvent` types through `onEvent()` and recognized session events through `onSessionEvent()`; the raw server stream can include additional event types
+- Dispatches recognized core `AgentEvent` types through `onEvent()` and recognized session events through `onSessionEvent()`; the raw server stream can include additional event types. `onEvent()` carries no session-specific event: no `notice`, model, thinking level, compaction, retry or queue event. The transition methods (`newSession()`, `switchSession()`, `openSession()`, `branch()`, `fork()`, `navigateTree()`, `handoff()`) return the steps that failed after the transition committed in `failuresAfterCommit`; no listener receives them.
 - Exposes `onPromptResult()`, `onSessionSettled()`, command-availability and subagent listeners, plus extension UI requests
 - Supports host-owned custom tools via `setCustomTools()` and automatic handling of `host_tool_call` / `host_tool_cancel`
 - Drives live voice sessions with `liveStart()`, `liveStop()`, `liveMute()`, and delivers live frames through `onLive()`

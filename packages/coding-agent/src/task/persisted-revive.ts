@@ -500,6 +500,7 @@ export async function prepareColdRevive(
 	const settingsParent = coldReviveSettingsParent(target, parts, live);
 	const modelRegistry = live.modelRegistry;
 	const models = new RevivedModels(modelRegistry, settingsParent);
+	const inheritedRouting = parts.model ? undefined : init.retryFallback?.inheritedRouting;
 	// The overlay the chain is read from is restored only where the revive walks the chain.
 	const chain = (): string[] => retryFallbackChain(target.id, parts.settings, init, settingsParent);
 	let model: ExplicitBuildModel | undefined;
@@ -528,18 +529,22 @@ export async function prepareColdRevive(
 			ceiling,
 			approve: perCallModelAssertion(approve, () => ceiling),
 		});
-	} else if (parts.model) {
+	} else if (parts.model || inheritedRouting) {
+		const identity = parts.model ? parts.model.model : init.resolvedModel;
+		if (identity === undefined) {
+			throw new Error(`Cannot revive subagent "${target.id}": its requested model was not recorded.`);
+		}
 		model = await chooseColdReviveModel({
 			id: target.id,
-			identity: parts.model.model,
+			identity,
 			level: parts.thinking?.thinkingLevel ?? undefined,
-			chain,
+			chain: inheritedRouting?.disableModelFallback ? () => [] : chain,
 			models,
 			modelRegistry,
 			ceiling: liveEffortCeiling(parts.thinking?.thinkingLevelCeiling, settingsParent),
 			// The model of the parent's live session; the root's where the parent ref holds no session.
 			fallback: parentSession?.model ?? root.model,
-			held: parts.model.exclusiveRetryFallbackRole !== undefined,
+			held: inheritedRouting !== undefined || parts.model?.exclusiveRetryFallbackRole !== undefined,
 		});
 	}
 	let prewalkTarget: Model | undefined;
@@ -945,7 +950,7 @@ async function chooseColdReviveModel(args: {
 	modelRegistry: ModelRegistry;
 	ceiling: Effort | undefined;
 	fallback: Model | undefined;
-	/** The spawn held its named model to its own list (`task.namedModelFallback` off). */
+	/** The spawn restricted the child to its own list, possibly a single model. */
 	held: boolean;
 }): Promise<ExplicitBuildModel> {
 	const { id, identity, level, modelRegistry, ceiling } = args;
@@ -968,7 +973,7 @@ async function chooseColdReviveModel(args: {
 	}
 	if (args.held) {
 		throw new Error(
-			`Cannot revive subagent "${id}": its named model ${identity} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
+			`Cannot revive subagent "${id}": its named model ${identity} is no longer available, nor is any later model of its list, and its spawn held it to that list. The agent was not revived.`,
 		);
 	}
 	moved(args.fallback);
@@ -1324,6 +1329,12 @@ function coldReviveSpawnSpec(
 				? cfgTaskMaxEffort.get(settingsParent)
 				: undefined,
 		perCallModel: perCall,
+		disableModelFallback: parts.model
+			? parts.model.disableModelFallback
+			: init.retryFallback?.inheritedRouting?.disableModelFallback || undefined,
+		disableServerSideFallback: parts.model
+			? parts.model.disableServerSideFallback
+			: init.retryFallback?.inheritedRouting?.disableServerSideFallback,
 		// A named model held to its own list at spawn stays held: the spec's role, else the `subagent:<id>` role
 		// where the record's `retryFallback` is marked `exclusive`.
 		exclusiveRetryFallbackRole: parts.model

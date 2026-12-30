@@ -46,6 +46,7 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcSessionDelivery } from "../session/session-instance";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
@@ -86,6 +87,7 @@ import type {
 	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
+	SessionFinalUsage,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -101,6 +103,7 @@ import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync }
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, roleThinkingLevelForModel, serviceTierForModel } from "../session/model-controls";
+import type { CompleteImpl } from "../session/provider-send";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
@@ -109,12 +112,14 @@ import {
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { StaleRequestError } from "../session/session-request-census";
 import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { type ApprovalGrantStore, getApprovalGrants } from "../tools/approval-cache";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
+import type { SpeechSendRequest } from "../tts/speech-enhancer";
 import { TokenRateMeter } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -153,6 +158,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		sessionFile: undefined,
+		instanceId: undefined,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -248,6 +254,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Retain the home worker for a pending command, even after the mirror closes. */
+	readonly retainHome?: () => () => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -392,6 +400,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	readonly tokenRate: TokenRateMeter;
 	readonly #host: SessionHostClient | undefined;
+	readonly #retainHome: (() => () => void) | undefined;
+	readonly #holds = new Set<() => void>();
+	#abandonOn: AbortSignal | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: SessionMirrorState;
@@ -424,6 +435,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Custom entries appended here and not yet echoed back by the home worker. */
 	readonly #provisional = new Set<SessionEntry>();
 	#provisionalSeq = 0;
+	/** Id of the latest side request {@link requestSend} took on the home worker. */
+	#sideRequestSeq = 0;
 	#settings: Settings | undefined;
 	#tokenizer: { model: Model | undefined; tokenizer: Tokenizer } | undefined;
 	readonly #ruleSource: AgentViewRuleSource;
@@ -436,6 +449,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.home = init.home;
 		this.agentId = init.agentId;
 		this.#host = init.host;
+		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#state = init.state;
@@ -541,6 +555,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get sessionFile(): string | undefined {
 		return this.#state.sessionFile;
+	}
+
+	get instanceId(): string | undefined {
+		return this.#state.instanceId;
 	}
 
 	get model(): Model | undefined {
@@ -835,6 +853,37 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("fetchUsageReports", signal);
 	}
 
+	/**
+	 * A rewrite request of `path` for a block this session spoke, which the home worker builds and sends: the worker
+	 * session's request builder builds it from the conversation that session publishes, and its side stream sends
+	 * every attempt with that one ticket (cooldowns, `/pause`, concurrency caps, cost gate). The worker resolves the
+	 * credential itself, so no key crosses: only the model, the context and the send options do. A stale refusal there
+	 * rejects the attempt here with a {@link StaleRequestError}, which `refusal` reports from then on; `release` tells
+	 * the worker that no attempt follows.
+	 */
+	requestSend(path: "speech-enhance"): SpeechSendRequest {
+		const id = ++this.#sideRequestSeq;
+		let refused: StaleRequestError | undefined;
+		const completeImpl: CompleteImpl = async (model, context, options) => {
+			const answer = await this.#command("sideRequestComplete", id, path, toWireData(model), context, {
+				maxTokens: options?.maxTokens,
+				disableReasoning: options?.disableReasoning,
+				metadata: options?.metadata,
+				signal: options?.signal,
+			});
+			if ("refused" in answer) {
+				refused = new StaleRequestError(answer.refused, path);
+				throw refused;
+			}
+			return answer.reply;
+		};
+		return {
+			completeImpl,
+			refusal: () => refused,
+			release: () => this.#notify("releaseSideRequest", id),
+		};
+	}
+
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
 		return this.#asyncJobs ? asyncJobSnapshot(this.#asyncJobs, this.agentId, options) : null;
 	}
@@ -1026,7 +1075,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		return this.#command("deliverIrcMessage", msg);
 	}
 
@@ -1058,15 +1107,45 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#closed !== undefined) return;
+	/**
+	 * Dispose on the home worker; a session that is already gone counts as disposed. When the lifecycle stops
+	 * waiting, release the holds for this dispose and any other pending commands, even if the mirror has already
+	 * closed. `onFinalUsage` is kept on this side and called with the reply's usage: the worker answers with the
+	 * usage its session handed off, one value rather than a callback it invokes across the RPC. (The peer path, a
+	 * worker's handle to a main-hosted session, forwards the whole options object instead, and the RPC does pass a
+	 * function; nothing passes one there, since the only caller that does is the lifecycle's park, and a worker's
+	 * lifecycle is a proxy of main's — `installGlobal` in `thread/services/agents.ts` — so its parks run on main.)
+	 */
+	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
+		const { onFinalUsage, ...wire } = options ?? {};
+		const pending = this.#closed === undefined ? this.#command("dispose", options ? wire : undefined) : undefined;
+		if (wait) this.#abandonHoldsOn(wait);
+		if (!pending) return;
+		let final: SessionFinalUsage | undefined;
 		try {
-			await this.#command("dispose", options);
+			final = (await pending) as SessionFinalUsage | undefined;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
+		if (final) onFinalUsage?.(final);
 	}
+
+	#abandonHoldsOn(wait: AbortSignal): void {
+		if (wait.aborted) {
+			this.#dropHolds();
+			return;
+		}
+		if (this.#holds.size === 0 || this.#abandonOn) return;
+		this.#abandonOn = wait;
+		wait.addEventListener("abort", this.#dropHolds, { once: true });
+	}
+
+	readonly #dropHolds = (): void => {
+		for (const release of this.#holds) release();
+		this.#holds.clear();
+		this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+		this.#abandonOn = undefined;
+	};
 
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<SessionMirrorState>): void {
@@ -1075,9 +1154,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
 	}
 
-	/** Bridge only: apply a message-list change in place (the array identity is stable). */
+	/** Order of the last message delta applied ({@link SessionMessagesDelta}). */
+	#messagesSeq = 0;
+
+	/**
+	 * Bridge only: apply a message-list change in place (the array identity is stable). A delta older than one
+	 * already applied is dropped: the newer one replaced the whole list.
+	 */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
+		if (delta.seq !== undefined) {
+			if (delta.seq <= this.#messagesSeq) return;
+			this.#messagesSeq = delta.seq;
+		}
 		if (delta.kind === "replace") {
 			// The replaced messages go, so every message entry's object is unpaired again.
 			this.#messages.length = 0;
@@ -1386,11 +1475,23 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
+		// The home sends `closed` before its dispose reply, so the open-session hold can end while this awaits.
+		const release = this.#retainHome?.();
+		if (release) this.#holds.add(release);
 		try {
 			return await this.#host.remote.call(method, ...args);
 		} catch (error) {
 			if (error instanceof RpcClosedError) throw this.#goneError();
 			throw error;
+		} finally {
+			if (release) {
+				this.#holds.delete(release);
+				release();
+				if (this.#holds.size === 0) {
+					this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+					this.#abandonOn = undefined;
+				}
+			}
 		}
 	}
 }

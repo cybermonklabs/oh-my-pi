@@ -24,6 +24,7 @@ import { hasNativeJudge, type JudgmentUsage, resolveJudge, sharedJudgmentCache }
 import questionFile from "../prompts/judge/auto-prewalk.json" with { type: "json" };
 import { preprocessTinyMessage } from "../tiny/message-preproc";
 import { isLowSignalTitleInput } from "../tiny/text";
+import type { SendTicket } from "../session/provider-send";
 
 export type PrewalkRoute = "prewalk" | "primary" | "direct";
 
@@ -63,6 +64,8 @@ export interface ClassifyAutoPrewalkDeps {
 	signal?: AbortSignal;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** The ticket every request of the judgment carries to the send point (`JudgeDeps.ticket`). */
+	ticket: SendTicket;
 }
 
 /** Text of a user-authored request: a typed prompt or a user-invoked skill, never an injected or agent-attributed one. */
@@ -135,6 +138,7 @@ export async function classifyAutoPrewalk(
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
+		ticket: deps.ticket,
 	});
 	const timeout = AbortSignal.timeout(AUTO_PREWALK_TIMEOUT_MS);
 	const options = { signal: deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout };

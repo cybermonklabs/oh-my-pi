@@ -6,7 +6,8 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
-import { IrcBus, ircWaitAccepts } from "../irc/bus";
+import { IrcBus, type IrcWaitFilter, ircWaitAccepts } from "../irc/bus";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import type { ToolSession } from ".";
@@ -47,9 +48,21 @@ interface IdleStreak {
 	waitedMs: number;
 }
 
+/** `jobs` without those bound to another session instance than `self`'s (`AsyncJob.ownerInstanceId`). */
+function forCallerInstance<T extends { ownerInstanceId?: string }>(
+	jobs: T[],
+	self: AgentSessionHandle | undefined,
+): T[] {
+	const instanceId = self?.instanceId;
+	if (instanceId === undefined) return jobs;
+	return jobs.filter(job => job.ownerInstanceId === undefined || job.ownerInstanceId === instanceId);
+}
+
 interface WaitMessaging {
 	registry: AgentRegistryApi;
 	senderId: string;
+	/** The caller's own session: its mail goes there, never to whichever session holds the caller's name now. */
+	self?: AgentSessionHandle;
 }
 
 /**
@@ -64,9 +77,14 @@ function takeQueuedMessages(messaging: WaitMessaging, woke?: IrcMessage): IrcMes
 	const { registry, senderId } = messaging;
 	const bus = IrcBus.global();
 	const queued = woke ? [woke] : [];
-	for (let msg = bus.take(senderId); msg; msg = bus.take(senderId)) queued.push(msg);
+	// Mail addressed to another instance of the caller's name stays; the session checks what it gets again.
+	const instanceId = messaging.self?.instanceId;
+	for (let msg = bus.take(senderId, undefined, instanceId); msg;) {
+		queued.push(msg);
+		msg = bus.take(senderId, undefined, instanceId);
+	}
 	const wakes = queued.length > 0 ? undefined : (msg: IrcMessage) => ircWaitAccepts({ directOnly: true }, msg);
-	queued.push(...drainPendingInbox(registry, senderId, wakes));
+	queued.push(...drainPendingInbox(registry, senderId, messaging.self, wakes));
 	// Bus ids are snowflakes: they order messages sent within one millisecond.
 	return queued.sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
@@ -97,9 +115,10 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stopped: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since)) {
 		const session = registry.get(to)?.session;
-		if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
+		if (pendingReply) replies.from.push(to);
+		else if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
 		else if (session && registry.awaits.blocksOn(to, USER_AWAIT_ID, sentAt)) replies.onUser.push(to);
 		else if (session && (promised || session.isStreaming || session.hasQueuedIrcFrom(senderId)))
 			replies.from.push(to);
@@ -179,7 +198,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		this.#idle = undefined;
 		const registry = this.session.agentRegistry;
 		const senderId = this.session.getAgentId?.() ?? undefined;
-		const messaging = registry && senderId ? { registry, senderId } : undefined;
+		const messaging =
+			registry && senderId ? { registry, senderId, self: this.session.getAgentSession?.() } : undefined;
 		// Stamped once at entry, before any await: a job already settled here
 		// was not handed over by this call (#16052).
 		const callStartedAt = Date.now();
@@ -206,11 +226,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				if (queued.length > 0) return messageResult(messaging.senderId, queued);
 			}
 		}
-		const jobs = manager?.getRunningJobs({ ownerId: senderId }) ?? [];
+		// A job bound to another conversation of the caller's name (a wake answer for an agent that held it
+		// before) is not this caller's to wait on or read.
+		const self = messaging?.self;
+		const jobs = forCallerInstance(manager?.getRunningJobs({ ownerId: senderId }) ?? [], self);
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
-		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
+		const undelivered = manager ? forCallerInstance(undeliveredJobs(manager, senderId), self) : [];
 		if (manager && undelivered.length > 0) {
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
@@ -274,9 +297,21 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const asked = replyWait ? pendingReplies(messaging).from : [];
 		const busAbort = new AbortController();
 		// Only `busAbort` can reject this leg, and it fires once the wait has settled.
+		// The wait takes a message only while the caller's session is still the conversation it was when the wait
+		// started (E8's wait returns the message as its own result, so the check stands in for the session's
+		// admission): a session that started another conversation meanwhile refuses it, and the sender is told.
+		const self = messaging?.self;
+		const waitInstance = self?.instanceId;
+		const ownInstance: Pick<IrcWaitFilter, "instanceId" | "admit"> =
+			self && waitInstance !== undefined
+				? {
+						instanceId: waitInstance,
+						admit: async () => (self.instanceId === waitInstance ? "injected" : "refused"),
+					}
+				: {};
 		const busLeg = messaging
 			? IrcBus.global()
-					.wait(messaging.senderId, { directOnly: true, repliesFrom: asked }, 0, busAbort.signal)
+					.wait(messaging.senderId, { directOnly: true, repliesFrom: asked, ...ownInstance }, 0, busAbort.signal)
 					.catch(() => null)
 			: undefined;
 		// A reply wait re-checks whether an agent asked can still answer on
@@ -295,6 +330,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			};
 			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
 			unsubscribers.push(messaging.registry.onChange(checkReplies));
+			unsubscribers.push(IrcBus.global().onQueuedSendSettled(messaging.senderId, checkReplies));
 			for (const id of asked) {
 				const session = messaging.registry.get(id)?.session;
 				if (!session) continue;
@@ -306,6 +342,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					}),
 				);
 			}
+			// A remote receipt or alias check can settle between the snapshot and subscription.
+			checkReplies();
 		}
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, which their own reply waits read. A bash job or service is

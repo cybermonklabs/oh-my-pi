@@ -551,14 +551,21 @@ export interface DispatchHold {
 	 * called once for each request put on the wire, so again for each attempt a provider's retry loop sends.
 	 *
 	 * Each site that sends a request through {@link beforeDispatch} reports it: the transport fetch for each POST,
-	 * as it hands the request to the fetch (a fetch answers asynchronously, so what it runs before it returns is the
-	 * provider's time, after the send), and right after the frame or stream goes out on the Responses and Codex
+	 * once the fetch accepted the request (returned without throwing; one that throws before it submits sent
+	 * nothing), and right after the frame or stream goes out on the Responses and Codex
 	 * websockets, Cursor's HTTP/2 stream and the GitLab Duo workflow socket, whose sends can throw. A throw from it
 	 * is logged and does not fail the request.
 	 */
 	onDispatch?: () => void;
 	/** Observe the exact body handed to the sender for this dispatch, not nested requests. */
 	onWireRequest?: WireRequestObserver;
+	/**
+	 * Set on a hold whose probe ({@link isClosed}) must be read in the synchronous step that puts the request on the
+	 * wire, after every payload hook (`onPayload`) and every await: a coding-agent session's check that the request
+	 * still carries the conversation the session publishes. A transport that cannot read the probe there refuses the
+	 * request instead of sending it.
+	 */
+	requiresWireRead?: true;
 }
 
 export type WireRequestObserver = (
@@ -1661,6 +1668,13 @@ export interface AssistantMessage {
 	 * builds the upstream request the same way).
 	 */
 	promptCacheModelKey?: string;
+	/**
+	 * The route the request went out on, as the session names routes (the model's API and its routed selector);
+	 * stamped at message_end beside {@link promptCacheModelKey} and persisted with the message. That key names only
+	 * the wire the request reached, so two catalog rows of one model that send the same wire to one endpoint share it
+	 * and this key tells them apart. A turn written before this field carries none.
+	 */
+	servingRouteKey?: string;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {

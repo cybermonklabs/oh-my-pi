@@ -3,16 +3,19 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcWaitFilter } from "../../irc/bus";
+import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type {
 	AdoptOptions,
 	AgentLifecycleDisposeOptions,
 	AgentReleaseOptions,
 	ColdReviveOptions,
 	LiveAgentTarget,
+	LiveTargetOptions,
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
+	AgentReadQuery,
+	AgentReadSnapshots,
 	AgentRef,
 	AgentRefExpectation,
 	AgentRegistryApi,
@@ -20,9 +23,10 @@ import type {
 	RegisterInput,
 	RegistryListener,
 } from "../../registry/agent-registry";
-import type { RosterLookupMark } from "../../registry/persisted-agents";
+import type { RosterLookupMark, RosterWaitScope } from "../../registry/persisted-agents";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
+import type { SessionMessagesDelta } from "../session-mirror";
 
 /** Remote-object kind of the main `AgentRegistry`. */
 export const AGENT_REGISTRY_KIND = "agent-registry";
@@ -49,17 +53,29 @@ export type AgentRegistryProtocol = {
 	startRun: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string], void>;
+	/**
+	 * A worker-homed session's attach carries its live messages (`messages`), which main applies to the session's
+	 * mirror in the same step as the path: a main reader never finds the new path over the old messages.
+	 */
 	attachSession: RpcMethod<
-		[id: string, session: AgentSessionHandle, sessionFile?: string | null, expected?: AgentRefExpectation],
+		[
+			id: string,
+			session: AgentSessionHandle,
+			sessionFile?: string | null,
+			expected?: AgentRefExpectation,
+			messages?: SessionMessagesDelta,
+		],
 		boolean
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	settleRunCost: RpcMethod<[id: string, cost: number, expected?: AgentRefExpectation], boolean>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	bindLiveName: RpcMethod<[name: string, targetId: string, sessionFile: string], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
 	isRunning: RpcMethod<[ref: AgentRef], boolean>;
+	readSnapshot: RpcMethod<[query: AgentReadQuery], AgentReadSnapshots>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	subscribe: RpcMethod<[listener: RegistryListener], () => void>;
 	awaitsHold: RpcMethod<[waiter: string, awaited: readonly string[], options: { interruptible: boolean }], () => void>;
@@ -67,12 +83,13 @@ export type AgentRegistryProtocol = {
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
 	/** The persisted roster main keeps for every thread (`PersistedRosterOwner`). */
-	rosterEnsure: RpcMethod<[sessionFileHint: string | null], string | undefined>;
+	rosterEnsure: RpcMethod<[sessionFileHint: string | null, verifyDirectories?: boolean], string | undefined>;
 	rosterLookupMark: RpcMethod<[], RosterLookupMark>;
-	rosterLookupWait: RpcMethod<[scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterLookupWait: RpcMethod<[scope: RosterWaitScope, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterSettledRevision: RpcMethod<[rootSessionFile: string, verifyDirectories?: boolean], number | undefined>;
 	rosterRestorePending: RpcMethod<[rootSessionFile: string, id: string], boolean>;
 	/** A journal writer on the worker stopped or moved: main's roster is old. */
-	rosterWriterChanged: RpcMethod<[], void>;
+	rosterWriterChanged: RpcMethod<[before?: string, after?: string], void>;
 };
 
 /** `AgentLifecycleApi` over the link (the persisted reviver factory and the process exit's teardown stay main-only). */
@@ -87,23 +104,29 @@ export type AgentLifecycleProtocol = {
 	park: RpcMethod<[id: string], void>;
 	/** A `coldRevive` factory crosses as a callback into the thread that supplied it. */
 	ensureLive: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], AgentSessionHandle>;
-	ensureLiveTarget: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], LiveAgentTarget>;
+	ensureLiveTarget: RpcMethod<
+		[id: string, coldRevive?: ColdReviveOptions, options?: LiveTargetOptions],
+		LiveAgentTarget
+	>;
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
 	releaseUnder: RpcMethod<[ancestorId: string, options?: AgentLifecycleDisposeOptions], void>;
 };
 
-/** Result row of `IrcBusApi.unansweredSends`. */
-export interface UnansweredSend {
-	to: string;
-	sentAt: number;
-	promised: boolean;
-}
-
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
-	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
+	send: RpcMethod<[msg: IrcSend, signal?: AbortSignal], IrcDeliveryReceipt>;
+	sentSince: RpcMethod<[from: string, to: string, sinceTs: number, toInstance?: string], boolean>;
+	sentRunsSince: RpcMethod<
+		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
+		number[]
+	>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	trackQueuedSend: RpcMethod<
+		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
+		number
+	>;
+	pendingReplyDeliveries: RpcMethod<[from: string, to: string, sinceTs: number], Promise<void>[]>;
+	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	wait: RpcMethod<
 		[
 			agentId: string,
@@ -114,9 +137,9 @@ export type IrcBusProtocol = {
 		],
 		IrcMessage | null
 	>;
-	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
+	take: RpcMethod<[agentId: string, from?: string, instanceId?: string], IrcMessage | undefined>;
 	unreadCount: RpcMethod<[agentId: string], number>;
-	recordReply: RpcMethod<[from: string, to: string], void>;
+	recordReply: RpcMethod<[from: string, to: string, toInstance?: string], void>;
 	forgetAgent: RpcMethod<[agentId: string], void>;
 	/** Returns a sync release, which main also runs if the worker dies first. */
 	holdSentMarks: RpcMethod<[agentId: string], () => void>;

@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
@@ -25,6 +26,7 @@ import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autos
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ManualPass } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1735,8 +1737,8 @@ describe("InteractiveMode plan review rendering", () => {
 	it("queues the approved plan as a synthetic follow-up when a turn is already in flight", async () => {
 		// Regression: the previous fix aborted the in-flight turn and re-dispatched
 		// the plan-approved prompt. When the in-flight turn was an operator turn
-		// queued during compaction and just flushed by `flushCompactionQueue`, that
-		// abort discarded the operator's work. The correct shape is a synthetic
+		// queued during compaction and just started by the compaction record's
+		// release, that abort discarded the operator's work. The correct shape is a synthetic
 		// follow-up: land the hidden execution directive behind the in-flight turn
 		// and preserve it.
 		const planFilePath = "local://PLAN.md";
@@ -1783,8 +1785,8 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("falls back to a synthetic follow-up when prompt() races into AgentBusyError", async () => {
-		// Narrow race: `isStreaming` reads false but the fire-and-forget turn queued
-		// by `flushCompactionQueue` flips it true before `session.prompt()` executes.
+		// Narrow race: `isStreaming` reads false but the turn the compaction record's
+		// release started flips it true before `session.prompt()` executes.
 		// The core guard throws `AgentBusyError`; the finalize path must catch it and
 		// queue the same synthetic follow-up instead of surfacing the error.
 		const planFilePath = "local://PLAN.md";
@@ -1822,10 +1824,10 @@ describe("InteractiveMode plan review rendering", () => {
 
 	it("lands the approved plan behind a user turn queued during approve-and-compact", async () => {
 		// End-to-end contract: choosing "Approve and compact context" runs
-		// `handleCompactCommand`, which after compaction calls `flushCompactionQueue`.
-		// A user turn typed during compaction is fired first via `session.prompt(...,
-		// { streamingBehavior: "followUp" })` (which flips `isStreaming` in the
-		// mock). The finalize path must then land the plan-approved prompt as a
+		// `handleCompactCommand`, whose record's release walk admits the input typed
+		// while the record was held. A user turn typed during compaction is started
+		// first via `session.prompt(..., { streamingBehavior: "followUp" })` (which
+		// flips `isStreaming` in the mock). The finalize path must then land the plan-approved prompt as a
 		// synthetic follow-up — not surface `AgentBusyError` (the previous shape)
 		// and not abort the queued user turn.
 		const planFilePath = "local://PLAN.md";
@@ -1859,13 +1861,14 @@ describe("InteractiveMode plan review rendering", () => {
 			calls.push({ type: "followUp", text, options });
 		});
 
-		// `handleCompactCommand` gates on messageCount >= 2 from `sessionManager.getEntries()`.
-		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
-		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
-		vi.spyOn(session, "compact").mockImplementation(async () => {
+		// The real session pass runs (it claims the approval's record, so its release walks the queue); with
+		// nothing to compact it ends as a no-op, which releases the queue just the same (R4.3).
+		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
+		const realCompact = session.compact.bind(session);
+		vi.spyOn(session, "compact").mockImplementation(async (instructions, options) => {
 			// Operator types a follow-up while compaction is running.
 			mode.queueCompactionMessage("queued message", "followUp");
-			return undefined as never;
+			return realCompact(instructions, options);
 		});
 		vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, options) => options[1]);
 		const errorSpy = vi.spyOn(mode, "showError");
@@ -2327,8 +2330,8 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("runs the compact-path model transition before the compaction queue flushes", async () => {
-		// Regression: handleCompactCommand flushes queued input before it returns,
-		// so the model transition must run inside the before-flush hook. Otherwise a
+		// Regression: handleCompactCommand releases queued input before it returns,
+		// so the model transition must run inside the pre-release hook. Otherwise a
 		// turn queued during compaction dispatches on the plan model (the restore,
 		// recorded while streaming, lands one turn later via #pendingModelSwitch).
 		const planModel = session.modelRegistry.find("anthropic", "claude-opus-4-5");
@@ -2493,6 +2496,11 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(typeof beforeFlush).toBe("function");
 		expect(typeof options?.internalGuidance).toBe("string");
 		expect(options?.internalGuidance).toContain(planFilePath);
+		// The approval took the compaction's record before leaving plan mode and handed it over (R3.1). This
+		// mocked compaction never claimed it, so the approval settled it: nothing holds the session.
+		expect(options?.pass).toMatchObject({ kind: "compact", initiator: "terminal", releaseOwner: "terminal" });
+		expect(options?.pass?.phase).toBe("settled");
+		expect(session.currentManualPass).toBeUndefined();
 
 		// Plan-approved synthetic prompt was dispatched.
 		const planApprovedIdx = promptSpy.mock.calls.findIndex(isPlanApprovedCall);
@@ -2644,8 +2652,8 @@ describe("InteractiveMode plan review rendering", () => {
 		// markPlanReferenceSent fires on this dispatch path.
 		expect(markSentSpy).toHaveBeenCalledTimes(1);
 	});
-	it("Approve and compact context: setPlanReferencePath is pinned BEFORE compaction flushes the queue", async () => {
-		// Regression: handleCompactCommand internally awaits flushCompactionQueue,
+	it("Approve and compact context: setPlanReferencePath is pinned BEFORE compaction releases the queue", async () => {
+		// Regression: handleCompactCommand internally awaits its record's release,
 		// which can deliver a user-queued message back to the session. If
 		// setPlanReferencePath had not been called yet, that queued turn would
 		// hit #buildPlanReferenceMessage with the stale plan-mode path. Pin it
@@ -2675,11 +2683,94 @@ describe("InteractiveMode plan review rendering", () => {
 			title: "PLAN",
 		});
 
-		// The contract: by the time handleCompactCommand runs (and flushes the
+		// The contract: by the time handleCompactCommand runs (and releases the
 		// compaction queue inside), setPlanReferencePath has already pinned the
 		// approved plan path, so any user message queued during compaction is
 		// dispatched against the approved plan, not the plan-mode draft.
 		expect(planRefSetWhenCompactionRan).toBe(true);
+	});
+
+	it("Approve and compact context is refused before plan mode changes while another pass holds the session", async () => {
+		// R3.1: the approval takes the compaction's record before any plan-state change. Before the record, a busy
+		// compaction let the approval go ahead without compacting; now the pass that holds the session refuses it
+		// while plan mode is still on, and the operator approves again once that pass ends.
+		const planFilePath = "local://PLAN.md";
+		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolvedPlanPath, "# Plan\n\nAnother pass holds the session.");
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+
+		let held: ManualPass | undefined;
+		vi.spyOn(mode, "showPlanReview").mockImplementation(async () => {
+			// Another surface's compaction starts while the review is open.
+			held = session.beginManualPass("compact", "sdk");
+			return "Approve and compact context";
+		});
+		const compactSpy = vi.spyOn(mode, "handleCompactCommand");
+		const markAbortSpy = vi.spyOn(session, "markPlanInternalAbortPending");
+		const setPlanRefSpy = vi.spyOn(session, "setPlanReferencePath");
+		const showWarningSpy = vi.spyOn(mode, "showWarning");
+		const promptSpy = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+
+		try {
+			await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+
+			expect(showWarningSpy).toHaveBeenCalledWith(
+				"Compaction already in progress; approve the plan again when it ends.",
+			);
+			expect(compactSpy).not.toHaveBeenCalled();
+			// Only the silent abort before the review marked it; the refused approval did not.
+			expect(markAbortSpy).toHaveBeenCalledTimes(1);
+			expect(setPlanRefSpy).not.toHaveBeenCalled();
+			expect(mode.planModeEnabled).toBe(true);
+			expect(session.currentManualPass).toBe(held);
+			expect(promptSpy.mock.calls.some(isPlanApprovedCall)).toBe(false);
+		} finally {
+			held?.abandonIfUnclaimed();
+		}
+	});
+
+	it("Approve and compact context: Esc while plan mode is left cancels the compaction before it runs", async () => {
+		// R4.3: Esc during the plan exit cancels the record the approval took; the session never compacts, no
+		// record stays held, and the approval reports the cancelled compaction.
+		const planFilePath = "local://PLAN.md";
+		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolvedPlanPath, "# Plan\n\nEsc while leaving plan mode.");
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+
+		vi.spyOn(mode, "showPlanReview").mockResolvedValue("Approve and compact context");
+		const setPlanModeState = session.setPlanModeState.bind(session);
+		let compactingAtEsc: boolean | undefined;
+		vi.spyOn(session, "setPlanModeState").mockImplementation(state => {
+			setPlanModeState(state);
+			if (state !== undefined) return;
+			// The terminal's Esc while plan mode is being left: the session holds the approval's record.
+			compactingAtEsc = session.isCompacting;
+			if (session.isCompacting) session.abortCompaction();
+		});
+		const compactSpy = vi.spyOn(session, "compact");
+		const showErrorSpy = vi.spyOn(mode, "showError");
+		const showWarningSpy = vi.spyOn(mode, "showWarning");
+		const promptSpy = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+
+		expect(compactingAtEsc).toBe(true);
+		expect(compactSpy).not.toHaveBeenCalled();
+		expect(showErrorSpy).toHaveBeenCalledWith("Compaction cancelled");
+		expect(showWarningSpy).toHaveBeenCalledWith(
+			expect.stringContaining("Plan approved, but compaction was cancelled"),
+		);
+		expect(promptSpy.mock.calls.some(isPlanApprovedCall)).toBe(false);
+		expect(session.currentManualPass).toBeUndefined();
+		expect(session.isCompacting).toBe(false);
 	});
 
 	// ==========================================================================

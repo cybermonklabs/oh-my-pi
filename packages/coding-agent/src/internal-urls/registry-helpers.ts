@@ -4,12 +4,25 @@
  */
 
 import * as path from "node:path";
-import { AgentRegistry } from "../registry/agent-registry";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type CallerIndexLookup, indexedRosterRevision, refreshCallerIndex } from "../registry/persisted-agents";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	type TranscriptDirectorySnapshot,
+	transcriptStorageKey,
+} from "../session/session-storage";
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
 const MAX_SCAN_DEPTH = 8;
+
+interface SessionFilesScanOptions {
+	onlyPreferred?: boolean;
+	storage?: SessionStorage;
+	directorySnapshot?: TranscriptDirectorySnapshot;
+}
 
 export function registerArtifactsDir(dir: string): () => void {
 	extraArtifactsDirs.add(dir);
@@ -42,10 +55,10 @@ export function resetRegisteredArtifactDirsForTests(): void {
  * ordering is preserved unchanged.
  */
 export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
-	const dirs: string[] = [];
+	// A set keeps first-insertion order and dedupes each dir in constant time.
+	const dirs = new Set<string>();
 	const addDir = (dir: string | null | undefined) => {
-		if (!dir) return;
-		if (!dirs.includes(dir)) dirs.push(dir);
+		if (dir) dirs.add(dir);
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
@@ -53,7 +66,7 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
 	for (const dir of extraArtifactsDirs) addDir(dir);
-	return dirs;
+	return [...dirs];
 }
 
 /**
@@ -79,19 +92,20 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { onlyPreferred?: boolean; preserveDuplicates: true; storage?: SessionStorage },
+	options: SessionFilesScanOptions & { preserveDuplicates: true },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { onlyPreferred?: boolean; preserveDuplicates?: false; storage?: SessionStorage },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: false },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { onlyPreferred?: boolean; preserveDuplicates?: boolean; storage?: SessionStorage },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
 	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
 	if (preferredDir) dirs.unshift(preferredDir);
+	const snapshot = options?.directorySnapshot;
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
 	const seenDirs = new Set<string>();
@@ -112,13 +126,101 @@ export async function sessionFilesFromDisk(
 	const scan = (dir: string, depth: number): void => {
 		if (depth > MAX_SCAN_DEPTH || seenDirs.has(dir)) return;
 		seenDirs.add(dir);
+		snapshot?.observe(dir);
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
-		for (const name of storage.listDirsSync(dir)) scan(path.join(dir, name), depth + 1);
+		const children = storage.listDirsSync(dir, snapshot);
+		for (const name of children) scan(path.join(dir, name), depth + 1);
 	};
 	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
 	await storage.load?.({ dirs });
-	for (const dir of dirs) scan(dir, 0);
+	for (const dir of dirs) {
+		// Most registered agents are leaves whose artifacts dir never got a
+		// child: a store that knows a listing of one names nothing is spared
+		// listing it, and the dir counts as walked, as a listing would leave it.
+		// A snapshot walk observes every dir it is given.
+		if (!snapshot && !seenDirs.has(dir) && storage.listsNothingSync?.(dir)) {
+			seenDirs.add(dir);
+			continue;
+		}
+		scan(dir, 0);
+	}
 	return found;
+}
+
+interface CallerDiskFiles {
+	storageKey: object;
+	files: Map<string, string>;
+	/** Plain file stores: the directory stamps the listing took. */
+	directories?: TranscriptDirectorySnapshot;
+	/** Other stores: the roster revision whose caller-tree index rows the listing read. */
+	revision?: number;
+}
+
+// A settled roster tracks journal writers we know about, not additions by
+// other processes. A file listing is reused only while its directory stamps
+// hold, and an indexed listing only while a refreshed index still matches the
+// roster it was read under. Other stores list again.
+const callerDiskByRegistry = new WeakMap<AgentRegistryApi, LRUCache<string, CallerDiskFiles>>();
+
+/**
+ * Transcripts in the tree of the caller root `root`, keyed by agent id: a
+ * lookup reads them before it serves another root's agent. A store without
+ * directory stamps first refreshes the caller tree within the lookup's
+ * deadline, once per lookup ({@link refreshCallerIndex}).
+ */
+export async function callerDiskFiles(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+	lookup: CallerIndexLookup,
+): Promise<Map<string, string>> {
+	const artifactDir = root.slice(0, -".jsonl".length);
+	const storageKey = transcriptStorageKey(storage);
+	let cache = callerDiskByRegistry.get(registry);
+	const entry = cache?.get(artifactDir);
+	const directories = storage.trackTranscriptDirectories?.();
+	let revision: number | undefined;
+	if (directories) {
+		if (entry?.storageKey === storageKey && entry.directories?.isCurrent()) return entry.files;
+	} else {
+		revision = await refreshCallerIndex(registry, root, storage, lookup);
+		if (revision !== undefined && entry?.storageKey === storageKey && entry.revision === revision) return entry.files;
+	}
+	cache?.delete(artifactDir);
+	const files = await sessionFilesFromDisk(artifactDir, {
+		onlyPreferred: true,
+		storage,
+		directorySnapshot: directories,
+	});
+	const reusable = directories
+		? directories.isCurrent()
+		: revision !== undefined && indexedRosterRevision(registry, root, storage) === revision;
+	if (reusable) {
+		if (!cache) {
+			cache = new LRUCache({ max: 8 });
+			callerDiskByRegistry.set(registry, cache);
+		}
+		cache.set(artifactDir, { storageKey, files, directories, revision });
+	}
+	return files;
+}
+
+/** An on-disk transcript of agent `id`. */
+export interface DiskTranscript {
+	id: string;
+	file: string;
+}
+
+/** The transcript in `files` for `agentId`: the exact id, else the last case-insensitive match. */
+export function matchDiskTranscript(files: Map<string, string>, agentId: string): DiskTranscript | undefined {
+	const exact = files.get(agentId);
+	if (exact) return { id: agentId, file: exact };
+	const lower = agentId.toLowerCase();
+	let match: DiskTranscript | undefined;
+	for (const [id, file] of files) {
+		if (id.toLowerCase() === lower) match = { id, file };
+	}
+	return match;
 }
 
 /**

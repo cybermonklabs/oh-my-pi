@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { findArtifactUrlFilename } from "../../../session/artifact-filenames";
 import { throwIfRunAbandoned } from "./abandoned-run";
 import type { JsStatusEvent } from "./types";
 
@@ -141,10 +142,8 @@ function resolveHelperPath(ctx: HelperContext, rawPath: string, op: "read" | "wr
 }
 
 /**
- * The file backing `artifact://<id>` in the artifacts dir `root` (`<id>.<tool>.log`), or `undefined` when absent.
- * Mirrors `ArtifactManager.getPath`, which lives on the host (the worker cannot import it without loading the
- * native addon), as `resolveUnderRoot` mirrors the local:// handler. A miss, including a dir still being seeded,
- * falls back to the read tool, which resolves through the manager.
+ * The file backing `artifact://<id>` in this artifacts directory, using the
+ * host resolver's filename rule. A miss falls back to the read tool.
  */
 async function resolveArtifactPath(root: string, id: string): Promise<string | undefined> {
 	let files: string[];
@@ -154,7 +153,7 @@ async function resolveArtifactPath(root: string, id: string): Promise<string | u
 		if (!isEnoent(error)) throw error;
 		return undefined;
 	}
-	const name = files.find(file => file.startsWith(`${id}.`));
+	const name = findArtifactUrlFilename(files, id);
 	return name === undefined ? undefined : path.join(root, name);
 }
 

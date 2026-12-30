@@ -30,6 +30,7 @@ import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { AgentSession } from "./agent-session";
+import type { IrcSessionDelivery } from "./session-instance";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
@@ -102,6 +103,13 @@ export interface AgentSessionAdvisorOverview {
 export interface AgentSessionHandle {
 	/** Cross-thread identity token: `${homeThreadId}:${snowflake}`, unique per session object. */
 	readonly instanceKey: string;
+	/**
+	 * Session-instance id of the conversation the session runs (`session/session-instance.ts`): IRC
+	 * delivery admits a message only when it equals the id the send recorded. Unlike {@link instanceKey},
+	 * it changes when the session starts another conversation (`/new`, a context reset, a switch), and a
+	 * revive of the same parked record keeps it. Undefined on a mirror that has not heard from its home thread.
+	 */
+	readonly instanceId?: string;
 	/** Agent loop pause flag and live state. */
 	readonly agent: AgentSessionLoopHandle;
 	/** Session-manager reads. */
@@ -145,8 +153,11 @@ export interface AgentSessionHandle {
 	drainPendingIrcInboxMessages(agentId: string, opts?: { ifAny?: (msg: IrcMessage) => boolean }): IrcMessage[];
 	/** Emit a display-only IRC relay observation on this session's UI. */
 	emitIrcRelayObservation(record: CustomMessage): void;
-	/** Deliver an IRC message into this recipient session. */
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
+	/**
+	 * Deliver an IRC message into this recipient session, on its home thread. `"refused"`: the message is
+	 * addressed to another session instance ({@link IrcMessage.toInstance}) and nothing was delivered.
+	 */
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery>;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
@@ -172,8 +183,11 @@ export interface AgentSessionHandle {
 	}): Promise<void>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/**
+	 * Dispose the session and release its resources. When `wait` aborts, the caller has stopped
+	 * waiting and a worker-homed session can release the worker hold for its reply.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */

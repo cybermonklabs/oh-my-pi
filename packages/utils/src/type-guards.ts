@@ -29,5 +29,12 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 export function toError(value: unknown): Error {
-	return value instanceof Error ? value : new Error(String(value));
+	try {
+		const isError =
+			Error.isError?.(value) ??
+			(value instanceof Error && Object.prototype.toString.call(value) === "[object Error]");
+		return isError ? (value as Error) : new Error(String(value));
+	} catch {
+		return new Error("Thrown value cannot be converted to text", { cause: value });
+	}
 }

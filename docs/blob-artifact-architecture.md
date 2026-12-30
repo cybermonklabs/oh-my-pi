@@ -42,6 +42,7 @@ Implications:
 Artifact types share this directory:
 
 - truncated tool output files: `<numericId>.<toolType>.log` (for `artifact://`)
+- numeric JSON files: `<numericId>.json` (an `artifact://` fallback for existing JSON queries)
 - subagent output files: `<outputId>.md` (for `agent://`)
 - subagent session JSONL sidecars: `<outputId>.jsonl` when task execution receives an artifacts directory
 
@@ -156,12 +157,14 @@ Handled by `ArtifactProtocolHandler` over registered active session artifact dir
 
 - requires a numeric ID
 - prefers the calling session's pinned artifacts directory before other registered sessions, because numeric IDs are session-local
-- searches for filename prefix `<id>.`
+- prefers a matching `<id>.<toolType>.log` in each directory and falls back to the exact filename `<id>.json`
 - returns raw `text/plain` for inline resolution
-- when missing, reports available numeric artifact IDs
+- lists IDs from those two filename forms in completion and in missing-artifact errors
 - refuses to materialize a full artifact larger than 8 MiB; use bounded `read` selectors or the reported backing path for search/copy workflows
 
 `locate` returns the backing file path at any size without loading its bytes; `read`, search, and the bash URL filesystem go through it.
+
+The JavaScript and Python eval readers use the same filename order in their injected artifact directory. `ArtifactManager` allocates and looks up tool logs. Exact numeric JSON is a fallback for `artifact://` reads.
 
 Failure behavior:
 
@@ -174,11 +177,11 @@ Failure behavior:
 Handled by `AgentProtocolHandler` over registered active session artifact directories and `<artifactsDir>/<id>.md`:
 
 - `agent://<id>` returns markdown text; nested subagent outputs use the dotted id (`agent://Parent.Child` reads `Parent.Child.md`)
-- resolution refreshes persisted agent-roster references when a calling session file is available and searches that root session's artifact directory before process-global registry directories
+- resolution refreshes persisted agent-roster references when a calling session file is available and searches that root session's artifact directory before process-global registry directories. The caller tree's own agent of the id answers first: its `<id>.md`, else its registered ref's progress, else the progress of its transcript on disk (status `on disk`; the roster registers none while another root's live agent holds the name, or for a transcript with only a header, and none when no agent of the id is registered). A ref with no transcript yet belongs to the tree of its nearest ancestor that has one, and to no known tree when none has. Another root's output or agent is a different agent of the same name and answers only when a listing of the caller's tree shows none. On indexed session storage, a caller-index refresh still pending at the lookup's deadline fails the read (`The caller's session index refresh is pending`) rather than serve another root's agent
 - `write agent://<id>` sends a peer message when IRC is available; `agent://all` is a write-only broadcast for the main agent (refused from subagents), not an output file
 - a slash path is always JSON extraction: `agent://<id>/<key>/<index>/…` walks object keys and array indexes (`agent://Parent.Child/reports/0/data`)
 - extraction reads the `<id>.json` sidecar when present, else parses `<id>.md`; it requires valid JSON and returns `application/json` (a string leaf is returned as `text/markdown` prose)
-- an id with no `<id>.md` yet that is registered in the agent registry (the registry `write agent://<id>` delivers to) resolves to a progress document instead of an error: the agent's status, every accepted `yield` payload so far (non-terminal sections included), and its latest assistant text, read from the live session or else its retained session file. Once `<id>.md` exists it wins. JSON-path extraction on such an id throws `Output <id> is not published yet`
+- an id with no `<id>.md` yet that is registered in the agent registry (the registry `write agent://<id>` delivers to) resolves to a progress document instead of an error: the agent's status, every accepted `yield` payload so far (non-terminal sections included), and its latest assistant text, read from the live session's messages as the read chose them or else its retained session file. Once `<id>.md` exists it wins; when the agent that owns it (its transcript is the `<id>.jsonl` beside it) was running a newer turn as the read chose, the output is marked as its previous run's. A read chooses its answer once, from a snapshot of the registry taken after its last wait, and renders that choice. The registry takes a snapshot in one synchronous step on its own thread (a worker asks main in one call): the transcript the registry names (which a session moving to another transcript publishes only with that transcript's messages), the running state, the tree, and the answer itself come from one moment. The snapshot holds no live session or ref, so a session or ref that moves to another conversation afterwards changes nothing in the answer, and it copies the live messages of the agent whose progress or transcript the read renders, and of no other agent. One tool call (a read, or every file operation of one grep or shell run) reads one choice of each URL. JSON-path extraction on such an id throws `Output <id> is not published yet`
 
 Failure behavior:
 
@@ -221,7 +224,9 @@ Blob implications after fork:
 
 `SessionManager.moveTo()` renames both session file and artifact directory to the new default session directory, with rollback logic if a later step fails. This preserves artifact identity while relocating session scope.
 
-When the destination artifact directory already exists — for example, a session returning to a project whose old artifact path a subprocess kept writing to — directories are merged recursively. Entries with a taken name, or numeric `<id>.<tool>.log` artifact ID, stay at the source; failed moves are also stranded and logged. Neither copy is overwritten or renumbered. A merged move is not rolled back by renaming the directory back; only the session-file move is. Cross-device relocation uses copy/remove fallbacks.
+When the destination artifact directory already exists, the move merges it recursively. Entries can stay at the source because a name or tool-log ID is taken, placement fails, or journal ownership cannot be established. When a child session has a journal, its directory can follow a journal the move placed or a destination journal with the same readable session ID. Live and gzip journals with the same stem share that directory. Reserved artifact folders use ordinary directory merge rules.
+
+The file-backed recovery sweep retries stranded live transcripts after checking journal ownership again. Indexed stores move transcript and draft rows separately. A merged move can roll back the session-file move without renaming the merged directory back. Cross-device relocation uses copy/remove fallbacks.
 
 ## Failure handling and fallback paths
 
@@ -238,7 +243,7 @@ When the destination artifact directory already exists — for example, a sessio
 | Full `artifact://` resolution exceeds 8 MiB               | Rejects inline materialization; `locate`-based reads and search remain available                         |
 | OutputSink artifact writer init fails                     | Continues with bounded in-memory output only                                                             |
 | Non-persistent `saveArtifact`                             | Stores text in `SessionManager` memory map; not file-backed URL data                                     |
-| Artifact directory already exists at the move destination | Directories merged; an entry whose name or artifact id is taken stays at the source and is logged (warn) |
+| Artifact directory already exists at the move destination | Directories merge and log entries left at the source after a collision, placement failure, or ownership refusal |
 
 ## Binary blob externalization vs text-output artifacts
 

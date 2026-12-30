@@ -12,6 +12,7 @@ import {
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
 import { UNVERSIONED } from "./redis-window-generation";
+import { decodeSpendSummary, encodeSpendSummary, type SessionSpend, SPEND_SUMMARY_CHARS } from "./session-spend";
 import { STALE_STAGING_MS, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
@@ -482,6 +483,34 @@ local function header_id(line)
 	return string.lower(entry.id)
 end`;
 
+// The spend summary a writer publishes with a write of its journal (session-spend.ts), kept in the generation hash,
+// a base key every write script writes, under the field SPEND .. path (a path holds no NUL, so no path's own field
+// is one): `<summary> <the generation value the write gave the path>`. A write given one sets it as its last write.
+// A whole write also deletes the path's field just before it changes the bytes, after every check that can refuse
+// it; an append given none leaves it, the length it adds unbinding it. A title update and a move carry a bound field
+// to the generation they give; a delete deletes it. A field is bound while its summary decodes, its size is the
+// key's length, its generation value is the one the generation hash holds, and that value's mtime is the one the
+// meta hash holds (`bound_spend`, and `readSpend` by the same rule). So a script that fails after its APPEND or SET
+// leaves no field bound to the bytes it stored, and a write by a build that keeps no field changes the length, the
+// mtime or the generation, unless a build without generations sets bytes of the same length and the very mtime
+// recorded.
+const SPEND_FIELD = `local SPEND = string.char(0) .. "spend" .. string.char(0)`;
+
+// `bound_spend` gives the summary text of the spend field (SPEND_FIELD) of `path` while it is bound, else nil:
+// `file` is the path's file key, `meta` the meta hash and `generation` the generation hash. It only reads them, its
+// STRLEN through `redis.pcall`, so a key of another type leaves the field unbound instead of failing the script.
+const BOUND_SPEND = `${SPEND_FIELD}
+local SPEND_TEXT = "^(s1:" .. string.rep("[0-9a-f]", 16) .. ":(" .. string.rep("[0-9a-f]", 12) .. ")) (.+)$"
+local function bound_spend(file, meta, generation, path)
+	local field = redis.call("HGET", generation, SPEND .. path)
+	if not field then return nil end
+	local summary, size, value = string.match(field, SPEND_TEXT)
+	if not summary or value ~= redis.call("HGET", generation, path) then return nil end
+	if string.match(value, "^%S+ (.*)$") ~= redis.call("HGET", meta, path) then return nil end
+	if redis.pcall("STRLEN", file) ~= tonumber(size, 16) then return nil end
+	return summary
+end`;
+
 // Every script that writes a session's mtime keeps its write generation, the
 // value `<token> <mtime>` under its path in the generation hash: a full write
 // or a move gives it the new token its caller passes, an append or a title
@@ -493,8 +522,9 @@ end`;
 // (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
 // PATH_INDEX); ARGV the content, the session's path, its mtime, "1" with its
 // title metadata (else "0" and ""), the size the write expects the key to have
-// ("" for any, -1 for none), the new generation's token and the id the
-// content's header names ("" for none). Returns {1, the content's byte length,
+// ("" for any, -1 for none), the new generation's token, the id the content's
+// header names ("" for none) and the spend summary ("" for none; see
+// SPEND_FIELD). Returns {1, the content's byte length,
 // the mark} (see indexMode); a size other than the expected writes nothing and
 // returns {0, the size or -1, the mark}. On a filling or enabled prefix every
 // actual metadata/index type and command is checked before SET. An unmarked
@@ -504,6 +534,7 @@ ${indexMode(4)}
 ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
+${SPEND_FIELD}
 local expected = ARGV[6]
 if expected ~= "" then
 	local actual = -1
@@ -517,15 +548,19 @@ end
 redis.call("HGET", KEYS[2], ARGV[2])
 redis.call("HGET", KEYS[3], ARGV[2])
 redis.call("HGET", KEYS[4], ARGV[2])
+local spent = redis.call("HGET", KEYS[4], SPEND .. ARGV[2])
 if INDEXED then
 	may("SET", KEYS[1], "")
 	may("HSET", KEYS[2], ARGV[2], ARGV[3])
 	may(ARGV[4] == "1" and "HSET" or "HDEL", KEYS[3], ARGV[2], ARGV[5])
 	may("HSET", KEYS[4], ARGV[2], ARGV[7] .. " " .. ARGV[3])
+	if spent then may("HDEL", KEYS[4], SPEND .. ARGV[2]) end
+	if ARGV[9] ~= "" then may("HSET", KEYS[4], SPEND .. ARGV[2], ARGV[9]) end
 end
 may_paths(KEYS[7], KEYS[8], ARGV[2])
 local old = id_read(KEYS[5], KEYS[6], ARGV[2], ARGV[8])
 ids_ready()
+if spent then redis.call("HDEL", KEYS[4], SPEND .. ARGV[2]) end
 redis.call("SET", KEYS[1], ARGV[1])
 complete_write(function()
 id_offer(KEYS[6], ARGV[2], old, ARGV[8])
@@ -540,6 +575,9 @@ end
 redis.call("HSET", KEYS[4], ARGV[2], ARGV[7] .. " " .. ARGV[3])
 id_settle(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
 end, not INDEXED)
+if ARGV[9] ~= "" then
+	redis.call("HSET", KEYS[4], SPEND .. ARGV[2], ARGV[9] .. " " .. ARGV[7] .. " " .. ARGV[3])
+end
 return {1, string.len(ARGV[1]), INDEXED and 1 or 0}`;
 
 // One part of a streamed full write: appended to the write's staging key,
@@ -555,7 +593,8 @@ return size`;
 // the id order (see idRows), KEYS[8] the path set and KEYS[9] the size hash
 // (see PATH_INDEX). ARGV[5] is the expected size ("" for none, "-1" for no key),
 // ARGV[6] the body's byte length, ARGV[7] the new generation's token, ARGV[8]
-// the id the body's header names ("" for none). Returns {1, size, the mark}
+// the id the body's header names ("" for none), ARGV[9] the spend summary
+// ("" for none; see SPEND_FIELD). Returns {1, size, the mark}
 // (see indexMode) once swapped; {0, actual, the mark} when the size check
 // refuses, and {-1, staged, the mark} when the staging key does not hold the
 // body (it expired), both after deleting the staging key, the only write before
@@ -568,6 +607,7 @@ ${indexMode(5)}
 ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
+${SPEND_FIELD}
 local expected = ARGV[5]
 if expected ~= "" then
 	local actual = -1
@@ -587,6 +627,7 @@ end
 redis.call("HGET", KEYS[3], ARGV[1])
 redis.call("HGET", KEYS[4], ARGV[1])
 redis.call("HGET", KEYS[5], ARGV[1])
+local spent = redis.call("HGET", KEYS[5], SPEND .. ARGV[1])
 if INDEXED then
 	if staged == 0 then
 		may("SET", KEYS[2], "")
@@ -597,6 +638,8 @@ if INDEXED then
 	may("HSET", KEYS[3], ARGV[1], ARGV[2])
 	may(ARGV[3] == "1" and "HSET" or "HDEL", KEYS[4], ARGV[1], ARGV[4])
 	may("HSET", KEYS[5], ARGV[1], ARGV[7] .. " " .. ARGV[2])
+	if spent then may("HDEL", KEYS[5], SPEND .. ARGV[1]) end
+	if ARGV[9] ~= "" then may("HSET", KEYS[5], SPEND .. ARGV[1], ARGV[9]) end
 end
 may_paths(KEYS[8], KEYS[9], ARGV[1])
 local old = id_read(KEYS[6], KEYS[7], ARGV[1], ARGV[8])
@@ -610,6 +653,7 @@ if INDEXED and staged > 0 then
 	redis.call("RENAME", KEYS[1], KEYS[1])
 	redis.call("PERSIST", KEYS[2])
 end
+if spent then redis.call("HDEL", KEYS[5], SPEND .. ARGV[1]) end
 if staged == 0 then
 	redis.call("SET", KEYS[2], "")
 else
@@ -629,6 +673,9 @@ end
 redis.call("HSET", KEYS[5], ARGV[1], ARGV[7] .. " " .. ARGV[2])
 id_settle(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
 end, not INDEXED)
+if ARGV[9] ~= "" then
+	redis.call("HSET", KEYS[5], SPEND .. ARGV[1], ARGV[9] .. " " .. ARGV[7] .. " " .. ARGV[2])
+end
 return {1, staged, INDEXED and 1 or 0}`;
 
 // The token a session's generation holds: the one the generation hash holds,
@@ -651,7 +698,8 @@ end`;
 // hash, KEYS[4] the title hash, KEYS[5] the id hash, KEYS[6] the id order
 // (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
 // PATH_INDEX); ARGV the line, the session's path, its mtime, the new
-// generation's token and the id the line's header names ("" for none). An
+// generation's token, the id the line's header names ("" for none) and the
+// spend summary ("" for none; see SPEND_FIELD). An
 // append that creates the key first deletes the title metadata its path may
 // hold for no body (one an older build's title update stored after the
 // session there was removed), so the session it starts shows no title it
@@ -673,6 +721,7 @@ ${HELD_TOKEN}
 ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
+${SPEND_FIELD}
 ${HEADER}
 local token = held_token(KEYS[2], KEYS[3], ARGV[2]) or ARGV[4]
 if INDEXED then
@@ -695,6 +744,7 @@ if INDEXED then
 	may("APPEND", KEYS[1], "")
 	may("HSET", KEYS[2], ARGV[2], ARGV[3])
 	may("HSET", KEYS[3], ARGV[2], token .. " " .. ARGV[3])
+	if ARGV[6] ~= "" then may("HSET", KEYS[3], SPEND .. ARGV[2], ARGV[6]) end
 end
 local missing = redis.call("EXISTS", KEYS[1]) == 0
 if missing then
@@ -722,6 +772,9 @@ if id then
 	id_settle(KEYS[5], KEYS[6], ARGV[2], old, id)
 end
 end, not INDEXED)
+if ARGV[6] ~= "" then
+	redis.call("HSET", KEYS[3], SPEND .. ARGV[2], ARGV[6] .. " " .. token .. " " .. ARGV[3])
+end
 return {grown, INDEXED and 1 or 0}`;
 
 // KEYS[1] is the meta hash, KEYS[2] the title hash, KEYS[3] the generation
@@ -730,24 +783,30 @@ return {grown, INDEXED and 1 or 0}`;
 // missing: a store whose index still lists a session another store removed
 // stores no title for a body that is gone. On a filling or enabled prefix,
 // all three hashes and their actual HSET permissions are checked before the
-// first write. An unmarked prefix keeps the base's metadata write order.
+// first write. An unmarked prefix keeps the base's metadata write order. A
+// spend field bound before the update (see SPEND_FIELD) is bound to the
+// generation it gives, as its last write.
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 ${indexMode(4)}
 ${HELD_TOKEN}
 ${idRows("KEYS[1]")}
+${BOUND_SPEND}
 if redis.call("EXISTS", KEYS[4]) == 0 then
 	return {0, INDEXED and 1 or 0}
 end
 local token = held_token(KEYS[1], KEYS[3], ARGV[1]) or ARGV[4]
 redis.call("HGET", KEYS[2], ARGV[1])
+local carried = bound_spend(KEYS[4], KEYS[1], KEYS[3], ARGV[1])
 if INDEXED then
 	may("HSET", KEYS[1], ARGV[1], ARGV[2])
 	may("HSET", KEYS[2], ARGV[1], ARGV[3])
 	may("HSET", KEYS[3], ARGV[1], token .. " " .. ARGV[2])
+	if carried then may("HSET", KEYS[3], SPEND .. ARGV[1], carried) end
 end
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 redis.call("HSET", KEYS[3], ARGV[1], token .. " " .. ARGV[2])
+if carried then redis.call("HSET", KEYS[3], SPEND .. ARGV[1], carried .. " " .. token .. " " .. ARGV[2]) end
 return {1, INDEXED and 1 or 0}`;
 
 // One script, so the value, its title metadata and its mtime come from one
@@ -1000,6 +1059,28 @@ for i = 5, #ARGV, 2 do
 end
 return 1`;
 
+// The spend fields (see SPEND_FIELD) of the paths ARGV, in one read: KEYS[1] is
+// the generation hash, KEYS[2] the meta hash, then each path's file key in
+// ARGV's order. Returns, for each path whose key exists, the path, the key's
+// length (nil for a key of another type), its spend field, its generation
+// value and its mtime (each nil for none) in turn: `readSpend` decides from
+// them whether the field is bound. It reads no byte of any key.
+const READ_SPEND_SCRIPT = `-- OMP_READ_SPEND
+${SPEND_FIELD}
+local found = {}
+for i, path in ipairs(ARGV) do
+	local key = KEYS[i + 2]
+	if redis.call("EXISTS", key) == 1 then
+		local length = redis.pcall("STRLEN", key)
+		found[#found + 1] = path
+		found[#found + 1] = type(length) == "number" and length or false
+		found[#found + 1] = redis.call("HGET", KEYS[1], SPEND .. path)
+		found[#found + 1] = redis.call("HGET", KEYS[1], path)
+		found[#found + 1] = redis.call("HGET", KEYS[2], path)
+	end
+end
+return found`;
+
 // One script, so the key, its mtime, its title, its generation, its id row
 // and its path index move together: no client's write to either path can land
 // between them. KEYS are the source and destination file keys, the meta hash,
@@ -1013,19 +1094,26 @@ return 1`;
 // source's id in the hash: legacy data can hold a stale hint. On a filling or
 // enabled prefix every actual metadata/index write is checked before RENAME.
 // An unmarked prefix keeps the base's RENAME/metadata order, including errors.
-// A move returns {1, the mark} (see indexMode).
+// A move returns {1, the mark} (see indexMode). A source spend field bound
+// before the move (see SPEND_FIELD) goes to the destination, bound to the
+// generation the move gives it, as its last write; the source's goes, and
+// so does a replaced destination's.
 const MOVE_SCRIPT = `-- OMP_MOVE
 ${indexMode(5)}
 ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${HEADER}
+${BOUND_SPEND}
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return {0, INDEXED and 1 or 0}
 end
 local title = redis.call("HGET", KEYS[4], ARGV[1])
 redis.call("HGET", KEYS[3], ARGV[1])
 redis.call("HGET", KEYS[5], ARGV[1])
+local carried = bound_spend(KEYS[1], KEYS[3], KEYS[5], ARGV[1])
+local src_spent = redis.call("HGET", KEYS[5], SPEND .. ARGV[1])
+local dst_spent = redis.call("HGET", KEYS[5], SPEND .. ARGV[2])
 if INDEXED then
 	may("RENAME", KEYS[1], KEYS[2])
 	may("HDEL", KEYS[3], ARGV[1])
@@ -1034,6 +1122,8 @@ if INDEXED then
 	may(title and "HSET" or "HDEL", KEYS[4], ARGV[2], title or "")
 	may("HDEL", KEYS[5], ARGV[1])
 	may("HSET", KEYS[5], ARGV[2], ARGV[5] .. " " .. ARGV[3])
+	if carried then may("HSET", KEYS[5], SPEND .. ARGV[2], carried) end
+	if src_spent or dst_spent then may("HDEL", KEYS[5], SPEND .. ARGV[1]) end
 end
 may_paths(KEYS[8], KEYS[9], ARGV[2])
 if INDEXED and ARGV[1] ~= ARGV[2] then
@@ -1087,6 +1177,12 @@ if moved and INDEXED then
 	id_settle(KEYS[6], KEYS[7], ARGV[2], replaced, moving)
 end
 end, not INDEXED)
+if moved and src_spent then redis.call("HDEL", KEYS[5], SPEND .. ARGV[1]) end
+if carried then
+	redis.call("HSET", KEYS[5], SPEND .. ARGV[2], carried .. " " .. ARGV[5] .. " " .. ARGV[3])
+elseif dst_spent then
+	redis.call("HDEL", KEYS[5], SPEND .. ARGV[2])
+end
 return {1, INDEXED and 1 or 0}`;
 
 /**
@@ -1111,7 +1207,8 @@ const REMOVE_REPEATS = 5;
 // retry as {0, paths, the mark} (see indexMode).
 // Only an unmarked non-directory unlink keeps the base's DEL-before-metadata
 // failures. Directory deletion keeps the declared-key/preflight exception on
-// every prefix, even when it has no mark.
+// every prefix, even when it has no mark. Each deleted path's spend field
+// (see SPEND_FIELD) goes in the HDEL of its generation.
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 local INDEXED = false
 local INDEX_DONE = false
@@ -1125,6 +1222,7 @@ end
 local legacy = not INDEXED and ARGV[2] == ""
 ${idRows("KEYS[wide and 8 or 3]")}
 ${COMPLETE_WRITE}
+${SPEND_FIELD}
 local prefix = ARGV[1]
 local paths = {}
 local seen = {}
@@ -1185,7 +1283,7 @@ for i = 2, #deletes do redis.call(unpack(deletes[i])) end
 for i, path in ipairs(paths) do
 	redis.call("HDEL", KEYS[1], path)
 	redis.call("HDEL", KEYS[2], path)
-	redis.call("HDEL", KEYS[3], path)
+	redis.call("HDEL", KEYS[3], path, SPEND .. path)
 	id_settle(KEYS[4], KEYS[5], path, olds[i], "")
 	if INDEXED then redis.call("HDEL", KEYS[7], path) end
 	if INDEXED then
@@ -1540,6 +1638,26 @@ function sizeConflict(path: string, expectedSize: number | null, actual: number)
  */
 function writeReply(result: unknown): [status: number, size: number] {
 	return Array.isArray(result) ? [Number(result[0]), Number(result[1])] : [Number.NaN, Number.NaN];
+}
+
+/** The summary text a write script keeps for `spend` (see `SPEND_FIELD`): "" for none, and for one it cannot hold. */
+function spendArg(spend: SessionSpend | undefined): string {
+	return (spend && encodeSpendSummary(spend)) ?? "";
+}
+
+/**
+ * The cost a path's spend field publishes, from what {@link READ_SPEND_SCRIPT} returns for it: the key's `length`,
+ * the `field`, the path's `generation` value and its `mtime`. Defined only while the field is bound (see
+ * `SPEND_FIELD`): its summary decodes, its size is `length`, the generation value it names is `generation`, and that
+ * value's mtime is `mtime`. A path with no stored mtime has none; nothing here reads the clock.
+ */
+function boundSpend(length: unknown, field: unknown, generation: unknown, mtime: unknown): number | undefined {
+	if (typeof length !== "number" || typeof field !== "string") return undefined;
+	if (typeof generation !== "string" || typeof mtime !== "string") return undefined;
+	if (field.slice(SPEND_SUMMARY_CHARS) !== ` ${generation}`) return undefined;
+	const spend = decodeSpendSummary(field.slice(0, SPEND_SUMMARY_CHARS));
+	if (spend === undefined || spend.size !== length) return undefined;
+	return /^\S+ (.*)$/s.exec(generation)?.[1] === mtime ? spend.cost : undefined;
 }
 
 /**
@@ -2152,12 +2270,17 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		if (Number(held) !== 1) throw new SessionReadConflictError(path);
 	}
 
+	/**
+	 * {@link WRITE_FULL_SCRIPT}: with `spend`, the script keeps its summary in the path's spend field, bound to the
+	 * generation it gives (see `SPEND_FIELD`); without one it deletes the field.
+	 */
 	async writeFull(
 		path: string,
 		content: string,
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void> {
 		const base = [this.#fileKey(path), this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
 		const { reply: result } = await this.#write(WRITE_FULL_SCRIPT, [...base, ...this.#indexKeys()], base, [
@@ -2169,6 +2292,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			expectedSize === undefined ? "" : String(expectedSize ?? -1),
 			crypto.randomUUID(),
 			storedSessionId(content) ?? "",
+			spendArg(spend),
 		]);
 		if (expectedSize === undefined) return;
 		const [status, size] = writeReply(result);
@@ -2186,7 +2310,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * and sets the mtime, title, generation and id row. No other write knows
 	 * the staging key, so none can rename it, and no listing sees it (they scan
 	 * file keys). A failure deletes the staging key; on an unmarked prefix a
-	 * metadata failure can leave the published body, as in the base.
+	 * metadata failure can leave the published body, as in the base. `spend`
+	 * as {@link writeFull} takes it, kept by the swap's script.
 	 */
 	async writeFullStream(
 		path: string,
@@ -2195,6 +2320,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void> {
 		const staging = `${this.#prefix}staging:${path}#${crypto.randomUUID()}`;
 		let result: unknown;
@@ -2222,6 +2348,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				String(byteLength),
 				crypto.randomUUID(),
 				storedSessionId(head) ?? "",
+				spendArg(spend),
 			]));
 		} catch (err) {
 			try {
@@ -2243,9 +2370,18 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * An append onto no bytes starts the file, so its script sets the path's id
 	 * row from the line's header, which every append passes: only the script
 	 * knows, as it runs, whether the key held bytes before it (another writer
-	 * may have emptied it since this store last looked).
+	 * may have emptied it since this store last looked). With `spend`, the
+	 * script keeps its summary in the path's spend field, bound to the
+	 * generation it gives, as its last write (see `SPEND_FIELD`); without one
+	 * it leaves the field, which the longer key no longer matches.
 	 */
-	async append(path: string, line: string, mtimeMs: number): Promise<void> {
+	async append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		_expectedSize?: number,
+		spend?: SessionSpend,
+	): Promise<void> {
 		const base = [this.#fileKey(path), this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
 		await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			line,
@@ -2253,6 +2389,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			String(mtimeMs),
 			crypto.randomUUID(),
 			storedSessionId(line) ?? "",
+			spendArg(spend),
 		]);
 	}
 
@@ -2270,6 +2407,30 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {
 		await this.writeFull(path, "", mtimeMs);
+	}
+
+	/**
+	 * {@link SessionStorageBackend.readSpend}: one read script ({@link READ_SPEND_SCRIPT}) for all of `paths`, over
+	 * the base's keys only (each file key, the generation and meta hashes), through `#evalRead`, so a user whose key
+	 * grant is read-only reads it too. A path's cost is its spend field's while the field is bound to the key's
+	 * length, its generation value and its mtime (see {@link boundSpend}); a path whose key is missing is left out.
+	 * It reads no byte of any key.
+	 */
+	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
+		const spends = new Map<string, number | undefined>();
+		const unique = [...new Set(paths)];
+		if (unique.length === 0) return spends;
+		const reply = await this.#evalRead(
+			READ_SPEND_SCRIPT,
+			[this.#generationKey(), this.#metaKey(), ...unique.map(path => this.#fileKey(path))],
+			unique,
+			true,
+		);
+		const rows = Array.isArray(reply) ? reply : [];
+		for (let i = 0; i + 4 < rows.length; i += 5) {
+			spends.set(String(rows[i]), boundSpend(rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4]));
+		}
+		return spends;
 	}
 
 	/**
@@ -2390,7 +2551,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		return `${this.#prefix}title`;
 	}
 
-	/** The hash of each session's write generation, `<token> <mtime>`; see `WRITE_FULL_SCRIPT`. */
+	/**
+	 * The hash of each session's write generation, `<token> <mtime>` (see `WRITE_FULL_SCRIPT`), and of each one's
+	 * spend field (see `SPEND_FIELD`).
+	 */
 	#generationKey(): string {
 		return `${this.#prefix}generation`;
 	}

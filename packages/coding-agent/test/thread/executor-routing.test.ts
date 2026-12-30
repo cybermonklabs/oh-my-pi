@@ -5,6 +5,7 @@
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -54,6 +55,10 @@ const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
+/** The message every subagent death line carries, as `src/task/run-death.ts` sets it. */
+const DEATH_MESSAGE = "Subagent run ended on an error";
+/** A task the fake model server refuses with HTTP 400, so the routed run dies in its own drive. */
+const REFUSED_TASK = `omp-test-scripted-refused-${SCRIPT_ID}`;
 /** The one eval custom tool of the runs that carry one. */
 const LOOKUP_ROWS: EvalToolDescriptor = {
 	name: "lookup_rows",
@@ -238,6 +243,8 @@ class FakeModelServer {
 			reply = { tool: "eval", args: { language: "js", code: DEFINE_TOOL_CODE } };
 		} else if (runTurn && userText.includes(CALL_TOOL_TASK)) {
 			reply = { tool: PARENT_LOOKUP.name, args: { key: "a" } };
+		} else if (runTurn && userText.includes(REFUSED_TASK)) {
+			return Response.json({ error: { message: "the model refused this request" } }, { status: 400 });
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -397,6 +404,133 @@ afterEach(async () => {
 	__resetDirsFromEnvForTests();
 	await removeWithRetries(root);
 });
+
+/**
+ * The death stages a reader of `directory` finds for `id`, each line read as far as it parses.
+ * The rows about a log moved under the writer read this, not the sinks: a record a sink called
+ * written is exactly what they are testing.
+ */
+async function deathStagesIn(directory: string, id: string): Promise<string[]> {
+	const files = await fs.readdir(directory);
+	const texts = await Promise.all(files.map(name => Bun.file(path.join(directory, name)).text()));
+	return texts
+		.join("")
+		.split("\n")
+		.filter(line => line.includes("Subagent run ended on an error") && line.includes(`"id":"${id}"`))
+		.map(line => {
+			try {
+				return String((JSON.parse(line) as Record<string, unknown>).stage);
+			} catch {
+				return "unparseable";
+			}
+		});
+}
+
+/** What one run whose log was replaced under it left behind. */
+interface ReplacedLogRun {
+	/** The death stages a reader finds at the active pathname. */
+	stages: string[];
+	workerLost: boolean;
+	/** Whether the replacement really happened: a row whose probe never fired proves nothing. */
+	replaced: boolean;
+}
+
+/**
+ * Run `id` into a worker that dies on its own death record, with the active log replaced under
+ * the writer at `at` by whatever `craft` makes of that record and its launch token. The parent's
+ * only honest reading of "is this run named on disk" is of the file the active pathname holds,
+ * so every row here ends by reading that file.
+ */
+async function lostRunWithLogReplaced(
+	id: string,
+	at: "after the write" | "after the read-back" | "after the check",
+	craft: (deathLine: string, token: string) => string,
+): Promise<ReplacedLogRun> {
+	const logsDir = path.join(root, `replaced-${id}`);
+	const archived = path.join(root, `replaced-${id}-archive.log`);
+	await fs.mkdir(logsDir, { recursive: true });
+	cleanups.push(async () => {
+		logger.setTransports({ console: false, file: true });
+	});
+	logger.setTransports({ console: false, file: logsDir });
+	logger.error(`omp-test-opening-${id}`);
+	logger.flush();
+	const [active] = await fs.readdir(logsDir);
+	const activePath = path.join(logsDir, active ?? "");
+
+	let deathLine: string | undefined;
+	let token: string | undefined;
+	let replaced = false;
+	const replace = (): void => {
+		if (replaced || deathLine === undefined || token === undefined) return;
+		replaced = true;
+		fsSync.renameSync(activePath, archived);
+		fsSync.writeFileSync(activePath, craft(deathLine, token));
+	};
+	const realWrite = fsSync.writeSync as unknown as (...args: unknown[]) => number;
+	const realFstat = fsSync.fstatSync as unknown as (...args: unknown[]) => fsSync.Stats;
+	const realRead = fsSync.readSync as unknown as (...args: unknown[]) => number;
+	const spies = [
+		vi.spyOn(fsSync, "writeSync").mockImplementation(((...args: unknown[]): number => {
+			const taken = realWrite(...args);
+			// One write can carry a batch of records: take the death's own LINE, or a craft that
+			// parses it gets a batch, throws, and the row passes because the log went missing
+			// rather than because the parent read it correctly.
+			const batch = Buffer.isBuffer(args[1]) ? args[1].toString("utf8") : "";
+			const own = batch.split("\n").find(entry => entry.includes(DEATH_MESSAGE) && entry.includes(`"id":"${id}"`));
+			if (own !== undefined) {
+				deathLine = own;
+				token = /"launch":"([^"]+)"/.exec(own)?.[1];
+				killWorker();
+			}
+			return taken;
+		}) as unknown as typeof fsSync.writeSync),
+		vi.spyOn(fsSync, "fstatSync").mockImplementation(((...args: unknown[]) => {
+			const stats = realFstat(...args);
+			if (at === "after the write") replace();
+			return stats;
+		}) as unknown as typeof fsSync.fstatSync),
+		vi.spyOn(fsSync, "readSync").mockImplementation(((...args: unknown[]): number => {
+			const read = realRead(...args);
+			if (at === "after the read-back") replace();
+			return read;
+		}) as unknown as typeof fsSync.readSync),
+	];
+	cleanups.push(() => {
+		for (const spy of spies) spy.mockRestore();
+	});
+
+	let killed = false;
+	/**
+	 * The worker this run is homed on, killed as its death record is written. Not from a sink:
+	 * the parent's own handling of that record runs between the write and the sinks, and on a
+	 * tree where that handling reads the log back, a kill behind it loses the race to the
+	 * worker's reply and the row measures a run that was never lost. Not the first worker the
+	 * pool holds either, and not all of them: one leaves the wrong worker running, the other
+	 * leaves the rows after this one nothing to run in.
+	 */
+	function killWorker(): void {
+		if (killed) return;
+		killed = true;
+		const homed = AgentRegistry.global().get(id)?.session;
+		const home = homed instanceof RemoteAgentSession ? pool.forThread(homed.home) : undefined;
+		(home ?? pool.workers()[0])?.terminate("worker crashed: boom");
+	}
+
+	cleanups.push(
+		logger.registerLogSink(event => {
+			if (event.message !== DEATH_MESSAGE || event.context?.id !== id) return;
+			// The watch registers no sink of its own on this head — it reads the log when the loss
+			// path asks — so this fires while the record is fresh and before anything asks: the
+			// replacement is in place by the time the answer is read.
+			if (at === "after the check") replace();
+		}),
+	);
+
+	const result = await runSubprocess(runOptions(id, REFUSED_TASK));
+	logger.flush();
+	return { stages: await deathStagesIn(logsDir, id), workerLost: result.workerLost === true, replaced };
+}
 
 function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = {}): ExecutorOptions {
 	return {
@@ -745,6 +879,16 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"fails a first run whose worker dies mid-run instead of hanging, naming the worker",
 		async () => {
+			// The run's own end path dies with its thread, so main names the death instead; a lead
+			// reading the log can tell a lost subagent from one that went quiet (INFRA-9126).
+			const deaths: Array<Record<string, unknown>> = [];
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message === "Subagent run ended on an error" && event.level === "error") {
+						deaths.push({ ...event.context });
+					}
+				}),
+			);
 			const running = runSubprocess(runOptions("Lost", HANG_TASK));
 			await server.hung();
 			const [worker] = pool.workers();
@@ -764,6 +908,479 @@ describe("subagent runs routed into pooled workers", () => {
 				"started",
 				"failed",
 			]);
+			const expectedDeath: Record<string, unknown> = {
+				id: "Lost",
+				agent: AGENT.name,
+				stage: "worker-lost",
+				sessionFile: ref?.sessionFile,
+				// Written by the dead thread: main cannot read what the store holds of it.
+				transcript: "unknown",
+				errorClass: undefined,
+				error: result.error,
+				// The launch this death belongs to, which is what keeps one run named once.
+				launch: true,
+				durationMs: true,
+			};
+			const seenDeaths: Array<Record<string, unknown>> = deaths.map(death => ({
+				...death,
+				launch: typeof death.launch === "string" && death.launch.length > 0,
+				durationMs: typeof death.durationMs === "number" && death.durationMs > 0,
+			}));
+			expect(seenDeaths).toEqual([expectedDeath]);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a run lost with its worker once: the worker's own line carries the launch it belongs to",
+		async () => {
+			// The worker's run dies in its own drive (the model refuses its request), writes its death
+			// line there, and dies before its reply reaches main: main's loss path must read that line
+			// as this launch's, by the token it carries, and add nothing.
+			const deaths: Array<Record<string, unknown>> = [];
+			let killed = false;
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message !== "Subagent run ended on an error") return;
+					if (event.context?.id !== "LostTwice") return;
+					deaths.push({ ...event.context });
+					if (killed) return;
+					killed = true;
+					// The worker named this run's death; it dies before its reply can cross.
+					pool.workers()[0]?.terminate("worker crashed: boom");
+				}),
+			);
+
+			const result = await runSubprocess(runOptions("LostTwice", REFUSED_TASK));
+
+			expect(result.workerLost).toBe(true);
+			// One line for one run, carrying the launch main minted for it.
+			expect(
+				deaths.map(death => ({
+					id: death.id,
+					stage: death.stage,
+					launch: typeof death.launch === "string" && death.launch.length > 0,
+				})),
+			).toEqual([{ id: "LostTwice", stage: "drive", launch: true }]);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	// The instrument is a directory's mode bits: a privileged user is not constrained by them, so
+	// `chmod 0o500` denies nothing and the row would pass for a reason of its own. Root is real
+	// for a Docker-based local run and for a self-hosted runner, and CI's main-push runner is
+	// self-hosted; Windows has no directory mode bits at all.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"writes a lost run's death to the log file when the worker's own line could not be written",
+		async () => {
+			// The run died in its worker and the log file refused that line, so the only record a
+			// lead can still get is the one main's loss path writes: a line that reached the sinks
+			// and no file may not silence it. The directory becomes writable again before that path
+			// runs, which is what a full disk cleared mid-run, or a log directory whose permissions
+			// were fixed, leaves behind.
+			const logsDir = path.join(root, "refusing-logs");
+			await fs.mkdir(logsDir, { recursive: true });
+			cleanups.push(async () => {
+				logger.setTransports({ console: false, file: true });
+				await fs.chmod(logsDir, 0o700).catch(() => {});
+			});
+			logger.setTransports({ console: false, file: logsDir });
+			// The transport can neither create nor open a file in a directory it cannot write.
+			await fs.chmod(logsDir, 0o500);
+			const seen: Array<Record<string, unknown>> = [];
+			let killed = false;
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message !== "Subagent run ended on an error") return;
+					if (event.context?.id !== "LostUnlogged") return;
+					seen.push({ stage: event.context?.stage, file: event.file });
+					if (killed) return;
+					killed = true;
+					// The log directory becomes writable again, and the worker dies before its reply
+					// can cross.
+					fsSync.chmodSync(logsDir, 0o700);
+					pool.workers()[0]?.terminate("worker crashed: boom");
+				}),
+			);
+
+			const result = await runSubprocess(runOptions("LostUnlogged", REFUSED_TASK));
+
+			expect(result.workerLost).toBe(true);
+			logger.flush();
+			const files = await fs.readdir(logsDir);
+			const texts = await Promise.all(files.map(name => Bun.file(path.join(logsDir, name)).text()));
+			const onDisk = texts
+				.join("")
+				.split("\n")
+				.filter(line => line.includes("Subagent run ended on an error") && line.includes('"id":"LostUnlogged"'))
+				.map(line => JSON.parse(line) as Record<string, unknown>);
+			// The worker's own line reached every sink and no file; the loss path's line reached both.
+			expect(seen).toEqual([
+				{ stage: "drive", file: "failed" },
+				{ stage: "worker-lost", file: "written" },
+			]);
+			expect(onDisk.map(record => record.stage)).toEqual(["worker-lost"]);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"writes a lost run's death to the active log when the log is renamed as the record is appended",
+		async () => {
+			// The window a check before the write leaves open: the descriptor matched the pathname
+			// when it was asked, and the name was taken away before the bytes went out. The record
+			// then sits in a file nothing will open again while every call returns success — and a
+			// watch that believes it suppresses the loss path, leaving the active log with nothing
+			// for a run the parent lost. Whichever way it is answered, it may not be `written` with
+			// the active log empty.
+			const logsDir = path.join(root, "renamed-logs");
+			const archived = path.join(root, "archived.log");
+			await fs.mkdir(logsDir, { recursive: true });
+			cleanups.push(async () => {
+				logger.setTransports({ console: false, file: true });
+			});
+			logger.setTransports({ console: false, file: logsDir });
+			// A first record opens the file, so the rename below has a descriptor to orphan.
+			logger.error("omp-test-opening-record");
+			logger.flush();
+			const [active] = await fs.readdir(logsDir);
+			const activePath = path.join(logsDir, active ?? "");
+
+			const realWriteSync = fsSync.writeSync as unknown as (...args: unknown[]) => number;
+			let renamed = false;
+			const restoreWrite = vi.spyOn(fsSync, "writeSync").mockImplementation(((...args: unknown[]): number => {
+				const record = Buffer.isBuffer(args[1]) ? args[1] : undefined;
+				if (!renamed && record?.toString("utf8").includes("Subagent run ended on an error")) {
+					renamed = true;
+					// After the sink checked the descriptor against the name, before these bytes go
+					// out: the name now holds another file, and this descriptor holds the old one.
+					fsSync.renameSync(activePath, archived);
+					fsSync.writeFileSync(activePath, "");
+				}
+				return realWriteSync(...args);
+			}) as unknown as typeof fsSync.writeSync);
+			cleanups.push(() => restoreWrite.mockRestore());
+
+			const seen: Array<Record<string, unknown>> = [];
+			let killed = false;
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message !== "Subagent run ended on an error") return;
+					if (event.context?.id !== "LostRenamed") return;
+					seen.push({ stage: event.context?.stage, file: event.file });
+					if (killed) return;
+					killed = true;
+					pool.workers()[0]?.terminate("worker crashed: boom");
+				}),
+			);
+
+			const result = await runSubprocess(runOptions("LostRenamed", REFUSED_TASK));
+
+			expect({ workerLost: result.workerLost, renamed }).toEqual({ workerLost: true, renamed: true });
+			logger.flush();
+			const files = await fs.readdir(logsDir);
+			const texts = await Promise.all(files.map(name => Bun.file(path.join(logsDir, name)).text()));
+			const onDisk = texts
+				.join("")
+				.split("\n")
+				.filter(line => line.includes("Subagent run ended on an error") && line.includes('"id":"LostRenamed"'))
+				.map(line => {
+					try {
+						return String((JSON.parse(line) as Record<string, unknown>).stage);
+					} catch {
+						return "unparseable";
+					}
+				});
+			// The run's death is in the file a reader opens, and no line claims `written` while
+			// that file holds nothing for this run.
+			expect(onDisk).not.toEqual([]);
+			const claimedWritten = seen.filter(event => event.file === "written").map(event => String(event.stage));
+			expect(new Set(onDisk)).toEqual(new Set(claimedWritten));
+			// The renamed file keeps the copy the orphaned descriptor took; that is the duplicate
+			// this costs, and it is not silence.
+			expect(await Bun.file(archived).text()).toContain('"id":"LostRenamed"');
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"writes a lost run's death to the active log when the log is renamed after the write reports success",
+		async () => {
+			// The window no check can close: the append landed, the pathname and the descriptor were
+			// both read and matched, and only then was the name re-pointed. The record is whole in a
+			// file nothing will open again, the write reports `written`, and a watch that believed
+			// it would suppress the one line left — leaving a lost run with nothing in the log a
+			// lead opens. The parent reads the record back instead of believing the status.
+			const logsDir = path.join(root, "resampled-logs");
+			const archived = path.join(root, "resampled-archive.log");
+			await fs.mkdir(logsDir, { recursive: true });
+			cleanups.push(async () => {
+				logger.setTransports({ console: false, file: true });
+			});
+			logger.setTransports({ console: false, file: logsDir });
+			logger.error("omp-test-opening-record");
+			logger.flush();
+			const [active] = await fs.readdir(logsDir);
+			const activePath = path.join(logsDir, active ?? "");
+
+			// Armed by the death record's own append, fired by the last identity read of the write
+			// that took it: the sink then compares values taken before this rename.
+			let armed = false;
+			let renamed = false;
+			const realWrite = fsSync.writeSync as unknown as (...args: unknown[]) => number;
+			const realFstat = fsSync.fstatSync as unknown as (...args: unknown[]) => fsSync.Stats;
+			const writeSpy = vi.spyOn(fsSync, "writeSync").mockImplementation(((...args: unknown[]): number => {
+				const taken = realWrite(...args);
+				const record = Buffer.isBuffer(args[1]) ? args[1] : undefined;
+				if (record?.toString("utf8").includes("Subagent run ended on an error")) armed = true;
+				return taken;
+			}) as unknown as typeof fsSync.writeSync);
+			const fstatSpy = vi.spyOn(fsSync, "fstatSync").mockImplementation(((...args: unknown[]) => {
+				const stats = realFstat(...args);
+				if (armed && !renamed) {
+					renamed = true;
+					fsSync.renameSync(activePath, archived);
+					fsSync.writeFileSync(activePath, "");
+				}
+				return stats;
+			}) as unknown as typeof fsSync.fstatSync);
+			cleanups.push(() => {
+				writeSpy.mockRestore();
+				fstatSpy.mockRestore();
+			});
+
+			const seen: Array<Record<string, unknown>> = [];
+			let killed = false;
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message !== "Subagent run ended on an error") return;
+					if (event.context?.id !== "LostResampled") return;
+					seen.push({ stage: event.context?.stage, file: event.file });
+					if (killed) return;
+					killed = true;
+					pool.workers()[0]?.terminate("worker crashed: boom");
+				}),
+			);
+
+			const result = await runSubprocess(runOptions("LostResampled", REFUSED_TASK));
+
+			expect({ workerLost: result.workerLost, renamed }).toEqual({ workerLost: true, renamed: true });
+			// The window this row is named for: the write reported success for the record, and the
+			// row is about what that is worth. Without this the row would pass on any failed write.
+			expect(seen[0]).toEqual({ stage: "drive", file: "written" });
+			logger.flush();
+			const stages = await deathStagesIn(logsDir, "LostResampled");
+			// The run's death is in the log a lead opens, written by the parent because the record
+			// the sink called `written` could not be read back there.
+			expect(stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a run lost with its worker once when nothing moves the log under it",
+		async () => {
+			// The control for the row above: with the log where it was, the worker's own line is
+			// read back and the loss path adds nothing. Reading back may never become a duplicate
+			// on every ordinary death.
+			const logsDir = path.join(root, "settled-logs");
+			await fs.mkdir(logsDir, { recursive: true });
+			cleanups.push(async () => {
+				logger.setTransports({ console: false, file: true });
+			});
+			logger.setTransports({ console: false, file: logsDir });
+			let killed = false;
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message !== "Subagent run ended on an error") return;
+					if (event.context?.id !== "LostSettled") return;
+					if (killed) return;
+					killed = true;
+					pool.workers()[0]?.terminate("worker crashed: boom");
+				}),
+			);
+
+			const result = await runSubprocess(runOptions("LostSettled", REFUSED_TASK));
+
+			expect(result.workerLost).toBe(true);
+			logger.flush();
+			expect(await deathStagesIn(logsDir, "LostSettled")).toEqual(["drive"]);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log holds another record that merely mentions its launch",
+		async () => {
+			// A log is JSONL and a launch token is a string: a record that is not a death at all
+			// can carry it, here in a field of that very name one level down. Suppressing on it
+			// loses the only record that this run died, so the parent must read the line as a
+			// record and ask whether THAT record is the death.
+			const run = await lostRunWithLogReplaced(
+				"LostMentioned",
+				"after the write",
+				(_line, token) =>
+					`${JSON.stringify({
+						timestamp: new Date().toISOString(),
+						level: "info",
+						pid: process.pid,
+						message: "an unrelated record of this process",
+						nested: { launch: token },
+					})}\n`,
+			);
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log holds its death record torn in half",
+		async () => {
+			// What a torn write leaves is a fragment that still carries the token and parses as
+			// nothing — the very failure this line exists for. A reader finds no death record
+			// there, so the parent may not count the run as named.
+			const run = await lostRunWithLogReplaced("LostTorn", "after the write", (line, token) =>
+				line.slice(0, line.indexOf(token) + token.length + 1),
+			);
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log is moved away between the parent's read and its answer",
+		async () => {
+			// The read-back has a window of its own: bytes read from an inode say nothing once the
+			// name has let that inode go. The parent ties what it read to the file the name holds.
+			const run = await lostRunWithLogReplaced("LostMoved", "after the read-back", () => "");
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log holds a forwarded record quoting the death message",
+		async () => {
+			// A record whose message merely begins with the death message is another record: a
+			// warning forwarded from a worker, a mirror, a line about the death rather than the
+			// death. Matching a prefix accepts all of them, and the subagent whose death that
+			// line is not goes unnamed.
+			const run = await lostRunWithLogReplaced(
+				"LostForwarded",
+				"after the write",
+				(line, token) =>
+					`${JSON.stringify({
+						...(JSON.parse(line) as Record<string, unknown>),
+						level: "warn",
+						message: `${DEATH_MESSAGE} (forwarded from a worker)`,
+						launch: token,
+					})}\n`,
+			);
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log holds the death message with none of the death's fields",
+		async () => {
+			// The message and the launch are two strings; the record a lead reads carries the
+			// stage, the agent, the transcript, the error and the duration. An object with the
+			// first two and none of the rest tells a lead nothing, so it may not stand in.
+			const run = await lostRunWithLogReplaced(
+				"LostHollow",
+				"after the write",
+				(_line, token) =>
+					`${JSON.stringify({
+						timestamp: new Date().toISOString(),
+						level: "error",
+						pid: process.pid,
+						message: DEATH_MESSAGE,
+						id: "LostHollow",
+						launch: token,
+					})}\n`,
+			);
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log holds that record under another subagent's id",
+		async () => {
+			// One launch, one subagent. A whole death record carrying this launch under another
+			// subagent's id is that subagent's line, and a lead reading the log for this one
+			// finds nothing — so it may not be read as this one's.
+			const run = await lostRunWithLogReplaced(
+				"LostMirrored",
+				"after the write",
+				line => `${line.replace('"id":"LostMirrored"', '"id":"AnotherSubagent"')}\n`,
+			);
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when only the tail of a torn line parses as its record",
+		async () => {
+			// A tail read opens where it opens, often inside a record, and the rest of that
+			// record can be valid JSON on its own. A record with a torn write's leavings in
+			// front of it is not a line a reader will parse, however well its suffix reads, so
+			// the first fragment is dropped unless the window began at a line boundary.
+			const run = await lostRunWithLogReplaced("LostFragment", "after the write", line => {
+				const prefix = "unfinished-write:";
+				// Pad after it so the 256 KiB window opens exactly ON the genuine object, which is
+				// where its suffix becomes a line of its own: the file must end up
+				// `prefix.length` bytes longer than the window.
+				const padding = 256 * 1024 + prefix.length - (prefix.length + line.length + 1) - 1;
+				return `${prefix}${line}\n${"y".repeat(Math.max(padding, 0))}\n`;
+			});
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log is moved away after the parent's check and before its answer",
+		async () => {
+			// The last form of the same fault: a verdict is about the moment it was taken. The
+			// check found the record, the name was re-pointed, and the loss path used the answer
+			// afterwards — so the answer is read where it decides, not before.
+			const run = await lostRunWithLogReplaced("LostAfterCheck", "after the check", () => "");
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"names a lost run when the log holds its launch only inside a quoted string",
+		async () => {
+			// The specificity control for the three rows above: a line whose text merely quotes
+			// the launch field is not that field. It must read as "not there" too, and it does —
+			// which is what makes those rows' failures about the record and not about the token.
+			const run = await lostRunWithLogReplaced(
+				"LostQuoted",
+				"after the write",
+				(_line, token) =>
+					`${JSON.stringify({
+						timestamp: new Date().toISOString(),
+						level: "error",
+						pid: process.pid,
+						message: "a record quoting a launch",
+						text: `"launch":"${token}"`,
+					})}\n`,
+			);
+			expect({ workerLost: run.workerLost, replaced: run.replaced }).toEqual({ workerLost: true, replaced: true });
+			expect(run.stages).toContain("worker-lost");
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -771,6 +1388,16 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker",
 		async () => {
+			// A later turn writes no death line of its own, but the loss of its home worker is main's
+			// to name, and it does: the one line such a turn leaves behind.
+			const deaths: Array<Record<string, unknown>> = [];
+			cleanups.push(
+				logger.registerLogSink(event => {
+					if (event.message === "Subagent run ended on an error" && event.context?.id === "Crash") {
+						deaths.push({ id: event.context?.id, stage: event.context?.stage });
+					}
+				}),
+			);
 			const first = await runSubprocess(runOptions("Crash", "ping"));
 			expect(first.output).toBe("pong");
 			const home = mirrorOf(AgentRegistry.global().get("Crash")?.session).home;
@@ -790,6 +1417,7 @@ describe("subagent runs routed into pooled workers", () => {
 			expect(failed.exitCode).toBe(1);
 			expect(failed.error).toContain(`Subagent worker ${home}`);
 			expect(failed.error).toContain("boom");
+			expect(deaths).toEqual([{ id: "Crash", stage: "worker-lost" }]);
 			const ref = AgentRegistry.global().get("Crash");
 			expect(ref?.status).toBe("parked");
 			expect(ref?.session).toBeNull();

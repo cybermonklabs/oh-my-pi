@@ -47,6 +47,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { isTaskToolDetails, type SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-after-parent-abort-test";
@@ -346,7 +347,7 @@ async function restoreInNewProcess(
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => subagentResult(options.id));
 	const restoreTurn = vi.fn(async (_options?: unknown) => false);
 	const outcome = await restoreSession({
-		sessionManager: { getSessionFile: () => parentFile, getEntries: () => parentEntries, getLeafId: () => leafId },
+		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: restoreTurn,

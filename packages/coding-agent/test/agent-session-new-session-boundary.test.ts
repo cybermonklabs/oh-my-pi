@@ -13,6 +13,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { outcomeOf } from "./helpers/transition-journals";
 import { assistantMsg } from "./utilities";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -324,16 +325,17 @@ describe("AgentSession.newSession boundary", () => {
 		}
 	});
 
-	it("keeps the outer transition pending after an awaited reset finishes inside its hook", async () => {
-		const resetFinished = Promise.withResolvers<void>();
+	it("refuses a reset its hook awaits, and keeps the outer transition pending until the hook returns", async () => {
+		const reset = Promise.withResolvers<string>();
 		const releaseHook = Promise.withResolvers<void>();
 		const { session } = await createHarness({
 			extension: {
 				name: "nested-reset-readiness",
 				register: pi => {
 					pi.on("session_switch", async () => {
-						await session.resetSessionContext();
-						resetFinished.resolve();
+						// A reset of the session whose /new runs this hook: refused at once, as it would otherwise run
+						// beside the /new on the same session manager.
+						reset.resolve(await outcomeOf(session.resetSessionContext()));
 						await releaseHook.promise;
 					});
 				},
@@ -341,7 +343,7 @@ describe("AgentSession.newSession boundary", () => {
 		});
 		const operation = session.newSession();
 		try {
-			await resetFinished.promise;
+			expect(await reset.promise).toBe("refused");
 			expect(session.isSessionTransitioning).toBe(true);
 			let ready = false;
 			const waiting = session.waitForSessionTransition().then(() => {

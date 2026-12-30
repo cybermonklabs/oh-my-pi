@@ -24,21 +24,33 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
-import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
-import { executeSend, isIrcEnabled } from "../irc/messaging";
+import {
+	type AgentReadSnapshot,
+	type AgentReadSnapshots,
+	type AgentReadStep,
+	AgentRegistry,
+} from "../registry/agent-registry";
+import {
+	lookOnceMore,
+	resolveRosterRoot,
+	type RosterLookupScope,
+	rosterLookupDeadline,
+	settledRosterRevision,
+} from "../registry/persisted-agents";
+import { enqueueSend, executeSend, isIrcEnabled, type ResolvedRecipient, resolvedRecipient } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
-import { artifactsDirsFromRegistry } from "./registry-helpers";
+import { artifactsDirsFromRegistry, callerDiskFiles } from "./registry-helpers";
 import type {
 	InternalResource,
 	InternalWriteResult,
 	InternalUrl,
 	ProtocolHandler,
 	ResolveContext,
+	RoutedRead,
 	SchemeHost,
 	SchemeSpec,
 	UrlCompletion,
@@ -56,9 +68,64 @@ interface OutputScan {
 	availableIds: Set<string>;
 }
 
+/** What a progress view reads: an agent's snapshot, or the caller tree's transcript on disk. */
+type ProgressSource = Pick<AgentReadSnapshot, "id" | "sessionFile" | "messages"> & { status: string };
+
+/**
+ * What an `agent://<id>` read answers with, chosen once after discovery
+ * ({@link AgentProtocolHandler.#select}) from snapshots that hold no live
+ * object ({@link AgentReadSnapshot}): a published output, and whether the
+ * agent that owns it was running then; the progress of an agent with no
+ * output yet, with the messages it had then; or a miss, with the ids the
+ * registry had then. Rendering reads only this choice.
+ */
+type OutputChoice =
+	| { kind: "output"; foundPath: string; jsonPath?: string; superseded: boolean }
+	| { kind: "progress"; agent: ProgressSource }
+	| { kind: "missing"; scan?: OutputScan; known: readonly string[] };
+
+/**
+ * The choice for what a scan found and `seen`, the registry's snapshot of that
+ * id. An output is superseded only when the snapshot's agent owns it (its
+ * transcript is the `<id>.jsonl` beside that `<id>.md`) and was running a
+ * newer turn: an agent of that id in another session tree, or one with no
+ * transcript yet, owns no output. With no output, the agent the snapshot
+ * chose answers with its progress, from the messages copied with it.
+ */
+function chooseFrom(scan: OutputScan | undefined, seen: AgentReadSnapshots): OutputChoice {
+	if (scan?.foundPath) {
+		const agent = seen.exact;
+		const transcript = `${scan.foundPath.slice(0, -".md".length)}.jsonl`;
+		const owner = agent?.sessionFile ? path.resolve(agent.sessionFile) === path.resolve(transcript) : false;
+		return {
+			kind: "output",
+			foundPath: scan.foundPath,
+			jsonPath: scan.jsonPath,
+			superseded: owner && agent?.running === true,
+		};
+	}
+	return seen.chosen ? { kind: "progress", agent: seen.chosen } : { kind: "missing", scan, known: seen.ids };
+}
+
+/** `scan` with the ids and dirs `fallback` saw added, for the not-found message. */
+function mergeScans(scan: OutputScan | undefined, fallback: OutputScan | undefined): OutputScan | undefined {
+	if (!fallback || !scan) return scan ?? fallback;
+	for (const availableId of fallback.availableIds) scan.availableIds.add(availableId);
+	scan.anyDirExists ||= fallback.anyDirExists;
+	return scan;
+}
+
 /** True when the URL extracts a `/<json-path>` value instead of naming the whole output. */
 function hasPathExtraction(url: InternalUrl): boolean {
 	return url.pathname !== "" && url.pathname !== "/";
+}
+
+/** The output id a read of `url` names; throws for the write-only `agent://all` and for a URL with none. */
+function readOutputId(url: InternalUrl): string {
+	const outputId = url.rawHost || url.hostname;
+	if (outputId === "all") throw new Error("agent://all is write-only; use it to broadcast a message.");
+	if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
+	return outputId;
 }
 
 /**
@@ -130,12 +197,6 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 	return undefined;
 }
 
-/** Whether `<id>`'s published output predates a turn the agent is streaming now. */
-function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
-	const ref = registry.get(outputId);
-	return ref !== undefined && ref.kind !== "advisor" && registry.isRunning(ref);
-}
-
 /**
  * Handler for agent:// URLs.
  *
@@ -158,16 +219,31 @@ export class AgentProtocolHandler implements ProtocolHandler {
 
 	/**
 	 * The `<id>.md` output file. JSON-path URLs (`/<json-path>`) render a value
-	 * rather than the file, so they locate to null, as do missing ids. So does an
-	 * output superseded by a running turn: a located file is read directly by
-	 * `read`, which would skip the previous-run banner {@link resolve} adds.
+	 * rather than the file, so they locate to null, as do missing ids and agents
+	 * with no output yet. So does an output superseded by its own agent's
+	 * running turn: a located file is read directly by `read`, which would skip
+	 * the previous-run banner {@link resolve} adds.
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const outputId = url.rawHost || url.hostname;
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
-		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		return (await this.#scanFor(context, outputId))?.foundPath ?? null;
+		// A path is the whole answer: no live messages are copied for it.
+		const choice = await this.#select(context, outputId, false);
+		return choice.kind === "output" && !choice.superseded ? choice.foundPath : null;
+	}
+
+	/**
+	 * A read in one lookup: the output file {@link locate} would give, else the
+	 * resource {@link resolve} renders, from the same choice.
+	 */
+	async route(url: InternalUrl, context?: ResolveContext): Promise<RoutedRead> {
+		const outputId = readOutputId(url);
+		const choice = await this.#select(context, outputId, true);
+		if (choice.kind === "output" && !hasPathExtraction(url) && !choice.superseded) {
+			return { path: choice.foundPath };
+		}
+		return { resource: await this.#render(url, outputId, choice, context) };
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
@@ -191,10 +267,20 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
-			{ to, message: content, progress },
-		);
+		// The record this one lookup returns is the address: the name is not looked up again for the send.
+		const resolved: ResolvedRecipient | null = to === "all" ? null : (resolvedRecipient(registry.get(to)) ?? null);
+		const deps = {
+			registry,
+			senderId,
+			// Read from the sending session itself, never from whatever holds the sender's name.
+			senderInstanceId: session.getAgentSession?.()?.instanceId,
+			sessionFileHint: session.getSessionFile?.(),
+			storage: sessionTreeStorage(session),
+		};
+		const params = { to, message: content, progress, ...(to === "all" ? {} : { resolved }) };
+		const result = session.asyncJobManager
+			? enqueueSend(session.asyncJobManager, deps, params)
+			: await executeSend(deps, params);
 		return {
 			content: [
 				{
@@ -208,31 +294,27 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		const outputId = url.rawHost || url.hostname;
-		if (outputId === "all") throw new Error("agent://all is write-only; use it to broadcast a message.");
-		if (!outputId) {
-			throw new Error("agent:// URL requires an output ID: agent://<id>");
-		}
+		const outputId = readOutputId(url);
+		return this.#render(url, outputId, await this.#select(context, outputId, true), context);
+	}
 
+	/** Render `choice`, what {@link #select} chose for `url`. */
+	async #render(
+		url: InternalUrl,
+		outputId: string,
+		choice: OutputChoice,
+		context: ResolveContext | undefined,
+	): Promise<InternalResource> {
 		const extraction = hasPathExtraction(url);
-
-		const scan = await this.#scanFor(context, outputId);
-		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		if (!scan?.foundPath) {
-			// No published output yet. A registered agent (running, idle after a
-			// non-terminal yield, or parked before publishing) is the same
-			// registry `write agent://<id>` delivers to: answer with its progress.
-			const ref = registry.get(outputId);
-			if (ref && ref.kind !== "advisor") {
-				return this.#resolveProgress(url, ref, extraction, context?.storage ?? defaultSessionStorage());
-			}
+		if (choice.kind === "progress") {
+			// No published output yet: the agent answers with its progress.
+			return this.#resolveProgress(url, choice.agent, extraction, context?.storage ?? defaultSessionStorage());
+		}
+		if (choice.kind === "missing") {
+			const { scan } = choice;
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
-			const registered = registry
-				.list()
-				.filter(candidate => candidate.kind !== "advisor")
-				.map(candidate => candidate.id);
-			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
+			throw notFoundError(outputId, [...scan.availableIds, ...choice.known]);
 		}
 
 		const pathSegments = extraction ? url.pathname.split("/").filter(Boolean) : [];
@@ -244,14 +326,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			}
 		});
 
-		const rawContent = await Bun.file(scan.foundPath).text();
+		const rawContent = await Bun.file(choice.foundPath).text();
 		const notes: string[] = [];
 		let content = rawContent;
-		// A published file belongs to a finished run. If the agent is streaming
+		// A published file belongs to a finished run. If its agent is streaming
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
-		if (!extraction && isSuperseded(registry, outputId)) {
-			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
+		if (!extraction && choice.superseded) {
+			const publishedAt = (await fs.stat(choice.foundPath)).mtimeMs;
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
 				age: formatDuration(Math.max(0, Date.now() - publishedAt)),
@@ -260,14 +342,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		let contentType: InternalResource["contentType"] = "text/markdown";
 
-		let extractedFrom = scan.foundPath;
+		let extractedFrom = choice.foundPath;
 		if (extraction) {
 			let jsonValue: unknown;
 			let parsed = false;
-			if (scan.jsonPath) {
+			if (choice.jsonPath) {
 				try {
-					jsonValue = JSON.parse(await Bun.file(scan.jsonPath).text());
-					extractedFrom = scan.jsonPath;
+					jsonValue = JSON.parse(await Bun.file(choice.jsonPath).text());
+					extractedFrom = choice.jsonPath;
 					parsed = true;
 				} catch {
 					// Corrupt or partially written sidecar: fall back to <id>.md.
@@ -311,15 +393,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * Progress view of a registered agent that has not published `<id>.md`:
-	 * its status, every accepted `yield` (non-terminal sections included), and
-	 * its latest assistant text. Reads the live session's messages, else the
-	 * retained session file in the caller's session tree `storage`. JSON-path
+	 * Progress view of an agent that has not published `<id>.md`: its status,
+	 * every accepted `yield` (non-terminal sections included), and its latest
+	 * assistant text. Reads the live session's messages its snapshot copied,
+	 * else its session file in the caller's session tree `storage`. JSON-path
 	 * extraction needs the published output.
 	 */
 	async #resolveProgress(
 		url: InternalUrl,
-		ref: AgentRef,
+		ref: ProgressSource,
 		extraction: boolean,
 		storage: SessionStorage,
 	): Promise<InternalResource> {
@@ -330,8 +412,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		let messages: readonly AgentMessage[] = [];
 		let source = "no transcript";
-		if (ref.session) {
-			messages = ref.session.messages;
+		if (ref.messages) {
+			messages = ref.messages;
 			source = "live session";
 		} else if (ref.sessionFile) {
 			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
@@ -357,59 +439,104 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * Artifact dirs to scan for the caller's outputs, in priority order.
-	 *
-	 * The caller root's canonical artifact directory (its session file minus
-	 * the `.jsonl` suffix) is scanned FIRST, ahead of every process-global
-	 * registry dir. The roster ref the refresh installs for the caller's
-	 * parked id contributes only its nested child dir, not the root dir that
-	 * actually holds `<id>.md` — and with two coexisting roots the global
-	 * `Main` ref can belong to the other root, whose dir would otherwise win
-	 * the first-hit id map for a shared id. No caller session file: keep the
-	 * pre-existing global scan untouched.
+	 * Choose once what `agent://<id>` answers with, after discovery completes,
+	 * from snapshots of the registry ({@link AgentReadSnapshot}), never live refs.
+	 * Output in the caller's tree wins. A foreign ref can skip roster discovery
+	 * only if directory stamps or a fresh index still agree with the caller's
+	 * settled roster. The caller tree's own agent of the id answers next: its
+	 * registered ref (live or parked; one with no transcript yet counts only
+	 * when its ancestry is in the caller's tree), else its transcript on disk,
+	 * which the roster does not register while another root's live agent holds
+	 * the name or when it has only a header. Another root's output or agent is
+	 * a different agent, and neither it nor a miss is answered until a listing
+	 * of the caller's tree shows no transcript of the id; a caller-index
+	 * refresh still pending at the lookup's deadline confirms nothing and
+	 * throws. Each snapshot that decides is taken after the last wait before
+	 * the choice, and for a read that renders it (`render`) the registry
+	 * copies the messages of the agent whose progress the read renders, and no
+	 * other, in that step ({@link AgentReadQuery.choose}). A main ref's
+	 * transcript sits in the sessions dir, not an output dir.
 	 */
-	async #outputDirs(context: ResolveContext | undefined): Promise<string[]> {
-		// A seance reads the consulted source's agent outputs in place, nothing else.
+	async #select(context: ResolveContext | undefined, id: string, render: boolean): Promise<OutputChoice> {
+		const globalRegistry = AgentRegistry.global();
+		const registry = context?.agentRegistry ?? globalRegistry;
+		// Every decision reads one snapshot, taken in one step on the registry's thread. One that decides what the
+		// read answers names its precedence, and one whose answer can be a miss asks for the ids a miss reports.
+		const snapshot = (
+			rootSessionFile: string | undefined,
+			choose?: readonly AgentReadStep[],
+			mayMiss = false,
+		): AgentReadSnapshots => registry.readSnapshot({ id, rootSessionFile, choose, render, ids: mayMiss });
 		const seanceDir = context?.session?.seanceSourceArtifactsDir;
-		if (seanceDir) return [seanceDir];
-		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile, context.storage)
-			: undefined;
-		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
-	}
+		if (seanceDir) {
+			const scan = await this.#findOutput([seanceDir], id);
+			return chooseFrom(scan, scan.foundPath ? snapshot(undefined) : snapshot(undefined, ["exact"], true));
+		}
 
-	/**
-	 * Scan the caller's output dirs for `<id>.md` ({@link #findOutput}), or
-	 * `undefined` with no dir to scan. A subagent's output sits beside its
-	 * transcript, so the dir of the target's own `sub` ref is searched last (a
-	 * nested agent's dir is otherwise listed only through its parent's ref,
-	 * which an ended parent loses until a re-scan restores it). A ref then
-	 * proves its output was looked for, and a registered agent with no output
-	 * answers with its progress at once. Only with no output and no ref does
-	 * the read wait for the running re-scan and look once more
-	 * ({@link lookOnceMore}). A main ref's transcript sits in the sessions
-	 * dir, never an output dir, and a seance reads only its source's tree.
-	 */
-	async #scanFor(context: ResolveContext | undefined, id: string): Promise<OutputScan | undefined> {
-		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		const seance = Boolean(context?.session?.seanceSourceArtifactsDir);
+		const lookup = { since: performance.now(), deadline: rosterLookupDeadline() };
+		const storage = context?.storage ?? defaultSessionStorage();
+		const scope: RosterLookupScope = { sessionFile: context?.sessionFile, storage };
+		const rootSessionFile = scope.sessionFile
+			? await resolveRosterRoot(globalRegistry, scope.sessionFile, scope.storage)
+			: undefined;
+		const preferredDir = rootSessionFile?.slice(0, -".jsonl".length);
 		let scan: OutputScan | undefined;
-		const scope = { sessionFile: context?.sessionFile, storage: context?.storage };
+		let fallbackDirs: string[] | undefined;
 		await lookOnceMore(
-			AgentRegistry.global(),
+			globalRegistry,
 			async () => {
-				const dirs = await this.#outputDirs(context);
-				const ref = seance ? undefined : registry.get(id);
-				if (ref?.kind === "sub" && ref.sessionFile) {
-					const ownDir = path.dirname(ref.sessionFile);
-					if (!dirs.includes(ownDir)) dirs.push(ownDir);
+				const dirs = artifactsDirsFromRegistry({ preferredDir });
+				const agent = snapshot(rootSessionFile).exact;
+				const ownDir = agent?.kind === "sub" && agent.sessionFile ? path.dirname(agent.sessionFile) : undefined;
+				if (ownDir && !dirs.includes(ownDir)) dirs.push(ownDir);
+
+				let searchDirs = dirs;
+				fallbackDirs = undefined;
+				if (preferredDir) {
+					const prefix = `${preferredDir}${path.sep}`;
+					searchDirs = [];
+					for (const dir of dirs) {
+						const absoluteDir = path.resolve(dir);
+						if (absoluteDir === preferredDir || absoluteDir.startsWith(prefix)) {
+							searchDirs.push(dir);
+						} else {
+							(fallbackDirs ??= []).push(dir);
+						}
+					}
 				}
-				scan = dirs.length > 0 ? await this.#findOutput(dirs, id) : undefined;
-				return scan?.foundPath !== undefined || ref !== undefined || seance ? true : undefined;
+				scan = searchDirs.length > 0 ? await this.#findOutput(searchDirs, id) : undefined;
+				if (scan?.foundPath) return true;
+				if (agent?.callerTree) return true;
+				if (rootSessionFile && agent?.sessionFile) {
+					if (settledRosterRevision(globalRegistry, rootSessionFile, storage) !== undefined) return true;
+					scope.verifyDirectories = true;
+				}
+				return undefined;
 			},
 			scope,
 		);
-		return scan;
+
+		// Output in the caller's tree, or no caller tree: one pass searched every dir it has.
+		if (scan?.foundPath || !rootSessionFile) {
+			return chooseFrom(
+				scan,
+				scan?.foundPath ? snapshot(rootSessionFile) : snapshot(rootSessionFile, ["exact"], true),
+			);
+		}
+		const fallback = fallbackDirs ? await this.#findOutput(fallbackDirs, id) : undefined;
+		const before = snapshot(rootSessionFile, ["caller-exact"]);
+		if (before.chosen) return chooseFrom(undefined, before);
+		// Another root's output or agent, or a miss: first confirm the caller
+		// tree has no transcript of the id, then choose from a snapshot taken after.
+		const callerFiles = await callerDiskFiles(globalRegistry, rootSessionFile, storage, lookup);
+		const own = callerFiles.get(id);
+		const choose: AgentReadStep[] = ["caller-exact"];
+		if (own || fallback?.foundPath) choose.push("elsewhere");
+		choose.push("exact");
+		const seen = snapshot(rootSessionFile, choose, true);
+		if (seen.chosen?.callerTree) return chooseFrom(undefined, seen);
+		if (own) return { kind: "progress", agent: { id, status: "on disk", sessionFile: own } };
+		return chooseFrom(fallback?.foundPath ? fallback : mergeScans(scan, fallback), seen);
 	}
 
 	/**
@@ -444,9 +571,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!foundPath) return { anyDirExists, availableIds };
 		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
 		// coexisting roots can both hold `Worker`, and a sidecar from the other
-		// root would answer with a foreign agent's payload (see the
-		// `preferredDir` comment above and caller-root-ab.test.ts), while a
-		// stray `<id>.json` in an earlier dir must not hide this one's own.
+		// root would answer with a foreign agent's payload, while a stray
+		// `<id>.json` in an earlier dir must not hide the matched file's own.
 		const sidecar = path.join(path.dirname(foundPath), `${id}.json`);
 		const jsonPath = sidecars.has(sidecar) ? sidecar : undefined;
 		return { foundPath, jsonPath, anyDirExists, availableIds };

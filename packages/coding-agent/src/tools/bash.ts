@@ -19,7 +19,13 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { PipeStreams } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
-import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import {
+	createJobCompletion,
+	type JobCompletion,
+	raceJobSettlement,
+	resolveAutoBackgroundWaitMs,
+	ToolCallBackgrounder,
+} from "../async";
 import type { Settings } from "../config/settings";
 import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
@@ -512,7 +518,7 @@ type ManagedBashJobCompletion =
 
 interface ManagedBashJobHandle {
 	jobId: string;
-	completion: Promise<ManagedBashJobCompletion>;
+	completion: JobCompletion<ManagedBashJobCompletion>;
 	getLatestText: () => string;
 	getLatestTrace: () => ShellTrace | undefined;
 	/** Notices for this call's results, including one added once the run starts (temporary shell). */
@@ -1056,7 +1062,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let latestText = "";
 		let latestProgressDetails: BashProgressDetails | undefined;
 		let backgrounded = !options.foreground;
-		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
+		const completion = createJobCompletion<ManagedBashJobCompletion>();
 		const notices = [...(options.notices ?? [])];
 		const replies: string[] = [];
 		// The run's live trace; cleared once the result carries the final bounded snapshot.
@@ -1207,7 +1213,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		return {
 			jobId,
-			completion: completion.promise,
+			completion,
 			getLatestText: () => latestText,
 			getLatestTrace: () => liveTrace ?? latestProgressDetails?.trace,
 			notices,
@@ -1517,11 +1523,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
 			// finishing within the wait never surfaces as a background job.
+			const backgrounder = ToolCallBackgrounder.get(this.session);
 			const waitResult = await raceJobSettlement(
-				job.completion,
+				job.completion.promise,
 				autoBackgroundWaitMs,
 				signal,
 				ctx?.toolCall?.steeringSignal,
+				backgrounder
+					? {
+							backgrounder,
+							sessionId,
+							toolCallId,
+							manager: autoBgManager,
+							jobId: job.jobId,
+							canPromote: () => !job.completion.settled,
+							onBackground: job.background,
+						}
+					: undefined,
 			);
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
@@ -1538,8 +1556,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "Command aborted");
 			}
-			job.background();
-			autoBgManager.backgroundJob(job.jobId);
+			if (waitResult.kind !== "promoted") {
+				job.background();
+				autoBgManager.backgroundJob(job.jobId);
+			}
 			// "steer": a queued user/peer message arrived mid-wait — background
 			// the command (it keeps running) so the message injects promptly.
 			// `job.notices` also carries the temporary-shell notice once the run started.

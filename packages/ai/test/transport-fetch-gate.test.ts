@@ -84,11 +84,12 @@ it("reports DispatchHold.onDispatch only when a POST reaches the wire, and never
 		secondHold,
 	);
 
-	// A POST that goes out tells every hold, in order, as it is handed to the fetch: what the fetch runs before it
-	// returns (here the whole answer) is the provider's time, after the send. A throwing hook fails nothing.
+	// A POST that goes out tells every hold, in order, once the fetch accepted it (returned without throwing), in the
+	// same synchronous step: what the fetch runs before it returns (here the whole answer) is the provider's time,
+	// after the send. A throwing hook fails nothing.
 	const response = await wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" });
 	expect(response.status).toBe(200);
-	expect(events).toEqual(["first", "second", "send"]);
+	expect(events).toEqual(["send", "first", "second"]);
 
 	// A GET, an aborted POST, and a held POST do not report a dispatch.
 	events.length = 0;
@@ -101,6 +102,39 @@ it("reports DispatchHold.onDispatch only when a POST reaches the wire, and never
 	block = true;
 	await expect(wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" })).rejects.toThrow("blocked");
 	expect(events).toEqual(["send"]);
+});
+
+it("reports no dispatch for a fetch that throws before it submits, and one for a fetch that accepts", async () => {
+	const model = buildModel({
+		id: "dispatch-acceptance",
+		name: "Dispatch Acceptance",
+		api: "openai-completions",
+		provider: "test-dispatch-acceptance-transport",
+		baseUrl: "https://accept.invalid/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+	});
+	let reports = 0;
+	const hold = Object.assign(() => {}, { onDispatch: () => void reports++ });
+	let refuse = true;
+	const fetch = transportFetch(
+		model,
+		((): Promise<Response> => {
+			if (refuse) throw new Error("refused locally before submitting");
+			return Promise.resolve(new Response("ok", { status: 200 }));
+		}) as unknown as typeof globalThis.fetch,
+		hold,
+	);
+	await expect(fetch("https://accept.invalid/v1/chat/completions", { method: "POST" })).rejects.toThrow(
+		"refused locally before submitting",
+	);
+	expect(reports).toBe(0);
+	refuse = false;
+	await fetch("https://accept.invalid/v1/chat/completions", { method: "POST" });
+	expect(reports).toBe(1);
 });
 
 it("withoutDispatchReport keeps the dispatch hold on POSTs without firing onDispatch", async () => {

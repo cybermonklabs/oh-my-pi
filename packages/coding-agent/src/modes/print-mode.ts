@@ -31,6 +31,7 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
+	disposalFailures,
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
@@ -272,6 +273,9 @@ async function runPrintModeCore(
 		output: writeStderrLine,
 		// The CLI's command: input from outside the session.
 		origin: "outside",
+		// A `/compact` or `/handoff` is recorded as the CLI's; another pass holding the session refuses it as a
+		// notice, not a failure, so the run still exits 0.
+		maintenanceInitiator: "print",
 		refreshCommands: () => {},
 		reloadPlugins: () => Promise.resolve(),
 		mcpManager,
@@ -408,6 +412,15 @@ async function runPrintModeCore(
 			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
 		},
 		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
+		// Text mode renders few session notices (above), so a step that failed after a transition an extension command
+		// started committed is written to stderr here, once; the JSON stream already carries it as the session's
+		// `error` notice, so JSON mode leaves it there.
+		showFailuresAfterCommit:
+			mode === "json"
+				? undefined
+				: messages => {
+						for (const message of messages) writeStderrLine(`Error: ${singleLine(message)}`);
+					},
 	});
 
 	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
@@ -434,7 +447,7 @@ async function runPrintModeCore(
 	let persistenceFailure: Error | undefined;
 	session.sessionManager.onPersistenceError(error => {
 		persistenceFailure = error;
-		writeStderrLine(formatPersistenceFailure(error.message));
+		writeStderrLine(formatPersistenceFailure(error));
 	});
 	session.sessionManager.onPersistenceNotice(notice => {
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
@@ -708,10 +721,13 @@ async function runPrintModeCore(
 	try {
 		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 	} catch (error) {
-		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
+		// A disposal that also could not finish a transition's writes rejects with both failures in one error, so
+		// the question each check asks is asked of what that rejection holds (see `disposalFailures`).
+		const failures = disposalFailures(error);
+		if (failures.some(failure => failure instanceof SessionExclusiveStopError)) durabilityFailure = true;
 		else {
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
+			if (!latched || !failures.includes(latched)) throw error;
 			durabilityFailure = true;
 			// The store is still failing at teardown, so this is the moment the
 			// transcript stops being retryable and becomes lost.

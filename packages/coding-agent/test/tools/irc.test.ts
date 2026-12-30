@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6,16 +8,27 @@ import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentRegistry, type AgentRegistryApi, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	type ObservedTurn,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, sessionJournalLiveness } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
-type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
+type IrcWakeObserver = (
+	records: AgentMessage[],
+	turn: ObservedTurn,
+) => ((error?: unknown) => void | Promise<void>) | undefined;
 
 const wakeAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 
@@ -69,17 +82,24 @@ function createRealSession(overrides: Record<string, unknown> = {}): {
 	sessionManager: SessionManager;
 } {
 	const sessionManager = SessionManager.inMemory("/tmp");
+	const agent = new Agent({
+		initialState: {
+			systemPrompt: ["system prompt"],
+			messages: [],
+			tools: [],
+		},
+	});
+	// The session reads its starting model's catalog row when it is built (`AgentSession.#setRequestedModel`): this
+	// catalog lists the Agent's default model and nothing else.
+	const model = agent.state.model;
 	const session = new AgentSession({
-		agent: new Agent({
-			initialState: {
-				systemPrompt: ["system prompt"],
-				messages: [],
-				tools: [],
-			},
-		}),
+		agent,
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, ...overrides }),
-		modelRegistry: {} as never,
+		modelRegistry: {
+			find: (provider: string, id: string) =>
+				model && provider === model.provider && id === model.id ? model : undefined,
+		} as never,
 	});
 	return { session, sessionManager };
 }
@@ -908,14 +928,28 @@ describe("IRC", () => {
 		 */
 		function registerIdleSubagent(
 			id: string,
-			opts: { parentId?: string; yields?: boolean; jobManager?: AsyncJobManager } = {},
+			opts: {
+				parentId?: string;
+				yields?: boolean;
+				jobManager?: AsyncJobManager;
+				beforeFinish?: () => Promise<void>;
+				turnError?: Error;
+			} = {},
 		) {
+			const run = 1;
+			const agent = opts.beforeFinish ? new Agent() : undefined;
+			if (agent) {
+				const executingRun = Agent.executingRunOrdinal;
+				vi.spyOn(Agent, "executingRunOrdinal").mockImplementation(candidate =>
+					candidate === agent ? run : executingRun(candidate),
+				);
+			}
 			let observer: IrcWakeObserver | undefined;
 			const listeners: ((event: AgentSessionEvent) => void)[] = [];
 			const turns: Promise<void>[] = [];
 			const relays: Promise<void>[] = [];
 			const wake = (records: AgentMessage[]): void => {
-				const finish = observer?.(records);
+				const finish = observer?.(records, { ownsRun: ordinal => ordinal === run });
 				if (opts.yields) {
 					const event = {
 						type: "tool_execution_end",
@@ -929,7 +963,11 @@ describe("IRC", () => {
 					} as AgentSessionEvent;
 					for (const listener of listeners) listener(event);
 				}
-				turns.push(Promise.resolve(finish?.()));
+				turns.push(
+					opts.beforeFinish
+						? opts.beforeFinish().then(() => finish?.(opts.turnError))
+						: Promise.resolve(finish?.(opts.turnError)),
+				);
 			};
 			const bridge = new IrcBridge({
 				isDisposed: () => false,
@@ -940,6 +978,8 @@ describe("IRC", () => {
 			} as unknown as IrcBridgeHost);
 			const session = {
 				...createSessionDefaults(),
+				instanceKey: `main:wake-fixture-${id}`,
+				agent,
 				subscribe: (listener: (event: AgentSessionEvent) => void) => {
 					listeners.push(listener);
 					return () => listeners.splice(listeners.indexOf(listener), 1);
@@ -962,6 +1002,7 @@ describe("IRC", () => {
 			attachIrcWakeTurnMonitor(session, { id, agent: wakeAgent, storeMaskCwd: "/tmp" });
 			return {
 				wake,
+				turnFinished: () => Promise.all(turns),
 				settled: async () => {
 					await Promise.all(turns);
 					await Promise.all(relays);
@@ -976,7 +1017,8 @@ describe("IRC", () => {
 			customType: "irc:incoming",
 			content: "status?",
 			display: true,
-			details: { id, from, message: "status?", ...extra },
+			// A real send records the sender's session instance on the record it delivers; the relay answers it.
+			details: { id, from, message: "status?", fromInstance: refInstanceId(registry.get(from)), ...extra },
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
@@ -990,6 +1032,172 @@ describe("IRC", () => {
 			});
 			return { jobManager, delivered };
 		}
+
+		it.each([
+			{ name: "explicit reply delivers", turnFails: false, sendFails: false },
+			{ name: "wake fails", turnFails: true, sendFails: false },
+			{ name: "explicit reply falls back after failure", turnFails: false, sendFails: true },
+		])("handles a held explicit wake reply when $name", async ({ turnFails, sendFails }) => {
+			const sender = makeFakeSession();
+			registry.register({ id: "0-Caller", displayName: "caller", kind: "sub", session: sender.session });
+			const { jobManager } = parentJobs();
+			const held = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const fallbackEntered = Promise.withResolvers<void>();
+			const fallbackHeld = Promise.withResolvers<void>();
+			const deliver = sender.session.deliverIrcMessage.bind(sender.session);
+			sender.session.deliverIrcMessage = async message => {
+				if (message.body === "explicit reply") {
+					entered.resolve();
+					await held.promise;
+					if (sendFails) throw new Error("explicit hand-off failed");
+				}
+				return deliver(message);
+			};
+			const peer = registerIdleSubagent("0-Answerer", {
+				jobManager,
+				turnError: turnFails ? new Error("wake failed") : undefined,
+				beforeFinish: async () => {
+					const write = new WriteTool({
+						cwd: "/tmp",
+						hasUI: false,
+						settings: Settings.isolated(),
+						taskDepth: 1,
+						agentRegistry: registry,
+						asyncJobManager: jobManager,
+						getAgentId: () => "0-Answerer",
+						getSessionFile: () => null,
+						getSessionSpawns: () => null,
+					});
+					await write.execute("explicit-reply", { path: "agent://0-Caller", content: "explicit reply" });
+				},
+			});
+			try {
+				if (sendFails) {
+					const send = bus.send.bind(bus);
+					vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+						if (args[0].wakeRelay) {
+							fallbackEntered.resolve();
+							await fallbackHeld.promise;
+						}
+						return send(...args);
+					});
+					expect((await bus.send({ from: "0-Caller", to: "0-Answerer", body: "status?" })).outcome).toBe("woken");
+				} else {
+					peer.wake([incoming("held-wake", "0-Caller")]);
+				}
+				await entered.promise;
+				const checkpoint = Promise.withResolvers<"held">();
+				setImmediate(() => checkpoint.resolve("held"));
+				expect(await Promise.race([peer.turnFinished(), checkpoint.promise])).not.toBe("held");
+				expect(sender.delivered.map(message => message.body)).toEqual(
+					turnFails ? [expect.stringContaining("wake failed")] : [],
+				);
+				if (sendFails) {
+					held.resolve();
+					expect(
+						await Promise.race([
+							fallbackEntered.promise.then(() => "fallback"),
+							peer.settled().then(() => "settled"),
+						]),
+					).toBe("fallback");
+					expect(bus.unansweredSends("0-Caller", 0)).toMatchObject([{ to: "0-Answerer", pendingReply: true }]);
+				} else if (!turnFails) {
+					expect(registry.unregister("0-Answerer")).toBe(true);
+				}
+			} finally {
+				held.resolve();
+				fallbackHeld.resolve();
+				await peer.settled();
+				await jobManager.dispose();
+			}
+			expect(sender.delivered.map(message => message.body)).toEqual(
+				sendFails
+					? ["Not for me."]
+					: turnFails
+						? [expect.stringContaining("wake failed"), "explicit reply"]
+						: ["explicit reply"],
+			);
+			if (sendFails) expect(bus.unansweredSends("0-Caller", 0)).toEqual([]);
+		});
+
+		it("uses one explicit wake reply through an unbound hard-link journal", async () => {
+			using tmp = TempDir.createSync("@omp-irc-wake-hard-link-");
+			const storage = new FileSessionStorage();
+			const root = SessionManager.create(tmp.path(), tmp.path(), storage);
+			await root.ensureOnDisk();
+			const rootFile = root.getSessionFile()!;
+			const artifacts = rootFile.slice(0, -".jsonl".length);
+			fs.mkdirSync(artifacts, { recursive: true });
+			const journal = SessionManager.create(tmp.path(), artifacts, storage);
+			await journal.ensureOnDisk();
+			journal.claimForWriting();
+			const journalFile = journal.getSessionFile()!;
+			const aliasFile = path.join(artifacts, "CallerLink.jsonl");
+			fs.linkSync(journalFile, aliasFile);
+			expect(sessionJournalLiveness(aliasFile)).toBe("here");
+			const caller = makeFakeSession();
+			registry.register({
+				id: "0-Caller",
+				displayName: "caller",
+				kind: "sub",
+				session: caller.session,
+				sessionFile: journalFile,
+			});
+			const { jobManager } = parentJobs();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const discover = persistedAgents.ensurePersistedRoster;
+			const scan = vi.spyOn(persistedAgents, "ensurePersistedRoster").mockImplementation(async (...args) => {
+				entered.resolve();
+				await release.promise;
+				return discover(...args);
+			});
+			const peer = registerIdleSubagent("0-Answerer", {
+				jobManager,
+				beforeFinish: async () => {
+					const write = new WriteTool({
+						cwd: tmp.path(),
+						hasUI: false,
+						settings: Settings.isolated(),
+						taskDepth: 1,
+						agentRegistry: registry,
+						asyncJobManager: jobManager,
+						getAgentId: () => "0-Answerer",
+						getSessionFile: () => rootFile,
+						getSessionSpawns: () => null,
+						sessionManager: root,
+					});
+					const reply = await write.execute("alias-reply", {
+						path: "agent://CallerLink",
+						content: "explicit alias reply",
+					});
+					expect(reply.details?.message?.jobId).toEqual(expect.any(String));
+				},
+			});
+			try {
+				expect((await bus.send({ from: "0-Caller", to: "0-Answerer", body: "status?" })).outcome).toBe("woken");
+				await entered.promise;
+				expect(registry.get("CallerLink")).toBeUndefined();
+				await withTimeout(peer.turnFinished(), 1_000, "Wake turn waited for the alias roster to open");
+				const beforeRelease = caller.delivered.map(message => message.body);
+				const pending = bus.unansweredSends("0-Caller", 0);
+				release.resolve();
+				await peer.settled();
+				expect(registry.get("CallerLink")?.id).toBe("0-Caller");
+				expect(caller.delivered.map(message => message.body)).toEqual(["explicit alias reply"]);
+				expect(beforeRelease).toEqual([]);
+				expect(pending).toMatchObject([{ to: "0-Answerer", pendingReply: true }]);
+				expect(bus.unansweredSends("0-Caller", 0)).toEqual([]);
+			} finally {
+				release.resolve();
+				await peer.settled();
+				scan.mockRestore();
+				await jobManager.dispose();
+				await journal.close();
+				await root.close();
+			}
+		});
 
 		it("does not deliver woken children's turns to a main-agent broadcaster", async () => {
 			const main = makeFakeSession();
@@ -1134,6 +1342,55 @@ describe("IRC", () => {
 				await promise;
 			}
 			expect(promptSpy).toHaveBeenCalled();
+		});
+
+		it("parks a peer's wake while a driven run holds wakes, and wakes it once the hold is released", async () => {
+			// The task executor holds wakes while it drives a run: its monitor would take a peer's wake
+			// turn's answer as the run's result. The hold's effect is already covered through the
+			// result it protects, in test/task/peer-message-after-report.test.ts and by the held aside
+			// at agent-session-aside-trigger-turn.test.ts:392. This row measures the hold itself: what
+			// the peer's record does while the hold lasts, and that releasing it gives the record a
+			// turn. `ircWakesPending` is true whenever a hold exists, so the deferral is read from the
+			// records the bridge parked, not from that field.
+			const { session } = createRealSession();
+			sessions.push(session);
+			registry.register({ id: "0-Me", displayName: "task", kind: "sub", parentId: "0-Main", session });
+			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+			const queueDeferredWake = vi.spyOn(IrcBridge.prototype, "queueDeferredWake");
+			queueDeferredWake.mockClear();
+			const deferred = () => queueDeferredWake.mock.calls.flatMap(([records]) => records).length;
+			/** Runs the event loop until `done`, or for a bounded number of turns when it never is. */
+			const until = async (done: () => boolean) => {
+				for (let turn = 0; turn < 50 && !done(); turn++) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					setImmediate(resolve);
+					await promise;
+				}
+			};
+
+			const release = session.holdIrcWakes();
+			await session.deliverIrcMessage({
+				id: "msg-held",
+				from: "0-Peer",
+				to: "0-Me",
+				body: "status?",
+				ts: Date.now(),
+			});
+			await until(() => deferred() > 0);
+			// The park is synchronous: `#wakeForIrc` runs to the hold check with nothing awaited, so the
+			// wait above returns on its first read and would leave the prompt count below read after no
+			// turn of the event loop at all - a number that cannot fail. Wait for a prompt as well, so
+			// the count is taken only once a wake that escaped the hold would have reached the agent.
+			await until(() => promptSpy.mock.calls.length > 0);
+			const whileHeld = { deferred: deferred(), prompts: promptSpy.mock.calls.length };
+
+			release();
+			await until(() => promptSpy.mock.calls.length > 0);
+
+			expect({ whileHeld, promptsAfterRelease: promptSpy.mock.calls.length }).toEqual({
+				whileHeld: { deferred: 1, prompts: 0 },
+				promptsAfterRelease: 1,
+			});
 		});
 
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {

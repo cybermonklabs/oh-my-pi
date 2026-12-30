@@ -254,6 +254,10 @@ describe("central logger file level and batching", () => {
 			["info", "before-crash-info"],
 			["debug", "before-crash-debug"],
 			["error", "Uncaught exception"],
+			// The hard exit arms the kernel's shutdown watchdog and says so before it flushes, so this
+			// record is on disk and is last: written before the flush on purpose, since the flush
+			// itself writes to a descriptor that can block.
+			["debug", "Hard exit; kernel watchdog armed"],
 		]);
 	});
 
@@ -262,6 +266,7 @@ describe("central logger file level and batching", () => {
 		expect((await readLogEntries(result.primaryDir)).map(entry => [entry.level, entry.message])).toEqual([
 			["info", "before-exit-info"],
 			["debug", "before-exit-debug"],
+			["debug", "Hard exit; kernel watchdog armed"],
 		]);
 	});
 });
@@ -384,19 +389,61 @@ describe("central logger transport lifecycle", () => {
 	});
 });
 
+/** The record a part ends with, naming the part that continues it. */
+function closingLine(pid: number, previous: string, next: string, timestamp = fixedTimestamp): string {
+	return expectedLine(
+		pid,
+		"info",
+		`log continues in ${next}`,
+		{ logRotation: "closing", previousFile: previous, nextFile: next },
+		timestamp,
+	);
+}
+
+/** The record a part begins with, naming the part it continues from. */
+function openingLine(pid: number, previous: string, next: string, timestamp = fixedTimestamp): string {
+	return expectedLine(
+		pid,
+		"info",
+		`log continues from ${previous}`,
+		{ logRotation: "opening", previousFile: previous, nextFile: next },
+		timestamp,
+	);
+}
+
+/** The record the oldest part left carries after retention removed earlier ones. */
+function prunedLine(pid: number, removedFiles: readonly string[], timestamp = fixedTimestamp): string {
+	return expectedLine(
+		pid,
+		"warn",
+		`retention removed ${removedFiles.length} other part(s) of this run: ${removedFiles.join(", ")}`,
+		{ logRotation: "pruned", pid, removedCount: removedFiles.length, removedFiles: [...removedFiles] },
+		timestamp,
+	);
+}
+
 describe("DailyRotateFile option and retention contract", () => {
 	test("uses local-day names and retains exactly five rotations without an audit file", async () => {
 		const result = await runScenario("date-retention");
 		expect(result.stdout).toBe("");
 		expect(result.stderr).toBe("");
-		const expectedNames = [2, 3, 4, 5, 6].map(day => `omp.2026-01-0${day}.${result.pid}.log`);
+		const dayName = (day: number): string => `omp.2026-01-0${day}.${result.pid}.log`;
+		const expectedNames = [2, 3, 4, 5, 6].map(dayName);
 		expect(await logFileNames(result.primaryDir)).toEqual(expectedNames);
 		for (const [offset, name] of expectedNames.entries()) {
 			const day = offset + 2;
-			const timestamp = `2026-01-0${day}T22:04:05.006-05:00`;
-			expect(await fs.readFile(path.join(result.primaryDir, name), "utf8")).toBe(
-				expectedLine(result.pid, "info", `date-${day}`, {}, timestamp),
-			);
+			const stamp = (atDay: number): string => `2026-01-0${atDay}T22:04:05.006-05:00`;
+			// Each day's file opens by naming the day before it and, unless it is
+			// the last one written, ends by naming the day after it. The oldest
+			// one left also carries what retention removed: opening the sixth
+			// day's file pruned the first day's, which day 2 names.
+			const expected = [
+				openingLine(result.pid, dayName(day - 1), name, stamp(day)),
+				expectedLine(result.pid, "info", `date-${day}`, {}, stamp(day)),
+				day === 6 ? "" : closingLine(result.pid, name, dayName(day + 1), stamp(day + 1)),
+				day === 2 ? prunedLine(result.pid, [dayName(1)], stamp(6)) : "",
+			].join("");
+			expect(await fs.readFile(path.join(result.primaryDir, name), "utf8")).toBe(expected);
 		}
 		expect((await fs.readdir(result.primaryDir)).sort()).toEqual(expectedNames);
 	});
@@ -415,14 +462,19 @@ describe("DailyRotateFile option and retention contract", () => {
 				.length +
 			payloadSize +
 			`"}${os.EOL}`.length;
+		const closing = closingLine(result.pid, baseName, rotatedName);
 		const expectedBytes =
 			recordSize("size-nine-mib", 9 * 1024 * 1024) +
 			recordSize("size-half-mib", 512 * 1024) +
-			recordSize("size-crosses-ten-mib", 1024 * 1024);
+			recordSize("size-crosses-ten-mib", 1024 * 1024) +
+			Buffer.byteLength(closing, "utf8");
 		expect(baseStat.size).toBe(expectedBytes);
 		expect(baseStat.size).toBeGreaterThan(10 * 1024 * 1024);
+		// The part that filled ends by naming its successor, and the successor
+		// begins by naming it: neither reader has to guess the file moved.
+		expect(await fs.readFile(basePath, "utf8")).toEndWith(closing);
 		expect(await fs.readFile(path.join(result.primaryDir, rotatedName), "utf8")).toBe(
-			expectedLine(result.pid, "info", "rotation-trigger"),
+			openingLine(result.pid, baseName, rotatedName) + expectedLine(result.pid, "info", "rotation-trigger"),
 		);
 		expect((await fs.readdir(result.primaryDir)).sort()).toEqual([baseName, rotatedName]);
 	});

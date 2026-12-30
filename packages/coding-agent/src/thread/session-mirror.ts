@@ -20,9 +20,19 @@
  * references to the originals.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	Context,
+	Effort,
+	ImageContent,
+	Model,
+	ServiceTierByFamily,
+	ToolResultMessage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcSessionDelivery } from "../session/session-instance";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { Rule } from "../capability/rule";
@@ -50,6 +60,7 @@ import type {
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
 	RoleModelCycleResult,
+	SessionFinalUsage,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -79,6 +90,8 @@ export interface SessionMirrorState {
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
+	/** Session-instance id of the conversation the session runs (`AgentSessionHandle.instanceId`). */
+	instanceId: string | undefined;
 	sessionId: string;
 	cwd: string;
 	artifactsDir: string | null;
@@ -96,10 +109,14 @@ export type SessionStateField = keyof SessionMirrorState;
 /** Fields a worker can read on a session homed elsewhere (queued senders are only mirrored, never polled). */
 export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
 
-/** Change to a mirrored message list. */
+/**
+ * Change to a mirrored message list. `seq` orders the deltas one session sends: a replacing delta can reach main
+ * ahead of earlier ones (it rides the call that publishes the session's path), and main drops any delta older
+ * than one it applied.
+ */
 export type SessionMessagesDelta =
-	| { readonly kind: "append"; readonly messages: AgentMessage[] }
-	| { readonly kind: "replace"; readonly messages: AgentMessage[] };
+	| { readonly kind: "append"; readonly messages: AgentMessage[]; readonly seq?: number }
+	| { readonly kind: "replace"; readonly messages: AgentMessage[]; readonly seq?: number };
 
 /** Run-state transition reported by `subscribeRunState`. */
 export type SessionRunState = "running" | "idle";
@@ -271,6 +288,20 @@ export interface SessionAbortOptions {
 }
 
 /**
+ * The options of one side-request attempt that cross to the worker ({@link SessionHostProtocol.sideRequestComplete}).
+ * The worker adds the credential and the session id itself, so no key crosses.
+ */
+export type SideRequestWireOptions = {
+	maxTokens?: number;
+	disableReasoning?: boolean;
+	metadata?: Record<string, unknown>;
+	signal?: AbortSignal;
+};
+
+/** The worker's answer to one side-request attempt: the model's reply, or the message of the stale refusal it met. */
+export type SideRequestReply = { reply: AssistantMessage } | { refused: string };
+
+/**
  * Remote-object protocol (kind `"agent-session-host"`) the main thread speaks
  * to a worker's publisher: commands on the worker-homed session plus the
  * event-stream watch toggle.
@@ -280,8 +311,13 @@ export type SessionHostProtocol = {
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	removeQueuedMessage: RpcMethod<[target: QueuedMessageTarget, queue: "steering" | "followUp"], boolean>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
-	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
-	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
+	/**
+	 * The reply carries the session's usage once its run drained, when it did. The RPC does pass a function
+	 * (`rpc.ts` exports one as a back-reference), so `onFinalUsage` could cross; it is answered as a value
+	 * instead, which reaches the caller with the dispose it awaited rather than in a later call of its own.
+	 */
+	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], SessionFinalUsage | undefined>;
+	deliverIrcMessage: RpcMethod<[msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
@@ -339,6 +375,18 @@ export type SessionHostProtocol = {
 		[id: string, descriptors: readonly EvalToolDescriptor[]],
 		SubagentParentInputs | null
 	>;
+	/**
+	 * One attempt of side request `id`, which main's mirror took for a block the session spoke
+	 * (`RemoteAgentSession.requestSend`). The first attempt of an id opens the request with the session's request
+	 * builder, and every later attempt of that id sends with the same ticket. A stale refusal answers `refused` and ends
+	 * the request.
+	 */
+	sideRequestComplete: RpcMethod<
+		[id: number, path: "speech-enhance", model: Model, context: Context, options: SideRequestWireOptions],
+		SideRequestReply
+	>;
+	/** End side request `id`: no attempt of it follows. */
+	releaseSideRequest: RpcMethod<[id: number], void>;
 };
 
 /**
@@ -380,7 +428,7 @@ export type SessionBridgeProtocol = {
 	>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
-	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
+	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
@@ -406,6 +454,7 @@ export const SESSION_STATE_READERS: {
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,
+	instanceId: session => session.instanceId,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),

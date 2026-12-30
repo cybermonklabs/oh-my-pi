@@ -62,6 +62,12 @@ export interface AuthGatewayRouteOptions {
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
 	/**
+	 * Upstream transport for a provider call to `model` that does not pass pi-ai's chat dispatch (an embedding, image,
+	 * rerank, speech, transcription, judgment or video request); defaults to {@link fetch}. A host that gates sends per
+	 * model (its cooldowns, its in-flight caps) reads them here, as the chat dispatch reads them for a chat request.
+	 */
+	modelFetch?: (model: Model<Api>) => FetchImpl;
+	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
@@ -76,6 +82,11 @@ export interface AuthGatewayRouteOptions {
 	 * arrives, leaves it unset.
 	 */
 	retryRateLimits?: boolean;
+}
+
+/** The upstream transport of a route's provider call to `model` past pi-ai's chat dispatch ({@link AuthGatewayRouteOptions.modelFetch}). */
+export function gatewayModelFetch(bootOpts: AuthGatewayRouteOptions, model: Model<Api>): FetchImpl | undefined {
+	return bootOpts.modelFetch?.(model) ?? bootOpts.fetch;
 }
 
 /** The route options a request's credential lookups read. */

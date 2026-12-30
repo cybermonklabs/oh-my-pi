@@ -161,6 +161,12 @@ export interface SegmentContext {
 	 */
 	subagentTreeCost?: number;
 	/**
+	 * Whether the subagent spend misses agents not read yet (a resumed session's agents from before this
+	 * process, until the Agent Hub reads them); the cost segment labels it partial. False while a subagent is
+	 * focused.
+	 */
+	subagentTreePartial?: boolean;
+	/**
 	 * Active processing time accumulated this session, in ms — the union of
 	 * every `agent_start`→`agent_end` window plus the currently-streaming
 	 * window if the agent is running. Idle wall-clock never contributes, so

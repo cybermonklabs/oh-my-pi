@@ -5,7 +5,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
-import type { InputOrigin } from "../session/agent-session-types";
+import type { InputOrigin, ManualPassInitiator } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -77,6 +77,20 @@ export interface SlashCommandRuntime {
 	cwd: string;
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
+	/**
+	 * Who a `/compact` or `/handoff` run through this runtime is recorded as on the session's maintenance record
+	 * (`AgentSession.beginManualPass`). The hosts that run a client's or a person's typed command set it: RPC
+	 * (`"rpc-slash"`), ACP (`"acp-slash"`) and print mode (`"print"`). Unset when an extension's `sendUserInput`
+	 * relayed the command: the extension started it (`"extension"`).
+	 */
+	maintenanceInitiator?: ManualPassInitiator;
+	/**
+	 * Cancels a `/compact` or `/handoff` run through this runtime. The command takes its maintenance record with it
+	 * before it runs or goes to the background, so a signal that has already aborted refuses the command before it
+	 * touches the session. RPC joins its request's abort and the client's disconnect (stdin closing). Unset,
+	 * `signal` serves.
+	 */
+	maintenanceSignal?: AbortSignal;
 	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
 	output: (text: string) => Promise<void> | void;
 	/**

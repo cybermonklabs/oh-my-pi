@@ -15,6 +15,7 @@ import {
 	setLeftOutTurns,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { copyCompactionSummaryEntry } from "../session/compaction-summary-entry";
 import type { SessionContext } from "../session/session-context";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
@@ -95,6 +96,8 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 				updated = copy;
 			}
 		}
+		// A summary's copy still names the compaction it was made from, for the reader of its archive.
+		if (updated !== message) copyCompactionSummaryEntry(updated, message);
 		return updated;
 	});
 	return changed ? result : messages;

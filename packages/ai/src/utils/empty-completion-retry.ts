@@ -16,6 +16,7 @@
 import * as AIError from "../error";
 import { heldModelCall } from "../model-call-guard";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model } from "../types";
+import { refusedDispatch } from "./dispatch-hold";
 import { AssistantMessageEventStream } from "./event-stream";
 import { waitForRetry } from "./retry-wait";
 
@@ -159,10 +160,12 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				!hasVisibleAssistantContent(completedMessage) &&
 				emptyRetries < MAX_EMPTY_COMPLETION_RETRIES;
 			const failedMessage = terminal?.type === "error" ? terminal.error : undefined;
+			// A dispatch hold's refusal sent nothing, and nothing sends it again (`refusedDispatch`).
 			const retryProviderError =
 				policy.retryProviderErrors === true &&
 				!committed &&
 				failedMessage?.stopReason === "error" &&
+				!refusedDispatch(failedMessage) &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&

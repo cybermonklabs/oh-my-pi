@@ -1149,7 +1149,9 @@ export class CollabHost {
 		const peer = this.#peers.get(fromPeer);
 		try {
 			do {
-				await Promise.race([this.#ctx.session.waitForSessionTransition(), pending.promise]);
+				// A guest's answer, which no transition waits for; a local answer or stop wakes it first.
+				const settled = new Promise<void>(resolve => this.#ctx.session.onSessionTransitionsSettled(resolve));
+				await Promise.race([settled, pending.promise]);
 			} while (
 				this.#pendingUi.get(reqId) === pending &&
 				!this.ending &&
@@ -1204,7 +1206,8 @@ export class CollabHost {
 
 	async #notifyPromptDropped(fromPeer: number): Promise<void> {
 		while (!this.ending && this.#ctx.session.isSessionTransitioning) {
-			await this.#ctx.session.waitForSessionTransition();
+			// A guest's prompt frame, which no transition waits for.
+			await new Promise<void>(resolve => this.#ctx.session.onSessionTransitionsSettled(resolve));
 		}
 		if (this.ending) return;
 		if (!this.#sessionStillCurrent()) {

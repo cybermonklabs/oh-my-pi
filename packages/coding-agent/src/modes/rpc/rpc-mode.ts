@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type QueuedDeliveryHold, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -53,8 +53,14 @@ import {
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { IdleSteerOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
+import type {
+	IdleSteerOptions,
+	ManualPass,
+	ManualPassKind,
+	RestoredQueuedMessage,
+} from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { describeThrown, FailuresAfterCommit, failureAfterCommitMessage } from "../../session/failures-after-commit";
 import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SessionExclusiveStopError } from "../../session/session-manager";
@@ -75,6 +81,7 @@ import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import {
+	disposalFailures,
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
@@ -108,6 +115,7 @@ import {
 } from "./rpc-subagents";
 import type {
 	RpcAbortAndRestoreQueueResult,
+	RpcBranchResult,
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
@@ -123,8 +131,10 @@ import type {
 	RpcOpenSessionResult,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
+	RpcSessionChangeData,
 	RpcSessionState,
 	RpcSubagentSubscriptionLevel,
+	RpcTransitionFailures,
 } from "./rpc-types";
 
 const INVALID_TEXT_CURSOR_ERROR = "cursor must be an integer UTF-16 offset within text";
@@ -258,10 +268,81 @@ export type RpcQueueModeCommand = Extract<
 >;
 
 export type RpcSessionChangeResult =
-	| { type: "new_session"; data: { cancelled: boolean } }
-	| { type: "switch_session"; data: { cancelled: boolean } }
-	| { type: "branch"; data: { text: string; cancelled: boolean } }
-	| { type: "fork"; data: { cancelled: boolean } };
+	| { type: "new_session"; data: RpcSessionChangeData }
+	| { type: "switch_session"; data: RpcSessionChangeData }
+	| { type: "branch"; data: RpcBranchResult }
+	| { type: "fork"; data: RpcSessionChangeData };
+
+/**
+ * A transition command's result with the steps that failed after its commit. RPC passes each transition its own
+ * {@link FailuresAfterCommit}, so the session emits no notice for them: the response is the one place an RPC client
+ * sees them, whichever listener it uses. The field is left out when no step failed. `data` is any object: a literal
+ * that shares no field with the all-optional {@link RpcTransitionFailures} is not assignable to it.
+ */
+function withFailuresAfterCommit<T extends object>(data: T, failures: FailuresAfterCommit): T & RpcTransitionFailures {
+	return failures.messages.length > 0 ? { ...data, failuresAfterCommit: [...failures.messages] } : data;
+}
+
+/** How a failure after an RPC transition's commit names the transition: where it took the session, and its name. */
+interface RpcTransitionReport {
+	moved: () => string;
+	transition: string;
+}
+
+function rpcTransitionReport(
+	session: Pick<AgentSession, "sessionId">,
+	command: "new_session" | "switch_session" | "branch" | "fork" | "navigate_tree" | "handoff",
+): RpcTransitionReport {
+	switch (command) {
+		case "new_session":
+			return { moved: () => `Started new session ${session.sessionId}`, transition: "new session" };
+		case "switch_session":
+			return { moved: () => `Switched to session ${session.sessionId}`, transition: "switch" };
+		case "branch":
+			return { moved: () => `Branched into session ${session.sessionId}`, transition: "branch" };
+		case "fork":
+			return { moved: () => `Forked into session ${session.sessionId}`, transition: "fork" };
+		case "navigate_tree":
+			return { moved: () => "Moved to another point of the session tree", transition: "navigation" };
+		case "handoff":
+			return { moved: () => "Handed off the session", transition: "handoff" };
+	}
+}
+
+/** Records one of the RPC host's own steps that failed after a transition committed. Never throws. */
+function recordRpcStepFailure(failures: FailuresAfterCommit, report: RpcTransitionReport, error: unknown): void {
+	try {
+		failures.add(failureAfterCommitMessage(report.moved(), report.transition, error));
+	} catch (reportError) {
+		logger.warn("Recording an RPC step that failed after a transition committed failed", {
+			error: describeThrown(reportError),
+		});
+	}
+}
+
+/**
+ * How the RPC host runs its own steps after a transition (the goal controller's end of the change, the command list
+ * update). After one that committed (`committed` given), each runs on its own, and one that fails joins the
+ * transition's failures in the response: the transition stays committed whatever the step does, so its failure is not
+ * the command's error. After one that did not commit, a failure is the command's error.
+ */
+function rpcHostSteps(
+	failures: FailuresAfterCommit,
+	committed: RpcTransitionReport | undefined,
+): (step: () => unknown) => Promise<void> {
+	if (!committed) {
+		return async step => {
+			await step();
+		};
+	}
+	return async step => {
+		try {
+			await step();
+		} catch (error) {
+			recordRpcStepFailure(failures, committed, error);
+		}
+	};
+}
 
 export type RpcSessionChangeSession = Pick<AgentSession, "newSession" | "switchSession" | "branch" | "fork">;
 
@@ -608,8 +689,7 @@ export class RpcUserInputGate {
 
 	/** Call from {@link RpcInputDispatcher.dispatch} before the handler is queued. */
 	accept(command: RpcCommand): void {
-		const isAbort =
-			command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
+		const isAbort = isRpcAbort(command);
 		if (!isAbort && !NUMBERED_TYPES.has(command.type)) return;
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
@@ -636,6 +716,128 @@ export class RpcUserInputGate {
 			() => {},
 		);
 		return run;
+	}
+}
+
+/** Whether `command` is one of the three abort frames. */
+function isRpcAbort(command: RpcCommand): boolean {
+	return command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
+}
+
+/**
+ * Lets an `abort`, `abort_and_prompt` or `abort_and_restore_queue` frame reach a direct `compact` or `handoff` that the
+ * serial queue holds it behind.
+ *
+ * The pass keeps its place, so every frame behind it still waits for its answer. An abort frame read after the pass's
+ * frame stops the pass at once: as it is read when the pass runs, or before the pass touches the session when it was
+ * read while the pass still waited. The abort frame itself then runs in its own place. An abort read while startup
+ * still runs stops nothing: startup's held `compact` and `handoff` run whether or not an abort followed them.
+ *
+ * `abort_and_restore_queue` takes the queued input back only in its own place, after any earlier frame that edits that
+ * queue. So before it stops a pass it holds back every delivery of that input ({@link QueuedDeliveryHold}), or the
+ * stopped pass's cleanup, or a prompt its barrier released, would send it to the model first. One hold per restore
+ * frame, however many passes that frame stops; {@link releaseFor} ends it once the frame has run.
+ *
+ * A running pass stops through its maintenance record: the signal {@link begin} returns is one the pass takes its
+ * record with, so aborting it cancels the record.
+ */
+export class RpcDirectPasses {
+	#sequence = 0;
+	readonly #readAt = new WeakMap<object, number>();
+	/** The number the latest `abort` or `abort_and_prompt` read after startup was read at. */
+	#lastAbortAt = 0;
+	/** The latest `abort_and_restore_queue` read after startup, with the number it was read at. */
+	#lastRestore: { command: RpcCommand; sequence: number } | undefined;
+	/** The direct pass running now: the number its frame was read at, and the controller that stops it. */
+	#running: { sequence: number; controller: AbortController } | undefined;
+	/** Each restore frame's hold on queued delivery, until {@link releaseFor} ends it. */
+	readonly #restoreHolds = new WeakMap<object, QueuedDeliveryHold>();
+	/** The same holds, enumerable, so {@link releaseHolds} can end the ones no frame will run for. */
+	readonly #liveHolds = new Set<QueuedDeliveryHold>();
+	/** Set by {@link releaseHolds}: the holds have been swept, and no later pass may take one. */
+	#swept = false;
+	readonly #holdQueuedDelivery: () => QueuedDeliveryHold;
+
+	constructor(holdQueuedDelivery: () => QueuedDeliveryHold) {
+		this.#holdQueuedDelivery = holdQueuedDelivery;
+	}
+
+	/** Call as each frame is read, before it is queued. */
+	accept(command: RpcCommand, startupComplete: boolean): void {
+		// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak collection.
+		if (!isRecord(command)) return;
+		const sequence = ++this.#sequence;
+		this.#readAt.set(command, sequence);
+		if (!startupComplete) return;
+		if (command.type === "abort" || command.type === "abort_and_prompt") {
+			this.#lastAbortAt = sequence;
+			this.#stop();
+		} else if (command.type === "abort_and_restore_queue") {
+			this.#lastRestore = { command, sequence };
+			this.#stop(command);
+		}
+	}
+
+	/**
+	 * A direct pass is about to start: the signal it takes its maintenance record with. It is already aborted when an
+	 * abort was read after the pass's frame, and the pass must then not start.
+	 */
+	begin(command: RpcCommand): AbortSignal {
+		const controller = new AbortController();
+		const sequence = this.#readAt.get(command) ?? this.#sequence;
+		this.#running = { sequence, controller };
+		const restore = this.#lastRestore;
+		// A restore frame read after this one holds the queue before it stops the pass, as it does while one runs.
+		if (restore && restore.sequence > sequence) this.#stop(restore.command);
+		else if (this.#lastAbortAt > sequence) controller.abort(USER_INTERRUPT_LABEL);
+		return controller.signal;
+	}
+
+	/** The pass whose signal this is answered. */
+	end(signal: AbortSignal): void {
+		if (this.#running?.controller.signal === signal) this.#running = undefined;
+	}
+
+	/**
+	 * End `command`'s hold on queued delivery, if it took one and it is still up. Call once the frame has run,
+	 * whatever its outcome; a disconnect that ended every hold first leaves nothing to end here.
+	 */
+	releaseFor(command: RpcCommand): void {
+		if (!isRecord(command)) return;
+		const hold = this.#restoreHolds.get(command);
+		this.#restoreHolds.delete(command);
+		if (!hold || !this.#liveHolds.delete(hold)) return;
+		hold.release();
+	}
+
+	/**
+	 * End every hold still up: the frames that took them will never run (the client is gone). The sweep is final,
+	 * so a pass that reaches its turn afterwards takes no hold: nothing would be left to end it, and the
+	 * {@link accept} path after a sweep rests on that alone, with no refusal at the call site covering it.
+	 *
+	 * The set is emptied before a single hold is released: a `releaseFor` that re-enters from inside `release()`
+	 * would otherwise still find its hold here and end it a second time.
+	 */
+	releaseHolds(): void {
+		this.#swept = true;
+		const holds = [...this.#liveHolds];
+		this.#liveHolds.clear();
+		for (const hold of holds) hold.release();
+	}
+
+	/**
+	 * Stop the pass running now. For a restore frame, hold queued delivery first, once per frame, also when the pass
+	 * is already stopping from an earlier abort: its cleanup still delivers the input the restore is about to take.
+	 */
+	#stop(restore?: RpcCommand): void {
+		const running = this.#running;
+		if (!running) return;
+		if (restore && isRecord(restore) && !this.#swept && !this.#restoreHolds.has(restore)) {
+			const hold = this.#holdQueuedDelivery();
+			this.#restoreHolds.set(restore, hold);
+			this.#liveHolds.add(hold);
+		}
+		if (!running.controller.signal.aborted) running.controller.abort(USER_INTERRUPT_LABEL);
 	}
 }
 
@@ -853,6 +1055,20 @@ export function fitAbortAndRestoreQueueResponse(
 
 export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
 
+function clearRpcSubagentsAfterCommit(
+	registry: RpcSubagentResetRegistry | undefined,
+	failures: FailuresAfterCommit,
+): void {
+	if (!registry) return;
+	const report = { moved: () => "Changed the active session", transition: "subagent roster reset" };
+	const record = (error: unknown) => recordRpcStepFailure(failures, report, error);
+	try {
+		registry.clear(record);
+	} catch (error) {
+		record(error);
+	}
+}
+
 /**
  * Handle RPC `cancel_subagent`: hard-kill one of this session's running
  * subagents through the same path as the Agent Hub / collab `kill` command.
@@ -1053,34 +1269,38 @@ export async function handleRpcSessionChange(
 	command: RpcSessionChangeCommand,
 	subagentRegistry?: RpcSubagentResetRegistry,
 	requestedModel?: Model,
+	/** Where the transition records its failures after the commit; the command case passes its own, to add its steps'. */
+	failuresAfterCommit = new FailuresAfterCommit(),
 ): Promise<RpcSessionChangeResult> {
+	const finish = <T extends RpcSessionChangeData>(data: T) => {
+		if (!data.cancelled) clearRpcSubagentsAfterCommit(subagentRegistry, failuresAfterCommit);
+		return withFailuresAfterCommit(data, failuresAfterCommit);
+	};
 	switch (command.type) {
 		case "new_session": {
-			const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
+			const options = command.parentSession
+				? { parentSession: command.parentSession, failuresAfterCommit }
+				: { failuresAfterCommit };
 			const cancelled = !(await session.newSession(options));
-			if (!cancelled) subagentRegistry?.clear();
-			return { type: "new_session", data: { cancelled } };
+			return { type: "new_session", data: finish({ cancelled }) };
 		}
 
 		case "switch_session": {
-			const options = requestedModel ? { model: requestedModel } : undefined;
+			const options = requestedModel ? { model: requestedModel, failuresAfterCommit } : { failuresAfterCommit };
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
-			if (!cancelled) subagentRegistry?.clear();
-			return { type: "switch_session", data: { cancelled } };
+			return { type: "switch_session", data: finish({ cancelled }) };
 		}
 
 		case "branch": {
-			const result = await session.branch(command.entryId);
-			if (!result.cancelled) subagentRegistry?.clear();
-			return { type: "branch", data: { text: result.selectedText, cancelled: result.cancelled } };
+			const result = await session.branch(command.entryId, { failuresAfterCommit });
+			return { type: "branch", data: finish({ text: result.selectedText, cancelled: result.cancelled }) };
 		}
 
 		case "fork": {
 			// RPC forks are snapshots: refuse while work could still write into the transcript.
 			// fork() rechecks after its awaits; interactive /fork keeps carrying running bash across.
-			const cancelled = !(await session.fork(command.entryId, { requireIdle: true }));
-			if (!cancelled) subagentRegistry?.clear();
-			return { type: "fork", data: { cancelled } };
+			const cancelled = !(await session.fork(command.entryId, { requireIdle: true, failuresAfterCommit }));
+			return { type: "fork", data: finish({ cancelled }) };
 		}
 	}
 	throw new Error("Unsupported RPC session change command");
@@ -1103,7 +1323,11 @@ export type RpcOpenSessionSession = Pick<
  *
  * With `model`, the session uses that model instead of its saved one, like an
  * explicit `--model`; otherwise a saved model that cannot be restored fails the
- * switch (see {@link AgentSession.switchSession}).
+ * switch (see {@link AgentSession.switchSession}). The open commits when the switch
+ * or the new session does; selecting `model` for a new session is a step after that
+ * commit, so a selection that fails leaves the new session open and is reported in
+ * `failuresAfterCommit`, as the open's other steps are. The model's credentials were
+ * checked before the open, when it was resolved from the available models.
  *
  * @throws Error when the process runs without session persistence (`--no-session`).
  */
@@ -1112,6 +1336,8 @@ export async function openRpcSession(
 	sessionDir: string,
 	subagentRegistry?: RpcSubagentResetRegistry,
 	model?: Model,
+	/** As {@link handleRpcSessionChange}'s. */
+	failuresAfterCommit = new FailuresAfterCommit(),
 ): Promise<RpcOpenSessionResult> {
 	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
 	const dir = path.resolve(sessionDir);
@@ -1124,9 +1350,9 @@ export async function openRpcSession(
 	let cancelled = false;
 	if (!alreadyOpen) {
 		cancelled = latest
-			? !(await session.switchSession(latest, model ? { model } : undefined))
-			: !(await session.newSession({ sessionDir: dir }));
-		if (!cancelled) subagentRegistry?.clear();
+			? !(await session.switchSession(latest, model ? { model, failuresAfterCommit } : { failuresAfterCommit }))
+			: !(await session.newSession({ sessionDir: dir, failuresAfterCommit }));
+		if (!cancelled) clearRpcSubagentsAfterCommit(subagentRegistry, failuresAfterCommit);
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would, unless the session already asks for that route.
@@ -1135,14 +1361,31 @@ export async function openRpcSession(
 		!cancelled &&
 		model &&
 		(!requested || formatModelStringWithRouting(requested) !== formatModelStringWithRouting(model))
-	)
-		await session.setModel(model);
-	return {
-		cancelled,
-		resumed: !cancelled && latest !== null,
-		sessionId: session.sessionId,
-		sessionFile: session.sessionFile,
-	};
+	) {
+		if (alreadyOpen) {
+			// Nothing was opened: a selection that fails fails the command, as `set_model` does.
+			await session.setModel(model);
+		} else {
+			try {
+				await session.setModel(model);
+			} catch (error) {
+				failuresAfterCommit.add(
+					latest
+						? failureAfterCommitMessage(`Switched to session ${session.sessionId}`, "switch", error)
+						: failureAfterCommitMessage(`Started new session ${session.sessionId}`, "new session", error),
+				);
+			}
+		}
+	}
+	return withFailuresAfterCommit(
+		{
+			cancelled,
+			resumed: !cancelled && latest !== null,
+			sessionId: session.sessionId,
+			sessionFile: session.sessionFile,
+		},
+		failuresAfterCommit,
+	);
 }
 
 type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
@@ -1533,7 +1776,7 @@ export function registerRpcPersistenceSurface(
 ): () => void {
 	const unsubscribeFailures = session.sessionManager.onPersistenceError(error => {
 		onFailure?.(error);
-		const message = formatPersistenceFailure(error.message);
+		const message = formatPersistenceFailure(error);
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});
@@ -2041,14 +2284,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await liveBridge.stop();
 			await session.dispose();
 		} catch (error) {
-			if (error instanceof SessionExclusiveStopError) {
+			// A disposal that also could not finish a transition's writes rejects with both failures in one error,
+			// so each check below is asked of what that rejection holds (see `disposalFailures`).
+			const failures = disposalFailures(error);
+			if (failures.some(failure => failure instanceof SessionExclusiveStopError)) {
 				// The stop line is on stderr already (the rejection waits for it), and the stop ends the process 1 too.
 				await outputWriter.close();
 				return postmortem.exitAfterCleanup(1);
 			}
 			// The latch holds the latest failure, which may not be the one the observer first heard.
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
+			if (!latched || !failures.includes(latched)) throw error;
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();
@@ -2158,6 +2404,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						// An RPC client's command: input from outside the session.
 						origin: "outside",
 						signal: builtinAbort.signal,
+						// A `/compact` or `/handoff` also ends when the client goes: closing stdin cancels it before it
+						// commits, and refuses one that reaches its turn afterwards before it touches the session.
+						maintenanceInitiator: "rpc-slash",
+						maintenanceSignal: AbortSignal.any([builtinAbort.signal, rpcInputClosed.signal]),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2213,6 +2463,68 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const abortBuiltinCommands = (reason: string): void => {
 		for (const controller of builtinCommandAborts) controller.abort(reason);
 		builtinCommandAborts.clear();
+	};
+
+	// Aborted as soon as stdin ends, while startup still runs too: the client is gone. Every `compact` and `handoff`
+	// the client sent, direct or slash, takes its maintenance record with this signal, so closing stdin cancels a pass
+	// that runs or waits before it commits, and one that comes to its turn afterwards is refused before it touches the
+	// session. Ordinary frames are not affected: they still run, in order, before the process exits.
+	const rpcInputClosed = new AbortController();
+	const directPasses = new RpcDirectPasses(() => session.agent.holdQueuedDelivery());
+
+	/**
+	 * A direct `compact` or `handoff` in its serial place, with `run` as its session call. Refusals that need no record
+	 * come first and touch nothing: stdin closed, or an abort read after the frame stopped it while it waited (both
+	 * `cancelled`), then the frame's own `refuse` (`refused` with its reason). Then the frame takes the session's
+	 * maintenance record, which an abort read after the frame or stdin closing cancels. `cancelled` when the record
+	 * was cancelled and settled so; any other failure, one that lands as it is cancelled included, is thrown.
+	 *
+	 * The closed-client refusal comes before {@link RpcDirectPasses.begin}, which a restore frame read after this
+	 * one makes take a queued-delivery hold: a pass that reaches its turn after the disconnect sweep would take a
+	 * hold nothing ends.
+	 *
+	 * `committed`, given the run's result, says whether the run committed a transition (a handoff that appended its
+	 * entry) and where a failure after that goes: the pass's own cleanup that then fails is that transition's failure
+	 * after its commit, recorded there, not the command's error.
+	 */
+	const runDirectPass = async <T>(
+		command: RpcCommand,
+		kind: ManualPassKind,
+		run: (pass: ManualPass) => Promise<T>,
+		refuse?: () => string | undefined,
+		committed?: (result: T) => ((error: unknown) => void) | undefined,
+	): Promise<{ status: "cancelled" } | { status: "refused"; reason: string } | { status: "ran"; result: T }> => {
+		if (rpcInputClosed.signal.aborted) return { status: "cancelled" };
+		const stop = directPasses.begin(command);
+		let pass: ManualPass | undefined;
+		let recordAfterCommit: ((error: unknown) => void) | undefined;
+		try {
+			if (stop.aborted) return { status: "cancelled" };
+			const reason = refuse?.();
+			if (reason !== undefined) return { status: "refused", reason };
+			pass = session.beginManualPass(kind, "rpc", {
+				signal: AbortSignal.any([stop, rpcInputClosed.signal]),
+				releaseOwner: "record",
+			});
+			const result = await run(pass);
+			recordAfterCommit = committed?.(result);
+			return { status: "ran", result };
+		} catch (err) {
+			if (pass?.signal.aborted) {
+				pass.abandonIfUnclaimed();
+				if ((await pass.settled) === "cancelled") return { status: "cancelled" };
+			}
+			throw err;
+		} finally {
+			try {
+				pass?.abandonIfUnclaimed();
+			} catch (error) {
+				if (!recordAfterCommit) throw error;
+				recordAfterCommit(error);
+			} finally {
+				directPasses.end(stop);
+			}
+		}
 	};
 
 	// Handle a single command
@@ -2288,12 +2600,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort_and_restore_queue": {
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
-				// abort()'s stranded-queue drain can run it.
-				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
-				goalController.stopForHostAbort();
-				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxResponseBytes);
+				// abort()'s stranded-queue drain can run it. A pass this frame stopped as it was read
+				// has had the queue held since then (RpcDirectPasses), so nothing delivered it meanwhile;
+				// the hold ends here, once the queue is this frame's.
+				try {
+					const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
+					goalController.stopForHostAbort();
+					abortBuiltinCommands("RPC command aborted by host");
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
+					return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxResponseBytes);
+				} finally {
+					directPasses.releaseFor(command);
+				}
 			}
 
 			case "abort_and_prompt": {
@@ -2332,29 +2650,44 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcSessionChangeResult | undefined;
+				const failuresAfterCommit = new FailuresAfterCommit();
+				// Branch and fork switch files in-process without detaching a run (fork requires idle).
+				const endChange = () =>
+					goalController.endSessionChange({
+						detachedRun: command.type !== "branch" && command.type !== "fork" && result?.data.cancelled !== true,
+					});
 				try {
-					result = await handleRpcSessionChange(session, command, subagentRegistry, requestedModel);
+					result = await handleRpcSessionChange(
+						session,
+						command,
+						subagentRegistry,
+						requestedModel,
+						failuresAfterCommit,
+					);
 				} catch (err) {
+					await endChange();
+					// Respond only once this change's reattach (and any queued ahead of it) has run.
+					await goalController.settled();
 					// fork() refuses when work started while its transition awaited.
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
 					throw err;
-				} finally {
-					// Branch and fork switch files in-process without detaching a run (fork requires idle).
-					await goalController.endSessionChange({
-						detachedRun: command.type !== "branch" && command.type !== "fork" && result?.data.cancelled !== true,
-					});
-					// Respond only once this change's reattach (and any queued ahead of it) has run.
-					await goalController.settled();
 				}
+				const step = rpcHostSteps(
+					failuresAfterCommit,
+					result.data.cancelled ? undefined : rpcTransitionReport(session, command.type),
+				);
+				await step(endChange);
+				// Respond only once this change's reattach (and any queued ahead of it) has run.
+				await step(() => goalController.settled());
 				if (!result.data.cancelled) {
-					inputGate.commitSessionChange(command);
+					await step(() => inputGate.commitSessionChange(command));
 					// `branch` leaves a live run streaming to its normal yield; new/switch detach it.
-					if (command.type !== "branch" && command.type !== "fork") promptResults.abortOpen();
+					if (command.type !== "branch" && command.type !== "fork") await step(() => promptResults.abortOpen());
 					// The detached run publishes no terminal agent_end to settle on.
 					void settleWatcher.check();
-					await emitAvailableCommandsUpdate();
+					await step(emitAvailableCommandsUpdate);
 				}
-				return success(id, result.type, result.data);
+				return success(id, result.type, withFailuresAfterCommit(result.data, failuresAfterCommit));
 			}
 
 			case "navigate_tree": {
@@ -2375,6 +2708,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
 					await goalController.beginSessionChange();
 					let result: NavigateTreeResult;
+					const failuresAfterCommit = new FailuresAfterCommit();
 					try {
 						result = await session.navigateTree(command.entryId, {
 							summarize: command.summarize === true,
@@ -2387,15 +2721,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							requireIdle: true,
 							// An RPC client's request: input from outside the session.
 							origin: "outside",
+							failuresAfterCommit,
 						});
 					} catch (err) {
-						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
-						throw err;
-					} finally {
 						await goalController.endSessionChange();
 						// Respond only once a resumed continuation is scheduled.
 						await goalController.settled();
+						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
+						throw err;
 					}
+					// A re-answer moves nothing yet, and a cancelled navigation moved nothing.
+					const step = rpcHostSteps(
+						failuresAfterCommit,
+						result.cancelled || result.reopenAsk ? undefined : rpcTransitionReport(session, "navigate_tree"),
+					);
+					await step(() => goalController.endSessionChange());
+					// Respond only once a resumed continuation is scheduled.
+					await step(() => goalController.settled());
 					if (result.reopenAsk) {
 						return error(
 							id,
@@ -2404,11 +2746,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							"ask_reanswer_unsupported",
 						);
 					}
-					return success(id, "navigate_tree", {
-						cancelled: result.cancelled,
-						aborted: result.aborted,
-						editorText: result.editorText,
-					});
+					return success(
+						id,
+						"navigate_tree",
+						withFailuresAfterCommit(
+							{ cancelled: result.cancelled, aborted: result.aborted, editorText: result.editorText },
+							failuresAfterCommit,
+						),
+					);
 				} finally {
 					releaseSettle();
 				}
@@ -2435,24 +2780,42 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
+				const failuresAfterCommit = new FailuresAfterCommit();
+				// Opening the session that is already open leaves a live run going (see below).
+				const endChange = () =>
+					goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
 				try {
-					result = await openRpcSession(session, command.sessionDir, subagentRegistry, requestedModel);
-				} finally {
-					// Opening the session that is already open leaves a live run going (see below).
-					await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
+					result = await openRpcSession(
+						session,
+						command.sessionDir,
+						subagentRegistry,
+						requestedModel,
+						failuresAfterCommit,
+					);
+				} catch (err) {
+					await endChange();
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
+					throw err;
 				}
+				// Opening the session that is already open switches nothing and leaves a live run
+				// going. Any real open (switch or new) changes the file, even when an aliased path
+				// reopens a transcript with the same id.
+				const opened = !result.cancelled && session.sessionFile !== fileBeforeOpen;
+				const step = rpcHostSteps(
+					failuresAfterCommit,
+					opened ? rpcTransitionReport(session, result.resumed ? "switch_session" : "new_session") : undefined,
+				);
+				await step(endChange);
+				// Respond only once this change's reattach (and any queued ahead of it) has run.
+				await step(() => goalController.settled());
 				if (!result.cancelled) {
-					inputGate.commitSessionChange(command);
-					// Opening the session that is already open switches nothing and leaves a live run
-					// going. Any real open (switch or new) changes the file, even when an aliased path
-					// reopens a transcript with the same id.
-					if (session.sessionFile !== fileBeforeOpen) promptResults.abortOpen();
+					await step(() => inputGate.commitSessionChange(command));
+					if (opened) await step(() => promptResults.abortOpen());
 					void settleWatcher.check();
-					await emitAvailableCommandsUpdate();
+					await step(emitAvailableCommandsUpdate);
 				}
-				return success(id, "open_session", result);
+				return success(id, "open_session", withFailuresAfterCommit(result, failuresAfterCommit));
 			}
 
 			// =================================================================
@@ -2806,8 +3169,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "compact": {
-				const result = await session.compact(command.customInstructions, { origin: "outside" });
-				return success(id, "compact", result);
+				// An abort read after this frame stops the pass at once (RpcDirectPasses); a frame behind it still waits.
+				const outcome = await runDirectPass(command, "compact", pass =>
+					session.compact(command.customInstructions, { origin: "outside", pass }),
+				);
+				if (outcome.status === "ran") return success(id, "compact", outcome.result);
+				return error(id, "compact", outcome.status === "cancelled" ? "Compaction cancelled" : outcome.reason);
 			}
 
 			case "set_auto_compaction": {
@@ -2916,14 +3283,32 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
-				// Resetting the agent mid-stream lets the live turn keep emitting into a
-				// session that handoff has already torn down. Refuse while a prompt is in
-				// flight (mirrors the TUI /handoff guard).
-				if (session.isStreaming) {
-					return error(id, "handoff", "Cannot hand off while a response is in progress");
-				}
-				const result = await session.handoff(command.customInstructions, { origin: "outside" });
-				return success(id, "handoff", result ? { savedPath: result.savedPath } : null);
+				// An abort read after this frame stops the pass at once (RpcDirectPasses); a frame behind it still waits.
+				// Resetting the agent mid-stream lets the live turn keep emitting into a session that handoff has
+				// already torn down: refused while a prompt is in flight (mirrors the TUI /handoff guard), before the
+				// handoff takes the session, but after the checks that answer a frame the client withdrew or left.
+				const failuresAfterCommit = new FailuresAfterCommit();
+				const outcome = await runDirectPass(
+					command,
+					"handoff",
+					pass => session.handoff(command.customInstructions, { origin: "outside", pass, failuresAfterCommit }),
+					() => (session.isStreaming ? "Cannot hand off while a response is in progress" : undefined),
+					// A handoff that returned a result appended its entry: it committed.
+					result =>
+						result
+							? failure =>
+									recordRpcStepFailure(failuresAfterCommit, rpcTransitionReport(session, "handoff"), failure)
+							: undefined,
+				);
+				if (outcome.status === "cancelled") return error(id, "handoff", "Handoff cancelled");
+				if (outcome.status === "refused") return error(id, "handoff", outcome.reason);
+				return success(
+					id,
+					"handoff",
+					outcome.result
+						? withFailuresAfterCommit({ savedPath: outcome.result.savedPath }, failuresAfterCommit)
+						: null,
+				);
 			}
 
 			// =================================================================
@@ -3201,6 +3586,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => {
 			inputGate.accept(command);
+			directPasses.accept(command, startupComplete);
 			// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak
 			// collection, and `handleCommandImpl` answers it as an unknown command anyway.
 			if (startupComplete || !isRecord(command)) return;
@@ -3214,16 +3600,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// and the loop keeps running instead of throwing out of the reader and killing the whole process
 	// (issue #5194).
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
-	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
+	// Input ending, while startup still runs too, means the client is gone: its compactions and handoffs are cancelled
+	// at once (`rpcInputClosed`), and while startup runs no client is left to answer a dialog it awaits: reject them.
 	const inputRead = readRpcInputFrames(
 		input,
 		parsed => inputDispatcher.dispatch(parsed),
 		message => output(error(undefined, "parse", message)),
 	);
-	const rejectStartupDialogs = (): void => {
+	const onInputEnded = (): void => {
+		rpcInputClosed.abort("RPC client disconnected");
 		if (!startupComplete) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
-	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+	inputRead.then(onInputEnded, onInputEnded);
 
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
@@ -3292,23 +3680,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	startupComplete = true;
 	startupSettled.resolve();
 
-	await inputRead;
+	try {
+		await inputRead;
 
-	// stdin closed — RPC client is gone. Fail pending side-channel requests
-	// first so active/queued commands can settle, then drain accepted work.
-	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
-	hostToolBridge.close("RPC client disconnected before host tool execution completed");
-	hostUriBridge.clear("RPC client disconnected before host URI request completed");
-	dictationBridge.dispose();
-	// Steers waiting for a subagent's next turn end now, taking their messages
-	// back, instead of holding the drains below for as long as a subagent's job
-	// runs. The roster stays live through the drains: commands the client sent
-	// before closing stdin still run against it.
-	betweenTurnSteers.abort();
-	await liveBridge.stop();
-	await inputDispatcher.drain();
+		// stdin closed — RPC client is gone. Fail pending side-channel requests
+		// first so active/queued commands can settle, then drain accepted work.
+		// Its compactions and handoffs, direct or slash, were cancelled when stdin
+		// ended (`rpcInputClosed`): the drain waits for no pass, and none commits.
+		pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
+		hostToolBridge.close("RPC client disconnected before host tool execution completed");
+		hostUriBridge.clear("RPC client disconnected before host URI request completed");
+		dictationBridge.dispose();
+		// Steers waiting for a subagent's next turn end now, taking their messages
+		// back, instead of holding the drains below for as long as a subagent's job
+		// runs. The roster stays live through the drains: commands the client sent
+		// before closing stdin still run against it.
+		betweenTurnSteers.abort();
+		await liveBridge.stop();
+		await inputDispatcher.drain();
+	} finally {
+		// Only now: a restore frame the client sent before closing stdin runs in the drain above, and its hold is
+		// what keeps a turn in that drain from sending the input it is taking back. A hold whose frame never ran
+		// ends here, so the session keeps its queued input instead of holding it for a client that is gone. In a
+		// `finally`, since a transport error on the read or a failure in the teardown above must not strand a hold
+		// on a session that goes on living (an in-process host) or into its disposal.
+		directPasses.releaseHolds();
+	}
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
-	// the drain: tear it down now that the client is gone.
+	// the drain: tear it down now that the client is gone. A backgrounded
+	// /compact or /handoff already ended with stdin.
 	abortBuiltinCommands("RPC client disconnected");
 	await shutdownCoordinator.drain();
 	subagentRegistry?.dispose();

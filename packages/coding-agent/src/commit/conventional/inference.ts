@@ -1,6 +1,5 @@
 import { agentPauseGate, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKey, AuthStorage, Model } from "@oh-my-pi/pi-ai";
-import { completeSimple } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { toError } from "@oh-my-pi/pi-utils";
 import { toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
@@ -9,6 +8,7 @@ import { extractTextContent } from "../utils";
 import { type CommitInferenceCache, computeCommitCacheKey } from "./cache";
 import type { ConventionalGenerationConfig } from "./config";
 import type { ConventionalPromptFamily } from "./prompts";
+import { noConversation, sendComplete } from "../../session/provider-send";
 
 /** Model roles preserved from llm-git's analysis/summary/map/fast pipeline. */
 export type CommitInferenceRole = "analysis" | "summary" | "map" | "fast";
@@ -124,7 +124,7 @@ export class OmpCommitInference implements CommitInference {
 				this.#onProgress?.(request.progressLabel);
 				const timeout = AbortSignal.timeout(120_000);
 				const signal = this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout;
-				const message = await completeSimple(
+				const message = await sendComplete(
 					target.model,
 					{
 						systemPrompt: request.systemPrompt.trim() ? [request.systemPrompt] : undefined,
@@ -140,6 +140,7 @@ export class OmpCommitInference implements CommitInference {
 						// so the CLI path needs no branch of its own.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
 					},
+					noConversation("commit-conventional"),
 				);
 				responseText = extractTextContent(message);
 				if (message.stopReason === "error") throw new Error(errorDisplayText(message) ?? "Provider error");

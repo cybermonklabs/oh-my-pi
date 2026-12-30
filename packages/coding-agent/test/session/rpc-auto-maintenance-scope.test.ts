@@ -213,7 +213,9 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 
 	it("disabling cache warming cancels the live timer through the settings override", async () => {
 		vi.useFakeTimers();
-		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
+		// Armed as the session's stream function arms it, with the request builder's ticket: a replay without one would
+		// be refused anyway, and the row would no longer show the cancel.
+		session.startCacheWarming(model, { messages: [] }, { cacheRetention: "short" });
 		session.setCacheWarmingMode("off");
 		expect(warmer.status).toMatchObject({ state: "inactive", reason: "cache warming disabled" });
 		vi.advanceTimersByTime(2_000);
@@ -225,7 +227,7 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		vi.useFakeTimers();
 		const events: AgentSessionEvent[] = [];
 		session.subscribe(event => events.push(event));
-		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
+		session.startCacheWarming(model, { messages: [] }, { cacheRetention: "short" });
 		vi.advanceTimersByTime(1_000);
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 		const entries = session.sessionManager.getEntries().filter(entry => entry.type === "model_usage");

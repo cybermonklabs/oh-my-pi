@@ -133,6 +133,33 @@ export interface QueuedMessageGate {
 	release(messages: readonly AgentMessage[]): void;
 }
 
+/** The queue {@link QueuedDeliveryHold.stage} places a message in. */
+export type QueuedDeliveryQueue = QueuedMessageQueue;
+
+/**
+ * A hold on the delivery of queued input (`Agent.holdQueuedDelivery`). While any hold is up, a take returns only
+ * staged messages, oldest first across every hold and both queues, and never unstaged input.
+ */
+export interface QueuedDeliveryHold {
+	/**
+	 * Place `message` at the front of `queue`, ahead of unstaged input, after earlier staged messages; it becomes an
+	 * exemption taken in staging order: a take of `queue` returns it once it is the oldest staged message still queued.
+	 */
+	stage(queue: QueuedDeliveryQueue, message: AgentMessage): void;
+	/** Staging is complete: from now the hold ends by itself as soon as none of its staged messages is still queued. */
+	completeStaging(): void;
+	/** Staged messages of this hold still queued. */
+	readonly stagedPending: number;
+	/**
+	 * End the hold now (idempotent). Its staged messages still queued stay at the front of their queues as ordinary
+	 * input. Wakes steering waiters and emits the queue change when the last hold ends.
+	 */
+	release(): void;
+	readonly ended: boolean;
+	/** Resolves once the hold ended (by release or by completeStaging + empty). */
+	readonly whenEnded: Promise<void>;
+}
+
 /** Called once an aside has been inserted into the agent's live context. */
 export const ASIDE_MESSAGE_COMMIT = Symbol("aside-message-commit");
 /** Symbol-keyed handoff for one finalized, tool-owned stream speculation session. */
@@ -249,7 +276,17 @@ export interface AgentRouteStop {
  *   unpaired tool calls runs first, so their results pair with them). Its `agent_end` carries `stop`.
  */
 export type AgentRouteChoice =
-	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean }
+	| {
+			model: Model;
+			thinkingLevel?: Effort;
+			disableReasoning?: boolean;
+			/**
+			 * `model` is the resolver's own result, which the host read before it answered
+			 * ({@link Agent.resolveModel}): the agent installs it as it is. Resolving it again would move a resolver
+			 * that does not answer its own output with itself off the route the host chose.
+			 */
+			adopted?: boolean;
+	  }
 	| { wait: number }
 	| { blocked: AgentRouteStop };
 
@@ -354,6 +391,12 @@ export interface ProviderContextRequest {
 	 * it was.
 	 */
 	sideRequest?: boolean;
+	/**
+	 * The ticket the request carries to its host's send point, opaque here: a transform that sends requests of its own
+	 * for this one (a provider-file upload) sends them under it. A side request carries its caller's; the loop's own
+	 * requests carry none here, and the host reads the ticket of the model call it admitted.
+	 */
+	ticket?: object;
 }
 
 /**
@@ -369,6 +412,43 @@ export interface PreparedInputSettlement {
 	publish(): InputMessageReplacements | undefined;
 	/** Accept publication or roll back only the newly published effects. The host owns private staging. */
 	finish(result: "accept" | "rollback"): void;
+}
+
+/**
+ * Where an event an agent run emitted stands among that agent's runs and model requests ({@link eventOrderOf}). Each
+ * run takes an ordinal when it starts, before any gate, hook or setup step, and each model request takes the next one
+ * when it goes out: one sequence, so two events compare across runs ({@link isLaterEventOrder}).
+ */
+export interface AgentEventOrder {
+	/** The ordinal the event's run took when it started. */
+	readonly run: number;
+	/** The run's newest ordinal when it emitted the event: its own, or that of the newest request it began. */
+	readonly ordinal: number;
+	/** The number of the model request the event answers ({@link modelRequestOf}), when it is a reply to one. */
+	readonly request?: number;
+	/**
+	 * The event came from outside the agent's runs ({@link Agent.emitExternalEvent}, or sent between runs): it has no
+	 * run of its own, and its ordinal is its arrival's.
+	 */
+	readonly external?: true;
+}
+
+/**
+ * What happens to each run of an {@link Agent}, reported synchronously as it happens ({@link Agent.setRunObserver}),
+ * by the run's ordinal ({@link AgentEventOrder.run}). Each report is made once per run.
+ */
+export interface AgentRunObserver {
+	/** The run took its ordinal: a continuation as it claims the agent, a prompt as its loop starts. */
+	started(run: number): void;
+	/**
+	 * The run has evidence that a request of it left: the transport accepted it, the provider answered it, or the
+	 * provider's own reply carried output. A request number, a local refusal or a local rewrite is no such evidence.
+	 */
+	sent(run: number): void;
+	/** {@link Agent.reset} left the run behind: it sends nothing more, and what it still emits is not the agent's. */
+	retired(run: number): void;
+	/** The run is over: it emits nothing more. */
+	ended(run: number): void;
 }
 
 /** Configuration for the agent loop. */
@@ -719,6 +799,27 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
+
+	/**
+	 * Called once for each model request the loop makes, after every gate let it through and before the stream
+	 * function runs: returns the request's number. The reply that request produces (its answer, its error, or its
+	 * abort) carries the number on its `message_end` ({@link modelRequestOf}); an assistant message no request produced
+	 * (a gate's stop, an abort before the model call) carries none.
+	 */
+	beginModelRequest?: () => number;
+
+	/**
+	 * Called when the loop has evidence that its current model request left: the transport accepted it (its dispatch
+	 * hold heard of the send), the provider answered it (`onResponse`), or the provider's own reply carried output
+	 * before any local transform. Never for a request a hold, a guard or an abort stopped, or one still being built.
+	 */
+	onRequestEvidence?: () => void;
+
+	/**
+	 * Whether {@link Agent.reset} left this loop's run behind. Its dispatch hold then refuses (the attempt fails with
+	 * nothing sent), and the loop calls no stream function for it.
+	 */
+	isRunRetired?: () => boolean;
 
 	/**
 	 * Optional transform applied to tool call arguments before execution.

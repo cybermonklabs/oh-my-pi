@@ -127,6 +127,8 @@ export interface StructuredSubagentIdentity {
 	id?: string;
 	/** Stable user-facing label used when allocating a new id. */
 	label?: string;
+	/** Session-instance id the spawn's session starts with, fixed by its launch (`session/session-instance.ts`). */
+	instanceId?: string;
 }
 
 /** One normalized child invocation. */
@@ -227,6 +229,7 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** No request, override or agent definition named the model: {@link modelOverride} is the parent session's. */
 	modelInherited?: true;
+	inheritedModelRouting?: ExecutorOptions["inheritedModelRouting"];
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
@@ -701,6 +704,7 @@ export async function resolveEffectiveSubagentPolicy(
 		preparedSession: preparedSeance?.session,
 		modelRole,
 		modelInherited,
+		inheritedModelRouting: modelInherited ? request.session.getRequestedModelRouting?.() : undefined,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		oauthAccountPools,
@@ -926,12 +930,14 @@ function buildExecutorOptions(
 		spawnCallId: request.spawnCallId,
 		detached: request.detached,
 		id,
+		...(request.identity?.instanceId ? { agentInstanceId: request.identity.instanceId } : {}),
 		taskDepth: session.taskDepth ?? 0,
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
 		modelInherited: policy.modelInherited,
+		inheritedModelRouting: policy.modelInherited ? policy.inheritedModelRouting : undefined,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,

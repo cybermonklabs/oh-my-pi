@@ -72,6 +72,23 @@ export class LiveCommandController {
 		return this.#session !== undefined || this.#settling !== undefined;
 	}
 
+	/** The connected or connecting call, for a caller that ends exactly it later ({@link stopIfActive}). */
+	get activeCall(): LiveSessionController | undefined {
+		return this.#session;
+	}
+
+	/**
+	 * Stop `call` if it is still the active one, as {@link stop} does; a call started since keeps running. A call
+	 * already closing is waited for, as {@link stop} waits for it.
+	 */
+	async stopIfActive(call: LiveSessionController | undefined): Promise<void> {
+		if (call !== undefined && this.#session === call) {
+			await this.stop();
+			return;
+		}
+		if (this.#settling) await this.#settling;
+	}
+
 	/** Start live mode, or stop the currently active session. */
 	async handleCommand(): Promise<void> {
 		if (this.#session) {

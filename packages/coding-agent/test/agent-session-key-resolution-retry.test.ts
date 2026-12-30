@@ -61,6 +61,7 @@ import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-u
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 type AutoRetryStartEvent = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
@@ -1105,8 +1106,11 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			const followUp = vi
 				.spyOn(executorModule, "runSubagentFollowUpTurn")
 				.mockRejectedValue(new Error("relaunched a subagent whose parent stopped it"));
+			const reopened = await SessionManager.open(parentFile);
+			const sessionManager = restoringSessionManager(parentFile, reopened.getEntries(), reopened.getLeafId());
+			await reopened.close();
 			const restoring = {
-				sessionManager: await SessionManager.open(parentFile),
+				sessionManager,
 				asyncJobManager: manager,
 				settings: Settings.isolated(),
 				restoreInterruptedTurn: vi.fn(async () => false),

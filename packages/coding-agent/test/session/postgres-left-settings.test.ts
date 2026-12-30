@@ -303,8 +303,8 @@ async function dropTables(tables: CaseTables): Promise<void> {
 	const { table, leaseTable } = tables;
 	await admin
 		?.unsafe(
-			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				`public.${table}_ids, public.${leaseTable}`,
+			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_kept, ` +
+				`public.${table}_parts, public.${table}, public.${table}_ids, public.${table}_spend, public.${leaseTable}`,
 		)
 		.catch(() => undefined);
 }
@@ -840,7 +840,15 @@ async function tablePresent(db: SQL, name: string): Promise<boolean> {
 async function presentTables(db: SQL, tables: CaseTables): Promise<string[]> {
 	const { table, leaseTable } = tables;
 	const present: string[] = [];
-	for (const name of [table, `${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, leaseTable]) {
+	for (const name of [
+		table,
+		`${table}_parts`,
+		`${table}_blobs`,
+		`${table}_refs`,
+		`${table}_ids`,
+		`${table}_spend`,
+		leaseTable,
+	]) {
 		if (await tablePresent(db, name)) present.push(name);
 	}
 	return present;

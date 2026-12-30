@@ -43,6 +43,12 @@ import {
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
 import {
+	compactionArchiveKey,
+	copyCompactionSummaryEntry,
+	type Journal,
+	setCompactionSummaryEntry,
+} from "./compaction-summary-entry";
+import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
 	getContextNotes,
@@ -337,6 +343,12 @@ export interface BuildSessionContextOptions {
 	 */
 	fence?: PathFence;
 	/**
+	 * The journal the entries belong to (`SessionManager.getJournal`). Each compaction summary the build makes is linked
+	 * to its compaction in that journal, for the reader of the compaction's snapcompact archive; unset, a summary is
+	 * linked to none.
+	 */
+	journal?: Journal;
+	/**
 	 * Read only the values the path records (models, thinking level, service tier, TTSR rules, mode) and no message.
 	 * The bounded state of {@link modelContextReducer} keeps every entry these values come from, so this read needs
 	 * no entry from before its cut.
@@ -482,7 +494,7 @@ export function compactionContextStart(
 }
 
 export function buildSessionContext(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,
@@ -637,7 +649,9 @@ export function buildSessionContext(
 
 	const trackMessageCacheState = (msg: AgentMessage): boolean => {
 		if (msg.role !== "assistant") return false;
-		const currentModel = `${msg.provider}/${msg.model}`;
+		// The API is part of the route the turn ran on: a switch of API alone sends another request layout, which
+		// explains a cache miss as a switch of model does.
+		const currentModel = `${msg.provider}/${msg.model}|${msg.api}`;
 		const modelChanged = lastAssistantModel !== undefined && lastAssistantModel !== currentModel;
 		lastAssistantModel = currentModel;
 		const cacheMissExplained = pendingReset || modelChanged;
@@ -704,6 +718,7 @@ export function buildSessionContext(
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
 			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			copyCompactionSummaryEntry(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
@@ -894,6 +909,17 @@ export function buildSessionContext(
 				historyRewriteAt,
 			},
 		);
+		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its blocks,
+		// and tells from the archive its blocks were built from whether a patch has changed that archive since.
+		if (options?.journal !== undefined) {
+			// Blocks built with no resolver read every blob reference as a notice; so does the key.
+			const resolve = options.resolveFrameData ?? (() => undefined);
+			setCompactionSummaryEntry(compactionSummaryMsg, {
+				journal: options.journal,
+				entryId: compaction.id,
+				archive: compactionArchiveKey(compaction, resolve) ?? null,
+			});
+		}
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.
 		if (!options?.transcript) {
@@ -1139,6 +1165,7 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+				copyCompactionSummaryEntry(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);

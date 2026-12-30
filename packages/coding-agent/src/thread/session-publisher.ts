@@ -56,12 +56,15 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
+import type { SessionFinalUsage } from "../session/agent-session-types";
+import type { SessionSend } from "../session/provider-send";
 import {
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
 import type { SessionEntry } from "../session/session-entries";
+import { StaleRequestError } from "../session/session-request-census";
 import { serveSubagentParentInputs } from "../task/persisted-revive";
 import { sessionApprovalGrantKeys } from "../tools/approval-cache";
 import { isRpcProxy, type RpcServe } from "./rpc";
@@ -76,6 +79,7 @@ import {
 	type SessionViewState,
 	sessionSettingsSource,
 	toWireData,
+	type SessionMessagesDelta,
 } from "./session-mirror";
 
 /** Full state of a local session, as published to main. */
@@ -93,6 +97,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		servingModel: read.servingModel(session),
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
+		instanceId: read.instanceId(session),
 		sessionId: read.sessionId(session),
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
@@ -184,6 +189,20 @@ function displayEntries(entries: SessionEntry[], obfuscator: SecretObfuscator | 
 	return toWireData(entries.map(entry => displayEntry(entry, obfuscator)));
 }
 
+/** The publisher of each session published from this thread. */
+const publishers = new WeakMap<object, SessionPublisher>();
+
+/**
+ * Worker side: what main's mirror of `session` needs with the session's newly published path, when `session` is
+ * published from this thread. When the session committed another conversation since the last path it published
+ * ({@link AgentSession.sessionBindingSeq} changed), all its messages as one replacing delta, carried by the same
+ * call as the path so main applies both together. A path-only change (/move, a write that went to a sibling file)
+ * keeps the conversation main holds: nothing.
+ */
+export function takePublishedMessages(session: object): SessionMessagesDelta | undefined {
+	return publishers.get(session)?.takeMessagesForBinding();
+}
+
 /** Publishes one worker-homed session to main; see the module doc. */
 export class SessionPublisher {
 	readonly session: AgentSession;
@@ -198,6 +217,10 @@ export class SessionPublisher {
 	 * whose interior can differ even when its endpoints match.
 	 */
 	#publishedSource: AgentMessage[];
+	/** Order of the message deltas sent, so main drops one that arrives after a later one. */
+	#messagesSeq = 0;
+	/** The session's committed conversation ({@link AgentSession.sessionBindingSeq}) main's mirror holds. */
+	#bindingSeq: number;
 	#watched = false;
 	/** Last published view state; undefined until the current watch sent its snapshot. */
 	#view: DiffedViewState | undefined;
@@ -207,10 +230,17 @@ export class SessionPublisher {
 	#entriesRevision = 0;
 	#scheduled = false;
 	#closed = false;
+	/**
+	 * Side requests main's mirror opened here, by id (`sideRequestComplete`): every attempt of one id sends with the
+	 * one ticket its first attempt took. An entry goes when main releases it, when a send with it is refused as stale,
+	 * or when the publisher closes.
+	 */
+	readonly sideRequests = new Map<number, SessionSend>();
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeIrcWakeHolds: () => void;
+	readonly #unsubscribeMessagesRestored: () => void;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -219,6 +249,8 @@ export class SessionPublisher {
 		this.#state = captureSessionState(session);
 		this.#publishedSource = session.messages;
 		this.#published = [...this.#publishedSource];
+		publishers.set(session, this);
+		this.#bindingSeq = session.sessionBindingSeq;
 		const jobs = session.asyncJobManager;
 		bridge.remote.notify("opened", {
 			key: this.#key,
@@ -243,6 +275,8 @@ export class SessionPublisher {
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
 		// `ircWakesPending` gates main's idle parking and changes without an event.
 		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
+		// A transition's kept event restored into the session's own list arrives under no event of its own.
+		this.#unsubscribeMessagesRestored = session.subscribeMessagesRestored(() => this.schedule());
 		session.addDisposer(() => this.close());
 	}
 
@@ -299,10 +333,12 @@ export class SessionPublisher {
 		if (this.#closed) return;
 		this.flush();
 		this.#closed = true;
+		this.sideRequests.clear();
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
 		this.#unsubscribeIrcWakeHolds();
+		this.#unsubscribeMessagesRestored();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -372,20 +408,47 @@ export class SessionPublisher {
 		const current = this.session.messages;
 		const published = this.#published;
 		const last = published.length - 1;
+		// The same array can only have grown (the loop appends in place): its endpoints tell. Another array that
+		// starts with every published message, the same objects (a transition's copy, a rollback, a reload that
+		// found the same conversation), needs no replace either: only its new messages go.
 		const extends_ =
-			current === this.#publishedSource &&
 			current.length >= published.length &&
-			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
-		if (extends_ && current.length === published.length) return;
+			(current === this.#publishedSource
+				? published.length === 0 || (current[0] === published[0] && current[last] === published[last])
+				: published.every((message, index) => current[index] === message));
 		this.#publishedSource = current;
+		if (extends_ && current.length === published.length) return;
 		if (extends_) {
 			const added = current.slice(published.length);
 			this.#published = [...current];
-			this.#bridge.remote.notify("messages", this.#key, { kind: "append", messages: toWireData(added) });
+			this.#bridge.remote.notify("messages", this.#key, {
+				kind: "append",
+				messages: toWireData(added),
+				seq: ++this.#messagesSeq,
+			});
 			return;
 		}
+		this.#bridge.remote.notify("messages", this.#key, this.takeMessages());
+	}
+
+	/**
+	 * All of the session's messages as one replacing delta, recorded as sent. It goes with the session's path in
+	 * one registry call ({@link takePublishedMessages}), so it does not wait behind the notifications: its `seq`
+	 * tells main to drop an earlier delta that arrives after it.
+	 */
+	takeMessages(): SessionMessagesDelta {
+		const current = this.session.messages;
+		this.#publishedSource = current;
 		this.#published = [...current];
-		this.#bridge.remote.notify("messages", this.#key, { kind: "replace", messages: toWireData(this.#published) });
+		return { kind: "replace", messages: toWireData(this.#published), seq: ++this.#messagesSeq };
+	}
+
+	/** {@link takeMessages} when the session committed another conversation since the last one sent, else nothing. */
+	takeMessagesForBinding(): SessionMessagesDelta | undefined {
+		const bindingSeq = this.session.sessionBindingSeq;
+		if (bindingSeq === this.#bindingSeq) return undefined;
+		this.#bindingSeq = bindingSeq;
+		return this.takeMessages();
 	}
 
 	#publishEntries(): void {
@@ -569,7 +632,16 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		return removed;
 	},
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
-	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
+	dispose: async (publisher, options) => {
+		// The session hands its drained run's usage to a callback; take it here and answer with it, so the
+		// caller's own `onFinalUsage` runs on its side when the dispose it awaited returns (`SessionHostProtocol`).
+		let final: SessionFinalUsage | undefined;
+		const handOff = (usage: SessionFinalUsage) => {
+			final = { cost: usage.cost, subagentCost: usage.subagentCost };
+		};
+		await settle(publisher, publisher.session.dispose({ ...options, onFinalUsage: handOff }));
+		return final;
+	},
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
@@ -640,6 +712,37 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
 	subagentParentInputs: (publisher, id, descriptors) => serveSubagentParentInputs(publisher.session, id, descriptors),
+	sideRequestComplete: async (publisher, id, path, model, context, options) => {
+		const session = publisher.session;
+		let request = publisher.sideRequests.get(id);
+		try {
+			// One ticket for every attempt of one rewrite: a stale refusal ends its retries, as it does on main.
+			if (!request) {
+				request = session.requestSend(path);
+				publisher.sideRequests.set(id, request);
+			}
+			const local = localModel(session, model);
+			const reply = await request.completeImpl(local, context, {
+				...options,
+				apiKey: session.modelRegistry.resolver(local, session.sessionId),
+				sessionId: session.sessionId,
+			});
+			const refused = request.refusal();
+			if (refused) {
+				publisher.sideRequests.delete(id);
+				return { refused: refused.message };
+			}
+			return { reply: toWireData(reply) };
+		} catch (error) {
+			const refused = request?.refusal() ?? (error instanceof StaleRequestError ? error : undefined);
+			if (!refused) throw error;
+			publisher.sideRequests.delete(id);
+			return { refused: refused.message };
+		}
+	},
+	releaseSideRequest: (publisher, id) => {
+		publisher.sideRequests.delete(id);
+	},
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

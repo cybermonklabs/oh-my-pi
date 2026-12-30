@@ -46,6 +46,7 @@ import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { ModelCooldownError } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -2087,13 +2088,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		let sessionRef: AgentSession | undefined;
 		let disposedInStep4 = false;
-		let healthCalls = 0;
+		let promptSettled = false;
 		const { requests } = await runProcess(
 			dir,
 			undefined,
 			async session => {
 				sessionRef = session;
 				await session.prompt("task");
+				promptSettled = true;
 				await session.refreshBaseSystemPrompt();
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
@@ -2108,9 +2110,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				},
 				setupAuth: authStorage => {
 					vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
-						healthCalls++;
-						// First call is prompt()'s usage check; second call is retry()'s step 4 check inside #admitModelCall.
-						if (healthCalls === 2 && sessionRef && !disposedInStep4) {
+						// The prompt reads usage before its run and again in its route choice. The session is disposed at
+						// the retry's first read, before its request goes out.
+						if (promptSettled && sessionRef && !disposedInStep4) {
 							disposedInStep4 = true;
 							sessionRef.beginDispose();
 						}
@@ -11023,8 +11025,11 @@ it("O9: the automatic thinking level follows each prompt on a model with a per-m
 	expect(requests[1]?.messages.filter(message => message.role === "system")).toEqual([highControl]);
 }, 60_000);
 
-// A session switch that rolls back (for instance when `onModelFallback` throws) must restore the ordinary `auto`
-// thinking baseline, rather than dropping it for the still-live session.
+// A session switch that rolls back must restore the ordinary `auto` thinking baseline, rather than dropping it for the
+// still-live session. The switch fails at its last step that rolls back, the advisor spend hand-over in its publish
+// step: by then it has set the fallback model and the target's thinking selector (the `high` default, as the target
+// records none). An `onModelFallback` callback that throws does not roll a switch back: it runs after the rollback
+// window, so that switch stays on the target with the target's selector.
 it("O9: a rolled-back session switch restores the ordinary auto thinking baseline", async () => {
 	using dir = TempDir.createSync("@pi-prefix-causes-switch-rollback-");
 	await Bun.write(
@@ -11095,22 +11100,47 @@ it("O9: a rolled-back session switch restores the ordinary auto thinking baselin
 			contextFiles: [],
 			skills: [],
 		});
+		const handOver = vi.spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(() => {
+			throw new Error("injected failure at the hand-over");
+		});
 		try {
 			await session.prompt("Task 1");
 			expect(session.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Low);
+			const thinking = () => ({
+				configured: session.configuredThinkingLevel(),
+				level: session.thinkingLevel,
+				resolved: session.autoResolvedThinkingLevel(),
+			});
+			const before = {
+				sessionFile: session.sessionFile,
+				sessionId: session.sessionManager.getSessionId(),
+				thinking: thinking(),
+			};
+			const fallbackWarnings: string[] = [];
 
 			await expect(
 				session.switchSession(targetSessionFile, {
-					onModelFallback: () => {
-						throw new Error("fallback callback failed");
+					onModelFallback: warning => {
+						fallbackWarnings.push(warning);
 					},
 				}),
-			).rejects.toThrow("fallback callback failed");
+			).rejects.toThrow("injected failure at the hand-over");
+
+			// The switch reached its hand-over and rolled back: the session is on its own journal and id, the fallback
+			// was never announced, and its thinking state is the one it had, the `low` auto baseline included.
+			expect({
+				handOvers: handOver.mock.calls.length,
+				sessionFile: session.sessionFile,
+				sessionId: session.sessionManager.getSessionId(),
+				fallbackWarnings,
+				thinking: thinking(),
+			}).toEqual({ handOvers: 1, ...before, fallbackWarnings: [] });
 
 			// Ordinary turn after rollback must still keep the `low` auto baseline on claude-sonnet-4-5.
 			await session.prompt("Task 2");
 			expect(session.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Low);
 		} finally {
+			handOver.mockRestore();
 			await session.dispose();
 		}
 

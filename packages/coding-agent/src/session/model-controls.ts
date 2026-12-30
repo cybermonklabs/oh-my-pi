@@ -30,6 +30,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	filterAvailableModelsByEnabledPatterns,
 	getModelMatchPreferences,
+	isSameServingRoute,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
@@ -64,6 +65,7 @@ import {
 	cfgTierOpenai,
 } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
+import { noConversation } from "./provider-send";
 
 /** Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix. */
 export function takesPerMessageEffort(model: Model): boolean {
@@ -994,6 +996,8 @@ export class ModelControls {
 						model,
 						sessionId: this.#host.sessionId(),
 						signal: controller.signal,
+						// The prompt being sent, before it joins the conversation; no history.
+						ticket: noConversation("auto-thinking"),
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
@@ -1064,8 +1068,9 @@ export class ModelControls {
 		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
 		if (!model?.reasoning || model.thinking?.unverified || !takesPerMessageEffort(model)) return false;
-		// A redelivery can refresh an automatic resolution, not a different selection or model.
-		if (previous && (previous.selection !== this.#thinkingSelection || !modelsAreEqual(model, previous.model))) {
+		// A redelivery can refresh an automatic resolution, not a different selection or route (another API of the
+		// model is another route: per-message effort follows the API).
+		if (previous && (previous.selection !== this.#thinkingSelection || !isSameServingRoute(model, previous.model))) {
 			return false;
 		}
 		const floor = getSupportedEfforts(model)[0];
@@ -1082,13 +1087,14 @@ export class ModelControls {
 		return current !== undefined && THINKING_EFFORTS.indexOf(floor) < THINKING_EFFORTS.indexOf(current);
 	}
 
-	/** Apply the owning input's effort only if its selection and model are still current. */
+	/** Apply the owning input's effort only if its selection and route ({@link isSameServingRoute}) are still current. */
 	applyInputThinking(candidate: InputThinkingCandidate, requestModel: Model): boolean {
 		if (
 			candidate.selection !== this.#thinkingSelection ||
 			candidate.resolution !== this.#thinkingResolution ||
-			!modelsAreEqual(this.#model, candidate.model) ||
-			!modelsAreEqual(requestModel, candidate.model)
+			!this.#model ||
+			!isSameServingRoute(this.#model, candidate.model) ||
+			!isSameServingRoute(requestModel, candidate.model)
 		) {
 			return false;
 		}

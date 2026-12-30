@@ -30,6 +30,8 @@ if "__omp_prelude_loaded__" not in globals():
     _OMP_INTERNAL_URL_RE = re.compile(r"^([a-z][a-z0-9+.-]*)://(.*)$", re.IGNORECASE)
     _OMP_ARTIFACT_ID_RE = re.compile(r"^\d+$")
     _OMP_BARE_ARTIFACT_RE = re.compile(r"^artifact://\d+$", re.IGNORECASE)
+    # Mirrors findArtifactUrlFilename in src/session/artifact-filenames.ts.
+    _OMP_TOOL_ARTIFACT_NAME_RE = re.compile(r"([0-9]+)\.[^\r\n\u2028\u2029]*\.log")
 
     def _omp_url_roots() -> dict:
         """On-disk roots for internal-URL schemes, keyed by scheme (PI_EVAL_LOCAL_ROOTS)."""
@@ -69,20 +71,23 @@ if "__omp_prelude_loaded__" not in globals():
         return result
 
     def _artifact_file(path: str) -> Path | None:
-        """This session's file for `artifact://<id>` (`<id>.<tool>.log` in its
-        artifacts dir), or None when the id is not there or no dir is known."""
+        """Find a tool log or numeric JSON fallback in this session's artifacts directory."""
         root = _omp_url_roots().get("artifact")
         if not root:
             return None
         artifact_id = path[11:]
+        if not (artifact_id.isascii() and artifact_id.isdecimal()):
+            return None
         try:
             names = os.listdir(root)
         except FileNotFoundError:
             return None
         for name in names:
-            if name.startswith(f"{artifact_id}."):
+            match = _OMP_TOOL_ARTIFACT_NAME_RE.fullmatch(name)
+            if match and match.group(1) == artifact_id:
                 return Path(os.path.join(os.path.abspath(root), name))
-        return None
+        json_name = f"{artifact_id}.json"
+        return Path(os.path.join(os.path.abspath(root), json_name)) if json_name in names else None
 
     def _read_through_tool(path: str, offset: int, limit: int | None) -> str:
         if limit is not None and limit <= 0:

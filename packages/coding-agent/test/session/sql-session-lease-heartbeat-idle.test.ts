@@ -1,0 +1,1010 @@
+/**
+ * The lease heartbeat against the two things that used to end it on the
+ * deployed store (INFRA-9191): a process that stalls between the statements
+ * of its own transaction, and another writer holding the lease row.
+ *
+ * Measured read-only on the deployed database on 2026-12-25, over 300 one
+ * second samples of `pg_stat_activity`: a store transaction sat idle inside
+ * its transaction between two statements for a median of 0.246 s, a 90th
+ * percentile of 1.336 s and as long as 9.707 s, always waiting on the client;
+ * the heartbeat's UPDATE was caught idle in its own transaction for as long
+ * as 0.415 s and waiting on a row lock for as long as 0.430 s, each against
+ * the 500 ms the heartbeat set for itself. The server's own
+ * `idle_in_transaction_session_timeout` there is 300 s, so these cases run
+ * against a server left at a timeout of that order: the bound that matters
+ * is the store's own.
+ *
+ * PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ */
+import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import type {
+	SqlSessionStorageClient,
+	SqlSessionStorageResult,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { type LeaseDb, openLeaseDb, rejection, reserveWrapped, transcript, until } from "./sql-session-lease-fixture";
+
+const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
+const ID = "01a2a555-9191-7000-8000-000000000001";
+const OTHER_ID = "01a2a555-9191-7000-8000-000000000002";
+/** A lease id no string literal may hold, so the beat binds its values instead. */
+const QUOTED_ID = "01a2a555-9191-7000-8000-00000000'0003";
+/**
+ * Short timings: a beat every 500 ms, and a write opening whose
+ * idle-in-transaction cap is one second (`postgresWriteIdleCapMs`).
+ */
+const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
+/** Longer than the heartbeat's own 500 ms bound, shorter than the write opening's cap. */
+const STALL_MS = 800;
+/** Longer than the write opening's cap, so a transaction that holds one is ended. */
+const PAST_CAP_MS = 2500;
+/** Both the heartbeat's UPDATE on its own and the whole heartbeat transaction in one query. */
+const HEARTBEAT_SQL = /SET heartbeat_at = /;
+
+/** Block the event loop, as a process that parses a large transcript does. */
+function block(ms: number): void {
+	const end = performance.now() + ms;
+	while (performance.now() < end) {}
+}
+
+interface Stalls {
+	/** The statement after whose answer the loop blocks. */
+	after: RegExp;
+	ms: number;
+	armed: boolean;
+	/** How often the loop was blocked: an instrument that never fired proves nothing. */
+	fired: number;
+	/** Answers that were SQLSTATE 25P03, the server's end of an idle transaction. */
+	idleEnds: number;
+	/** Answers that were a lock wait past a statement's bound. */
+	lockTimeouts: number;
+}
+
+function stalls(after: RegExp, ms: number): Stalls {
+	return { after, ms, armed: false, fired: 0, idleEnds: 0, lockTimeouts: 0 };
+}
+
+/** `client`, whose statements count the two failures and block the loop after `stalls.after`. */
+function stallingClient(client: SqlSessionStorageClient, state: Stalls): SqlSessionStorageClient {
+	const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+			let answer: SqlSessionStorageResult;
+			try {
+				answer = await connection.unsafe(query, values);
+			} catch (err) {
+				const sqlstate = typeof err === "object" && err !== null && "errno" in err ? err.errno : undefined;
+				if (sqlstate === "25P03") state.idleEnds++;
+				if (sqlstate === "55P03" || sqlstate === "57014") state.lockTimeouts++;
+				throw err;
+			}
+			if (state.armed && state.after.test(query)) {
+				state.fired++;
+				block(state.ms);
+			}
+			return answer;
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(callback),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	};
+}
+
+/**
+ * `client`, which takes `id`'s lease row on another connection just before each heartbeat's query leaves and
+ * gives it back `state.ms` later: the row is locked across the beat and free again well inside the beat's own
+ * lock bound. A beat that only skips a locked row never refreshes it; a beat that waits for it does.
+ */
+function lockingClient(
+	client: SqlSessionStorageClient,
+	db: LeaseDb,
+	id: string,
+	state: Stalls,
+): SqlSessionStorageClient {
+	const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+			if (state.armed && state.after.test(query)) {
+				state.fired++;
+				const unlock = await db.lockLeaseRow(id);
+				setTimeout(() => void unlock(), state.ms);
+			}
+			try {
+				return await connection.unsafe(query, values);
+			} catch (err) {
+				const sqlstate = typeof err === "object" && err !== null && "errno" in err ? err.errno : undefined;
+				if (sqlstate === "25P03") state.idleEnds++;
+				if (sqlstate === "55P03" || sqlstate === "57014") state.lockTimeouts++;
+				throw err;
+			}
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(callback),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	};
+}
+
+function sessionFile(db: LeaseDb, id: string): string {
+	return path.join(db.dir.path(), "sessions", `2026-12-25T00-00-00-000Z_${id}.jsonl`);
+}
+
+/** The lease row's heartbeat on the database clock, or `undefined` when the row is gone. */
+async function heartbeatAt(db: LeaseDb, id: string): Promise<number | undefined> {
+	const [row] = await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [id]);
+	return row === undefined ? undefined : Number(row.heartbeat_at);
+}
+
+describe.skipIf(!URL_ENV)("the lease heartbeat of a store whose process stalls", () => {
+	it("refreshes its lease anyway: its transaction has no moment in which the server could end it", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, STALL_MS);
+		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "before the stall"));
+		await storage.drain();
+		const before = await heartbeatAt(db, ID);
+		state.armed = true;
+		// Three beats' worth of real time: each one blocks the loop for longer than the bound the
+		// heartbeat used to set for itself, and for less than the write opening's own cap.
+		await until(async () => state.fired >= 2, SHORT.heartbeatMs * 20, { what: "two stalled heartbeats" });
+		const after = await heartbeatAt(db, ID);
+		state.armed = false;
+		expect({
+			idleEnds: state.idleEnds,
+			advanced: after !== undefined && before !== undefined && after > before,
+			lost: storage.sessionClaimLost?.(ID),
+		}).toEqual({ idleEnds: 0, advanced: true, lost: false });
+		release?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("CONTROL: the same instrument counts an idle end when a transaction really does hold one", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		// A write's transaction, which does wait for the client between its round trips, stalled past the
+		// write opening's cap: the counter this file's other cases read as zero must be able to rise.
+		const state = stalls(/^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE/, PAST_CAP_MS);
+		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "before the stall"));
+		await storage.drain();
+		state.armed = true;
+		const error = await rejection(storage.writeText(file, transcript(ID, "past the cap")));
+		state.armed = false;
+		expect({ fired: state.fired > 0, idleEnds: state.idleEnds > 0 }).toEqual({ fired: true, idleEnds: true });
+		expect(error).toBeDefined();
+		release?.();
+		await storage.drain().catch(() => undefined);
+	}, 60_000);
+
+	it("CONTROL: the heartbeat check reads a real failure, a deleted lease row, as one", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const storage = await db.open({ lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "before the delete"));
+		await storage.drain();
+		await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+		await until(() => storage.sessionClaimLost?.(ID) === true, SHORT.heartbeatMs * 20, {
+			what: "the claim to be lost",
+		});
+		expect({ row: await heartbeatAt(db, ID), lost: storage.sessionClaimLost?.(ID) }).toEqual({
+			row: undefined,
+			lost: true,
+		});
+		release?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("CONTROL: a healthy heartbeat, with nothing stalled and nothing locked, is untouched", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, 0);
+		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "before"));
+		await storage.drain();
+		const before = await heartbeatAt(db, ID);
+		await until(
+			async () => {
+				const now = await heartbeatAt(db, ID);
+				return now !== undefined && before !== undefined && now > before;
+			},
+			SHORT.heartbeatMs * 20,
+			{ what: "a heartbeat to land" },
+		);
+		await storage.writeText(file, transcript(ID, "after a beat"));
+		await storage.drain();
+		expect({
+			idleEnds: state.idleEnds,
+			lockTimeouts: state.lockTimeouts,
+			lost: storage.sessionClaimLost?.(ID),
+			content: (await db.row(file))?.content,
+		}).toEqual({
+			idleEnds: 0,
+			lockTimeouts: 0,
+			lost: false,
+			content: transcript(ID, "after a beat"),
+		});
+		release?.();
+		await storage.drain();
+	}, 60_000);
+});
+
+describe.skipIf(!URL_ENV)("the lease heartbeat behind another writer's lock on one lease row", () => {
+	it("refreshes every other lease in that beat instead of failing with the locked one", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, 0);
+		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: SHORT });
+		const first = sessionFile(db, ID);
+		const second = sessionFile(db, OTHER_ID);
+		const releaseFirst = await storage.acquireSessionClaim?.(ID, first);
+		const releaseSecond = await storage.acquireSessionClaim?.(OTHER_ID, second);
+		await storage.writeText(first, transcript(ID, "one"));
+		await storage.writeText(second, transcript(OTHER_ID, "two"));
+		await storage.drain();
+		const freeBefore = await heartbeatAt(db, OTHER_ID);
+		const unlock = await db.lockLeaseRow(ID);
+		try {
+			await until(async () => ((await heartbeatAt(db, OTHER_ID)) ?? 0) > (freeBefore ?? 0), SHORT.heartbeatMs * 20, {
+				what: "the unlocked lease to be refreshed behind the locked one",
+			});
+			expect({
+				lockedLost: storage.sessionClaimLost?.(ID),
+				freeLost: storage.sessionClaimLost?.(OTHER_ID),
+			}).toEqual({ lockedLost: false, freeLost: false });
+		} finally {
+			await unlock();
+		}
+		releaseFirst?.();
+		releaseSecond?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("waits for a row it skipped rather than letting it age: a lock across every beat still renews it", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		// The row is held across each beat, for 120 ms. At the deployed pool width the beat's whole waiting
+		// budget is half an interval (250 ms here) and one wait runs at a time, so the hold must clear well
+		// inside that budget, not merely inside the 500 ms per-wait bound: a 220 ms hold made this case flaky
+		// at production width, which the wide pool it used to run on hid. A beat that only skips a locked row
+		// never reaches it; a beat that waits does.
+		const state = stalls(HEARTBEAT_SQL, 120);
+		const storage = await db.open({ wrap: client => lockingClient(client, db, ID, state), lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "one"));
+		await storage.drain();
+		const before = await heartbeatAt(db, ID);
+		state.armed = true;
+		await until(() => state.fired >= 4, SHORT.heartbeatMs * 20, { what: "four locked beats" });
+		const after = await heartbeatAt(db, ID);
+		const ageMs = (await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY;
+		state.armed = false;
+		expect({
+			beats: state.fired >= 4,
+			renewed: (after ?? 0) > (before ?? 0),
+			insideExpiry: ageMs < SHORT.expiryMs,
+			lost: storage.sessionClaimLost?.(ID),
+		}).toEqual({ beats: true, renewed: true, insideExpiry: true, lost: false });
+		release?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("renews a row the sweep would delete, so the sweep leaves it: a backdated row locked across the beat", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, 120);
+		const storage = await db.open({ wrap: client => lockingClient(client, db, ID, state), lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "one"));
+		await storage.drain();
+		// Older than the sweep's 24-hour cutoff, and locked across each beat.
+		await db.ageLease(ID, 25 * 60 * 60 * 1000);
+		state.armed = true;
+		// The condition is the renewal itself, not a count of beats: a beat that only skips never renews it,
+		// so this wait is what tells the two behaviours apart.
+		const renewed = await until(
+			async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+			SHORT.heartbeatMs * 12,
+			{ what: "the backdated row to be renewed behind the lock" },
+		).then(
+			() => true,
+			() => false,
+		);
+		const ageMs = renewed ? ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) : Number.POSITIVE_INFINITY;
+		state.armed = false;
+		const swept = await storage.sweepExpiredLeases();
+		expect({
+			renewed: ageMs < SHORT.expiryMs,
+			stillThere: (await db.leases(ID)).length,
+			sweptThis: (swept ?? []).includes(ID),
+			lost: storage.sessionClaimLost?.(ID),
+		}).toEqual({ renewed: true, stillThere: 1, sweptThis: false, lost: false });
+		release?.();
+		await storage.drain();
+	}, 60_000);
+});
+
+describe.skipIf(!URL_ENV)("a beat whose wait for one row times out", () => {
+	/** A beat every 500 ms, an expiry of 2 s, so a claim whose validity is not carried forward stalls a write for seconds. */
+	const PAIRED = { expiryMs: 2000, heartbeatMs: 500 };
+
+	it("costs that row alone: an uncontended session's write still goes out at once", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const storage = await db.open({ lease: PAIRED });
+		const free = sessionFile(db, ID);
+		const locked = sessionFile(db, OTHER_ID);
+		const releaseFree = await storage.acquireSessionClaim?.(ID, free);
+		const releaseLocked = await storage.acquireSessionClaim?.(OTHER_ID, locked);
+		await storage.writeText(free, transcript(ID, "free"));
+		await storage.writeText(locked, transcript(OTHER_ID, "locked"));
+		await storage.drain();
+		const freeBefore = await heartbeatAt(db, ID);
+		// Held well past the heartbeat's own 500 ms bound, so every beat's wait for this row times out.
+		const unlock = await db.lockLeaseRow(OTHER_ID);
+		try {
+			await until(async () => ((await heartbeatAt(db, ID)) ?? 0) > (freeBefore ?? 0), PAIRED.heartbeatMs * 12, {
+				what: "the uncontended lease to be refreshed",
+			});
+			// Two more beats, each of which waits for the locked row and gives up.
+			await Bun.sleep(PAIRED.heartbeatMs * 2);
+			const started = performance.now();
+			await storage.writeText(free, transcript(ID, "while the other row is locked"));
+			await storage.drain();
+			const elapsed = performance.now() - started;
+			expect({
+				promptly: elapsed < PAIRED.heartbeatMs,
+				landed: (await db.row(free))?.content === transcript(ID, "while the other row is locked"),
+				freeLost: storage.sessionClaimLost?.(ID),
+				lockedLost: storage.sessionClaimLost?.(OTHER_ID),
+			}).toEqual({ promptly: true, landed: true, freeLost: false, lockedLost: false });
+		} finally {
+			await unlock();
+		}
+		releaseFree?.();
+		releaseLocked?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("still reports the loss the same beat's first pass found", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const storage = await db.open({ lease: PAIRED });
+		const gone = sessionFile(db, ID);
+		const locked = sessionFile(db, OTHER_ID);
+		const releaseGone = await storage.acquireSessionClaim?.(ID, gone);
+		const releaseLocked = await storage.acquireSessionClaim?.(OTHER_ID, locked);
+		await storage.writeText(gone, transcript(ID, "gone"));
+		await storage.writeText(locked, transcript(OTHER_ID, "locked"));
+		await storage.drain();
+		const unlock = await db.lockLeaseRow(OTHER_ID);
+		try {
+			// The first pass of the next beat finds this row gone; the same beat's wait for the locked row times out.
+			await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+			await until(() => storage.sessionClaimLost?.(ID) === true, PAIRED.heartbeatMs * 12, {
+				what: "the deleted lease's claim to be reported lost",
+			});
+			expect({
+				goneLost: storage.sessionClaimLost?.(ID),
+				lockedLost: storage.sessionClaimLost?.(OTHER_ID),
+			}).toEqual({ goneLost: true, lockedLost: false });
+		} finally {
+			await unlock();
+		}
+		releaseGone?.();
+		releaseLocked?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("waits for a row dated past the clock instead of reading it as fresher than the grace", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, 170);
+		const storage = await db.open({ wrap: client => lockingClient(client, db, ID, state), lease: SHORT });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "future"));
+		await storage.drain();
+		// Dated well past the database clock, as a backward clock jump leaves it, and locked across each beat so
+		// only the waiting pass can reach it. Every other age test in the protocol reads such a row as stale.
+		await db.ageLease(ID, -(SHORT.expiryMs * 3));
+		expect(((await db.leases(ID))[0]?.ageMs ?? 0) < 0).toBe(true);
+		state.armed = true;
+		const repaired = await until(
+			async () => {
+				const ageMs = (await db.leases(ID))[0]?.ageMs ?? Number.NEGATIVE_INFINITY;
+				return ageMs >= 0 && ageMs < SHORT.expiryMs;
+			},
+			SHORT.heartbeatMs * 16,
+			{ what: "the future-dated row to be refreshed" },
+		).then(
+			() => true,
+			() => false,
+		);
+		state.armed = false;
+		expect({ repaired, lost: storage.sessionClaimLost?.(ID) }).toEqual({ repaired: true, lost: false });
+		release?.();
+		await storage.drain();
+	}, 60_000);
+
+	it("bounds its wait threshold by what is left of the expiry, not by half an interval alone", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		// Half an interval is 450 ms, but one more beat would leave only 100 ms of a 1 s expiry. A row older
+		// than the threshold is waited for now, so the threshold may not exceed that margin.
+		const tight = { expiryMs: 1000, heartbeatMs: 900 };
+		const seen: string[] = [];
+		const record = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
+			const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+					if (HEARTBEAT_SQL.test(query)) seen.push(query);
+					return connection.unsafe(query, values);
+				},
+			});
+			return {
+				options: client.options,
+				unsafe: (query, values) => client.unsafe(query, values),
+				transaction: callback => client.transaction(callback),
+				end: () => client.end?.() ?? Promise.resolve(),
+				...reserveWrapped(client, wrap),
+			};
+		};
+		const storage = await db.open({ wrap: record, lease: tight });
+		const file = sessionFile(db, ID);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "tight"));
+		await storage.drain();
+		// Lock the row so the first pass leaves it and the beat sends the statement that waits for it.
+		const unlock = await db.lockLeaseRow(ID);
+		try {
+			await until(
+				() => seen.some(query => / - \d+ *$|heartbeat_at <= /.test(query) && !query.includes("SKIP LOCKED")),
+				tight.heartbeatMs * 4,
+				{
+					what: "the statement that waits for a row",
+				},
+			);
+		} finally {
+			await unlock();
+		}
+		const waiting = seen.find(query => query.includes("heartbeat_at <= ") && !query.includes("SKIP LOCKED"));
+		const threshold = Number(/heartbeat_at <= .*?- (\d+)/.exec(waiting ?? "")?.[1] ?? Number.NaN);
+		expect({
+			found: waiting !== undefined,
+			withinTheMargin: threshold <= tight.expiryMs - tight.heartbeatMs,
+			positive: threshold >= 1,
+		}).toEqual({ found: true, withinTheMargin: true, positive: true });
+		release?.();
+		await storage.drain();
+	}, 60_000);
+});
+
+describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
+	/** A beat every 700 ms against a 1.4 s expiry, so one slow beat loses a lease. */
+	const PACED = { expiryMs: 1400, heartbeatMs: 700 };
+	const LOCKED = 6;
+
+	/**
+	 * `client`, which occupies its own pool with `count` queries of `holdMs` once the beat's first pass has
+	 * gone by `afterMs`, and records every waiting statement's `lock_timeout` with the time it was sent. The
+	 * beat's waits must reserve from the same pool, so this is how a wait comes to queue behind other work.
+	 */
+	function competingClient(
+		base: SqlSessionStorageClient,
+		plan: { afterMs: number; holdMs: number; count: number; armed: () => boolean },
+		seen: Array<{ at: number; boundMs: number }>,
+		passes: number[],
+	): SqlSessionStorageClient {
+		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				if (query.includes("SKIP LOCKED")) {
+					passes.push(performance.now());
+					if (plan.armed()) {
+						const occupy = (): void => {
+							for (let index = 0; index < plan.count; index++) {
+								void base.unsafe(`SELECT pg_sleep(${plan.holdMs / 1000})`).catch(() => undefined);
+							}
+						};
+						// With no delay the queries are issued before this first pass is even awaited, so they are
+						// already queued when the waiting phase reserves: the wait's reservation then waits for
+						// one of them, which is the whole point of the clamp.
+						if (plan.afterMs <= 0) occupy();
+						else setTimeout(occupy, plan.afterMs);
+					}
+				}
+				const waiting = /SET LOCAL lock_timeout = (\d+); UPDATE .*heartbeat_at <= /.exec(query);
+				if (waiting) seen.push({ at: performance.now(), boundMs: Number(waiting[1]) });
+				return connection.unsafe(query, values);
+			},
+		});
+		return {
+			options: base.options,
+			unsafe: (query, values) => base.unsafe(query, values),
+			transaction: callback => base.transaction(callback),
+			end: () => base.end?.() ?? Promise.resolve(),
+			...reserveWrapped(base, wrap),
+		};
+	}
+
+	/** Claim `ids` with a row of content each, and give back their releases. */
+	async function claimRows(
+		db: LeaseDb,
+		storage: Awaited<ReturnType<LeaseDb["open"]>>,
+		ids: readonly string[],
+	): Promise<Array<(() => void) | null | undefined>> {
+		const releases: Array<(() => void) | null | undefined> = [];
+		for (const id of ids) {
+			const file = sessionFile(db, id);
+			releases.push(await storage.acquireSessionClaim?.(id, file));
+			await storage.writeText(file, transcript(id, "row"));
+		}
+		await storage.drain();
+		return releases;
+	}
+
+	it("DEFENCE A, the after-reserve clamp: a wait queued behind the pool sends a bound inside what is left of the budget", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const paced = { expiryMs: 1100, heartbeatMs: 600 };
+		// One locked row only: either scheduler runs one wait here, so the concurrency limit cannot be what
+		// saves this case and the clamp is the only defence under test.
+		const heldIds = ["01a2a555-9191-7000-8000-000000000500"];
+		const freeId = "01a2a555-9191-7000-8000-000000000599";
+		const seen: Array<{ at: number; boundMs: number }> = [];
+		const passes: number[] = [];
+		let armed = false;
+		// Two 385 ms queries take the pool just after each first pass, so the beat's one wait queues for a
+		// connection. A bound computed before reserve is already spent when the statement finally goes.
+		const storage = await db.open({
+			lease: paced,
+			wrap: base => competingClient(base, { afterMs: 0, holdMs: 385, count: 2, armed: () => armed }, seen, passes),
+		});
+		const releases = await claimRows(db, storage, [...heldIds, freeId]);
+		const unlocks: Array<() => Promise<void>> = [];
+		for (const id of heldIds) unlocks.push(await db.lockLeaseRow(id));
+		let oldestFree = 0;
+		armed = true;
+		try {
+			const deadline = performance.now() + paced.expiryMs * 4;
+			while (performance.now() < deadline) {
+				oldestFree = Math.max(oldestFree, (await db.leases(freeId))[0]?.ageMs ?? 0);
+				await Bun.sleep(30);
+			}
+		} finally {
+			armed = false;
+			for (const unlock of unlocks) await unlock();
+		}
+		// A stale bound: one sent after the budget it was computed from had already elapsed.
+		const budgetMs = Math.floor(paced.heartbeatMs / 2);
+		const stale = seen.filter(wait => {
+			const pass = passes.filter(at => at <= wait.at).at(-1);
+			return pass !== undefined && wait.at - pass > budgetMs && wait.boundMs > 1;
+		});
+		// The mechanism, not the symptom: no wait went out carrying a bound its budget had already spent. The
+		// lease-age symptom is FINDING 1's, so that one case is not sensitive to both defences at once.
+		expect({
+			sent: seen.length > 0,
+			stale: stale.length,
+			lost: storage.sessionClaimLost?.(freeId),
+		}).toEqual({ sent: true, stale: 0, lost: false });
+		expect(oldestFree).toBeLessThan(paced.expiryMs * 2);
+		for (const release of releases) release?.();
+		await storage.drain();
+	}, 120_000);
+
+	it("DEFENCE B, the pool-derived concurrency: a write started while a wait is in flight is not queued behind it", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const paced = { expiryMs: 1200, heartbeatMs: 600 };
+		const heldIds = Array.from(
+			{ length: 4 },
+			(_, index) => `01a2a555-9191-7000-8000-0000000006${String(index).padStart(2, "0")}`,
+		);
+		const freeId = "01a2a555-9191-7000-8000-000000000699";
+		// At most pool - 1 waits run at once, which at the deployed two is one, so a connection is always left
+		// for the store's own work. Raise the concurrency and two waits take both connections and a content
+		// write queues behind them. The measured separation is wide: 6 ms and 27 ms with one wait in flight,
+		// 249 ms and 544 ms with two. The case asserts the in-flight COUNT and the precondition that a wait was
+		// running when the write went out, not a latency: it cannot pass in a quiet window where no wait ran.
+		let inFlight = 0;
+		let peakInFlight = 0;
+		let firstWaitAt = 0;
+		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				const waiting = /SET LOCAL lock_timeout = \d+; UPDATE .*heartbeat_at <= /.test(query);
+				if (waiting) {
+					if (firstWaitAt === 0) firstWaitAt = performance.now();
+					inFlight++;
+					peakInFlight = Math.max(peakInFlight, inFlight);
+				}
+				try {
+					return await connection.unsafe(query, values);
+				} finally {
+					if (waiting) inFlight--;
+				}
+			},
+		});
+		const storage = await db.open({
+			lease: paced,
+			wrap: base => ({
+				options: base.options,
+				unsafe: (query, values) => base.unsafe(query, values),
+				transaction: callback => base.transaction(callback),
+				end: () => base.end?.() ?? Promise.resolve(),
+				...reserveWrapped(base, wrap),
+			}),
+		});
+		const releases = await claimRows(db, storage, [...heldIds, freeId]);
+		const unlocks: Array<() => Promise<void>> = [];
+		for (const id of heldIds) unlocks.push(await db.lockLeaseRow(id));
+		const freeFile = sessionFile(db, freeId);
+		let overlapped = 0;
+		try {
+			for (let round = 0; round < 6; round++) {
+				// The write is anchored 60 ms after a waiting update went out, not 60 ms into the beat: that is
+				// what puts it inside an in-flight wait, which is the precondition this case is about.
+				firstWaitAt = 0;
+				await until(() => firstWaitAt > 0, paced.heartbeatMs * 6, { what: "a waiting update to be sent" });
+				const since = performance.now() - firstWaitAt;
+				if (since < 60) await Bun.sleep(60 - since);
+				const wasInFlight = inFlight;
+				await storage.writeText(freeFile, transcript(freeId, `write ${round}`));
+				await storage.drain();
+				if (wasInFlight > 0) overlapped++;
+			}
+		} finally {
+			for (const unlock of unlocks) await unlock();
+		}
+		// The mechanism, counted rather than timed: at the deployed width exactly one of the beat's waits is
+		// ever in flight, so a connection is always left for the store's own work. A latency bar cannot do
+		// this job — the budget already bounds a wait, so a write issued inside the waiting phase cannot be
+		// delayed past it by construction, the measured 245 ms regression sat under a 300 ms bar, and a correct
+		// run was once seen at 130.637 ms against a 120 ms one. The count has no such margin, so no time bound
+		// is kept beside it.
+		expect({
+			overlapped: overlapped > 0,
+			oneWaitAtATime: peakInFlight,
+			landed: (await db.row(freeFile))?.content === transcript(freeId, "write 5"),
+			lost: storage.sessionClaimLost?.(freeId),
+		}).toEqual({ overlapped: true, oneWaitAtATime: 1, landed: true, lost: false });
+		for (const release of releases) release?.();
+		await storage.drain();
+	}, 120_000);
+
+	it("the waiting phase is serial at the deployed width: a stuck row holds the whole budget, and the first pass still renews every row it can take", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const paced = { expiryMs: 3000, heartbeatMs: 500 };
+		const stuckId = "01a2a555-9191-7000-8000-000000000701";
+		const behindId = "01a2a555-9191-7000-8000-000000000702";
+		const passes: number[] = [];
+		// This is the round-3 case, restored to say what the shipped code does rather than what its design
+		// intended. At the deployed pool width one wait runs at a time, so a row whose lock never clears spends
+		// the whole of each beat's waiting budget and the rows queued behind it get no wait that beat: the
+		// per-row isolation round 3 claimed does not hold here. What does hold, and is the guarantee the
+		// budget buys, is that the beat still ends on time and its next first pass refreshes every row that
+		// first pass can take. A row that is ALSO locked at every first pass, and so can only be reached by a
+		// wait, can age out behind a stuck row at this width; the reachability case above is why that needs a
+		// schedule nothing natural produces.
+		const storage = await db.open({
+			lease: paced,
+			wrap: base => {
+				const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+						if (query.includes("SKIP LOCKED")) passes.push(performance.now());
+						return connection.unsafe(query, values);
+					},
+				});
+				return {
+					options: base.options,
+					unsafe: (query, values) => base.unsafe(query, values),
+					transaction: callback => base.transaction(callback),
+					end: () => base.end?.() ?? Promise.resolve(),
+					...reserveWrapped(base, wrap),
+				};
+			},
+		});
+		// The stuck row is claimed first, so the beat waits for it first and spends its budget there.
+		const releaseStuck = await storage.acquireSessionClaim?.(stuckId, sessionFile(db, stuckId));
+		const releaseBehind = await storage.acquireSessionClaim?.(behindId, sessionFile(db, behindId));
+		await storage.writeText(sessionFile(db, stuckId), transcript(stuckId, "stuck"));
+		await storage.writeText(sessionFile(db, behindId), transcript(behindId, "behind"));
+		await storage.drain();
+		const unlock = await db.lockLeaseRow(stuckId);
+		let oldestBehind = 0;
+		let oldestStuck = 0;
+		try {
+			const deadline = performance.now() + paced.heartbeatMs * 10;
+			while (performance.now() < deadline) {
+				oldestBehind = Math.max(oldestBehind, (await db.leases(behindId))[0]?.ageMs ?? 0);
+				oldestStuck = Math.max(oldestStuck, (await db.leases(stuckId))[0]?.ageMs ?? 0);
+				await Bun.sleep(30);
+			}
+		} finally {
+			await unlock();
+		}
+		const gaps = passes.slice(1).map((at, index) => at - (passes[index] ?? at));
+		expect({
+			beats: passes.length >= 5,
+			// The budget is what bounds the damage: the next first pass still arrives inside the expiry.
+			cadenceKept: gaps.every(gap => gap < paced.expiryMs),
+			// The row the first pass can take is refreshed every beat, however long the stuck row is stuck.
+			behindNeverExpired: oldestBehind < paced.expiryMs,
+			// The stuck row is the one that ages: no wait of this store can reach it while another holds it.
+			stuckAged: oldestStuck > paced.heartbeatMs,
+			stuckLost: storage.sessionClaimLost?.(stuckId),
+			behindLost: storage.sessionClaimLost?.(behindId),
+		}).toEqual({
+			beats: true,
+			cadenceKept: true,
+			behindNeverExpired: true,
+			stuckAged: true,
+			stuckLost: false,
+			behindLost: false,
+		});
+		releaseStuck?.();
+		releaseBehind?.();
+		await storage.drain();
+	}, 120_000);
+
+	it("FINDING 1: an unlocked lease never ages out while siblings are held, at the deployed pool size of two (the fixture's default)", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		// Expiry below two heartbeat intervals: one beat whose waiting phase overruns delays the next first
+		// pass past it, so the free lease, which only the first pass renews, ages out.
+		const paced = { expiryMs: 1000, heartbeatMs: 600 };
+		const heldIds = Array.from(
+			{ length: 8 },
+			(_, index) => `01a2a555-9191-7000-8000-0000000003${String(index).padStart(2, "0")}`,
+		);
+		const freeId = "01a2a555-9191-7000-8000-000000000399";
+		// The deployed pool size: two connections. The beat's waits must reserve from the same pool the content
+		// writes use, so a bound computed before reserve lets a queued wait run past the budget and delay the
+		// next first pass, which is the only thing that renews the free lease.
+		const storage = await db.open({ lease: paced });
+		const releases: Array<(() => void) | null | undefined> = [];
+		try {
+			for (const id of [...heldIds, freeId]) {
+				const file = sessionFile(db, id);
+				releases.push(await storage.acquireSessionClaim?.(id, file));
+				await storage.writeText(file, transcript(id, "row"));
+			}
+			await storage.drain();
+			const unlocks: Array<() => Promise<void>> = [];
+			for (const id of heldIds) unlocks.push(await db.lockLeaseRow(id));
+			let oldestFreeAge = 0;
+			try {
+				const deadline = performance.now() + paced.expiryMs * 4;
+				while (performance.now() < deadline) {
+					oldestFreeAge = Math.max(oldestFreeAge, (await db.leases(freeId))[0]?.ageMs ?? 0);
+					await Bun.sleep(30);
+				}
+			} finally {
+				for (const unlock of unlocks) await unlock();
+			}
+			expect({ neverExpired: oldestFreeAge < paced.expiryMs, lost: storage.sessionClaimLost?.(freeId) }).toEqual({
+				neverExpired: true,
+				lost: false,
+			});
+		} finally {
+			for (const release of releases) release?.();
+			await storage.drain();
+		}
+	}, 120_000);
+
+	it("the waiting order gives a starved row its turn: a target behind rows whose locks never clear still renews within its expiry", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		// The older rows are held for the whole test, so each beat's one wait is spent on one of them and times
+		// out, and under a deadline-only order
+		// a row that times out keeps its low validUntil and so keeps the front: the single slot never reaches
+		// the target. The target's own lock clears inside the bound, so a beat that does reach it renews it.
+		// One wait per beat (budget 250 ms), five beats per expiry: capacity is five waits an expiry, and three
+		// rows are contended, so a fair order can reach each within its expiry. A deadline-only order cannot: a
+		// held row times out, keeps its low validUntil, keeps the front, and the one slot never rotates off it.
+		const paced = { expiryMs: 2500, heartbeatMs: 500 };
+		const olderIds = Array.from(
+			{ length: 2 },
+			(_, index) => `01a2a555-9191-7000-8000-0000000008${String(index).padStart(2, "0")}`,
+		);
+		const targetId = "01a2a555-9191-7000-8000-000000000899";
+		let armed = false;
+		let targetLocked = false;
+		// Only the target is locked across each first pass (and freed inside the bound); the older rows are held
+		// continuously below. So the first pass takes neither, and only a wait can renew either.
+		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
+					targetLocked = true;
+					const unlock = await db.lockLeaseRow(targetId);
+					setTimeout(() => {
+						targetLocked = false;
+						void unlock();
+					}, 120);
+				}
+				return connection.unsafe(query, values);
+			},
+		});
+		const storage = await db.open({
+			lease: paced,
+			wrap: base => ({
+				options: base.options,
+				unsafe: (query, values) => base.unsafe(query, values),
+				transaction: callback => base.transaction(callback),
+				end: () => base.end?.() ?? Promise.resolve(),
+				...reserveWrapped(base, wrap),
+			}),
+		});
+		const releases: Array<(() => void) | null | undefined> = [];
+		const olderUnlocks: Array<() => Promise<void>> = [];
+		try {
+			// The older rows are claimed first, so a deadline order puts the target behind them.
+			for (const id of olderIds) {
+				releases.push(await storage.acquireSessionClaim?.(id, sessionFile(db, id)));
+				await storage.writeText(sessionFile(db, id), transcript(id, "older"));
+			}
+			releases.push(await storage.acquireSessionClaim?.(targetId, sessionFile(db, targetId)));
+			await storage.writeText(sessionFile(db, targetId), transcript(targetId, "target"));
+			await storage.drain();
+			for (const id of olderIds) olderUnlocks.push(await db.lockLeaseRow(id));
+			const before = (await heartbeatAt(db, targetId)) ?? 0;
+			armed = true;
+			const renewed = await until(
+				async () => ((await heartbeatAt(db, targetId)) ?? 0) > before,
+				paced.expiryMs * 2,
+				{ what: "the starved target to get its turn" },
+			).then(
+				() => true,
+				() => false,
+			);
+			const ageMs = (await db.leases(targetId))[0]?.ageMs ?? Number.POSITIVE_INFINITY;
+			armed = false;
+			expect({ renewed, insideExpiry: ageMs < paced.expiryMs, lost: storage.sessionClaimLost?.(targetId) }).toEqual({
+				renewed: true,
+				insideExpiry: true,
+				lost: false,
+			});
+		} finally {
+			armed = false;
+			for (const unlock of olderUnlocks) await unlock();
+			for (const release of releases) release?.();
+			await storage.drain();
+		}
+	}, 120_000);
+
+	it("the first pass renews a row that is free at the pass-1 instant, while siblings are held continuously, at the deployed pool size of two", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const paced = { expiryMs: 2000, heartbeatMs: 400 };
+		const chronicIds = Array.from(
+			{ length: 4 },
+			(_, index) => `01a2a555-9191-7000-8000-0000000002${String(index).padStart(2, "0")}`,
+		);
+		const victimId = "01a2a555-9191-7000-8000-000000000299";
+		// What this proves, and only this: the victim is NEVER locked, so every first pass's FOR UPDATE SKIP
+		// LOCKED can take it, and that alone keeps it fresh while four siblings are held continuously. It says
+		// nothing about a row briefly locked AT each first pass, which the first pass cannot take and which
+		// only a wait can reach; that case is the waiting queue's, below.
+		const storage = await db.open({ lease: paced });
+		const releases: Array<(() => void) | null | undefined> = [];
+		try {
+			for (const id of [...chronicIds, victimId]) {
+				const file = sessionFile(db, id);
+				releases.push(await storage.acquireSessionClaim?.(id, file));
+				await storage.writeText(file, transcript(id, "row"));
+			}
+			await storage.drain();
+			const chronicUnlocks: Array<() => Promise<void>> = [];
+			for (const id of chronicIds) chronicUnlocks.push(await db.lockLeaseRow(id));
+			let oldestVictimAge = 0;
+			try {
+				const deadline = performance.now() + paced.expiryMs * 3;
+				while (performance.now() < deadline) {
+					oldestVictimAge = Math.max(oldestVictimAge, (await db.leases(victimId))[0]?.ageMs ?? 0);
+					await Bun.sleep(40);
+				}
+			} finally {
+				for (const unlock of chronicUnlocks) await unlock();
+			}
+			expect({ neverExpired: oldestVictimAge < paced.expiryMs, lost: storage.sessionClaimLost?.(victimId) }).toEqual(
+				{ neverExpired: true, lost: false },
+			);
+		} finally {
+			for (const release of releases) release?.();
+			await storage.drain();
+		}
+	}, 120_000);
+
+	it("keeps its cadence, so an unlocked lease of the same store never ages out", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const ids = Array.from(
+			{ length: LOCKED },
+			(_, index) => `01a2a555-9191-7000-8000-0000000001${String(index).padStart(2, "0")}`,
+		);
+		const firstPasses: number[] = [];
+		let armed = false;
+		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				if (armed && query.includes("SKIP LOCKED")) firstPasses.push(performance.now());
+				return connection.unsafe(query, values);
+			},
+		});
+		const client = (base: SqlSessionStorageClient): SqlSessionStorageClient => ({
+			options: base.options,
+			unsafe: (query, values) => base.unsafe(query, values),
+			transaction: callback => base.transaction(callback),
+			end: () => base.end?.() ?? Promise.resolve(),
+			...reserveWrapped(base, wrap),
+		});
+		const storage = await db.open({ wrap: client, lease: PACED });
+		const releases: Array<(() => void) | null | undefined> = [];
+		for (const id of ids) {
+			const file = sessionFile(db, id);
+			releases.push(await storage.acquireSessionClaim?.(id, file));
+			await storage.writeText(file, transcript(id, "locked"));
+		}
+		const freeFile = sessionFile(db, ID);
+		releases.push(await storage.acquireSessionClaim?.(ID, freeFile));
+		await storage.writeText(freeFile, transcript(ID, "free"));
+		await storage.drain();
+		// Every sibling's row stays locked for the whole window, so each wait the beat makes for one runs its
+		// bound out. One beat's waits must still not push the next beat past this store's expiry.
+		const unlocks: Array<() => Promise<void>> = [];
+		for (const id of ids) unlocks.push(await db.lockLeaseRow(id));
+		armed = true;
+		let oldestFree = 0;
+		try {
+			const deadline = performance.now() + PACED.heartbeatMs * 8;
+			while (performance.now() < deadline) {
+				oldestFree = Math.max(oldestFree, (await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY);
+				await Bun.sleep(40);
+			}
+		} finally {
+			armed = false;
+			for (const unlock of unlocks) await unlock();
+		}
+		const gaps = firstPasses.slice(1).map((at, index) => at - (firstPasses[index] ?? at));
+		expect({
+			beats: firstPasses.length >= 4,
+			cadenceKept: gaps.every(gap => gap < PACED.expiryMs),
+			freeNeverExpired: oldestFree < PACED.expiryMs,
+			freeLost: storage.sessionClaimLost?.(ID),
+		}).toEqual({ beats: true, cadenceKept: true, freeNeverExpired: true, freeLost: false });
+		for (const release of releases) release?.();
+		await storage.drain();
+	}, 90_000);
+});
+
+describe.skipIf(!URL_ENV)("a lease id no statement may hold as a literal", () => {
+	it("is refreshed through the bound values, beside a canonical one, and sets no bound of its own", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, STALL_MS);
+		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: SHORT });
+		const canonical = sessionFile(db, ID);
+		const quoted = path.join(db.dir.path(), "sessions", "quoted.jsonl");
+		const releaseCanonical = await storage.acquireSessionClaim?.(ID, canonical);
+		const releaseQuoted = await storage.acquireSessionClaim?.(QUOTED_ID, quoted);
+		await storage.writeText(canonical, transcript(ID, "canonical"));
+		await storage.drain();
+		const canonicalBefore = await heartbeatAt(db, ID);
+		const quotedBefore = await heartbeatAt(db, QUOTED_ID);
+		state.armed = true;
+		await until(
+			async () => {
+				const now = await heartbeatAt(db, QUOTED_ID);
+				return now !== undefined && quotedBefore !== undefined && now > quotedBefore;
+			},
+			SHORT.heartbeatMs * 30,
+			{ what: "the mixed batch to be refreshed while the loop stalls" },
+		);
+		state.armed = false;
+		expect({
+			fired: state.fired > 0,
+			idleEnds: state.idleEnds,
+			canonicalAdvanced: ((await heartbeatAt(db, ID)) ?? 0) > (canonicalBefore ?? 0),
+			lost: storage.sessionClaimLost?.(QUOTED_ID),
+		}).toEqual({ fired: true, idleEnds: 0, canonicalAdvanced: true, lost: false });
+		releaseCanonical?.();
+		releaseQuoted?.();
+		await storage.drain();
+	}, 60_000);
+});
