@@ -30,8 +30,14 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/**
+ * `mcp` module protocol version advertised in the daemon's caps. A session
+ * uses a daemon only when its version is the same. 6 never follows a redirect
+ * of a `tools/call` and reports `requestSent` in its errors: a session on an
+ * older host could send a call again that already ran. Other builds used 2 to
+ * 5 for methods this one lacks, so it skips them.
+ */
+export const MCP_MODULE_VERSION = 6;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -273,10 +279,12 @@ const HostErrorData = type({
 	failure:
 		"'connect' | 'timeout' | 'eof' | 'reset' | 'malformed_response' | 'json_rpc' | 'http_status' | 'closed' | 'unknown'",
 	retryable: "boolean",
+	"requestSent?": "boolean",
 	"code?": "string | number",
 	"data?": "string",
 	"traceId?": "string",
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
+	"rpc?": { code: "number", message: "string", "data?": "unknown" },
 });
 
 /** `data` of a {@link MCP_HOST_ERROR_CODE} error: an {@link MCPTransportError}, field for field. */
@@ -284,19 +292,23 @@ export type McpHostErrorData = typeof HostErrorData.infer;
 
 /**
  * The JSON-RPC error a host sends a session for `error`: the server's own
- * error when it has one, else a {@link MCP_HOST_ERROR_CODE} envelope.
+ * error when it has one, else a {@link MCP_HOST_ERROR_CODE} envelope. A
+ * server error that failed a start the request never reached goes in the
+ * envelope too, since the bare error cannot say the request was not sent.
  */
 export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit): JsonRpcError {
-	if (error.rpc) return error.rpc;
+	if (error.rpc && error.requestSent) return error.rpc;
 	const data: McpHostErrorData = {
 		transport: error.transport,
 		stage: error.stage,
 		failure: error.failure,
 		retryable: error.retryable,
+		requestSent: error.requestSent,
 		code: error.code,
 		data: error.data,
 		traceId: error.traceId,
 		exit,
+		rpc: error.rpc,
 	};
 	return { code: MCP_HOST_ERROR_CODE, message: error.message, data };
 }
@@ -312,9 +324,11 @@ export function decodeHostError(error: JsonRpcError): MCPTransportError | undefi
 		failure: data.failure,
 		message: error.message,
 		retryable: data.retryable,
+		requestSent: data.requestSent,
 		code: data.code,
 		data: data.data,
 		traceId: data.traceId,
+		rpc: data.rpc,
 	});
 }
 

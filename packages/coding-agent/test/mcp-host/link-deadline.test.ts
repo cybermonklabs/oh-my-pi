@@ -387,16 +387,20 @@ describe("HostLink request deadlines and cancellation", () => {
 		link.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
 		const updates: MCPProgress[] = [];
 
-		const pending = link.request("tools/call", { name: "slow" }, { onProgress: update => updates.push(update) });
+		const pending = link.request(
+			"resources/read",
+			{ uri: "res://slow" },
+			{ onProgress: update => updates.push(update) },
+		);
 		const first = host.tunnel;
-		const original = await first.next("tools/call");
+		const original = await first.next("resources/read");
 		first.push({ id: original.id, error: encodeHostError(unauthorized()) });
 		const second = await host.attached(2);
-		const retry = await second.next("tools/call");
+		const retry = await second.next("resources/read");
 		// Progress for the request the server refused must not be taken for the retry's.
 		progress(original, 99);
 		progress(retry, 1);
-		second.push({ id: retry.id, result: { content: [] } });
+		second.push({ id: retry.id, result: { contents: [] } });
 		await pending;
 
 		expect(metaOf(retry).progressToken).not.toBe(metaOf(original).progressToken);

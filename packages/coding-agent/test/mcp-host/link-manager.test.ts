@@ -350,6 +350,9 @@ describe("MCPManager on a scripted host", () => {
 		refused.add(second);
 		fs.writeFileSync(tokenFile, "Bearer token-2");
 
+		// The refused call reached the server, so it is not sent again; the refresh serves the next one.
+		const refusedCall = await ping();
+		expect(refusedCall.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
 		const recovered = await ping();
 
 		expect(recovered.details?.isError).toBeFalsy();
@@ -389,6 +392,9 @@ describe("MCPManager on a scripted host", () => {
 				refresh: "refresh-2",
 				expires: Date.now() + 3_600_000,
 			});
+			// The refused call reached the server, so it is not sent again; the refreshed token serves the next one.
+			const refusedCall = await ping();
+			expect(refusedCall.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
 			const recovered = await ping();
 
 			expect(recovered.content[0]).toEqual({ type: "text", text: "pong" });
@@ -471,9 +477,10 @@ describe("MCPManager on a scripted host", () => {
 		await failed;
 		await settled();
 
-		// One refresh served the call; the refused reload ended the recovery instead of minting again.
-		expect(result.content[0]).toEqual({ type: "text", text: "pong" });
+		// One refresh moved the link; the refused reload ended the recovery instead of minting again.
+		expect(result.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
 		expect(host.tunnels).toHaveLength(2);
+		expect(host.tunnels[1]?.sent.filter(message => message.method === "tools/call")).toEqual([]);
 		expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
 	});
 

@@ -484,7 +484,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 			expect(server.seen[1].headers.get("Mcp-Param-Region")).toBe("eu-west-1");
 		});
 
-		it("gives up after the spec's bound when the server never answers the list", async () => {
+		it("gives up after the spec's bound when the server never answers the list, and never sends the call", async () => {
 			const server = serveSlowList();
 			const peer = await mcpUpstreams.start({ ...httpSpec(server.url), timeoutMs: 150 }, "modern", realDeps());
 			peers.push(peer);
@@ -495,7 +495,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 				"the fetch was not bounded",
 			);
 
-			expect(failure).toMatchObject({ failure: "timeout" });
+			expect(failure).toMatchObject({ failure: "timeout", requestSent: false });
 			expect(server.seen.map(entry => entry.body.method)).toEqual(["tools/list"]);
 			server.answer();
 		});

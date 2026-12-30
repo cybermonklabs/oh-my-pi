@@ -16,6 +16,7 @@
 import { isRecord, logger, postmortem, readSseEvents, readSseJson, sleepLong } from "@oh-my-pi/pi-utils";
 import {
 	createMCPJsonRpcError,
+	isMCPPreDispatchFetchError,
 	type MCPFailureStage,
 	MCPTransportError,
 	mcpTraceIdFromHeaders,
@@ -27,7 +28,7 @@ import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
-import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
+import { learnedMCPEndpoint, type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
 import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
@@ -92,6 +93,7 @@ function notConnected(): MCPTransportError {
 		failure: "closed",
 		message: "Transport not connected",
 		retryable: true,
+		requestSent: false,
 	});
 }
 
@@ -110,6 +112,8 @@ export class HttpUpstream implements MCPTransport {
 	readonly #mode: HttpUpstreamMode;
 	#connected = false;
 	#sessionId: string | null = null;
+	/** The endpoint a redirect moved the requests to, which tool calls reach without following one. */
+	#endpointUrl: string | undefined;
 	#sseConnection: AbortController | null = null;
 	readonly #requestIds = new RequestIdAllocator();
 	readonly #progressCallbacks = new Map<string | number, NonNullable<MCPRequestOptions["onProgress"]>>();
@@ -152,7 +156,7 @@ export class HttpUpstream implements MCPTransport {
 		const withVersion =
 			this.#protocolVersion === null ? generated : { "MCP-Protocol-Version": this.#protocolVersion, ...generated };
 		const request = mcpFetch(
-			this.#spec.url,
+			this.#endpointUrl ?? this.#spec.url,
 			init,
 			{ generated: withVersion, configured },
 			this.#spec.headerPolicy === "origin-locked",
@@ -504,9 +508,13 @@ export class HttpUpstream implements MCPTransport {
 		let accepted = false;
 		let traceId: string | undefined;
 
+		const toolCall = method === "tools/call";
 		try {
 			if (options?.onProgress) this.#progressCallbacks.set(id, options.onProgress);
-			const response = await this.#fetch({ method: "POST", body, signal }, generated);
+			const response = await this.#fetch(
+				{ method: "POST", body, signal, redirect: toolCall ? "manual" : undefined },
+				generated,
+			);
 			stage = "receive";
 			traceId = mcpTraceIdFromHeaders(response.headers);
 
@@ -521,6 +529,8 @@ export class HttpUpstream implements MCPTransport {
 				throw await this.#statusError(response, traceId);
 			}
 			accepted = true;
+			if (!toolCall)
+				this.#endpointUrl = await learnedMCPEndpoint(this.#endpointUrl ?? this.#spec.url, response, method);
 
 			const contentType = response.headers.get("Content-Type") ?? "";
 			if (contentType.includes("text/event-stream")) {
@@ -543,9 +553,10 @@ export class HttpUpstream implements MCPTransport {
 		} catch (error) {
 			if (signal.aborted) throw abortError(signal);
 			if (error instanceof Error && error.name === "AbortError") throw error;
-			const normalized = normalizeMCPTransportError(error, { transport: "http", stage, traceId });
+			const requestSent = !toolCall || stage !== "send" || !isMCPPreDispatchFetchError(error);
+			const normalized = normalizeMCPTransportError(error, { transport: "http", stage, traceId, requestSent });
 			// A reset or EOF can follow the server reading the POST; only a
-			// connection-establishment failure or a refusing status proves it was not processed.
+			// connection-establishment failure proves it was not processed.
 			const lost = normalized.failure === "reset" || normalized.failure === "eof";
 			throw accepted || lost ? nonRetryableMCPTransportError(normalized) : normalized;
 		} finally {
@@ -924,6 +935,7 @@ export class HttpUpstream implements MCPTransport {
 			}
 			this.#sessionId = null;
 		}
+		this.#endpointUrl = undefined;
 
 		const onClose = this.onClose;
 		this.onClose = undefined;
