@@ -203,7 +203,7 @@ Flow details:
 - Escape in summary prompt reopens tree selector
 - Custom prompt cancellation returns to summary choice
 - During summarization, UI shows a loader and binds Esc to `abortBranchSummary()`
-- If summarization aborts, tree selector reopens and no move is applied
+- If summarization aborts, tree selector reopens and no move is applied. An abort counts wherever it lands before the move is committed, and an error the key read or the provider returns after the abort is not shown.
 
 `navigateTree` internals:
 

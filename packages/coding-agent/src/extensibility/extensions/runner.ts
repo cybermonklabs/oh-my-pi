@@ -438,6 +438,11 @@ async function awaitDeliveryTurn(ready: Promise<void>, deadline: number): Promis
 	}
 }
 
+/** The abort a tree navigation's or a compaction's `session_before_*` event carries; undefined for every other event. */
+function cancellingSignal(event: RunnerEmitEvent): AbortSignal | undefined {
+	return event.type === "session_before_tree" || event.type === "session_before_compact" ? event.signal : undefined;
+}
+
 /**
  * Copies the enumerable symbol-keyed tags of `original` and of every object nested in it (a message's session entry
  * id, a streamed tool call's parse state on its block) onto `clone`, its `structuredClone`, which drops them.
@@ -2252,6 +2257,10 @@ export class ExtensionRunner {
 		}
 
 		const timeoutMs = handlerTimeoutForEvent(event.type);
+		// A tree navigation's or a compaction's abort (Escape during the branch summary, an abort of the compaction)
+		// ends the broadcast: after it the runner calls no handler and reads no field of a result a handler returned
+		// (its getters are extension code). The caller checks the same abort and reports the cancellation.
+		const eventAbort = cancellingSignal(event);
 		const turns = this.#reserveDeliveryTurns(extensions, event.type, timeoutMs);
 		try {
 			for (const ext of extensions) {
@@ -2268,7 +2277,9 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
+					if (eventAbort?.aborted) return undefined as RunnerEmitResult<TEvent>;
 					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
+					if (eventAbort?.aborted) return undefined as RunnerEmitResult<TEvent>;
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;

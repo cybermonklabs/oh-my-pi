@@ -35,6 +35,13 @@ function parseProbeResult(stdout: string): ProbeResult {
 	return { sourceBytes, rewrittenBytes, peakBytes, retainedBytes };
 }
 
+/**
+ * `systemd-run --user` reaches the user's service manager through `XDG_RUNTIME_DIR`, which the test preload
+ * removes from every test process (scripts/test-env.ts); without it the launcher finds no manager and exits
+ * non-zero before the probe starts. The probe gets the directory systemd gives the user, `/run/user/<uid>`.
+ */
+const USER_RUNTIME_DIR = `/run/user/${process.getuid?.() ?? 0}`;
+
 async function runProbe(mode: "plain" | "fail-closed"): Promise<ProbeResult> {
 	const proc = Bun.spawn(
 		[
@@ -51,7 +58,12 @@ async function runProbe(mode: "plain" | "fail-closed"): Promise<ProbeResult> {
 			mode,
 			String(SESSION_BYTES),
 		],
-		{ cwd: path.resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+		{
+			cwd: path.resolve(import.meta.dir, "../.."),
+			env: { ...process.env, XDG_RUNTIME_DIR: USER_RUNTIME_DIR },
+			stderr: "pipe",
+			stdout: "pipe",
+		},
 	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(proc.stdout).text(),

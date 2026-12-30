@@ -6,11 +6,11 @@
  * - Navigation to non-user messages
  * - Branch summarization during navigation
  * - Summary attachment at correct position in tree
- * - Abort handling during summarization
+ * - A branch summary abort that lands during the session_before_tree hook
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { createTestSession, e2eApiKey, type TestSessionContext } from "./utilities";
+import { createTestSession, e2eAnthropicModel, e2eApiKey, type TestSessionContext } from "./utilities";
 
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {
 	let ctx: TestSessionContext;
@@ -22,13 +22,19 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		treePreparationStarted = Promise.withResolvers<void>();
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => observeTreePreparation && eventType === "session_before_tree"),
-			emit: vi.fn().mockImplementation(async () => {
-				treePreparationStarted.resolve();
+			// A prompt emits agent_start and agent_end with no handler check, so only the tree event opens the gate.
+			emit: vi.fn().mockImplementation(async (event: { type: string }) => {
+				if (event.type === "session_before_tree") treePreparationStarted.resolve();
 				return undefined;
 			}),
+			// A prompt asks the runner these before each turn; each answers as a session with no extension does.
+			emitBeforeAgentStart: vi.fn(async () => undefined),
+			hasHandlersThatMaySwitchModel: vi.fn(() => false),
+			hasSessionApproval: vi.fn(() => false),
 		} as unknown as ExtensionRunner;
 		ctx = await createTestSession({
 			systemPrompt: ["You are a helpful assistant. Reply with just a few words."],
+			model: e2eAnthropicModel(),
 			settingsOverrides: { compaction: { keepRecentTokens: 1 } },
 			extensionRunner,
 		});
@@ -184,7 +190,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		expect(sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
 	}, 120000);
 
-	it("should handle abort during summarization", async () => {
+	it("should cancel the navigation when the summary is aborted during the session_before_tree hook", async () => {
 		const { session, sessionManager } = ctx;
 
 		// Build conversation
@@ -200,8 +206,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		const tree = sessionManager.getTree();
 		const rootNode = tree[0];
 
-		// Synchronize on the session_before_tree boundary: at this point the
-		// production abort controller exists, so aborting cannot race setup.
+		// Abort at the session_before_tree boundary, before the summary request starts. An abort at the other points
+		// of a navigation, the summary request among them, is in agent-session-tree-summary-abort.test.ts.
 		observeTreePreparation = true;
 		const navigationPromise = session.navigateTree(rootNode.entry.id, { summarize: true });
 		await treePreparationStarted.promise;
@@ -289,6 +295,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation -
 	beforeEach(async () => {
 		ctx = await createTestSession({
 			systemPrompt: ["You are a helpful assistant. Reply with just a few words."],
+			model: e2eAnthropicModel(),
 		});
 	});
 

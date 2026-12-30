@@ -28,6 +28,11 @@ import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-name
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import {
+	type BeforeCompactAbortPoint,
+	beforeCompactHookRunner,
+	readsAfterTheAbort,
+} from "./helpers/before-compact-hook";
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -103,7 +108,7 @@ describe("experimental context management", () => {
 		session = undefined;
 	});
 
-	async function createRolloverSession() {
+	async function createRolloverSession(extensionRunner?: unknown) {
 		const mock = createMockModel({
 			responses: [
 				{
@@ -147,6 +152,7 @@ describe("experimental context management", () => {
 			modelRegistry,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			builtInToolNames: BUILTIN_TOOL_NAMES,
+			extensionRunner: extensionRunner as never,
 		});
 		await session.setActiveToolsByName(tools.map(tool => tool.name));
 		return { session, manager, mock };
@@ -795,5 +801,81 @@ describe("experimental context management", () => {
 		} finally {
 			tempDir.removeSync();
 		}
+	});
+
+	/** A manual rollover whose stand-in session_before_compact hook lands the compaction's abort at `abortAt`. */
+	async function rollOverByHand(abortAt: BeforeCompactAbortPoint) {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		const manager = SessionManager.inMemory();
+		const seed = [
+			user("first task"),
+			assistant("first result ".repeat(512)),
+			user("second task"),
+			assistant("second result"),
+		];
+		for (const message of seed) manager.appendMessage(message);
+		const settings = Settings.isolated({
+			"compaction.experimentalContextManagement": true,
+			"compaction.keepRecentTokens": 1,
+		});
+		const { tools } = createRolloverTools(manager, settings);
+		const { hook, runner } = beforeCompactHookRunner(abortAt);
+		const live = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["test"], messages: seed, tools } }),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			builtInToolNames: BUILTIN_TOOL_NAMES,
+			extensionRunner: runner as never,
+		});
+		session = live;
+		hook.abort = () => void live.abortCompaction("the hook's abort");
+		const outcome = await live.compact().then(
+			() => "committed",
+			(error: unknown) => (error instanceof CompactionCancelledError ? "cancelled" : String(error)),
+		);
+		expect(hook.calls, "UNKNOWN: the session_before_compact hook was not called").toBe(1);
+		const compactions = manager.getEntries().filter(entry => entry.type === "compaction").length;
+		return { outcome, compactions, reads: hook.reads };
+	}
+
+	it("control: a manual rollover commits the compaction a session_before_compact hook supplies", async () => {
+		const row = await rollOverByHand("nowhere");
+		expect(row).toMatchObject({ outcome: "committed", compactions: 1 });
+		expect(row.reads).toEqual(expect.arrayContaining(["cancel", "compaction", "summary"]));
+		expect(readsAfterTheAbort(row.reads)).toEqual([]);
+	});
+
+	it("reads no field of the hook's answer after the hook lands the abort of a manual rollover", async () => {
+		expect(await rollOverByHand("the hook")).toEqual({ outcome: "cancelled", compactions: 0, reads: [] });
+	});
+
+	/** A new_context rollover whose stand-in session_before_compact hook lands the compaction's abort at `abortAt`. */
+	async function rollOverOnNewContext(abortAt: BeforeCompactAbortPoint) {
+		const { hook, runner } = beforeCompactHookRunner(abortAt);
+		const { session: live, manager } = await createRolloverSession(runner);
+		hook.abort = () => void live.abortCompaction("the hook's abort");
+		const ends: { aborted: boolean }[] = [];
+		live.subscribe(event => {
+			if (event.type === "auto_compaction_end") ends.push({ aborted: event.aborted });
+		});
+		await live.prompt("Implement the task; preserve the public API and do not deploy.");
+		await live.waitForIdle();
+		expect(hook.calls, "UNKNOWN: the session_before_compact hook was not called").toBe(1);
+		const compactions = manager.getEntries().filter(entry => entry.type === "compaction").length;
+		return { ends, compactions, reads: hook.reads };
+	}
+
+	it("control: a new_context rollover commits the compaction a session_before_compact hook supplies", async () => {
+		const row = await rollOverOnNewContext("nowhere");
+		expect(row).toMatchObject({ ends: [{ aborted: false }], compactions: 1 });
+		expect(row.reads).toEqual(expect.arrayContaining(["cancel", "compaction", "summary"]));
+		expect(readsAfterTheAbort(row.reads)).toEqual([]);
+	});
+
+	it("reads no field of the hook's answer after the hook lands the abort of a new_context rollover", async () => {
+		expect(await rollOverOnNewContext("the hook")).toEqual({ ends: [{ aborted: true }], compactions: 0, reads: [] });
 	});
 });

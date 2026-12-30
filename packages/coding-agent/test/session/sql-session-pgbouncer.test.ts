@@ -8,7 +8,8 @@
  * Runs when `OMP_TEST_PGBOUNCER_DSN` names a database through such a pool,
  * as `session-storage-postgres-pool.test.ts` runs when `OMP_TEST_POSTGRES_DSN`
  * is set. The store makes the CLI's default tables there, so the database
- * should be one no other test uses.
+ * should be one no other test uses. The test first checks that the DSN is such
+ * a pool: a DSN that names PostgreSQL itself fails it.
  */
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -20,12 +21,34 @@ import { transcript, until } from "./sql-session-lease-fixture";
 
 const PGBOUNCER_DSN = process.env.OMP_TEST_PGBOUNCER_DSN;
 
+interface BackendRow {
+	pid: number;
+}
+
 interface HeartbeatRow {
 	heartbeat_at: number | bigint | string;
 }
 
 describe.skipIf(!PGBOUNCER_DSN)("SQL session storage through a transaction-mode PgBouncer", () => {
 	it("opens the store, writes, takes a claim and heartbeats through PgBouncer", async () => {
+		// In transaction mode PgBouncer lends a server connection to a client for one transaction, then to the next
+		// client (most recently used first): two clients one after the other get the same backend. On PostgreSQL
+		// itself each client has a backend of its own.
+		const clients = [new SQL(PGBOUNCER_DSN ?? "", { max: 1 }), new SQL(PGBOUNCER_DSN ?? "", { max: 1 })];
+		const backends: number[] = [];
+		try {
+			for (const client of clients) {
+				const rows = (await client.unsafe("SELECT pg_backend_pid() AS pid")) as BackendRow[];
+				backends.push(Number(rows[0]?.pid));
+			}
+		} finally {
+			for (const client of clients) await client.end();
+		}
+		expect(Number.isInteger(backends[0]), `no backend pid: ${backends}`).toBe(true);
+		expect(backends[1], `two clients, two backends ${backends}: the DSN is not a transaction-mode pool`).toBe(
+			backends[0],
+		);
+
 		using dir = TempDir.createSync("@omp-sql-pgbouncer-");
 		const dsnFile = dir.join("dsn");
 		await Bun.write(dsnFile, PGBOUNCER_DSN ?? "");

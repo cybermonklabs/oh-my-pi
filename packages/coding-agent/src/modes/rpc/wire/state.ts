@@ -252,7 +252,15 @@ export const stateDefs = {
 			"The target was a user message: its text, for the editor; the leaf moved to its parent.",
 		),
 		"failuresAfterCommit?": FAILURES_AFTER_COMMIT,
+		"lostBashResult?": doc(
+			"LostBashResult",
+			"Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so it is not retried. The navigation is still cancelled; this names the result the session does not hold.",
+		),
 	},
+	LostBashResult: doc(
+		{ command: "string", error: doc("string", "The append's error message.") },
+		"A queued Bash result a flush did not record.",
+	),
 	TokenUsage: {
 		input: "number.integer",
 		output: "number.integer",
