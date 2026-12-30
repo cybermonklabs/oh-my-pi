@@ -3649,3 +3649,139 @@ describe("a cancel for the parent's name while its injection holds the claim", (
 		}, 30_000);
 	}
 });
+
+/** The failure text of {@link failureDuringFormatting}'s message: long enough that its sink spills it to an artifact. */
+const formattedFailure = "async IRC failure before a receipt";
+
+/** How many messages in `session`'s transcript carry the failure notice of {@link failureDuringFormatting}. */
+function formattedNotices(session: AgentSession): number {
+	return session.agent.state.messages.filter(message => JSON.stringify(message).includes(formattedFailure)).length;
+}
+
+/**
+ * `Root` and the sender `Sender` (spawned by `Root`, on a transcript file), each a real session on one manager. A
+ * message from `Sender` fails, and `Sender`'s sink holds the failure notice while it formats it (the notice spills to
+ * an artifact) until `finishFormatting`. `settled` resolves once a delivery attempt settled. With `holdReturn`, the
+ * attempt is held again once `Sender`'s sink returned, until `releaseReturn`; `returned` resolves with what it returned.
+ */
+async function failureDuringFormatting(options: { holdReturn?: boolean } = {}) {
+	const manager = new AsyncJobManager({});
+	cleanups.push(() => manager.dispose());
+	const tmp = TempDir.createSync("@omp-irc-notice-formatting-");
+	cleanups.push(() => tmp.removeSync());
+	const returned = Promise.withResolvers<unknown>();
+	const releaseReturn = Promise.withResolvers<void>();
+	cleanups.push(() => releaseReturn.resolve());
+	if (options.holdReturn) {
+		const original = manager.registerDeliverySink.bind(manager);
+		vi.spyOn(manager, "registerDeliverySink").mockImplementation((owner, sink, sinkOptions) =>
+			original(
+				owner,
+				async (...args) => {
+					const outcome = await sink(...args);
+					if (owner === "Sender") {
+						returned.resolve(outcome);
+						await releaseReturn.promise;
+					}
+					return outcome;
+				},
+				sinkOptions,
+			),
+		);
+	}
+	const root = realSession("Root", undefined, undefined, manager);
+	register("Root", root);
+	const owner = realSession(
+		"Sender",
+		undefined,
+		SessionManager.create(tmp.path(), tmp.path()),
+		manager,
+		undefined,
+		"Root",
+	);
+	register("Sender", owner, { parentId: "Root" });
+	const formatting = Promise.withResolvers<void>();
+	const finishFormatting = Promise.withResolvers<void>();
+	const settled = Promise.withResolvers<void>();
+	cleanups.push(() => finishFormatting.resolve());
+	cleanups.push(manager.onDeliverySettled(() => settled.resolve()));
+	const allocate = owner.sessionManager.allocateArtifactPath.bind(owner.sessionManager);
+	vi.spyOn(owner.sessionManager, "allocateArtifactPath").mockImplementationOnce(async (...args) => {
+		formatting.resolve();
+		await finishFormatting.promise;
+		return await allocate(...args);
+	});
+	const id = manager.register(
+		"message",
+		"failure",
+		async () => {
+			throw new Error(`${formattedFailure}${"z".repeat(32_768)}`);
+		},
+		{ ownerId: "Sender", ownerInstanceId: owner.instanceId, messageFailureOwners: owner.lineage, queued: true },
+	);
+	await formatting.promise;
+	expect(manager.getJob(id)?.status).toBe("failed");
+	expect(manager.isDeliveryPending(id)).toBe(true);
+	expect([formattedNotices(owner), formattedNotices(root)]).toEqual([0, 0]);
+	return { manager, tmp, root, owner, id, finishFormatting, settled, returned, releaseReturn };
+}
+
+/** Let every queued delivery settle, then both sessions' turns: the notices are in their transcripts then. */
+async function settleNotices(manager: AsyncJobManager, ...sessions: AgentSession[]): Promise<void> {
+	expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+	await Promise.all(sessions.map(session => session.settleAsyncWork()));
+	await Promise.all(sessions.map(session => session.waitForIdle()));
+}
+
+describe("a watch's suppression is no delivery", () => {
+	// If this regresses, a wait that starts while the sender's sink formats the notice makes the sink return as if it
+	// took the notice: the manager records the claim as delivered, the wait's end queues nothing again, and no
+	// transcript gets the notice. An acknowledgement still takes it.
+	for (const mode of ["unwatched", "interrupted", "acknowledged"] as const) {
+		it(`a wait that starts as the sender's sink formats the notice: ${mode}`, async () => {
+			const { manager, root, owner, id, finishFormatting, settled } = await failureDuringFormatting();
+			if (mode !== "unwatched") {
+				expect(manager.watchJobs([id])).toBe(1);
+				if (mode === "acknowledged") manager.acknowledgeDeliveries([id]);
+				// Held for the watch.
+				expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(0);
+			}
+			finishFormatting.resolve();
+			await settled.promise;
+			const claimBeforeUnwatch = manager.resultClaimHolder(id, manager.getJob(id)?.registration);
+			if (mode !== "unwatched") expect(manager.unwatchJobs([id])).toBe(1);
+			await settleNotices(manager, owner, root);
+			expect({ sender: formattedNotices(owner), ancestor: formattedNotices(root), claimBeforeUnwatch }).toEqual({
+				sender: mode === "acknowledged" ? 0 : 1,
+				ancestor: 0,
+				// The acknowledgement took the notice; the watch alone did not.
+				claimBeforeUnwatch: mode === "interrupted" ? undefined : "delivered",
+			});
+		}, 20_000);
+	}
+
+	for (const evict of [false, true]) {
+		it(`the wait ends after the sender's sink withheld the notice, before its attempt settles (evicted: ${evict})`, async () => {
+			// The wait's end finds the attempt in flight and queues nothing again; the attempt that withheld the notice
+			// sends it again as it settles, also when the end ran the eviction it held.
+			const { manager, root, owner, id, finishFormatting, returned, releaseReturn } = await failureDuringFormatting({
+				holdReturn: true,
+			});
+			expect(manager.watchJobs([id])).toBe(1);
+			if (evict) expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(0);
+			finishFormatting.resolve();
+			const outcome = await returned.promise;
+			expect(manager.unwatchJobs([id])).toBe(1);
+			const row = manager.getJob(id) !== undefined;
+			releaseReturn.resolve();
+			await settleNotices(manager, owner, root);
+			expect({ outcome, row, sender: formattedNotices(owner), ancestor: formattedNotices(root) }).toEqual({
+				// The sink withheld it (`DELIVERY_WITHHELD`).
+				outcome: "withheld",
+				row: !evict,
+				sender: 1,
+				ancestor: 0,
+			});
+		}, 20_000);
+	}
+});

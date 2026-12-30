@@ -321,8 +321,20 @@ export interface AsyncJobProcess {
  */
 export const DELIVERY_REFUSED = "refused";
 
-/** What a delivery sink returns: nothing once it took the result, or {@link DELIVERY_REFUSED}. */
-export type AsyncJobDeliveryOutcome = void | typeof DELIVERY_REFUSED;
+/**
+ * What a delivery sink returns when it put nothing in its conversation because the result's push was suppressed when
+ * it looked ({@link AsyncJobManagerApi.isDeliverySuppressed}): acknowledged, silent, or watched by a live `wait`. The
+ * job manager counts no delivery for a push a watch alone suppressed: the result stays owed until the wait takes it,
+ * or the watch ends and the push goes again ({@link AsyncJobManagerApi.unwatchJobs}). An acknowledged push was taken
+ * by whoever acknowledged it.
+ */
+export const DELIVERY_WITHHELD = "withheld";
+
+/**
+ * What a delivery sink returns: nothing once it took the result, {@link DELIVERY_REFUSED}, or
+ * {@link DELIVERY_WITHHELD}.
+ */
+export type AsyncJobDeliveryOutcome = void | typeof DELIVERY_REFUSED | typeof DELIVERY_WITHHELD;
 
 /** Delivery callback for a settled job's result text. */
 export type AsyncJobDeliverySink = (
@@ -1566,8 +1578,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched and not consumed are re-enqueued: a
-	 * completion, a failure, and a cancellation the job's own run reported ({@link AsyncJob.cancelledByRun}). A
+	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched and not consumed are re-enqueued, also
+	 * one whose attempt a sink withheld for the watch ({@link DELIVERY_WITHHELD}): a completion, a failure, and a
+	 * cancellation the job's own run reported ({@link AsyncJob.cancelledByRun}). A
 	 * cancellation the owner asked for stays silent, as it does when nothing watched the job. An eviction the watch
 	 * held runs then ({@link #evictionsAfterWatch}), after the re-enqueue, so a result the wait left keeps its delivery.
 	 */
@@ -3366,6 +3379,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
 			let outcome: AsyncJobDeliveryOutcome | "failed" = "failed";
+			let owed = false;
 			// Every step below touches the row under this id only while it is still this delivery's
 			// registration's: once retention or a retirement evicted it, a later job may hold the id.
 			try {
@@ -3385,6 +3399,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#handBackInjectionClaim(ref, delivery);
 					this.#refuseDelivery(delivery, sink);
 				}
+				// A sink that withheld the result put nothing in its conversation: a push a watch alone suppressed is
+				// still owed, and takes no claim below.
+				if (outcome === DELIVERY_WITHHELD) owed = this.#withholdDelivery(delivery);
 			} catch (error) {
 				// An injection that took the claim and then failed hands it back with the attempt.
 				this.#handBackInjectionClaim(ref, delivery);
@@ -3412,8 +3429,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#pruneRetired(delivery.registration);
 			}
 			const row = this.#deliveryRow(delivery);
-			// A refused result went on in `#refuseDelivery`: it takes no claim here and keeps the row's full retention.
-			const delivered = outcome !== "failed" && outcome !== DELIVERY_REFUSED;
+			// A refused result went on in `#refuseDelivery`, and an owed one waits for its watch or went again in
+			// `#withholdDelivery`: neither takes a claim here, and the row keeps its full retention.
+			const delivered = outcome !== "failed" && outcome !== DELIVERY_REFUSED && !owed;
 			if (delivered && row) {
 				// A sink that took the result without the claim (one that is not a session's, or a session that dropped a
 				// result of another kind than a message as it closed, retired with its conversation) holds it now. Either
@@ -3436,6 +3454,32 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#handBackInjectionClaim(ref: AsyncJobResultRef, delivery: AsyncJobDelivery): void {
 		const claim = this.#claimOf(ref);
 		if (claim?.holder === "delivered" && claim.registration === delivery.registration) this.#setClaim(ref, undefined);
+	}
+
+	/**
+	 * `delivery`'s sink withheld its result ({@link DELIVERY_WITHHELD}): the push was suppressed when it looked, and it
+	 * put nothing in its conversation. Returns whether the result is still owed: its push was not taken (acknowledged,
+	 * or silent), only watched. A push the watch still holds goes when the watch ends (`unwatchJobs`). A watch that
+	 * ended while the sink held the attempt queued nothing again, as the attempt was in flight: the push goes again
+	 * now, unless its registration was retired.
+	 */
+	#withholdDelivery(delivery: AsyncJobDelivery): boolean {
+		if (this.#isPushTaken(delivery)) return false;
+		if (!this.#isDeliveryDropped(delivery)) {
+			delivery.nextAttemptAt = Date.now();
+			this.#queueDelivery(delivery);
+		}
+		return true;
+	}
+
+	/**
+	 * Whether `delivery`'s push was taken, not only watched: acknowledged by a wait or a consume, or silent. Read from
+	 * the result the delivery kept once its row was evicted ({@link EvictedResult}), else from its row's id.
+	 */
+	#isPushTaken(delivery: AsyncJobDelivery): boolean {
+		if (delivery.evicted) return delivery.evicted.acknowledged;
+		const row = this.#deliveryRow(delivery);
+		return this.#suppressedDeliveries.has(delivery.jobId) || (row !== undefined && this.#silentResults.has(row));
 	}
 
 	/**
