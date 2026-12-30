@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -146,4 +146,196 @@ describe("isolated agent release", () => {
 			},
 		});
 	});
+
+	/**
+	 * Runs a patch-mode isolated agent, kept alive unless `oneShot`; `events` records the worktree's captures, commits
+	 * and removal (named so when a capture still reads it), and `worktreeRemoved` is called at the removal. `registered` runs in the executor once the agent is
+	 * registered, before its lifecycle step. `duringFirstCapture` runs while the run's first capture is held, and what
+	 * it returns is awaited before that capture goes on. `deferredCleanup` is handed on as the run's session cleanup
+	 * that outlived it, and `failed` makes the run's result a failure.
+	 */
+	async function patchRun(
+		id: string,
+		steps: {
+			registered?: () => void;
+			duringFirstCapture?: () => Promise<unknown>;
+			deferredCleanup?: Promise<void>;
+			failed?: boolean;
+			oneShot?: boolean;
+			worktreeRemoved?: () => void;
+		},
+	) {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-patch-run-"));
+		tempRoots.push(artifactsDir);
+		const result = taskResult(id, "task", { output: "done", durationMs: 1, requests: 0 });
+		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
+			mergedDir: "/repo/isolated",
+			backend: natives.IsoBackendKind.Rcopy,
+			fellBack: false,
+			fallbackReason: null,
+		});
+		vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue({
+			root: { repoRoot: "/repo", headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
+			nested: [],
+		});
+		/** Captures reading the worktree now. */
+		let reading = 0;
+		vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(async () => {
+			events.push(reading > 0 ? "worktree removed under a capture" : "worktree removed");
+			steps.worktreeRemoved?.();
+		});
+		const firstCapture = Promise.withResolvers<void>();
+		const finishFirstCapture = Promise.withResolvers<void>();
+		let captures = 0;
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockImplementation(async () => {
+			const capture = ++captures;
+			events.push(`capture ${capture}`);
+			reading++;
+			try {
+				if (capture === 1 && steps.duringFirstCapture) {
+					firstCapture.resolve();
+					await finishFirstCapture.promise;
+				}
+			} finally {
+				reading--;
+			}
+			return { rootPatch: patch, nestedPatches: [] };
+		});
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+			events.push("commit");
+			return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: patch, nestedPatches: [] };
+		});
+		const session = {
+			prepareForHeadlessAdvisorDrain: () => {},
+			waitForAdvisorCatchup: async () => true,
+			dispose: async () => {},
+		} as unknown as AgentSession;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			AgentRegistry.global().register({
+				id: options.id,
+				displayName: options.id,
+				kind: "sub",
+				session,
+				sessionFile: `/tmp/${options.id}.jsonl`,
+				status: "running",
+			});
+			steps.registered?.();
+			if (steps.deferredCleanup) options.onCleanupDeferred?.(steps.deferredCleanup);
+			await executorModule.finalizeSubagentLifecycle({
+				id: options.id,
+				session,
+				aborted: false,
+				keepAlive: !steps.oneShot,
+				isolated: true,
+				agentIdleTtlMs: 0,
+				maxIdleAgents: 0,
+				reviveSession: async () => session,
+				onRelease: options.onRelease,
+			});
+			return steps.failed ? { ...result, exitCode: 1, error: "the run failed" } : result;
+		});
+
+		const running = runIsolatedSubprocess({
+			baseOptions: executorOptions(id, { cwd: "/repo", keepAlive: !steps.oneShot }),
+			context: { repoRoot: "/repo" },
+			openWorkspace: nativeWorkspace(undefined),
+			agentId: id,
+			mergeMode: "patch",
+			artifactsDir,
+			buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
+		});
+		if (steps.duringFirstCapture) {
+			await Promise.race([
+				firstCapture.promise,
+				running.then(settled => {
+					throw new Error(`The run ended before its first capture: ${JSON.stringify(settled)}`);
+				}),
+			]);
+			try {
+				await steps.duringFirstCapture();
+			} finally {
+				finishFirstCapture.resolve();
+			}
+		}
+		return { settled: await running, patchPath: path.join(artifactsDir, `${id}.patch`) };
+	}
+
+	it("removes the worktree only after the run-end capture when the agent is released meanwhile", async () => {
+		// The agent is adopted before its run captures the worktree, so a release (its parent's, say) can come while
+		// that capture reads it. The release captured, committed and removed the worktree under the run-end capture,
+		// which then read a worktree being removed. The release now waits for the run's end, and then has no new work
+		// to commit.
+		const id = "ReleasedDuringCapture";
+		const { settled, patchPath } = await patchRun(id, {
+			duringFirstCapture: async () => {
+				expect(await AgentLifecycleManager.global().release(id)).toBe(true);
+			},
+		});
+
+		expect(settled.error).toBeUndefined();
+		expect(settled.patchPath).toBe(patchPath);
+		expect(await Bun.file(patchPath).text()).toBe(patch);
+		expect(events).toEqual(["capture 1", "capture 2", "worktree removed"]);
+	});
+
+	it("captures the run's patch before the worktree goes when its agent was removed before the lifecycle step", async () => {
+		// The child's session disposed itself during the run, so the executor finds no ref to adopt and calls the
+		// release hook itself, still inside the run. That release captured, committed and removed the worktree
+		// before the run-end capture read it.
+		const id = "RemovedBeforeAdoption";
+		const { settled, patchPath } = await patchRun(id, {
+			registered: () => {
+				expect(AgentRegistry.global().unregister(id)).toBe(true);
+			},
+		});
+
+		expect(AgentLifecycleManager.global().has(id)).toBe(false);
+		expect(settled.error).toBeUndefined();
+		expect(settled.patchPath).toBe(patchPath);
+		expect(await Bun.file(patchPath).text()).toBe(patch);
+		expect(events).toEqual(["capture 1", "capture 2", "worktree removed"]);
+	});
+
+	it.each([
+		["a kept-alive agent's queued release", false, ["capture 1", "commit", "worktree removed"]],
+		["a one-shot run's worktree cleanup", true, ["worktree removed"]],
+	] as const)(
+		"runs %s after the run's deferred cleanup fails with its worker gone",
+		async (_what, oneShot, expected) => {
+			// The run's session dispose outlived the run, and the link to the worker running it closed before it settled:
+			// the cleanup main was handed rejects. Nothing writes the worktree any more, so what waited for that cleanup
+			// must still capture and remove it.
+			const id = oneShot ? "OneShotCleanupLost" : "QueuedCleanupLost";
+			const deferred = Promise.withResolvers<void>();
+			const removed = Promise.withResolvers<"removed">();
+			const failed = Promise.withResolvers<"left behind">();
+			const unregisterSink = logger.registerLogSink(event => {
+				if (event.message === "Deferred cleanup failed" && event.context?.agentId === id)
+					failed.resolve("left behind");
+			});
+			try {
+				const { settled, patchPath } = await patchRun(id, {
+					// A kept-alive agent's session disposed itself, so its release only queues behind the run.
+					registered: oneShot
+						? undefined
+						: () => {
+								expect(AgentRegistry.global().unregister(id)).toBe(true);
+							},
+					deferredCleanup: deferred.promise,
+					failed: true,
+					oneShot,
+					worktreeRemoved: () => removed.resolve("removed"),
+				});
+				expect(settled.exitCode).toBe(1);
+				expect(events).not.toContain("worktree removed");
+
+				deferred.reject(new Error("worker link closed"));
+				expect(await Promise.race([removed.promise, failed.promise])).toBe("removed");
+				expect(events).toEqual([...expected]);
+				if (!oneShot) expect(await Bun.file(patchPath).text()).toBe(patch);
+			} finally {
+				unregisterSink();
+			}
+		},
+	);
 });
