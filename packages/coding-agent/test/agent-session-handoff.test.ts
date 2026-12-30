@@ -34,10 +34,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { fileToolSession } from "./helpers/Ucodingagen24";
+import { hideUncoveredGlyph, UNCOVERED_GLYPH } from "./helpers/uncovered-glyph";
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
-const UNRENDERABLE_SNAPCOMPACT_TEXT = "\u{378}".repeat(10);
+const UNRENDERABLE_SNAPCOMPACT_TEXT = UNCOVERED_GLYPH.repeat(10);
 const HANDOFF_TEXT = "## Goal\nContinue from here";
 const BASE_SETTINGS = {
 	"compaction.enabled": true,
@@ -447,6 +448,7 @@ describe("AgentSession handoff", () => {
 
 	describe("with a transcript snapcompact cannot render", () => {
 		beforeEach(() => {
+			hideUncoveredGlyph();
 			mockPreparation({
 				messagesToSummarize: [userMessage(UNRENDERABLE_SNAPCOMPACT_TEXT.repeat(100), 1)],
 				settings: { ...compactionModule.DEFAULT_COMPACTION_SETTINGS, strategy: "snapcompact" },

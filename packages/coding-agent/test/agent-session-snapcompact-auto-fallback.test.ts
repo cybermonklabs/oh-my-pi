@@ -10,9 +10,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream";
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { hideUncoveredGlyph, UNCOVERED_GLYPH } from "./helpers/uncovered-glyph";
 import { assistantMsg, userMsg } from "./utilities";
 
-const UNRENDERABLE = "\u{378}".repeat(100);
+const UNRENDERABLE = UNCOVERED_GLYPH.repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
 const AIML_CLAUDE = "claude-sonnet-4-5-20250929";
 
@@ -169,6 +170,7 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		["snapcompact after a failed OpenAI server compaction", "openai", "gpt-5", null, "snapcompact", 1, "reject"],
 		["soft when glyphs make snapcompact unsafe", "aimlapi", AIML_CLAUDE, undefined, "context-full", 1, "glyphs"],
 	] as const)("uses %s", async (_name, provider, id, methodOrder, action, calls, variant) => {
+		if (variant === "glyphs") hideUncoveredGlyph();
 		const seed: Message[] | undefined =
 			variant === "glyphs" ? [{ role: "user", content: UNRENDERABLE, timestamp: Date.now() }] : undefined;
 		const harness = createHarness({ provider, id, methodOrder, seed });
@@ -300,6 +302,7 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 	});
 
 	it("uses soft compaction for a default manual pass when no face covers the transcript", async () => {
+		hideUncoveredGlyph();
 		const seed: Message[] = [
 			{ role: "user", content: UNRENDERABLE, timestamp: 1 },
 			{ role: "user", content: "Keep this turn.", timestamp: 2 },
