@@ -85,7 +85,7 @@ import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { writeArtifact } from "./artifacts";
 import type { ModelRegistry } from "../config/model-registry";
@@ -105,6 +105,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown, HandoffResult, SessionHandoffOptions } from "./agent-session-types";
 import { findCompactMode } from "./compact-modes";
+import type { HandoffPass } from "./session-handoff";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	type CompactionMethod,
@@ -511,6 +512,9 @@ class ManualCompactionNoOpError extends Error {
 	}
 }
 
+/** A manual handoff's refusal of a branch with fewer than two messages; `/handoff` shows it as a warning. */
+export const NOTHING_TO_HAND_OFF = "Nothing to hand off (no messages yet)";
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -701,6 +705,8 @@ export interface SessionMaintenanceHost {
 		preserveCompaction?: boolean;
 	}): Promise<void>;
 	abortHandoff(): void;
+	/** Open the pass that {@link abortHandoff} reaches for one manual handoff before its generation starts. */
+	beginHandoffPass(): HandoffPass;
 }
 
 /** How a model reads a snapcompact archive: whether it may read reasoning and whether it takes images. */
@@ -2636,6 +2642,11 @@ export class SessionMaintenance {
 		if (this.isCompacting) throw new Error("Compaction already in progress");
 		const cleanup = Promise.withResolvers<void>();
 		this.#handoffCleanup = cleanup.promise;
+		// Abort and Esc reach this handoff through the pass while no generation runs yet: the history read and the
+		// preparation below. A refused call above opens none.
+		const pass = this.#host.beginHandoffPass();
+		// Set just before the commit: a failure after it is the commit's own, never a cancellation.
+		let committing = false;
 		try {
 			// Claim first, cancel second, as `compact()` does. `cancelSpeculation()` fires the speculative side
 			// request's abort signal on this stack, so an abort listener runs inside this call: with the claim
@@ -2652,14 +2663,15 @@ export class SessionMaintenance {
 			// the claim existed and installs its controller when the read returns. So ask again here, for the
 			// other controllers and never for this handoff's own claim, which is the thing being held.
 			if (!this.#host.sessionManager.isHistoryLoaded()) {
-				await this.#host.sessionManager.loadHistory();
+				// Only this handoff stops waiting on an abort: the read goes on, and other waiters still share it.
+				await untilAborted(pass.signal, () => this.#host.sessionManager.loadHistory());
 				if (this.#compactionAbortController !== undefined || this.#autoCompactionAbortController !== undefined) {
 					throw new Error("Compaction already in progress");
 				}
 			}
 			const entries = this.#host.sessionManager.getBranch();
 			const messageCount = entries.filter(e => e.type === "message").length;
-			if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
+			if (messageCount < 2) throw new Error(NOTHING_TO_HAND_OFF);
 			const compactionSettings = this.#compactionSettings;
 			const preparation = prepareCompaction(
 				entries,
@@ -2668,9 +2680,14 @@ export class SessionMaintenance {
 				this.#tokenizer,
 			);
 			if (!preparation) throw new Error("Nothing to hand off (already compacted)");
+			// An abort with no read pending (a speculation's abort listener during `cancelSpeculation()`) stops here.
+			pass.throwIfAborted();
 			const result = await this.#host.generateHandoffDocument(customInstructions, options);
+			// An abort that arrived after generation returned still cancels: nothing is committed yet.
+			pass.throwIfAborted();
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
+			committing = true;
 			await this.#commitCompactionEntry({
 				summary,
 				shortSummary: undefined,
@@ -2684,7 +2701,12 @@ export class SessionMaintenance {
 				advisorResetReason: "handoff",
 			});
 			return result;
+		} catch (error) {
+			// An aborted handoff reports the abort's reason, whatever the interrupted step threw.
+			if (!committing) pass.throwIfAborted();
+			throw error;
 		} finally {
+			pass.end();
 			this.#handoffCleanup = undefined;
 			cleanup.resolve();
 		}

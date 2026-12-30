@@ -4661,6 +4661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			continueInNewRun: source => this.#continueInNewRun(source),
 			abort: options => this.abort(options),
 			abortHandoff: () => this.abortHandoff(),
+			beginHandoffPass: () => this.#handoff.beginPass(this.#disposeAbortController.signal),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(

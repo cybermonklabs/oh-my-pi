@@ -17,6 +17,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { HandoffResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/session-handoff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -1434,6 +1435,57 @@ describe("AgentSession handoff", () => {
 		expect(session.isGeneratingHandoff).toBe(false);
 	});
 
+	it("reports a commit that fails after an Esc as the commit's failure, not as a cancellation", async () => {
+		// Once the handoff starts its commit, an Esc no longer decides its outcome: the commit may already have written
+		// its entry, so its own failure surfaces. Guard for the `committing` flag: without it the handoff's claim pass
+		// would report the Esc's "Handoff cancelled" in place of the commit's error.
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue");
+		const appendFailure = new Error("compaction append failed");
+		const append = vi.spyOn(sessionManager, "appendCompaction").mockImplementation(() => {
+			void session.abortCompaction();
+			throw appendFailure;
+		});
+
+		await expect(session.handoff()).rejects.toThrow("compaction append failed");
+		expect(append).toHaveBeenCalledTimes(1);
+		expect(session.isCompacting).toBe(false);
+	});
+
+	for (const kind of ["abort with a reason", "abort", "abortCompaction"] as const) {
+		it(`cancels the handoff when ${kind} arrives after generation returned and before the commit`, async () => {
+			// Generation's own controller is gone once it returns; the handoff's claim pass still decides until the
+			// commit starts, so nothing is committed and the interrupt's reason is reported.
+			const reason = "Harness stopped after the handoff generated";
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue");
+			const generate = SessionHandoff.prototype.generateDocument;
+			let stop: Promise<void> | undefined;
+			vi.spyOn(SessionHandoff.prototype, "generateDocument").mockImplementation(async function (
+				this: SessionHandoff,
+				...args: Parameters<typeof generate>
+			) {
+				const result = await generate.apply(this, args);
+				if (kind === "abort with a reason") stop = session.abort({ reason });
+				else if (kind === "abort") stop = session.abort();
+				else void session.abortCompaction();
+				return result;
+			});
+			const compactionsBefore = sessionManager.getEntries().filter(entry => entry.type === "compaction").length;
+
+			const expected =
+				kind === "abort with a reason"
+					? reason
+					: kind === "abort"
+						? "Handoff aborted by session"
+						: "Handoff cancelled";
+			await expect(session.handoff()).rejects.toThrow(expected);
+			await stop;
+			expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(
+				compactionsBefore,
+			);
+			expect(session.isCompacting).toBe(false);
+		});
+	}
+
 	it("auto-triggered handoff returns undefined on empty generation for context-full fallback", async () => {
 		// Auto-handoff is best-effort: an empty document must NOT throw so maintenance
 		// can fall back to context-full compaction (see runAutoCompaction).
@@ -1721,4 +1773,138 @@ describe("AgentSession handoff", () => {
 		expect(await handoff).toBe("Compaction already in progress");
 		expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
 	}, 15_000);
+
+	for (const kind of ["abortCompaction", "abort"] as const) {
+		it(`cancels the handoff before its generation when a speculation's abort listener calls ${kind}()`, async () => {
+			// The history is loaded, so the handoff reads nothing: between its claim and its generation only
+			// `cancelSpeculation()` runs, and its abort listener runs on the handoff's stack. An interrupt sent from
+			// there must reach the handoff's claim: no generation starts, nothing is committed, the claim is released.
+			const listenerReason = "stopped from the speculation listener";
+			const originalPrePrompt = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+			let maintenance: SessionMaintenance | undefined;
+			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async function (
+				this: SessionMaintenance,
+				messages: Parameters<typeof originalPrePrompt>[0],
+			) {
+				maintenance = this;
+				await originalPrePrompt.call(this, messages);
+			});
+			const mainStream = createMockModel({
+				responses: [{ content: ["seeded speculation"] }, { content: ["ordinary reply"] }],
+			});
+			const speculationStarted = Promise.withResolvers<void>();
+			const outerGenerating = Promise.withResolvers<void>();
+			const outerFinish = Promise.withResolvers<string>();
+			const generated: string[] = [];
+			let stop: Promise<void> | undefined;
+			let aborts = 0;
+			const sideStream = createMockModel({
+				handler: async (context, options) => {
+					const last = JSON.stringify(context.messages.at(-1));
+					if (last.includes("listener-outer")) {
+						generated.push("outer");
+						outerGenerating.resolve();
+						return { content: [await outerFinish.promise] };
+					}
+					generated.push("speculation");
+					const signal = options?.signal;
+					if (!signal) throw new Error("Expected the speculation's signal");
+					const aborted = Promise.withResolvers<void>();
+					signal.addEventListener(
+						"abort",
+						() => {
+							aborts += 1;
+							if (kind === "abort") stop = session.abort({ reason: listenerReason });
+							else void session.abortCompaction();
+							aborted.resolve();
+						},
+						{ once: true },
+					);
+					speculationStarted.resolve();
+					await aborted.promise;
+					return { content: ["discarded speculation"] };
+				},
+			});
+			const sessionFile = sessionManager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file");
+			await session.dispose();
+			sessionManager = await SessionManager.open(sessionFile, tempDir.path());
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					streamFn: mainStream.stream,
+					getApiKey: () => "test-key",
+					convertToLlm: compactionModule.defaultConvertToLlm,
+				}),
+				sessionManager,
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": true,
+					"compaction.keepRecentTokens": 1,
+					"compaction.thresholdTokens": 50_000,
+					"compaction.modelThresholdsEnabled": false,
+					"compaction.methodOrder": ["handoff"],
+				}),
+				modelRegistry,
+				obfuscator,
+				sideStreamFn: sideStream.stream,
+			});
+			let outer: Promise<HandoffResult | undefined> | undefined;
+			try {
+				await session.prompt("arm background handoff");
+				await drainMaintenance();
+				if (!maintenance) throw new Error("The prompt did not reach pre-prompt maintenance");
+				maintenance.maybeStartSpeculativeCompaction(49_000, 100_000);
+				expect(session.compactionSpeculation).toBe("running");
+				const speculationCompletion = maintenance.speculationCompletion;
+				if (!speculationCompletion) throw new Error("Expected a speculative completion");
+				await Promise.race([
+					speculationStarted.promise,
+					speculationCompletion.then(() => {
+						throw new Error("The speculation ended before it installed its abort listener");
+					}),
+				]);
+				const historyLoaded = sessionManager.isHistoryLoaded();
+
+				outer = session.handoff("listener-outer");
+				void outer.catch(() => {});
+				const first = await Promise.race([
+					outerGenerating.promise.then(() => "generation started"),
+					outer.then(
+						() => "resolved",
+						() => "rejected",
+					),
+				]);
+				outerFinish.resolve("## Goal\nouter summary");
+				const outcome = await outer.then(
+					result => ({ status: "resolved", document: result?.document }),
+					(cause: unknown) => ({
+						status: "rejected",
+						message: cause instanceof Error ? cause.message : String(cause),
+					}),
+				);
+				await stop;
+				const compactions = sessionManager.getBranch().filter(entry => entry.type === "compaction").length;
+				console.log(
+					"handoff-claim listener",
+					JSON.stringify({ kind, historyLoaded, aborts, first, outcome, generated, compactions }),
+				);
+				expect(historyLoaded).toBe(true);
+				expect(aborts).toBe(1);
+				expect(first).toBe("rejected");
+				expect(outcome).toEqual({
+					status: "rejected",
+					message: kind === "abort" ? listenerReason : "Handoff cancelled",
+				});
+				expect(generated).toEqual(["speculation"]);
+				expect(compactions).toBe(0);
+				expect(session.isCompacting).toBe(false);
+			} finally {
+				outerFinish.resolve("## Goal\nouter summary");
+				await outer?.catch(() => {});
+				await stop;
+			}
+		}, 15_000);
+	}
 });

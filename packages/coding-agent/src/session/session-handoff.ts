@@ -30,6 +30,18 @@ function throwIfHandoffAborted(signal: AbortSignal): void {
 	throw new Error("Handoff aborted by session");
 }
 
+/**
+ * One manual handoff's window from its claim to its commit. Generation has its own controller; the pass is what
+ * {@link SessionHandoff.abortHandoff} reaches before generation starts (the history read, the preparation).
+ */
+export interface HandoffPass {
+	readonly signal: AbortSignal;
+	/** Throws the reason the handoff was aborted with, as generation reports it. */
+	throwIfAborted(): void;
+	/** Ends the pass: a later abort no longer reaches it. */
+	end(): void;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionHandoffHost {
 	agent: Agent;
@@ -60,16 +72,39 @@ export interface SessionHandoffHost {
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
 export class SessionHandoff {
 	#handoffAbortController: AbortController | undefined;
+	readonly #passes = new Set<AbortController>();
 	readonly #host: SessionHandoffHost;
 
 	constructor(host: SessionHandoffHost) {
 		this.#host = host;
 	}
 	/**
-	 * Cancel in-progress handoff generation, preserving a harness-provided reason.
+	 * Cancel the in-progress handoff, preserving a harness-provided reason: every open pass
+	 * ({@link beginPass}), then generation, with the same reason.
 	 */
 	abortHandoff(reason?: Error): void {
+		for (const pass of this.#passes) pass.abort(reason);
 		this.#handoffAbortController?.abort(reason);
+	}
+
+	/**
+	 * Open a pass for one manual handoff; the caller ends it when the handoff settles. `linked` (the session's disposal
+	 * signal) aborts the pass with its own reason, so a session that starts disposing stops a handoff still reading.
+	 */
+	beginPass(linked?: AbortSignal): HandoffPass {
+		const controller = new AbortController();
+		this.#passes.add(controller);
+		const onLinkedAbort = () => controller.abort(linked?.reason);
+		if (linked?.aborted) onLinkedAbort();
+		else linked?.addEventListener("abort", onLinkedAbort, { once: true });
+		return {
+			signal: controller.signal,
+			throwIfAborted: () => throwIfHandoffAborted(controller.signal),
+			end: () => {
+				linked?.removeEventListener("abort", onLinkedAbort);
+				this.#passes.delete(controller);
+			},
+		};
 	}
 
 	/**
