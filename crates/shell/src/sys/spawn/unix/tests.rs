@@ -1196,7 +1196,13 @@ fn measured_spawns_end_as_their_program() {
 			let mut program = child_of(p.pid() as i32);
 			// The spawn returns once the program's exec has closed the helper's
 			// pipe. The kernel gives the process its new name only after that.
+			// A child that keeps its helper's name fails after 20 s.
+			let named = std::time::Instant::now();
 			while program.name == helper {
+				assert!(
+					named.elapsed() < Duration::from_secs(20),
+					"the helper {helper}'s child kept its name for 20 s"
+				);
 				let Some(now) = proc::info(program.pid) else {
 					break;
 				};
