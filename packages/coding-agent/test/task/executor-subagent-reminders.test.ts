@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AgentBusyError, type AgentTelemetryConfig, type Tracer } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -9,9 +10,15 @@ import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+	type PromptOptions,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
+	type ExecutorOptions,
 	finalizeSubprocessOutput,
 	runSubagentFollowUpTurn,
 	runSubprocess,
@@ -45,6 +52,7 @@ function createAssistantStopMessage(text: string): AssistantMessage {
 	};
 }
 
+/** Mock session; `extra` property descriptors (getters included) are copied onto it. */
 function createMockSession(
 	onPrompt: (params: {
 		text: string;
@@ -53,6 +61,7 @@ function createMockSession(
 		emit: (event: AgentSessionEvent) => void;
 		state: { messages: AssistantMessage[] };
 	}) => void | Promise<void>,
+	extra: object = {},
 ): AgentSession {
 	const listeners: Array<(event: AgentSessionEvent) => void> = [];
 	const state = { messages: [] as AssistantMessage[] };
@@ -91,7 +100,19 @@ function createMockSession(
 		hasPendingAsyncWork: () => false,
 	};
 
+	Object.defineProperties(session, Object.getOwnPropertyDescriptors(extra));
 	return session as unknown as AgentSession;
+}
+
+/** A final-message reminder asks for the message and keeps the run's tools: it pins no tool choice. */
+const FINAL_MESSAGE_REMINDER = { asksForFinalMessage: true, synthetic: true, toolChoice: undefined };
+
+function finalMessageReminderShape({ text, options }: { text: string; options?: PromptOptions }) {
+	return {
+		asksForFinalMessage: text.includes("Your final message is your result"),
+		synthetic: options?.synthetic,
+		toolChoice: options?.toolChoice,
+	};
 }
 
 function createSessionResult(session: AgentSession): CreateAgentSessionResult {
@@ -790,8 +811,10 @@ describe("runSubprocess yield reminders", () => {
 		expect(result.output).toBe(report);
 	});
 
-	it("rejects prose after a locally runnable tool call in a stop turn", async () => {
-		const session = createMockSession(({ emit, state }) => {
+	it("reminds, then rejects prose after a locally runnable tool call in a stop turn", async () => {
+		const sent: Array<{ text: string; options?: PromptOptions }> = [];
+		const session = createMockSession(({ text, options, emit, state }) => {
+			sent.push({ text, options });
 			const unfinished = createAssistantStopMessage("");
 			unfinished.content = [
 				{ type: "toolCall", id: "tool-read", name: "read", arguments: { path: "src/auth.ts" } },
@@ -805,14 +828,17 @@ describe("runSubprocess yield reminders", () => {
 
 		const result = await runSubprocess({ ...baseOptions, id: "subagent-local-tool-prose", structured: false });
 
+		// Asked twice for the final message it owes before the empty end is reported. Each reminder
+		// keeps the run's tools: it pins no tool choice.
+		expect(sent.slice(1).map(finalMessageReminderShape)).toEqual([FINAL_MESSAGE_REMINDER, FINAL_MESSAGE_REMINDER]);
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
 	});
 
-	it("fails an unstructured run that ends without a final message", async () => {
-		const prompts: string[] = [];
-		const session = createMockSession(({ text, emit, state }) => {
-			prompts.push(text);
+	it("reminds, then fails an unstructured run that ends without a final message", async () => {
+		const sent: Array<{ text: string; options?: PromptOptions }> = [];
+		const session = createMockSession(({ text, options, emit, state }) => {
+			sent.push({ text, options });
 			const empty = createAssistantStopMessage("");
 			state.messages.push(empty);
 			emit({ type: "message_end", message: empty });
@@ -821,7 +847,8 @@ describe("runSubprocess yield reminders", () => {
 
 		const result = await runSubprocess({ ...baseOptions, id: "subagent-prose-empty", structured: false });
 
-		expect(prompts).toHaveLength(1);
+		// Asked twice for the final message it owes before the empty end is reported.
+		expect(sent.slice(1).map(finalMessageReminderShape)).toEqual([FINAL_MESSAGE_REMINDER, FINAL_MESSAGE_REMINDER]);
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
 	});
@@ -1644,4 +1671,641 @@ describe("runSubprocess telemetry propagation", () => {
 		expect(createAgentSessionSpy).toHaveBeenCalledTimes(1);
 		expect(createAgentSessionSpy.mock.calls[0]?.[0]?.telemetry).toBeUndefined();
 	});
+});
+
+describe("runSubprocess without a yield tool, after a turn with no final message", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	type PromptCtx = Parameters<Parameters<typeof createMockSession>[0]>[0];
+
+	const report = "## Result\nThe scanner reads the roster from the ConfigMaps.";
+	const refusal = { spent: 1, cap: 1, message: "Cost cap reached" };
+	let toolCallSeq = 0;
+
+	/** A turn that ends on a tool call: its prose is narration, not a report. */
+	function working(): AssistantMessage {
+		return {
+			...createAssistantStopMessage(""),
+			content: [
+				{ type: "text", text: "Reading the sessions directory." },
+				{ type: "toolCall", id: `tool-${++toolCallSeq}`, name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		};
+	}
+
+	/** Records `turns` as one loop of the run. */
+	function loop({ emit, state }: PromptCtx, ...turns: AssistantMessage[]): void {
+		for (const turn of turns) {
+			state.messages.push(turn);
+			emit({ type: "message_end", message: turn });
+		}
+		emit({ type: "agent_end", messages: turns });
+	}
+
+	/** The session's retry gave up on the last turn: the empty-stop retry cap dropped it. */
+	function recoveryGivesUp({ emit }: PromptCtx): void {
+		emit({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 3,
+			finalError: "Assistant returned empty stop after retry cap",
+		} as AgentSessionEvent);
+	}
+
+	/**
+	 * Runs an unstructured subagent on a mock session whose prompts `onPrompt` answers. `prompts` lists
+	 * what the run was sent, read from each prompt's options: "task", "reminder" for a final-message
+	 * reminder (synthetic, with the run's tools), "wrap-up" for the tool-less budget wrap-up.
+	 */
+	async function runUnstructured(
+		onPrompt: (ctx: PromptCtx) => void,
+		extra: object = {},
+		overrides: Partial<ExecutorOptions> = {},
+	) {
+		const prompts: string[] = [];
+		const session = createMockSession(ctx => {
+			const { options } = ctx;
+			prompts.push(!options?.synthetic ? "task" : options.toolChoice === "none" ? "wrap-up" : "reminder");
+			onPrompt(ctx);
+		}, extra);
+		mockCreateAgentSession(session);
+		const result = await runSubprocess({
+			cwd: "/tmp",
+			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+			task: "do work",
+			index: 0,
+			id: "subagent-empty-final",
+			settings: Settings.isolated(),
+			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			enableLsp: false,
+			structured: false,
+			...overrides,
+		});
+		return {
+			prompts,
+			exitCode: result.exitCode,
+			aborted: result.aborted,
+			output: result.output,
+			stderr: result.stderr,
+		};
+	}
+
+	const budget = (requests: number) => ({ settings: Settings.isolated({ "task.softRequestBudget": requests }) });
+
+	it("returns the answer a run gives once reminded after going idle on a tool call", async () => {
+		const sent: Array<{ text: string; options?: PromptOptions }> = [];
+		const observed = await runUnstructured(ctx => {
+			sent.push({ text: ctx.text, options: ctx.options });
+			loop(ctx, ctx.promptIndex === 1 ? working() : createAssistantStopMessage(report));
+		});
+		expect(observed).toEqual({
+			prompts: ["task", "reminder"],
+			exitCode: 0,
+			aborted: false,
+			output: report,
+			stderr: "",
+		});
+		// The reminder is the agent's own synthetic turn.
+		expect(sent[1]?.options?.attribution).toBe("agent");
+	});
+
+	it("asks a run that stays silent twice, numbering each reminder, then reports the empty end", async () => {
+		const texts: string[] = [];
+		const observed = await runUnstructured(ctx => {
+			texts.push(ctx.text);
+			loop(ctx, working());
+		});
+		expect(observed).toMatchObject({
+			prompts: ["task", "reminder", "reminder"],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+		expect(texts.slice(1).map(text => /Reminder (\d) of (\d)\./.exec(text)?.slice(1))).toEqual([
+			["1", "2"],
+			["2", "2"],
+		]);
+	});
+
+	it("asks a run whose session holds no assistant turn at all", async () => {
+		// No assistant message to read a stop reason from: no reason of its own, so it is asked.
+		const observed = await runUnstructured(({ emit }) => emit({ type: "agent_end", messages: [] }));
+		expect(observed).toMatchObject({
+			prompts: ["task", "reminder", "reminder"],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+	});
+
+	it("asks a run whose session holds the tool result, and reports the empty end if it stays silent", async () => {
+		const observed = await runUnstructured(ctx => {
+			if (ctx.promptIndex > 1) return;
+			// The 429 shape: the tool ran and its result is in the session; the turn after it was removed.
+			const work = working();
+			const call = work.content[1] as { id: string; name: string };
+			ctx.state.messages.push(work);
+			ctx.emit({ type: "message_end", message: work });
+			const toolResult = {
+				role: "toolResult" as const,
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text" as const, text: "file contents" }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			ctx.emit({ type: "message_end", message: toolResult });
+			ctx.emit({ type: "agent_end", messages: [work, toolResult] });
+		});
+		expect(observed).toMatchObject({
+			prompts: ["task", "reminder", "reminder"],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+	});
+
+	it("waits for owner work still pending instead of asking, and returns the answer its result brings", async () => {
+		let pending = true;
+		let first: PromptCtx | undefined;
+		// A background job holds the run open; its delivered result wakes a loop that answers.
+		const observed = await runUnstructured(
+			ctx => {
+				first = ctx;
+				loop(ctx, working());
+			},
+			{
+				hasPendingAsyncWork: () => pending,
+				settleAsyncWork: async () => {
+					if (!pending || !first) return;
+					loop(first, createAssistantStopMessage(report));
+					pending = false;
+				},
+			},
+		);
+		expect(observed).toEqual({ prompts: ["task"], exitCode: 0, aborted: false, output: report, stderr: "" });
+	});
+
+	it("asks two times over the whole run, not again after owner work settles", async () => {
+		let prompted = 0;
+		let settles = 0;
+		// One owner job is still pending when the reminders run out; settling it sends the drive around
+		// the barrier, and so into the reminders, once more.
+		const observed = await runUnstructured(
+			ctx => {
+				prompted = ctx.promptIndex;
+				loop(ctx, working());
+			},
+			{
+				hasPendingAsyncWork: () => prompted >= 3 && settles === 0,
+				settleAsyncWork: async () => {
+					settles += 1;
+				},
+			},
+		);
+		expect({ settles, ...observed }).toMatchObject({
+			settles: 1,
+			prompts: ["task", "reminder", "reminder"],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+	});
+
+	it.each([
+		["a provider error", "error"],
+		["a stop", "aborted"],
+	] as const)("does not ask a run whose last turn ended in %s", async (_name, stopReason) => {
+		const observed = await runUnstructured(ctx =>
+			loop(ctx, working(), {
+				...createAssistantStopMessage(""),
+				stopReason,
+				errorMessage: stopReason === "error" ? "429 Too Many Requests: rate limit reached" : "Request was aborted",
+			}),
+		);
+		expect({ prompts: observed.prompts, exitCode: observed.exitCode }).toEqual({ prompts: ["task"], exitCode: 1 });
+		expect(observed.stderr).not.toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
+	});
+
+	it("stops asking once the caller stops the run during a reminder", async () => {
+		const controller = new AbortController();
+		const observed = await runUnstructured(
+			ctx => {
+				loop(ctx, working());
+				// The caller stops the run while the first reminder's turn is open; that turn still ended
+				// on a tool call, so only the stop says not to ask again.
+				if (ctx.promptIndex === 2) controller.abort("Operator stopped the run");
+			},
+			{},
+			{ signal: controller.signal },
+		);
+		expect({ prompts: observed.prompts, exitCode: observed.exitCode }).toEqual({
+			prompts: ["task", "reminder"],
+			exitCode: 1,
+		});
+	});
+
+	it("sends no reminder after the session's retry gave up on the last turn", async () => {
+		// Another prompt would start the empty-stop retry cycle again.
+		const observed = await runUnstructured(ctx => {
+			loop(ctx, working());
+			recoveryGivesUp(ctx);
+		});
+		expect({ prompts: observed.prompts, exitCode: observed.exitCode }).toEqual({ prompts: ["task"], exitCode: 1 });
+	});
+
+	it("asks a run again once a later run of its own went idle after the retry gave up on an earlier one", async () => {
+		let pending = true;
+		let first: PromptCtx | undefined;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex > 1) return loop(ctx, createAssistantStopMessage(report));
+				first = ctx;
+				loop(ctx, working());
+				recoveryGivesUp(ctx);
+			},
+			{
+				hasPendingAsyncWork: () => pending,
+				settleAsyncWork: async () => {
+					if (!pending || !first) return;
+					pending = false;
+					// A background job's result wakes the session: a new run, which goes idle on a tool call.
+					first.emit({ type: "agent_start" } as AgentSessionEvent);
+					loop(first, working());
+				},
+			},
+		);
+		expect(observed).toEqual({
+			prompts: ["task", "reminder"],
+			exitCode: 0,
+			aborted: false,
+			output: report,
+			stderr: "",
+		});
+	});
+
+	it("sends no reminder after the shared cost cap refused the next request", async () => {
+		let refused = false;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex > 1) throw new PromptDroppedError(refusal);
+				loop(ctx, working());
+				refused = true;
+			},
+			{
+				get costCapRefusal() {
+					return refused ? refusal : undefined;
+				},
+			},
+		);
+		expect(observed).toMatchObject({ prompts: ["task"], exitCode: 1, stderr: refusal.message });
+	});
+
+	it("reports the cost cap when it refuses the budget wrap-up of a run that answered, as without the reminders", async () => {
+		let refused = false;
+		const observed = await runUnstructured(
+			ctx => {
+				// The answer is the run's third request, which trips budget 2; the cap refuses the wrap-up.
+				if (ctx.promptIndex === 1) return loop(ctx, working(), working(), createAssistantStopMessage(report));
+				refused = true;
+				throw new PromptDroppedError(refusal);
+			},
+			{
+				get costCapRefusal() {
+					return refused ? refusal : undefined;
+				},
+			},
+			budget(2),
+		);
+		expect(observed).toMatchObject({ prompts: ["task", "wrap-up"], exitCode: 1, stderr: refusal.message });
+	});
+
+	it("reports the cost cap, not an empty result, when the cap refused the next request after an empty reply", async () => {
+		let refused = false;
+		const observed = await runUnstructured(
+			ctx => {
+				loop(ctx, createAssistantStopMessage(""));
+				refused = true;
+			},
+			{
+				get costCapRefusal() {
+					return refused ? refusal : undefined;
+				},
+			},
+		);
+		expect(observed).toMatchObject({ prompts: ["task"], exitCode: 1, stderr: refusal.message });
+	});
+
+	it("does not call a reminder the session drops on every attempt a yield reminder", async () => {
+		const observed = await runUnstructured(ctx => {
+			if (ctx.promptIndex > 1) throw new PromptDroppedError();
+			loop(ctx, working());
+		});
+		// The first line names the prompt; the stack trace below it is not part of the check.
+		expect({
+			prompts: observed.prompts.length,
+			exitCode: observed.exitCode,
+			error: observed.stderr.split("\n")[0],
+		}).toEqual({
+			prompts: 5,
+			exitCode: 1,
+			error: "Error: reminder dropped before provider dispatch after 4 attempts",
+		});
+	});
+
+	it("does not call a budget wrap-up the session drops on every attempt a yield reminder", async () => {
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) return loop(ctx, working());
+				if (ctx.promptIndex === 2) return loop(ctx, working(), working());
+				throw new PromptDroppedError();
+			},
+			{},
+			budget(2),
+		);
+		expect({
+			prompts: observed.prompts,
+			exitCode: observed.exitCode,
+			error: observed.stderr.split("\n")[0],
+		}).toEqual({
+			prompts: ["task", "reminder", "wrap-up", "wrap-up", "wrap-up", "wrap-up"],
+			exitCode: 1,
+			error: "Error: reminder dropped before provider dispatch after 4 attempts",
+		});
+	});
+
+	it("keeps a budget stop's abort for a run whose last turn failed after some text", async () => {
+		// The failed turn's text is not a final message: the run gave no result, so the budget stop that
+		// came during it is why the run ended.
+		const observed = await runUnstructured(
+			ctx =>
+				loop(ctx, working(), working(), {
+					...createAssistantStopMessage("Half of the answer"),
+					stopReason: "error",
+					errorMessage: "terminated",
+				}),
+			{},
+			budget(2),
+		);
+		expect({ prompts: observed.prompts, exitCode: observed.exitCode, aborted: observed.aborted }).toEqual({
+			prompts: ["task"],
+			exitCode: 1,
+			aborted: true,
+		});
+	});
+
+	it("gives a run whose reminder crosses the request budget the forced wrap-up, not another reminder", async () => {
+		// Budget 2 stops the run at its third request, which the reminder's loop makes.
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) loop(ctx, working());
+				else if (ctx.promptIndex === 2) loop(ctx, working(), working());
+				else loop(ctx, createAssistantStopMessage(report));
+			},
+			{},
+			budget(2),
+		);
+		expect(observed).toEqual({
+			prompts: ["task", "reminder", "wrap-up"],
+			exitCode: 0,
+			aborted: false,
+			output: report,
+			stderr: "",
+		});
+	});
+
+	it.each([1, 4])(
+		"sends the wrap-up at once when a budget stop drops a reminder on dispatch attempt %i",
+		async attempt => {
+			const observed = await runUnstructured(
+				ctx => {
+					if (ctx.promptIndex === 1) return loop(ctx, working());
+					if (ctx.promptIndex > attempt + 1) return loop(ctx, createAssistantStopMessage(report));
+					// The attempt loses to a wake that runs two requests and trips the budget; the budget
+					// stop's abort makes the session drop the reminder.
+					if (ctx.promptIndex === attempt + 1) loop(ctx, working(), working());
+					throw new PromptDroppedError();
+				},
+				{},
+				budget(2),
+			);
+			expect(observed).toEqual({
+				prompts: ["task", ...Array.from({ length: attempt }, () => "reminder"), "wrap-up"],
+				exitCode: 0,
+				aborted: false,
+				output: report,
+				stderr: "",
+			});
+		},
+	);
+
+	it.each(["a Stop", "exhausted recovery", "the cost cap"] as const)(
+		"sends no budget wrap-up after %s ended the run during the reminder that tripped the budget",
+		async end => {
+			let stopped = false;
+			let refused = false;
+			const observed = await runUnstructured(
+				ctx => {
+					if (ctx.promptIndex === 1) return loop(ctx, working());
+					if (ctx.promptIndex > 2) {
+						if (refused) throw new PromptDroppedError(refusal);
+						return loop(ctx, createAssistantStopMessage(report));
+					}
+					// The reminder's loop runs two requests, which trip the budget, and ends for another reason.
+					loop(ctx, working(), working());
+					if (end === "the cost cap") refused = true;
+					if (end === "exhausted recovery") recoveryGivesUp(ctx);
+					if (end === "a Stop") {
+						// The Stop also drops the reminder's resend.
+						stopped = true;
+						throw new PromptDroppedError();
+					}
+				},
+				{
+					get explicitlyStopped() {
+						return stopped;
+					},
+					get costCapRefusal() {
+						return refused ? refusal : undefined;
+					},
+				},
+				budget(2),
+			);
+			expect({ prompts: observed.prompts, exitCode: observed.exitCode }).toEqual({
+				prompts: ["task", "reminder"],
+				exitCode: 1,
+			});
+			// The refusal stays the run's result, as when the refused wrap-up was dispatched.
+			if (end === "the cost cap") expect(observed.stderr).toBe(refusal.message);
+		},
+	);
+
+	it("keeps the cost cap's refusal as the result when a Stop and the cap drop the same reminder during a budget stop", async () => {
+		let stopped = false;
+		let refused = false;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) return loop(ctx, working());
+				if (ctx.promptIndex > 2) return loop(ctx, createAssistantStopMessage(report));
+				// A wake runs two requests and trips the budget; a Stop and the cap's refusal drop the reminder.
+				loop(ctx, working(), working());
+				stopped = true;
+				refused = true;
+				throw new PromptDroppedError(refusal);
+			},
+			{
+				get explicitlyStopped() {
+					return stopped;
+				},
+				get costCapRefusal() {
+					return refused ? refusal : undefined;
+				},
+			},
+			budget(2),
+		);
+		// The dispatcher reads the refusal before `abandon`: the refusal is the result, not the budget stop.
+		expect(observed).toMatchObject({
+			prompts: ["task", "reminder"],
+			exitCode: 1,
+			aborted: false,
+			stderr: refusal.message,
+		});
+	});
+
+	it("sends no budget wrap-up after a Stop that lands while the budget stop's abort settles", async () => {
+		let stopped = false;
+		let abortPending = false;
+		const budgetAbort = Promise.withResolvers<void>();
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) loop(ctx, working());
+				else if (ctx.promptIndex === 2) loop(ctx, working(), working());
+				else loop(ctx, createAssistantStopMessage(report));
+			},
+			{
+				// The first read after the budget stop's session abort started settles it with a Stop, so
+				// only a read after the wait for that abort sees the Stop.
+				get explicitlyStopped() {
+					const seen = stopped;
+					if (abortPending) {
+						abortPending = false;
+						stopped = true;
+						budgetAbort.resolve();
+					}
+					return seen;
+				},
+				abort: () => {
+					if (stopped) return Promise.resolve();
+					abortPending = true;
+					return budgetAbort.promise;
+				},
+			},
+			budget(2),
+		);
+		expect({ prompts: observed.prompts, exitCode: observed.exitCode }).toEqual({
+			prompts: ["task", "reminder"],
+			exitCode: 1,
+		});
+	});
+
+	it("does not send again a budget wrap-up that a Stop dropped before dispatch", async () => {
+		let stopped = false;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) return loop(ctx, working());
+				if (ctx.promptIndex === 2) return loop(ctx, working(), working());
+				if (ctx.promptIndex > 3) return loop(ctx, createAssistantStopMessage(report));
+				// The Stop lands while the wrap-up is still being dispatched, so the session drops it.
+				stopped = true;
+				throw new PromptDroppedError();
+			},
+			{
+				get explicitlyStopped() {
+					return stopped;
+				},
+			},
+			budget(2),
+		);
+		expect({ prompts: observed.prompts, exitCode: observed.exitCode }).toEqual({
+			prompts: ["task", "reminder", "wrap-up"],
+			exitCode: 1,
+		});
+	});
+
+	it.each([1, 4])("does not send again a reminder that a Stop dropped on dispatch attempt %i", async attempt => {
+		let stopped = false;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) return loop(ctx, working());
+				// The Stop lands while the reminder is still being dispatched, so the session drops it.
+				if (ctx.promptIndex === attempt + 1) stopped = true;
+				throw new PromptDroppedError();
+			},
+			{
+				get explicitlyStopped() {
+					return stopped;
+				},
+			},
+		);
+		expect(observed).toMatchObject({
+			prompts: ["task", ...Array.from({ length: attempt }, () => "reminder")],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+	});
+
+	it("does not send again a dropped reminder when a Stop lands while the session settles", async () => {
+		let stopped = false;
+		let dropped = false;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) return loop(ctx, working());
+				dropped = true;
+				throw new PromptDroppedError();
+			},
+			{
+				get explicitlyStopped() {
+					return stopped;
+				},
+				waitForIdle: async () => {
+					if (dropped) stopped = true;
+				},
+			},
+		);
+		expect(observed).toMatchObject({
+			prompts: ["task", "reminder"],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+	});
+
+	it("gives up a dropped reminder when a Stop lands while the session stays busy, not reporting the idle timeout", async () => {
+		// Waits out the dispatcher's real five-second idle deadline (an AbortSignal.timeout, which fake
+		// timers do not drive).
+		let stopped = false;
+		let busy = false;
+		const observed = await runUnstructured(
+			ctx => {
+				if (ctx.promptIndex === 1) return loop(ctx, working());
+				// A wake wins the reminder's dispatch and keeps the session busy; a Stop lands meanwhile.
+				busy = true;
+				throw new PromptDroppedError();
+			},
+			{
+				get explicitlyStopped() {
+					return stopped;
+				},
+				waitForIdle: () => {
+					if (!busy) return Promise.resolve();
+					busy = false;
+					stopped = true;
+					return Promise.withResolvers<void>().promise;
+				},
+			},
+		);
+		expect(observed).toMatchObject({
+			prompts: ["task", "reminder"],
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
+		});
+	}, 15_000);
 });

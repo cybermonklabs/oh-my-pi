@@ -77,6 +77,7 @@ import { IrcBus } from "../irc/bus";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
+import finalMessageReminderTemplate from "../prompts/system/subagent-final-message-reminder.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import taskBudgetNoticeTemplate from "../prompts/tools/task-budget-notice.md" with { type: "text" };
 import {
@@ -118,6 +119,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { RETRY_CANCELLED } from "../session/turn-recovery";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -1441,6 +1443,12 @@ interface SubagentRunMonitor {
 	lastReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
+	/**
+	 * Whether the session's retry gave up on the current run's last turn: an unsuccessful
+	 * `auto_retry_end` other than a cancel (the empty-stop retry cap drops that turn). Cleared when a
+	 * run starts.
+	 */
+	recoveryGaveUp(): boolean;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1551,6 +1559,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
 	let sawAssistantMessage = false;
+	/** See {@link SubagentRunMonitor.recoveryGaveUp}. */
+	let recoveryGaveUp = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	/**
 	 * Whether the caller's abort (its signal's reason) cuts the subagent's turn off,
@@ -1982,6 +1992,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		let flushProgress = false;
 
 		switch (event.type) {
+			case "agent_start":
+				recoveryGaveUp = false;
+				break;
+
 			case "message_start":
 				if (event.message?.role === "assistant") {
 					assistantStreaming = true;
@@ -2400,6 +2414,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			if (event.type === "auto_retry_end") {
 				const attempt = progress.retryState?.attempt ?? event.attempt;
 				progress.retryState = undefined;
+				// A retry that ends unsuccessfully for any reason but a cancel gave up on the turn.
+				recoveryGaveUp = !event.success && event.finalError !== RETRY_CANCELLED;
 				if (!event.success) {
 					progress.retryFailure = {
 						attempt,
@@ -2539,6 +2555,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
+		recoveryGaveUp: () => recoveryGaveUp,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
 		finish: () => {
@@ -2574,6 +2591,12 @@ function resultDelivered(outcome: DriveOutcome, monitor: SubagentRunMonitor, str
 }
 
 const MAX_YIELD_RETRIES = 3;
+/**
+ * Reminders a run without a `yield` tool gets when it goes idle with no final message, over one drive.
+ * Lower than {@link MAX_YIELD_RETRIES}: such a run answers in one turn, so a second silent turn is
+ * already the signal to stop asking and report the empty end to the parent.
+ */
+const MAX_EMPTY_FINAL_RETRIES = 2;
 const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 
@@ -2591,9 +2614,10 @@ function endsRun(err: unknown): boolean {
  * remind the agent to `yield` (up to {@link MAX_YIELD_RETRIES} times), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
- * come back as a real report. Without a `yield` tool (`structured: false`) an
- * idle turn already ended on the final message, so only a budget stop prompts
- * again: one tool-less wrap-up turn.
+ * come back as a real report. Without a `yield` tool (`structured: false`) the
+ * final message is the result: a run that went idle without one is asked for it
+ * up to {@link MAX_EMPTY_FINAL_RETRIES} times, with its tools, and a budget stop
+ * prompts one tool-less wrap-up turn.
  */
 async function driveSessionToResult(
 	session: AgentSession,
@@ -2629,6 +2653,13 @@ async function driveSessionToResult(
 		const refusal = session.costCapRefusal;
 		return refusal !== refusalBefore ? refusal : undefined;
 	};
+	// Whether the run gave its result: an accepted yield, or without `yield` a final message of its own on
+	// a clean stop. An empty reply also stops cleanly, and once the session's retry dropped the run's empty
+	// replies the last assistant message is no longer the run's own last turn.
+	const gaveResult = (): boolean =>
+		structured
+			? monitor.yieldCalled()
+			: monitor.lastReportTurnText() !== undefined && session.getLastAssistantMessage()?.stopReason === "stop";
 	const checkAbort = () => {
 		if (abortSignal.aborted) {
 			aborted = monitor.isAbortedRun();
@@ -2661,13 +2692,15 @@ async function driveSessionToResult(
 	 * Local slash commands are disabled so an assignment always reaches the
 	 * model. `forceFinalYield` arms the monitor's forced-final latch only while
 	 * an attempt dispatches, so another turn's incremental `yield` during drop
-	 * recovery stays incremental.
+	 * recovery stays incremental. `abandon` gives a dropped prompt up instead of
+	 * sending it again: asked at once after the drop (after a cost-cap refusal,
+	 * which still ends the run), and again after each wait before the next attempt.
 	 */
 	const dispatchPrompt = async (
 		text: string,
 		promptOptions: PromptOptions,
 		label: string,
-		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
+		{ forceFinalYield = false, abandon }: { forceFinalYield?: boolean; abandon?: () => boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
 			if (forceFinalYield) monitor.markFinalYieldForced(true);
@@ -2680,6 +2713,7 @@ async function driveSessionToResult(
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
 			if (forceFinalYield) monitor.markFinalYieldForced(false);
+			if (abandon?.()) return;
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
 			}
@@ -2689,11 +2723,13 @@ async function driveSessionToResult(
 			} catch (err) {
 				checkAbort();
 				if (deadline.aborted) {
+					if (abandon?.()) return;
 					throw new PromptDispatchError(`${label} dropped before provider dispatch; session did not become idle`);
 				}
 				throw err;
 			}
 			await untilAborted(abortSignal, () => Bun.sleep(250 * 2 ** (attempt - 1)));
+			if (abandon?.()) return;
 		}
 	};
 
@@ -2733,6 +2769,60 @@ async function driveSessionToResult(
 		// The forced final turn must answer through `yield`, or with no tools at all.
 		const reminderToolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
 
+		// Without a `yield` tool, a run that a person or the parent stopped (`explicitlyStopped`), or whose
+		// last turn the session's recovery gave up on, is over: another prompt, a reminder or the budget
+		// wrap-up, would restart it (after the empty-stop retry cap, the whole retry cycle). A Stop or a
+		// retry cancel during the backoff after the retry removed a failed turn leaves the tool call last,
+		// as compaction's own cancel does: only the session tells them apart.
+		const unstructuredRunOver = (): boolean => !structured && (session.explicitlyStopped || monitor.recoveryGaveUp());
+
+		// One count per drive: the barrier below enters the ladder again after every settled job, and a
+		// count kept per entry would ask a run that keeps delivering jobs without end.
+		let finalMessageReminders = 0;
+		/**
+		 * Ask a run without a `yield` tool that went idle with no final message for the message it owes.
+		 * A rate-limited turn the session's retry removed leaves exactly this end: the last turn the
+		 * session holds is a tool call, with no error left to read. The reminder keeps the run's tools and
+		 * pins no tool choice, because the silent turn's next step may be the tool call it never made. A
+		 * run that answered is done; a run whose last turn failed or was stopped has a reason of its own,
+		 * which another prompt would only walk back into or override; a run the cost cap refused would
+		 * meet the same wall.
+		 */
+		const remindForFinalMessage = async (): Promise<void> => {
+			while (!gaveResult() && finalMessageReminders < MAX_EMPTY_FINAL_RETRIES && !abortSignal.aborted) {
+				const stopReason = session.getLastAssistantMessage()?.stopReason;
+				if (stopReason === "error" || stopReason === "aborted") return;
+				if (unstructuredRunOver() || costCapRefusal() !== undefined) return;
+				// A turn waiting on owner work is a scheduling pause: the barrier below settles that work
+				// and folds its result into the run before a reminder counts against it.
+				if (session.hasPendingAsyncWork()) return;
+				// A budget stop that landed meanwhile owns the next prompt: the forced wrap-up.
+				if (monitor.budgetStopRequested()) return;
+				finalMessageReminders++;
+				const reminder = prompt.render(finalMessageReminderTemplate, {
+					retryCount: finalMessageReminders,
+					maxRetries: MAX_EMPTY_FINAL_RETRIES,
+				});
+				try {
+					// What drops the reminder before dispatch (a stop, a budget stop) owns what comes next.
+					await dispatchPrompt(reminder, { attribution: "agent", synthetic: true }, "reminder", {
+						abandon: () => unstructuredRunOver() || monitor.budgetStopRequested(),
+					});
+					await awaitAbortable(session.waitForIdle());
+				} catch (err) {
+					if (endsRun(err)) throw err;
+					// As for a yield reminder: a cancel is a benign exit the outer catch reports.
+					if (abortSignal.aborted || err instanceof ToolAbortError) {
+						logger.debug("Subagent prompt aborted");
+					} else {
+						logger.error("Subagent prompt failed", {
+							error: err instanceof Error ? err.message : String(err),
+						});
+					}
+				}
+			}
+		};
+
 		const runYieldLadder = async (): Promise<void> => {
 			let retryCount = 0;
 			let retriesForced = false;
@@ -2741,11 +2831,19 @@ async function driveSessionToResult(
 				// final yield: wait for the stop's session abort to settle, then
 				// prompt once with the wrap-up reminder + named tool choice.
 				const budgetStop = monitor.budgetStopRequested();
-				if (!structured && !budgetStop) break;
+				if (!structured && !budgetStop) {
+					await remindForFinalMessage();
+					// A budget stop that landed during a reminder's turn, or dropped it, gets its wrap-up.
+					if (monitor.budgetStopRequested()) continue;
+					break;
+				}
 				if (budgetStop) {
 					retryCount = MAX_YIELD_RETRIES - 1;
 					await monitor.waitForBudgetStop();
-					if (monitor.yieldCalled() || abortSignal.aborted) break;
+					if (monitor.yieldCalled() || abortSignal.aborted || unstructuredRunOver()) break;
+					// The wrap-up of a run the cost cap refused would be refused too: end with the refusal.
+					const refusal = structured ? undefined : costCapRefusal();
+					if (refusal) throw new CostCapError(refusal);
 				}
 				// Skip reminders when the model returned a terminal error (e.g.
 				// rate-limit cap hit, auth failure). Re-prompting would just
@@ -2778,8 +2876,12 @@ async function driveSessionToResult(
 							synthetic: true,
 							...(isFinalRetry && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
 						},
-						"yield reminder",
-						{ forceFinalYield: isFinalRetry },
+						structured ? "yield reminder" : "reminder",
+						{
+							forceFinalYield: isFinalRetry,
+							// A stop that drops the wrap-up of a run without `yield` ends that run.
+							abandon: structured ? undefined : unstructuredRunOver,
+						},
 					);
 					await awaitAbortable(session.waitForIdle());
 				} catch (err) {
@@ -2909,9 +3011,9 @@ async function driveSessionToResult(
 		}
 
 		// A budget-stopped run that still produced no result (no yield, or no
-		// clean final message) is a budget abort: surface the precise reason
+		// final message of its own) is a budget abort: surface the precise reason
 		// instead of a generic missing-result failure.
-		const delivered = structured ? monitor.yieldCalled() : lastAssistant?.stopReason === "stop";
+		const delivered = gaveResult();
 		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();

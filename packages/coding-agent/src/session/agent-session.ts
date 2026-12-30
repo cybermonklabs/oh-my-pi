@@ -1985,6 +1985,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#visibleCompactionRecoveryGeneration: number | undefined;
 	/** Monotonic count of `agent_start` events emitted on this session; detects attempts that end without starting a run. */
 	#runEpoch = 0;
+	/** {@link #runEpoch} at the last explicit stop; see {@link explicitlyStopped}. */
+	#explicitStopEpoch: number | undefined;
 	/**
 	 * Whether the `agent.continue()` run currently starting still needs a wake preparation if no delivered batch
 	 * prepared it before its first model call. Cleared once that first call is prepared or when the attempt ends.
@@ -18043,6 +18045,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const userInterrupt = options?.reason === USER_INTERRUPT_LABEL;
 		const cutOff = options?.cutOff === true || options?.reason === INTERRUPTED_TURN_ERROR;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
+		if (userInterrupt) this.#explicitStopEpoch = this.#runEpoch;
 		// Counted for every user interrupt, live run or not: a tagged input queued before this point no
 		// longer carries its permission to wake the session (`resumeAtInterrupt`).
 		if (userInterrupt) this.#userInterruptCount++;
@@ -19449,7 +19452,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cancel an in-progress retry: the user stops the turn, so it ends as aborted and `omp --restore` leaves it. */
 	abortRetry(): void {
+		if (this.isRetrying) this.#explicitStopEpoch = this.#runEpoch;
 		this.#recovery.abortRetry();
+	}
+
+	/**
+	 * Whether a person or a parent agent stopped this session's work and no run started since: an abort
+	 * with {@link USER_INTERRUPT_LABEL}, or {@link abortRetry} while a retry is pending. A retry ends
+	 * "Retry cancelled" both after such a stop and after an abort with no reason (a budget stop's,
+	 * compaction's), which cancels it through turn recovery directly; a host that would prompt the
+	 * session again on its own reads this to leave a stopped run stopped. The next run (a resume,
+	 * delivered input, a new prompt) clears it.
+	 */
+	get explicitlyStopped(): boolean {
+		return this.#explicitStopEpoch === this.#runEpoch;
 	}
 
 	/** Whether auto-retry is currently in progress. */
