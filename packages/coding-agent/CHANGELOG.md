@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- omp edits files with `hashline` patches by default (`edit.mode`), and Anthropic cache keepalive (`providers.anthropic.cacheKeepalive`) and idle compaction (`compaction.idleEnabled`) stay off until you turn them on.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

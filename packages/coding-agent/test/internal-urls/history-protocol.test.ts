@@ -1276,7 +1276,7 @@ describe("history://current/archive", () => {
 	function archiveSession(sm: SessionManager, overrides: Partial<ToolSession> = {}): ToolSession {
 		// Experimental context management stays at its default: off.
 		return makeToolSession(os.tmpdir(), undefined, {
-			settings: Settings.isolated({ "grep.contextBefore": 0, "grep.contextAfter": 0 }),
+			settings: Settings.isolated({ "edit.mode": "replace", "grep.contextBefore": 0, "grep.contextAfter": 0 }),
 			sessionManager: sm,
 			getSessionId: () => sm.getSessionId(),
 			...overrides,

@@ -1,6 +1,6 @@
 # edit
 
-> Applies source edits. The default [sloppy mode](#sloppy-mode-default) uses `@@:open path` and raw `@@:find` / `@@:rep` pairs.
+> Applies source edits. The default [hashline mode](#hashline-input) takes one line-anchored patch string and edits existing files directly.
 
 ## Source
 
@@ -21,7 +21,7 @@
 1. model-specific configured variant;
 2. `PI_EDIT_VARIANT`;
 3. `edit.mode`;
-4. default `sloppy`.
+4. default `hashline`.
 
 Supported modes are `hashline`, `apply_patch`, `patch`, `replace`, and `sloppy`. `edit.mode: none` (or `PI_EDIT_VARIANT=none`) instead unregisters `edit`, wins over `edit.modelVariants`, turns off hashline anchors, and keeps `bash` registered regardless of `bash.enabled`; explicit tool lists still get `bash` only when they name it. `edit.modelVariants` uses the longest case-insensitive substring match against the active model string; equal-length matches keep config order. `PI_EDIT_VARIANT` pins the mode exactly; for settings-derived `hashline`, `PI_STRICT_EDIT_MODE` disables the model-family fallback to `replace` (Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, and GLM 5.3 Flash).
 
@@ -150,7 +150,7 @@ MV lib/welcome.py
 | `apply_patch` | `input`                                                                                           | Combined `*** Begin Patch` payload with `*** Add File`, `*** Update File`, `*** Move to`, and `*** Delete File` sections. |
 | `sloppy`      | `input`                                                                                           | `@@:open path`, then `@@:find` and one of `@@:rep`, `@@:repn`, `@@:before`, or `@@:after`. |
 
-### Sloppy mode (default)
+### Sloppy mode
 
 `@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Blank rows after new text are spacing, so blank lines between operations are fine; to end a replacement with a blank line, extend both sides through the next line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
 
