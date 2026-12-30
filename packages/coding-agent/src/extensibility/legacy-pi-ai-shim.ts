@@ -28,6 +28,7 @@ import {
 	type SimpleStreamOptions,
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
+import { isOutcomeUnknown } from "@oh-my-pi/pi-ai/error";
 import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -126,11 +127,14 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN =
  *
  * Classifies whether a failed assistant message looks like a transient provider
  * or transport error so legacy extensions can decide if the last assistant turn
- * should be restarted. Account/quota limits are treated as non-retryable. This
+ * should be restarted. Account/quota limits are treated as non-retryable, and so
+ * is a failure whose text says `outcome unknown, not resent` (`isOutcomeUnknown`):
+ * the request may already be OpenAI's refusal, which no one sends again. This
  * does not implement any retry policy; callers own budget, backoff, and reporting.
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	if (isOutcomeUnknown(message)) return false;
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);

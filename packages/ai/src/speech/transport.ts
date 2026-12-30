@@ -41,8 +41,13 @@ export async function postSpeechRequest(
 			});
 			if (!response.ok) {
 				const detail = await response.text();
+				// The body as the shared reader reads it (never a request copy, a partial output or a relay's
+				// encoded text), cut to 300 characters, with the note of an unknown outcome kept past the cut.
 				throw new SpeechApiError(
-					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
+					AIError.noteUnknownOutcome(
+						`${label} speech API failed (${response.status}): ${AIError.failureBodyText(detail).slice(0, 300)}`,
+						detail,
+					),
 					response.status,
 					// The body's code (`cyber_policy`, say) travels on the error, also when the text above is cut.
 					{ headers: response.headers, code: AIError.responseErrorCode(detail) },

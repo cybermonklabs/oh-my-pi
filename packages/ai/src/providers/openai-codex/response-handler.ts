@@ -44,10 +44,11 @@ export async function parseCodexError(response: Response): Promise<CodexErrorInf
 	let friendlyMessage: string | undefined;
 	let rateLimits: CodexRateLimits | undefined;
 	let errorCode: string | undefined;
+	let parsed: unknown;
 
 	try {
-		const parsed = JSON.parse(raw) as { error?: Record<string, unknown> };
-		const err = parsed?.error ?? {};
+		parsed = JSON.parse(raw);
+		const err = (parsed as { error?: Record<string, unknown> } | null)?.error ?? {};
 
 		const headers = response.headers;
 		const primary = {
@@ -95,16 +96,20 @@ export async function parseCodexError(response: Response): Promise<CodexErrorInf
 		}
 
 		const errMessage = (err as { message?: string }).message;
-		message = errMessage || friendlyMessage || message;
+		// The error's own message, else the body as the shared reader reads it: never a request copy, a partial
+		// output or a relay's encoded text, where the classifiers would read them.
+		message = errMessage || friendlyMessage || AIError.failureBodyText(raw);
 	} catch {
 		// raw body not JSON
 	}
 
+	// A body the reader could not read to its end may be OpenAI's refusal: the transport sent it once, and the text
+	// the session and the user read says so, so no layer sends it again.
 	return {
-		message,
+		message: AIError.noteUnknownOutcome(message, parsed ?? raw),
 		status: response.status,
 		code: errorCode,
-		friendlyMessage,
+		friendlyMessage: friendlyMessage && AIError.noteUnknownOutcome(friendlyMessage, parsed ?? raw),
 		rateLimits,
 		raw: raw,
 	};

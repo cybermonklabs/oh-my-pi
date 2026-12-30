@@ -1,17 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { addModelCallGuard, type JudgmentRequest, ModelCallRefusedError, NativeJudge } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { imageResponseError } from "@oh-my-pi/pi-ai/images/shared";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import * as attestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
+import { CodexApiError, parseCodexError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import {
 	createCodexProviderStreamError,
 	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import type { Context, FetchImpl, ProviderSessionState, StopReason } from "@oh-my-pi/pi-ai/types";
+import { postSpeechRequest } from "@oh-my-pi/pi-ai/speech/transport";
+import type { AssistantMessage, Context, FetchImpl, ProviderSessionState, StopReason } from "@oh-my-pi/pi-ai/types";
 import { withReplaySafeStreamRetry } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
 import { mockFetch } from "./helpers/fetch-mock";
@@ -995,13 +1000,22 @@ describe("a connection-limit failure after output reached the consumer", () => {
 		deltas: string[];
 		stopReason: StopReason;
 		finalText: string;
+		/** Whether the final message's text says `outcome unknown, not resent`. */
+		noted: boolean;
 	}
 
 	/**
 	 * One Codex request over a fake WebSocket whose first attempt fails with a `response.failed` frame of `code`:
-	 * after a text delta the consumer has read when `withText`, with a partial-output echo when `withEcho`.
+	 * after a text delta the consumer has read when `withText`, with a partial-output echo when `withEcho`, and with
+	 * `metadata` on the frame's error when given.
 	 */
-	async function trial(account: string, code: string, withEcho: boolean, withText: boolean): Promise<Trial> {
+	async function trial(
+		account: string,
+		code: string,
+		withEcho: boolean,
+		withText: boolean,
+		metadata?: object,
+	): Promise<Trial> {
 		const original = globalThis.WebSocket;
 		const delivered = Promise.withResolvers<void>();
 		const abort = new AbortController();
@@ -1012,7 +1026,7 @@ describe("a connection-limit failure after output reached the consumer", () => {
 			type: "response.failed",
 			response: {
 				status: "failed",
-				error: { code, message: "Socket provider failed." },
+				error: { code, message: "Socket provider failed.", ...(metadata ? { metadata } : {}) },
 				...(withEcho ? { output: [{ code: "cyber_policy" }] } : {}),
 			},
 		};
@@ -1071,7 +1085,8 @@ describe("a connection-limit failure after output reached the consumer", () => {
 			}
 			const result = await stream.result();
 			const finalText = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
-			return { sockets, wireSends, httpSends, deltas, stopReason: result.stopReason, finalText };
+			const noted = result.errorMessage?.includes(AIError.OUTCOME_UNKNOWN_NOTE) ?? false;
+			return { sockets, wireSends, httpSends, deltas, stopReason: result.stopReason, finalText, noted };
 		} finally {
 			abort.abort();
 			globalThis.WebSocket = original;
@@ -1086,6 +1101,7 @@ describe("a connection-limit failure after output reached the consumer", () => {
 		deltas: [PREFIX],
 		stopReason: "error",
 		finalText: PREFIX,
+		noted: false,
 	};
 	const rows: [string, string, boolean][] = [
 		["a connection-limit failure", LIMIT, false],
@@ -1101,6 +1117,20 @@ describe("a connection-limit failure after output reached the consumer", () => {
 	it("reconnects after a connection-limit failure before any text and sends the answer once (control)", async () => {
 		const once: Trial = { ...KEPT, sockets: 2, wireSends: 2, stopReason: "stop" };
 		expect(await trial("acct-ws-limit-empty", LIMIT, false, false)).toEqual(once);
+	});
+
+	// Before any text, a failure frame whose relay the reader could not decode may be OpenAI's refusal: it is sent once
+	// and the turn ends with the note. The connection-limit reconnect reads the frame's code, never its body.
+	const unreadRows: [string, string][] = [
+		["a connection-limit failure", LIMIT],
+		["a server failure (control)", "server_error"],
+	];
+
+	it.each(unreadRows)("ends after one send on %s before any text whose relay is unread", async (label, code) => {
+		let raw = JSON.stringify({ error: { code: "upstream_error", message: "Provider failure" } });
+		for (let time = 1; time < 5; time++) raw = JSON.stringify(raw);
+		const ended: Trial = { ...KEPT, deltas: [], finalText: "", noted: true };
+		expect(await trial(`acct-ws-unread-${label}`, code, false, false, { raw })).toEqual(ended);
 	});
 });
 
@@ -1129,6 +1159,16 @@ describe("a failure's own words and an unknown outcome", () => {
 		for (let level = 0; level < wrappers; level++) error = { error };
 		return { error };
 	}
+
+	/** A server error whose body holds `metadata` under `levels` nested `detail` records. */
+	function underDetails(metadata: object, levels: number): object {
+		let node: object = { metadata };
+		for (let level = 0; level < levels; level++) node = { detail: node };
+		return { error: { code: "server_error" }, ...node };
+	}
+
+	/** An OpenRouter relay still JSON text after the reader's 4 decodings, as a body's `metadata`. */
+	const UNREAD_RELAY = relayed({ error: SERVER }, 5).error.metadata;
 
 	/** A Responses `response.failed` frame whose response carries `error`. */
 	function failedFrame(error: object) {
@@ -1246,6 +1286,22 @@ describe("a failure's own words and an unknown outcome", () => {
 		],
 		["a server error relayed within the decode bound (control)", relayed({ error: SERVER }, 4), SENT_AGAIN],
 		["a server error nested within the depth bound (control)", nested(31), SENT_AGAIN],
+		// The relay's `metadata` record sits at the depth bound's edge: at 32 the reader's copy of it is the unread mark
+		// itself, where no relay text can be written.
+		["an unread relay whose metadata is within the depth bound (control)", underDetails(UNREAD_RELAY, 31), UNKNOWN],
+		["an unread relay whose metadata is at the depth bound", underDetails(UNREAD_RELAY, 32), UNKNOWN],
+		["an unread relay whose metadata is past the depth bound", underDetails(UNREAD_RELAY, 33), UNKNOWN],
+		["ordinary metadata within the depth bound (control)", underDetails({ diagnostic: "ordinary" }, 31), SENT_AGAIN],
+		[
+			"a body whose root is an array, with a request copy that names the refusal code",
+			[{ error: { code: "server_error" }, request: ECHO }],
+			SENT_AGAIN,
+		],
+		[
+			"a body whose root is an array, with a request copy (control)",
+			[{ error: { code: "server_error" }, request: NO_ECHO }],
+			SENT_AGAIN,
+		],
 	];
 
 	it.each(wireRows)("the OpenAI wire reads %s", async (_label, body, expected) => {
@@ -1259,6 +1315,46 @@ describe("a failure's own words and an unknown outcome", () => {
 			unknown: [unknown.error.message.includes(NOTE), AIError.isAuthRetryableError(unknown.error)],
 			denied: [denied.error.message.includes(NOTE), AIError.isAuthRetryableError(denied.error)],
 		}).toEqual({ unknown: [true, false], denied: [false, true] });
+	});
+
+	/**
+	 * How many times the one-shot retry (titles, commit messages, chat judgments, memories) runs a request whose
+	 * failure is the turn the OpenAI wire and `finalize` build for `body` at HTTP 503.
+	 */
+	async function oneshotRuns(body: object): Promise<number> {
+		const { error } = await wire(body, 503);
+		const turn = await AIError.finalize(error, { capturedErrorResponse: error.captured });
+		const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+		const failed: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5.5",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost },
+			stopReason: "error",
+			errorMessage: turn.message,
+			errorId: turn.id,
+			errorStatus: turn.status,
+			timestamp: 0,
+		};
+		let runs = 0;
+		const run = async (): Promise<AssistantMessage> => {
+			runs++;
+			return failed;
+		};
+		await retryTransientCompletion(run, { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 });
+		return runs;
+	}
+
+	const oneshotRows: [string, object, number][] = [
+		["a server error nested past the depth bound", nested(32), 1],
+		["a server error nested within the depth bound (control)", nested(31), 3],
+		["a refusal (control)", { error: REFUSED }, 1],
+	];
+
+	it.each(oneshotRows)("the one-shot retry runs a request the wire failed with %s", async (_label, body, runs) => {
+		expect(await oneshotRuns(body)).toBe(runs);
 	});
 
 	/** A native judgment's sends against an endpoint that answers `body` with HTTP 503 every time, and its error. */
@@ -1361,6 +1457,143 @@ describe("a failure's own words and an unknown outcome", () => {
 			fetch,
 		}).result();
 		expect([requests(), message.stopReason, message.errorMessage?.includes(NOTE)]).toEqual([1, "error", true]);
+	});
+
+	interface CodexHttpReading {
+		requests: number;
+		noted: boolean;
+		refusal: boolean;
+		echoed: boolean;
+		retriable: boolean;
+	}
+
+	/** The Codex turn against an endpoint that answers every request with `body` at HTTP 503, and what it reads. */
+	async function codexHttpTurn(account: string, body: object): Promise<CodexHttpReading> {
+		let requests = 0;
+		const fetch = (async (input: string | URL) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (!url.endsWith("/responses")) return new Response("not found", { status: 404 });
+			requests++;
+			return new Response(JSON.stringify(body), {
+				status: 503,
+				headers: { "content-type": "application/json", "retry-after-ms": "1" },
+			});
+		}) as FetchImpl;
+		const model = createCodexModel("gpt-6-sol", { preferWebsockets: false });
+		const message = await streamOpenAICodexResponses(model, context, { apiKey: codexToken(account), fetch }).result();
+		return {
+			requests,
+			noted: message.errorMessage?.includes(NOTE) ?? false,
+			refusal: AIError.isCyberPolicyRefusal(message),
+			echoed: message.errorMessage?.includes(ECHO.input) ?? false,
+			retriable: AIError.retriable(AIError.classifyMessage(message)),
+		};
+	}
+
+	/** The transport's own budget of sends, and a turn the session may send again. */
+	const SENT_SIX: CodexHttpReading = { requests: 6, noted: false, refusal: false, echoed: false, retriable: true };
+	const codexHttpRows: [string, object, CodexHttpReading][] = [
+		[
+			"a server error nested past the depth bound",
+			nested(32),
+			{ ...SENT_SIX, requests: 1, noted: true, retriable: false },
+		],
+		["a server error nested within the depth bound (control)", nested(31), SENT_SIX],
+		[
+			"a server error with no message beside a request copy that names the refusal code",
+			{ error: { code: "server_error" }, request: ECHO },
+			SENT_SIX,
+		],
+		[
+			"a server error with no message beside a request copy (control)",
+			{ error: { code: "server_error" }, request: NO_ECHO },
+			SENT_SIX,
+		],
+	];
+
+	it.each(codexHttpRows)("the Codex HTTP route answered at 503 with %s", async (label, body, expected) => {
+		expect(await codexHttpTurn(`acct-http-${label}`, body)).toEqual(expected);
+	});
+
+	const codexErrorRows: [string, object][] = [
+		["a request copy that names the refusal code", ECHO],
+		["a request copy (control)", NO_ECHO],
+	];
+
+	it.each(codexErrorRows)("a Codex HTTP error for a server error with no message beside %s", async (_label, copy) => {
+		const response = new Response(JSON.stringify({ error: { code: "server_error" }, request: copy }), {
+			status: 503,
+		});
+		const error = new CodexApiError(await parseCodexError(response));
+		expect([AIError.isCyberPolicyRefusal(error), error.message.includes(ECHO.input)]).toEqual([false, false]);
+	});
+
+	interface MediaReading {
+		refusal: boolean;
+		echoed: boolean;
+		noted: boolean;
+	}
+
+	const speechModel = buildModel({
+		id: "gpt-4o-mini-tts",
+		name: "gpt-4o-mini-tts",
+		provider: "openai",
+		api: "openai-speech",
+		kind: "tts",
+		baseUrl: "https://openai.test/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 4096,
+	});
+
+	/** The error an image or speech client raises for the body `text` at HTTP 503. */
+	async function mediaError(surface: "image" | "speech", text: string): Promise<unknown> {
+		if (surface === "image") {
+			return imageResponseError("openai/gpt-image-1", new Response(null, { status: 503 }), text);
+		}
+		const headers = { "content-type": "application/json" };
+		return postSpeechRequest(speechModel, "/audio/speech", { input: "say it" }, "mp3", {
+			apiKey: "k",
+			fetch: async () => new Response(text, { status: 503, headers }),
+		}).catch((caught: unknown) => caught);
+	}
+
+	/** What a caller reads from the error an image or speech client raises for `body` at HTTP 503. */
+	async function mediaReading(surface: "image" | "speech", body: object): Promise<MediaReading> {
+		const error = await mediaError(surface, JSON.stringify(body));
+		const message = error instanceof Error ? error.message : String(error);
+		return {
+			refusal: AIError.isCyberPolicyRefusal(error),
+			echoed: message.includes(ECHO.input),
+			noted: message.includes(NOTE),
+		};
+	}
+
+	const CLEAN: MediaReading = { refusal: false, echoed: false, noted: false };
+	const mediaRows: [string, "image" | "speech", object, MediaReading][] = [];
+	for (const surface of ["image", "speech"] as const) {
+		mediaRows.push(
+			[
+				`${surface}: a server error with no message beside a request copy that names the refusal code`,
+				surface,
+				{ error: { code: "server_error" }, request: ECHO },
+				CLEAN,
+			],
+			[
+				`${surface}: a server error with no message beside a request copy (control)`,
+				surface,
+				{ error: { code: "server_error" }, request: NO_ECHO },
+				CLEAN,
+			],
+			[`${surface}: a server error nested past the depth bound`, surface, nested(32), { ...CLEAN, noted: true }],
+			[`${surface}: a server error nested within the depth bound (control)`, surface, nested(31), CLEAN],
+		);
+	}
+
+	it.each(mediaRows)("a media error reads %s", async (_label, surface, body, expected) => {
+		expect(await mediaReading(surface, body)).toEqual(expected);
 	});
 
 	const inBandRows: [string, number, { noted: boolean; resent: boolean }][] = [

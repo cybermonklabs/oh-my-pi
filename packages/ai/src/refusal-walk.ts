@@ -22,11 +22,15 @@ export function refusalSkipsRoute(model: RouteFamily): boolean {
 /**
  * One request's candidate walk after OpenAI's `cyber_policy` refusal. The refusal ends the attempt it answers; the
  * same request's walk then skips the remaining OpenAI and unknown-family candidates ({@link refusalSkipsRoute}) and
- * goes on to a candidate of another family, or ends with the refusal when none is left. The state is this object's
- * own: each request walks with a new one, so nothing is kept for a later request or another session.
+ * goes on to a candidate of another family, or ends with the refusal when none is left. A failure whose refusal no
+ * reader could tell (its text says `outcome unknown, not resent`, `AIError.isOutcomeUnknown`) ends the walk: no
+ * candidate of any family gets the request, and the user, who reads the note, decides whether to send it again. The
+ * state is this object's own: each request walks with a new one, so nothing is kept for a later request or another
+ * session.
  */
 export class RefusalWalk {
 	#refused = false;
+	#unknown = false;
 
 	/** Whether OpenAI refused this walk's request with `cyber_policy`. */
 	get refused(): boolean {
@@ -34,20 +38,28 @@ export class RefusalWalk {
 	}
 
 	/**
-	 * Notes the outcome of one attempt on `model` (a thrown error, or a reply that failed): returns whether it is
-	 * OpenAI's `cyber_policy` refusal, after which the walk skips the OpenAI and unknown-family candidates. A refusal
-	 * names OpenAI's judgment only when an OpenAI or unknown-family model returned it; a call a model-call guard held
-	 * sent nothing and is no refusal (`AIError.isCyberPolicyRefusal`), whatever the guard's reason says.
+	 * Notes the outcome of one attempt on `model` (a thrown error, or a reply that failed): returns whether it ends
+	 * what the walk may send. OpenAI's `cyber_policy` refusal skips the OpenAI and unknown-family candidates after it;
+	 * it names OpenAI's judgment only when an OpenAI or unknown-family model returned it, and a call a model-call guard
+	 * held sent nothing and is no refusal (`AIError.isCyberPolicyRefusal`), whatever the guard's reason says. An
+	 * outcome that is unknown (`AIError.isOutcomeUnknown`) skips every candidate after it.
 	 */
 	note(model: RouteFamily, outcome: unknown): boolean {
+		if (AIError.isOutcomeUnknown(outcome)) {
+			this.#unknown = true;
+			return true;
+		}
 		if (!refusalSkipsRoute(model) || !AIError.isCyberPolicyRefusal(outcome)) return false;
 		this.#refused = true;
 		return true;
 	}
 
-	/** Whether this walk drops `model`: OpenAI refused it, and `model` is of the OpenAI or an unknown family. */
+	/**
+	 * Whether this walk drops `model`: an outcome it noted is unknown, or OpenAI refused it and `model` is of the
+	 * OpenAI or an unknown family.
+	 */
 	skips(model: RouteFamily): boolean {
-		return this.#refused && refusalSkipsRoute(model);
+		return this.#unknown || (this.#refused && refusalSkipsRoute(model));
 	}
 
 	/** Yields each candidate in order, checked as it is reached, unless this walk drops it ({@link skips}). */

@@ -478,8 +478,11 @@ async function attemptCompactionV2Streaming(
 			statusText: response.statusText,
 			errorText: cause.captured.bodyText ?? "",
 		});
+		// The text the user reads says `outcome unknown, not resent` when the body's own error does
+		// (`captureOpenAIHttpError` notes a body the reader could not read to its end).
+		const text = `V2 remote compaction failed (${response.status} ${response.statusText})`;
 		throw new AIError.ProviderHttpError(
-			`V2 remote compaction failed (${response.status} ${response.statusText})`,
+			AIError.isOutcomeUnknown(cause) ? AIError.withOutcomeUnknownNote(text) : text,
 			response.status,
 			{
 				headers: response.headers,
@@ -744,7 +747,8 @@ function parseCompactionV2Usage(event: Record<string, unknown>): CompactionV2Usa
 /**
  * The error a failed V2 stream event ends the compaction with. Its code, read through the shared body reader, rides
  * as the error's `code`, where the shared classifiers read it (a `cyber_policy` refusal is never sent again); the
- * text names the code for display only.
+ * text names the code for display only, and says `outcome unknown, not resent` for an event the reader could not read
+ * to its end (`noteUnknownOutcome`).
  */
 function compactionV2Failure(event: Record<string, unknown>, type: string, status?: number): Error {
 	const response = isRecord(event.response) ? event.response : undefined;
@@ -756,15 +760,19 @@ function compactionV2Failure(event: Record<string, unknown>, type: string, statu
 	// Responses `error` events carry code/message at the top level.
 	const message = stringField(error ?? event, "message");
 	const shown = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
-	const text = `V2 compaction stream ${type}${shown ? ` (${shown})` : ""}${message ? `: ${message}` : ""}`;
+	const text = AIError.noteUnknownOutcome(
+		`V2 compaction stream ${type}${shown ? ` (${shown})` : ""}${message ? `: ${message}` : ""}`,
+		event,
+	);
 	const code = AIError.responseErrorCode(event);
 	if (status !== undefined) return new AIError.ProviderHttpError(text, status, { code });
 	return code === undefined ? new Error(text) : Object.assign(new Error(text), { code });
 }
 
 function isRetryableCompactionError(error: Error): boolean {
-	// OpenAI judged the request's content: a resend adds a refusal to the organization's record.
-	if (AIError.isCyberPolicyRefusal(error)) return false;
+	// OpenAI judged the request's content: a resend adds a refusal to the organization's record. A failure whose
+	// refusal no reader could tell (`outcome unknown, not resent`) may be that refusal, so it is not sent again either.
+	if (AIError.isCyberPolicyRefusal(error) || AIError.isOutcomeUnknown(error)) return false;
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.

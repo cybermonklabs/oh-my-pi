@@ -114,8 +114,13 @@ function backoffDelayMs(attempt: number, baseDelayMs: number): number {
 	return Math.round(growth * (0.75 + Math.random() * 0.25));
 }
 
-/** Retryable when the provider says transient, or when it says "wait, then retry". */
+/**
+ * Retryable when the provider says transient, or when it says "wait, then retry". Never a failure whose refusal no
+ * reader could tell (`outcome unknown, not resent`, `AIError.isOutcomeUnknown`): its 5xx status says nothing about
+ * whether OpenAI already judged the request.
+ */
 function isRetryableOneshotFailure(errorId: number, errorStatus: number | undefined, errorMessage: string): boolean {
+	if (AIError.isOutcomeUnknown(errorMessage)) return false;
 	// llama.cpp reports deterministic tool-call JSON parse failures as HTTP 500.
 	// Replaying the same prompt produces the same malformed output.
 	if (AIError.LLAMA_CPP_TOOL_CALL_PARSE_PATTERN.test(errorMessage)) return false;

@@ -165,13 +165,22 @@ export function createSelectorRouter(
 				walkable && supportsRateLimitRetryControl(model) && (await laterCandidateUsable(index + 1));
 			response = await send(model, nextCandidateUsable);
 			const key = formatModelStringWithRouting(model);
+			// A failure whose refusal no reader could tell (its text says `outcome unknown, not resent`, in the
+			// provider's own body or in the error the gateway rendered) ends this walk: no candidate of any family
+			// gets the request again, and the client reads the note.
+			const failureText = response.status >= 400 ? await response.clone().text() : undefined;
+			if (failureText !== undefined && AIError.isOutcomeUnknown(AIError.responseErrorDetail(failureText).detail)) {
+				logger.warn("auth-gateway stdio attempt outcome unknown", {
+					selector,
+					model: key,
+					status: response.status,
+				});
+				return refusal ?? response;
+			}
 			// OpenAI's refusal, which the gateway answers with a 400 naming
 			// `cyber_policy`, ends this attempt: the walk goes on to a model of
 			// another family, and ends with the refusal when none is left.
-			if (
-				response.status >= 400 &&
-				walk.note(model, { code: AIError.responseErrorCode(await response.clone().text()) })
-			) {
+			if (failureText !== undefined && walk.note(model, { code: AIError.responseErrorCode(failureText) })) {
 				logger.warn("auth-gateway stdio attempt refused", { selector, model: key, status: response.status });
 				refusal ??= response;
 				continue;

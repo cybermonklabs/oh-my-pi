@@ -5,6 +5,7 @@
  * request reaches the model it names. Only the upstream is a fixture (a local server); synthetic refusals only.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createSelectorRouter } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -96,6 +97,8 @@ interface Setup {
 	keylessAnthropic?: boolean;
 	/** The name the OpenAI models' provider is registered under. */
 	openAiProvider?: string;
+	/** The body the upstream rejects `gpt-5.5` with, in place of the error naming `code`. */
+	primaryBody?: object;
 }
 
 /** A router over `gpt-5.5` and its chain; `requests` counts each model's requests at the upstream. */
@@ -107,6 +110,7 @@ function setup({
 	rateLimited = {},
 	keylessAnthropic = false,
 	openAiProvider = OPENAI,
+	primaryBody,
 }: Setup) {
 	mockSchedulerWaitWithClock();
 	const requests: Record<string, number> = {};
@@ -117,10 +121,10 @@ function setup({
 			const body = (await request.json()) as { model: string };
 			requests[body.model] = (requests[body.model] ?? 0) + 1;
 			if (body.model === PRIMARY) {
-				return Response.json(
-					{ error: { type: "invalid_request_error", code, message: "Synthetic fixture rejection" } },
-					{ status },
-				);
+				const rejection = {
+					error: { type: "invalid_request_error", code, message: "Synthetic fixture rejection" },
+				};
+				return Response.json(primaryBody ?? rejection, { status });
 			}
 			if (new URL(request.url).pathname.endsWith("/messages")) {
 				if ((rateLimited[body.model] ?? 0) >= requests[body.model]) {
@@ -215,6 +219,34 @@ describe("omp auth-gateway stdio after the selected OpenAI model rejects a reque
 
 		expect(response.status).toBe(200);
 		expect(requests).toEqual({ [PRIMARY]: 1, [FALLBACK]: 1 });
+	});
+
+	/** A server error under `wrappers` codeless `error` wrappers. */
+	function nested(wrappers: number): object {
+		let error: object = { code: "server_error", message: "Upstream unavailable." };
+		for (let level = 0; level < wrappers; level++) error = { error };
+		return { error };
+	}
+
+	// A body the reader could not read to its end may be OpenAI's refusal: the walk ends there, and no candidate of
+	// any family gets the request. The client reads the note.
+	it("ends the walk at a 503 whose body nests past the depth bound, sent once, with the note", async () => {
+		const { router, requests } = setup({ status: 503, code: "", chain: anthropicChain, primaryBody: nested(32) });
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(requests).toEqual({ [PRIMARY]: 1 });
+		expect(await response.text()).toContain(AIError.OUTCOME_UNKNOWN_NOTE);
+	});
+
+	it("walks a 503 whose body nests within the depth bound on to a model of another family (control)", async () => {
+		const { router, requests } = setup({ status: 503, code: "", chain: anthropicChain, primaryBody: nested(31) });
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${SONNET}`);
+		expect(requests[SONNET]).toBe(1);
 	});
 
 	it("sends a cyber_policy refusal to no other OpenAI model, and the next request reaches its model", async () => {

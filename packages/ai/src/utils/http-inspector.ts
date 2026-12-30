@@ -321,7 +321,12 @@ function formatCapturedHttpErrorParts(
 	const bodyText = captured.bodyText?.trim();
 	if (!bodyText) return undefined;
 	const payload = parseCapturedErrorPayload(captured);
-	if (!payload) return { core: bodyText, text: bodyText };
+	if (!payload) {
+		// No object at the root (an array, a scalar, or no JSON): the body as the shared reader reads it, so a request
+		// copy in an array root never reaches the turn's text, with the note of an unknown outcome.
+		const core = noteUnknownOutcome(failureBodyText(bodyText), bodyText);
+		return { core, text: core };
+	}
 
 	const errorPayload = getObjectProperty(payload, "error") ?? payload;
 	// {"error": "string"} — the error value is a plain string, not a nested object.

@@ -2788,8 +2788,10 @@ class CodexStreamProcessor {
 	async #recoverStreamError(error: unknown): Promise<boolean> {
 		// An OpenAI `cyber_policy` refusal judges the request's content: no recovery below may send it
 		// again (replay, reconnect, another transport or program), since each copy adds a refusal to the
-		// organization's record.
-		if (AIError.isCyberPolicyRefusal(error)) return false;
+		// organization's record. Neither may a failure whose refusal no reader could tell (its error says
+		// `outcome unknown, not resent`): the connection-limit reconnect below matches the frame's code, not
+		// its body, and would send such a request again before the provider retry flag is read.
+		if (AIError.isCyberPolicyRefusal(error) || AIError.isOutcomeUnknown(error)) return false;
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&

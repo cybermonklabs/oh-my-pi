@@ -532,22 +532,25 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			return { type: "response.failed", response: { id: "resp_1", status: "failed", error } };
 		}
 
-		/** The Codex turn against an endpoint that answers every request with `frame`, and the requests it sent. */
-		async function failedTurn(frame: object, account: string) {
+		/** The Codex turn against an endpoint that answers every request with `answer()`, and the requests it sent. */
+		async function codexTurn(answer: () => Response, account: string) {
 			let requests = 0;
 			const fetch = (async (input: string | URL | Request) => {
 				const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 				if (!url.endsWith("/responses")) return new Response("not found", { status: 404 });
 				requests++;
-				return new Response(`data: ${JSON.stringify(frame)}\n\n`, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
+				return answer();
 			}) as FetchImpl;
 			const auth = { "https://api.openai.com/auth": { chatgpt_account_id: account } };
 			const apiKey = `aaa.${Buffer.from(JSON.stringify(auth)).toBase64()}.bbb`;
 			const message = await streamOpenAICodexResponses(codex, context, { apiKey, fetch }).result();
 			return { requests, message };
+		}
+
+		/** The Codex turn against an endpoint that answers every request with `frame`, and the requests it sent. */
+		function failedTurn(frame: object, account: string) {
+			const headers = { "content-type": "text/event-stream" };
+			return codexTurn(() => new Response(`data: ${JSON.stringify(frame)}\n\n`, { status: 200, headers }), account);
 		}
 
 		it("sends a refusal relayed past the decode bound once; the session neither retries nor falls back", async () => {
@@ -580,6 +583,74 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				noted: message.errorMessage?.includes(NOTE),
 				retried: recovery.isRetryableError(message),
 			}).toEqual({ requests: 1, noted: false, retried: false });
+		});
+
+		/** A server error under `wrappers` codeless `error` wrappers. */
+		function nested(wrappers: number): object {
+			let error: object = { code: "server_error", message: "Upstream unavailable." };
+			for (let level = 0; level < wrappers; level++) error = { error };
+			return { error };
+		}
+
+		interface HttpReading {
+			requests: number;
+			noted: boolean;
+			refusal: boolean;
+			retried: boolean;
+			fallback: boolean;
+		}
+
+		// A Codex HTTP error answer is built from the server's own fields, never a request copy the body repeats, and
+		// a body the reader could not read to its end carries the note: the session neither retries nor falls back.
+		const SENT_AGAIN: HttpReading = { requests: 6, noted: false, refusal: false, retried: true, fallback: true };
+		const httpRows: [string, object, HttpReading][] = [
+			[
+				"a server error nested past the depth bound",
+				nested(32),
+				{ requests: 1, noted: true, refusal: false, retried: false, fallback: false },
+			],
+			["a server error nested within the depth bound (control)", nested(31), SENT_AGAIN],
+			[
+				"a server error with no message beside a request copy that names the refusal code",
+				{ error: { code: "server_error" }, request: { input: "Explain code=cyber_policy" } },
+				SENT_AGAIN,
+			],
+			[
+				"a server error with no message beside a request copy (control)",
+				{ error: { code: "server_error" }, request: { input: "Explain the code" } },
+				SENT_AGAIN,
+			],
+		];
+
+		it.each(httpRows)("reads a Codex HTTP 503 answer with %s", async (label, body, expected) => {
+			const recovery = new TurnRecovery(createHost(codex, modelRegistry, { fallbackChains }));
+			const headers = { "content-type": "application/json", "retry-after-ms": "1" };
+			const answer = () => new Response(JSON.stringify(body), { status: 503, headers });
+			const { requests, message } = await codexTurn(answer, `acct-http-${label}`);
+			expect({
+				requests,
+				noted: message.errorMessage?.includes(NOTE) ?? false,
+				refusal: AIError.isCyberPolicyRefusal(message),
+				retried: recovery.isRetryableError(message),
+				fallback: recovery.isHardErrorFallbackEligible(message),
+			}).toEqual(expected);
+		});
+
+		// A rate limit after the turn's text rendered is continued on the same model, unless its text says the outcome
+		// is unknown: the request may already be OpenAI's refusal.
+		const committedRows: [string, string, boolean][] = [
+			["a 429 whose text carries the note", `429 {"error":{"error":"[unread]"}}${NOTE}`, false],
+			["the same 429 without the note (control)", `429 {"error":{"error":"[unread]"}}`, true],
+		];
+
+		it.each(committedRows)("continues %s after committed text", (_label, errorMessage, continued) => {
+			const recovery = new TurnRecovery(createHost(codex, modelRegistry));
+			const message: AssistantMessage = {
+				...makeMessage([{ type: "text", text: "The first part of the answer." }], codex),
+				errorMessage,
+				errorStatus: 429,
+			};
+			expect(recovery.isCommittedTextRateLimit(message)).toBe(continued);
 		});
 	});
 

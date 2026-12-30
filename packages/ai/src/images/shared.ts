@@ -42,10 +42,14 @@ export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<
 	return { ...model.headers, ...(await model.resolveHeaders?.(signal)) };
 }
 
+/**
+ * A failed image response's reason: its `detail`, else its error's message, else the body as the shared reader reads
+ * it (`failureBodyText`: never a request copy, a partial output or a relay's encoded text).
+ */
 export function errorMessage(rawText: string): string {
 	try {
-		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
-		return parsed.detail ?? parsed.error?.message ?? rawText;
+		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } } | null;
+		return parsed?.detail ?? parsed?.error?.message ?? AIError.failureBodyText(rawText);
 	} catch {
 		return rawText;
 	}
@@ -54,13 +58,15 @@ export function errorMessage(rawText: string): string {
 /**
  * The error a failed image response raises, for every image client: `<label> (<status>): <reason>`, and the
  * body's code read through the shared reader (`responseFailure`) on the error, where the shared classifiers read
- * it, so a `cyber_policy` refusal is recognized whatever message comes with it.
+ * it, so a `cyber_policy` refusal is recognized whatever message comes with it. A body the reader could not read to
+ * its end carries the note of an unknown outcome (`noteUnknownOutcome`), so no layer sends it again.
  */
 export function imageResponseError(label: string, response: Response, text: string): ImageApiError {
-	return new ImageApiError(`${label} (${response.status}): ${errorMessage(text)}`, response.status, {
-		headers: response.headers,
-		code: AIError.responseErrorCode(text),
-	});
+	return new ImageApiError(
+		AIError.noteUnknownOutcome(`${label} (${response.status}): ${errorMessage(text)}`, text),
+		response.status,
+		{ headers: response.headers, code: AIError.responseErrorCode(text) },
+	);
 }
 
 /**

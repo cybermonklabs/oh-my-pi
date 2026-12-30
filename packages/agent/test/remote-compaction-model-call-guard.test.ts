@@ -313,6 +313,64 @@ describe("remote compaction passes the model-call checkpoint", () => {
 		}
 	});
 
+	/** A server error under `wrappers` codeless `error` wrappers. */
+	function nested(wrappers: number): object {
+		let error: object = { code: "server_error", message: "Upstream unavailable." };
+		for (let level = 0; level < wrappers; level++) error = { error };
+		return { error };
+	}
+
+	/** A failed V2 stream whose `response.failed` frame carries `error`. */
+	function failedFrame(error: object): Response {
+		return sseResponse([{ type: "response.failed", response: { status: "failed", error } }]);
+	}
+
+	/** An OpenRouter relay of a server error, still JSON text after the reader's 4 decodings. */
+	function unreadRelay(): string {
+		let raw = JSON.stringify({ error: { code: "server_error", message: "Upstream unavailable." } });
+		for (let time = 1; time < 5; time++) raw = JSON.stringify(raw);
+		return raw;
+	}
+
+	// A body or a failure frame the reader could not read to its end may be OpenAI's refusal: V2 sends it once, and
+	// its error says `outcome unknown, not resent`. A readable server error is retried as before.
+	const SERVER_FRAME = { code: "server_error", message: "Provider returned error" };
+	const unknownRows: [string, () => Response, number, boolean][] = [
+		["a 503 whose body nests past the depth bound", () => Response.json(nested(32), { status: 503 }), 1, true],
+		[
+			"a 503 whose body nests within the depth bound (control)",
+			() => Response.json(nested(31), { status: 503 }),
+			3,
+			false,
+		],
+		[
+			"a failed frame whose relay is unread",
+			() => failedFrame({ ...SERVER_FRAME, metadata: { raw: unreadRelay() } }),
+			1,
+			true,
+		],
+		["a failed frame with a readable server error (control)", () => failedFrame(SERVER_FRAME), 3, false],
+	];
+
+	test.each(unknownRows)("V2 answered with %s: requests and the note", async (_label, answer, expected, noted) => {
+		let requests = 0;
+		const error = await requestCompactionV2Streaming(
+			V2_MODEL,
+			"test-key",
+			buildCompactionV2Request(V2_MODEL, [USER_ITEM], "instructions"),
+			undefined,
+			{
+				fetch: (async () => {
+					requests++;
+					return answer();
+				}) as FetchImpl,
+				retryWait: async () => {},
+			},
+		).catch((cause: unknown) => cause);
+		const message = error instanceof Error ? error.message : String(error);
+		expect([requests, message.includes(AIError.OUTCOME_UNKNOWN_NOTE)]).toEqual([expected, noted]);
+	});
+
 	test.each([
 		["a configured remote endpoint sends nothing while a hold stands", true, 0],
 		["a configured remote endpoint is sent with no hold (control)", false, 1],

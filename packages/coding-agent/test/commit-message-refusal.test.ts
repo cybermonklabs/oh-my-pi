@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateCommitMessage } from "@oh-my-pi/pi-coding-agent/utils/commit-message-generator";
 
@@ -61,5 +63,37 @@ describe("commit message generation after a cyber_policy refusal", () => {
 
 		expect(await generateCommitMessage(DIFF, registry, settings)).toBe("Add a");
 		expect(sent).toEqual(["openai/gpt-5.5", "openai-codex/gpt-5.6-sol"]);
+	});
+
+	// A failure whose refusal no reader could tell (its text says `outcome unknown, not resent`) ends the walk: the
+	// diff may already be OpenAI's refusal, so no candidate of any family gets it.
+	it("sends the diff to no other candidate after a failure whose outcome is unknown", async () => {
+		// A server error under 32 codeless `error` wrappers.
+		let error: object = { code: "server_error", message: "Upstream unavailable." };
+		for (let level = 0; level < 32; level++) error = { error };
+		const body = { error };
+		// The text the OpenAI wire's error carries for a server error nested past the reader's depth bound.
+		const failure = await postOpenAIStream({
+			url: "https://gateway.local/v1/responses",
+			model: createMockModel({ id: "gpt-5.5", handler: { content: [] } }),
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			maxAttempts: 3,
+			fetch: (async () =>
+				new Response(JSON.stringify(body), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				})) as FetchImpl,
+		}).catch((caught: unknown) => caught);
+		const errorMessage = failure instanceof Error ? failure.message : String(failure);
+		expect(errorMessage).toContain(AIError.OUTCOME_UNKNOWN_NOTE);
+		const { sent, registry } = candidates(provider =>
+			provider === "openai" ? { stopReason: "error", errorMessage } : { content: ["Add a"] },
+		);
+		const settings = Settings.isolated({ modelRoles: { smol: "openai/gpt-5.5" } });
+
+		expect(await generateCommitMessage(DIFF, registry, settings)).toBeNull();
+		expect(sent).toEqual(["openai/gpt-5.5"]);
 	});
 });

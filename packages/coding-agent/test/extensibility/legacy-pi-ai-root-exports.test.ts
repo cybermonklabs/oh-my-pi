@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, FetchImpl } from "@oh-my-pi/pi-ai";
+import { OUTCOME_UNKNOWN_NOTE } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -18,6 +19,7 @@ import {
 	hasNonAdditiveToolChanges,
 	hasToolRedefinitions,
 	isContextOverflow,
+	isRetryableAssistantError,
 	normalizeContext,
 	parseJsonWithRepair,
 	parseStreamingJson,
@@ -62,6 +64,17 @@ describe("legacy pi-ai shim root exports", () => {
 	it("re-exports isContextOverflow with its classification behavior", () => {
 		expect(isContextOverflow(createErrorMessage("prompt is too long: 300000 tokens > 200000 maximum"))).toBe(true);
 		expect(isContextOverflow(createErrorMessage("400 Bad Request: invalid API key"))).toBe(false);
+	});
+
+	// A failure whose refusal no reader could tell may already be OpenAI's refusal: a legacy extension is told not to
+	// restart the turn.
+	const unknownRows: [string, string, boolean][] = [
+		["a 503 whose text says the outcome is unknown", `503 Service Unavailable (${OUTCOME_UNKNOWN_NOTE})`, false],
+		["the same 503 without the note (control)", "503 Service Unavailable", true],
+	];
+
+	it.each(unknownRows)("isRetryableAssistantError reads %s", (_label, errorMessage, retryable) => {
+		expect(isRetryableAssistantError(createErrorMessage(errorMessage))).toBe(retryable);
 	});
 
 	it("re-exports the JSON-repair helpers that upstream exposed at the pi-ai root", () => {

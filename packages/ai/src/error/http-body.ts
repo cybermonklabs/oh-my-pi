@@ -475,11 +475,14 @@ function readableBody(root: unknown): { value: unknown; changed: boolean } {
 				changed = true;
 			} else if (key === "metadata" && relayed !== undefined && isRecord(child)) {
 				changed = true;
-				const metadata = copy(withoutRaw(child), depth + 1) as Record<string, unknown>;
-				// The relay decoded, its text, or the mark of a relay past the decode bound; a JSON scalar says nothing
-				// and stands as it is.
-				if (relayed.body !== undefined) metadata.raw = copy(relayed.body, depth + 1);
-				else metadata.raw = relayed.text ?? (relayed.unread ? UNREAD_PART : child.raw);
+				const metadata = copy(withoutRaw(child), depth + 1);
+				// Past the depth bound the copy is the unread mark itself, which stands for the relay too. Otherwise the
+				// relay decoded, its text, or the mark of a relay past the decode bound; a JSON scalar says nothing and
+				// stands as it is.
+				if (isRecord(metadata)) {
+					if (relayed.body !== undefined) metadata.raw = copy(relayed.body, depth + 1);
+					else metadata.raw = relayed.text ?? (relayed.unread ? UNREAD_PART : child.raw);
+				}
 				out[key] = metadata;
 			} else {
 				out[key] = copy(child, depth + 1);

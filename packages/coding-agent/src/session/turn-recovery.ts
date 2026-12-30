@@ -2087,10 +2087,13 @@ export class TurnRecovery {
 	 * did not, so a continuation reissues only the calls that never ran and
 	 * repeats nothing. The turn cannot be sent again, since its text is shown,
 	 * so {@link handleRetryableError} with `continueCommittedText` waits the
-	 * limit out on this model and then continues the answer.
+	 * limit out on this model and then continues the answer. Never a failure
+	 * whose refusal no reader could tell (`outcome unknown, not resent`): its 429
+	 * says nothing about whether OpenAI already judged the request.
 	 */
 	isCommittedTextRateLimit(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error" || !this.#isRateLimit(message)) return false;
+		if (AIError.isOutcomeUnknown(message)) return false;
 		if (!this.autoRetryEnabled || this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) {
 			return false;
 		}
