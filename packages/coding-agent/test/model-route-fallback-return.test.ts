@@ -624,7 +624,7 @@ describe("retry.fallbackReturn", () => {
 		expect(await run("compaction")).toEqual(today);
 	});
 
-	it.each([
+	it.each<{ at: string; later: string; chain: string[]; want: string[] }>([
 		{ at: "before a prompt", later: "a later model", chain: [GPT_ROUTE, SONNET_ROUTE], want: [SONNET_ROUTE] },
 		{ at: "before a prompt", later: "no later model", chain: [GPT_ROUTE], want: [OPUS_ROUTE] },
 		{ at: "before a queued message", later: "a later model", chain: [GPT_ROUTE, SONNET_ROUTE], want: [SONNET_ROUTE] },
@@ -672,7 +672,7 @@ describe("retry.fallbackReturn", () => {
 		expect(routesOf(requests.slice(before))).toEqual(setup.want);
 	});
 
-	it.each([
+	it.each<{ label: string; prompt: string; moves: string[] }>([
 		{ label: "over the limit: no move", prompt: `BIG ${"lorem ipsum dolor sit ".repeat(6_000)}`, moves: [] },
 		{ label: "within the limit: one return", prompt: "third", moves: [OPUS_ROUTE] },
 	])(

@@ -302,7 +302,7 @@ describe("a return to the requested model inside a run", () => {
 		expect(requested.slice(4)).toEqual([SONNET]);
 	});
 
-	it.each([
+	it.each<{ until: string; picked: string | undefined; asked: string[] }>([
 		{ until: "the next prompt", picked: undefined, asked: [MINI, SONNET, SONNET] },
 		{ until: "a person picks a model", picked: GPT4O, asked: [MINI, SONNET, GPT4O] },
 	])("does not send a model of OpenAI the content it refused with cyber_policy, until $until", async setup => {
