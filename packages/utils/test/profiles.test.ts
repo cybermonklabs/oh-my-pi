@@ -285,6 +285,8 @@ describe("dirs module import behavior", () => {
 				XDG_DATA_HOME: undefined,
 				XDG_STATE_HOME: undefined,
 				XDG_CACHE_HOME: undefined,
+				// Not a test process: a test process reads no profile `.env` on the profile's own agent dir.
+				PI_TEST_RUNTIME: undefined,
 			},
 		);
 		expect(result).toEqual(["work", agent, path.join(xdgProfile, "python-gateway")]);

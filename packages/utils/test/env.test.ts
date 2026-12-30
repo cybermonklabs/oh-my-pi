@@ -32,14 +32,18 @@ function tempProject(dotenv: string, extra: Record<string, string> = {}): string
 	return dir;
 }
 
-/** Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. */
+/**
+ * Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. The
+ * script is not a test process unless `env` says so, and Bun autoloads its `.env` files unless `argv` says
+ * not to: it loads them as omp does.
+ */
 async function runFresh(
 	argv: string[],
 	options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<unknown> {
 	const proc = Bun.spawn([process.execPath, ...argv], {
 		cwd: options.cwd,
-		env: { ...process.env, ...options.env },
+		env: { ...process.env, PI_TEST_RUNTIME: undefined, BUN_OPTIONS: undefined, ...options.env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -235,6 +239,82 @@ describe("isBunTestRuntime", () => {
 		);
 		expect(await probe({ NODE_ENV: "test" }, underscoreProbe)).toBe(true);
 	});
+});
+
+describe("the developer's .env files in a test process", () => {
+	const probeNames = ["DOTENV_PROBE_HOME", "DOTENV_PROBE_CONFIG", "DOTENV_PROBE_AGENT", "DOTENV_PROBE_PROJECT"];
+
+	/**
+	 * Loads env.ts with a fixture home holding all four of omp's `.env` files, and reports which names it set.
+	 * `agentDir` names a fixture directory for `PI_CODING_AGENT_DIR`.
+	 */
+	async function loadedNames(testProcess: boolean, agentDir?: string): Promise<unknown> {
+		const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-test-dotenv-"));
+		tempDirs.push(home);
+		const files: Record<string, string> = {
+			".env": "DOTENV_PROBE_HOME=home\n",
+			".omp/.env": "DOTENV_PROBE_CONFIG=config-root\n",
+			".omp/agent/.env": "DOTENV_PROBE_AGENT=agent\n",
+			"project/.env": "DOTENV_PROBE_PROJECT=project\n",
+			"other-agent/.env": "DOTENV_PROBE_AGENT=other-agent\n",
+		};
+		for (const name in files) {
+			fs.mkdirSync(path.dirname(path.join(home, name)), { recursive: true });
+			fs.writeFileSync(path.join(home, name), files[name]!);
+		}
+		const script = [
+			importEnv("$env"),
+			`const names = ${JSON.stringify(probeNames)};`,
+			"process.stdout.write(JSON.stringify(Object.fromEntries(names.map(name => [name, $env[name] ?? null]))));",
+		].join("\n");
+		return runFresh(["--no-install", "--no-env-file", "--eval", script], {
+			cwd: path.join(home, "project"),
+			env: {
+				HOME: home,
+				USERPROFILE: home,
+				// Every variable that moves the profile, agent dir or config root away from the fixture home.
+				PI_CODING_AGENT_DIR: agentDir && path.join(home, agentDir),
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+				PI_CONFIG_DIR: undefined,
+				XDG_DATA_HOME: undefined,
+				XDG_STATE_HOME: undefined,
+				XDG_CACHE_HOME: undefined,
+				...Object.fromEntries(probeNames.map(name => [name, undefined])),
+				PI_TEST_RUNTIME: testProcess ? "1" : undefined,
+			},
+		});
+	}
+
+	it.skipIf(onWindows)("reads all four outside a test", async () => {
+		expect(await loadedNames(false)).toEqual({
+			DOTENV_PROBE_HOME: "home",
+			DOTENV_PROBE_CONFIG: "config-root",
+			DOTENV_PROBE_AGENT: "agent",
+			DOTENV_PROBE_PROJECT: "project",
+		});
+	});
+
+	it.skipIf(onWindows)("reads none of them in a test process", async () => {
+		expect(await loadedNames(true)).toEqual({
+			DOTENV_PROBE_HOME: null,
+			DOTENV_PROBE_CONFIG: null,
+			DOTENV_PROBE_AGENT: null,
+			DOTENV_PROBE_PROJECT: null,
+		});
+	});
+
+	it.skipIf(onWindows)(
+		"reads the agent dir's .env in a test process that points PI_CODING_AGENT_DIR elsewhere",
+		async () => {
+			expect(await loadedNames(true, "other-agent")).toEqual({
+				DOTENV_PROBE_HOME: null,
+				DOTENV_PROBE_CONFIG: null,
+				DOTENV_PROBE_AGENT: "other-agent",
+				DOTENV_PROBE_PROJECT: null,
+			});
+		},
+	);
 });
 
 /** Windows `process.env`: case-insensitive reads, but enumeration keeps the real key casing (as Node and Bun do). */

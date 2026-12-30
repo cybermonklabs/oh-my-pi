@@ -402,7 +402,8 @@ describe("daemon client", () => {
 				cwd: project,
 				stdout: "pipe",
 				stderr: "ignore",
-				env: parentEnv(),
+				// Bun's `.env` autoload on, as for a user's CLI.
+				env: { ...parentEnv(), BUN_OPTIONS: undefined },
 			});
 			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
 				pid?: number;

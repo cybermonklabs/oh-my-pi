@@ -47,7 +47,8 @@ describe("refreshShellConfigCache", () => {
 	}
 
 	// Dotenv provenance comes from the launch environment and the launch project's
-	// dotenv files, so each case runs in a fresh process launched in `cwd`.
+	// dotenv files, so each case runs in a fresh process launched in `cwd`, with
+	// Bun's `.env` autoload on.
 	async function probe(cwd: string, env: Record<string, string | undefined>, lines: string[]): Promise<unknown> {
 		const script = [
 			`import { getShellConfig, refreshShellConfigCache } from ${JSON.stringify(procmgrPath)};`,
@@ -56,7 +57,7 @@ describe("refreshShellConfigCache", () => {
 		].join("\n");
 		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
 			cwd,
-			env: { ...process.env, NODE_ENV: undefined, ...env },
+			env: { ...process.env, NODE_ENV: undefined, BUN_OPTIONS: undefined, ...env },
 			stdout: "pipe",
 			stderr: "pipe",
 		});

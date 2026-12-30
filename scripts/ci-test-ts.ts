@@ -713,7 +713,9 @@ async function runTestCommand(testCommand: TestCommand, junitPath: string, runs:
 }
 
 // Child env shared by every spawned test process: the parent env with the
-// private test-runtime marker set, all CI credential / cloud-config variables
+// private test-runtime marker set, Bun's `.env` autoload off (`BUN_OPTIONS`
+// replaces the parent's value, so no package's `.env` reaches a suite or a
+// process it starts), all CI credential / cloud-config variables
 // scrubbed (see SCRUBBED_ENV_* above), and GITHUB_ACTIONS cleared. Clearing it
 // would also clear run-rs-task.ts's "always run in GitHub Actions" rule for the
 // Rust child, so under GitHub Actions OMP_FORCE_RUST_TASKS carries it instead.
@@ -742,6 +744,7 @@ function buildChildEnv(): Record<string, string | undefined> {
 		GITHUB_ACTIONS: "",
 		...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1" } : {}),
 		PI_TEST_RUNTIME: "1",
+		BUN_OPTIONS: "--no-env-file",
 		BUN_JSC_useConcurrentGC: "0",
 		BUN_JSC_numberOfGCMarkers: "1",
 	};

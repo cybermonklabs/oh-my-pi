@@ -4,6 +4,7 @@ import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
+import { isTestOnRealAgentDir } from "./dirs";
 
 export * from "./test-runtime";
 export * from "./worker-host";
@@ -286,11 +287,16 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
-const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
+// Eagerly parse the user's $HOME/.env and the launch project's .env. A test process
+// ({@link isBunTestRuntime}) reads none of the developer's own `.env` files, so they cannot decide
+// what a test sees: not the home's, the config root's or the launch project's, and not the agent
+// dir's while it is the developer's own ({@link isTestOnRealAgentDir}). A test that points
+// `PI_CODING_AGENT_DIR` elsewhere still gets that directory's `.env`.
+const inTest = isBunTestRuntime();
+const homeEnv = inTest ? {} : parseEnvFile(path.join(homeDir, ".env"));
+const piEnv = inTest ? {} : parseEnvFile(path.join(getConfigRootDir(), ".env"));
+const agentEnv = isTestOnRealAgentDir() ? {} : parseEnvFile(path.join(getAgentDir(), ".env"));
+const projectEnv = inTest ? {} : parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];

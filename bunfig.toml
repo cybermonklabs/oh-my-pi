@@ -12,6 +12,12 @@ saveTextLockfile = true
 ".py" = "text"
 ".lark" = "text"
 
+# No `.env` autoload for Bun commands run here, `bun test` and `bun run test` included: a developer's
+# `.env` must not decide what a test sees. omp still reads the project `.env` itself
+# (packages/utils/src/env.ts), outside tests.
+[env]
+file = false
+
 [test]
 # Keep the shell's PI_CONFIG_FILES overlays out of test processes (packages/coding-agent/test/preload.ts).
 preload = ["./packages/coding-agent/test/preload.ts"]

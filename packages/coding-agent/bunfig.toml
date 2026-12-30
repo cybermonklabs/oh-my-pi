@@ -1,3 +1,7 @@
+# No `.env` autoload for Bun commands run here, as in the root bunfig.toml.
+[env]
+file = false
+
 [test]
 # `bun test` run from this directory reads this file, not the root bunfig.toml.
 preload = ["./test/preload.ts"]
