@@ -158,16 +158,28 @@ fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
 	if !have_real_zsh() {
 		return Ok(());
 	}
-	/// Whether a thread of `pid` has a child.
+	/// Whether a thread of `pid` has a child: in its threads' `children`
+	/// files, or, where `/proc` has none (a kernel built without
+	/// `CONFIG_PROC_CHILDREN`), among the processes whose parent it is.
 	fn has_children(pid: i32) -> bool {
-		std::fs::read_dir(format!("/proc/{pid}/task"))
+		let mut no_file = false;
+		let listed = std::fs::read_dir(format!("/proc/{pid}/task"))
 			.into_iter()
 			.flatten()
 			.flatten()
-			.any(|task| {
-				std::fs::read_to_string(task.path().join("children"))
-					.is_ok_and(|c| !c.trim().is_empty())
-			})
+			.any(|task| match std::fs::read_to_string(task.path().join("children")) {
+				Ok(c) => !c.trim().is_empty(),
+				Err(e) => {
+					no_file |= e.kind() == io::ErrorKind::NotFound;
+					false
+				},
+			});
+		listed
+			|| (no_file
+				&& proc::list()
+					.expect("list the processes")
+					.iter()
+					.any(|p| p.ppid == pid))
 	}
 	/// Whether `pid` is blocked, stopped or gone: not running and not in an
 	/// uninterruptible wait (state `R` or `D` in `/proc/PID/stat`).

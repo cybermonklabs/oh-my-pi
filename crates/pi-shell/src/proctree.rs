@@ -4688,6 +4688,27 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn terminate_kills_a_non_utf8_named_child() {
+		terminate_kills_a_non_utf8_named_child_where(false).await;
+	}
+
+	/// [`terminate_kills_a_non_utf8_named_child`] where no
+	/// `/proc/<pid>/task/<tid>/children` file can be read, as on a kernel built
+	/// without `CONFIG_PROC_CHILDREN` (some Kata and microVM guests): each read
+	/// of one, for every thread of the tree, fails with `ENOENT`. The walk
+	/// then finds the child only by its parent, from a scan of `/proc`.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_kills_a_non_utf8_named_child_with_no_children_file() {
+		terminate_kills_a_non_utf8_named_child_where(true).await;
+	}
+
+	/// Forks a root, in a group of its own, whose child ignores TERM and
+	/// names itself [`NON_UTF8_NAME`]; ends the root's tree and checks that
+	/// the child is dead. With `hide_children_files`, each read of the
+	/// `children` file of a thread of the root or the child fails with
+	/// `ENOENT` while the tree is ended.
+	#[cfg(target_os = "linux")]
+	async fn terminate_kills_a_non_utf8_named_child_where(hide_children_files: bool) {
 		// SAFETY: the child calls only raw system calls (setpgid, the helper's
 		// fork and its calls, pause) and is killed or ends of a signal.
 		let root = unsafe { libc::fork() };
@@ -4707,29 +4728,41 @@ mod tests {
 		unsafe { libc::setpgid(root, root) };
 		let _guard = GroupGuard(root);
 		let mut child = 0;
+		// The child is found by its parent: a kernel built without
+		// CONFIG_PROC_CHILDREN has no `children` file to list it in.
 		wait_until("the root's child named itself", || {
-			let Ok(children) = std::fs::read(format!("/proc/{root}/task/{root}/children")) else {
+			let Some(pid) = children_by_parent(root).into_iter().find(|&pid| {
+				std::fs::read(format!("/proc/{pid}/comm"))
+					.is_ok_and(|name| name.strip_suffix(b"\n") == Some(&NON_UTF8_NAME[..2]))
+			}) else {
 				return false;
 			};
-			let Some(pid) = String::from_utf8_lossy(&children)
-				.split_whitespace()
-				.find_map(|pid| pid.parse::<i32>().ok())
-			else {
-				return false;
-			};
-			let named = std::fs::read(format!("/proc/{pid}/comm"))
-				.is_ok_and(|name| name.strip_suffix(b"\n") == Some(&NON_UTF8_NAME[..2]));
-			if named {
-				child = pid;
-			}
-			named
+			child = pid;
+			true
 		});
 		let process = Process::from_pid(root).expect("pin the root");
 
+		if hide_children_files {
+			let hidden: Vec<(i32, i32)> = [root, child]
+				.into_iter()
+				.flat_map(thread_ids)
+				.map(|tid| (tid, libc::ENOENT))
+				.collect();
+			for pid in [root, child] {
+				assert!(
+					hidden.iter().any(|&(tid, _)| tid == pid),
+					"no thread of {pid} was read, so its children file would not be hidden: {hidden:?}"
+				);
+			}
+			// The hook is this thread's: the runtime's `block_on` polls the
+			// termination, and so the walk, on this thread.
+			platform::FAIL_CHILDREN_READS.set(hidden);
+		}
 		let exited = process
 			.terminate_tree(false, 200, 3000, CancelToken::default())
-			.await
-			.expect("terminate");
+			.await;
+		platform::FAIL_CHILDREN_READS.take();
+		let exited = exited.expect("terminate");
 		let _ = reap_pid(root);
 		let deadline = std::time::Instant::now() + Duration::from_secs(2);
 		while alive(child) && std::time::Instant::now() < deadline {
@@ -4737,6 +4770,26 @@ mod tests {
 		}
 		assert!(exited, "the root must be gone");
 		assert!(!alive(child), "the child named {NON_UTF8_NAME:?} outlived the termination");
+	}
+
+	/// The processes whose recorded parent is `parent`, from a scan of
+	/// `/proc`: what the walk reads where no `children` file can be read.
+	#[cfg(target_os = "linux")]
+	fn children_by_parent(parent: i32) -> Vec<i32> {
+		pi_builtins::proc_sys::pids()
+			.filter(|&pid| pi_builtins::proc_sys::parent_pid(pid) == Some(parent))
+			.collect()
+	}
+
+	/// The thread ids `/proc/<pid>/task` lists.
+	#[cfg(target_os = "linux")]
+	fn thread_ids(pid: i32) -> Vec<i32> {
+		std::fs::read_dir(format!("/proc/{pid}/task"))
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+			.collect()
 	}
 
 	/// The walk's reads of a process's threads take a name that is not UTF-8:
