@@ -1928,6 +1928,7 @@ export function buildParams(
 	const toolPlan = planResponsesRequestTools(
 		sourceContext,
 		sendsAdditionalTools(model) && !disableAdditionalTools && !additionalToolsLatched,
+		model,
 		options?.toolChoice,
 		// `tool_choice` may only name a top-level tool. String-only hosts force by narrowing
 		// top-level tools to the chosen one, so carried tools would stay callable next to it.

@@ -57,6 +57,7 @@ export function recordResponsesToolControls(
 export function planResponsesToolControls(
 	context: Context,
 	enabled: boolean,
+	model: { provider: string; id: string },
 ): { context: Context; record: ResponsesToolControls | undefined } {
 	if (!enabled || !context.tools) return { context, record: undefined };
 	const turns: ToolTurn[] = [];
@@ -67,6 +68,7 @@ export function planResponsesToolControls(
 		const at = counted;
 		if (countsTowardMessageIndex(message)) counted++;
 		if (message.role !== "assistant" || message.responsesToolControls?.messageIndex !== at) return;
+		if (message.provider !== model.provider || message.model !== model.id) return;
 		latest = message.responsesToolControls;
 		turns.push({ index, added: latest.added, redefined: latest.redefined });
 	});
@@ -115,10 +117,11 @@ export function planResponsesToolControls(
 export function planResponsesRequestTools(
 	context: Context,
 	enabled: boolean,
+	model: { provider: string; id: string },
 	toolChoice: ToolChoice | undefined,
 	keepsForcedChoice: (planned: Context) => boolean,
 ): { context: Context; record: ResponsesToolControls | undefined } {
-	const plan = planResponsesToolControls(context, enabled);
+	const plan = planResponsesToolControls(context, enabled, model);
 	if (plan.record && typeof toolChoice === "object" && !keepsForcedChoice(plan.context)) {
 		return { context, record: undefined };
 	}
