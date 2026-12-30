@@ -8,6 +8,9 @@
 ### Fixed
 
 - X11 input-device ownership now keeps treating a process as live when its leader thread exited but other threads remain, so another session no longer takes or releases that process's input pair
+### Fixed
+
+- Fixed a background command whose redirection open waits (`cmd < fifo &` in the bash shell) holding the shell's other pipes, and descriptors its own redirections close, until the open finished; a bad redirection after that open no longer leaves the FIFO's reader waiting forever.
 
 ## [19.9.0] - 2026-12-29
 
