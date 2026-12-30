@@ -38,10 +38,10 @@ import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceSta
 import { vacateIsolationSlot } from "./isolation-runner";
 import {
 	captureSlot,
+	confirmSlotReclaimable,
 	confirmSlotUnchanged,
 	ISOLATION_OWNER_FILE,
 	readIsolationOwner,
-	refuseLiveMarkerOwner,
 	type SlotHold,
 	takeIsolationSlot,
 	writeIsolationOwner,
@@ -434,8 +434,9 @@ async function remakeSlot(baseDir: string, agentId: string): Promise<void> {
 /**
  * Make `baseDir` this run's own empty slot, once the run of agent `agentId` holds the slot's lease
  * ({@link takeIsolationSlot}). What another run left in it is read once, and each move or removal acts only on that
- * and checks first that it is still there ({@link confirmSlotUnchanged}). A slot whose marker names another process
- * that is still alive is refused before anything moves or goes ({@link refuseLiveMarkerOwner}).
+ * and checks first that it is still there ({@link confirmSlotUnchanged}). The marker is judged as read: one that names
+ * another process that runs, or one in another PID namespace, refuses the slot before anything moves or goes, as does
+ * a marker that appeared or changed since that read ({@link confirmSlotReclaimable}).
  *
  * A record of the request of the run this one waited for (`waited`) moves aside: that request may have ended with no
  * answer, and the name it holds may be an older run's checkout. A record of a name no daemon judged
@@ -444,8 +445,8 @@ async function remakeSlot(baseDir: string, agentId: string): Promise<void> {
  */
 async function takeSlot(baseDir: string, agentId: string, waited: string | undefined): Promise<void> {
 	if (await claimFreeSlot(baseDir)) return;
-	await refuseLiveMarkerOwner(baseDir, agentId);
 	const captured = await captureSlot(baseDir, [ISOLATION_OWNER_FILE, OVNFS_CHECKOUT_FILE]);
+	await confirmSlotReclaimable(baseDir, agentId, captured);
 	const recordText = captured[OVNFS_CHECKOUT_FILE];
 	let record: CheckoutRecord | undefined;
 	try {

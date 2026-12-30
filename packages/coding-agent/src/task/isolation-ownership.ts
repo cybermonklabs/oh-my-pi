@@ -37,6 +37,14 @@ export interface IsolationOwner {
 	 * sandbox again, and the token tells its launches apart. Absent from markers written before it existed.
 	 */
 	launch?: string;
+	/**
+	 * The PID namespace {@link pid} is a pid of: the inode of `/proc/self/ns/pid` of the process that wrote the record,
+	 * on Linux. A pid names a process only in its own PID namespace; a process in another one (another container, a run
+	 * under `unshare --pid`) sees that pid as another process or as none (`ESRCH`), so it cannot tell whether the owner
+	 * runs ({@link ownerLiveness}). Absent where the OS has no such file, and from records written before it existed:
+	 * a record without it is judged by its pid, as before.
+	 */
+	pidNamespace?: number;
 }
 
 /**
@@ -90,22 +98,49 @@ async function processStartToken(pid: number): Promise<string | null> {
 	return started.length > 0 ? started : null;
 }
 
+/**
+ * The inode of this process's PID namespace (`/proc/self/ns/pid`), or `null` where the OS has none to read (it
+ * names the namespace the process's pids are pids of; `unshare --pid` gives a child a new one).
+ */
+async function ownPidNamespace(): Promise<number | null> {
+	if (process.platform !== "linux") return null;
+	try {
+		return (await fs.stat("/proc/self/ns/pid")).ino;
+	} catch {
+		return null;
+	}
+}
+
 /** This process's start token, read once: every isolated run it starts records the same one. */
 let ownStartToken: Promise<string | null> | undefined;
 
-/** This process, as the records it writes name it: its pid, and its start token when the OS reports one. */
-async function ownProcess(): Promise<Pick<IsolationOwner, "pid" | "startToken">> {
+/** This process's PID namespace, read once: a process stays in the one it started in. */
+let ownNamespace: Promise<number | null> | undefined;
+
+/**
+ * This process, as the records it writes name it: its pid, its start token when the OS reports one, and the PID
+ * namespace that pid is a pid of when the OS reports one.
+ */
+async function ownProcess(): Promise<Pick<IsolationOwner, "pid" | "startToken" | "pidNamespace">> {
 	ownStartToken ??= processStartToken(process.pid);
-	const startToken = await ownStartToken;
-	return { pid: process.pid, ...(startToken ? { startToken } : {}) };
+	ownNamespace ??= ownPidNamespace();
+	const [startToken, pidNamespace] = await Promise.all([ownStartToken, ownNamespace]);
+	return {
+		pid: process.pid,
+		...(startToken ? { startToken } : {}),
+		...(pidNamespace !== null ? { pidNamespace } : {}),
+	};
 }
 
 /**
- * Whether `a` and `b` name the same process: the same pid, and the same start token or none in either. A pid alone
- * may have been recycled.
+ * Whether `a` and `b` name the same process: the same pid in the same PID namespace, and the same start token or none
+ * in either. A pid alone may have been recycled, or be another namespace's.
  */
-function sameProcess(a: Pick<IsolationOwner, "pid" | "startToken">, b: Pick<IsolationOwner, "pid" | "startToken">) {
-	return a.pid === b.pid && a.startToken === b.startToken;
+function sameProcess(
+	a: Pick<IsolationOwner, "pid" | "startToken" | "pidNamespace">,
+	b: Pick<IsolationOwner, "pid" | "startToken" | "pidNamespace">,
+) {
+	return a.pid === b.pid && a.startToken === b.startToken && a.pidNamespace === b.pidNamespace;
 }
 
 /**
@@ -117,20 +152,36 @@ function sameProcess(a: Pick<IsolationOwner, "pid" | "startToken">, b: Pick<Isol
  * dir it made itself; the lease, not this file, says whose the slot is.
  */
 export async function writeIsolationOwner(baseDir: string, id: string): Promise<void> {
-	const { pid, startToken } = await ownProcess();
-	const owner: IsolationOwner = { pid, id, ...(startToken ? { startToken } : {}), launch: crypto.randomUUID() };
+	const { pid, startToken, pidNamespace } = await ownProcess();
+	const owner: IsolationOwner = {
+		pid,
+		id,
+		...(startToken ? { startToken } : {}),
+		launch: crypto.randomUUID(),
+		...(pidNamespace !== undefined ? { pidNamespace } : {}),
+	};
 	await fs.writeFile(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner));
 }
 
 /**
  * The owner recorded in `file` (a sandbox's marker or a baseline dir's record), or `undefined` when there is no
  * verifiable owner: the file is missing, is not JSON, or names no positive integer pid or no string id. An empty
- * start token or launch counts as none.
+ * start token or launch, or a PID namespace that is no positive integer, counts as none.
  */
 export async function readIsolationOwner(file: string): Promise<IsolationOwner | undefined> {
+	return parseIsolationOwner(
+		await Bun.file(file)
+			.text()
+			.catch(() => undefined),
+	);
+}
+
+/** The owner a record's text names ({@link readIsolationOwner}), or `undefined` for no text or no verifiable owner. */
+function parseIsolationOwner(text: string | undefined): IsolationOwner | undefined {
+	if (text === undefined) return undefined;
 	let decoded: unknown;
 	try {
-		decoded = await Bun.file(file).json();
+		decoded = JSON.parse(text);
 	} catch {
 		return undefined;
 	}
@@ -139,71 +190,157 @@ export async function readIsolationOwner(file: string): Promise<IsolationOwner |
 	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || typeof id !== "string") return undefined;
 	const startToken = "startToken" in decoded ? decoded.startToken : undefined;
 	const launch = "launch" in decoded ? decoded.launch : undefined;
+	const pidNamespace = "pidNamespace" in decoded ? decoded.pidNamespace : undefined;
 	return {
 		pid,
 		id,
 		...(typeof startToken === "string" && startToken.length > 0 ? { startToken } : {}),
 		...(typeof launch === "string" && launch.length > 0 ? { launch } : {}),
+		...(typeof pidNamespace === "number" && Number.isInteger(pidNamespace) && pidNamespace > 0
+			? { pidNamespace }
+			: {}),
 	};
 }
 
 /**
- * Whether the process `owner` names still runs. `process.kill(pid, 0)` can fail
- * with `EPERM` even when the process is alive, so only an explicit `ESRCH` ("no
- * such process") counts as dead; any other error is treated as alive to avoid
- * deleting a sandbox that is actually in use. When the owner carries a
- * {@link IsolationOwner.startToken}, a live pid whose current token no longer
- * matches is a recycled pid — a different process — and counts as dead.
+ * What a reader can tell of whether the process a record names still runs ({@link ownerLiveness}): `unknown` when the
+ * record names a process in another PID namespace.
  */
-export async function isOwnerProcessLive(owner: Pick<IsolationOwner, "pid" | "startToken">): Promise<boolean> {
+export type OwnerLiveness = "live" | "dead" | "unknown";
+
+/**
+ * Whether the process `owner` names still runs. A record that names another PID namespace than this process's
+ * ({@link IsolationOwner.pidNamespace}) reads `unknown`: there this process's pids are other processes, so
+ * `process.kill` answers `ESRCH` for an owner that runs, and a live answer may be another process. Otherwise
+ * `process.kill(pid, 0)` decides: it can fail with `EPERM` even when the process is alive, so only an explicit `ESRCH`
+ * ("no such process") counts as dead, and any other error as alive, to avoid deleting a sandbox that is actually in
+ * use. When the owner carries a {@link IsolationOwner.startToken}, a live pid whose current token no longer matches is
+ * a recycled pid — a different process — and counts as dead. A record without a PID namespace (an older build's) is
+ * judged by its pid alone, as before.
+ *
+ * The boundary of this check: it sees processes of this kernel only. The namespace is the inode of
+ * `/proc/self/ns/pid`, read on Linux alone; elsewhere a record names none, and its pid is judged as this host's. A
+ * process behind another kernel that shares the slot's dir (a gVisor sandbox, a VM) names a namespace inode of that
+ * kernel, which can equal one of this kernel's, and its pid then reads as this kernel's; the slot's lease, a lock of
+ * this kernel, does not reach that process either.
+ */
+export async function ownerLiveness(
+	owner: Pick<IsolationOwner, "pid" | "startToken" | "pidNamespace">,
+): Promise<OwnerLiveness> {
+	if (owner.pidNamespace !== undefined && owner.pidNamespace !== (await ownProcess()).pidNamespace) return "unknown";
 	try {
 		process.kill(owner.pid, 0);
 	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
+		if ((err as NodeJS.ErrnoException).code === "ESRCH") return "dead";
 	}
 	// The pid is live (or unknowable via EPERM). Reject a recycled pid: if the
 	// owner pinned its start-time token, the process wearing that pid now must
 	// still present the same token.
 	if (owner.startToken !== undefined) {
 		const current = await processStartToken(owner.pid);
-		if (current !== null && current !== owner.startToken) return false;
+		if (current !== null && current !== owner.startToken) return "dead";
 	}
-	return true;
+	return "live";
 }
 
 /**
- * Whether a live omp process still owns the sandbox at `baseDir`.
- *
- * A missing or malformed marker means no verifiable owner — a crashed run or a
- * sandbox from before markers existed, both safe to reclaim
- * ({@link readIsolationOwner}). Otherwise the owner's process decides
- * ({@link isOwnerProcessLive}).
+ * Whether the process `owner` names may still run: it does, or this process cannot tell ({@link ownerLiveness}, whose
+ * boundary holds here too: it sees processes of this kernel only). Each reader keeps what such a process may still use.
+ */
+export async function isOwnerProcessLive(
+	owner: Pick<IsolationOwner, "pid" | "startToken" | "pidNamespace">,
+): Promise<boolean> {
+	return (await ownerLiveness(owner)) !== "dead";
+}
+
+/**
+ * What the marker of the sandbox at `baseDir` names, and what this process can tell of whether that process still
+ * runs ({@link ownerLiveness}); `undefined` for no verifiable owner — a crashed run or a sandbox from before markers
+ * existed, both safe to reclaim ({@link readIsolationOwner}).
+ */
+export async function isolationOwnerLiveness(
+	baseDir: string,
+): Promise<{ owner: IsolationOwner; liveness: OwnerLiveness } | undefined> {
+	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+	return owner === undefined ? undefined : { owner, liveness: await ownerLiveness(owner) };
+}
+
+/**
+ * Whether a live omp process may still own the sandbox at `baseDir`: its marker names a process that runs, or one in
+ * another PID namespace, which this process cannot judge ({@link isolationOwnerLiveness}).
  */
 export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
-	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
-	return owner !== undefined && (await isOwnerProcessLive(owner));
+	const marker = await isolationOwnerLiveness(baseDir);
+	return marker !== undefined && marker.liveness !== "dead";
 }
 
 /**
- * Refuse the slot `baseDir`, whose lease the run of agent `id` holds, when its marker names another process that is
- * still alive: a process that writes in the slot without its lease (an older build, or a run that lost its lease),
- * whose workspace and files this run must not remove. A marker that names this process is an earlier run's of this
- * process, whose work is reclaimed; one that names a process that is gone, or no marker, leaves the slot to this run.
- * The refusal goes to the log, as a reclaim this run skipped, and is thrown.
+ * The words for the run a record names in another PID namespace than this process's ({@link ownerLiveness}
+ * `unknown`), for a message to quote.
  */
-export async function refuseLiveMarkerOwner(baseDir: string, id: string): Promise<void> {
-	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
-	if (owner === undefined || sameProcess(owner, await ownProcess())) return;
-	if (!(await isOwnerProcessLive(owner))) return;
-	logger.warn("isolation: skipped reclaiming a slot whose marker names a live process that holds no lease", {
-		dir: baseDir,
-		agentId: id,
-		ownerId: owner.id,
-		ownerPid: owner.pid,
-	});
-	throw new Error(
-		`isolation failed: the slot ${baseDir} is in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}, which is alive); this run (agent id ${JSON.stringify(id)}) removes none of it. Wait for that run to end, or start this run with a different agent id.`,
-	);
+export async function describeForeignNamespaceOwner(owner: Pick<IsolationOwner, "id" | "pid" | "pidNamespace">) {
+	const own = (await ownProcess()).pidNamespace;
+	return `the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid} in the PID namespace ${owner.pidNamespace}, which is not this process's (${own ?? "none it can read"}), so this process cannot tell whether that run is alive`;
+}
+
+/**
+ * Check `captured`, what the run of agent `id` read of the slot `baseDir` whose lease it holds ({@link captureSlot},
+ * the slot's marker among it), before that run reclaims what another run left there. The marker is judged as the
+ * snapshot holds it, after the snapshot was taken, so a process that does not take the lease (an older build, or a
+ * run that lost its lease) and wrote its marker before the snapshot is judged, and one that writes it after differs
+ * from the snapshot:
+ *
+ * - A marker that names another process that runs, or one in another PID namespace, which this process cannot judge
+ *   ({@link ownerLiveness}), refuses the slot: that process may write there, and this run removes none of it. The
+ *   refusal goes to the log, as a reclaim this run skipped, and is thrown.
+ * - A marker that names this process is an earlier run's of this process, whose work is reclaimed; one that names a
+ *   process that is gone, or no marker, leaves the slot to this run.
+ * - Then the marker is read again: one that appeared or changed since the snapshot refuses the slot.
+ *
+ * Each later move or removal checks the snapshot again first ({@link confirmSlotUnchanged}).
+ */
+export async function confirmSlotReclaimable(baseDir: string, id: string, captured: SlotSnapshot): Promise<void> {
+	if (!(ISOLATION_OWNER_FILE in captured)) throw new Error(`the snapshot of the slot ${baseDir} holds no marker`);
+	const markerText = captured[ISOLATION_OWNER_FILE];
+	const owner = parseIsolationOwner(markerText);
+	if (owner !== undefined && !sameProcess(owner, await ownProcess())) {
+		const liveness = await ownerLiveness(owner);
+		if (liveness === "live") {
+			logger.warn("isolation: skipped reclaiming a slot whose marker names a live process that holds no lease", {
+				dir: baseDir,
+				agentId: id,
+				ownerId: owner.id,
+				ownerPid: owner.pid,
+			});
+			throw new Error(
+				`isolation failed: the slot ${baseDir} is in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}, which is alive); this run (agent id ${JSON.stringify(id)}) removes none of it. Wait for that run to end, or start this run with a different agent id.`,
+			);
+		}
+		if (liveness === "unknown") {
+			logger.warn(
+				"isolation: skipped reclaiming a slot whose marker names a process in another PID namespace that holds no lease",
+				{
+					dir: baseDir,
+					agentId: id,
+					ownerId: owner.id,
+					ownerPid: owner.pid,
+					ownerPidNamespace: owner.pidNamespace,
+				},
+			);
+			throw new Error(
+				`isolation failed: the slot ${baseDir} may be in use by another omp process, which does not hold the slot's lease (${await describeForeignNamespaceOwner(owner)}); this run (agent id ${JSON.stringify(id)}) removes none of it. Wait for that run to end, or start this run with a different agent id; once that run is gone, \`omp worktree clear --all\` removes the slot.`,
+			);
+		}
+	}
+	await slotTestHooks.afterSlotSnapshot(baseDir);
+	const markerNow = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE))
+		.text()
+		.catch(() => undefined);
+	if (markerNow !== markerText) {
+		throw new Error(
+			`isolation failed: the marker of the slot ${baseDir} ${markerText === undefined ? "appeared" : "changed"} after the run of agent id ${JSON.stringify(id)} took the slot's lease and read the slot, so a process that does not take the lease writes there; this run removes and moves nothing of it. Stop that process, or start this run with a different agent id.`,
+		);
+	}
 }
 
 /**
@@ -375,6 +512,11 @@ export type SlotAction = "remove" | "remove-checkout" | "move";
 export const slotTestHooks = {
 	/** Runs as a run holding a slot's lease is about to check the slot again and then act on it. */
 	beforeSlotAction: async (_baseDir: string, _action: SlotAction): Promise<void> => {},
+	/**
+	 * Runs as a process holding a slot's lease (a run that reclaims the slot, or `omp worktree clear`) has judged the
+	 * marker it read, before it reads the marker again.
+	 */
+	afterSlotSnapshot: async (_baseDir: string): Promise<void> => {},
 };
 
 /** What a run read of a slot whose lease it holds: the text of each named file in it, `undefined` for none. */
@@ -473,6 +615,7 @@ export async function writeBaselineOwner(dir: string, slot: string, id: string):
 		id,
 		...(self.startToken ? { startToken: self.startToken } : {}),
 		...(launch ? { launch } : {}),
+		...(self.pidNamespace !== undefined ? { pidNamespace: self.pidNamespace } : {}),
 	};
 	await fs.writeFile(path.join(dir, ISOLATION_BASELINE_OWNER_FILE), JSON.stringify(record), {
 		mode: 0o600,

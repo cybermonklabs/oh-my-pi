@@ -714,6 +714,44 @@ describe("isolated agent released as its run finishes", () => {
 		},
 	);
 
+	// If this regresses, a merge-failed error names a retained workspace that could not leave its slot but not that the
+	// next run of the id removes it; the control, one that moved aside, says nothing of it.
+	it.each([
+		{ moves: true, id: "MergeFailedMovedAside" },
+		{ moves: false, id: "MergeFailedInSlot" },
+	])(
+		"says in a merge-failed error that the next run removes a workspace left in its slot (moves out: $moves)",
+		async ({ moves, id }) => {
+			const session = agentSession(async () => {});
+			const rename = fs.rename;
+			let refused = 0;
+			vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+				if (!moves && String(to).includes(".retained-")) {
+					refused++;
+					throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${String(from)}'`), {
+						code: "EBUSY",
+					});
+				}
+				return rename(from, to);
+			});
+			const { settled } = await runInWorktree(id, session, onRelease => finalizeFinished(id, session, onRelease), {
+				mergeMode: "branch",
+				commitError: new Error("task branch conflict"),
+				blockRootPatch: true,
+			});
+			await AgentLifecycleManager.global().release(id);
+			if (!moves && refused === 0) throw new Error("UNKNOWN: no move out of the slot was tried");
+			expect({
+				mergeFailed: settled.error?.startsWith("Merge failed: task branch conflict") ?? false,
+				retained: settled.error?.includes("Isolation workspace retained at") ?? false,
+				notice:
+					settled.error?.includes(
+						`It could not be moved out of its slot, so the next isolated run of agent id "${id}" removes it: recover the changes before that run starts.`,
+					) ?? false,
+			}).toEqual({ mergeFailed: true, retained: true, notice: !moves });
+		},
+	);
+
 	it("keeps a branch-mode run's root patch, named in the agent's history, when a kill's release still disposes the session as the run ends", async () => {
 		// If this regresses, a branch-mode agent killed as its run ends leaves no `<id>.patch`: the kill's release finds
 		// the worktree unchanged since the run's end and writes none, so its history names no patch, and the Agent Hub

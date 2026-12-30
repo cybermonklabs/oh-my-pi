@@ -11,10 +11,15 @@
  *     subdirs are still recognized. `ensureIsolation` writes an ownership
  *     marker naming the live omp process; a
  *     sandbox whose owner is still running is reported `live` and never
- *     removed without `--all`, so `clear` reclaims only crashed leftovers.
- *     A dir named as a slot (`isTaskIsolationSlot`), whatever it holds, is
- *     removed only under the slot's lease, `--all` too: one a run holds the
- *     lease of is refused by name.
+ *     removed without `--all`, so `clear` reclaims only crashed leftovers. A
+ *     marker that names a process in another PID namespace, whose liveness
+ *     this process cannot read, keeps its sandbox too, named as such.
+ *     A dir named as a slot (`isTaskIsolationSlot`), whatever it holds or looks
+ *     like (a `.git` file too), is removed only under the slot's lease, `--all`
+ *     too: one a run holds the lease of is refused by name, and a dry run does
+ *     not list it as one that would go. Without `--all`, the marker is read
+ *     under the lease, judged, and read again just before the removal: one that
+ *     appeared or changed meanwhile keeps the slot.
  *     An ovnfs-backed sandbox has no `m`; its record names the ovnfs checkout,
  *     which `clear` removes first (`task/ovnfs.ts`).
  *   - **Task-isolation baselines** (`task/isolation-runner.ts`): the private
@@ -35,13 +40,17 @@ import { getWorktreesDir, isEnoent, isFileLockHeld, tryAcquireFileLock } from "@
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import {
+	captureSlot,
+	describeForeignNamespaceOwner,
 	describeSlotMarker,
 	hasLiveBaselineOwner,
 	hasLiveIsolationOwner,
 	holdsOnlyBaselineFiles,
 	ISOLATION_OWNER_FILE,
 	isolationBaselineSlot,
+	isolationOwnerLiveness,
 	readRetainedMountBackend,
+	slotTestHooks,
 } from "../task/isolation-ownership";
 import { OVNFS_CHECKOUT_FILE, releaseOvnfsCheckout } from "../task/ovnfs";
 import { formatIsolationBackend, isTaskIsolationSlot, parseIsolationBackend } from "../task/worktree";
@@ -63,6 +72,11 @@ export interface WorktreeEntry {
 	branch?: string;
 	/** When set, the entry is unhealthy and `omp worktree clear` will remove it. */
 	orphanReason?: string;
+	/**
+	 * Why `omp worktree clear` keeps a task-isolation sandbox it cannot judge: its marker names a process in another
+	 * PID namespace, whose liveness this process cannot read.
+	 */
+	keptReason?: string;
 }
 
 export interface AddWorktreeOptions {
@@ -238,24 +252,54 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
 	const entries = await scanWorktrees();
 	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
+	// Kept because this process cannot tell whether the process their marker names runs (another PID namespace's).
+	const unjudged = entries.filter(entry => entry.keptReason !== undefined && !targets.includes(entry));
+	const livenessUnknown = unjudged.map(entry => ({ path: entry.path, reason: entry.keptReason }));
+	const printUnjudged = () => {
+		for (const entry of unjudged) {
+			console.log(`${chalk.cyan("kept   ")}  ${entry.path}`);
+			console.log(`          ${chalk.dim(entry.keptReason)}`);
+		}
+	};
 
 	if (targets.length === 0) {
 		if (options.json) {
-			console.log(JSON.stringify({ removed: 0, kept: entries.length }));
+			console.log(
+				JSON.stringify({ removed: 0, kept: entries.length, ...(unjudged.length > 0 ? { livenessUnknown } : {}) }),
+			);
 		} else {
+			printUnjudged();
 			console.log(chalk.dim(options.all ? "No worktrees to remove." : "No orphaned worktrees to remove."));
 		}
 		return { removed: 0, failed: 0 };
 	}
 
 	if (options.dryRun) {
+		// A slot a run holds the lease of is refused whatever it holds, so it is not one that would go.
+		const refused = targets.filter(target => slotLeaseHeld(target.path));
+		const wouldRemove = targets.filter(target => !refused.includes(target));
 		if (options.json) {
-			console.log(JSON.stringify({ wouldRemove: targets.map(t => t.path) }, null, 2));
+			console.log(
+				JSON.stringify(
+					{
+						wouldRemove: wouldRemove.map(t => t.path),
+						...(refused.length > 0 ? { wouldRefuse: refused.map(t => t.path) } : {}),
+						...(unjudged.length > 0 ? { livenessUnknown } : {}),
+					},
+					null,
+					2,
+				),
+			);
 		} else {
-			for (const target of targets) {
+			for (const target of wouldRemove) {
 				console.log(`${chalk.yellow("would remove")}  ${target.path}`);
 			}
-			console.log(chalk.dim(`\n${targets.length} dir${targets.length === 1 ? "" : "s"} would be removed.`));
+			for (const target of refused) {
+				console.log(`${chalk.red("would refuse")}  ${target.path}`);
+				console.log(`              ${chalk.dim("a run holds the lease of this slot")}`);
+			}
+			printUnjudged();
+			console.log(chalk.dim(`\n${wouldRemove.length} dir${wouldRemove.length === 1 ? "" : "s"} would be removed.`));
 		}
 		return { removed: 0, failed: 0 };
 	}
@@ -264,20 +308,11 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 	const parentsToPrune = new Set<string>();
 	for (const target of targets) {
 		try {
-			if (target.kind === "pr-checkout" && target.parentRepo && !target.orphanReason) {
-				// Live worktree: ask git to remove it cleanly. If git refuses (locked,
-				// dirty, etc.), fall back to fs.rm and rely on `worktree prune` to
-				// clean the bookkeeping on the parent side.
-				const removed = await vcs.git(target.parentRepo)?.worktreeRemove(target.path, true);
-				if (!removed) {
-					await fs.rm(target.path, { recursive: true, force: true });
-					parentsToPrune.add(target.parentRepo);
-				}
-			} else if (takesSlotLease(target)) {
-				await removeTaskIsolationDir(target.path, options.all === true);
+			// The slot's lease comes before what the dir looks like: a dir named as a slot is removed only under it.
+			if (isTaskIsolationSlot(target.path)) {
+				await underSlotLease(target.path, options.all === true, () => removeEntry(target, parentsToPrune));
 			} else {
-				await fs.rm(target.path, { recursive: true, force: true });
-				if (target.parentRepo) parentsToPrune.add(target.parentRepo);
+				await removeEntry(target, parentsToPrune);
 			}
 			results.push({ path: target.path, ok: true });
 		} catch (err) {
@@ -298,7 +333,13 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 	const failed = results.length - succeeded;
 
 	if (options.json) {
-		console.log(JSON.stringify({ removed: succeeded, failed, results }, null, 2));
+		console.log(
+			JSON.stringify(
+				{ removed: succeeded, failed, results, ...(unjudged.length > 0 ? { livenessUnknown } : {}) },
+				null,
+				2,
+			),
+		);
 		return { removed: succeeded, failed };
 	}
 
@@ -310,6 +351,7 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 			if (result.error) console.log(`          ${chalk.dim(result.error)}`);
 		}
 	}
+	printUnjudged();
 	console.log(chalk.dim(`\n${succeeded} removed${failed > 0 ? ` · ${chalk.red(`${failed} failed`)}` : ""}`));
 	return { removed: succeeded, failed };
 }
@@ -395,13 +437,19 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 		}
 	}
 	if (!isIsolation) return null;
-	const live = slotLeaseHeld(dir) || (await hasLiveIsolationOwner(dir));
+	const held = slotLeaseHeld(dir);
+	const live = held || (await hasLiveIsolationOwner(dir));
+	// A marker in another PID namespace keeps its sandbox as live; `clear` names why.
+	const marker = live && !held ? await isolationOwnerLiveness(dir) : undefined;
 	return {
 		path: dir,
 		kind: "task-isolation",
 		// Only after confirming no live owner is the "no live task" claim true.
 		// A running subagent's sandbox stays live so `clear` won't delete it.
 		orphanReason: live ? undefined : "task-isolation leftover (no live task owns it)",
+		...(marker?.liveness === "unknown"
+			? { keptReason: `liveness unknown: ${await describeForeignNamespaceOwner(marker.owner)}` }
+			: {}),
 	};
 }
 
@@ -419,27 +467,45 @@ function slotLeaseHeld(dir: string): boolean {
 }
 
 /**
- * Whether `clear` removes `entry` as a task-isolation dir ({@link removeTaskIsolationDir}): a sandbox, or a dir named as
- * a slot whatever the scan found in it. An empty slot may be one a run took a moment ago and has not written to yet.
+ * Remove `entry` as the scan found it: a live PR checkout through git, a task-isolation dir (a sandbox, or a dir
+ * named as a slot that holds nothing the scan knows) with what it holds ({@link removeIsolationContents}), anything
+ * else recursively.
  */
-function takesSlotLease(entry: WorktreeEntry): boolean {
-	if (entry.kind === "task-isolation") return true;
-	return (entry.kind === "empty" || entry.kind === "stray") && isTaskIsolationSlot(entry.path);
+async function removeEntry(entry: WorktreeEntry, parentsToPrune: Set<string>): Promise<void> {
+	if (entry.kind === "pr-checkout" && entry.parentRepo && !entry.orphanReason) {
+		// Live worktree: ask git to remove it cleanly. If git refuses (locked,
+		// dirty, etc.), fall back to fs.rm and rely on `worktree prune` to
+		// clean the bookkeeping on the parent side.
+		const removed = await vcs.git(entry.parentRepo)?.worktreeRemove(entry.path, true);
+		if (!removed) {
+			await fs.rm(entry.path, { recursive: true, force: true });
+			parentsToPrune.add(entry.parentRepo);
+		}
+		return;
+	}
+	if (
+		entry.kind === "task-isolation" ||
+		((entry.kind === "empty" || entry.kind === "stray") && isTaskIsolationSlot(entry.path))
+	) {
+		await removeIsolationContents(entry.path);
+		return;
+	}
+	await fs.rm(entry.path, { recursive: true, force: true });
+	if (entry.parentRepo) parentsToPrune.add(entry.parentRepo);
 }
 
 /**
- * Remove the task-isolation dir `dir`: stop a retained mount, remove the ovnfs checkouts its record names, then the
- * dir. A dir named as a slot is removed only while this command holds the slot's lease, so no run opens in it
- * meanwhile, `--all` (`all`) too; one a run holds is refused by name, with what its marker says. Under the lease the
- * marker is read again: a live process that writes there without the lease keeps the slot, except with `--all`. A
- * checkout that cannot be removed keeps the dir, and the error names it. The lease's release removes the slot's lock
- * file, as a run's does; a lock file it cannot remove stays, reads as not held, and is named in a warning.
+ * Run `remove` on the dir `dir`, named as a slot, while this command holds the slot's lease, so no run opens in it
+ * meanwhile, `--all` (`all`) too, and whatever the dir holds: a `.git` file, a marker, nothing. A slot a run holds the
+ * lease of is refused by name, with what its marker says. Without `--all`, the marker is read under the lease first
+ * ({@link captureSlot}) and judged after that read: one that names a live process that writes there without the lease
+ * keeps the slot, and so does one that names a process in another PID namespace, whose liveness this process cannot
+ * read. The marker is then read again just before `remove`: one that appeared or changed since the first read keeps
+ * the slot, since a process that takes no lease writes there. With `--all` the marker decides nothing. The lease's
+ * release removes the slot's lock file, as a run's does; a lock file it cannot remove stays, reads as not held, and is
+ * named in a warning.
  */
-async function removeTaskIsolationDir(dir: string, all: boolean): Promise<void> {
-	if (!isTaskIsolationSlot(dir)) {
-		await removeIsolationContents(dir);
-		return;
-	}
+async function underSlotLease(dir: string, all: boolean, remove: () => Promise<void>): Promise<void> {
 	const lease = tryAcquireFileLock(dir, { removeOnRelease: true });
 	if (lease === null) {
 		throw new Error(
@@ -447,12 +513,25 @@ async function removeTaskIsolationDir(dir: string, all: boolean): Promise<void> 
 		);
 	}
 	try {
-		if (!all && (await hasLiveIsolationOwner(dir))) {
-			throw new Error(
-				`a live process that holds no lease writes in the slot ${dir} (${await describeSlotMarker(dir)}); its workspace stays as it is`,
-			);
+		if (!all) {
+			const captured = await captureSlot(dir, [ISOLATION_OWNER_FILE]);
+			if (await hasLiveIsolationOwner(dir)) {
+				const marker = await isolationOwnerLiveness(dir);
+				throw new Error(
+					marker?.liveness === "unknown"
+						? `a process that holds no lease may write in the slot ${dir} (${await describeForeignNamespaceOwner(marker.owner)}); its workspace stays as it is`
+						: `a live process that holds no lease writes in the slot ${dir} (${await describeSlotMarker(dir)}); its workspace stays as it is`,
+				);
+			}
+			await slotTestHooks.afterSlotSnapshot(dir);
+			const now = await captureSlot(dir, [ISOLATION_OWNER_FILE]);
+			if (now[ISOLATION_OWNER_FILE] !== captured[ISOLATION_OWNER_FILE]) {
+				throw new Error(
+					`the marker of the slot ${dir} ${captured[ISOLATION_OWNER_FILE] === undefined ? "appeared" : "changed"} after this command took the slot's lease and read it, so a process that holds no lease writes there (${await describeSlotMarker(dir)}); its workspace stays as it is`,
+				);
+			}
 		}
-		await removeIsolationContents(dir);
+		await remove();
 	} finally {
 		try {
 			lease.release();
@@ -556,5 +635,6 @@ function formatEntryDetail(entry: WorktreeEntry): string {
 		parts.push("unrecognized contents");
 	}
 	if (entry.orphanReason) parts.push(entry.orphanReason);
+	if (entry.keptReason) parts.push(entry.keptReason);
 	return parts.join(" — ");
 }

@@ -12,13 +12,13 @@ import type { SettingValueOf } from "../config/registry";
 import { withRepoLock } from "../utils/repo-lock";
 import {
 	captureSlot,
+	confirmSlotReclaimable,
 	confirmSlotUnchanged,
 	ISOLATION_OWNER_FILE,
 	needsNativeTeardown,
 	RETAINED_BACKEND_FILE,
 	readIsolationOwner,
 	readRetainedMountBackend,
-	refuseLiveMarkerOwner,
 	releaseIsolationSlotHold,
 	takeIsolationSlot,
 	writeIsolationOwner,
@@ -777,11 +777,12 @@ export async function ensureIsolation(
 /**
  * Empty the slot `baseDir` that the run of agent `id` holds the lease of, of what a run that no longer holds it left:
  * a run that died, or one whose workspace could not be torn down or moved out (retained work). Its removal is
- * reported with the slot and the agent id that left it. A slot whose marker names another process that is still alive
- * is refused before anything is removed, and the skip is reported ({@link refuseLiveMarkerOwner}): that process
- * writes there without the lease. A mount a retained-backend sidecar names is stopped first, since a recursive
- * removal through a live mount destroys its upper layer and then fails on the mountpoint; a mount that cannot stop
- * keeps the slot, and this run is refused. The slot is read once, and the removal acts only on that
+ * reported with the slot and the agent id that left it. The slot is read first, and its marker judged as read: one
+ * that names another process that runs, or one in another PID namespace, refuses the slot before anything is removed,
+ * and the skip is reported, as does a marker that appeared or changed since that read ({@link confirmSlotReclaimable}):
+ * that process writes there without the lease. A mount a retained-backend sidecar names is stopped first, since a
+ * recursive removal through a live mount destroys its upper layer and then fails on the mountpoint; a mount that
+ * cannot stop keeps the slot, and this run is refused. The removal acts only on what the run read
  * ({@link confirmSlotUnchanged}).
  */
 async function reclaimNativeSlot(baseDir: string, mergedDir: string, id: string): Promise<void> {
@@ -793,8 +794,8 @@ async function reclaimNativeSlot(baseDir: string, mergedDir: string, id: string)
 		},
 	);
 	if (!present) return;
-	await refuseLiveMarkerOwner(baseDir, id);
 	const captured = await captureSlot(baseDir, [ISOLATION_OWNER_FILE, RETAINED_BACKEND_FILE]);
+	await confirmSlotReclaimable(baseDir, id, captured);
 	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
 	logger.warn("reclaiming an isolation slot a run left behind; its workspace is removed", {
 		dir: baseDir,
