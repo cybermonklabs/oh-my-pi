@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -855,6 +856,35 @@ describe("retry.fallbackReturn", () => {
 	);
 
 	it.each([
+		{ fallbackReturn: "cooldown", want: OPUS_ROUTE },
+		{ fallbackReturn: "compaction", want: GPT_ROUTE },
+	])(
+		"$fallbackReturn: a model the effort cap passed over on the way to the fallback does not hide why the session left Opus ($want)",
+		async ({ fallbackReturn, want }) => {
+			// The move to GPT records its own cause (Opus cooling), then one entry for the capped model it passed over.
+			const capped = "openrouter/deepseek/deepseek-v4-pro";
+			const { live, requests } = detour(RATE_LIMITED, {
+				chains: { [OPUS_ROUTE]: [capped, GPT_ROUTE] },
+				settings: { "retry.fallbackReturn": fallbackReturn },
+				answer: () => ({ content: ["ok"] }),
+				extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+			});
+			await turn(live, "first, on Opus");
+			rows.registry.suppressSelector(OPUS_ROUTE, Date.now() + MINUTE_MS, { cause: "rate limit" });
+			await turn(live, "second, while another session's cooldown holds Opus");
+			const moves = live.sessionManager
+				.getBranch()
+				.flatMap(entry =>
+					entry.type === "model_change" && entry.resolvedModelIsFallback === true ? [entry.fallback?.trigger] : [],
+				);
+			expect(moves).toEqual(["request-error", "effort-cap"]);
+			pastCooldown(OPUS_ROUTE);
+			await turn(live, "third");
+			expect(routesOf(requests)).toEqual([OPUS_ROUTE, GPT_ROUTE, want]);
+		},
+	);
+
+	it.each([
 		{ label: "a prewalk restore of Opus keeps the hold", role: "prewalk", route: OPUS_ROUTE, want: GPT_ROUTE },
 		{
 			label: "a prewalk switch to a third model keeps the hold",
@@ -1673,6 +1703,47 @@ describe("retry.fallbackReturn: where a held session compacts", () => {
 		expect(second.requests.length).toBeGreaterThan(0);
 		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
 	});
+
+	it("compaction: a held session resumed over the same transcript writes its handoff on Opus when the fallback has no key", async () => {
+		const first = detour(RATE_LIMITED);
+		await fallBack(first.live);
+		const second = resume(first);
+		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
+		const keys = vi
+			.spyOn(rows.registry, "getApiKey")
+			.mockImplementation(async (...args: Parameters<typeof getApiKey>) =>
+				args[0].provider === "openai" ? undefined : getApiKey(...args),
+			);
+		try {
+			// The mock's reply is no handoff document, so the handoff fails after its request; it must not fail before.
+			const { error } = await settle(second.live.compact(undefined, { mode: "handoff" }));
+			expect(String(error ?? "")).not.toContain("No API key");
+		} finally {
+			keys.mockRestore();
+		}
+		expect(routesOf(second.requests.filter(request => request.by === "side"))).toEqual([OPUS_ROUTE]);
+	});
+
+	it.each([
+		{ label: "small instructions: returns", focus: "small focus", want: OPUS_ROUTE },
+		{
+			label: "instructions over the limit: stays",
+			focus: `BIG ${"lorem ipsum dolor sit ".repeat(6_000)}`,
+			want: GPT_ROUTE,
+		},
+	])(
+		"retry.fallbackReturnMaxTokens counts the handoff's own instructions of a held session resumed over the same transcript, $label",
+		async ({ focus, want }) => {
+			const limit = { "retry.fallbackReturnMaxTokens": 20_000 };
+			const first = detour(RATE_LIMITED, { settings: limit });
+			await fallBack(first.live);
+			const second = resume(first, limit);
+			await settle(second.live.compact(focus, { mode: "handoff" }));
+			const side = second.requests.filter(request => request.by === "side");
+			expect(JSON.stringify(side[0]?.context.messages)).toContain(focus.slice(0, 11));
+			expect(routesOf(side)).toEqual([want]);
+		},
+	);
 
 	it("compaction: a held session resumed over the same transcript does not compact natively on Opus", async () => {
 		const first = detour(RATE_LIMITED);

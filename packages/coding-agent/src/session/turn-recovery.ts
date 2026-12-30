@@ -3453,8 +3453,11 @@ export class TurnRecovery {
 		// The newest failed reply of `requested`: it has the whole error text, which the cooldown's record does not keep.
 		let failed: AssistantMessage | undefined;
 		let switchChecked = false;
-		// The trigger of the router's newest move to a fallback: `null` when that move records none.
+		// The trigger of the router's newest move to a fallback: `null` when that move records none. A move writes its
+		// own cause first, then one entry for each candidate the effort cap passed over on the way (`#moveToFallback`),
+		// all adjacent and naming the same model: the trigger is the first entry's. `moveAt` is the entry read last.
 		let moveTrigger: string | null | undefined;
+		let moveAt: { index: number; model: string } | undefined;
 		let answer: AssistantMessage | undefined;
 		let answerIndex = 0;
 		const added: AgentMessage[] = [];
@@ -3476,8 +3479,12 @@ export class TurnRecovery {
 			if (entry.type === "model_change") {
 				// The router's move to a fallback, or its return, is the route serving the session, not a choice.
 				if (isRouterModelChange(entry)) {
-					if (entry.resolvedModelIsFallback === true && moveTrigger === undefined) {
+					if (
+						entry.resolvedModelIsFallback === true &&
+						(moveAt === undefined || (moveAt.index === index + 1 && moveAt.model === entry.model))
+					) {
 						moveTrigger = entry.fallback?.trigger ?? null;
+						moveAt = { index, model: entry.model };
 					}
 					continue;
 				}
@@ -3607,15 +3614,16 @@ export class TurnRecovery {
 	 * The fallback a session held by `retry.fallbackReturn: compaction` stays on ({@link #stayingOn}), read as the next
 	 * run's route request reads it; undefined when nothing holds the session (nothing is held while a retry saga is
 	 * open) or when that fallback cools, so the router lets another model serve. A compaction is written there, so
-	 * the requested model is not sent the whole context the hold keeps from it.
+	 * the requested model is not sent the whole context the hold keeps from it. `pending` is the request's own input
+	 * (a handoff's instructions), which the hold's early return counts as it counts a run's.
 	 */
-	heldFallback(): Model | undefined {
+	heldFallback(pending: readonly AgentMessage[] = []): Model | undefined {
 		// The setting is read first: the compaction settings ask this, and a session without the hold builds no candidates.
 		if (cfgRetryFallbackReturn.get(this.#host.settings) !== "compaction") return undefined;
 		const requested = this.#host.requestedModel();
 		if (!requested || this.#retryAttempt > 0) return undefined;
 		const candidates = this.routeCandidates(requested);
-		const held = this.#stayingOn(requested, candidates, []);
+		const held = this.#stayingOn(requested, candidates, pending);
 		if (held === undefined || this.#host.modelRouter().cooldownOf(candidates[held]!) !== undefined) return undefined;
 		return candidates[held]!.model;
 	}
