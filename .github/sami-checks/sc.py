@@ -10083,7 +10083,9 @@ def selftest_in(d):
         "scripts/release.ts": "console.log('release');\n",
         "scripts/ci.sh": ci_sh,
         "scripts/ci.ts": ci_ts,
-        "scripts/native-seed-key.sh": "cat Cargo.lock\n",
+        # One of the fork's own files under scripts/ (TS_OURS_FILES), written as a shell script (its shebang) that names
+        # Cargo.lock: were it not the fork's, the pin would follow it and pin Cargo.lock too.
+        "scripts/gvisor-fifo-rendezvous/probe.py": "#!/bin/sh\ncat Cargo.lock\n",
         "Cargo.lock": "# lock\n",
         "tools/ci-extra.sh": "echo extra\n",
         "tools/lib.sh": "echo lib\n",
@@ -10199,7 +10201,8 @@ def selftest_in(d):
             "packages/a/tools/y.sh": "whole file, which packages/a/package.json's scripts name",
             TS_RUNNER: "whole file", "scripts/ci.sh": "whole file", "scripts/ci.ts": "whole file",
             "scripts/env-names.json": "whole file", "scripts/env.ts": "whole file",
-            "scripts/gen-prompts.ts": "whole file", "scripts/native-seed-key.sh": "whole file", "scripts/release.ts": "whole file",
+            "scripts/gen-prompts.ts": "whole file", "scripts/gvisor-fifo-rendezvous/probe.py": "whole file",
+            "scripts/release.ts": "whole file",
             "tools/act/action.yml": "whole file, which .github/workflows/ci.yml uses",
             "tools/act/index.js": "whole file, which tools/act/action.yml runs",
             "tools/act/lib.js": "whole file, which tools/act/index.js imports",
