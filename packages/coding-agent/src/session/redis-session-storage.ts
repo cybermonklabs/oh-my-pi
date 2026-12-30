@@ -1,4 +1,4 @@
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import {
 	IndexedSessionStorage,
@@ -11,6 +11,7 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
+import { type JournalSnapshot, type JournalSubmit, JournalWriteRefusedError } from "./journal-publication";
 import { UNVERSIONED } from "./redis-window-generation";
 import { STALE_STAGING_MS, utf8Parts } from "./session-staging";
 import {
@@ -35,6 +36,7 @@ import type { SessionTitleUpdate } from "./session-title-slot";
  */
 export interface RedisSessionStorageClient {
 	send(command: string, args: string[]): Promise<unknown>;
+	duplicate?(): Promise<RedisSessionStorageClient & { close(): void }>;
 	get(key: string): Promise<string | null>;
 	getrange(key: string, start: number, end: number): Promise<string>;
 	strlen(key: string): Promise<number>;
@@ -647,6 +649,42 @@ const HELD_TOKEN = `local function held_token(meta, generation, path)
 	return nil
 end`;
 
+const JOURNAL_CUT_MS = 5_000;
+const JOURNAL_CUT_BUSY = "OMP_JOURNAL_CUT_BUSY";
+const JOURNAL_CUT = `local function now_ms()
+	local now = redis.call("TIME")
+	return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+end
+local cut_field = "\\000handoff-cut"
+local function held_cut(key)
+	local held = redis.call("HGET", key, cut_field)
+	local expires = held and tonumber(string.match(held, " (%d+)$"))
+	return expires and expires > now_ms()
+end`;
+const JOURNAL_CUT_GUARD = `${JOURNAL_CUT}
+local cut_key = table.remove(KEYS)
+if held_cut(cut_key) then return "${JOURNAL_CUT_BUSY}" end`;
+const RELEASE_JOURNAL_CUT = `-- OMP_RELEASE_JOURNAL_CUT
+local field = "\\000handoff-cut"
+local held = redis.call("HGET", KEYS[1], field)
+if held and string.match(held, "^(%S+)") == ARGV[1] then redis.call("HDEL", KEYS[1], field) end
+return 1`;
+const JOURNAL_BYTES = `${HELD_TOKEN}
+local generation = held_token(KEYS[2], KEYS[3], ARGV[1]) or ""
+local identity, parts = string.match(generation, "^([^:]+):(.+)$")
+local body = redis.call("GET", KEYS[1])
+if not body then return {} end
+local hex = string.gsub(body, ".", function(byte) return string.format("%02x", string.byte(byte)) end)
+return {identity or generation, redis.call("HGET", KEYS[2], ARGV[1]) or "", hex, parts or ""}`;
+
+const READ_JOURNAL_SCRIPT = `-- OMP_READ_JOURNAL
+${JOURNAL_BYTES}`;
+const CLAIM_JOURNAL_CUT = `-- OMP_CLAIM_JOURNAL_CUT
+${JOURNAL_CUT}
+if held_cut(KEYS[3]) then return "${JOURNAL_CUT_BUSY}" end
+redis.call("HSET", KEYS[3], cut_field, ARGV[2] .. " " .. tostring(now_ms() + tonumber(ARGV[3])))
+${JOURNAL_BYTES}`;
+
 // KEYS[1] is the file key, KEYS[2] the meta hash, KEYS[3] the generation
 // hash, KEYS[4] the title hash, KEYS[5] the id hash, KEYS[6] the id order
 // (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
@@ -674,7 +712,18 @@ ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${HEADER}
-local token = held_token(KEYS[2], KEYS[3], ARGV[2]) or ARGV[4]
+if ARGV[6] then
+	local size = redis.call("EXISTS", KEYS[1]) == 0 and -1 or redis.call("STRLEN", KEYS[1])
+	if size ~= tonumber(ARGV[6]) then return {0, size, INDEXED and 1 or 0} end
+	if ARGV[7] and (
+		(string.match(held_token(KEYS[2], KEYS[3], ARGV[2]) or "", "^[^:]+") or "") ~= ARGV[7] or
+		(redis.call("HGET", KEYS[2], ARGV[2]) or "") ~= ARGV[8] or
+		redis.call("GET", KEYS[1]) ~= ARGV[9]
+	) then return {0, size, INDEXED and 1 or 0} end
+end
+local token = ARGV[4]
+if redis.call("EXISTS", KEYS[1]) ~= 0 then token = held_token(KEYS[2], KEYS[3], ARGV[2]) or token end
+if ARGV[10] then token = token .. ":" .. ARGV[6] .. "=" .. ARGV[10] end
 if INDEXED then
 	redis.call("HGET", KEYS[2], ARGV[2])
 	redis.call("HGET", KEYS[4], ARGV[2])
@@ -722,6 +771,7 @@ if id then
 	id_settle(KEYS[5], KEYS[6], ARGV[2], old, id)
 end
 end, not INDEXED)
+if ARGV[10] then return {1, grown, ARGV[10], INDEXED and 1 or 0} end
 return {grown, INDEXED and 1 or 0}`;
 
 // KEYS[1] is the meta hash, KEYS[2] the title hash, KEYS[3] the generation
@@ -1651,10 +1701,26 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		narrow: string[],
 		argv: string[],
 		tryWide = true,
+		signal?: AbortSignal,
 	): Promise<{ reply: unknown; refused: boolean }> {
+		const run = async (keys: string[]) => {
+			const firstLine = script.indexOf("\n");
+			const guarded = `${script.slice(0, firstLine)}\n${JOURNAL_CUT_GUARD}${script.slice(firstLine)}`;
+			const args = [guarded, String(keys.length + 1), ...keys, this.#generationKey(), ...argv];
+			for (;;) {
+				if (signal?.aborted) {
+					throw new JournalWriteRefusedError("Journal publication was cancelled before the Redis write ran", {
+						cause: signal.reason,
+					});
+				}
+				const reply = await this.#client.send("EVAL", args);
+				if (reply !== JOURNAL_CUT_BUSY) return reply;
+				await Bun.sleep(20);
+			}
+		};
 		if (tryWide) {
 			try {
-				const reply = await this.#client.send("EVAL", [script, String(wide.length), ...wide, ...argv]);
+				const reply = await run(wide);
 				if (Array.isArray(reply)) this.#indexSeen = Number(reply.at(-1)) === 1;
 				return { reply, refused: false };
 			} catch (err) {
@@ -1668,7 +1734,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		return {
-			reply: await this.#client.send("EVAL", [script, String(narrow.length), ...narrow, ...argv]),
+			reply: await run(narrow),
 			refused: true,
 		};
 	}
@@ -1706,17 +1772,23 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * a refused command only, never a refused key, so a user limited to the base's keys still reaches its base-key
 	 * variant after one refusal.
 	 */
-	async #evalRead(script: string, keys: string[], argv: string[], keyRefusal: boolean): Promise<unknown> {
+	async #evalRead(
+		script: string,
+		keys: string[],
+		argv: string[],
+		keyRefusal: boolean,
+		client = this.#client,
+	): Promise<unknown> {
 		const command = this.#readCommand;
 		const args = [script, String(keys.length), ...keys, ...argv];
 		try {
-			return await this.#client.send(command, args);
+			return await client.send(command, args);
 		} catch (err) {
 			const message = toError(err).message;
 			if (!commandRefused(message, command) && !(keyRefusal && KEY_REFUSAL.test(message))) throw err;
 			const other = command === "EVAL" ? "EVAL_RO" : "EVAL";
 			try {
-				const reply = await this.#client.send(other, args);
+				const reply = await client.send(other, args);
 				this.#readCommand = other;
 				return reply;
 			} catch (retry) {
@@ -2254,6 +2326,98 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			crypto.randomUUID(),
 			storedSessionId(line) ?? "",
 		]);
+	}
+
+	async readJournalSnapshot(path: string, independent = false): Promise<JournalSnapshot | null> {
+		const keys = [this.#fileKey(path), this.#metaKey(), this.#generationKey()];
+		const peer = independent ? await this.#client.duplicate?.() : undefined;
+		let reply: unknown;
+		try {
+			reply = await this.#evalRead(READ_JOURNAL_SCRIPT, keys, [path], true, peer);
+		} finally {
+			peer?.close();
+		}
+		return this.#decodeJournalSnapshot(reply);
+	}
+
+	#decodeJournalSnapshot(reply: unknown): JournalSnapshot | null {
+		if (Array.isArray(reply) && reply.length === 0) return null;
+		if (!Array.isArray(reply) || reply.length !== 4 || reply.some(value => typeof value !== "string")) {
+			throw new Error("Unexpected Redis journal read reply");
+		}
+		const partMutations = new Map<number, string>();
+		for (const part of reply[3].split(":")) {
+			const separator = part.indexOf("=");
+			if (separator < 1) continue;
+			const start = Number(part.slice(0, separator));
+			if (Number.isSafeInteger(start) && start >= 0) partMutations.set(start, part.slice(separator + 1));
+		}
+		return { identity: reply[0], revision: reply[1], bytes: Buffer.from(reply[2], "hex"), partMutations };
+	}
+
+	async withJournalSnapshot<T>(path: string, consume: (snapshot: JournalSnapshot | null) => T): Promise<T> {
+		const peer = await this.#client.duplicate?.();
+		const client = peer ?? this.#client;
+		const generation = this.#generationKey();
+		const token = crypto.randomUUID();
+		const keys = [this.#fileKey(path), this.#metaKey(), generation];
+		try {
+			for (;;) {
+				const deadline = performance.now() + JOURNAL_CUT_MS;
+				const reply = await client.send("EVAL", [
+					CLAIM_JOURNAL_CUT,
+					"3",
+					...keys,
+					path,
+					token,
+					String(JOURNAL_CUT_MS),
+				]);
+				if (reply === JOURNAL_CUT_BUSY) {
+					await Bun.sleep(20);
+					continue;
+				}
+				const snapshot = this.#decodeJournalSnapshot(reply);
+				if (performance.now() >= deadline) throw new Error("Redis journal cut expired");
+				return consume(snapshot);
+			}
+		} finally {
+			void client
+				.send("EVAL", [RELEASE_JOURNAL_CUT, "1", generation, token])
+				.catch(error => logger.warn("Could not release the Redis journal fence", { path, error }))
+				.finally(() => peer?.close());
+		}
+	}
+
+	async appendJournal(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expected: JournalSnapshot,
+		submit: JournalSubmit,
+		signal: AbortSignal,
+	): Promise<void> {
+		const base = [this.#fileKey(path), this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
+		const identity = expected.identity || crypto.randomUUID();
+		const token = crypto.randomUUID();
+		const argv = [
+			lines.join(""),
+			path,
+			String(mtimeMs),
+			identity,
+			"",
+			String(expected.bytes.byteLength),
+			expected.identity,
+			expected.revision,
+			expected.bytes.toString("utf8"),
+			token,
+		];
+		submit(identity, { kind: "part", value: token });
+		const { reply } = await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, argv, true, signal);
+		if (Array.isArray(reply) && reply[0] === 0)
+			throw new JournalWriteRefusedError("The active journal changed before publication");
+		if (!Array.isArray(reply) || reply[0] !== 1 || reply[2] !== token) {
+			throw new Error("Unexpected Redis journal publication reply");
+		}
 	}
 
 	/** Rejects with `ENOENT`, storing nothing, when the store holds no session at `path`. */

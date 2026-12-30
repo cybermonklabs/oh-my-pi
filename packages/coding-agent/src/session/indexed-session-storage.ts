@@ -2,6 +2,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
+import {
+	bindJournalSnapshot,
+	type JournalWriteEvidence,
+	type JournalAppendOptions,
+	type JournalOutcome,
+	type JournalSnapshot,
+	type JournalSubmit,
+	type ConditionalJournalWriteReceipt,
+	startJournalWrite,
+} from "./journal-publication";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
 	artifactsKeyPrefix,
@@ -13,6 +23,7 @@ import {
 	type SessionStorage,
 	type SessionStorageScope,
 	type SessionStorageStat,
+	type SessionAppendOptions,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
 	type WriteTextAtomicOptions,
@@ -274,6 +285,16 @@ export interface SessionStorageBackend {
 	 * the file since; others ignore it.
 	 */
 	append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void>;
+	readJournalSnapshot?(path: string, independent?: boolean): Promise<JournalSnapshot | null>;
+	withJournalSnapshot?<T>(path: string, consume: (snapshot: JournalSnapshot | null) => T): Promise<T>;
+	appendJournal?(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expected: JournalSnapshot,
+		submit: JournalSubmit,
+		signal: AbortSignal,
+	): Promise<void>;
 	/**
 	 * Append `lines`, in order, as one write that stores all of them or none.
 	 * `expectedSize` is the size this store's index held for `path` before the
@@ -1460,9 +1481,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
-		this.#requireLoaded(path);
-		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#admitFullWrite(path, options);
+		// A body that cannot be built is the producer's failure, not a refusal of the store's: it stays unresolved.
+		const body = this.#bodies.text(path, content);
+		this.#queueFullWrite(path, body, options?.expectedSize, options?.receipt);
 	}
 
 	/**
@@ -1474,18 +1496,38 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * joined lines (see {@link FullBodies.linesSync}).
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
-		this.#requireLoaded(path);
-		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
+		this.#admitFullWrite(path, options);
+		const body = this.#bodies.linesSync(path, lines);
+		this.#queueFullWrite(path, body, options?.expectedSize, options?.receipt);
+	}
+
+	/**
+	 * Admit a full rewrite: the index must hold the path and its size must be the one the caller expects. Either
+	 * failure denies the write before it can change anything, so it is refused.
+	 */
+	#admitFullWrite(path: string, options: SessionStorageWriteOptions | undefined): void {
+		try {
+			this.#requireLoaded(path);
+			this.#assertExpectedSize(path, options?.expectedSize);
+		} catch (err) {
+			options?.receipt?.refused(err);
+			throw err;
+		}
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	#queueFullWrite(
+		path: string,
+		body: FullBody,
+		expectedSize: number | null | undefined,
+		receipt?: JournalWriteEvidence,
+	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
 		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		receipt?.queued(write);
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -2327,6 +2369,64 @@ export class IndexedSessionStorage implements SessionStorage {
 		});
 	}
 
+	async readJournalSnapshot(path: string, independent = false): Promise<JournalSnapshot | null> {
+		if (!this.#backend.readJournalSnapshot) throw new Error("This storage cannot verify journal revisions");
+		return bindJournalSnapshot(this, path, await this.#backend.readJournalSnapshot(path, independent));
+	}
+
+	withJournalSnapshot<T>(path: string, consume: (snapshot: JournalSnapshot | null) => T): Promise<T> {
+		if (!this.#backend.withJournalSnapshot) throw new Error("This storage cannot fence a journal read");
+		return this.#backend.withJournalSnapshot(path, snapshot => consume(bindJournalSnapshot(this, path, snapshot)));
+	}
+
+	appendJournal(
+		path: string,
+		expected: JournalSnapshot,
+		lines: readonly string[],
+		options: JournalAppendOptions,
+	): ConditionalJournalWriteReceipt {
+		const mtimeMs = this.#allocMtimeMs();
+		const receipt = startJournalWrite(
+			this,
+			path,
+			expected,
+			lines,
+			options,
+			() => this.readJournalSnapshot(path, true),
+			(submit, captured, serialized) =>
+				this.#inAsyncWriteOrder([path], () =>
+					this.#enqueuePath(
+						path,
+						async () => {
+							if (!this.#backend.appendJournal)
+								throw new Error("This storage cannot conditionally publish a journal");
+							await this.#backend.appendJournal(path, serialized, mtimeMs, captured, submit, options.signal);
+						},
+						{ trackDrain: false },
+					),
+				),
+		);
+		let updated = false;
+		const updateIndex = <T extends JournalOutcome>(outcome: T): T => {
+			if (outcome.kind === "committed" && !updated) {
+				updated = true;
+				const size =
+					outcome.read?.journal.bytes.byteLength ??
+					receipt.attempt.rows.reduce(
+						(size, row) => size + byteLength(row.serialized),
+						receipt.attempt.rows[0].start,
+					);
+				this.#setIndex(path, size, mtimeMs, this.#index.get(path));
+			}
+			return outcome;
+		};
+		return {
+			...receipt,
+			result: receipt.result.then(updateIndex),
+			reconcile: () => receipt.reconcile().then(updateIndex),
+		};
+	}
+
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
 		this.#requireLoaded(path);
@@ -2717,6 +2817,8 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
+	/** Receipts of this writer's lines still queued: {@link close} settles them, since it may never see them land. */
+	readonly #pendingReceipts = new Set<JournalWriteEvidence>();
 
 	constructor(
 		storage: IndexedSessionStorage,
@@ -2757,20 +2859,41 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		return next;
 	}
 
-	appendSync(line: string): void {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+	appendSync(line: string, options?: SessionAppendOptions): void {
 		// Local index is updated immediately; remote publish stays ordered on the
 		// path queue. Callers that need remote durability still await append()/flush().
-		const append = this.#storage._appendForWriter(this.#path, line);
-		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+		void this.#trackPromise(this.#queueLine(line, options?.receipt));
 	}
 
-	async append(line: string): Promise<void> {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
-		const append = this.#storage._appendForWriter(this.#path, line);
-		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+	async append(line: string, options?: SessionAppendOptions): Promise<void> {
+		await this.#trackPromise(this.#queueLine(line, options?.receipt));
+	}
+
+	/**
+	 * Admit `line` and queue its publish; the promise is the line's own outcome. A closed or failed writer, or an
+	 * index update that throws before it changes anything, refuses the line. Once queued, `receipt` follows the
+	 * line's publish.
+	 */
+	#queueLine(line: string, receipt: JournalWriteEvidence | undefined): Promise<void> {
+		let append: IndexAppend;
+		try {
+			if (this.#closed) throw new Error("Writer closed");
+			if (this.#error) throw this.#error;
+			append = this.#storage._appendForWriter(this.#path, line);
+		} catch (err) {
+			receipt?.refused(err);
+			throw err;
+		}
+		const published = this.#storage._queueAppend(this.#path, line, append, () => this.#error);
+		if (receipt) {
+			receipt.queued(published);
+			this.#pendingReceipts.add(receipt);
+			const settled = (): void => {
+				this.#pendingReceipts.delete(receipt);
+			};
+			void published.then(settled, settled);
+		}
+		return published;
 	}
 
 	async flush(): Promise<void> {
@@ -2786,6 +2909,12 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
+		// A line still queued may never land while this close waits (a held path queue): its result settles now.
+		if (this.#pendingReceipts.size > 0) {
+			const closing = new Error(`Session writer for ${this.#path} closed before its write settled`);
+			for (const receipt of this.#pendingReceipts) receipt.abandoned(closing);
+			this.#pendingReceipts.clear();
+		}
 		try {
 			await this.flush();
 		} finally {

@@ -128,6 +128,7 @@ const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
 const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
 /** A whole read: the session row's content, with its title columns, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
+const JOURNAL_BYTES = /^SELECT 0 AS kind, 0 AS start_offset, convert_to\(content, 'UTF8'\) AS bytes, /;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
 /** An append or a batch of appends: one statement, every value bound (its size check, row, parts and references). */
 const APPEND = /^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.omp_session_files /;
@@ -464,6 +465,23 @@ function answer(
 	if (FULL_READ.test(sql)) {
 		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...UNTITLED }]);
 	}
+	if (JOURNAL_BYTES.test(sql)) {
+		const size = session === undefined ? undefined : server.sessions.get(session);
+		return reply(
+			size === undefined
+				? []
+				: [
+						{
+							kind: 0,
+							start_offset: 0,
+							bytes: new Uint8Array(size),
+							byte_len: size,
+							mtime_ms: 1,
+							first_id: null,
+						},
+					],
+		);
+	}
 	if (SLICES.test(sql)) {
 		return reply(
 			session === undefined
@@ -568,6 +586,7 @@ function answer(
 				size: expected === undefined ? null : (size ?? null),
 				byte_len: grown,
 				locked: locked.length > 0 ? locked : null,
+				mutation: sql.includes("RETURNING xmin::text AS mutation") ? "20" : undefined,
 			},
 		]);
 	}
@@ -1986,6 +2005,23 @@ const OPERATIONS = {
 		},
 		sites: [[FULL_READ, "read"]],
 	},
+	readJournalSnapshot: {
+		async drive(fake) {
+			await (await claiming(fake)).readJournalSnapshot(FILE);
+		},
+		sites: [[JOURNAL_BYTES, "read"]],
+	},
+	withJournalSnapshot: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			const consumed = await storage.withJournalSnapshot(FILE, snapshot => snapshot?.bytes.byteLength);
+			expect(consumed).toBe(fake.server.sessions.get(FILE));
+		},
+		sites: [
+			[LOCK_SIZE, "write"],
+			[JOURNAL_BYTES, "write"],
+		],
+	},
 	readSlices: {
 		async drive(fake) {
 			await (await claiming(fake)).readTextSlices(FILE, 64, 64);
@@ -2058,6 +2094,31 @@ const OPERATIONS = {
 			[new RegExp(`^${FENCE_BOUND}$`), "write"],
 			[HELD_LITERAL, "write"],
 			[new RegExp(`^${FENCE_RESET}$`), "write"],
+		],
+	},
+	appendJournal: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			const release = await storage.acquireSessionClaim?.(ID, FILE);
+			try {
+				const snapshot = await storage.readJournalSnapshot(FILE);
+				expect(snapshot).toBeDefined();
+				const receipt = storage.appendJournal(FILE, snapshot!, ['{"id":"checked-row"}\n'], {
+					entryId: "checked-row",
+					signal: new AbortController().signal,
+					beforeSubmit() {},
+				});
+				expect((await receipt.result).kind).toBe("committed");
+				expect(receipt.attempt.mutation).toEqual({ kind: "part", value: "20" });
+			} finally {
+				release?.();
+				await storage.drain();
+			}
+		},
+		sites: [
+			[JOURNAL_BYTES, "write"],
+			[APPEND, "write"],
+			[HELD_LITERAL, "write"],
 		],
 	},
 	appendBatch: {
@@ -2741,4 +2802,20 @@ describe("on a PostgreSQL server", () => {
 		},
 		30_000,
 	);
+});
+
+it("conditional journal append reports a confirmed PostgreSQL rollback as a refusal", async () => {
+	const { fake, storage } = await openOnFake({ sessions: new Map([[FILE, 5]]) });
+	const snapshot = (await storage.readJournalSnapshot(FILE))!;
+	fake.script({ commit: "answers ROLLBACK" });
+	const receipt = storage.appendJournal(FILE, snapshot, ['{"id":"checked-row"}\n'], {
+		entryId: "checked-row",
+		signal: new AbortController().signal,
+		beforeSubmit() {},
+	});
+	expect(await receipt.result).toMatchObject({
+		kind: "refused",
+		error: { message: expect.stringContaining("answered ROLLBACK") },
+	});
+	expect(receipt.view().kind).toBe("refused");
 });

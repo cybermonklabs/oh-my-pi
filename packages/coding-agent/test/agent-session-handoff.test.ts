@@ -13,7 +13,6 @@ import {
 	loadExtensionFromFactory,
 	loadExtensions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
@@ -1382,7 +1381,7 @@ describe("AgentSession handoff", () => {
 			.find(entry => entry.type === "message" && entry.message.role === "assistant");
 		if (assistant?.type !== "message" || assistant.message.role !== "assistant")
 			throw new Error("Expected a seed assistant message");
-		const started = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
 		const releaseWrite = Promise.withResolvers<void>();
 		const write = Bun.write.bind(Bun);
 		const entriesAtSave: number[] = [];
@@ -1394,7 +1393,7 @@ describe("AgentSession handoff", () => {
 			entriesAtSave.push(sessionManager.getEntries().filter(entry => entry.type === "compaction").length);
 			if (firstWrite) return Reflect.apply(write, Bun, args);
 			firstWrite = releaseWrite.promise.then(() => Reflect.apply(write, Bun, args));
-			started.resolve(target);
+			started.resolve();
 			return firstWrite;
 		});
 
@@ -1402,7 +1401,7 @@ describe("AgentSession handoff", () => {
 		const source = new AbortController();
 		const first = session.handoff(undefined, { autoTriggered: true, signal: source.signal });
 		try {
-			const firstPath = await withTimeout(started.promise, 1500, "first Markdown write did not start");
+			await withTimeout(started.promise, 1500, "first Markdown write did not start");
 			source.abort();
 			expect(await withTimeout(first, 1500, "first handoff waited for Markdown")).toEqual({
 				document: firstDocument,
@@ -1420,8 +1419,10 @@ describe("AgentSession handoff", () => {
 			await firstWrite;
 			expect(entriesAtSave).toEqual([1, 2]);
 			expect(await Bun.file(second.savedPath).text()).toBe(`${secondDocument}\n`);
-			expect(second.savedPath).not.toBe(firstPath);
-			expect(await Bun.file(firstPath).text()).toBe(`${firstDocument}\n`);
+			const saved = await Array.fromAsync(
+				new Bun.Glob("handoff-*.md").scan({ cwd: path.dirname(second.savedPath) }),
+			);
+			expect(saved).toEqual([path.basename(second.savedPath)]);
 		} finally {
 			releaseWrite.resolve();
 			await Promise.allSettled([first, firstWrite]);
@@ -1436,8 +1437,8 @@ describe("AgentSession handoff", () => {
 		await Bun.write(path.join(artifactsDir, "unrelated.txt"), "unrelated artifact");
 		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from here");
 		const source = new AbortController();
-		const append = sessionManager.appendCompaction.bind(sessionManager);
-		vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+		const append = sessionManager.appendConfirmedCompaction.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendConfirmedCompaction").mockImplementation((...args) => {
 			source.abort(new Error("Cancelled before publication"));
 			return append(...args);
 		});
@@ -1840,8 +1841,68 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
+	it("keeps a committed handoff that Esc reaches while a post-commit hook still runs", async () => {
+		const document = "## Goal\nContinue from handoff";
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(document);
+		const hookRunning = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		const extensionsResult = await loadExtensions([], tempDir.path());
+		const blocking = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_compact", async () => {
+					hookRunning.resolve();
+					await releaseHook.promise;
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			extensionsResult.runtime,
+			"blocking-session-compact",
+		);
+		const extensionRunner = new ExtensionRunner(
+			[blocking],
+			extensionsResult.runtime,
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+		);
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm: compactionModule.defaultConvertToLlm,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": true, "compaction.keepRecentTokens": 1 }),
+			extensionRunner,
+			modelRegistry,
+			obfuscator,
+		});
+
+		const outcome = session.handoff().then(
+			result => result?.document ?? "the handoff returned nothing",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		let stopped: Promise<void> | undefined;
+		try {
+			await hookRunning.promise;
+			session.abortHandoff();
+			stopped = session.abort();
+			await withTimeout(stopped, 1_500, "Escape waited for the post-commit hook");
+			expect(await withTimeout(outcome, 1_500, "The handoff waited for the post-commit hook")).toBe(document);
+		} finally {
+			releaseHook.resolve();
+			await stopped;
+		}
+		expect(
+			sessionManager.getBranch().filter(entry => entry.type === "compaction" && entry.method === "handoff"),
+		).toHaveLength(1);
+	});
+
 	it("reports what failed after the append, not a cancellation that landed with it", async () => {
 		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from handoff");
+<<<<<<< conflict 1 of 1
++++++++ kpzmlnqy 63f2cb70, xoynzmoq f2f9fade (rebase destination)
 		const notified: string[] = [];
 		const releaseHook = Promise.withResolvers<void>();
 		await installCompactionHook(async entryId => {
@@ -1853,6 +1914,23 @@ describe("AgentSession handoff", () => {
 		vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
 			published = append(...args);
 			return published;
+------- kpzmlnqy dc9cf3e8, xoynzmoq f2f9fade (parents of rebased revision)
+		const appendCompaction = sessionManager.appendCompaction.bind(sessionManager);
+		const getEntries = sessionManager.getEntries.bind(sessionManager);
+		let appended = false;
+		vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+			const entryId = appendCompaction(...args);
+			appended = true;
+			return entryId;
++++++++ oslyuopk 8285ff9a "fix(coding-agent): install handoffs under the journal lifecycle fence" (rebased revision)
+		const appendCompaction = sessionManager.appendConfirmedCompaction.bind(sessionManager);
+		const getEntries = sessionManager.getEntries.bind(sessionManager);
+		let appended = false;
+		vi.spyOn(sessionManager, "appendConfirmedCompaction").mockImplementation(async (...args) => {
+			const entryId = await appendCompaction(...args);
+			appended = true;
+			return entryId;
+>>>>>>> conflict 1 of 1 ends
 		});
 		const failure = new Error("post-commit bookkeeping failed");
 		const buildContext = session.buildDisplaySessionContext.bind(session);
@@ -2347,170 +2425,6 @@ describe("AgentSession handoff", () => {
 	function summaries(): string[] {
 		return sessionManager.getEntries().flatMap(entry => (entry.type === "compaction" ? [entry.summary] : []));
 	}
-
-	it("retries the overflowed prompt after cancellation during its published summary notification", async () => {
-		const { mock } = await createWriterRaceSession([
-			{ stopReason: "error", errorMessage: "context_length_exceeded: Your input exceeds the context window." },
-			{ content: ["Recovered"] },
-		]);
-		stubAutomaticSummary("automatic overflow summary");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const unsubscribe = session.subscribe(async event => {
-			if (event.type !== "auto_compaction_end" || !event.result) return;
-			entered.resolve();
-			await release.promise;
-		});
-		const turn = session.prompt("Retry after the summary is published");
-		try {
-			await withTimeout(entered.promise, 3000, "Expected overflow recovery to publish");
-			session.abortCompaction();
-			release.resolve();
-			await turn;
-			await drainMaintenance();
-			expect(mock.calls).toHaveLength(2);
-			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("automatic overflow summary");
-		} finally {
-			release.resolve();
-			unsubscribe();
-			await turn;
-		}
-	});
-
-	it("retries a below-window length stop after compaction cancellation during failed-turn cleanup", async () => {
-		const { mock } = await createWriterRaceSession([
-			{ stopReason: "length", content: [] },
-			{ content: ["Recovered"] },
-		]);
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const drop = TurnRecovery.prototype.dropPersistedAssistantTurn;
-		vi.spyOn(TurnRecovery.prototype, "dropPersistedAssistantTurn").mockImplementationOnce(async function (
-			this: TurnRecovery,
-			...args
-		) {
-			entered.resolve();
-			await release.promise;
-			return await drop.apply(this, args);
-		});
-		const turn = session.prompt("Retry the empty length stop");
-		try {
-			await withTimeout(entered.promise, 3000, "Expected cleanup of the incomplete turn");
-			session.abortCompaction();
-			release.resolve();
-			await turn;
-			await drainMaintenance();
-			expect(mock.calls).toHaveLength(2);
-			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("Retry the empty length stop");
-		} finally {
-			release.resolve();
-			await turn;
-		}
-	});
-
-	it.each([
-		{
-			name: "overflow",
-			failed: {
-				stopReason: "error",
-				errorMessage: "context_length_exceeded: Your input exceeds the context window.",
-			},
-		},
-		{ name: "incomplete", failed: { stopReason: "length", content: [] } },
-	] satisfies { name: string; failed: MockResponse }[])(
-		"keeps the $name promotion retry after compaction cancellation",
-		async ({ failed }) => {
-			const { requests } = await createWriterRaceSession([failed, { content: ["Recovered"] }]);
-			cfgContextPromotionEnabled.override(session.settings, true);
-			const target = { ...model, id: "promotion-target", contextWindow: (model.contextWindow ?? 16_000) * 2 };
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			vi.spyOn(SessionMaintenance.prototype, "resolveContextPromotionTarget").mockImplementationOnce(async () => {
-				entered.resolve();
-				await release.promise;
-				return target;
-			});
-			const turn = session.prompt("Retry on the larger model");
-			try {
-				await withTimeout(entered.promise, 3000, "Expected context promotion");
-				session.abortCompaction();
-				release.resolve();
-				await turn;
-				await drainMaintenance();
-				expect(requests.map(request => request.id)).toEqual([model.id, target.id]);
-			} finally {
-				release.resolve();
-				await turn;
-			}
-		},
-	);
-
-	it.each(["first", "successor"] as const)(
-		"preserves the base request count when the %s of two overlapping agent ends failed",
-		async failed => {
-			const failure: MockResponse = { stopReason: "error", errorMessage: "503 Service Unavailable" };
-			const success: MockResponse = { content: ["Successful turn"] };
-			const { requests } = await createWriterRaceSession(
-				failed === "first" ? [failure, success, success] : [success, failure, success],
-			);
-			const firstEntered = Promise.withResolvers<void>();
-			const secondEntered = Promise.withResolvers<void>();
-			const releaseFirst = Promise.withResolvers<void>();
-			const releaseSecond = Promise.withResolvers<void>();
-			const onEnd = GoalRuntime.prototype.onAgentEnd;
-			vi.spyOn(GoalRuntime.prototype, "onAgentEnd")
-				.mockImplementationOnce(async function (this: GoalRuntime, ...args) {
-					firstEntered.resolve();
-					await releaseFirst.promise;
-					return onEnd.apply(this, args);
-				})
-				.mockImplementationOnce(async function (this: GoalRuntime, ...args) {
-					secondEntered.resolve();
-					await releaseSecond.promise;
-					return onEnd.apply(this, args);
-				});
-			const first = session.agent.prompt({ role: "user", content: "First", timestamp: Date.now() });
-			let second: Promise<void> | undefined;
-			try {
-				await withTimeout(firstEntered.promise, 3000, "Expected the first goal callback");
-				await first;
-				second = session.agent.prompt({ role: "user", content: "Second", timestamp: Date.now() });
-				await withTimeout(secondEntered.promise, 3000, "Expected the second goal callback");
-				await second;
-				releaseFirst.resolve();
-				const yieldToFirst = Promise.withResolvers<void>();
-				setImmediate(yieldToFirst.resolve);
-				await yieldToFirst.promise;
-				releaseSecond.resolve();
-				await drainMaintenance();
-				expect(requests).toHaveLength(2);
-			} finally {
-				releaseFirst.resolve();
-				releaseSecond.resolve();
-				await Promise.allSettled([first, second]);
-			}
-		},
-	);
-
-	it("sends the fitted route request after cancellation during its published summary notification", async () => {
-		const route = { ...model, id: "small-route", contextWindow: 16_000, maxTokens: 2_000 };
-		const { requests, mock } = await createWriterRaceSession([{ content: ["Answer on smaller route"] }], {
-			autoCompact: false,
-			route,
-		});
-		stubAutomaticSummary("route-fit summary");
-		const unsubscribe = session.subscribe(event => {
-			if (event.type === "auto_compaction_end" && event.result) session.abortCompaction();
-		});
-		try {
-			await session.prompt("Send through the fitted route");
-			await drainMaintenance();
-			expect(requests.map(request => request.id)).toEqual([route.id]);
-			expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("route-fit summary");
-		} finally {
-			unsubscribe();
-		}
-	});
 
 	it.each([
 		{
