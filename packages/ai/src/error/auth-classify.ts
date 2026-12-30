@@ -5,6 +5,7 @@ import {
 	isClinePassSurfaceGateMessage,
 	isCyberPolicyRefusal,
 	isOAuthExpiry,
+	isOutcomeUnknown,
 	isUsageLimit,
 } from "./flags";
 import { OAuthError } from "./oauth";
@@ -43,9 +44,11 @@ export function isInvalidatedOAuthTokenError(error: unknown): boolean {
  * Transient 429s (`Too many requests`, per-minute caps) stay in the
  * upstream-backoff lane. A `cyber_policy` refusal never retries, whatever its
  * status: it judges the content, which a sibling credential would receive too.
+ * Nor does a failure whose outcome is unknown (`isOutcomeUnknown`), whatever its
+ * status: it may already have been judged, and the user decides.
  */
 export function isAuthRetryableError(error: unknown): boolean {
-	if (isCyberPolicyRefusal(error)) return false;
+	if (isCyberPolicyRefusal(error) || isOutcomeUnknown(error)) return false;
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
 	if (isUsageLimit(error)) return true;
 	if (isAccountPolicyError(error)) return true;

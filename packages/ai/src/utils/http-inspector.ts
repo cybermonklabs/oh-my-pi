@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLogsDir, isBunTestRuntime, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error/flags";
+import { failureBodyText, noteUnknownOutcome } from "../error/http-body";
 import { appendRetryAfterHint, errorMessageText, getHeadersFromError } from "./retry-after.js";
 
 export type RawHttpRequestDump = {
@@ -326,8 +327,15 @@ function formatCapturedHttpErrorParts(
 	// {"error": "string"} — the error value is a plain string, not a nested object.
 	// Fall back to it when the structured fields ("message", etc.) are absent.
 	const stringError = errorPayload === payload ? getStringProperty(payload, "error") : undefined;
-	const core =
-		getStringProperty(errorPayload, "message") ?? getStringProperty(payload, "message") ?? stringError ?? bodyText;
+	// The body's own message, else its text as the shared reader reads it (never a request copy, a partial output
+	// or a relay's encoded text), with the note of an unknown outcome, which every text built from it keeps.
+	const core = noteUnknownOutcome(
+		getStringProperty(errorPayload, "message") ??
+			getStringProperty(payload, "message") ??
+			stringError ??
+			failureBodyText(bodyText),
+		payload,
+	);
 	const extras = [
 		getStringProperty(errorPayload, "type") ?? getStringProperty(payload, "type"),
 		getStringProperty(errorPayload, "param") ?? getStringProperty(payload, "param"),

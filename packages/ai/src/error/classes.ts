@@ -1,6 +1,6 @@
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { AbortError } from "./abort";
-import { responseErrorCode } from "./http-body";
+import { failureBodyText, noteUnknownOutcome, responseErrorCode } from "./http-body";
 import { networkFailureMessage } from "./network-cause";
 
 /** Prefix on errors raised when an Anthropic SSE stream envelope is malformed. */
@@ -44,33 +44,39 @@ export class OpenAIHttpError extends ProviderHttpError {
 	 * Pull a human-readable message and machine code out of an OpenAI-style error
 	 * envelope (`{ error: { message, code, type } }`), tolerating the flat shapes
 	 * compat hosts return (`{ error: "..." }`, `{ message: "..." }`) and falling
-	 * back to the raw body text. The code is the shared body reader's
-	 * (`responseErrorCode`: an error under a wrapper too, a flat body's own code,
-	 * OpenAI's refusal by its sentence), else the error's `type`.
+	 * back to the body's text as the shared reader reads it (`failureBodyText`:
+	 * never a request copy, a partial output or a relay's encoded text). A body
+	 * whose refusal is unknown says so (`noteUnknownOutcome`). The code is the
+	 * shared body reader's (`responseErrorCode`: an error under a wrapper too, a
+	 * flat body's own code, OpenAI's refusal by its sentence), else the error's
+	 * `type`.
 	 */
 	static parseEnvelope(
 		bodyJson: unknown,
 		bodyText: string | undefined,
 	): { detail: string | undefined; code: string | undefined } {
 		const code = responseErrorCode(bodyJson);
+		const fallback = bodyText === undefined ? undefined : failureBodyText(bodyText);
+		const noted = (detail: string | undefined) =>
+			detail === undefined ? undefined : noteUnknownOutcome(detail, bodyJson ?? bodyText);
 		if (typeof bodyJson === "object" && bodyJson !== null) {
 			const envelope = bodyJson as { error?: unknown; message?: unknown };
 			const error = envelope.error;
 			if (typeof error === "object" && error !== null) {
 				const { message, type } = error as { message?: unknown; type?: unknown };
 				return {
-					detail: typeof message === "string" && message.length > 0 ? message : bodyText,
+					detail: noted(typeof message === "string" && message.length > 0 ? message : fallback),
 					code: code ?? (typeof type === "string" ? type : undefined),
 				};
 			}
 			if (typeof error === "string" && error.length > 0) {
-				return { detail: error, code };
+				return { detail: noted(error), code };
 			}
 			if (typeof envelope.message === "string" && envelope.message.length > 0) {
-				return { detail: envelope.message, code };
+				return { detail: noted(envelope.message), code };
 			}
 		}
-		return { detail: bodyText, code };
+		return { detail: noted(fallback), code };
 	}
 }
 

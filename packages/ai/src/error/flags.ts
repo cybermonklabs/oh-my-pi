@@ -111,6 +111,13 @@ const RETRIABLE_KINDS =
 	Flag.ProviderFinishError |
 	Flag.EmptyResponse;
 
+/**
+ * The kinds on which some layer sends the request again: a retry ({@link RETRIABLE_KINDS}), a malformed call's
+ * resample, a replay after a dropped connection, a sibling credential after an account-policy denial. A failure
+ * whose outcome is unknown ({@link isOutcomeUnknown}) carries none of them.
+ */
+const RESEND_KINDS = RETRIABLE_KINDS | Flag.MalformedFunctionCall | Flag.AccountPolicy | Flag.Connection;
+
 const CONTEXT_OVERFLOW_EVIDENCE_PATTERNS = [
 	/prompt is too long/i, // Anthropic
 	/input is too long for requested model/i, // Amazon Bedrock
@@ -1187,6 +1194,8 @@ export function classify(error: unknown, api?: Api): number {
 
 	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
 	if (isHeldModelCall(error)) kinds &= ~Flag.ContentBlocked;
+	// A failure whose outcome is unknown may already have been judged: no layer sends it again, the user decides.
+	if (isOutcomeUnknown(error)) kinds &= ~RESEND_KINDS;
 	return kinds !== 0 ? create(withoutContradictedConnection(kinds, status(error))) : (status(error) ?? 0);
 }
 
@@ -1338,6 +1347,29 @@ function linkTexts(link: object | string): string[] {
 	if ("errorMessage" in link && typeof link.errorMessage === "string") texts.push(link.errorMessage);
 	if ("message" in link && typeof link.message === "string") texts.push(link.message);
 	return texts;
+}
+
+/**
+ * The note a failure carries when no reader could tell whether it is OpenAI's `cyber_policy` refusal: a body the
+ * reader did not read to its end ({@link bodyRefusalVerdict} `unknown`). The request may already have been judged,
+ * so no layer sends it again (no retry, credential rotation or fallback model), and the user, who reads the note,
+ * decides whether to send it.
+ */
+export const OUTCOME_UNKNOWN_NOTE = "outcome unknown, not resent";
+
+/** `text` with {@link OUTCOME_UNKNOWN_NOTE} after it, once. */
+export function withOutcomeUnknownNote(text: string): string {
+	return text.includes(OUTCOME_UNKNOWN_NOTE) ? text : `${text} (${OUTCOME_UNKNOWN_NOTE})`;
+}
+
+/**
+ * Whether `error` (an error, its causes, an assistant message or a message string) carries
+ * {@link OUTCOME_UNKNOWN_NOTE}: a failure no layer sends again.
+ */
+export function isOutcomeUnknown(error: unknown): boolean {
+	return refusalChain(error)
+		.flatMap(linkTexts)
+		.some(text => text.includes(OUTCOME_UNKNOWN_NOTE));
 }
 
 /**
@@ -1501,6 +1533,8 @@ export function classifyMessage(message: {
 	}
 	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
 	if (isHeldModelCall(message)) kinds &= ~Flag.ContentBlocked;
+	// A failure whose outcome is unknown is sent again by no layer ({@link isOutcomeUnknown}).
+	if (isOutcomeUnknown(message)) kinds &= ~RESEND_KINDS;
 	kinds = withoutContradictedConnection(kinds, currentStatus);
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 

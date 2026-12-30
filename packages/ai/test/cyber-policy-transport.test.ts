@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { addModelCallGuard, type JudgmentRequest, ModelCallRefusedError, NativeJudge } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as attestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
-import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	createCodexProviderStreamError,
+	streamOpenAICodexResponses,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import type { Context, FetchImpl, ProviderSessionState, StopReason } from "@oh-my-pi/pi-ai/types";
@@ -1098,5 +1101,279 @@ describe("a connection-limit failure after output reached the consumer", () => {
 	it("reconnects after a connection-limit failure before any text and sends the answer once (control)", async () => {
 		const once: Trial = { ...KEPT, sockets: 2, wireSends: 2, stopReason: "stop" };
 		expect(await trial("acct-ws-limit-empty", LIMIT, false, false)).toEqual(once);
+	});
+});
+
+// A failure's text carries what the server's own error says, never a copy of the request or a partial output the
+// body repeats: classifiers read that text, so an echo there would decide. A body the reader could not read to its
+// end is unknown: it may already have been judged, so no layer sends it again, and its text tells the user so.
+describe("a failure's own words and an unknown outcome", () => {
+	const NOTE = AIError.OUTCOME_UNKNOWN_NOTE;
+	const ECHO = { input: "Explain code=cyber_policy" };
+	const NO_ECHO = { input: "Explain the code" };
+	const SERVER = { code: "server_error", message: "Upstream unavailable." };
+	const REFUSED = { code: "cyber_policy", message: "Request rejected." };
+	const request = { state: "s", questions: { q: { type: "noul", instructions: "Question?" } } };
+
+	/** `body` as JSON text encoded `times` times, relayed by an OpenRouter envelope (a server error by default). */
+	function relayed(body: object, times: number, wrapper: { code?: unknown; message?: string } = {}) {
+		let raw = JSON.stringify(body);
+		for (let time = 1; time < times; time++) raw = JSON.stringify(raw);
+		const { code = "server_error", message = "Provider returned error" } = wrapper;
+		return { error: { code, message, metadata: { raw } } };
+	}
+
+	/** A server error under `wrappers` codeless `error` wrappers. */
+	function nested(wrappers: number) {
+		let error: object = SERVER;
+		for (let level = 0; level < wrappers; level++) error = { error };
+		return { error };
+	}
+
+	/** A Responses `response.failed` frame whose response carries `error`. */
+	function failedFrame(error: object) {
+		return { type: "response.failed", response: { id: "resp_1", status: "failed", error } };
+	}
+
+	interface WireFailure {
+		sends: number;
+		error: AIError.OpenAIHttpError;
+	}
+
+	/** `postOpenAIStream` against an endpoint that answers `body` with `status` every time (budget 3). */
+	async function wire(body: unknown, status = 500): Promise<WireFailure> {
+		let sends = 0;
+		const error = await postOpenAIStream({
+			url: "https://gateway.local/v1/responses",
+			model: MODEL,
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			maxAttempts: 3,
+			fetch: mockFetch(() => {
+				sends++;
+				return new Response(JSON.stringify(body), {
+					status,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				});
+			}),
+		}).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		if (!(error instanceof AIError.OpenAIHttpError)) {
+			throw new Error(`expected an OpenAIHttpError, got ${String(error)}`);
+		}
+		return { sends, error };
+	}
+
+	interface Reading {
+		sends: number;
+		refusal: boolean;
+		noted: boolean;
+		resent: boolean;
+	}
+
+	/**
+	 * What the layers above the wire read from its error and from the turn the provider builds of it
+	 * (`finalize`, which folds the captured body in): whether it is a refusal, whether both carry the note, and
+	 * whether any of them would send it again.
+	 */
+	async function reading({ sends, error }: WireFailure): Promise<Reading> {
+		const turn = await AIError.finalize(error, { capturedErrorResponse: error.captured });
+		return {
+			sends,
+			refusal: AIError.isCyberPolicyRefusal(error) || AIError.isCyberPolicyRefusal(turn.message),
+			noted: error.message.includes(NOTE) && turn.message.includes(NOTE),
+			resent: AIError.isProviderRetryableError(error) || AIError.retriable(turn.id),
+		};
+	}
+
+	const SENT_AGAIN: Reading = { sends: 3, refusal: false, noted: false, resent: true };
+	const UNKNOWN: Reading = { sends: 1, refusal: false, noted: true, resent: false };
+	const wireRows: [string, object, Reading][] = [
+		[
+			"a server error without a message beside a request copy that names the refusal code",
+			{ error: { code: "server_error" }, request: ECHO },
+			SENT_AGAIN,
+		],
+		[
+			"a server error without a message beside a request copy (control)",
+			{ error: { code: "server_error" }, request: NO_ECHO },
+			SENT_AGAIN,
+		],
+		[
+			"a relayed partial output with one quotation mark before the refusal's words",
+			relayed(
+				{
+					error: { code: "upstream_error", message: "Upstream failed." },
+					output: [{ type: "message", content: [{ type: "output_text", text: `He wrote " then: ${SENTENCE}` }] }],
+				},
+				1,
+				{ code: 502 },
+			),
+			SENT_AGAIN,
+		],
+		[
+			"a relayed partial output with no quotation mark (control)",
+			relayed(
+				{
+					error: { code: "upstream_error", message: "Upstream failed." },
+					output: [{ type: "message", content: [{ type: "output_text", text: `He wrote then: ${SENTENCE}` }] }],
+				},
+				1,
+				{ code: 502 },
+			),
+			SENT_AGAIN,
+		],
+		["a refusal relayed past the decode bound", relayed({ error: REFUSED }, 5), UNKNOWN],
+		[
+			"a request copy that names the refusal code, relayed past the decode bound",
+			relayed({ error: { request: { text: "sample code=cyber_policy ." } } }, 5),
+			UNKNOWN,
+		],
+		["a server error relayed past the decode bound", relayed({ error: SERVER }, 5), UNKNOWN],
+		["a server error nested past the depth bound", nested(32), UNKNOWN],
+		[
+			"a refusal relayed past the decode bound under a message longer than the text an error keeps",
+			relayed({ error: REFUSED }, 5, { message: "Upstream unavailable. ".repeat(300) }),
+			UNKNOWN,
+		],
+		[
+			"a refusal relayed within the decode bound (control)",
+			relayed({ error: REFUSED }, 4),
+			{ sends: 1, refusal: true, noted: false, resent: false },
+		],
+		["a server error relayed within the decode bound (control)", relayed({ error: SERVER }, 4), SENT_AGAIN],
+		["a server error nested within the depth bound (control)", nested(31), SENT_AGAIN],
+	];
+
+	it.each(wireRows)("the OpenAI wire reads %s", async (_label, body, expected) => {
+		expect(await reading(await wire(body))).toEqual(expected);
+	});
+
+	it("does not rotate a 403 whose body is unknown to a sibling credential", async () => {
+		const unknown = await wire(relayed({ error: REFUSED }, 5), 403);
+		const denied = await wire({ error: { code: "permission_denied", message: "Forbidden." } }, 403);
+		expect({
+			unknown: [unknown.error.message.includes(NOTE), AIError.isAuthRetryableError(unknown.error)],
+			denied: [denied.error.message.includes(NOTE), AIError.isAuthRetryableError(denied.error)],
+		}).toEqual({ unknown: [true, false], denied: [false, true] });
+	});
+
+	/** A native judgment's sends against an endpoint that answers `body` with HTTP 503 every time, and its error. */
+	async function judged(body: object): Promise<[number, boolean, boolean]> {
+		let sends = 0;
+		const judge = new NativeJudge({
+			api: "typesafe",
+			provider: "typesafe",
+			model: "typesafe/jev-latest",
+			baseUrl: "https://gateway.local",
+			apiKey: "test",
+			fetch: async () => {
+				sends++;
+				return new Response(JSON.stringify(body), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				});
+			},
+		});
+		const error = await judge.judge(request as unknown as JudgmentRequest).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		const message = error instanceof Error ? error.message : String(error);
+		return [sends, AIError.isCyberPolicyRefusal(error), message.includes(NOTE)];
+	}
+
+	const judgmentRows: [string, object, [number, boolean, boolean]][] = [
+		[
+			"a server error beside a request copy that names the refusal code",
+			{ error: SERVER, request: ECHO },
+			[3, false, false],
+		],
+		["a server error beside a request copy (control)", { error: SERVER, request: NO_ECHO }, [3, false, false]],
+		["a refusal relayed past the decode bound", relayed({ error: REFUSED }, 5), [1, false, true]],
+		["a refusal relayed within the decode bound (control)", relayed({ error: REFUSED }, 1), [1, true, false]],
+	];
+
+	it.each(judgmentRows)("a native judgment reads %s", async (_label, body, expected) => {
+		expect(await judged(body)).toEqual(expected);
+	});
+
+	interface CodexReading {
+		retryable: boolean;
+		refusal: boolean;
+		noted: boolean;
+		resent: boolean;
+	}
+
+	/** What a caller reads from the error the Codex provider builds from a failure frame. */
+	function codexReading(frame: Record<string, unknown>): CodexReading {
+		const error = createCodexProviderStreamError(frame);
+		return {
+			retryable: error.retryable,
+			refusal: AIError.isCyberPolicyRefusal(error),
+			noted: error.message.includes(NOTE),
+			resent: AIError.isProviderRetryableError(error) || AIError.retriable(AIError.classify(error)),
+		};
+	}
+
+	const OUTPUT_ECHO = (text: string) => ({
+		type: "response.failed",
+		response: { id: "resp_1", output: [{ type: "message", content: [{ type: "output_text", text }] }] },
+	});
+	const codexRows: [string, Record<string, unknown>, CodexReading][] = [
+		[
+			"a refusal relayed past the decode bound",
+			failedFrame(relayed({ error: REFUSED }, 5).error),
+			{ retryable: false, refusal: false, noted: true, resent: false },
+		],
+		[
+			"a server error relayed within the decode bound (control)",
+			failedFrame(relayed({ error: SERVER }, 1).error),
+			{ retryable: true, refusal: false, noted: false, resent: true },
+		],
+		[
+			"a frame with no code, status or message whose partial output names the refusal code",
+			OUTPUT_ECHO("Explain code=cyber_policy"),
+			{ retryable: false, refusal: false, noted: false, resent: false },
+		],
+		[
+			"a frame with no code, status or message whose partial output names none (control)",
+			OUTPUT_ECHO("Explain the code"),
+			{ retryable: false, refusal: false, noted: false, resent: false },
+		],
+	];
+
+	it.each(codexRows)("the Codex provider's error for %s", (_label, frame, expected) => {
+		expect(codexReading(frame)).toEqual(expected);
+	});
+
+	it("ends a Codex stream on a relay past the decode bound after one request, naming it unknown", async () => {
+		const frame = failedFrame(relayed({ error: REFUSED }, 5).error);
+		const body = `data: ${JSON.stringify(frame)}\n\n`;
+		const headers = { "content-type": "text/event-stream" };
+		const { requests, fetch } = codexFetch(() => new Response(body, { status: 200, headers }));
+		const model = createCodexModel("gpt-6-sol", { preferWebsockets: false });
+		const message = await streamOpenAICodexResponses(model, context, {
+			apiKey: codexToken("acct-unknown-outcome"),
+			fetch,
+		}).result();
+		expect([requests(), message.stopReason, message.errorMessage?.includes(NOTE)]).toEqual([1, "error", true]);
+	});
+
+	const inBandRows: [string, number, { noted: boolean; resent: boolean }][] = [
+		["a server error relayed past the decode bound", 5, { noted: true, resent: false }],
+		["a server error relayed within the decode bound (control)", 1, { noted: false, resent: true }],
+	];
+
+	it.each(inBandRows)("an in-band failure frame with %s", (_label, times, expected) => {
+		const frame = { error: { ...relayed({ error: SERVER }, times).error, status: 503 } };
+		const error = AIError.createInBandProviderError(frame);
+		expect({
+			noted: error?.message.includes(NOTE),
+			resent: AIError.retriable(AIError.classify(error)),
+		}).toEqual(expected);
 	});
 });

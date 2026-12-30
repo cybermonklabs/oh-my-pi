@@ -210,9 +210,12 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	};
 	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
 	// "status code (no body)" matches the SDK's former APIError phrasing;
-	// `finalizeErrorMessage` keys a repair path on that exact wording.
-	const message = detail
-		? `${response.status} ${detail.length > MAX_DETAIL_CHARS ? detail.slice(0, MAX_DETAIL_CHARS) : detail}`
-		: `${response.status} status code (no body)`;
+	// `finalizeErrorMessage` keys a repair path on that exact wording. A cut
+	// detail keeps the note of an unknown outcome, which the user must read.
+	const shown =
+		detail && detail.length > MAX_DETAIL_CHARS
+			? AIError.noteUnknownOutcome(detail.slice(0, MAX_DETAIL_CHARS), bodyJson ?? bodyText)
+			: detail;
+	const message = shown ? `${response.status} ${shown}` : `${response.status} status code (no body)`;
 	return new AIError.OpenAIHttpError(message, captured, code);
 }

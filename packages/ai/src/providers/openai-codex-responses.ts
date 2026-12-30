@@ -4912,10 +4912,14 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 	// refusal by its sentence), else the error's type or the event's own code.
 	const code = AIError.responseErrorCode(rawEvent) ?? nestedError?.type ?? event.code ?? "";
 	const message = event.message ?? "";
-	const formattedMessage =
+	// A frame the reader could not read to its end is held (`isRetryableCodexFailureEvent`), and its message says
+	// so, for the user who decides whether to send it again.
+	const formattedMessage = AIError.noteUnknownOutcome(
 		event.type === "error"
 			? formatCodexErrorEvent(rawEvent, code, message)
-			: (formatCodexFailure(rawEvent) ?? "Codex response failed");
+			: (formatCodexFailure(rawEvent) ?? "Codex response failed"),
+		rawEvent,
+	);
 	// The nested error's headers are the specific source; the event's own apply when they carry no retry hint.
 	const nestedHeaders = getHeadersFromError(nestedError);
 	const headers =
@@ -4949,8 +4953,10 @@ function formatCodexFailure(rawEvent: Record<string, unknown>): string | null {
 	if (meta.length) {
 		return `Codex response failed (${meta.join(", ")})`;
 	}
+	// The frame as the shared reader reads it: never the partial output or request copy it repeats, nor a relay's
+	// encoded text, which a classifier of this message would read as the failure's words.
 	try {
-		const rawEventJson = JSON.stringify(rawEvent);
+		const rawEventJson = AIError.failureEventText(rawEvent);
 		const truncatedRawEventJson =
 			rawEventJson.length <= 800
 				? rawEventJson
@@ -4973,7 +4979,7 @@ function formatCodexErrorEvent(rawEvent: Record<string, unknown>, code: string, 
 		return `Codex error event (${meta.join(", ")})`;
 	}
 	try {
-		const rawEventJson = JSON.stringify(rawEvent);
+		const rawEventJson = AIError.failureEventText(rawEvent);
 		const truncatedRawEventJson =
 			rawEventJson.length <= 800
 				? rawEventJson

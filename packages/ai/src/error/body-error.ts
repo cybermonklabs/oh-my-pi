@@ -41,8 +41,8 @@
  * than hoped for.
  */
 import { ProviderHttpError } from "./classes";
-import { attach, create, Flag, isCyberPolicyRefusal } from "./flags";
-import { responseErrorCode } from "./http-body";
+import { attach, create, Flag, isCyberPolicyRefusal, withOutcomeUnknownNote } from "./flags";
+import { bodyRefusalVerdict, responseErrorCode } from "./http-body";
 import { isOpaqueStatusBody } from "./rate-limit";
 import { ProviderResponseError } from "./provider";
 
@@ -281,17 +281,21 @@ export function createInBandProviderError(frame: unknown): Error | undefined {
 	if (!signal) return undefined;
 	const { status, code, detail } = signal;
 	// OpenAI's refusal judges the content: no retry cures it, so no retry flag rides on it, whatever status or
-	// throttle wording came with it. The code travels on the error, where the shared classifiers read it.
-	const flags = isCyberPolicyRefusal({ code }) ? 0 : IN_BAND_FLAGS;
+	// throttle wording came with it. Nor on a frame the reader could not read to its end, whose refusal is unknown:
+	// it is sent again by no layer, and its message says so. The code travels on the error, where the shared
+	// classifiers read it.
+	const unknown = bodyRefusalVerdict(frame) === "unknown";
+	const noted = (message: string) => (unknown ? withOutcomeUnknownNote(message) : message);
+	const flags = isCyberPolicyRefusal({ code }) || unknown ? 0 : IN_BAND_FLAGS;
 	if (isRetryableStatus(status)) {
-		return attach(new ProviderHttpError(formatInBandMessage(status, detail, code), status, { code }), flags);
+		return attach(new ProviderHttpError(noted(formatInBandMessage(status, detail, code)), status, { code }), flags);
 	}
 	if (detail === undefined && code === undefined) return undefined;
 	// Keep the upstream code visible (`(<code>)`) — it is real provider data and
 	// the same convention the Anthropic provider already uses for its
 	// `(<errorType>)` suffix.
 	return attach(
-		new ProviderResponseError(`${detail ?? IN_BAND_DETAIL_PLACEHOLDER}${code ? ` (${code})` : ""}`, {
+		new ProviderResponseError(noted(`${detail ?? IN_BAND_DETAIL_PLACEHOLDER}${code ? ` (${code})` : ""}`), {
 			kind: "runtime",
 			code,
 		}),

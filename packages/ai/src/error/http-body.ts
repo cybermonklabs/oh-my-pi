@@ -4,6 +4,7 @@ import {
 	namesCyberPolicyCodeInText,
 	namesRetryableServerError,
 	retryableServerCodeInText,
+	withOutcomeUnknownNote,
 } from "./flags";
 
 /** A provider HTTP error message whose whole body is one JSON object. */
@@ -136,12 +137,13 @@ function relayedRaw(error: Record<string, unknown>): RelayedRaw | undefined {
 		return undefined;
 	}
 	for (let decodes = 1; typeof parsed === "string"; decodes++) {
-		if (!OPENS_AS_ENCODED_JSON.test(parsed)) return { text: parsed };
+		const text: string = parsed;
+		if (!OPENS_AS_ENCODED_JSON.test(text)) return { text };
 		if (decodes >= MAX_RELAY_DECODES) return { unread: true };
 		try {
-			parsed = JSON.parse(parsed);
+			parsed = JSON.parse(text);
 		} catch {
-			return { text: parsed };
+			return { text };
 		}
 	}
 	return parsed !== null && typeof parsed === "object" ? { body: parsed } : {};
@@ -445,9 +447,89 @@ export function bodyNamesCyberPolicyRefusal(body: unknown): boolean {
 	return bodyRefusalVerdict(body) !== "none";
 }
 
+/** What stands in a failure's text for a part of the body the reader did not read. */
+const UNREAD_PART = "[unread]";
+
+/**
+ * The body as this reader reads it, for the text of an error built from it: every object, array and string to
+ * {@link MAX_BODY_DEPTH}, without the content the body only repeats ({@link CONTENT_KEYS}), with each relay in
+ * `metadata.raw` decoded in place of its encoded text ({@link relayedRaw}), and with a relay past the decode bound
+ * or a level past the depth bound left out. `changed` says whether any of that changed the body.
+ */
+function readableBody(root: unknown): { value: unknown; changed: boolean } {
+	let changed = false;
+	const seen = new Set<object>();
+	const copy = (value: unknown, depth: number): unknown => {
+		if (value === null || typeof value !== "object") return value;
+		if (depth > MAX_BODY_DEPTH || seen.has(value)) {
+			changed = true;
+			return UNREAD_PART;
+		}
+		seen.add(value);
+		if (Array.isArray(value)) return value.map(item => copy(item, depth + 1));
+		const record = value as Record<string, unknown>;
+		const relayed = relayedRaw(record);
+		const out: Record<string, unknown> = {};
+		for (const [key, child] of Object.entries(record)) {
+			if (Object.hasOwn(CONTENT_KEYS, key)) {
+				changed = true;
+			} else if (key === "metadata" && relayed !== undefined && isRecord(child)) {
+				changed = true;
+				const metadata = copy(withoutRaw(child), depth + 1) as Record<string, unknown>;
+				// The relay decoded, its text, or the mark of a relay past the decode bound; a JSON scalar says nothing
+				// and stands as it is.
+				if (relayed.body !== undefined) metadata.raw = copy(relayed.body, depth + 1);
+				else metadata.raw = relayed.text ?? (relayed.unread ? UNREAD_PART : child.raw);
+				out[key] = metadata;
+			} else {
+				out[key] = copy(child, depth + 1);
+			}
+		}
+		return out;
+	};
+	const value = copy(root, 0);
+	return { value, changed };
+}
+
+/**
+ * A failed response body's text for the error a client builds from it: the body itself when this reader reads all
+ * of it as it stands, else the JSON of the part it reads ({@link readableBody}), so the content a body only repeats
+ * (a request copy, a partial output) and a relay's encoded text never reach an error's message, where a classifier
+ * would read them. A body that is no JSON is what the gateway said, kept as it stands.
+ */
+export function failureBodyText(text: string): string {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return text;
+	}
+	if (parsed === null || typeof parsed !== "object") return text;
+	const { value, changed } = readableBody(parsed);
+	return changed ? JSON.stringify(value) : text;
+}
+
+/**
+ * A parsed failure frame's text for an error's message: the JSON of the part this reader reads
+ * ({@link readableBody}).
+ */
+export function failureEventText(event: object): string {
+	return JSON.stringify(readableBody(event).value);
+}
+
+/**
+ * `detail`, with the note that no layer sends the request again ({@link withOutcomeUnknownNote}) when the body's
+ * refusal is unknown ({@link bodyRefusalVerdict}): the transports hold that body, and the note tells the user, who
+ * decides.
+ */
+export function noteUnknownOutcome(detail: string, body: unknown): string {
+	return bodyRefusalVerdict(body) === "unknown" ? withOutcomeUnknownNote(detail) : detail;
+}
+
 /**
  * A failed provider response body's one-line reason and code, for the error a client builds from it: the reason is
- * the error's `message`, or the error itself when it is a string, else the whole text; the code is the shared
+ * the error's `message`, or the error itself when it is a string, else the body's text as this reader reads it
+ * ({@link failureBodyText}), with the note of an unknown outcome ({@link noteUnknownOutcome}); the code is the shared
  * reader's ({@link responseErrorCode}, so OpenAI's refusal is `cyber_policy` whenever its code or its sentence says
  * so), else a numeric `error.code`, else the error's `type`.
  */
@@ -460,10 +542,15 @@ export function responseErrorDetail(text: string): { detail: string; code: strin
 	}
 	const error = isRecord(parsed) ? parsed.error : undefined;
 	const envelope = isRecord(error) ? error : undefined;
-	const detail = typeof error === "string" ? error : typeof envelope?.message === "string" ? envelope.message : text;
+	const detail =
+		typeof error === "string"
+			? error
+			: typeof envelope?.message === "string"
+				? envelope.message
+				: failureBodyText(text);
 	const code =
 		responseErrorCode(parsed) ??
 		(typeof envelope?.code === "number" ? String(envelope.code) : undefined) ??
 		(typeof envelope?.type === "string" ? envelope.type : undefined);
-	return { detail, code };
+	return { detail: noteUnknownOutcome(detail, parsed), code };
 }

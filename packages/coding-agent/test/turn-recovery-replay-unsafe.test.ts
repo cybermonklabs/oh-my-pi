@@ -1,10 +1,17 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AgentBusyError, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, streamSimple, type ToolResultMessage } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	type FetchImpl,
+	streamSimple,
+	type ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
@@ -19,10 +26,12 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
 import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
 import { captureFetch, gemini as factoryGemini } from "../../ai/test/helpers/factory-droid";
+import { createCodexModel } from "../../ai/test/helpers";
 
 const USAGE: Usage = {
 	input: 0,
@@ -494,6 +503,84 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const message = makeMessage([{ type: "text", text: "Buffered partial answer" }], model);
 		expect(recovery.isRetryableError(message)).toBe(true);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(true);
+	});
+
+	// A Codex failure whose relayed body is past the reader's decode bound may be OpenAI's refusal: the provider
+	// sends it once, and the session neither sends it again nor hands it to a fallback model. Its text tells the
+	// user, who decides.
+	describe("a Codex failure whose outcome is unknown", () => {
+		const codex = createCodexModel("gpt-6-sol", { preferWebsockets: false });
+		const fallbackChains = { [`${codex.provider}/${codex.id}`]: ["anthropic/claude-sonnet-4-5"] };
+		const NOTE = ` (${AIError.OUTCOME_UNKNOWN_NOTE})`;
+		const context: Context = {
+			systemPrompt: ["You are a helpful assistant."],
+			messages: [{ role: "user", content: "Review this change", timestamp: Date.now() }],
+		};
+
+		beforeEach(() => {
+			vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-00000000000c");
+		});
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		/** A failed frame whose server error relays OpenAI's refusal as JSON text encoded `times` times. */
+		function relayedFrame(times: number) {
+			let raw = JSON.stringify({ error: { code: "cyber_policy", message: "Request rejected." } });
+			for (let time = 1; time < times; time++) raw = JSON.stringify(raw);
+			const error = { code: "server_error", message: "Provider returned error", metadata: { raw } };
+			return { type: "response.failed", response: { id: "resp_1", status: "failed", error } };
+		}
+
+		/** The Codex turn against an endpoint that answers every request with `frame`, and the requests it sent. */
+		async function failedTurn(frame: object, account: string) {
+			let requests = 0;
+			const fetch = (async (input: string | URL | Request) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+				if (!url.endsWith("/responses")) return new Response("not found", { status: 404 });
+				requests++;
+				return new Response(`data: ${JSON.stringify(frame)}\n\n`, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			}) as FetchImpl;
+			const auth = { "https://api.openai.com/auth": { chatgpt_account_id: account } };
+			const apiKey = `aaa.${Buffer.from(JSON.stringify(auth)).toBase64()}.bbb`;
+			const message = await streamOpenAICodexResponses(codex, context, { apiKey, fetch }).result();
+			return { requests, message };
+		}
+
+		it("sends a refusal relayed past the decode bound once; the session neither retries nor falls back", async () => {
+			const recovery = new TurnRecovery(createHost(codex, modelRegistry, { fallbackChains }));
+			const { requests, message } = await failedTurn(relayedFrame(5), "acct-unknown-session");
+			expect({
+				requests,
+				noted: message.errorMessage?.includes(NOTE),
+				retried: recovery.isRetryableError(message),
+				fallback: recovery.isHardErrorFallbackEligible(message),
+			}).toEqual({ requests: 1, noted: true, retried: false, fallback: false });
+		});
+
+		it("retries the same failure and consults the chain once its note is gone (control)", async () => {
+			const recovery = new TurnRecovery(createHost(codex, modelRegistry, { fallbackChains }));
+			const { message } = await failedTurn(relayedFrame(5), "acct-unknown-control");
+			const { errorId: _errorId, ...rest } = message;
+			const unnoted: AssistantMessage = { ...rest, errorMessage: (message.errorMessage ?? "").replace(NOTE, "") };
+			expect({
+				retried: recovery.isRetryableError(unnoted),
+				fallback: recovery.isHardErrorFallbackEligible(unnoted),
+			}).toEqual({ retried: true, fallback: true });
+		});
+
+		it("sends a refusal relayed within the decode bound once; the session does not retry it (control)", async () => {
+			const recovery = new TurnRecovery(createHost(codex, modelRegistry, { fallbackChains }));
+			const { requests, message } = await failedTurn(relayedFrame(1), "acct-refusal-session");
+			expect({
+				requests,
+				noted: message.errorMessage?.includes(NOTE),
+				retried: recovery.isRetryableError(message),
+			}).toEqual({ requests: 1, noted: false, retried: false });
+		});
 	});
 
 	it("excludes a Fireworks Fast failed turn with partial visible text from Fast→base fallback", () => {
