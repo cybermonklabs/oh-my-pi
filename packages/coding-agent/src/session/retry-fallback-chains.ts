@@ -8,6 +8,7 @@ import {
 	parseModelString,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import { mintSpawnOverlayWriter } from "../config/selection-settings";
 import type { Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
@@ -273,7 +274,7 @@ export function installRetryFallbackRole(
 		if (selector) modelRoles[key] = selector;
 	}
 	modelRoles[role] = primary;
-	cfgModelRoles.override(settings, modelRoles);
+	cfgModelRoles.writeOverride(mintSpawnOverlayWriter(), settings, modelRoles);
 	const fallbackChains: RetryFallbackChains = { [role]: chain };
 	const existingChains = cfgRetryFallbackChains.get(settings);
 	for (const key in existingChains) {

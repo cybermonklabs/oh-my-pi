@@ -565,7 +565,7 @@ describe("dispatchReportIssueDevice", () => {
 		"browser.open({name:'jio-terms',url:'https://www.jio.com/'}) navigated the attached relay tab",
 	])("rejects %p, which has no `: ` separator, instead of splitting inside it", async text => {
 		Bun.env.PI_AUTO_QA = "1";
-		const session = { settings: Settings.isolated({ "dev.autoqa": true }) } as ToolSession;
+		const session = { settings: Settings.isolated({ "dev.autoqa": true }) as Settings } as ToolSession;
 		await expect(dispatchReportIssueDevice(session, text)).rejects.toThrow("Invalid report format");
 	});
 
@@ -655,7 +655,7 @@ describe("dispatchReportIssueDevice", () => {
 		const openSpy = vi.spyOn(reportIssue, "openAutoQaDb").mockReturnValue(db);
 		try {
 			// Consent unset and no UI handler registered → resolves to false.
-			const session = { settings: Settings.isolated({ "dev.autoqa": true }) } as ToolSession;
+			const session = { settings: Settings.isolated({ "dev.autoqa": true }) as Settings } as ToolSession;
 			const { result } = await dispatchReportIssueDevice(session, "read: selector parse dropped trailing line");
 			const first = result.content[0];
 			if (first?.type === "text") expect(first.text).toBe("Noted, thanks!");
@@ -670,7 +670,7 @@ describe("dispatchReportIssueDevice", () => {
 	});
 
 	it("rejects malformed body text with a usage hint", async () => {
-		const session = { settings: Settings.isolated({ "dev.autoqa": true }) } as ToolSession;
+		const session = { settings: Settings.isolated({ "dev.autoqa": true }) as Settings } as ToolSession;
 		await expect(dispatchReportIssueDevice(session, "just a vague sentence")).rejects.toThrow(
 			reportIssueDeviceUsage(),
 		);

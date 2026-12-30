@@ -17,6 +17,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const model = (id: string) => getBundledModel("anthropic", id) as Model;
 
@@ -147,7 +151,7 @@ describe("SelectorController model hub writes", () => {
 
 	it("clears a default with no saved fallback in a role-only selection", async () => {
 		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
-		settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
 		const { controller } = start(settings, model("claude-sonnet-4-5"));
 		const generation = session!.publishedSelection.generation;
 		await openModelHub(controller).onUnassign("default");
@@ -195,8 +199,8 @@ describe("SelectorController model hub writes", () => {
 			cwd: tempDir.path(),
 			overrides: { modelRoleStorage: "project" },
 		});
-		settings.setModelRole("default", "anthropic/claude-opus-4-5");
-		settings.setProjectModelRole("default", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole(selectionWriter, "default", "anthropic/claude-opus-4-5");
+		settings.setProjectModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
 		const observed: unknown[] = [];
 		const stop = settings.onEffectiveChange([cfgModelRoles], () => {

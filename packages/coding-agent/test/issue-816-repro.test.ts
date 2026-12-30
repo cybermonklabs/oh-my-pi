@@ -12,6 +12,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("issue #816 — plan mode pendingModelSwitch leak", () => {
 	let tempDir: TempDir;
@@ -111,8 +115,12 @@ describe("issue #816 — plan mode pendingModelSwitch leak", () => {
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => isStreaming });
 
 		isStreaming = true;
-		session.settings.setModelRole("plan", `${replacementPlanModel.provider}/${replacementPlanModel.id}`);
-		session.settings.setModelRole("plan", `${activePlanModel.provider}/${activePlanModel.id}`);
+		session.settings.setModelRole(
+			selectionWriter,
+			"plan",
+			`${replacementPlanModel.provider}/${replacementPlanModel.id}`,
+		);
+		session.settings.setModelRole(selectionWriter, "plan", `${activePlanModel.provider}/${activePlanModel.id}`);
 		isStreaming = false;
 
 		const setModelSpy = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
@@ -132,7 +140,11 @@ describe("issue #816 — plan mode pendingModelSwitch leak", () => {
 			activePlanModel.provider === haiku.provider && activePlanModel.id === haiku.id ? opus : haiku;
 
 		const setModelSpy = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
-		session.settings.setModelRole("plan", `${replacementPlanModel.provider}/${replacementPlanModel.id}`);
+		session.settings.setModelRole(
+			selectionWriter,
+			"plan",
+			`${replacementPlanModel.provider}/${replacementPlanModel.id}`,
+		);
 		await Promise.resolve();
 
 		expect(setModelSpy).toHaveBeenCalledWith(replacementPlanModel, undefined);

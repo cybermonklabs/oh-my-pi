@@ -24,6 +24,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { sessionlessTicket } from "./helpers/send-ticket";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /** A judge-role chain whose every request carries a ticket to the send point. */
 function chainJudge(deps: Omit<JudgeDeps, "ticket">): ChainJudge {
@@ -1099,7 +1103,7 @@ describe("ChainJudge", () => {
 		const registry = makeRegistry([JEV_PREVIEW, ONLINE], { typesafe: "ts-key", [ONLINE.provider]: "online-key" });
 		expect(chainJudge({ settings, registry, purpose: "test" }).primaryModel()?.id).toBe(ONLINE.id);
 
-		cfgModelRoles.override(settings, { judge: "typesafe/jev-preview" });
+		cfgModelRoles.writeOverride(selectionWriter, settings, { judge: "typesafe/jev-preview" });
 
 		// A gated feature (find, tab.goal) passes on a native judge, so its judge must route there too.
 		expect(hasNativeJudge(settings, registry)).toBe(true);

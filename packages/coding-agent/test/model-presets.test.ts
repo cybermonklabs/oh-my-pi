@@ -23,6 +23,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const SONNET = "anthropic/claude-sonnet-4-5";
 const SONNET_46 = "anthropic/claude-sonnet-4-6";
@@ -95,13 +99,13 @@ describe("model presets", () => {
 		const settings = Settings.isolated();
 		settings.setModelRole("default", OPUS);
 		settings.setModelRole("plan", SONNET_46);
-		cfgDefaultThinkingLevel.set(settings, Effort.Low);
+		cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.Low);
 		saveModelPreset(settings, "focus");
 
 		settings.setModelRole("default", SONNET);
 		settings.setModelRole("plan", undefined);
 		settings.setModelRole("smol", SONNET_46);
-		cfgDefaultThinkingLevel.set(settings, Effort.High);
+		cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.High);
 		const session = createSession(settings, SONNET, Effort.High);
 
 		const result = await applyModelPreset(settings, session, "focus");
@@ -192,7 +196,7 @@ describe("model presets", () => {
 		const settings = await projectSettings({
 			overlay: `modelPresets:\n  broken:\n    modelRoles: ${OPUS}\n`,
 		});
-		settings.setModelRole("default", SONNET);
+		settings.setModelRole(selectionWriter, "default", SONNET);
 		const session = createSession(settings);
 
 		const result = await applyModelPreset(settings, session, "broken");
@@ -217,7 +221,7 @@ describe("model presets", () => {
 	it("a preset whose live switch fails in preparation reports failed with its roles and default effort written", async () => {
 		const settings = Settings.isolated();
 		settings.setModelRole("default", SONNET);
-		cfgDefaultThinkingLevel.set(settings, Effort.High);
+		cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.High);
 		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS }, defaultThinkingLevel: Effort.Low });
 		const session = createSession(settings);
 		session.agent.setModelResolver(model => {
@@ -238,7 +242,7 @@ describe("model presets", () => {
 		const settings = await projectSettings({
 			project: `modelPresets:\n  team:\n    modelRoles:\n      default: ${SONNET}\n`,
 		});
-		settings.setModelRole("default", OPUS);
+		settings.setModelRole(selectionWriter, "default", OPUS);
 
 		saveModelPreset(settings, "mine");
 
@@ -310,7 +314,7 @@ describe("model presets", () => {
 		const settings = await projectSettings({
 			project: `modelPresets:\n  deep:\n    modelRoles:\n      default: ${OPUS}\n`,
 		});
-		settings.setModelRole("slow", SONNET_46);
+		settings.setModelRole(selectionWriter, "slow", SONNET_46);
 		cfgModelPresets.setEntry(settings, "deep", {
 			modelRoles: { default: SONNET, smol: SONNET_46 },
 			defaultThinkingLevel: Effort.High,
@@ -345,7 +349,7 @@ describe("model presets", () => {
 		const settings = await projectSettings({
 			project: `modelPresets:\n  team:\n    modelRoles:\n      default: ${SONNET}\n`,
 		});
-		settings.setModelRole("default", OPUS);
+		settings.setModelRole(selectionWriter, "default", OPUS);
 
 		saveModelPreset(settings, "team");
 

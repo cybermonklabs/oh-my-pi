@@ -24,6 +24,10 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionThresholdTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const CONTEXT_WINDOW = 372_000;
 const CACHE_READ_TOKENS = 371_200;
@@ -115,7 +119,7 @@ describe("AgentSession advisor context maintenance", () => {
 	 */
 	function requestAdvisorModel(harness: MaintenanceHarness, model: Model, available: Model[]): Agent {
 		vi.spyOn(harness.modelRegistry, "getAvailable").mockReturnValue(available);
-		harness.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		harness.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		session.setAdvisorEnabled(false);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();

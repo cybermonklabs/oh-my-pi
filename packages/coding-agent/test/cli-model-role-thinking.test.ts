@@ -12,6 +12,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 // Regression: `--model` used to record the `default` role without its effort,
 // so cycling back into that role with ctrl+p ran at the previous role's effort.
@@ -192,7 +196,7 @@ describe("--model role override thinking suffix", () => {
 			// Subagent revival passes its model explicitly; it must not demote the run's role to
 			// `default`, which shares the model here and would claim the retry.
 			const settings = roleSettings();
-			settings.setModelRole("default", lead);
+			settings.setModelRole(selectionWriter, "default", lead);
 			const sessionManager = SessionManager.inMemory();
 			sessionManager.appendModelChange(lead);
 			sessionManager.appendModelChange(lead, "lead");

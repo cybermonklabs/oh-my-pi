@@ -50,7 +50,7 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
 
 function yoloToolContext(): AgentToolContext {
-	return { settings: Settings.isolated({ "tools.approvalMode": "yolo" }) } as AgentToolContext;
+	return { settings: Settings.isolated({ "tools.approvalMode": "yolo" }) as Settings } as AgentToolContext;
 }
 
 function createTestSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
@@ -136,7 +136,7 @@ describe("CursorExecHandlers.grep bridge", () => {
 	it("uses independent legacy grep context widths and zero defaults instead of session settings", async () => {
 		const target = path.join(cwd, "context.txt");
 		await Bun.write(target, "before two\nbefore one\nneedle\nafter one\nafter two\n");
-		const settings = Settings.isolated({ "grep.contextBefore": 2, "grep.contextAfter": 2 });
+		const settings: Settings = Settings.isolated({ "grep.contextBefore": 2, "grep.contextAfter": 2 });
 		const session = createTestSession(cwd, { settings });
 		const scopedHandlers = new CursorExecHandlers({
 			cwd,
@@ -503,7 +503,7 @@ describe("bridge tool resolution beyond the model-facing registry", () => {
 		// must still win when the context *is* supplied.
 		const target = path.join(cwd, "denied.txt");
 		await Bun.write(target, "alpha\nbeta\n");
-		const settings = Settings.isolated({ "tools.approval": { edit: "deny" } });
+		const settings: Settings = Settings.isolated({ "tools.approval": { edit: "deny" } });
 		const session = createTestSession(cwd, { settings });
 		const handlers = new CursorExecHandlers({
 			cwd,
@@ -527,7 +527,7 @@ describe("bridge tool resolution beyond the model-facing registry", () => {
 		// factory builds for a frame carrying `context`/`limit` must answer to
 		// `tools.approval.grep` like every registry call.
 		await Bun.write(path.join(cwd, "hit.txt"), "needle\n");
-		const settings = Settings.isolated({ "tools.approval": { grep: "deny" } });
+		const settings: Settings = Settings.isolated({ "tools.approval": { grep: "deny" } });
 		const session = createTestSession(cwd, { settings });
 		const handlers = new CursorExecHandlers({
 			cwd,
@@ -578,7 +578,7 @@ describe("bridge tool resolution beyond the model-facing registry", () => {
 		// the frame asks regardless of `tools.approval.<tool>` — supplying
 		// `getToolContext` alone does not gate anything, because the gate lives
 		// in `ExtensionToolWrapper`, not in the bridge.
-		const settings = Settings.isolated({ "tools.approval": { write: "deny" } });
+		const settings: Settings = Settings.isolated({ "tools.approval": { write: "deny" } });
 		const session = createTestSession(cwd, { settings });
 		const writeTool = await BUILTIN_TOOLS.write(session);
 		if (!writeTool) throw new Error("expected a write tool");
@@ -1512,7 +1512,7 @@ describe("CursorExecHandlers mounted tool bridge", () => {
 		const wrapped = new ExtensionToolWrapper(device, {
 			consumeToolCallEmitted: () => false,
 		} as unknown as ExtensionRunner);
-		const settings = Settings.isolated({ "tools.approval": { ast_edit: "deny" } });
+		const settings: Settings = Settings.isolated({ "tools.approval": { ast_edit: "deny" } });
 		const handlers = new CursorExecHandlers({
 			cwd: ".",
 			// The canonical map contains the undecorated mounted tool. The execution
@@ -1899,7 +1899,9 @@ describe("CursorExecHandlers mounted tool bridge", () => {
 				tools: new Map(),
 				mcpResources,
 				getToolContext: () =>
-					({ settings: Settings.isolated({ "tools.approval": { write: "deny" } }) }) as AgentToolContext,
+					({
+						settings: Settings.isolated({ "tools.approval": { write: "deny" } }) as Settings,
+					}) as AgentToolContext,
 			});
 			await expect(
 				denied.readMcpResource({ server: "files", uri: "files://x", downloadPath: "out.txt" }),
@@ -2200,7 +2202,7 @@ describe("CursorExecHandlers native delete gating (issue #5680)", () => {
 		// front of it — a configured `deny` still lost the file.
 		const target = path.join(cwd, "protected.txt");
 		await Bun.write(target, "keep me\n");
-		const settings = Settings.isolated({ "tools.approval": { delete: "deny" } });
+		const settings: Settings = Settings.isolated({ "tools.approval": { delete: "deny" } });
 		const handlers = new CursorExecHandlers({
 			cwd,
 			tools: new Map(),
@@ -2221,7 +2223,7 @@ describe("CursorExecHandlers native delete gating (issue #5680)", () => {
 		// demands one must fail closed rather than silently auto-approving.
 		const target = path.join(cwd, "asked.txt");
 		await Bun.write(target, "keep me\n");
-		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const settings: Settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
 		const handlers = new CursorExecHandlers({
 			cwd,
 			tools: new Map(),

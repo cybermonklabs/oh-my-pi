@@ -7,6 +7,10 @@ import { handleTwitter } from "@oh-my-pi/pi-coding-agent/web/scrapers/twitter";
 import { parseXUrl, type XTarget } from "@oh-my-pi/pi-coding-agent/web/x";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("parseXUrl", () => {
 	it.each<[string, XTarget | null]>([
@@ -32,7 +36,7 @@ describe("handleTwitter", () => {
 
 	async function xaiRegistry(webRole?: string): Promise<ModelRegistry> {
 		const settings = await Settings.init({ inMemory: true });
-		if (webRole) settings.setModelRole("web", webRole);
+		if (webRole) settings.setModelRole(selectionWriter, "web", webRole);
 		cfgRetryFallbackChains.set(settings, { web: [] });
 		const authStorage = createInMemoryAuthStorage();
 		authStorages.push(authStorage);

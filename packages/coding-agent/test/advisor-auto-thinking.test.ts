@@ -10,6 +10,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AUTO_THINKING, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 // `auto` is a session-level selector: the per-turn difficulty classifier runs
 // for the primary turn only, and `concreteThinkingLevel` erases `auto` when the
@@ -273,7 +277,7 @@ describe("advisor auto thinking level", () => {
 				},
 			);
 			vi.spyOn(modelRegistry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-			s.settings.setModelRole("advisor", `${advisorModel.provider}/${advisorModel.id}:low`);
+			s.settings.setModelRole(selectionWriter, "advisor", `${advisorModel.provider}/${advisorModel.id}:low`);
 			s.setThinkingLevel(Effort.High);
 			expect(s.setAdvisorEnabled(true)).toBe(true);
 			const advisor = s.getAdvisorAgent();

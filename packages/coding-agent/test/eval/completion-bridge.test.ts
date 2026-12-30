@@ -28,6 +28,10 @@ import { CostGate } from "../../src/session/cost-gate";
 import { rejectionOf } from "../helpers/rejection";
 
 import { cfgRetryFallbackChains, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 async function runEvalCompletionAndWait(
 	args: unknown,
@@ -368,7 +372,7 @@ describe("runEvalCompletion", () => {
 	it("resolves nested fallbacks without the root tier hint", async () => {
 		const [b, c, d, e] = ["b", "c", "d", "e"].map(id => makeModel("p", id));
 		const session = makeSession({ available: [SMOL, b, c, d, e] });
-		session.settings.setModelRole("vision", "p/b");
+		session.settings.setModelRole(selectionWriter, "vision", "p/b");
 		cfgRetryFallbackChains.set(session.settings, { smol: ["p/b", "p/c"], vision: ["p/d", "p/e"] });
 		const spy = vi
 			.spyOn(ai, "completeSimple")

@@ -14,6 +14,10 @@ import { searchCodex } from "@oh-my-pi/pi-coding-agent/web/search/providers/code
 import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /**
  * A web search request walks its candidates on its own (`refusal-walk.ts`): after OpenAI refuses the query with
@@ -43,7 +47,7 @@ describe("a standalone web search after OpenAI refuses the query with cyber_poli
 	 */
 	async function searchRun(respond: () => Response): Promise<{ sent: string[]; text: string }> {
 		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "openai/gpt-5.5");
+		config.setModelRole(selectionWriter, "web", "openai/gpt-5.5");
 		cfgRetryFallbackChains.set(config, { web: ["openai/gpt-5.4-mini"] });
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("openai", "test-openai-key");

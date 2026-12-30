@@ -17,6 +17,10 @@ import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-tui/thi
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("AgentSession model persistence", () => {
 	let tempDir: TempDir;
@@ -124,7 +128,7 @@ describe("AgentSession model persistence", () => {
 			for (const role in modelRoles) {
 				const modelRoleValue = modelRoles[role];
 				if (modelRoleValue !== undefined) {
-					sessionSettings.setModelRole(role, modelRoleValue);
+					sessionSettings.setModelRole(selectionWriter, role, modelRoleValue);
 				}
 			}
 		}
@@ -281,7 +285,7 @@ describe("AgentSession model persistence", () => {
 		const initialModel = created.session.model;
 		if (!initialModel) throw new Error("Expected initial model to be set");
 		const defaultRoleValue = modelValue(initialModel);
-		created.settings.setModelRole("default", defaultRoleValue);
+		created.settings.setModelRole(selectionWriter, "default", defaultRoleValue);
 
 		const result = await created.session.cycleModel();
 

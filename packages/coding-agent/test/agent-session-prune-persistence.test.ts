@@ -23,6 +23,10 @@ import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessio
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /** Bound on one idle drain, session transition, or fixture release on this small session file. */
 const SETTLE_TIMEOUT_MS = 5_000;
@@ -489,7 +493,7 @@ describe("AgentSession per-turn prune persistence", () => {
 		}
 
 		function enableAdvisor(): void {
-			session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+			session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 			expect(session.setAdvisorEnabled(true)).toBe(true);
 		}
 

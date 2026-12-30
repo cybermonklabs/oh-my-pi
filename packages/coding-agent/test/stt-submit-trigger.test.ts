@@ -8,6 +8,10 @@ import { evaluateSubmitTrigger, type SttSubmitTrigger } from "../src/stt/submit-
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 import { cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const DICTATION_MODELS = [getBundledModel("local", "whisper-base")];
 const registry: STTControllerDependencies["registry"] = {
@@ -220,7 +224,7 @@ describe("STTController submit trigger integration", () => {
 	beforeEach(async () => {
 		state = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		settings.setModelRole("dictation", "local/whisper-base");
+		settings.setModelRole(selectionWriter, "dictation", "local/whisper-base");
 		cfgSttSubmitTrigger.set(settings, "never");
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(undefined);

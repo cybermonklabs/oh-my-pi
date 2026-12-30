@@ -8,7 +8,6 @@ import { mintSelectionWriter, type SelectionSettingsWriter } from "./registry";
 
 export {
 	isSelectionSetting,
-	type LegacySelectionWrites,
 	type OrdinarySetting,
 	registerSelection,
 	SelectionSetting,

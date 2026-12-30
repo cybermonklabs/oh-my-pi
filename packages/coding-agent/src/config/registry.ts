@@ -1030,23 +1030,6 @@ export class SelectionSetting<T, Id extends string = string> extends Setting<T, 
 	}
 }
 
-/**
- * INFRA-3570 phase P2 bridge: the writer-less generic writes that {@link registerSelection}'s handles still take
- * while their callers move to a writer. Phase P7a deletes it, so `registerSelection` returns a plain
- * {@link SelectionSetting}, and turns on the writer assert in `Settings`. Each `this` differs from the base
- * method's {@link OrdinaryWriteTarget}: TypeScript drops an intersection member's signature that matches another
- * one but for a `this` only one of them declares.
- */
-export interface LegacySelectionWrites<T> {
-	set(this: SelectionSetting<T>, scope: ScopeLike, value: T): void;
-	override(this: SelectionSetting<T>, scope: ScopeLike, value: T): void;
-	unset(this: SelectionSetting<T>, scope: ScopeLike): void;
-	setEntry(this: SelectionSetting<T>, scope: ScopeLike, key: string, value: RecordEntryOf<T> | undefined): void;
-	setMember(this: SelectionSetting<T>, scope: ScopeLike, item: string, options: { member: boolean }): void;
-	pinDefault(this: SelectionSetting<T>, scope: ScopeLike): void;
-	clearOverride(this: SelectionSetting<T>, scope: ScopeLike): void;
-}
-
 /** Whether `setting` is a {@link SelectionSetting}. */
 export function isSelectionSetting(setting: AnySetting): setting is SelectionSetting<unknown> {
 	return setting instanceof SelectionSetting;
@@ -1082,17 +1065,17 @@ export function register<const D extends SettingDefinition>(definition: D): Sett
 }
 
 /**
- * Declares a selection setting ({@link SelectionSetting}) and returns its typed handle. Until phase P7a the handle
- * also takes the writer-less generic writes ({@link LegacySelectionWrites}).
+ * Declares a selection setting ({@link SelectionSetting}) and returns its typed handle: the generic write methods
+ * refuse it, so only a holder of a {@link SelectionSettingsWriter} (or a `Settings.isolated()` seed) writes it.
  *
  * @throws Error when `id` is already registered.
  */
 export function registerSelection<const D extends SettingDefinition>(
 	definition: D,
-): SelectionSetting<DefinitionValue<D>, D["id"]> & LegacySelectionWrites<DefinitionValue<D>> {
+): SelectionSetting<DefinitionValue<D>, D["id"]> {
 	const handle = new SelectionSetting<DefinitionValue<D>, D["id"]>(definition);
 	add(handle as AnySetting);
-	return handle as SelectionSetting<DefinitionValue<D>, D["id"]> & LegacySelectionWrites<DefinitionValue<D>>;
+	return handle;
 }
 
 /** Handle for `id`, or `undefined` when no setting has that id. */

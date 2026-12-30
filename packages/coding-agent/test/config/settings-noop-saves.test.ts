@@ -8,6 +8,10 @@ import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settin
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 // A write that leaves the persisted value unchanged must not rewrite config.yml: each rewrite is a
 // read, fsync, and rename that also wakes every other process watching the file.
@@ -57,8 +61,8 @@ describe("Settings no-op saves", () => {
 
 		cfgThemeDark.set(settings, "titanium");
 		cfgRetryFallbackChains.setEntry(settings, "slow", ["user/slow"]);
-		settings.setModelRole("default", "openai/gpt-5");
-		settings.setModelRole("absent-role", undefined);
+		settings.setModelRole(selectionWriter, "default", "openai/gpt-5");
+		settings.setModelRole(selectionWriter, "absent-role", undefined);
 		await settings.flush();
 
 		expect({ text: fs.readFileSync(configPath(), "utf8"), mtimeMs: fs.statSync(configPath()).mtimeMs }).toEqual(

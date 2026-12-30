@@ -64,7 +64,7 @@ afterEach(async () => {
 });
 
 function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a") {
-	const settings = Settings.isolated({
+	const settings: Settings = Settings.isolated({
 		"memory.backend": "hindsight",
 		"hindsight.apiUrl": server.url.origin,
 		"hindsight.bankId": "test",

@@ -15,6 +15,10 @@ import type { SearchProviderId, SearchResponse, SearchSource } from "@oh-my-pi/p
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const SOURCES: SearchSource[] = [
 	{ title: "Docs page", url: "https://docs.example.com/guide" },
@@ -25,7 +29,7 @@ const openAuthStorages: AuthStorage[] = [];
 
 async function stubRoleProvider(id: SearchProviderId, behaviour: (params: SearchParams) => Promise<SearchResponse>) {
 	const settings = await Settings.init({ inMemory: true });
-	settings.setModelRole("web", `web/${id}`);
+	settings.setModelRole(selectionWriter, "web", `web/${id}`);
 	cfgRetryFallbackChains.set(settings, { web: [] });
 	const authStorage = createInMemoryAuthStorage();
 	openAuthStorages.push(authStorage);

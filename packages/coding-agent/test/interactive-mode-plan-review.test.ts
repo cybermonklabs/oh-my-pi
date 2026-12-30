@@ -36,6 +36,10 @@ import { setKeybindings } from "@oh-my-pi/pi-tui";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /**
  * Matches the plan-approved synthetic-prompt dispatch. `#approvePlan` calls
@@ -488,9 +492,9 @@ describe("InteractiveMode plan review rendering", () => {
 		const def = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!slow || !def) throw new Error("Expected sonnet + opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-sonnet-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -530,8 +534,8 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("refuses a remote approval naming no selectable tier and keeps the review open", async () => {
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -1933,9 +1937,9 @@ describe("InteractiveMode plan review rendering", () => {
 		// plan === default === the session model: this is what makes plan-mode entry
 		// record a previous-model state for #exitPlanMode to restore. slow differs,
 		// so an early application would be clobbered by that restore.
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-sonnet-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -1984,9 +1988,9 @@ describe("InteractiveMode plan review rendering", () => {
 		const prePlanModel = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!planModel || !prePlanModel) throw new Error("Expected sonnet + opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2032,9 +2036,9 @@ describe("InteractiveMode plan review rendering", () => {
 		// restores thinking=high instead of the configured off override. The fix
 		// must compare thinking levels too and pass the default entry through
 		// applyRoleModel.
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5:off");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5:off");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 		session.setThinkingLevel(ThinkingLevel.High);
 
 		const planFilePath = "local://PLAN.md";
@@ -2076,9 +2080,9 @@ describe("InteractiveMode plan review rendering", () => {
 		const opus = session.modelRegistry.find("anthropic", "claude-opus-4-5");
 		if (!sonnet || !opus) throw new Error("Expected sonnet + opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 		session.setThinkingLevel(AUTO_THINKING, true);
 
 		const planFilePath = "local://PLAN.md";
@@ -2122,7 +2126,7 @@ describe("InteractiveMode plan review rendering", () => {
 		// slider is hidden — the operator made no selection and approval must
 		// fall through to the pre-plan sonnet restore instead of pinning the
 		// lone plan tier.
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2156,8 +2160,8 @@ describe("InteractiveMode plan review rendering", () => {
 		const prePlanModel = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!planModel || !prePlanModel) throw new Error("Expected sonnet + opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2193,8 +2197,8 @@ describe("InteractiveMode plan review rendering", () => {
 		const planModel = session.modelRegistry.find("anthropic", "claude-opus-4-5");
 		if (!planModel) throw new Error("Expected opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2235,9 +2239,9 @@ describe("InteractiveMode plan review rendering", () => {
 		// Plan model (opus) differs from the execution tier the operator slides to
 		// (default = sonnet). Successful compaction must keep running on opus, then
 		// end on the slider-selected default tier.
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2291,8 +2295,8 @@ describe("InteractiveMode plan review rendering", () => {
 		const prePlanModel = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!planModel || !prePlanModel) throw new Error("Expected sonnet + opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2338,8 +2342,8 @@ describe("InteractiveMode plan review rendering", () => {
 		const prePlanModel = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!planModel || !prePlanModel) throw new Error("Expected sonnet + opus to exist in registry");
 
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "anthropic/claude-opus-4-5");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -2518,8 +2522,8 @@ describe("InteractiveMode plan review rendering", () => {
 		const prePlanModel = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		const planModel = session.modelRegistry.find("openai", "gpt-5.4");
 		if (!prePlanModel || !planModel) throw new Error("Expected sonnet + gpt-5.4 to exist in registry");
-		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
-		session.settings.setModelRole("plan", "openai/gpt-5.4");
+		session.settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "plan", "openai/gpt-5.4");
 
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {

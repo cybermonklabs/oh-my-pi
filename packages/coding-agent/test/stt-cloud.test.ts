@@ -12,6 +12,10 @@ import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const ZERO_USAGE = {
 	input: 0,
@@ -68,7 +72,7 @@ describe("STTController cloud transcription", () => {
 
 	it("buffers microphone PCM into a valid mono 16-bit WAV and commits the cloud transcript", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		cfgSttLanguage.set(settings, "en");
 		const registry = registryFor(model);
 		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
@@ -136,7 +140,7 @@ describe("STTController cloud transcription", () => {
 		{ spent: 2, sent: 0 },
 	])("sends the cloud transcription only under the session's cost cap (spent $spent)", async ({ spent, sent }) => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		const posted: string[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
 			posted.push(input instanceof Request ? input.url : String(input));
@@ -164,7 +168,7 @@ describe("STTController cloud transcription", () => {
 
 	it("holds the cloud transcription request while /pause is engaged, and sends it on resume", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		const sent: boolean[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation((async () => {
 			sent.push(agentPauseGate.paused);
@@ -209,7 +213,7 @@ describe("STTController cloud transcription", () => {
 		"honors the capture submit policy for cloud dictation (manualSubmit=$manualSubmit)",
 		async ({ manualSubmit, submissions, deletions }) => {
 			const model = getBundledModel("openai", "whisper-1");
-			settings.setModelRole("dictation", "openai/whisper-1");
+			settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 			cfgSttSubmitTrigger.set(settings, "say-submit");
 			vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
 				text: "please review this submit.",
@@ -230,7 +234,7 @@ describe("STTController cloud transcription", () => {
 
 	it("aborts an in-flight cloud request when the controller is disposed", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		const registry = registryFor(model);
 		let requestSignal: AbortSignal | undefined;
 		const pending = Promise.withResolvers<TranscriptionResult>();
@@ -263,7 +267,7 @@ describe("STTController cloud transcription", () => {
 
 	it("keeps the mic off after a hold that begins and ends while the previous clip is transcribing", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		const transcribed = Promise.withResolvers<TranscriptionResult>();
 		vi.spyOn(transcription, "transcribeAudio").mockReturnValue(transcribed.promise);
 		const capture = vi.fn(() => ({ stop: vi.fn() }));
@@ -284,7 +288,7 @@ describe("STTController cloud transcription", () => {
 
 	it("keeps local-inference models on the streaming worker path", async () => {
 		const model = getBundledModel("local", "whisper-base");
-		settings.setModelRole("dictation", "local/whisper-base");
+		settings.setModelRole(selectionWriter, "dictation", "local/whisper-base");
 		const registry = registryFor(model);
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(undefined);

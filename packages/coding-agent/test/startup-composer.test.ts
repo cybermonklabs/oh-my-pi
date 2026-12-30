@@ -65,6 +65,10 @@ import {
 	cfgTuiMaxInlineImages,
 	cfgTuiResizeScrollback,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 class CountingTerminal extends VirtualTerminal {
 	starts = 0;
@@ -355,7 +359,7 @@ describe("Composer prepaint", () => {
 			const anthropic = testSession.session.model;
 			const openai = getBundledModel("openai", "gpt-5.2");
 			if (!anthropic || !openai) throw new Error("Bundled test models missing");
-			testSession.session.settings.setModelRole("default", `${openai.provider}/${openai.id}`);
+			testSession.session.settings.setModelRole(selectionWriter, "default", `${openai.provider}/${openai.id}`);
 			vi.spyOn(testSession.session.modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
 			vi.spyOn(testSession.session.modelRegistry, "getAvailable").mockReturnValue([openai, anthropic]);
 			cfgTierOpenai.set(testSession.session.settings, configured);

@@ -48,6 +48,10 @@ import {
 	cfgRetryMaxRetries,
 	cfgRetryModelFallback,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const runtimeSignalStoreKey = "__ompRuntimeSignals";
 
@@ -2138,7 +2142,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
 			kind === "all" ? [judgeModel] : getAvailable(kind),
 		);
-		session.settings.setModelRole("judge", `${judgeModel.provider}/${judgeModel.id}`);
+		session.settings.setModelRole(selectionWriter, "judge", `${judgeModel.provider}/${judgeModel.id}`);
 		cfgRetryFallbackChains.set(session.settings, { judge: [] });
 
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(true);

@@ -13,6 +13,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { cfgDisabledExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const INITIAL_CONTEXT = "reload-context-initial-marker";
 const UPDATED_CONTEXT = "reload-context-updated-marker";
@@ -28,7 +32,7 @@ async function createContextSession(
 	if (options.advisor) {
 		authStorage.keys.setRuntime("openai", "test-key");
 		cfgAdvisorEnabled.set(settings, true);
-		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 	}
 	const modelRegistry = new ModelRegistry(authStorage, `${cwd}/models.json`);
 	const sessionManager = SessionManager.inMemory(cwd);

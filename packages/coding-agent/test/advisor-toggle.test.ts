@@ -23,6 +23,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 function restoreEnv(key: string, value: string | undefined): void {
 	if (value === undefined) {
@@ -136,7 +140,7 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	function enableAdvisor(target: AgentSession = session): Agent {
-		target.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		target.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		target.toggleAdvisorEnabled();
 		const advisor = target.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to exist");
@@ -185,7 +189,7 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	it("toggle enables the advisor and runtime", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		const active = session.toggleAdvisorEnabled();
 		expect(active).toBe(true);
 		expect(session.isAdvisorActive()).toBe(true);
@@ -194,12 +198,12 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("explicit enable rebuilds the runtime when the advisor role changes", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		expect(session.getAdvisorAgent()?.state.model.provider).toBe(model.provider);
 		expect(session.getAdvisorAgent()?.state.model.id).toBe(model.id);
 
-		session.settings.setModelRole("advisor", `${replacementModel.provider}/${replacementModel.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${replacementModel.provider}/${replacementModel.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		expect(session.getAdvisorAgent()?.state.model.provider).toBe(replacementModel.provider);
@@ -207,12 +211,12 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("refreshes the live advisor when the advisor role setting changes", async () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		expect(session.getAdvisorAgent()?.state.model.provider).toBe(model.provider);
 		expect(session.getAdvisorAgent()?.state.model.id).toBe(model.id);
 
-		session.settings.setModelRole("advisor", `${replacementModel.provider}/${replacementModel.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${replacementModel.provider}/${replacementModel.id}`);
 		// Role listeners run on the next microtask.
 		await Promise.resolve();
 
@@ -221,7 +225,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("refreshes the live advisor when only the advisor route changes", async () => {
-		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@cerebras");
+		session.settings.setModelRole(selectionWriter, "advisor", "openrouter/z-ai/glm-4.7@cerebras");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		expect(session.getAdvisorAgent()?.state.model.provider).toBe("openrouter");
 		expect(session.getAdvisorAgent()?.state.model.id).toBe("z-ai/glm-4.7");
@@ -230,7 +234,7 @@ describe("AgentSession advisor toggle", () => {
 				?.openRouterRouting?.only,
 		).toEqual(["cerebras"]);
 
-		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@fireworks");
+		session.settings.setModelRole(selectionWriter, "advisor", "openrouter/z-ai/glm-4.7@fireworks");
 		await Promise.resolve();
 
 		expect(session.getAdvisorAgent()?.state.model.provider).toBe("openrouter");
@@ -242,7 +246,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("rebuilds a running advisor on budget edits without overriding a session-only disable", async () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		cfgAdvisorEnabled.set(session.settings, true);
 		await Promise.resolve();
 		expect(session.isAdvisorActive()).toBe(true);
@@ -309,7 +313,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("keeps explicit enable idempotent when the advisor config is unchanged", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to be live");
@@ -323,7 +327,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("explicit enable overrides default-off setting for the session only", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		cfgAdvisorEnabled.override(session.settings, false);
 		const customSession = new AgentSession({
 			agent: session.agent,
@@ -343,7 +347,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("toggle disables the advisor and runtime", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		session.toggleAdvisorEnabled();
 		const active = session.toggleAdvisorEnabled();
 		expect(active).toBe(false);
@@ -355,7 +359,7 @@ describe("AgentSession advisor toggle", () => {
 		// The advisor role falls back to the `slow` priority chain when unset, so an
 		// unset role still resolves a model. The inactive-but-enabled path is only
 		// reached when the configured advisor model cannot be resolved at all.
-		session.settings.setModelRole("advisor", "nonexistent/advisor-model");
+		session.settings.setModelRole(selectionWriter, "advisor", "nonexistent/advisor-model");
 		const active = session.setAdvisorEnabled(true);
 		expect(active).toBe(false);
 		expect(session.isAdvisorActive()).toBe(false);
@@ -367,7 +371,7 @@ describe("AgentSession advisor toggle", () => {
 	it("keeps advisors without a live runtime yielded during a primary turn", () => {
 		// A configured advisor with no resolvable model has no runtime and can
 		// never review — the streaming mask must not reopen its eye mid-turn.
-		session.settings.setModelRole("advisor", "nonexistent/advisor-model");
+		session.settings.setModelRole(selectionWriter, "advisor", "nonexistent/advisor-model");
 		expect(session.setAdvisorEnabled(true)).toBe(false);
 
 		const yielded = () => session.getAdvisorStatusOverview().advisors[0]?.yielded;
@@ -465,7 +469,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("exposes provider sessionId on live advisor stats", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		session.toggleAdvisorEnabled();
 
 		const stats = session.getAdvisorStats();
@@ -600,7 +604,7 @@ describe("AgentSession advisor toggle", () => {
 		expect(advisorPrompt).toContain("Review module boundaries.");
 	});
 	it("uses a roster saved while the advisor is disabled once it is enabled", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		expect(session.isAdvisorEnabled()).toBe(false);
 
 		expect(
@@ -1337,7 +1341,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("filters WATCHDOG.yml advisors by scope (main vs subagent vs all)", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${model.provider}/${model.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const roster = [
 			{ name: "Main Guard", scope: "main" as const },

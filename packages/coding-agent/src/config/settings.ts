@@ -92,10 +92,10 @@ declare const ISOLATED: unique symbol;
 /**
  * An instance built by {@link Settings.isolated}. Its role methods and the selection settings' handle methods take
  * a writer-less seeding form, which writes with the `"isolated-seed"` writer; `Settings` refuses that writer on any
- * other instance. The brand is optional while phase P2 keeps every writer-less form: code that puts a plain
- * instance where an inferred `IsolatedSettings` stood still compiles. Phase P7a makes it required.
+ * other instance. The brand is required, so a plain instance takes no seeding form without a cast, and a cast one
+ * throws on its write path.
  */
-export type IsolatedSettings = Settings & { readonly [ISOLATED]?: true };
+export type IsolatedSettings = Settings & { readonly [ISOLATED]: true };
 
 /** One planned role write: `value` undefined clears the role in its scope. */
 export interface RoleWrite {
@@ -108,26 +108,6 @@ export interface RoleWrite {
 export interface PlannedSelectionWrites {
 	readonly roles?: readonly RoleWrite[];
 	readonly defaultEffort?: SettingValueOf<typeof cfgDefaultThinkingLevel> | null;
-}
-
-/**
- * Whether a write of a selection setting with no writer throws (INFRA-3570 design section 5). Off in phase P2, so
- * the writer-less signatures still run while their callers move to a writer; phase P7a turns it on.
- */
-let refuseWriterlessSelectionWrites = false;
-
-/**
- * Runs `fn` with writer-less writes of a selection setting refused, as phase P7a refuses them everywhere.
- * @internal
- */
-export function withWriterlessSelectionWritesRefusedForTest<T>(fn: () => T): T {
-	const previous = refuseWriterlessSelectionWrites;
-	refuseWriterlessSelectionWrites = true;
-	try {
-		return fn();
-	} finally {
-		refuseWriterlessSelectionWrites = previous;
-	}
 }
 
 type YamlContentGeneration = {
@@ -1575,15 +1555,13 @@ export class Settings {
 	/**
 	 * The write path's check of a selection setting's writer (INFRA-3570 design section 5): the writer
 	 * must come from `config/selection-settings.ts`, and the `"isolated-seed"` writer writes only an
-	 * instance built by {@link Settings.isolated}. A write with no writer throws only while
-	 * {@link refuseWriterlessSelectionWrites} is on (phase P7a turns it on).
+	 * instance built by {@link Settings.isolated}. A write with no writer (a cast past the types) throws.
 	 *
 	 * @throws Error when `setting` is a selection setting that `writer` may not write here.
 	 */
 	#assertSelectionWriter(setting: AnySetting, writer: SelectionSettingsWriter | undefined): void {
 		if (!isSelectionSetting(setting)) return;
 		if (writer === undefined) {
-			if (!refuseWriterlessSelectionWrites) return;
 			throw new Error(`Setting ${setting.id} is a selection setting: only a selection settings writer writes it`);
 		}
 		if (!isMintedSelectionWriter(writer)) {
@@ -2314,13 +2292,12 @@ export class Settings {
 	 * stale skip in place.
 	 *
 	 * `modelRoles` is a selection setting: the writer comes first, or an isolated
-	 * instance seeds it without one. The form with neither stays until phase P7a.
+	 * instance seeds it without one.
 	 *
 	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
 	setModelRole(this: IsolatedSettings, role: ModelRole | string, modelId: string | undefined): void;
 	setModelRole(writer: SelectionSettingsWriter, role: ModelRole | string, modelId: string | undefined): void;
-	setModelRole(role: ModelRole | string, modelId: string | undefined): void;
 	setModelRole(
 		...args:
 			| [ModelRole | string, string | undefined]
@@ -2377,13 +2354,12 @@ export class Settings {
 	}
 	/**
 	 * Set a model role in the current project's settings layer. The writer comes first, or an
-	 * isolated instance seeds it without one; the form with neither stays until phase P7a.
+	 * isolated instance seeds it without one.
 	 *
 	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
 	setProjectModelRole(this: IsolatedSettings, role: ModelRole | string, modelId: string): void;
 	setProjectModelRole(writer: SelectionSettingsWriter, role: ModelRole | string, modelId: string): void;
-	setProjectModelRole(role: ModelRole | string, modelId: string): void;
 	setProjectModelRole(
 		...args: [ModelRole | string, string] | [SelectionSettingsWriter, ModelRole | string, string]
 	): void {
@@ -2402,13 +2378,12 @@ export class Settings {
 
 	/**
 	 * Clear a model role from the current project's settings layer. The writer comes first, or an
-	 * isolated instance seeds it without one; the form with neither stays until phase P7a.
+	 * isolated instance seeds it without one.
 	 *
 	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
 	clearProjectModelRole(this: IsolatedSettings, role: ModelRole | string): void;
 	clearProjectModelRole(writer: SelectionSettingsWriter, role: ModelRole | string): void;
-	clearProjectModelRole(role: ModelRole | string): void;
 	clearProjectModelRole(...args: [ModelRole | string] | [SelectionSettingsWriter, ModelRole | string]): void {
 		const [writer, role] = args.length === 2 ? args : [this.#seedWriter(), ...args];
 		this.#assertSelectionWriter(cfgModelRoles, writer);
@@ -2525,13 +2500,12 @@ export class Settings {
 
 	/**
 	 * Override model roles (helper for modelRoles record). The writer comes first, or an isolated
-	 * instance seeds them without one; the form with neither stays until phase P7a.
+	 * instance seeds them without one.
 	 *
 	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
 	overrideModelRoles(this: IsolatedSettings, roles: ReadOnlyDict<string>): void;
 	overrideModelRoles(writer: SelectionSettingsWriter, roles: ReadOnlyDict<string>): void;
-	overrideModelRoles(roles: ReadOnlyDict<string>): void;
 	overrideModelRoles(...args: [ReadOnlyDict<string>] | [SelectionSettingsWriter, ReadOnlyDict<string>]): void {
 		const [writer, roles] = args.length === 2 ? args : [this.#seedWriter(), ...args];
 		this.#assertSelectionWriter(cfgModelRoles, writer);

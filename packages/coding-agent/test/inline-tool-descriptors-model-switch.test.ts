@@ -238,4 +238,98 @@ describe("inline tool descriptors across model switches", () => {
 		expect(onGemini.readDescription).toBe("");
 		expect(onGemini.prompt).toBe(own.prompt);
 	});
+
+	// The render a hop prepares reads the model it describes for the tool dialect too (design section 3b, step 2): a
+	// model with no native tool calling (`supportsTools: false`, `tools.format: auto`) takes an owned dialect, whose
+	// prompt carries the full functions-namespace catalog, while a native model's lists the tool names only. A hop from
+	// a native model onto an owned-dialect one sends the prompt the candidate's own session renders.
+	it("sends an owned-dialect fallback the prompt its own session renders after a retry fallback from a native model", async () => {
+		const yml = path.join(dir, "dialect-hop-models.yml");
+		await fs.writeFile(
+			yml,
+			[
+				"providers:",
+				"  opencode-go:",
+				"    modelOverrides:",
+				`      ${glm.id}:`,
+				"        supportsTools: false",
+				"",
+			].join("\n"),
+		);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const registry = new ModelRegistry(authStorage, yml);
+		const native = registry.find("anthropic", "claude-sonnet-4-5");
+		const owned = registry.find(glm.provider, glm.id);
+		if (!native || !owned) throw new Error("Missing the dialect hop's models");
+		expect(native.supportsTools).not.toBe(false);
+		expect(owned.supportsTools).toBe(false);
+		const open = async (model: typeof native) => {
+			const settings = Settings.isolated({
+				inlineToolDescriptors: "auto",
+				includeModelInPrompt: false,
+				"tools.format": "auto",
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackChains": { default: [`${owned.provider}/${owned.id}`] },
+				// Another edit mode on each model, so the hop renders its prompt for the candidate.
+				"edit.modelVariants": { [native.id]: "apply_patch", [owned.id]: "replace" },
+			});
+			settings.setModelRole("default", `${model.provider}/${model.id}`);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				modelRegistry: registry,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				toolNames: ["read", "edit"],
+			});
+			sessions.push(session);
+			const mock = createMockModel();
+			const sent: Array<{ model: string; prompt: string; nativeRead: boolean }> = [];
+			session.agent.streamFn = (requestModel, context, options) => {
+				sent.push({
+					model: requestModel.id,
+					prompt: (context.systemPrompt ?? []).join("\n"),
+					nativeRead: context.tools?.some(tool => tool.name === "read") === true,
+				});
+				mock.push(
+					requestModel.id === native.id
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { content: ["Answered in the owned dialect"] },
+				);
+				return mock.stream(requestModel, context, options);
+			};
+			return { session, sent };
+		};
+
+		const direct = await open(owned);
+		await direct.session.prompt("Answer in the owned dialect");
+		await direct.session.waitForIdle();
+		const own = direct.sent.at(-1)!;
+		expect(own.model).toBe(owned.id);
+		// The owned dialect: no native tool, the catalog in the prompt.
+		expect(own.nativeRead).toBe(false);
+		expect(own.prompt).toContain('"name":"read"');
+
+		const hop = await open(native);
+		await hop.session.prompt("Force a fallback onto the owned dialect");
+		await hop.session.waitForIdle();
+
+		expect(hop.session.model?.id).toBe(owned.id);
+		expect(hop.sent[0]?.model).toBe(native.id);
+		expect(hop.sent[0]?.nativeRead).toBe(true);
+		const onOwned = hop.sent.at(-1)!;
+		expect(onOwned.model).toBe(owned.id);
+		expect(onOwned.nativeRead).toBe(false);
+		expect(onOwned.prompt).toBe(own.prompt);
+	});
 });

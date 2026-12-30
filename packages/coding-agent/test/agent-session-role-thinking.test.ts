@@ -15,6 +15,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -81,7 +85,7 @@ describe("AgentSession role model thinking behavior", () => {
 
 		sessionSettings = Settings.isolated();
 		for (const [role, modelRoleValue] of Object.entries(options.modelRoles)) {
-			sessionSettings.setModelRole(role, modelRoleValue);
+			sessionSettings.setModelRole(selectionWriter, role, modelRoleValue);
 		}
 		const sessionManager = SessionManager.inMemory();
 		options.seed?.(sessionManager);
@@ -518,7 +522,7 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -561,7 +565,7 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -604,7 +608,7 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -760,7 +764,7 @@ describe("AgentSession role model thinking behavior", () => {
 		});
 		authStorage.keys.setRuntime("openai", "test-key");
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),

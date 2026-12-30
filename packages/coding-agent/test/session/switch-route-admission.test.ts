@@ -38,6 +38,10 @@ import {
 	REOPEN_IDS,
 	user,
 } from "./resume-tail-fixture";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const GPT = bundledModel("openai", "gpt-5.4");
 const CLAUDE = bundledModel("anthropic", "claude-sonnet-4-5");
@@ -1010,7 +1014,7 @@ for (const source of ["the available cycle", "the role cycle"] as const) {
 		await withSwitch(dir, { plain: true, saved: gpt }, async ({ file, live, registry }) => {
 			expect(await live.switchSession(file)).toBe(true);
 			live.setScopedModels([]);
-			live.settings.setModelRole("plan", opus);
+			live.settings.setModelRole(selectionWriter, "plan", opus);
 			live.setThinkingLevel(Effort.Low);
 			const point = gate();
 			let armed = true;

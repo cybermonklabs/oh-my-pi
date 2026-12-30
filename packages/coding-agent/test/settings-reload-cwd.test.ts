@@ -10,6 +10,10 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 
 import { cfgCompactionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgEnabledModels, cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 it("applies project role mutations over active runtime overrides", () => {
 	const settings = Settings.isolated({});
@@ -76,8 +80,8 @@ it("reports overlay provenance for a null tombstone that blocks the global fallb
 			configFiles: [overlayPath],
 			overrides: { modelRoleStorage: "project" },
 		});
-		settings.setModelRole("default", "anthropic/global");
-		settings.setProjectModelRole("default", "anthropic/project");
+		settings.setModelRole(selectionWriter, "default", "anthropic/global");
+		settings.setProjectModelRole(selectionWriter, "default", "anthropic/project");
 
 		// The overlay null tombstone suppresses the role in the merged view.
 		expect(settings.getModelRole("default")).toBeUndefined();
@@ -85,7 +89,7 @@ it("reports overlay provenance for a null tombstone that blocks the global fallb
 
 		// Clearing the project role must not expose the global layer: the
 		// overlay null is still the effective source.
-		settings.clearProjectModelRole("default");
+		settings.clearProjectModelRole(selectionWriter, "default");
 		expect(settings.getProjectModelRole("default")).toBeUndefined();
 		expect(settings.getGlobalModelRole("default")).toBe("anthropic/global");
 		expect(settings.getModelRole("default")).toBeUndefined();
@@ -252,7 +256,7 @@ describe("Settings.reloadForCwd", () => {
 		});
 		it("keeps failed project writes bound to their original cwd", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.setProjectModelRole("default", "anthropic/project");
+			settings.setProjectModelRole(selectionWriter, "default", "anthropic/project");
 			const mkdirSpy = vi.spyOn(fs.promises, "mkdir").mockRejectedValueOnce(new Error("simulated save failure"));
 
 			try {
@@ -274,7 +278,7 @@ describe("Settings.reloadForCwd", () => {
 			const projectConfigPath = path.join(startDir, ".omp", "config.yml");
 			const globalConfigPath = path.join(agentDir, "config.yml");
 
-			settings.setProjectModelRole("default", "anthropic/claude-sonnet-4-5");
+			settings.setProjectModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
 			await settings.flush();
 
 			expect(YAML.parse(await Bun.file(projectConfigPath).text())).toEqual({
@@ -291,7 +295,7 @@ describe("Settings.reloadForCwd", () => {
 			);
 			const settings = await Settings.init({ cwd: scopedProject, agentDir });
 
-			settings.setProjectModelRole("smol", "anthropic/project-smol");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project-smol");
 			await settings.flush();
 
 			expect(YAML.parse(await Bun.file(path.join(scopedProject, ".omp", "config.yml")).text())).toEqual({
@@ -323,8 +327,8 @@ describe("Settings.reloadForCwd", () => {
 		it("merges concurrent role writes under the project file lock", async () => {
 			const first = await Settings.loadIsolated({ cwd: startDir, agentDir });
 			const second = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			first.setProjectModelRole("default", "anthropic/default");
-			second.setProjectModelRole("smol", "anthropic/smol");
+			first.setProjectModelRole(selectionWriter, "default", "anthropic/default");
+			second.setProjectModelRole(selectionWriter, "smol", "anthropic/smol");
 
 			await Promise.all([first.flush(), second.flush()]);
 
@@ -369,8 +373,8 @@ describe("Settings.reloadForCwd", () => {
 			const settings = await Settings.init({ cwd: scopedProject, agentDir });
 			expect(settings.getModelRole("default")).toBe("anthropic/project");
 
-			settings.clearProjectModelRole("default");
-			settings.setProjectModelRole("smol", "anthropic/project-smol");
+			settings.clearProjectModelRole(selectionWriter, "default");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project-smol");
 			await settings.flush();
 
 			expect(settings.getModelRole("default")).toBe("anthropic/global");
@@ -385,10 +389,10 @@ describe("Settings.reloadForCwd", () => {
 
 		it("restores original runtime override on reloadForCwd after project role edit", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
 
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			await settings.reloadForCwd(bareProject);
@@ -397,10 +401,10 @@ describe("Settings.reloadForCwd", () => {
 
 		it("retains the first original across multiple project role edits in the same cwd", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
 
-			settings.setProjectModelRole("smol", "anthropic/project-1");
-			settings.setProjectModelRole("smol", "anthropic/project-2");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project-1");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project-2");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project-2");
 
 			await settings.reloadForCwd(bareProject);
@@ -409,8 +413,8 @@ describe("Settings.reloadForCwd", () => {
 
 		it("cloneForCwd receives original runtime overrides after project role edit", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			const cloned = await settings.cloneForCwd(bareProject);
@@ -422,11 +426,11 @@ describe("Settings.reloadForCwd", () => {
 		it("does not delete a runtime override added after the project edit on reloadForCwd", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
 			// No runtime override initially — project edit captures nothing.
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			// A runtime override appears later (e.g. env/CLI reload).
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/runtime-late");
 
 			await settings.reloadForCwd(bareProject);
@@ -435,24 +439,24 @@ describe("Settings.reloadForCwd", () => {
 
 		it("does not delete a runtime override added after the project edit on cloneForCwd", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/runtime-late");
 		});
 		it("keeps project override effective when editing the shadowed global fallback in project mode", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
 			cfgModelRoleStorage.override(settings, "project");
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
 
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			// Editing the global fallback must persist the global layer without
 			// replacing the project-scoped runtime override.
-			settings.setModelRole("smol", "anthropic/global");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global");
 
@@ -464,13 +468,13 @@ describe("Settings.reloadForCwd", () => {
 		it("updates runtime override on global fallback edit in global storage mode", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
 			// modelRoleStorage defaults to "global".
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			// In global mode the existing behavior is preserved: the global edit
 			// rewrites the runtime override, so the effective role switches.
-			settings.setModelRole("smol", "anthropic/global");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global");
 			expect(settings.getModelRole("smol")).toBe("anthropic/global");
 			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global");
 
@@ -482,9 +486,9 @@ describe("Settings.reloadForCwd", () => {
 		it("cloneForCwd restores original runtime override after project edit and global fallback edit", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
 			cfgModelRoleStorage.override(settings, "project");
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
-			settings.setModelRole("smol", "anthropic/global");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global");
 
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/runtime");
@@ -494,20 +498,20 @@ describe("Settings.reloadForCwd", () => {
 		it("updates runtime override after project clear and late runtime override on global edit", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
 			cfgModelRoleStorage.override(settings, "project");
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
-			settings.clearProjectModelRole("smol");
+			settings.clearProjectModelRole(selectionWriter, "smol");
 			expect(settings.getModelRole("smol")).toBeUndefined();
 
 			// A late runtime override replaces the cleared slot.
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/runtime-late");
 
 			// Global edit must update the runtime override because the project
 			// role was cleared — the guard must not fire on the stale capture.
-			settings.setModelRole("smol", "anthropic/global");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global");
 			expect(settings.getModelRole("smol")).toBe("anthropic/global");
 			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global");
 
@@ -520,14 +524,14 @@ describe("Settings.reloadForCwd", () => {
 		it("updates runtime override on global edit after switching from global to project storage", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
 			// Start in global mode — a global edit updates the runtime override.
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setModelRole("smol", "anthropic/global-1");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global-1");
 			expect(settings.getModelRole("smol")).toBe("anthropic/global-1");
 
 			// Switch to project storage — no project edit has captured anything,
 			// so a global edit must still update the runtime override.
 			cfgModelRoleStorage.override(settings, "project");
-			settings.setModelRole("smol", "anthropic/global-2");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global-2");
 			expect(settings.getModelRole("smol")).toBe("anthropic/global-2");
 			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global-2");
 
@@ -538,11 +542,11 @@ describe("Settings.reloadForCwd", () => {
 		});
 		it("preserves a late runtime override on reloadForCwd when the project edit was superseded", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/runtime-late");
 
 			await settings.reloadForCwd(bareProject);
@@ -550,20 +554,20 @@ describe("Settings.reloadForCwd", () => {
 		});
 		it("preserves a late runtime override on cloneForCwd when the project edit was superseded", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/runtime-late");
 		});
 		it("restores the original runtime override on reloadForCwd after clearing the project role without a late override", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
-			settings.clearProjectModelRole("smol");
+			settings.clearProjectModelRole(selectionWriter, "smol");
 			expect(settings.getModelRole("smol")).toBeUndefined();
 
 			await settings.reloadForCwd(bareProject);
@@ -571,23 +575,23 @@ describe("Settings.reloadForCwd", () => {
 		});
 		it("restores the original runtime override on cloneForCwd after clearing the project role without a late override", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 
-			settings.clearProjectModelRole("smol");
+			settings.clearProjectModelRole(selectionWriter, "smol");
 
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/runtime");
 		});
 		it("preserves a same-valued late override on reloadForCwd", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			// A late override with the same value as the project edit must
 			// still invalidate the capture — value equality cannot be trusted.
-			settings.overrideModelRoles({ smol: "anthropic/project" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/project" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
 			await settings.reloadForCwd(bareProject);
@@ -595,23 +599,23 @@ describe("Settings.reloadForCwd", () => {
 		});
 		it("preserves a same-valued late override on cloneForCwd", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 
-			settings.overrideModelRoles({ smol: "anthropic/project" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/project" });
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/project");
 		});
 		it("restores the late override C after A→project B→late C→project D on reloadForCwd", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project");
 
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 			expect(settings.getModelRole("smol")).toBe("anthropic/runtime-late");
 
-			settings.setProjectModelRole("smol", "anthropic/project-2");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project-2");
 			expect(settings.getModelRole("smol")).toBe("anthropic/project-2");
 
 			await settings.reloadForCwd(bareProject);
@@ -619,12 +623,12 @@ describe("Settings.reloadForCwd", () => {
 		});
 		it("restores the late override C after A→project B→late C→project D on cloneForCwd", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
 
-			settings.overrideModelRoles({ smol: "anthropic/runtime-late" });
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime-late" });
 
-			settings.setProjectModelRole("smol", "anthropic/project-2");
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project-2");
 
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/runtime-late");
@@ -632,13 +636,13 @@ describe("Settings.reloadForCwd", () => {
 		it("preserves global supersession of a cleared project role on reloadForCwd", async () => {
 			const settings = await Settings.init({ cwd: startDir, agentDir });
 			cfgModelRoleStorage.override(settings, "project");
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
-			settings.clearProjectModelRole("smol");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
+			settings.clearProjectModelRole(selectionWriter, "smol");
 			expect(settings.getModelRole("smol")).toBeUndefined();
 
 			// Global edit after clear supersedes the project edit.
-			settings.setModelRole("smol", "anthropic/global");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global");
 			expect(settings.getModelRole("smol")).toBe("anthropic/global");
 
 			await settings.reloadForCwd(bareProject);
@@ -647,11 +651,11 @@ describe("Settings.reloadForCwd", () => {
 		it("preserves global supersession of a cleared project role on cloneForCwd", async () => {
 			const settings = await Settings.loadIsolated({ cwd: startDir, agentDir });
 			cfgModelRoleStorage.override(settings, "project");
-			settings.overrideModelRoles({ smol: "anthropic/runtime" });
-			settings.setProjectModelRole("smol", "anthropic/project");
-			settings.clearProjectModelRole("smol");
+			settings.overrideModelRoles(selectionWriter, { smol: "anthropic/runtime" });
+			settings.setProjectModelRole(selectionWriter, "smol", "anthropic/project");
+			settings.clearProjectModelRole(selectionWriter, "smol");
 
-			settings.setModelRole("smol", "anthropic/global");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/global");
 
 			const cloned = await settings.cloneForCwd(bareProject);
 			expect(cloned.getModelRole("smol")).toBe("anthropic/global");

@@ -68,7 +68,7 @@ describe("ssh:// tools are exec-gated through the production approval wrapper", 
 
 	function ctx(approvalMode: "always-ask" | "write"): AgentToolContext {
 		return {
-			settings: Settings.isolated({ ...BASE_SETTINGS, "tools.approvalMode": approvalMode }),
+			settings: Settings.isolated({ ...BASE_SETTINGS, "tools.approvalMode": approvalMode }) as Settings,
 		} as AgentToolContext;
 	}
 

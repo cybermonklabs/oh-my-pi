@@ -62,6 +62,7 @@ import {
 import { ModelsConfigFile } from "./config/models-config";
 import { serviceTierSettingToTier } from "./config/service-tier";
 import { all, combine, type ProtocolHost } from "./config/registry";
+import { mintStartupWriter } from "./config/selection-settings";
 import { Settings, settings } from "./config/settings";
 import { initializeWithSettings } from "./discovery";
 import {
@@ -1880,7 +1881,7 @@ export async function buildSessionOptions(
 			options.rebindModelAfterDiscovery = true;
 			// The recorded role must carry the effort the session actually starts
 			// at, or the first cycle back into `default` overrides it.
-			activeSettings.overrideModelRoles({
+			activeSettings.overrideModelRoles(mintStartupWriter(), {
 				default: formatModelSelectorValue(
 					resolved.selector ?? `${resolved.model.provider}/${resolved.model.id}`,
 					parsed.thinking ?? resolved.thinkingLevel,
@@ -2379,7 +2380,7 @@ export async function runRootCommand(
 		const slowModel = parsedArgs.slow ?? $env.PI_SLOW_MODEL;
 		const planModel = parsedArgs.plan ?? $env.PI_PLAN_MODEL;
 		if (smolModel || slowModel || planModel) {
-			settingsInstance.overrideModelRoles({
+			settingsInstance.overrideModelRoles(mintStartupWriter(), {
 				smol: smolModel,
 				slow: slowModel,
 				plan: planModel,

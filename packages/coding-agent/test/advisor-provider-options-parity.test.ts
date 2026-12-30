@@ -31,6 +31,10 @@ import {
 	cfgProvidersOpenaiResponsesWebsockets,
 	cfgProvidersOpenaiWebsockets,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /** Provider-facing advisor session ids must be UUIDv7 (issue #5040): Codex writes
  *  them verbatim onto `conversation_id`/`session_id` headers, so `-advisor`
@@ -125,7 +129,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			onSseEvent,
 			transformProviderContext,
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();
@@ -191,7 +195,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			transformProviderContext,
 			createAdvisorTransformProviderContext,
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		expect(advisorRequests).toHaveLength(2);
 
@@ -230,7 +234,7 @@ describe("AgentSession advisor provider-options parity", () => {
 				advisorTools: [],
 			});
 			cfgProvidersOpenaiResponsesWebsockets.set(session.settings, true);
-			session.settings.setModelRole("advisor", `openai/${advisorModel.id}`);
+			session.settings.setModelRole(selectionWriter, "advisor", `openai/${advisorModel.id}`);
 			expect(session.setAdvisorEnabled(true)).toBe(true);
 			const advisor = session.getAdvisorAgent();
 			if (!advisor) throw new Error("Expected standard Responses advisor");
@@ -268,7 +272,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			advisorTools: [],
 			advisorStreamFn: captureStreamFn,
 		});
-		session.settings.setModelRole("advisor", "openai-codex/gpt-5.6-sol");
+		session.settings.setModelRole(selectionWriter, "advisor", "openai-codex/gpt-5.6-sol");
 		cfgProvidersOpenaiWebsockets.set(session.settings, "on");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
@@ -301,7 +305,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			modelRegistry,
 			advisorTools: [],
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();
@@ -339,7 +343,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			advisorTools: [],
 			advisorStreamFn: captureStreamFn,
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();
@@ -378,7 +382,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			advisorTools: [],
 			advisorStreamFn: captureStreamFn,
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();
@@ -420,7 +424,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			advisorTools: [],
 			advisorStreamFn: captureStreamFn,
 		});
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();
@@ -478,7 +482,7 @@ describe("AgentSession advisor provider-options parity", () => {
 				advisorTools: [],
 				accountPoolScope,
 			});
-			session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+			session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 			expect(session.setAdvisorEnabled(true)).toBe(true);
 
 			const advisor = session.getAdvisorAgent();

@@ -10,6 +10,10 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 import { cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgCompactionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgProvidersMaxInFlightRequests, cfgTemperature } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("Settings layer refresh", () => {
 	let state: SettingsTestState | undefined;
@@ -153,8 +157,8 @@ describe("Settings layer refresh", () => {
 			const settings = await Settings.init({ cwd: startProject, agentDir });
 			try {
 				cfgTemperature.set(settings, 0.5);
-				settings.setModelRole("default", "openai/session");
-				settings.setProjectModelRole("slow", "openai/project");
+				settings.setModelRole(selectionWriter, "default", "openai/session");
+				settings.setProjectModelRole(selectionWriter, "slow", "openai/project");
 				await expect(settings.flush()).rejects.toThrow();
 
 				// Every later reload (task preflight) must still succeed with the in-memory values.
@@ -203,7 +207,7 @@ describe("Settings layer refresh", () => {
 		fs.mkdirSync(path.dirname(projectConfig), { recursive: true });
 		await Bun.write(projectConfig, YAML.stringify({ modelRoles: { plan: "openai/plan" } }));
 		const settings = await Settings.init({ cwd: startProject, agentDir });
-		settings.setProjectModelRole("slow", "openai/project");
+		settings.setProjectModelRole(selectionWriter, "slow", "openai/project");
 		await Bun.write(projectConfig, "modelRoles: [\n");
 
 		await settings.reloadFromDisk();

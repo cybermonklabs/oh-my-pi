@@ -31,6 +31,10 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 
 import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 type SetupApplicationSceneHost = Omit<SetupSceneHost, "ctx"> & { ctx: InteractiveModeContext };
 
@@ -176,8 +180,8 @@ describe("setup wizard model selection", () => {
 		const finished = Promise.withResolvers<string>();
 		const select = async (intent: SelectionIntent): Promise<SelectionOutcome> => {
 			for (const { role, scope, value } of intent.roles ?? []) {
-				if (scope === "project" && value !== undefined) settings.setProjectModelRole(role, value);
-				else if (scope === "global") settings.setModelRole(role, value);
+				if (scope === "project" && value !== undefined) settings.setProjectModelRole(selectionWriter, role, value);
+				else if (scope === "global") settings.setModelRole(selectionWriter, role, value);
 			}
 			return { kind: "committed", generation: 1, route: { installed: intent.model }, failuresAfterCommit: [] };
 		};
