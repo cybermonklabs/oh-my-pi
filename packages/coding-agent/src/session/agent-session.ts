@@ -7838,6 +7838,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Like the error tail it skips: a dead end that took the stored turn out of the live context
 					// records the drop, so a rebuild drops the turn too.
 					await this.#recovery.recordDroppedTurn(msg);
+					// The error tail it skips also ends the hold of a fallback that failed for good (`retry.fallbackReturn`).
+					this.#recovery.endHoldOnSettledFailure(msg, compactionResult);
 					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,

@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1480,5 +1481,115 @@ describe("retry.fallbackReturn", () => {
 		await settle(turn(live, "third, failed by Fable"));
 		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
 		expect(endings(sessionManager)).toBe(0);
+	});
+
+	it("a fallback refused by another session's cooldown is retried as under cooldown: no extra retry with maxRetries 0", async () => {
+		const run = async (fallbackReturn: string) => {
+			const requested = rows.model("openrouter", "deepseek/deepseek-v4-pro");
+			const grow: AgentTool = {
+				name: "grow",
+				label: "Grow",
+				description: "Returns a large tool result",
+				parameters: type({}),
+				execute: async () => {
+					// Another session's rate limit of Sonnet lands while the tool runs, so the next call is refused by
+					// the cooldown guard; the requested model fits the grown context but the effort cap passes it over.
+					rows.registry.suppressSelector(SONNET_ROUTE, Date.now() + MINUTE_MS, "error: 429 Too Many Requests");
+					return { content: [{ type: "text", text: "lorem ipsum dolor sit ".repeat(30_000) }] };
+				},
+			};
+			const { live, requests, calls, stops } = rows.session({
+				model: requested,
+				chains: { [routeOf(requested)]: [SONNET_ROUTE] },
+				extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+				settings: {
+					"compaction.enabled": true,
+					"compaction.thresholdTokens": 400_000,
+					"compaction.methodOrder": ["shake"],
+					"compaction.midTurnEnabled": false,
+					"retry.fallbackReturn": fallbackReturn,
+					"retry.maxRetries": 0,
+					"retry.maxDelayMs": 100,
+				},
+				tools: [grow],
+				answer: (_model, attempt) =>
+					attempt === 2 ? { content: [{ type: "toolCall", name: "grow", arguments: {} }] } : { content: ["ok"] },
+			});
+			const retries: number[] = [];
+			live.subscribe(event => {
+				if (event.type === "auto_retry_start") retries.push(event.attempt);
+			});
+			await turn(live, "establish the last serving fallback");
+			expect(routesOf(requests)).toEqual([SONNET_ROUTE]);
+			await settle(turn(live, "run the tool while another session cools the fallback"));
+			rows.registry.clearSuppressedSelectors();
+			return { calls, provider: routesOf(requests), retries, stops: stops.map(stop => stop?.code ?? null) };
+		};
+		const today = await run("cooldown");
+		expect(today.calls).toEqual([SONNET_ROUTE, SONNET_ROUTE, SONNET_ROUTE]);
+		expect(today.provider).toEqual([SONNET_ROUTE, SONNET_ROUTE]);
+		expect(today.retries).toEqual([]);
+		expect(await run("compaction")).toEqual(today);
+	});
+
+	it("compaction: a held fallback that ends a turn with a terminal 413 under an active goal loses the hold, as without a goal", async () => {
+		const run = async (goal: boolean) => {
+			let dead = false;
+			const { live, requests, sessionManager } = detour(RATE_LIMITED, {
+				settings: { "retry.fallbackReturnMaxTokens": 20_000, "compaction.methodOrder": ["shake"] },
+				answer: (model, attempt) => {
+					if (routeOf(model) === OPUS_ROUTE) return attempt === 2 ? RATE_LIMITED : { content: ["Opus answered"] };
+					return dead
+						? { stopReason: "error", errorMessage: "413 request_too_large: too many images for this model" }
+						: { content: ["fallback answered"] };
+				},
+			});
+			// The mock carries no HTTP status: give the 413 its status, as a provider does.
+			const send = live.agent.streamFn;
+			live.agent.streamFn = async (...args) => {
+				const stream = await send(...args);
+				const push = stream.push.bind(stream);
+				stream.push = event => {
+					if (event.type === "error" && event.error.errorMessage?.startsWith("413 "))
+						event.error.errorStatus = 413;
+					push(event);
+				};
+				return stream;
+			};
+			await fallBack(live);
+			expect(routesOf(requests)).toEqual([OPUS_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
+			clockAt(Date.now() + 2 * HOUR_MS);
+			if (goal) {
+				const now = Date.now();
+				live.setGoalModeState({
+					enabled: true,
+					mode: "active",
+					goal: {
+						id: "goal",
+						objective: "finish the work",
+						status: "active",
+						tokensUsed: 0,
+						timeUsedSeconds: 0,
+						createdAt: now,
+						updatedAt: now,
+					},
+				});
+			}
+			dead = true;
+			const before = requests.length;
+			for (const text of ["413 on the held route", "try a new turn", "try another new turn"]) {
+				await settle(turn(live, text));
+			}
+			const branch = sessionManager.getLoadedBranch();
+			rows.registry.clearSuppressedSelectors();
+			return {
+				routes: routesOf(requests.slice(before)).filter(route => route === OPUS_ROUTE || route === SOL_ROUTE),
+				holdsEnded: branch.filter(entry => entry.type === "custom" && entry.customType === "fallback-hold-ended")
+					.length,
+			};
+		};
+		const withoutGoal = await run(false);
+		expect(withoutGoal).toEqual({ routes: [SOL_ROUTE, OPUS_ROUTE, OPUS_ROUTE], holdsEnded: 1 });
+		expect(await run(true)).toEqual(withoutGoal);
 	});
 });

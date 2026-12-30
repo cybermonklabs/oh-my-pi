@@ -1290,7 +1290,7 @@ export class TurnRecovery {
 
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
-		if (message.stopReason === "error" && !compaction.continuationScheduled) this.#endHoldOnFailure(message);
+		this.endHoldOnSettledFailure(message, compaction);
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		const retriedTurn = this.#retriedTurn;
@@ -1316,6 +1316,14 @@ export class TurnRecovery {
 		} finally {
 			saga.release();
 		}
+	}
+
+	/**
+	 * Ends the hold of a failed turn that no retry or compaction continuation took over ({@link #endHoldOnFailure}):
+	 * the error tail's check, also made by a path that returns before that tail (an active goal's blocked compaction).
+	 */
+	endHoldOnSettledFailure(message: AssistantMessage, compaction: RecoveryCompactionResult): void {
+		if (message.stopReason === "error" && !compaction.continuationScheduled) this.#endHoldOnFailure(message);
 	}
 
 	/**
@@ -3440,9 +3448,12 @@ export class TurnRecovery {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		const open = await this.#host
-			.modelRouter()
-			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), admits: undefined, key: false });
+		// Asked as without the hold (`retry.fallbackReturn`): whether a refused call is retried does not change.
+		const open = await this.#host.modelRouter().choose({
+			...this.routeRequest(this.#host.requestedModel() ?? serving, undefined, undefined, { hold: false }),
+			admits: undefined,
+			key: false,
+		});
 		if (open.kind === "none" || open.kind === "aborted") return false;
 
 		const generation = this.#host.promptGeneration();
