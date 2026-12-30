@@ -17,6 +17,7 @@ import {
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
+	inLoadContext,
 	isEexist,
 	isEnoent,
 	isEnotdir,
@@ -12602,14 +12603,19 @@ export class SessionManager {
 	/**
 	 * Say again, while nothing lands on the store, that a transcript is still held: the sends that would report it
 	 * run only on another write's success, so a hold nothing wakes is the one no log line would otherwise name.
-	 * The timer never keeps the process alive, and ends with the hold.
+	 * The timer never keeps the process alive, and ends with the hold. It is armed in the module-load context
+	 * ({@link inLoadContext}): a timer keeps every async-context store of the context it is set in, and the close the
+	 * store refused runs in whatever parked or disposed the session, a caller's tool execution included. Its line names
+	 * the session by its own fields (`#heldStatus`).
 	 */
 	#armHeldEscalation(): void {
 		if (this.#heldEscalation !== undefined) return;
-		const timer = setInterval(() => {
-			if (this.#heldBasis === undefined) return;
-			logger.warn("A held session transcript has not reached the store", this.#heldStatus("held-unsent"));
-		}, SessionManager.heldTranscriptEscalateMs);
+		const timer = inLoadContext(() =>
+			setInterval(() => {
+				if (this.#heldBasis === undefined) return;
+				logger.warn("A held session transcript has not reached the store", this.#heldStatus("held-unsent"));
+			}, SessionManager.heldTranscriptEscalateMs),
+		);
 		timer.unref?.();
 		this.#heldEscalation = timer;
 	}

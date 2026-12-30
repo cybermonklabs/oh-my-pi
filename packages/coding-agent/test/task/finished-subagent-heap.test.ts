@@ -26,7 +26,10 @@
  * default 7-minute idle TTL, so no subagent parks), `reads`, `messages`, `cooldown`, `cooldown-together`,
  * `cooldown-peer-serial`, `warm`, `warm-ttl`, `compaction`, `compaction-message`, `revived` or `park-rss` (see the
  * probe).
- * Every scenario but `live` also fails when a subagent has not parked at a reading.
+ * Every scenario but `live` also fails when a subagent has not parked at a reading. The cooldown scenarios take a
+ * second reading in each batch, before the cooldown ends, once every subagent parked while the IRC bus holds the
+ * messages its wake turn's route stop handed back (and the bus's timer for the cooldown's end is armed): the growth
+ * between those readings per added subagent has the same bound.
  *
  * The extension rows (`describe("extension modules of finished subagents")`) put a marker extension, whose module
  * scope holds a 1 MiB marker of its own each time the module is evaluated, in the agent dir's `extensions/`, turn
@@ -660,6 +663,12 @@ interface Reading {
 	trimmed?: { rssAnon: number | null; trims: number | null; releasing: number | null };
 	/** The marker extension's counts (see the probe's `marker`); null when the row put no extension in the agent dir. */
 	marker: { live: number; evaluations: number; bindings: number; cwds: number } | null;
+	/**
+	 * In the cooldown scenarios: the batch's reading while the IRC bus holds what its wake turns' route stops handed
+	 * back, every subagent parked (the probe's `heldHeap`): `heldFor` of the messaged subagents held, `msLeft` before the
+	 * cooldown's end.
+	 */
+	held?: { subagents: number; heapSize: number; liveSubagentSessions: number; heldFor: number; msLeft: number };
 }
 
 interface MemoryPoint {
@@ -966,10 +975,20 @@ it.skipIf(!runsRows("conversation"))(
 		const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
 		const anon = (point: { rssAnon: number | null }) => point.rssAnon ?? Number.NaN;
 		const parked = last.parkRss;
+		// The cooldown scenarios' held readings, every subagent parked while the bus holds what the batch's route stops
+		// handed back; none in the other scenarios.
+		const heldPerSubagent = first.held && last.held ? (last.held.heapSize - first.held.heapSize) / added : undefined;
+		const heldLine =
+			heldPerSubagent === undefined
+				? COOLING
+					? "UNKNOWN (the probe took no held reading)"
+					: "none (not a cooldown scenario)"
+				: `${Math.round(heldPerSubagent)} B per subagent between ${first.held!.subagents} and ${last.held!.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); readings ${JSON.stringify(readings.map(reading => reading.held ?? null))}`;
 		const report = [
 			`finished-subagent-heap: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RSS ${Math.round(rssPerSubagent)} B per subagent; unparked ${readings.map(reading => reading.unparked).join(",")}${readings.some(reading => reading.unparkedEarly !== undefined) ? ` (early ${readings.map(reading => reading.unparkedEarly).join(",")})` : ""}`,
 			`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, revive requests ${stub.reviveRequests}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}, warms ${JSON.stringify(stub.warms)}, summaries ${[...stub.summaries.values()].reduce((sum, count) => sum + count, 0)} over ${stub.summaries.size} subagents, cooling windows ${stub.coolingWindows}, requests while cooling ${JSON.stringify(stub.coolingRequests)}, answers to cooldown messages ${JSON.stringify([...stub.cooldownAnswers])}, most copies of them in a request ${JSON.stringify([...stub.cooldownCopies])}`,
 			`RssAnon ${rssAnonPerSubagent(first, last, added)}`,
+			`while the bus holds the stops' messages: ${heldLine}`,
 			...(parked
 				? [
 						`park-rss, last batch of ${lastBatch}: live ${parked.live.heapSize} B heap, ${parked.live.rssAnon} B RssAnon; parked before collection ${parked.parkedBeforeCollection.heapSize} B, ${parked.parkedBeforeCollection.rssAnon} B; parked after collection ${last.heapSize} B, ${last.rssAnon} B; parking freed ${Math.round((parked.live.heapSize - last.heapSize) / lastBatch)} B heap and ${Math.round((anon(parked.live) - anon(last)) / lastBatch)} B RssAnon per subagent`,
@@ -1024,6 +1043,12 @@ it.skipIf(!runsRows("conversation"))(
 				readings.map(reading => reading.unparked),
 				report,
 			).toEqual(readings.map(() => 0));
+		}
+		// While the bus holds a parked subagent's messages until its route's cooldown ends (up to an hour), what it
+		// holds (the messages, and a timer for that end) keeps no part of the subagent's session or conversation either.
+		if (COOLING) {
+			expect(heldPerSubagent, report).toBeNumber();
+			expect(heldPerSubagent!, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
 		}
 		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
 	},

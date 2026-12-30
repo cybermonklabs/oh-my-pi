@@ -1,6 +1,17 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as timers from "node:timers/promises";
 
 const { scheduler } = timers;
+
+/**
+ * Runs a function (with any arguments after it) in the async context this module was loaded in, at process or worker
+ * start, before any caller set a store, and returns what it returns. A timer keeps the async context it is set in (the
+ * value of every `AsyncLocalStorage` store then: the logger's context, a tool execution and its owner, a run) until it
+ * runs or is cleared. A timer one caller sets for later, on behalf of an agent that may park or finish first, keeps
+ * that caller's stores, and all they reach, as long; set inside this, it keeps none. What the callback needs from the
+ * caller it carries itself, as plain values (an agent id, a session id).
+ */
+export const inLoadContext = AsyncLocalStorage.snapshot();
 
 /**
  * Largest delay `setTimeout` (and `timers/promises` `setTimeout`)

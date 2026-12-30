@@ -10,7 +10,7 @@
  */
 
 import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { inLoadContext, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID, refInstanceId } from "../registry/agent-registry";
 import {
@@ -392,6 +392,16 @@ interface HeldDelivery {
 	/** That stop's reason. */
 	reason: string;
 	timer: NodeJS.Timeout | undefined;
+}
+
+/**
+ * What a held message's warning names, as fields of its own: the message, its recipient (`to`) and sender (`from`),
+ * and the session id of the conversation that took it, when known. Such a warning can be written from the bus's
+ * timer, whose context names only that session id (`IrcBus#armHeldTimer`), or from a send, whose context names the
+ * sender.
+ */
+function heldLogFields(message: IrcMessage, sessionId: string | undefined): Record<string, unknown> {
+	return { ...(sessionId === undefined ? {} : { sessionId }), to: message.to, from: message.from, id: message.id };
 }
 
 /**
@@ -1050,7 +1060,7 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 		// Nothing is held: each sender is told now.
-		for (const message of messages) this.#notifySender(message, drop, reason);
+		for (const message of messages) this.#notifySender(message, drop, reason, conversation);
 	}
 
 	/**
@@ -1131,14 +1141,16 @@ export class IrcBus implements IrcBusApi {
 				}
 				if (ref.status === "aborted" || !isHeldInstance(ref, batch.instance)) {
 					const drop: HeldDrop = { kind: ref.status === "aborted" ? "killed" : "replaced" };
-					for (const message of batch.messages) this.#notifySender(message, drop, batch.reason);
+					for (const message of batch.messages) {
+						this.#notifySender(message, drop, batch.reason, batch.instance.conversation);
+					}
 					return;
 				}
 				// It leaves the batch before it goes out: if the recipient cannot answer it yet, it comes back through
 				// holdUndelivered and is held anew.
 				const message = batch.messages.shift();
 				if (!message) continue;
-				if ((await this.#redeliver(message, batch.reason)) === "transition") {
+				if ((await this.#redeliver(message, batch.reason, batch.instance.conversation)) === "transition") {
 					const rest = [message, ...batch.messages];
 					batch.messages = [];
 					this.#holdUntilAdmitted(to, batch, rest);
@@ -1159,6 +1171,9 @@ export class IrcBus implements IrcBusApi {
 	 * still roll back to that conversation. Nothing was delivered and nothing is dropped, so a held report keeps its
 	 * claim on the job's result. They go out again once the session admits messages again
 	 * ({@link AgentSessionHandle.waitForIrcAdmission}); a committed change then drops them as another conversation's.
+	 * The wait is armed in the module-load context ({@link inLoadContext}), as the held timer is ({@link #armHeldTimer}):
+	 * a replay runs in whatever claimed the batch, a peer's send from its tool call included, and the wait would keep
+	 * that peer's agent until the change ends. Its delivery logs under the held conversation's session id.
 	 */
 	#holdUntilAdmitted(to: string, batch: HeldDelivery, messages: readonly IrcMessage[]): void {
 		let held = this.#held.get(to);
@@ -1174,8 +1189,12 @@ export class IrcBus implements IrcBusApi {
 		}
 		for (const message of messages) this.#inSendOrder(held, message);
 		const waiting = held;
-		void this.#admissionOf(to).then(() => {
-			if (this.#held.get(to) === waiting) this.deliverHeld(to);
+		const sessionId = held.instance.conversation;
+		inLoadContext(() => {
+			void this.#admissionOf(to).then(() => {
+				if (this.#held.get(to) !== waiting) return;
+				logger.withContext(sessionId === undefined ? {} : { sessionId }, () => this.deliverHeld(to));
+			});
 		});
 	}
 
@@ -1248,7 +1267,7 @@ export class IrcBus implements IrcBusApi {
 			}
 		} catch (error) {
 			logger.warn("IrcBus: a held message's recipient could not take its write", {
-				id: message.id,
+				...heldLogFields(message, held.instance.conversation),
 				error: String(error),
 			});
 			return false;
@@ -1268,7 +1287,10 @@ export class IrcBus implements IrcBusApi {
 			// ({@link isInstanceChangedRefusal}) does so here too.
 			if (kept !== "held") return { error: `${admissionClosedLead(to)}${kept.failed}` };
 		} catch (error) {
-			logger.warn("IrcBus: a held message's transcript write failed", { id: message.id, error: String(error) });
+			logger.warn("IrcBus: a held message's transcript write failed", {
+				...heldLogFields(message, held.instance.conversation),
+				error: String(error),
+			});
 			return { error: `The recipient's transcript could not keep the message: ${String(error)}` };
 		}
 		if (this.#held.get(to) !== held) return false;
@@ -1337,17 +1359,32 @@ export class IrcBus implements IrcBusApi {
 		return unanswered;
 	}
 
-	/** Delivers what is held for `to` once its stop's end passes. */
+	/**
+	 * Delivers what is held for `to` once its stop's end passes. The bus is process-wide, and a timer keeps the async
+	 * context it is set in, every store of it, until it runs. A stopped subagent hands its messages back inside its own
+	 * log context, whose `sessionId` getter reaches its session manager, its transcript and its session, and inside
+	 * whatever delivered the message that woke it: a peer's tool execution, whose owner is that peer's agent. Armed
+	 * there, the timer would keep the parked subagent, or the finished peer, in memory until the stop ends, up to an
+	 * hour. So it is armed in the module-load context ({@link inLoadContext}) and carries plain values only: the
+	 * recipient's name and the session id of the conversation that took the messages, which the delivery logs under
+	 * as the subagent's own log context named it.
+	 */
 	#armHeldTimer(to: string, held: HeldDelivery): void {
 		clearTimeout(held.timer);
 		const retryAtMs = held.retryAtMs;
-		const timer = setTimeout(
-			() => {
-				if (this.#held.get(to) !== held) return;
-				if (Date.now() < retryAtMs) this.#armHeldTimer(to, held);
-				else this.deliverHeld(to);
-			},
-			Math.min(Math.max(0, retryAtMs - Date.now()), MAX_TIMER_DELAY_MS),
+		const timer = inLoadContext(() =>
+			setTimeout(
+				() => {
+					if (this.#held.get(to) !== held) return;
+					if (Date.now() < retryAtMs) {
+						this.#armHeldTimer(to, held);
+						return;
+					}
+					const sessionId = held.instance.conversation;
+					logger.withContext(sessionId === undefined ? {} : { sessionId }, () => this.deliverHeld(to));
+				},
+				Math.min(Math.max(0, retryAtMs - Date.now()), MAX_TIMER_DELAY_MS),
+			),
 		);
 		timer.unref?.();
 		held.timer = timer;
@@ -1359,7 +1396,7 @@ export class IrcBus implements IrcBusApi {
 		if (!held) return;
 		this.#held.delete(to);
 		clearTimeout(held.timer);
-		for (const message of held.messages) this.#notifySender(message, drop, held.reason);
+		for (const message of held.messages) this.#notifySender(message, drop, held.reason, held.instance.conversation);
 	}
 
 	/** After `to` was removed: what is held for it is kept aside ({@link #orphans}), and each sender is told. */
@@ -1376,7 +1413,9 @@ export class IrcBus implements IrcBusApi {
 		const orphans = this.#orphans.get(to) ?? [];
 		orphans.push({ ...batch, messages: [...batch.messages], timer: undefined });
 		this.#orphans.set(to, orphans);
-		for (const message of batch.messages) this.#notifySender(message, { kind: "closed" }, batch.reason);
+		for (const message of batch.messages) {
+			this.#notifySender(message, { kind: "closed" }, batch.reason, batch.instance.conversation);
+		}
 	}
 
 	/**
@@ -1415,7 +1454,7 @@ export class IrcBus implements IrcBusApi {
 	 * `wakeRelay`, so it draws no automatic reply and asks nothing. None for a message that asked nothing (a relay, a
 	 * progress note, a broadcast leg), and none to a sender that is gone or killed, which a notice must not reopen.
 	 */
-	#notifySender(message: IrcMessage, drop: HeldDrop, reason: string): void {
+	#notifySender(message: IrcMessage, drop: HeldDrop, reason: string, sessionId: string | undefined): void {
 		if (message.wakeRelay || message.progress || message.broadcast) return;
 		const sender = this.#registry.get(message.from);
 		if (!sender || sender.status === "aborted") return;
@@ -1432,10 +1471,16 @@ export class IrcBus implements IrcBusApi {
 		}).then(
 			receipt => {
 				if (receipt.outcome !== "failed") return;
-				logger.warn("IrcBus: a held message's notice was not delivered", { id: message.id, error: receipt.error });
+				logger.warn("IrcBus: a held message's notice was not delivered", {
+					...heldLogFields(message, sessionId),
+					error: receipt.error,
+				});
 			},
 			(error: unknown) => {
-				logger.warn("IrcBus: a held message's notice was not delivered", { id: message.id, error: String(error) });
+				logger.warn("IrcBus: a held message's notice was not delivered", {
+					...heldLogFields(message, sessionId),
+					error: String(error),
+				});
 			},
 		);
 	}
@@ -1445,9 +1490,14 @@ export class IrcBus implements IrcBusApi {
 	 * recipient dropped them, so the question is open until the recipient answers. A failed delivery tells the sender,
 	 * and never leaves the message in a mailbox. One the recipient's session refused while a transition changes its
 	 * conversation answers `transition` instead, and its caller holds it again, up to {@link REFUSED_REPORT_RESENDS}
-	 * times for one message; past that its sender is told it failed.
+	 * times for one message; past that its sender is told it failed. `sessionId`: the held conversation's, which a
+	 * warning names.
 	 */
-	async #redeliver(message: IrcMessage, reason: string): Promise<"transition" | undefined> {
+	async #redeliver(
+		message: IrcMessage,
+		reason: string,
+		sessionId: string | undefined,
+	): Promise<"transition" | undefined> {
 		const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
 		this.#inFlight.add(flight);
 		this.#redelivering.add(message);
@@ -1467,7 +1517,12 @@ export class IrcBus implements IrcBusApi {
 				this.#transitionRefusals.set(message, refusals + 1);
 				return "transition";
 			}
-			this.#notifySender(message, { kind: "failed", error: receipt.error ?? "The delivery failed." }, reason);
+			this.#notifySender(
+				message,
+				{ kind: "failed", error: receipt.error ?? "The delivery failed." },
+				reason,
+				sessionId,
+			);
 			return undefined;
 		}
 		// As a send records them: an agent forgotten during the delivery records nothing unless its sent marks are held.

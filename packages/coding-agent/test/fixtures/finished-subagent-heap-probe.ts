@@ -45,8 +45,10 @@ const spawns = spawnArg !== "0";
  *   more turn, and it parks again.
  * - `cooldown`: finish and park; then the model cools for {@link COOLDOWN_MS} (past `retry.maxDelayMs`, which these
  *   scenarios set to 1 s), each gets a message from the parent (its wake turn ends on a route stop, no request sent)
- *   and a second one after that stop; then the cooldown ends by its time, as a rate limit's does (nothing clears it),
- *   and the IRC bus's timer delivers what it held. The stub counts every request that lands before that end.
+ *   and a second one after that stop; once every subagent parked again, while the IRC bus holds what each stop
+ *   handed back (its timer armed for the cooldown's end), the batch's held reading ({@link heldHeap}); then the
+ *   cooldown ends by its time, as a rate limit's does (nothing clears it), and the IRC bus's timer delivers what it
+ *   held. The stub counts every request that lands before that end.
  * - `cooldown-peer` (default, the failing row): as `cooldown`, but the batch's first subagent sends both messages
  *   to each other subagent of the batch at once (a peer's messages, not the parent's), so the second reaches each
  *   while the wake turn the first started runs.
@@ -203,6 +205,25 @@ interface HeapReading {
 	 * (each module evaluation makes one), the evaluations, factory calls and distinct `session_start` cwds so far.
 	 */
 	marker: { live: number; evaluations: number; bindings: number; cwds: number } | null;
+	/** In the cooldown scenarios: the reading taken while the bus holds what the batch's stops handed back. */
+	held?: HeldReading;
+}
+
+/**
+ * The cooldown scenarios' second reading of a batch ({@link heldHeap}): every subagent parked, while the IRC bus still
+ * holds the messages each wake turn's route stop handed back, its timer armed for the cooldown's end.
+ */
+interface HeldReading {
+	/** Subagents started so far, as {@link HeapReading.subagents}. */
+	subagents: number;
+	/** The smallest `heapStats().heapSize` over the settle window. */
+	heapSize: number;
+	/** Subagent sessions observed while live that were still reachable at the reading. */
+	liveSubagentSessions: number;
+	/** The messaged subagents the bus held messages for at the reading's end; all of them, or the probe threw. */
+	heldFor: number;
+	/** How long before the cooldown's end the reading ended, in ms. */
+	msLeft: number;
 }
 
 interface MemoryPoint {
@@ -509,12 +530,12 @@ async function minTranscriptBytes(): Promise<number> {
 /**
  * Polls with forced collections, each from fresh event-loop turns so FinalizationRegistry callbacks and late
  * disposal run between them, for at least {@link SETTLE_MS} and until no observed subagent session is reachable
- * (or {@link RELEASE_DEADLINE_MS} more passed), and keeps the smallest heap seen.
+ * (or {@link RELEASE_DEADLINE_MS} more passed, or `releaseBy`, epoch ms, came first), and keeps the smallest heap seen.
  */
-async function settledHeap(subagents: number): Promise<HeapReading> {
+async function settledHeap(subagents: number, releaseBy = Number.POSITIVE_INFINITY): Promise<HeapReading> {
 	let heapSize = Number.POSITIVE_INFINITY;
 	const settleDeadline = Date.now() + SETTLE_MS;
-	const releaseDeadline = settleDeadline + RELEASE_DEADLINE_MS;
+	const releaseDeadline = Math.min(settleDeadline + RELEASE_DEADLINE_MS, releaseBy);
 	for (;;) {
 		for (let round = 0; round < 4; round++) {
 			await Bun.sleep(0);
@@ -595,18 +616,57 @@ async function send(from: string, ids: readonly string[], message: string): Prom
 	return results.filter(result => result.isError);
 }
 
-/** In the cooldown scenarios: how long the model cools from the first message; every wake turn must stop before. */
-const COOLDOWN_MS = 60_000;
+/**
+ * In the cooldown scenarios: how long the model cools from the first message. Every wake turn must stop before it
+ * ends, and the held reading ({@link heldHeap}) must end {@link HELD_READING_MARGIN_MS} before it.
+ */
+const COOLDOWN_MS = 90_000;
+
+/** How long before the cooldown's end the held reading must end: the bus's timers deliver at that end. */
+const HELD_READING_MARGIN_MS = 5_000;
 
 /** In the peer scenarios: the subagents the batch's first one messaged, which each owe both its messages an answer. */
 const messagedTo: string[] = [];
 
 /**
- * The `cooldown` scenarios: cools the stub model for {@link COOLDOWN_MS} (the stub counts what lands before its end),
- * sends the messages, and waits for every wake turn to end on its route stop; then waits for the cooldown to end by
- * its time, and until each message the IRC bus held through it is delivered and answered.
+ * The cooldown scenarios' held reading, before the cooldown's end: once every subagent parked, the heap after forced
+ * collections, while the bus holds what each wake turn's stop handed back (its timer armed for that end). Not
+ * {@link waitForPark}, which waits for the bus too, so until the end. Throws when the reading cannot end
+ * {@link HELD_READING_MARGIN_MS} before the end with the bus holding messages for each of `held`: it would read
+ * something else then.
  */
-async function cooldown(ids: readonly string[]): Promise<void> {
+async function heldHeap(held: readonly string[], cooldownEnd: number): Promise<HeldReading> {
+	const readBy = cooldownEnd - HELD_READING_MARGIN_MS;
+	const unsettled = () => subagentRefs().filter(ref => ref.status !== "parked" || ref.session !== null);
+	while (unsettled().length > 0) {
+		observeLiveSessions();
+		if (Date.now() >= readBy) {
+			const states = unsettled().map(ref => `${ref.id}:${ref.status}`);
+			throw new Error(
+				`${states.length} subagents not parked before the held reading: ${states.slice(0, 10).join(" ")}`,
+			);
+		}
+		await Bun.sleep(50);
+	}
+	const reading = await settledHeap(started, readBy);
+	const msLeft = cooldownEnd - Date.now();
+	const heldFor = held.filter(id => bus().hasPendingDeliveries(id)).length;
+	if (msLeft <= 0 || heldFor !== held.length) {
+		throw new Error(
+			`the held reading ended with the bus holding messages for ${heldFor} of ${held.length} messaged subagents, ${msLeft} ms before the cooldown's end`,
+		);
+	}
+	const { subagents, heapSize, liveSubagentSessions } = reading;
+	return { subagents, heapSize, liveSubagentSessions, heldFor, msLeft };
+}
+
+/**
+ * The `cooldown` scenarios: cools the stub model for {@link COOLDOWN_MS} (the stub counts what lands before its end),
+ * sends the messages, and waits for every wake turn to end on its route stop; takes the held reading
+ * ({@link heldHeap}), which it returns; then waits for the cooldown to end by its time, and until each message the IRC
+ * bus held through it is delivered and answered.
+ */
+async function cooldown(ids: readonly string[]): Promise<HeldReading> {
 	const parentId = session.getAgentId() ?? "main";
 	const peer = scenario === "cooldown-peer" || scenario === "cooldown-peer-serial";
 	const together = scenario === "cooldown-peer" || scenario === "cooldown-together";
@@ -638,12 +698,14 @@ async function cooldown(ids: readonly string[]): Promise<void> {
 	// A wake turn that started after the end found the route instead of stopping: the scenario did not happen.
 	if (Date.now() >= cooldownEnd) throw new Error(`the wake turns outlasted the ${COOLDOWN_MS} ms cooldown`);
 	if (peer) messagedTo.push(...to);
+	const held = await heldHeap(to, cooldownEnd);
 	// At the end, the bus's timer delivers what each stop handed back: each subagent that held a message revives and
 	// answers it, and its answer may revive the sender.
 	await Bun.sleep(cooldownEnd - Date.now());
 	await waitUntil("the held messages' delivery", () => !bus().hasPendingDeliveries());
 	await Bun.sleep(1_000);
 	await waitUntil("the answers after the cooldown", () => noSubagentRunning() && !bus().hasPendingDeliveries());
+	return held;
 }
 
 /**
@@ -760,9 +822,10 @@ for (const [batch, size] of batches.entries()) {
 		await waitForFinished(started);
 		await session.waitForIdle();
 	}
+	let held: HeldReading | undefined;
 	if (spawns && cooling) {
 		await waitForPark(idleTtlMs + PARK_WAIT_MS);
-		await cooldown(ids);
+		held = await cooldown(ids);
 	}
 	if (spawns && scenario === "compaction-message") await compactionMessage(ids);
 	if (spawns && scenario === "revived") {
@@ -806,6 +869,7 @@ for (const [batch, size] of batches.entries()) {
 		...(unparkedEarly === undefined ? {} : { unparkedEarly }),
 		...(parkRss === undefined ? {} : { parkRss }),
 		...(TRIM ? { trimmed: await trimmedReading() } : {}),
+		...(held === undefined ? {} : { held }),
 	});
 }
 await censusWorker?.terminate();
