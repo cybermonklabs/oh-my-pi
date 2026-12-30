@@ -1544,7 +1544,7 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
  * (`reason: "revive"`, result discarded); and with an empty `prompt` before a run that a message starts
  * rather than a prompt: an agent-attributed custom message that triggers a turn, an IRC wake, a background
  * result, agent messages alone that start a run, or a continuation after its turn ended
- * (`reason: "wake"`: `systemPrompt` governs that run, `message` is ignored).
+ * (`reason: "wake"`: `systemPrompt` governs that run, `message` is ignored). Synthetic continuations never fire it.
  */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
