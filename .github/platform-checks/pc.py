@@ -730,13 +730,17 @@ def report(results_dir, builds_dir, out_dir):
 
     # Clippy on the macOS and Windows head trees (clippy.py), when the clippy input names crates:
     # a platform whose result is not PASS or KNOWN fails the run. A reader that fails is named.
+    # Its record is read from the head build's folder of the attempt that job last ran in, as the
+    # build row is, and from no other attempt.
     if env.get("PC_CLIPPY"):
         try:
             import importlib.util
             spec = importlib.util.spec_from_file_location("pc_clippy", Path(__file__).resolve().parent / "clippy.py")
             pc_clippy = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(pc_clippy)
-            clippy_md, clippy_ok = pc_clippy.report(builds_dir, out_dir, env)
+            head_dirs = {p: newest_folder(builds_dir, f"pc-build-{p}-head", f"{p} / build head", run_attempt, attempts, attempts_why)
+                         for p in ("macos", "windows")}
+            clippy_md, clippy_ok = pc_clippy.report(builds_dir, out_dir, env, head_dirs)
         except Exception as e:  # noqa: BLE001 -- any failure of the reader is the run's UNKNOWN, named
             clippy_md, clippy_ok = ["## Clippy on the macOS and Windows head trees", "",
                                     f"UNKNOWN: the clippy reader failed: {type(e).__name__}: {e}", ""], False
@@ -1209,14 +1213,14 @@ def attempts_selftest():
         rows.append(("a job list without every attempt's start cannot tell", "None: the run's job list is incomplete",
                      f"{got}: {why}"))
 
-        def run_report(attempt, attempts_dir):
+        def run_report(attempt, attempts_dir, extra=None):
             legs = [{"platform": "macos", "runner": "macos-15", "tree": t, "build": "base" if t == "base" else "head",
                      "who": "user", "leg": 1, "offset": 0, "count": 1} for t in ("head", "plant", "base")]
             env = {"PC_REPEAT": "1", "PC_LEGS": "1", "PC_LEGS_JSON": json.dumps(legs),
                    "PC_BUILDS_JSON": json.dumps([{"platform": "macos", "runner": "macos-15", "tree": t} for t in ("head", "base")]),
                    "PC_HEAD": head, "PC_BASE": base, "PC_PLANT": plant, "PC_PLANT_TREE": planted, "PC_CRATES": "pi-shell",
                    "PC_FILTER": "all()", "PC_RETRIES": "0", "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false",
-                   "PC_FLAKY_PASSES": "false", "GITHUB_RUN_ATTEMPT": str(attempt), "PC_ATTEMPTS_DIR": str(attempts_dir)}
+                   "PC_FLAKY_PASSES": "false", "GITHUB_RUN_ATTEMPT": str(attempt), "PC_ATTEMPTS_DIR": str(attempts_dir), **(extra or {})}
             saved = {k: os.environ.get(k) for k in env}
             os.environ.update(env)
             out = root / f"report-{attempt}-{Path(attempts_dir).name}"
@@ -1247,6 +1251,24 @@ def attempts_selftest():
         rows.append(("re-run without the job list: the newest artifact, and the report says it could not tell",
                      "| macos / test base user 1 | 1 | found; the attempt it last ran in is UNKNOWN",
                      next((l for l in md.splitlines() if l.startswith("| macos / test base user 1 |")), "no row")))
+        # Clippy reads the head build of the attempt that job last ran in (2), never attempt 1's
+        # record: attempt 2 left none, so macOS reads UNKNOWN (a review's probe read attempt 1's PASS).
+        clippy_dir = root / "builds" / "pc-build-macos-head-a1" / "clippy"
+        clippy_dir.mkdir()
+        (clippy_dir / "record.json").write_text(json.dumps({"platform": "macos", "sha": head, "attempt": "1", "known": "absent"}),
+                                                encoding="utf-8")
+        clippy_env = {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "macos"}
+        v, md = run_report(3, att, clippy_env)
+        rows.append(("re-run: clippy reads the head build's attempt 2, which left no record, not attempt 1's",
+                     "- macos: **UNKNOWN** (no clippy record from attempt 2: the head build job did not run its clippy step, or the "
+                     "scan refused its logs); read from pc-build-macos-head-a2",
+                     next((l for l in md.splitlines() if l.startswith("- macos: ")), "no line")))
+        v, md = run_report(3, root / "no-such-dir", clippy_env)
+        rows.append(("re-run without the job list: clippy says it could not tell the attempt",
+                     "- macos: **UNKNOWN** (the attempt it last ran in is UNKNOWN (the run's job list was not read",
+                     next((l for l in md.splitlines() if l.startswith("- macos: ")), "no line")))
+        (clippy_dir / "record.json").unlink()
+        clippy_dir.rmdir()
         v, md = run_report(1, root / "no-such-dir")
         rows.append(("first attempt: attempt 1 only, no attempts section",
                      "no attempts section; UNKNOWN (no test list: no archive, the list failed, or the leg did not run) "
