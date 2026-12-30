@@ -74,6 +74,22 @@ fn directory<'a>(cwd: Option<&'a Path>, env: &'a Env) -> Option<&'a Path> {
 		.or_else(|| env.get("HOME").map(Path::new))
 }
 
+/// Makes `command`'s program keep no descriptor of this process above the
+/// standard three ([`Seal`]). Its hook runs after those `command` already
+/// has, before those added later: a hook that forks again after it hands the
+/// marked descriptors on.
+pub(crate) fn seal_on_exec(command: &mut Command) {
+	let mut seal = Seal::new();
+	// SAFETY: the hook runs in the forked child before `exec` and makes only
+	// async-signal-safe system calls on memory reserved before the fork.
+	unsafe {
+		command.pre_exec(move || {
+			seal.apply();
+			Ok(())
+		});
+	}
+}
+
 /// Signals there are (numbered from 1).
 #[cfg(target_os = "linux")]
 const SIGNALS: libc::c_int = 65;

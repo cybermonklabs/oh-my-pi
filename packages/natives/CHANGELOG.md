@@ -11,6 +11,7 @@
 ### Fixed
 
 - Fixed a background command whose redirection open waits (`cmd < fifo &` in the bash shell) holding the shell's other pipes, and descriptors its own redirections close, until the open finished; a bad redirection after that open no longer leaves the FIFO's reader waiting forever.
+- Fixed `spawnRaw()` and `spawnBreakaway()` children (the omp daemon, its supervised units and its workers) keeping open every descriptor their starter held without close-on-exec, such as the lock `flock(1)` hands its command, for as long as they ran.
 
 ## [19.9.0] - 2026-12-29
 
