@@ -190,6 +190,43 @@ describe("notices of a changed system prompt", () => {
 		expect(continuesCachedPrompt(next, later)).toBe(true);
 	}, 60_000);
 
+	it("tells a context file changed while no process ran in the first turn an extension message starts", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			send("first"),
+		);
+		// An extension's message starts each turn of the resumed process: no person writes.
+		const resumed = await runProcess(
+			dir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			live.sessionFile,
+			async session => {
+				for (const text of ["second", "third"]) {
+					await session.sendCustomMessage(
+						{ customType: "extension-message", content: text, display: true, attribution: "agent" },
+						{ triggerTurn: true },
+					);
+					await session.waitForIdle();
+				}
+			},
+		);
+
+		const [stored] = live.requests;
+		const [first, next] = resumed.requests;
+		if (!stored || !first || !next) throw new Error("Expected both processes' requests");
+		expect(continuesCachedPrompt(stored, first)).toBe(true);
+		const notices = promptChangeNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
+		expect(notices[0]).not.toContain("Build with make.");
+		// Told once.
+		expect(promptChangeNotices(next)).toEqual(notices);
+	}, 60_000);
+
 	it("tells nothing after a restart that changed nothing", async () => {
 		const dir = tempDir();
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());

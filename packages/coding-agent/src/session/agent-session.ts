@@ -14016,7 +14016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation> | undefined => {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
-		if (!first) return undefined;
+		if (!first) return this.#tools.promptChangeNoticeMayBeDue ? this.#withPromptChangeNotice() : undefined;
 		const text: string[] = [];
 		const images: ImageContent[] = [];
 		for (const message of userMessages) {
@@ -14039,8 +14039,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#commitOnDelivery(preparation, messages, promptText);
+		return this.#withPromptChangeNotice(this.#commitOnDelivery(preparation, messages, promptText));
 	};
+
+	/**
+	 * Tells a held prompt change after a delivered queued batch, whoever queued it: a person's batch prepared the
+	 * notice with its turn's preparation (`pending`); a batch an agent or an extension queued prepares it here.
+	 */
+	async #withPromptChangeNotice(pending?: Promise<QueuedMessagePreparation>): Promise<QueuedMessagePreparation> {
+		const preparation = pending ? await pending : undefined;
+		if (!pending) await this.#tools.preparePromptChangeNotice();
+		return {
+			commit: () => {
+				const additional = preparation ? preparation.commit() : [];
+				if (additional === undefined) return undefined;
+				const notice = this.#tools.takePromptChangeNotice();
+				return notice ? [...additional, notice] : additional;
+			},
+		};
+	}
 
 	/**
 	 * Finish a queued batch when it is delivered: apply `chillax`, so a steer relaxes the running
@@ -14635,7 +14652,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
-			const promptChangeNotice = isUserQueuedMessage(message) ? this.#tools.takePromptChangeNotice() : undefined;
+			// Changed rules may not wait for a person, as tool and skill notices do: every turn start tells them.
+			const promptChangeNotice = this.#tools.takePromptChangeNotice();
 			const recoveryNotice = isUserAuthoredQueuedMessage(message) ? this.#snapcompactRecoveryNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
 			const toldRosterWithPrompt = this.#tools.toldRoster;
@@ -16015,7 +16033,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal,
 		sessionGeneration: number,
 	): Promise<AgentMessage[] | undefined> {
-		if (!isUserAuthoredQueuedMessage(message)) return [message];
+		if (!isUserAuthoredQueuedMessage(message)) {
+			// Unprepared still tells a held prompt change, ahead of the message as a prompt's turn does.
+			await this.#tools.preparePromptChangeNotice();
+			const notice = this.#tools.takePromptChangeNotice();
+			return notice ? [notice, message] : [message];
+		}
 		const images =
 			typeof message.content === "string"
 				? []
@@ -16041,7 +16064,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
 			return undefined;
 		}
-		return [message, ...preparedMessages];
+		const notice = this.#tools.takePromptChangeNotice();
+		return notice ? [notice, message, ...preparedMessages] : [message, ...preparedMessages];
 	}
 
 	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
