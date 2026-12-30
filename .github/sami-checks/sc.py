@@ -5235,7 +5235,8 @@ def selftest():
     def wrapper_unit(passes, folded=False, stale_copy=False, keep=None, filt="all()", gvisor=False, keep_from=0):
         """(the unit's result, its directory, how many times nextest ran) after nextest.sh runs builtins pi-builtins
         runner, or with GVISOR after gvisor-run.sh's builtins part runs as root (outside gVisor: its scratch paths moved,
-        and FOLDED the outcome of its fold probe). PASSES: what each nextest call does in turn, (exit, report or None: no
+        after the functions and result directories the script makes above that part, and FOLDED the outcome of its fold
+        probe). PASSES: what each nextest call does in turn, (exit, report or None: no
         report), the last again for any call after it. FOLDED: SC_FOLDED is test(folded_case), so each attempt is two
         passes and its report is the two passes' merged one. STALE_COPY: a passing report of the unit's shape already
         at the first retry's report, which the removal takes. KEEP: a report no removal takes (neither the scripts' rm
@@ -5325,14 +5326,19 @@ def selftest():
                 "        return f(p, *a, **k)\n    return g\n\n\nos.remove, os.unlink = refuse(os.remove), refuse(os.unlink)\n")
             env["PYTHONPATH"] = py
         if gvisor:
-            body = open(os.path.join(tool, "gvisor-run.sh"), encoding="utf-8").read().split("cfg=/scratch/nextest-tool.toml", 1)[1]
+            above, body = open(os.path.join(tool, "gvisor-run.sh"), encoding="utf-8").read().split("cfg=/scratch/nextest-tool.toml", 1)
+            # What the script makes above that part for every part, as the real run has it: each function it defines
+            # (the builtins part may call one) and each directory of the results it makes.
+            made = "".join(m[0] for m in re.finditer(r'^(?:[A-Za-z_]\w*\(\) \{\n.*?^\}\n|mkdir -p "\$res/[^\n]*\n)', above,
+                                                     re.M | re.S))
             prefix, rest = body.split("folds=no\n", 1)
             body = ("cfg=/scratch/nextest-tool.toml" + prefix + f"folds={'yes' if folded else 'no'}\n# unit JUNIT:"
                     + rest.split("# unit JUNIT:", 1)[1]).replace("/scratch/", os.path.join(w, "scratch") + "/")
             script = os.path.join(w, "gvisor-builtins.sh")
             open(script, "w").write(
                 f"set -uo pipefail\nwho=root\nres='{w}/sc/res'\ntool='{tool}'\nknown='{w}/tree/.github/sami-checks/known-failures.txt'\n"
-                f"mkdir -p \"$res/logs\"\nas=()\nenvv=(PATH=\"$SC_TEST_PATH\")\ntmp='{w}/scratch/normal'\nfold='{w}/scratch/fold'\n" + body)
+                f"mkdir -p \"$res/logs\"\nas=()\nenvv=(PATH=\"$SC_TEST_PATH\")\ntmp='{w}/scratch/normal'\nfold='{w}/scratch/fold'\n"
+                + made + body)
             env["SC_TEST_PATH"] = env["PATH"]
             cmd, out = ["bash", script], os.path.join(w, "sc", "res", "gv-builtins.json")
         else:
