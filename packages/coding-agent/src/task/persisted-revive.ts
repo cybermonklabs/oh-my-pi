@@ -518,6 +518,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
+		// The child keeps its own project's cwd but builds on the root's live inputs, which serve `cwd`: where the
+		// two differ, its mask also loads the root project's secrets, so the values of neither project go out.
+		const secretsProjectDirs =
+			normalizePathForComparison(reopened.getCwd()) === normalizePathForComparison(cwd) ? undefined : [cwd];
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
 			init.skills &&
@@ -528,6 +532,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			}));
 		({ session } = await createAgentSession({
 			cwd,
+			secretsProjectDirs,
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
