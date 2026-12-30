@@ -78,15 +78,11 @@ describe("RPC goal command", () => {
 		persist?: boolean;
 		restrict?: boolean;
 		memory?: "mnemopi";
-<<<<<<< HEAD
 		headless?: boolean;
-||||||| 571236a1085b
-=======
 		typedRace?: "reopen";
 		withdrawGoalStatus?: "active" | "paused" | "dropped";
 		withdrawGoalBudget?: number;
 		scopeHold?: "context" | "budget" | "deferred" | "maintenance" | "input";
->>>>>>> 899836acd5f0
 	}): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
 		const flag = (on?: boolean) => (on ? "1" : "0");
@@ -102,15 +98,11 @@ describe("RPC goal command", () => {
 				GOAL_RPC_PERSIST: flag(options.persist),
 				GOAL_RPC_RESTRICT: flag(options.restrict),
 				GOAL_RPC_MEMORY: options.memory ?? "",
-<<<<<<< HEAD
 				GOAL_RPC_HEADLESS: flag(options.headless),
-||||||| 571236a1085b
-=======
 				GOAL_RPC_TYPED_RACE: options.typedRace ?? "",
 				GOAL_RPC_WITHDRAW_GOAL_STATUS: options.withdrawGoalStatus ?? "",
 				GOAL_RPC_WITHDRAW_GOAL_BUDGET: options.withdrawGoalBudget?.toString() ?? "",
 				GOAL_RPC_SCOPE_HOLD: options.scopeHold ?? "",
->>>>>>> 899836acd5f0
 			},
 		});
 		await client.start();
@@ -543,7 +535,6 @@ describe("RPC goal command", () => {
 		expect(results).toEqual([false]);
 	}, 30_000);
 
-<<<<<<< HEAD
 	test("/goal and /guided-goal are listed over RPC", async () => {
 		const rpc = await start({ continuation: false });
 		const names = (await rpc.getAvailableCommands()).map(command => command.name);
@@ -561,15 +552,17 @@ describe("RPC goal command", () => {
 		expect(await userTexts(rpc)).toEqual(["ship it"]);
 		expect(await continuationCount(rpc)).toBe(0);
 
-		// Budget changes apply to the active goal; an invalid budget leaves it as it is.
+		// Budget changes apply to the active goal; an invalid budget is refused and leaves it as it is.
 		await rpc.prompt("/goal budget 5000");
 		expect((await rpc.getState()).goal?.goal.tokenBudget).toBe(5000);
 		await rpc.prompt("/goal budget off");
 		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
-		await rpc.prompt("/goal budget 0");
-		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
-		await rpc.prompt("/goal budget 12k");
-		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
+		for (const invalid of ["/goal budget 0", "/goal budget 12k"]) {
+			expect(await rejectionOf(rpc.prompt(invalid))).toMatchObject({
+				message: expect.stringContaining("Goal budget must be a positive integer or `off`."),
+			});
+			expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
+		}
 
 		// `set` replaces the active goal and runs the new objective once.
 		await untilSettled(rpc, "/goal set", () => rpc.prompt("/goal set new thing"));
@@ -581,7 +574,9 @@ describe("RPC goal command", () => {
 		state = await rpc.getState();
 		expect(state.goal?.goal.status).toBe("paused");
 		expect(toolsOf(state)).toEqual(toolsBefore);
-		await rpc.prompt("/goal other");
+		expect(await rejectionOf(rpc.prompt("/goal other"))).toMatchObject({
+			message: expect.stringContaining("Resume the current goal first"),
+		});
 		expect((await rpc.getState()).goal?.goal).toMatchObject({ objective: "new thing", status: "paused" });
 		expect(await userTexts(rpc)).toEqual(["ship it", "new thing"]);
 
@@ -635,7 +630,7 @@ describe("RPC goal command", () => {
 		await withTimeout(stalled.promise, 10_000, "First run's model call never started");
 
 		// Refused before any goal change: no goal, no goal tool.
-		await rpc.prompt("/goal ship it");
+		expect(await rejectionOf(rpc.prompt("/goal ship it"))).toMatchObject({ message: expect.stringContaining("busy") });
 		await rpc.prompt("/guided-goal ship it");
 		let state = await rpc.getState();
 		expect(state.goal).toBeNull();
@@ -663,7 +658,9 @@ describe("RPC goal command", () => {
 
 	test("plan mode refuses /goal and /guided-goal", async () => {
 		const rpc = await start({ continuation: false, plan: true });
-		await rpc.prompt("/goal ship it");
+		expect(await rejectionOf(rpc.prompt("/goal ship it"))).toMatchObject({
+			message: expect.stringContaining("Exit plan mode"),
+		});
 		await rpc.prompt("/guided-goal ship it");
 		const state = await rpc.getState();
 		expect(state.goal).toBeNull();
@@ -710,8 +707,8 @@ describe("RPC goal command", () => {
 		const rpc = await start({ continuation: false, headless: true });
 		await rpc.prompt("/plan on");
 		expect((await rpc.getState()).planModeEnabled).toBe(false);
-||||||| 571236a1085b
-=======
+	}, 30_000);
+
 	test.each([
 		{ transition: "abort", replace: false },
 		{ transition: "switch", replace: false },
@@ -1100,7 +1097,6 @@ describe("RPC goal command", () => {
 			rpc.promptAndWait("/goaltest-release"),
 		);
 		expect(await userInputs(rpc)).toEqual([{ text: "First run stalls", tag: undefined }]);
->>>>>>> 899836acd5f0
 	}, 30_000);
 });
 
@@ -1109,19 +1105,16 @@ describe("RpcGoalController continuation gate", () => {
 	const hostInput = { type: "message_start", message: { role: "user", content: [] } } as unknown as AgentSessionEvent;
 	const C = "goal-continuation";
 
-<<<<<<< HEAD
 	/**
 	 * A session with an active goal; `admit` answers each continuation (default: record and accept),
-	 * `blocked` is the controller's continuation gate (an active loop).
+	 * `blocked` is the controller's continuation gate (an active loop), and `onDropNotification` runs
+	 * after a drop has cleared the goal and notified the controller.
 	 */
-	function fakeSession(admit?: (customType: string) => Promise<boolean>, blocked?: () => boolean) {
-||||||| 571236a1085b
-	/** A session with an active goal; `admit` answers each continuation (default: record and accept). */
-	function fakeSession(admit?: (customType: string) => Promise<boolean>) {
-=======
-	/** A session with an active goal; `admit` answers each continuation (default: record and accept). */
-	function fakeSession(admit?: (customType: string) => Promise<boolean>, onDropNotification?: () => Promise<void>) {
->>>>>>> 899836acd5f0
+	function fakeSession(
+		admit?: (customType: string) => Promise<boolean>,
+		blocked?: () => boolean,
+		onDropNotification?: () => Promise<void>,
+	) {
 		let state: GoalModeState | undefined = goalState("o");
 		const admitted: string[] = [];
 		let idle = Promise.withResolvers<void>();
@@ -1216,13 +1209,7 @@ describe("RpcGoalController continuation gate", () => {
 					await resumed.promise;
 					return state;
 				},
-<<<<<<< HEAD
 				// Like GoalRuntime, these install the new state in the session themselves.
-||||||| 571236a1085b
-				createGoal: async ({ objective }: { objective: string }) => goalState(objective, "active", "g2"),
-				resumeGoal: async () => goalState(state!.goal.objective),
-=======
->>>>>>> 899836acd5f0
 				createGoal: async ({ objective }: { objective: string }) => {
 					state = goalState(objective, "active", "g2");
 					return state;
@@ -1300,7 +1287,7 @@ describe("RpcGoalController continuation gate", () => {
 	test("structured goal drop refuses a response from the transcript switched in during notification", async () => {
 		const committed = Promise.withResolvers<void>();
 		const finishNotification = Promise.withResolvers<void>();
-		const fixture = fakeSession(undefined, async () => {
+		const fixture = fakeSession(undefined, undefined, async () => {
 			committed.resolve();
 			await finishNotification.promise;
 		});

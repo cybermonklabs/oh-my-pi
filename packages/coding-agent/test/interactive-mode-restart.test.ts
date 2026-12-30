@@ -65,20 +65,7 @@ describe("InteractiveMode restart", () => {
 		// The agent holds the journal's history, as a resumed session does: /move announces only moves of non-empty sessions.
 		const messages = sessionManager.buildSessionContext().messages;
 		session = new AgentSession({
-<<<<<<< HEAD
 			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages } }),
-||||||| 571236a1085b
-			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
-=======
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["test"],
-					tools: [],
-					messages: sessionManager.buildSessionContext().messages,
-				},
-			}),
->>>>>>> 899836acd5f0
 			sessionManager,
 			settings: Settings.isolated(),
 			modelRegistry,

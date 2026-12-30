@@ -108,19 +108,8 @@ it("lets close finish for a reader that keeps draining slowly past the stall dea
 		},
 	});
 	const failures: Error[] = [];
-<<<<<<< HEAD
 	const closeStallMs = 100;
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs });
-||||||| 571236a1085b
-	// Real timers: the deadline under test is the writer's own timer, raced against real file reads.
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 100 });
-=======
-	// Real timers: the deadline under test is the writer's own timer, raced against real file reads.
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), {
-		closeStallMs: 100,
-		memoryBacklogBytes: 1,
-	});
->>>>>>> 899836acd5f0
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs, memoryBacklogBytes: 1 });
 	// Lines over the 64 KiB read block: every one takes at least one separate write.
 	const lines = Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, "0")}${"x".repeat(70 * 1024)}\n`);
 	const output = lines.join("");

@@ -767,7 +767,6 @@ describe("push-to-talk mic glyph", () => {
 	});
 });
 
-<<<<<<< HEAD
 describe("push-to-talk where Tern reports holds", () => {
 	function hosted(options: ComposerOptions = {}, keys: readonly string[] = ["space"]) {
 		const made = make(options);
@@ -837,8 +836,9 @@ describe("push-to-talk where Tern reports holds", () => {
 		expect(listed()).toBeUndefined();
 		const off = hosted({}, []);
 		expect(off.listed()).toBeUndefined();
-||||||| 571236a1085b
-=======
+	});
+});
+
 // Failure mode: going back to an older user message brings that message's stored image part into
 // the draft. A stored entry comes back deep-frozen (`session/cold-entries.ts`), so a blob id kept
 // on the part itself threw "Attempting to define property on object that is not extensible" and
@@ -877,6 +877,5 @@ describe("an image that came back from a stored entry", () => {
 		} finally {
 			store.close();
 		}
->>>>>>> 899836acd5f0
 	});
 });

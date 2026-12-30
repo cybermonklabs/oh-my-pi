@@ -212,16 +212,8 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 });
 
-<<<<<<< HEAD
 // Whether a colon belongs to the id (`auto:eea`, a gateway's region rule) or starts a thinking
 // suffix (`id:high`), an extension may still register the model, so both defer.
-||||||| 571236a1085b
-// A colon inside an id (`auto:eea`, a gateway's region rule) is not a thinking suffix, so an
-// extension-registered id that has one defers too. A real thinking suffix still fails here.
-=======
-// An id may contain a literal colon, or end in a recognized thinking level.
-// A suffix miss can consult configured discovery, but does not defer to an unknown extension.
->>>>>>> 899836acd5f0
 describe("--model with a colon in a model id the startup catalog lacks", () => {
 	const tempDir = TempDir.createSync("pi-cli-colon-deferral-");
 	const authStorage = createInMemoryAuthStorage();
@@ -252,7 +244,6 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 		expect(options.modelPattern).toBe("proxy/auto:eea");
 	});
 
-<<<<<<< HEAD
 	test("defers a --provider id with a thinking suffix", async () => {
 		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(id => id === "proxy" || hasProvider(id));
@@ -262,13 +253,6 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 
 	test("still fails at once on an unknown --provider", async () => {
 		await expect(build(["--provider", "nope", "--model", "some-model:high"])).rejects.toThrow("exited with 1");
-||||||| 571236a1085b
-	test("still fails at once on an unknown id with a thinking suffix", async () => {
-		await expect(build(["--model", "ext-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
-=======
-	test("does not defer a suffixed id to an unknown extension", async () => {
-		await expect(build(["--model", "ext-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
->>>>>>> 899836acd5f0
 	});
 });
 

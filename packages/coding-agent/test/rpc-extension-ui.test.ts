@@ -218,16 +218,8 @@ describe("RPC extension UI over a live process", () => {
   }`,
 		);
 
-<<<<<<< HEAD
-	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
-		await using temp = await TempDir.create("rpc-startup-dialog-");
-||||||| 571236a1085b
-	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
-		await using temp = await TempDir.create("@rpc-startup-dialog-");
-=======
 	it("answers a dialog session_start awaits, and answers commands sent meanwhile while it waits, in order", async () => {
-		await using temp = await TempDir.create("@rpc-startup-dialog-");
->>>>>>> 899836acd5f0
+		await using temp = await TempDir.create("rpc-startup-dialog-");
 		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
 		const seen: string[] = [];

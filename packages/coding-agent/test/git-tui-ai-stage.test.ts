@@ -1,6 +1,10 @@
-<<<<<<< HEAD
-import { describe, expect, test } from "bun:test";
-import { needQuestions } from "../src/cli/git-tui/ai-stage";
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { $ } from "bun";
+import { aiStage, needQuestions } from "../src/cli/git-tui/ai-stage";
+import * as standalone from "../src/judgment/standalone";
 
 describe("needQuestions", () => {
 	test("asks about rejected units that share a name with accepted ones", () => {
@@ -14,15 +18,8 @@ describe("needQuestions", () => {
 
 	test("nothing is asked once the verification rejected every unit", () => {
 		expect(needQuestions(["+redirect(next_url)", "+let next_url = home();"], [false, false])).toEqual([]);
-||||||| 571236a1085b
-=======
-import { afterEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { $ } from "bun";
-import { aiStage } from "../src/cli/git-tui/ai-stage";
-import * as standalone from "../src/judgment/standalone";
+	});
+});
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -62,6 +59,5 @@ describe("aiStage", () => {
 			process.chdir(previousCwd);
 			await fs.rm(repo, { recursive: true, force: true });
 		}
->>>>>>> 899836acd5f0
 	});
 });

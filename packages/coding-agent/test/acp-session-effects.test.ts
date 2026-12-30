@@ -169,7 +169,6 @@ describe("concurrent ACP sessions", () => {
 	});
 });
 
-<<<<<<< HEAD
 // An `omp acp` server can run for days. Each `session/new` reads rule files from disk.
 // Rule bytes from the first session in the process must never leak into a later one.
 describe("ACP session/new rule discovery", () => {
@@ -227,8 +226,8 @@ describe("ACP session/new rule discovery", () => {
 			AgentStorage.close();
 		}
 	});
-||||||| 571236a1085b
-=======
+});
+
 describe("an ACP session the factory rejects", () => {
 	it("stops its jobs, since the server goes on serving its other sessions", async () => {
 		// If this regresses to a bare dispose, a rejected `session/new` (a bad flag value, an unknown tool) counts as the
@@ -406,5 +405,4 @@ describe("an ACP prompt the session drops", () => {
 			cleanup();
 		}
 	}, 30_000);
->>>>>>> 899836acd5f0
 });

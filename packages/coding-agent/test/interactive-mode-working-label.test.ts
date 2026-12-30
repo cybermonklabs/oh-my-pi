@@ -8,12 +8,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-<<<<<<< HEAD
-import type { EventController } from "../src/modes/controllers/event-controller";
-||||||| 571236a1085b
-=======
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
->>>>>>> 899836acd5f0
+import type { EventController } from "../src/modes/controllers/event-controller";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { assistantMessage } from "./helpers/tcodingagen17";

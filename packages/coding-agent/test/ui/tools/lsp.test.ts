@@ -6,17 +6,7 @@ import { CORPUS_NOW, corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/te
 import "../../../src/ui/styles/tools/lsp";
 import { type LspArgs, lspPresenter } from "../../../src/ui/tools/lsp";
 import { toolText } from "../../helpers/tool-text";
-<<<<<<< HEAD
-import { toolNode } from "./screens";
-||||||| 571236a1085b
-import { toolNode, toolScreenSuite } from "./presenter-corpus";
-
-toolScreenSuite("lsp", "lsp", lspPresenter);
-=======
-import { bodyNodes, toolNode, toolScreenSuite } from "./presenter-corpus";
-
-toolScreenSuite("lsp", "lsp", lspPresenter);
->>>>>>> 899836acd5f0
+import { bodyNodes, toolNode } from "./screens";
 
 function paintCall(args: LspArgs): readonly string[] {
 	const env = corpusEnvironment("dark");

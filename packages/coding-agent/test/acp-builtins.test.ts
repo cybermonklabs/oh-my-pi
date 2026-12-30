@@ -195,17 +195,11 @@ const emptySnapshot = () => ({
 const outputCases: Array<{
 	cmd: string;
 	failed?: boolean;
-<<<<<<< HEAD
-	out: Array<string | RegExp>;
-	/** Substrings the output must not contain. */
-	absent?: string[];
-||||||| 571236a1085b
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
-=======
 	/** What stopped a compaction, which the host gets with `failed`. */
 	error?: Error;
 	out: Array<string | RegExp>;
->>>>>>> 0937feb22ad2
+	/** Substrings the output must not contain. */
+	absent?: string[];
 	setup?: (t: Fake) => void;
 }> = [
 	{
@@ -302,13 +296,7 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-<<<<<<< HEAD
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
-||||||| 571236a1085b
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
-=======
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, error, out, setup }) => {
->>>>>>> 0937feb22ad2
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, error, out, absent = [], setup }) => {
 		const t = createRuntime();
 		setup?.(t);
 		expect(await run(cmd, t.runtime)).toEqual(failed ? { ...FAILED, error } : CONSUMED);
@@ -1031,16 +1019,8 @@ describe("/move", () => {
 		expect(fakeSessionManager._movedTo).toBeUndefined();
 	});
 
-<<<<<<< HEAD
-	it("disposes the session when headless workspace rollback cannot recover", async () => {
-		using target = TempDir.createSync("omp-acp-move-fatal-");
-||||||| 571236a1085b
-	it("disposes the session when headless workspace rollback cannot recover", async () => {
-		using target = TempDir.createSync("@omp-acp-move-fatal-");
-=======
 	it("disposes the session with a stop of its jobs when headless workspace rollback cannot recover", async () => {
-		using target = TempDir.createSync("@omp-acp-move-fatal-");
->>>>>>> 0937feb22ad2
+		using target = TempDir.createSync("omp-acp-move-fatal-");
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
 		const dispose = spyOn(session, "dispose");

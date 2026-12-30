@@ -27,7 +27,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
-import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -46,23 +46,9 @@ import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-r
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-<<<<<<< HEAD
-import type {
-	AgentSession,
-	AgentSessionEvent,
-	UsageFallbackConfirmation,
-} from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-||||||| 571236a1085b
-import type {
-	AgentSession,
-	AgentSessionEvent,
-	UsageFallbackConfirmation,
-} from "@oh-my-pi/pi-coding-agent/session/agent-session";
-=======
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
->>>>>>> 899836acd5f0
+import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	convertToLlm,
 	type CustomMessage,
@@ -574,18 +560,14 @@ interface HarnessOptions {
 	extensionRunners?: boolean;
 	/** Exposed to each created session's `modelRegistry` for MCP credential round-trips. */
 	authStorage?: AuthStorage;
-<<<<<<< HEAD
 	/** Models each created session only lists after its background model refresh. */
 	undiscoveredModels?: Model[];
-||||||| 571236a1085b
-=======
 	/** Passed to the `AcpAgent` (its `persistSessions` is false under `--no-session`). */
 	agentOptions?: AcpAgentOptions;
 	/** The factory's sessions keep no file, as main.ts's ACP factory makes them under `--no-session`. */
 	inMemorySessions?: boolean;
 	/** Runs on each session the agent's factory creates, before the agent configures it. */
 	decorateSession?: (session: FakeAgentSession) => void;
->>>>>>> 899836acd5f0
 }
 
 interface AgentHarness {
@@ -642,7 +624,6 @@ beforeEach(() => {
 
 afterEach(async () => {
 	vi.useRealTimers();
-<<<<<<< HEAD
 	// Aborting the connection starts the agent's dispose; await it, then the in-process MCP host:
 	// a session's disconnect only releases its unit lease, and the host stops that unit's server
 	// (and any era probe) in the background. Windows cannot delete a directory a live process uses as cwd.
@@ -650,26 +631,7 @@ afterEach(async () => {
 	for (const harness of closing) harness.abortController.abort();
 	await Promise.all(closing.map(harness => harness.agent.dispose()));
 	await disposeLocalMcpHost();
-	if (originalAgentDir) {
-		setAgentDir(originalAgentDir);
-	} else {
-		setAgentDir(fallbackAgentDir);
-		delete process.env.PI_CODING_AGENT_DIR;
-	}
-||||||| 571236a1085b
-	for (const harness of harnesses.splice(0)) harness.abortController.abort();
-	await Bun.sleep(0);
-	if (originalAgentDir) {
-		setAgentDir(originalAgentDir);
-	} else {
-		setAgentDir(fallbackAgentDir);
-		delete process.env.PI_CODING_AGENT_DIR;
-	}
-=======
-	for (const harness of harnesses.splice(0)) harness.abortController.abort();
-	await Bun.sleep(0);
 	restoreDirs();
->>>>>>> 899836acd5f0
 	resetSettingsForTest();
 	// Renames index titles in the process-wide `<agentDir>/history.db`; Windows cannot delete it while open.
 	closeSessionIndex();
@@ -716,18 +678,12 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const initialSession = new FakeAgentSession(cwdA);
 	sessions.push(initialSession);
 	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
-<<<<<<< HEAD
-		const session = new FakeAgentSession(cwd);
-		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
-||||||| 571236a1085b
-		const session = new FakeAgentSession(cwd);
-=======
 		const session = new FakeAgentSession(
 			cwd,
 			TEST_MODELS,
 			options.inMemorySessions ? SessionManager.inMemory(cwd) : undefined,
 		);
->>>>>>> 899836acd5f0
+		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
 			session.extensionRunner = new ExtensionRunner(
@@ -1944,7 +1900,6 @@ describe("ACP agent", () => {
 		}
 	});
 
-<<<<<<< HEAD
 	it("replays stored plain-string user prompts without changing their text", async () => {
 		const text = " \tKeep this spacing.\r\nSecond line.\n\n";
 		const { harness } = await replay([userMessage(text), userMessage(""), makeAssistantMessage("Stored reply.")]);
@@ -1971,8 +1926,8 @@ describe("ACP agent", () => {
 			{ type: "text", text: "Check the build" },
 			{ type: "text", text },
 		]);
-||||||| 571236a1085b
-=======
+	});
+
 	it("shows one deferred archive-recovery notice for a readable loaded session and keeps its sources", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
@@ -2011,7 +1966,6 @@ describe("ACP agent", () => {
 		expect(await Bun.file(destination).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
 		expect(await Bun.file(archive).exists()).toBe(false);
 		expect(warnings()).toHaveLength(1);
->>>>>>> 899836acd5f0
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
@@ -2209,18 +2163,12 @@ describe("ACP agent", () => {
 
 			await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
 				code: -32603,
-<<<<<<< HEAD
 				message: `Internal error: Provider request failed${errorMessage ? `: ${errorMessage}` : ""}`,
-				...(errorStatus === undefined ? {} : { data: { httpStatus: errorStatus } }),
-||||||| 571236a1085b
-				...(errorStatus === undefined ? {} : { data: { httpStatus: errorStatus } }),
-=======
 				data: {
 					message: errorMessage ?? "Provider request failed",
 					retryable: retryable ?? expect.any(Boolean),
 					...(errorStatus === undefined ? {} : { httpStatus: errorStatus }),
 				},
->>>>>>> 899836acd5f0
 			});
 			expectAcpNotifications(harness.updates);
 			expect(chunkTexts(harness, sessionId)).toEqual(errorMessage === undefined ? [] : [errorMessage]);

@@ -84,19 +84,12 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
-<<<<<<< HEAD
-		agent: { appendMessage, state: { messages } },
-||||||| 571236a1085b
-		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
-=======
 		agent: {
 			appendMessage,
 			state: { messages },
-			inheritToolDescriptions: vi.fn(),
 			pruneToolDescriptions: false,
 			intentTracing: false,
 		},
->>>>>>> 0937feb22ad2
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
 		getTodoPhases: vi.fn(() => overrides.todoPhases ?? []),

@@ -35,12 +35,8 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
-<<<<<<< HEAD
 import { writeJsonl } from "../../helpers/session-dirs-3";
-||||||| 571236a1085b
-=======
 import { blockText, transcriptText } from "../../helpers/transcript-text";
->>>>>>> 899836acd5f0
 
 const restoreTheme = currentTheme();
 

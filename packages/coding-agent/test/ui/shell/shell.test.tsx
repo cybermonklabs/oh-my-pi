@@ -5,16 +5,10 @@ import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-<<<<<<< HEAD
 import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import {
-	holdSettle,
-||||||| 571236a1085b
-import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-=======
-import {
 	BlockIndex,
->>>>>>> 899836acd5f0
+	holdSettle,
 	Overlays,
 	Shell,
 	Transcript,

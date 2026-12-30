@@ -384,7 +384,6 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[1]?.[0]).not.toContain("First plan");
 	});
 
-<<<<<<< HEAD
 	describe("collab plan review", () => {
 		beforeEach(() => {
 			installInMemoryRelay();
@@ -562,8 +561,8 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(mode.shell.overlays.open()).toBe(false);
 			expect(mode.planModeEnabled).toBe(true);
 		});
-||||||| 571236a1085b
-=======
+	});
+
 	// A person's pick in the review is input from outside the session; an extension's answer is so only when the
 	// extension says it relays a person's pick (`input.origin`).
 	it.each([
@@ -584,7 +583,6 @@ describe("InteractiveMode plan review rendering", () => {
 		const approved = prompt.mock.calls.find(isPlanApprovedCall);
 		expect(approved).toBeDefined();
 		expect((approved?.[1] as { origin?: string } | undefined)?.origin).toBe(expected);
->>>>>>> 899836acd5f0
 	});
 
 	it("keeps the review open when a remote answer is stale, disabled, incomplete, or names no selectable tier", async () => {

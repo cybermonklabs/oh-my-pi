@@ -8,25 +8,14 @@ import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-sto
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-<<<<<<< HEAD
 import { RunTrace, ShellVisualization } from "@oh-my-pi/pi-natives";
-import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace, type ShellVizPreferences, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import {
 	attachedShellVisualization,
 	decodeShellPresentation,
 	defaultShellVizPreferences,
 	persistedShellTrace,
 	shellPresentationOptions,
-||||||| 571236a1085b
-import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
-=======
-import { isShellTrace, type ShellTrace, type ShellVizPreferences, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import {
-	attachedShellVisualization,
-	defaultShellVizPreferences,
-	persistedShellTrace,
->>>>>>> 899836acd5f0
 } from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
 import { presentShellTrace } from "../../../src/ui/tools/shell-viz";
@@ -214,7 +203,6 @@ describe("a bash call's shell presentation", () => {
 		rebuilt.dispose();
 	});
 
-<<<<<<< HEAD
 	it("advances live output without rebuilding the rows, but replays the requested journal position", async () => {
 		const command = "echo hello";
 		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
@@ -264,8 +252,9 @@ describe("a bash call's shell presentation", () => {
 		} finally {
 			present.mockRestore();
 			version.mockRestore();
-||||||| 571236a1085b
-=======
+		}
+	});
+
 	// Failure mode: a stored entry comes back deep-frozen (`session/cold-entries.ts`), and a frame
 	// kept on the trace itself threw "Attempting to define property on object that is not
 	// extensible" in the paint, which ends the terminal a few seconds after the start.
@@ -323,7 +312,6 @@ describe("a bash call's shell presentation", () => {
 			call.dispose();
 		} finally {
 			store.close();
->>>>>>> 899836acd5f0
 		}
 	});
 });

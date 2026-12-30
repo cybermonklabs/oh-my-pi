@@ -6,26 +6,9 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import type { LateDiagnosticsFile } from "../../../../src/session/transcript/late-diagnostics-message";
 import { DiagnosticsSection } from "../../../../src/ui/tools/file-common";
 import { lateDiagnostics, LateDiagnostics } from "../../../../src/ui/transcript/messages/late-diagnostics";
-import { screenSuite, single } from "./harness";
-
-screenSuite("late-diagnostics", corpusCase => {
-	const inputs = corpusCase.inputs as { files: LateDiagnosticsFile[] };
-	const expanded = signal(false);
-	const visible = signal(true);
-	return {
-		node: single(<LateDiagnostics files={inputs.files} expanded={expanded} visible={visible} />),
-		apply(label) {
-			if (label === "expanded") expanded.set(true);
-			else if (label === "collapsed") expanded.set(false);
-			else if (label === "tool activity hidden") visible.set(false);
-			else if (label === "tool activity shown") visible.set(true);
-			else throw new Error(`unknown stage ${label}`);
-		},
-	};
-});
+import { single } from "./harness";
 
 test("late report aggregation retains incomplete-only files beside successful findings", () => {
 	const incomplete = {

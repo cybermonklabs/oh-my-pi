@@ -4,23 +4,10 @@ import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/write";
-<<<<<<< HEAD
 import { writePresenter } from "../../../src/ui/tools/write";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { toolCall } from "../../helpers/tool-text";
+import { toolCall, toolText } from "../../helpers/tool-text";
 import { plainToolRows } from "./screens";
-||||||| 571236a1085b
-import type { ToolPresenter } from "../../../src/ui/tools/contract";
-import { type WriteArgs, type WriteDetails, writePresenter } from "../../../src/ui/tools/write";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-=======
-import type { ToolPresenter } from "../../../src/ui/tools/contract";
-import { type WriteArgs, type WriteDetails, writePresenter } from "../../../src/ui/tools/write";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-import { toolText } from "../../helpers/tool-text";
->>>>>>> 899836acd5f0
 
 test.each([
 	{ name: "write", path: "shader.comp" },

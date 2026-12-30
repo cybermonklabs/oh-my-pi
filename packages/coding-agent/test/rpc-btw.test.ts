@@ -130,7 +130,6 @@ describe("RPC /btw", () => {
 		expect(injects.slice(2)).toEqual([undefined, undefined]);
 	}, 30_000);
 
-<<<<<<< HEAD
 	test("an omitted inject follows the btw.inject setting (default on); an explicit false overrides it", async () => {
 		const { rpc, settled, injects } = await start();
 		const first = await rpc.btw("what should I tell it?");
@@ -138,8 +137,8 @@ describe("RPC /btw", () => {
 		const second = await rpc.btw("tell it explicitly not?", undefined, false);
 		await settled(second.id);
 		expect(injects).toEqual([undefined, "Fix the build first.", undefined, undefined]);
-||||||| 571236a1085b
-=======
+	}, 30_000);
+
 	test("saves the notices a turn sent beside its topic and hands them to the topic's next turn", async () => {
 		const { rpc, settled } = await start();
 		const first = await rpc.btw("a notice question");
@@ -164,7 +163,6 @@ describe("RPC /btw", () => {
 			status: "complete",
 			answer: `Topic ${first.id} handed ${JSON.stringify(saved)}`,
 		});
->>>>>>> 899836acd5f0
 	}, 30_000);
 
 	test("one side question runs at a time and can be cancelled", async () => {

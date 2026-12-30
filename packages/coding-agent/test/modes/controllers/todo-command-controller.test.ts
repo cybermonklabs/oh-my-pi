@@ -19,27 +19,20 @@ function setup(phases: TodoPhase[] = []) {
 	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
 	const sessionManager = { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() };
-	const session = { getTodoPhases: () => phases, commitTodoPhases: vi.fn(), sessionManager };
+	const session = {
+		getTodoPhases: () => phases,
+		commitTodoPhases: vi.fn(),
+		recordIdle: ({ make, save }: IdleRecord) => {
+			make?.();
+			save?.();
+		},
+		sessionManager,
+	};
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
-<<<<<<< HEAD
 		session,
 		viewSession: session,
 		sessionManager,
-||||||| 571236a1085b
-		session: { getTodoPhases: () => phases, commitTodoPhases: vi.fn() },
-		sessionManager: { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() },
-=======
-		session: {
-			getTodoPhases: () => phases,
-			commitTodoPhases: vi.fn(),
-			recordIdle: ({ make, save }: IdleRecord) => {
-				make?.();
-				save?.();
-			},
-		},
-		sessionManager: { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() },
->>>>>>> 899836acd5f0
 		setTodos: vi.fn(),
 		showError: vi.fn(),
 		showStatus: vi.fn(),

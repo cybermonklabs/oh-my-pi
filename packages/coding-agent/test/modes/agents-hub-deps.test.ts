@@ -1,19 +1,29 @@
-<<<<<<< HEAD
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils";
+import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 const SOURCE = "agents-hub-deps-test";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("generating an agent in /agents", () => {
 	let kit: LeanSessionKit;
@@ -108,29 +118,7 @@ describe("generating an agent in /agents", () => {
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: "Worker", body: "continue" });
 		expect(receipt.outcome).toBe("revived");
 		expect(received).toEqual(["continue"]);
-||||||| 571236a1085b
-=======
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-
-const MOCK_API_SOURCE = "agents-hub-deps-test";
-
-afterEach(() => {
-	vi.restoreAllMocks();
+	});
 });
 
 describe("the Agent Hub's agent generator", () => {
@@ -176,7 +164,7 @@ describe("the Agent Hub's agent generator", () => {
 		// host's registry ref and unregisters it at its end, so the host session drops out of the agent registry (IRC,
 		// the Agent Hub) while it goes on; or its end tears down the process-global agent lifecycle the host owns.
 		using dir = TempDir.createSync("@pi-agents-hub-generator-");
-		registerMockApi(MOCK_API_SOURCE);
+		registerMockApi(SOURCE);
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
 		const registry = AgentRegistry.global();
@@ -217,10 +205,9 @@ describe("the Agent Hub's agent generator", () => {
 		} finally {
 			registry.unregister(MAIN_AGENT_ID, hostRef);
 			authStorage.close();
-			unregisterCustomApis(MOCK_API_SOURCE);
+			unregisterCustomApis(SOURCE);
 			// The generator's session opened agent storage under the temp dir removed below.
 			AgentStorage.close();
 		}
->>>>>>> 899836acd5f0
 	});
 });

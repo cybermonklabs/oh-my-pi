@@ -568,14 +568,8 @@ describe("interactive native input ingress", () => {
 					expect.objectContaining({
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
 						richText: ["focused chat"],
-<<<<<<< HEAD
-					}),
-||||||| 571236a1085b
-					},
-=======
 						origin: "outside",
-					},
->>>>>>> 899836acd5f0
+					}),
 				],
 			]);
 			expect(input).not.toHaveBeenCalled();

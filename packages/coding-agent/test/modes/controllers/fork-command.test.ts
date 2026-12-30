@@ -82,19 +82,11 @@ function createContext(options: ContextOptions = {}) {
 			getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 			getSessionFile: vi.fn(() => sessionFile),
 			getSessionId: vi.fn(() => "parent-session-id"),
-<<<<<<< HEAD
-			isSessionOnDisk: vi.fn(() => onDisk),
+			isSessionOnDisk: vi.fn(async () => onDisk),
 			ensureOnDisk: vi.fn(async () => {
 				onDisk = sessionFile !== undefined;
 			}),
-||||||| 571236a1085b
-			isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
-			flush,
-=======
-			isSessionOnDisk: vi.fn(async () => sessionFile !== undefined),
 			getStorage: vi.fn(() => ({ exists: async () => sessionFile !== undefined })),
-			flush,
->>>>>>> 899836acd5f0
 		},
 		settings: options.settings ?? {
 			getAgentDir: () => options.agentDir ?? "/user/agent",
@@ -491,7 +483,7 @@ describe("/fork inside Tern", () => {
 		);
 		await controller.handleForkCommand();
 		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
-		expect(ctx.sessionManager.isSessionOnDisk()).toBe(true);
+		expect(await ctx.sessionManager.isSessionOnDisk()).toBe(true);
 		expect(session.abort).not.toHaveBeenCalled();
 		expect(session.fork).not.toHaveBeenCalled();
 	});

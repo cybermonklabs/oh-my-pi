@@ -88,7 +88,6 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(false);
 	});
 
-<<<<<<< HEAD
 	it("moves the call to a picked voice model, keeping a refused pick out of the session's settings", async () => {
 		const { ctx, shell, dialogs } = createContext();
 		const authStorage = {
@@ -130,8 +129,8 @@ describe("LiveCommandController", () => {
 			"xai/grok-voice-3.0",
 		]);
 		await controller.stop();
-||||||| 571236a1085b
-=======
+	});
+
 	it("labels GPT-Live's spoken lines with the openai provider and its model, not Codex's", async () => {
 		const { ctx } = createContext({ "live.provider": "openai" });
 		const view = { message: signal(undefined), transient: signal(false), finalized: signal(false) };
@@ -153,7 +152,6 @@ describe("LiveCommandController", () => {
 		} finally {
 			await controller.stop();
 		}
->>>>>>> 899836acd5f0
 	});
 
 	it("gives an extension session its SDP answer, its events, and one end when `/live` stops it", async () => {

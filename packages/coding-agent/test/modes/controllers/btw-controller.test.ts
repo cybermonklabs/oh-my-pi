@@ -1,13 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-<<<<<<< HEAD
 import { type AssistantMessage, Effort, type ImageContent, type Message } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-||||||| 571236a1085b
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-=======
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
->>>>>>> 899836acd5f0
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,7 +27,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
-<<<<<<< HEAD
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
@@ -43,13 +36,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { DEFAULT_FIGURE_CELL, figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { KITTY } from "../../ui/transcript/messages/harness";
-||||||| 571236a1085b
-import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
-=======
-import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { withTimeout } from "@oh-my-pi/pi-utils";
->>>>>>> 899836acd5f0
 import {
 	btwShellMembers,
 	historySheet,
@@ -76,12 +64,8 @@ interface TurnArgs {
 interface TurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
-<<<<<<< HEAD
 	messages: Message[];
-||||||| 571236a1085b
-=======
 	notices?: SideConversationNotices;
->>>>>>> 899836acd5f0
 }
 type Turn = Mock<(args: TurnArgs) => Promise<TurnResult>>;
 type Session = InteractiveModeContext["session"];
@@ -2779,14 +2763,8 @@ describe("BtwController inject", () => {
 		// key, so it is input from outside the session.
 		expect(session.prompt).toHaveBeenCalledWith(
 			steeringPrompt,
-<<<<<<< HEAD
 			// No side-answer block shows it: main's transcript does, as `btw → main`.
-			expect.objectContaining({ customType: BTW_INJECT_MESSAGE_TYPE, display: true }),
-||||||| 571236a1085b
-			expect.objectContaining({ expandPromptTemplates: false }),
-=======
-			expect.objectContaining({ expandPromptTemplates: false, origin: "outside" }),
->>>>>>> 899836acd5f0
+			expect.objectContaining({ customType: BTW_INJECT_MESSAGE_TYPE, display: true, origin: "outside" }),
 		);
 		expect(shown(ctx)).toContain(BTW_INJECTED_LABEL);
 		expect(controller.canInject()).toBe(false);

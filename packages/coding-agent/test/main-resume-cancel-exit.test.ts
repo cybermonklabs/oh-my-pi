@@ -8,21 +8,13 @@ import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { resumeThroughCli, writeSessionFile } from "./helpers/Ucodingagen27";
 import { expectNoExitPass } from "./helpers/postmortem-exit-pass";
 
-<<<<<<< HEAD
-it("exits cleanly when the startup --resume picker is cancelled instead of hanging", async () => {
-	using temp = TempDir.createSync("omp-resume-cancel-");
-||||||| 571236a1085b
-it("exits cleanly when the startup --resume picker is cancelled instead of hanging", async () => {
-	using temp = TempDir.createSync("@omp-resume-cancel-");
-=======
 afterEach(() => {
 	vi.restoreAllMocks();
 	expectNoExitPass(import.meta.file);
 });
 
 it("exits cleanly (code 0, through postmortem.exitAfterCleanup) when the startup --resume picker is cancelled instead of hanging", async () => {
-	using temp = TempDir.createSync("@omp-resume-cancel-");
->>>>>>> 899836acd5f0
+	using temp = TempDir.createSync("omp-resume-cancel-");
 	await writeSessionFile(temp, "existing-session");
 	const selectSession = vi.fn(async () => null);
 	// The helper's process.exit sentinel still records the exit, without running the global cleanup pass.
