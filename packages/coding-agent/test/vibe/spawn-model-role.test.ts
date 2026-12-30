@@ -23,12 +23,14 @@ import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { VibeCli } from "@oh-my-pi/pi-tui/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
 
-function makeParentSession(settings: Settings): ToolSession {
+function makeParentSession(settings: Settings, manager: AsyncJobManager): ToolSession {
 	return {
 		cwd: "/tmp",
 		settings,
-		asyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
+		asyncJobManager: manager,
+		captureResultOwnerBinding: () => manager.getResultOwnerBinding("Main"),
 		getSessionId: () => "parent-session",
 		// No session file: spawn skips lifecycle persistence and stays in-memory.
 		getSessionFile: () => null,
@@ -60,8 +62,15 @@ async function spawnAndCaptureOptions(cli: VibeCli, settings: Settings, name?: s
 	});
 
 	const registry = VibeSessionRegistry.global();
-	await registry.spawn(makeParentSession(settings), { cli, name, prompt: "work" });
-	return captured.promise;
+	const manager = new AsyncJobManager({});
+	attachTestResultOwner(manager, "Main", (_id, _text, _job, receipt) => commitOffer(manager, receipt));
+	try {
+		await registry.spawn(makeParentSession(settings, manager), { cli, name, prompt: "work" });
+		return await captured.promise;
+	} finally {
+		await manager.waitForAll();
+		await manager.dispose();
+	}
 }
 
 describe("vibe worker spawn options", () => {

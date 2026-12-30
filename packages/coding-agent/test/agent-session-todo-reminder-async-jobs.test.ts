@@ -13,6 +13,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { commitOffer } from "./helpers/async-result-owner";
 
 /**
  * Regression coverage for the `#hasPendingAsyncWake()` gate shared by the
@@ -166,9 +167,10 @@ describe("AgentSession todo reminder async-job deferral", () => {
 			asyncJobManager: manager,
 			extensionRunner,
 		});
-		// Override the session's self-registered sink with a no-op: these tests
-		// exercise the async-wake deferral gates, not result injection.
-		manager.registerDeliverySink("Main", () => {});
+		// Accept the result without injecting it so only the async-wake deferral gates are exercised.
+		manager.registerDeliverySink(session.captureResultOwnerBinding()!, (_id, _text, _job, receipt) =>
+			commitOffer(manager, receipt),
+		);
 
 		reminderAttempts = [];
 		agentEndTerminalStates = [];

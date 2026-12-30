@@ -29,6 +29,7 @@ import type { ShadowPlan } from "../speculation/types";
 import type { EvalDisplayOutput, EvalToolDescriptor, EvalToolInvokeResult } from "../types";
 import { type ShadowSnapshot, shadowSnapshotDigest } from "./shared/runtime";
 import { projectJavaScriptShadowPlan } from "./speculation";
+import { EvalResultReplies } from "../result-replies";
 import { callSessionTool, type JsStatusEvent, type ToolBridgeOptions } from "./tool-bridge";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -84,6 +85,7 @@ interface PendingRun {
 	resolve(value: { value: unknown }): void;
 	reject(error: Error): void;
 	toolCalls: Map<string, AbortController>;
+	resultReplies: EvalResultReplies;
 	/**
 	 * Host calls currently inside a `deferExternalAbort` phase — `agent()`
 	 * isolation worktree setup and merge/cherry-pick, which ignore their abort
@@ -331,6 +333,7 @@ export async function invokeJsTool(
 		resolve,
 		reject,
 		toolCalls: new Map(),
+		resultReplies: new EvalResultReplies(),
 		deferDepth: 0,
 		aborted: false,
 		settled: false,
@@ -344,6 +347,7 @@ export async function invokeJsTool(
 		// Bridged host calls abort with the caller's own reason, so a sync subagent stops or is cut
 		// off with its parent's turn; the invocation itself fails with an error naming that reason.
 		const reason = options.signal?.reason;
+		pending.resultReplies.close();
 		for (const controller of pending.toolCalls.values()) controller.abort(reason);
 		reject(abortReasonError(reason, "Tool invocation aborted"));
 	};
@@ -357,6 +361,7 @@ export async function invokeJsTool(
 		return { ok: false, error: error instanceof Error ? error.message : String(error) };
 	} finally {
 		options.signal?.removeEventListener("abort", onAbort);
+		pending.resultReplies.close();
 		session.pending.delete(runId);
 	}
 
@@ -623,6 +628,7 @@ async function runOnce(
 		resolve,
 		reject,
 		toolCalls: new Map(),
+		resultReplies: new EvalResultReplies(),
 		deferDepth: 0,
 		aborted: false,
 		settled: false,
@@ -638,6 +644,7 @@ async function runOnce(
 		// own reason, not `abortError`: a sync subagent reads from it whether its
 		// parent's turn was stopped or cut off (the process exiting).
 		pending.aborted = true;
+		pending.resultReplies.close();
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(reason);
 		// A critical host phase ignores its abort once started (isolation
 		// worktree setup, merge/cherry-pick). Killing the worker now would
@@ -699,6 +706,7 @@ async function runOnce(
 		return await promise;
 	} finally {
 		options.runState.signal?.removeEventListener("abort", onAbort);
+		pending.resultReplies.close();
 		session.pending.delete(runId);
 	}
 }
@@ -936,11 +944,20 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	}
 	const ctrl = new AbortController();
 	pending.toolCalls.set(msg.id, ctrl);
+	let acceptedReplySent = false;
 	try {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
 			signal: ctrl.signal,
+			toolCallId: msg.id,
 			identity: msg.identity,
+			resultReplies: pending.resultReplies,
+			publishAcceptedReply(value, settle) {
+				if (session.state !== "alive" || pending.aborted || ctrl.signal.aborted || !settle()) return false;
+				safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
+				acceptedReplySent = true;
+				return true;
+			},
 			shadowCell: pending.shadowCell,
 			onReply: pending.runState.onReply,
 			onAgentResults: pending.runState.onAgentResults,
@@ -950,9 +967,11 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 				pending.runState.onDisplay?.({ type: "status", event });
 			},
 		});
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
+		if (!acceptedReplySent) safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toErrorPayload(error) } });
+		if (!acceptedReplySent) {
+			safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toErrorPayload(error) } });
+		}
 	} finally {
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.
@@ -1025,6 +1044,7 @@ async function killSession(session: JsSession, error: Error, options: KillSessio
 	for (const pending of session.pending.values()) pending.aborted = true;
 	// Stop delegated host work at once; the runtime itself goes next.
 	for (const pending of session.pending.values()) {
+		pending.resultReplies.close();
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(options.abortReason ?? error);
 	}
 	// Settle the runs only once the runtime is gone and everything it sent before has been handled:

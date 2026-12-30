@@ -1,15 +1,6 @@
-/**
- * Owner-routed async job delivery: formatting and batch-message assembly for
- * `async-result` follow-ups.
- *
- * Each {@link AgentSession} registers a delivery sink for its own agent id
- * (`AsyncJobManager.registerDeliverySink`) and enqueues formatted entries on
- * its yield queue; the queue's idle flush injects them as a follow-up turn.
- * This replaces the old single hardwired `onJobComplete` closure that routed
- * every completion — regardless of owner — into the first top-level session.
- */
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobType } from "../async";
+import type { JobIncarnation, ResultId } from "../async/result-custody";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
@@ -39,18 +30,13 @@ export interface AsyncResultEntry {
 	result: string;
 	job: AsyncJob | undefined;
 	durationMs: number | undefined;
-	/**
-	 * Owning session's async-delivery generation at enqueue time. A session
-	 * transition (`/new`, switch, handoff) bumps the generation, so an entry
-	 * whose generation no longer matches belongs to a replaced transcript and
-	 * is dropped at flush — even after its job id has been reused, which clears
-	 * the manager's per-id suppression marker.
-	 */
-	epoch: number;
 }
 
 type AsyncResultJobDetails = {
 	jobId: string;
+	resultId?: ResultId;
+	jobIncarnation?: JobIncarnation;
+	durableRunId?: string;
 	type?: AsyncJobType;
 	status?: AsyncJob["status"];
 	agentId?: string;
@@ -148,6 +134,9 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 		const headerLabel = command === undefined ? entry.job?.label : commandIdentity(command);
 		return {
 			jobId: entry.jobId,
+			resultId: entry.job?.resultId,
+			jobIncarnation: entry.job?.jobIncarnation,
+			durableRunId: entry.job?.durableRunId,
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
@@ -174,6 +163,9 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 		meta: { source: { type: "report", value: "background job delivery" } },
 		jobs: jobs.map(job => ({
 			jobId: job.jobId,
+			resultId: job.resultId,
+			jobIncarnation: job.jobIncarnation,
+			durableRunId: job.durableRunId,
 			type: job.type,
 			status: job.status,
 			agentId: job.agentId,

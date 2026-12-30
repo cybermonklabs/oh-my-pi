@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { newResultIdentity } from "@oh-my-pi/pi-coding-agent/async/result-custody";
+import type { EvalAgentHandleResult } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
 
 // `xd://eval/agents` and `xd://eval/judge` tell JS sessions that `workpool()`, `judgeBatch()`,
@@ -7,9 +9,17 @@ import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/
 // returning a Promise (or a new synchronous one) makes that rule wrong, so every method the
 // prelude installs on those classes is called here and its return value checked.
 
+const agentReply: EvalAgentHandleResult = {
+	kind: "agent",
+	id: "agent-job",
+	agentId: "agent-1",
+	agent: "task",
+	...newResultIdentity(),
+};
+
 /** Bridge replies just complete enough for the prelude to build handles, pools and batches. */
 const bridge: Record<string, (args: { op?: string }) => unknown> = {
-	__agent__: () => ({ id: "agent-1", agent: "task" }),
+	__agent__: () => agentReply,
 	__completion__: () => ({ id: "completion-1" }),
 	__workpool__: args => (args.op === "create" ? { name: "pool-1", agent: "task", limit: 1 } : {}),
 	__judge_batch__: args =>
@@ -27,6 +37,7 @@ describe("JS eval handle, pool and batch calls", () => {
 		methods: Record<string, boolean | string>;
 		factories: Record<string, boolean | string>;
 		drainIter: boolean | string;
+		awaitedId: unknown;
 		pending: { id: unknown; handle: unknown };
 		awaitedHandle: unknown;
 	};
@@ -75,6 +86,7 @@ describe("JS eval handle, pool and batch calls", () => {
 					},
 					drainIter: returnsPromise(() => instances.JudgmentBatch.drainIter()),
 					pending: { id: pending.id ?? null, handle: pending.handle ?? null },
+					awaitedId: instances.AgentHandle.id,
 					awaitedHandle: instances.AgentHandle.handle,
 				});
 				`,
@@ -96,6 +108,7 @@ describe("JS eval handle, pool and batch calls", () => {
 
 	it("exposes .id/.handle only on the result of await agent(…)", () => {
 		expect(observed.pending).toEqual({ id: null, handle: null });
+		expect(observed.awaitedId).toBe("agent-job");
 		expect(observed.awaitedHandle).toBe("agent://agent-1");
 	});
 });

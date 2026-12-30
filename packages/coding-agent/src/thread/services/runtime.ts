@@ -16,8 +16,8 @@
  *   subscribe on main. Frames for channels main has no listener on are dropped
  *   in the worker (see `RemoteEventBus`).
  * - `"artifact-manager"` — ids and paths are allocated on main (sync
- *   `allocateId`), so ids stay unique across the tree; workers write the
- *   content to the same paths. `dir` and the reserved-id scan stay main's.
+ *   `allocateId`), so ids stay unique across the tree. Workers write ordinary
+ *   artifacts. Main saves and tracks receipt spills through moves of its store.
  * - `"agent-storage"` — main's open agent.db. Worker settings mirrors return it
  *   from `getStorage()` (seeded by `./settings`), so model usage, MCP tool
  *   cache, fetch credentials, startup verdicts and perf samples read and write
@@ -100,14 +100,43 @@ function serveEventBus(peer: WorkerPeer): RpcServe<EventBus, EventBusProtocol> {
 	};
 }
 
-const serveArtifactManager: RpcServe<ArtifactManager, ArtifactManagerProtocol> = {
-	dir: manager => manager.dir,
-	allocateId: manager => manager.allocateId(),
-	allocatePath: (manager, toolType) => manager.allocatePath(toolType),
-	exists: (manager, id) => manager.exists(id),
-	listFiles: manager => manager.listFiles(),
-	getPath: (manager, id) => manager.getPath(id),
-};
+function serveArtifactManager(peer: WorkerPeer): RpcServe<ArtifactManager, ArtifactManagerProtocol> {
+	return {
+		dir: manager => manager.dir,
+		allocateId: manager => manager.allocateId(),
+		allocatePath: (manager, toolType) => manager.allocatePath(toolType),
+		async saveSpill(manager, content, toolType) {
+			let spill: { remove: () => Promise<void>; keep: () => void } | undefined;
+			try {
+				const id = await manager.save(content, toolType, (remove, keep) => {
+					let removing = false;
+					const release = cleanups.track(peer.threadId, () => {
+						if (!removing) keep();
+					});
+					spill = {
+						keep: release,
+						async remove() {
+							removing = true;
+							try {
+								await remove();
+							} finally {
+								release();
+							}
+						},
+					};
+				});
+				if (!spill) throw new Error("Saved artifact spill without a receipt");
+				return { id, ...spill };
+			} catch (error) {
+				spill?.keep();
+				throw error;
+			}
+		},
+		exists: (manager, id) => manager.exists(id),
+		listFiles: manager => manager.listFiles(),
+		getPath: (manager, id) => manager.getPath(id),
+	};
+}
 
 const serveAgentStorage: RpcServe<AgentStorage, AgentStorageProtocol> = {
 	getCache: (storage, key) => storage.getCache(key),
@@ -141,7 +170,7 @@ export const runtimeThreadService: ThreadService = {
 		link.exportClass<ArtifactManager, ArtifactManagerProtocol>(
 			ARTIFACT_MANAGER_KIND,
 			(value): value is ArtifactManager => value instanceof ArtifactManager,
-			serveArtifactManager,
+			serveArtifactManager(peer),
 		);
 		link.exportClass<AgentStorage, AgentStorageProtocol>(
 			AGENT_STORAGE_KIND,

@@ -33,7 +33,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, stringProperty } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails, taskCardAgentIds } from "@oh-my-pi/pi-tui/tools/task";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
-import { readEvalAgentJobRecord } from "../eval/agent-job-records";
+import { readEvalAgentJobRecord, readEvalAggregateHandovers } from "../eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import {
 	registerRestoreTranscript,
@@ -116,6 +116,7 @@ interface Relaunch {
 	displayName: string;
 	sessionFile: string;
 	ownerId: string | undefined;
+	durableRunId?: string;
 	init: PersistedSessionInit;
 }
 
@@ -130,6 +131,7 @@ interface RestoreSubject {
 	restorable: boolean;
 	stranded: boolean;
 	turnStartedAt: number | undefined;
+	durableRunId?: string;
 	/** When the last message of its selected branch was written ({@link lastMessageTime}); read only when restorable. */
 	lastMessageAt: number | undefined;
 	init: PersistedSessionInit | null;
@@ -155,6 +157,7 @@ function summarizeRestoreSubject(
 		restorable,
 		stranded,
 		turnStartedAt: stranded ? lastTurnStartedAt(branch) : undefined,
+		durableRunId: restorable ? lastDurableRunId(branch) : undefined,
 		lastMessageAt: restorable ? lastMessageTime(branch) : undefined,
 		init: restorable ? extractSessionInit(sub.entries) : null,
 		spawned: hasChildren ? readSpawnedSubagents(sub.entries, sub.leafId, transcript) : undefined,
@@ -355,6 +358,7 @@ async function restoreSubagents(
 			logger.debug("Interrupted subagent belongs to work its parent left; not restored", { id });
 			continue;
 		}
+		if (sub.durableRunId && !spawns.parentStillWaits(sub, sub.turnStartedAt)) continue;
 		if (sub.stranded) {
 			// A turn its key ended stays restorable after a normal exit, so it is relaunched only while it is still
 			// the parent's work: not a vibe worker of the root session (vibe mode keeps it, and its director decides
@@ -363,7 +367,7 @@ async function restoreSubagents(
 				logger.debug("Key-stranded subagent is a vibe worker, which vibe mode keeps; not restored", { id });
 				continue;
 			}
-			if (!spawns.parentStillWaits(sub, sub.turnStartedAt)) {
+			if (!sub.durableRunId && !spawns.parentStillWaits(sub, sub.turnStartedAt)) {
 				logger.debug("Key-stranded subagent has no positive parent wait record; not restored", { id });
 				continue;
 			}
@@ -384,7 +388,15 @@ async function restoreSubagents(
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		relaunches.push({ key, id, displayName: ref.displayName, ownerId: ref.parentId, sessionFile: file.file, init });
+		relaunches.push({
+			key,
+			id,
+			displayName: ref.displayName,
+			ownerId: ref.parentId,
+			sessionFile: file.file,
+			durableRunId: sub.durableRunId,
+			init,
+		});
 	}
 	// Each parent's resumed turn learns which of its cut-off calls started subagents before any relaunch
 	// starts, so a relaunched parent does not run such a call again either: the relaunched subagents, and
@@ -443,7 +455,7 @@ function registerRelaunch(
 	session: AgentSession,
 	options: RestoreOptions,
 	manager: AsyncJobManagerApi,
-	{ id, sessionFile, displayName, ownerId, init }: Relaunch,
+	{ id, sessionFile, displayName, ownerId, durableRunId, init }: Relaunch,
 	restoreSkipped: RestoreSkippedCalls,
 ): void {
 	const agentName = persistedAgentName(displayName, init);
@@ -484,7 +496,13 @@ function registerRelaunch(
 			}
 			return structuredOutput ? { text, structured: structuredOutput } : text;
 		},
-		{ id, agentId: id, ownerId },
+		{
+			id,
+			agentId: id,
+			ownerId,
+			durableRunId,
+			ownerBinding: ownerId === session.getAgentId?.() ? session.captureResultOwnerBinding?.() : undefined,
+		},
 	);
 }
 
@@ -663,6 +681,8 @@ interface SpawnedSubagents {
 	settledElsewhere: Map<string, number>;
 	/** Eval jobs (an `agent()` job, a bridged `tool.task` background spawn) whose latest record in the current conversation is `owed`: a result still owed to the parent. */
 	owedJobs: Set<string>;
+	owedRuns: Map<string, { agentId: string; spawnCallIds?: string[] }>;
+	settledRuns: Map<string, Set<string>>;
 	/**
 	 * The calls each subagent's latest `owed` record that names any calls names, on any branch: a
 	 * kept-alive work pool worker's later batch, whose items later calls pushed.
@@ -731,6 +751,7 @@ function taskResultAgentIds(entry: SessionEntry): string[] {
 /** A subagent whose result a parent's transcript entry hands it, and when it was handed over when the entry says (epoch ms). */
 interface HeldResult {
 	id: string;
+	durableRunId?: string;
 	handedAt?: number;
 }
 
@@ -753,6 +774,17 @@ interface HeldResult {
 function heldResults(entry: SessionEntry, wentOn: boolean): HeldResult[] {
 	if (entry.type === "custom_message") {
 		return entry.customType === ASYNC_RESULT_MESSAGE_TYPE ? settledJobResults(entry.details, wentOn) : [];
+	}
+	if (entry.type === "custom") {
+		const job = readEvalAgentJobRecord(entry);
+		if (job?.state === "delivered") {
+			return [{ id: job.agentId, durableRunId: job.durableRunId, handedAt: job.handedAt }];
+		}
+		return readEvalAggregateHandovers(entry).map(({ agentId, durableRunId, handedAt }) => ({
+			id: agentId,
+			durableRunId,
+			handedAt,
+		}));
 	}
 	if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
 	const { toolName, details } = entry.message;
@@ -787,7 +819,7 @@ function agentResultsHeld(agentResults: unknown, wentOn: boolean): HeldResult[] 
 		const id = stringProperty(result, "id");
 		if (!id || (!wentOn && (result.aborted === true || result.workerLost === true))) continue;
 		const handedAt = typeof result.handedAt === "number" ? result.handedAt : undefined;
-		held.push(handedAt === undefined ? { id } : { id, handedAt });
+		held.push({ id, handedAt, durableRunId: stringProperty(result, "durableRunId") });
 	}
 	return held;
 }
@@ -834,7 +866,7 @@ function settledJobResults(details: unknown, wentOn: boolean): HeldResult[] {
 			stringProperty(job, "agentUrlId") ??
 			stringProperty(job, "jobId") ??
 			stringProperty(job, "id");
-		if (id) held.push({ id });
+		if (id) held.push({ id, durableRunId: stringProperty(job, "durableRunId") });
 		held.push(...agentResultsHeld(job.agentResults, wentOn));
 	}
 	return held;
@@ -862,6 +894,19 @@ function lastTurnStartedAt(branch: readonly SessionEntry[]): number | undefined 
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index]!;
 		if (isTurnInput(entry)) return Date.parse(entry.timestamp);
+	}
+	return undefined;
+}
+
+function lastDurableRunId(branch: readonly SessionEntry[]): string | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type === "reset_boundary") break;
+		if (!isTurnInput(entry)) continue;
+		if (entry.type === "custom_message" && entry.customType === ASYNC_RESULT_MESSAGE_TYPE) continue;
+		if (entry.type !== "message" || entry.message.role !== "user") return undefined;
+		if (entry.message.synthetic && !entry.message.durableRunId) continue;
+		return entry.message.durableRunId;
 	}
 	return undefined;
 }
@@ -961,6 +1006,7 @@ function liveCallWindow(
 function pendingAsyncWork(conversation: readonly SessionEntry[], beforeIndex: number): CutOffWindow | undefined {
 	const calledAt = new Map<string, number>();
 	const pending = new Map<string, { startedAt: number; callId?: string }>();
+	const owed = new Map<string, { agentId: string; startedAt: number; callId?: string }>();
 	const finished: Array<{ callId: string; endedAt: number }> = [];
 	for (const entry of conversation.slice(0, beforeIndex)) {
 		if (entry.type === "message" && entry.message.role === "assistant") {
@@ -969,10 +1015,12 @@ function pendingAsyncWork(conversation: readonly SessionEntry[], beforeIndex: nu
 			}
 		}
 		const job = readEvalAgentJobRecord(entry);
-		if (job) {
-			if (job.state === "owed") pending.set(job.agentId, { startedAt: Date.parse(entry.timestamp) });
-			else pending.delete(job.agentId);
-		}
+		if (job?.state === "owed")
+			owed.set(entry.id, {
+				agentId: job.agentId,
+				startedAt: Date.parse(entry.timestamp),
+				callId: job.spawnCallIds?.[0],
+			});
 		if (entry.type === "message" && entry.message.role === "toolResult") {
 			const { toolCallId } = entry.message;
 			const async = isRecord(entry.message.details) ? entry.message.details.async : undefined;
@@ -986,11 +1034,18 @@ function pendingAsyncWork(conversation: readonly SessionEntry[], beforeIndex: nu
 			finished.push({ callId: toolCallId, endedAt: Date.parse(entry.timestamp) });
 		}
 		for (const id of settledJobIds(entry)) pending.delete(id);
+		for (const held of heldResults(entry, true)) {
+			if (held.durableRunId) {
+				if (owed.get(held.durableRunId)?.agentId === held.id) owed.delete(held.durableRunId);
+			} else {
+				for (const [id, run] of owed) if (run.agentId === held.id) owed.delete(id);
+			}
+		}
 	}
-	if (pending.size === 0) return undefined;
+	if (pending.size === 0 && owed.size === 0) return undefined;
 	let startedAt = Number.POSITIVE_INFINITY;
 	const pendingCalls = new Set<string>();
-	for (const job of pending.values()) {
+	for (const job of [...pending.values(), ...owed.values()]) {
 		if (job.startedAt < startedAt) startedAt = job.startedAt;
 		if (job.callId) pendingCalls.add(job.callId);
 	}
@@ -1309,11 +1364,7 @@ function readSpawnedSubagents(
 		for (const id of taskResultAgentIds(entry)) discardedAt.delete(id);
 		const job = readEvalAgentJobRecord(entry);
 		if (job?.state === "owed") discardedAt.delete(job.agentId);
-		const handed = heldResults(entry, false);
-		if (job?.state === "delivered") {
-			handed.push(job.handedAt === undefined ? { id: job.agentId } : { id: job.agentId, handedAt: job.handedAt });
-		}
-		for (const held of handed) {
+		for (const held of heldResults(entry, false)) {
 			const discarded = discardedAt.get(held.id);
 			if (discarded !== undefined && !((held.handedAt ?? writtenAt) < discarded)) discardedAt.delete(held.id);
 		}
@@ -1322,6 +1373,14 @@ function readSpawnedSubagents(
 	const inConversation = new Set<string>();
 	const settled = new Map<string, number>();
 	const owedJobs = new Set<string>();
+	const owedRuns: SpawnedSubagents["owedRuns"] = new Map();
+	const settledRuns: SpawnedSubagents["settledRuns"] = new Map();
+	const collectRun = (held: HeldResult): void => {
+		if (!held.durableRunId) return;
+		let agents = settledRuns.get(held.durableRunId);
+		if (!agents) settledRuns.set(held.durableRunId, (agents = new Set()));
+		agents.add(held.id);
+	};
 	const seenJobs = new Set<string>();
 	let clearedAt: number | undefined;
 	let conversationStart = 0;
@@ -1344,8 +1403,11 @@ function readSpawnedSubagents(
 			seenJobs.add(job.agentId);
 			if (job.state === "owed") owedJobs.add(job.agentId);
 		}
-		if (job?.state === "delivered") settle(settled, job.agentId, job.handedAt ?? writtenAt);
-		for (const held of heldResults(entry, wentOn)) settle(settled, held.id, held.handedAt ?? writtenAt);
+		if (job?.state === "owed") owedRuns.set(entry.id, job);
+		for (const held of heldResults(entry, wentOn)) {
+			settle(settled, held.id, held.handedAt ?? writtenAt);
+			collectRun(held);
+		}
 		if (parentWentOn(entry)) wentOn = true;
 	}
 	const settledElsewhere = new Map<string, number>();
@@ -1359,8 +1421,9 @@ function readSpawnedSubagents(
 		if (job?.state === "owed" && job.spawnCallIds) owedCalls.set(job.agentId, job.spawnCallIds);
 		if (!replayLeft.has(entry.id)) continue;
 		const writtenAt = Date.parse(entry.timestamp);
-		if (job?.state === "delivered") settle(settledElsewhere, job.agentId, job.handedAt ?? writtenAt);
-		for (const held of heldResults(entry, false)) settle(settledElsewhere, held.id, held.handedAt ?? writtenAt);
+		for (const held of heldResults(entry, false)) {
+			settle(settledElsewhere, held.id, held.handedAt ?? writtenAt);
+		}
 	}
 	const conversation = branch.slice(conversationStart);
 	const toolCallIds = (from: readonly SessionEntry[]): Set<string> => {
@@ -1385,6 +1448,8 @@ function readSpawnedSubagents(
 		settled,
 		settledElsewhere,
 		owedJobs,
+		owedRuns,
+		settledRuns,
 		owedCalls,
 		clearedAt,
 		conversationCalls: toolCallIds(conversation),
@@ -1406,6 +1471,7 @@ function readSpawnedSubagents(
  * that `/clear`.
  */
 function spawnedInCurrentConversation(sub: RestoreSubject, spawned: SpawnedSubagents): boolean {
+	if (sub.durableRunId) return spawned.owedRuns.get(sub.durableRunId)?.agentId === sub.agentId;
 	const { spawnCallId } = sub;
 	if (spawnCallId !== undefined && spawned.conversationCalls.has(spawnCallId)) return true;
 	if (spawnCallId !== undefined && spawned.savedCalls.has(spawnCallId)) return false;
@@ -1433,8 +1499,11 @@ class SpawnRecords {
 	/**
 	 * The parent's latest recorded calls for a kept-alive worker's batch, when there are any.
 	 */
-	owedCallsOf(sub: Pick<RestoreSubject, "parent" | "agentId">): readonly string[] | undefined {
-		return this.#ofParent(sub.parent)?.owedCalls.get(sub.agentId);
+	owedCallsOf(sub: Pick<RestoreSubject, "parent" | "agentId" | "durableRunId">): readonly string[] | undefined {
+		const parent = this.#ofParent(sub.parent);
+		return sub.durableRunId
+			? parent?.owedRuns.get(sub.durableRunId)?.spawnCallIds
+			: parent?.owedCalls.get(sub.agentId);
 	}
 
 	/**
@@ -1490,6 +1559,12 @@ class SpawnRecords {
 		const parent = this.#ofParent(sub.parent);
 		if (!parent) return false;
 		if (this.discardedByParent(sub)) return false;
+		if (sub.durableRunId) {
+			return (
+				parent.owedRuns.get(sub.durableRunId)?.agentId === sub.agentId &&
+				!parent.settledRuns.get(sub.durableRunId)?.has(sub.agentId)
+			);
+		}
 		const { spawnCallId, spawnedAt } = sub;
 		let settledAt = parent.settled.get(sub.agentId);
 		const elsewhere =

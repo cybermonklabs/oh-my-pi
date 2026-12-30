@@ -20,6 +20,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -557,7 +558,9 @@ describe("IRC", () => {
 
 			function jobManager(): AsyncJobManager {
 				const manager = new AsyncJobManager({});
-				manager.registerDeliverySink("0-Main", () => {});
+				manager.registerDeliverySink(resultOwner("0-Main"), (_id, _text, _job, receipt) =>
+					commitOffer(manager, receipt),
+				);
 				managers.push(manager);
 				return manager;
 			}
@@ -625,7 +628,9 @@ describe("IRC", () => {
 			it("forgets the agents of the jobs a disposed manager still held", async () => {
 				registerAgents("0-Main", "0-Peer");
 				const manager = new AsyncJobManager({});
-				manager.registerDeliverySink("0-Main", () => {});
+				manager.registerDeliverySink(resultOwner("0-Main"), (_id, _text, _job, receipt) =>
+					commitOffer(manager, receipt),
+				);
 				const job = startSubJob(manager);
 				await bus.send({ from: "0-Sub", to: "0-Peer", body: "is auth.ts yours?" });
 				await job.finish();
@@ -998,14 +1003,24 @@ describe("IRC", () => {
 			timestamp: Date.now(),
 		});
 
-		/** The parent's job manager plus every result text delivered to `Main`. */
 		function parentJobs() {
 			const jobManager = new AsyncJobManager({});
 			const delivered: string[] = [];
-			jobManager.registerDeliverySink("Main", (_jobId, text) => {
-				delivered.push(text);
+			const binding = resultOwner("Main");
+			jobManager.registerDeliverySink(binding, (_jobId, text, _job, receipt) => {
+				const outcome = commitOffer(jobManager, receipt);
+				if (outcome.kind === "adopted") delivered.push(text);
+				return outcome;
 			});
-			return { jobManager, delivered };
+			return { jobManager, delivered, binding };
+		}
+
+		function registerWakeParent() {
+			const main = makeFakeSession();
+			const { jobManager, delivered, binding } = parentJobs();
+			main.session.captureResultOwnerBinding = () => binding;
+			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
+			return { main, jobManager, delivered };
 		}
 
 		it.each([
@@ -1175,38 +1190,40 @@ describe("IRC", () => {
 		});
 
 		it("does not deliver woken children's turns to a main-agent broadcaster", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
-			const { jobManager, delivered } = parentJobs();
+			const { main, jobManager, delivered } = registerWakeParent();
 			const a = registerIdleSubagent("0-A", { parentId: "Main", jobManager });
 			const b = registerIdleSubagent("0-B", { parentId: "Main", jobManager });
 
-			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
-			await a.settled();
-			await b.settled();
-			expect(main.delivered).toEqual([]);
-			expect(delivered).toEqual([]);
+			try {
+				await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
+				await a.settled();
+				await b.settled();
+				expect(main.delivered).toEqual([]);
+				expect(delivered).toEqual([]);
 
-			// The parent's direct message still delivers the woken turn to the parent.
-			await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
-			await a.settled();
-			expect(delivered).toHaveLength(1);
-			expect(delivered[0]).toContain("Not for me.");
-			await jobManager.dispose();
+				await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
+				await a.settled();
+				expect(delivered).toHaveLength(1);
+				expect(delivered[0]).toContain("Not for me.");
+				expect(main.delivered).toEqual([]);
+			} finally {
+				await jobManager.dispose();
+			}
 		});
 
 		it("still delivers a child's own yield from a broadcast-woken turn to its parent", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
-			const { jobManager, delivered } = parentJobs();
+			const { main, jobManager, delivered } = registerWakeParent();
 			const child = registerIdleSubagent("0-A", { parentId: "Main", yields: true, jobManager });
 
-			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
-			await child.settled();
-			expect(delivered).toHaveLength(1);
-			expect(delivered[0]).toContain("Not for me.");
-			expect(main.delivered).toEqual([]);
-			await jobManager.dispose();
+			try {
+				await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
+				await child.settled();
+				expect(delivered).toHaveLength(1);
+				expect(delivered[0]).toContain("Not for me.");
+				expect(main.delivered).toEqual([]);
+			} finally {
+				await jobManager.dispose();
+			}
 		});
 
 		it("relays once to a sender whose direct message shares the wake with its broadcast", async () => {

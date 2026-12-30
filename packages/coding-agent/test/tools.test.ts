@@ -25,6 +25,7 @@ import { DEFAULT_FILE_LIMIT, GrepTool, MULTI_FILE_PER_FILE_MATCHES } from "../sr
 
 import { cfgEditFuzzyMatch, cfgEditFuzzyThreshold } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgReadDefaultLimit } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { commitOffer } from "./helpers/async-result-owner";
 
 // Helper to extract text from content blocks
 function getTextOutput(result: any): string {
@@ -2612,9 +2613,10 @@ function b() {
 
 		it("should keep short commands inline when auto-background is enabled", async () => {
 			const deliveries: string[] = [];
-			const asyncJobManager = new AsyncJobManager({
-				onJobComplete: async (_jobId, text) => {
+			const asyncJobManager: AsyncJobManager = new AsyncJobManager({
+				onJobComplete: async (_jobId, text, _job, receipt) => {
 					deliveries.push(text);
+					return commitOffer(asyncJobManager, receipt);
 				},
 			});
 			const autoBackgroundBashTool = wrapToolWithMetaNotice(
@@ -2650,9 +2652,10 @@ function b() {
 		it("should auto-background at the threshold even with a longer timeout", async () => {
 			const deliveries: Array<{ jobId: string; text: string }> = [];
 			const updates: Array<{ text: string; state?: string }> = [];
-			const asyncJobManager = new AsyncJobManager({
-				onJobComplete: async (jobId, text) => {
+			const asyncJobManager: AsyncJobManager = new AsyncJobManager({
+				onJobComplete: async (jobId, text, _job, receipt) => {
 					deliveries.push({ jobId, text });
+					return commitOffer(asyncJobManager, receipt);
 				},
 			});
 			const autoBackgroundBashTool = wrapToolWithMetaNotice(
@@ -2770,9 +2773,10 @@ function b() {
 
 		it("should background instead of timing out when auto-background wait exceeds the effective timeout", async () => {
 			const deliveries: Array<{ jobId: string; text: string }> = [];
-			const asyncJobManager = new AsyncJobManager({
-				onJobComplete: async (jobId, text) => {
+			const asyncJobManager: AsyncJobManager = new AsyncJobManager({
+				onJobComplete: async (jobId, text, _job, receipt) => {
 					deliveries.push({ jobId, text });
+					return commitOffer(asyncJobManager, receipt);
 				},
 			});
 			const autoBackgroundBashTool = wrapToolWithMetaNotice(

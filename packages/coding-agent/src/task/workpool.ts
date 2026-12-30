@@ -1,11 +1,18 @@
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import type { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
+import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import workpoolBatchTemplate from "../prompts/tools/workpool-batch.md" with { type: "text" };
 import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md" with { type: "text" };
-import { recordEvalAgentJobs } from "../eval/agent-job-records";
+import { claimEvalHandover, evalHandoverCall, recordEvalAgentJobs } from "../eval/agent-job-records";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJobManagerApi } from "../async/job-manager";
+import {
+	type ClaimedResult,
+	type ResultIdentity,
+	type ResultOwnerIdentity,
+	sameResultOwner,
+} from "../async/result-custody";
 import { plainTurnAbortReason, turnAbortKind } from "../session/exit-diagnostics";
 import type { CustomMessage } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
@@ -60,6 +67,9 @@ export interface WorkPoolBatch {
 	items: WorkPoolItem[];
 	jobId: string;
 	startedAt: number;
+	identity?: ResultIdentity;
+	settled?: Promise<void>;
+	durableRunId?: string;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
 }
@@ -92,6 +102,7 @@ export interface WorkPoolPeekResult {
 		items: string[];
 		status: WorkPoolBatch["status"];
 		output?: string;
+		delivery?: string;
 	}>;
 	pending: number;
 }
@@ -124,27 +135,9 @@ interface TurnOutcome {
 
 const DELIVERY_OUTPUT_LIMIT = 6_000;
 
-/**
- * The workers whose latest batch settled, among `batches` (in the order they ran): the results a
- * pool hands over when it shows the cell a batch's output (`peek()`) or delivers its aggregate
- * result. A worker whose latest batch still runs owes that turn, so a handover of its earlier batch
- * settles nothing; a cancelled batch is an aborted run. `handedAt`, when given, is when the pool
- * drained (epoch ms): the aggregate result holds each worker's output as of then, so `omp
- * --restore` settles only the turns that began before it, wherever the result is later taken.
- */
-export function settledWorkerResults(batches: WorkPoolPeekResult["batches"], handedAt?: number): EvalHeldAgentResult[] {
-	const latest = new Map<string, WorkPoolPeekResult["batches"][number]>();
-	for (const batch of batches) latest.set(batch.agent, batch);
-	const results: EvalHeldAgentResult[] = [];
-	for (const [id, batch] of latest) {
-		if (batch.status === "running") continue;
-		results.push({
-			id,
-			...(batch.status === "cancelled" ? { aborted: true } : {}),
-			...(handedAt === undefined ? {} : { handedAt }),
-		});
-	}
-	return results;
+interface AggregateMember {
+	batch: WorkPoolBatch;
+	claim: ClaimedResult;
 }
 
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
@@ -168,6 +161,11 @@ export class WorkPool {
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
+	#aggregate?: ResultIdentity;
+	readonly #owner?: ResultOwnerIdentity;
+	#aggregateSignal?: AbortSignal;
+	#draining = false;
+	readonly #pendingPeeks = new Set<Promise<void>>();
 	#onRelease: (() => void) | undefined;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	readonly #freshQueue: WorkPoolItem[] = [];
@@ -190,6 +188,7 @@ export class WorkPool {
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
 		this.name = options.name;
 		this.ownerId = session.getAgentId?.() ?? MAIN_AGENT_ID;
+		this.#owner = session.captureResultOwnerBinding?.()?.owner;
 		this.session = session;
 		this.policy = options.policy;
 		this.#model = options.model;
@@ -204,6 +203,13 @@ export class WorkPool {
 		if (session.asyncJobManager.getJob(this.name)) {
 			throw new ToolError(`workpool job id "${this.name}" already exists`);
 		}
+	}
+
+	isOwnedBy(session: ToolSession): boolean {
+		const owner = session.captureResultOwnerBinding?.()?.owner;
+		if (!owner || !this.#owner) return session === this.session && !owner && !this.#owner;
+		if (sameResultOwner(this.#owner, owner)) return true;
+		return !!(this.#aggregate && session.asyncJobManager?.getJob(this.name, { owner, identity: this.#aggregate }));
 	}
 
 	/** Current worker ceiling from the live `task.maxConcurrency` setting. */
@@ -237,10 +243,12 @@ export class WorkPool {
 		if (!manager) throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		if (manager.getJob(this.name)) throw new ToolError(`workpool job id "${this.name}" already exists`);
 		this.#poolJobStarted = true;
+		const ownerBinding = this.session.captureResultOwnerBinding?.();
 		const id = manager.register(
 			"task",
 			this.name,
 			async ({ signal, reportProgress }) => {
+				this.#aggregateSignal = signal;
 				const onAbort = (): void => {
 					this.close();
 					// A stop of the pool (a kill, the user's stop) ends its work for the owner: each worker's spawn is
@@ -257,47 +265,57 @@ export class WorkPool {
 					}
 					// Each batch aborts with the pool's own reason, so its subagent stops when the owner
 					// cancelled the pool and is cut off when the session's process went away.
-					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId }, signal.reason);
+					for (const batch of this.batches) {
+						if (batch.identity) manager.cancel(batch.jobId, { identity: batch.identity }, signal.reason);
+					}
 				};
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
 				try {
-					await this.#waitForDrain();
-					const batchIds = this.batches.map(batch => batch.jobId);
-					await Promise.allSettled(
-						batchIds.flatMap(batchId => {
-							const job = manager.getJob(batchId);
-							return job ? [job.promise] : [];
-						}),
-					);
-					manager.consumeJobResults(batchIds);
-					manager.unwatchJobs(batchIds);
+					do {
+						await this.#waitForDrain();
+						await Promise.allSettled(this.batches.map(batch => batch.settled));
+					} while (!this.#isDrained());
 					this.closed = true;
-					this.#release();
-					await this.#discardsWritten;
-					// The aggregate result hands the owner every worker's output as of now. It reaches the owner only
-					// as the job's delivery, a `wait` or a kill of the job, so the job's report names those workers
-					// (`agentResults`) and `omp --restore` reads each such handover there: a process end before the
-					// owner takes the result leaves the workers owed, and a worker whose key failed goes on. The
-					// report carries the time it drained (`handedAt`), not the time of the entry that later returns
-					// it: a turn a kept-alive worker begins after the drain (an IRC message woke it) is not in the
-					// result, and stays owed.
-					const drainedAt = Date.now();
+					this.#draining = true;
+					await untilAborted(signal, Promise.all(this.#pendingPeeks));
+					signal.throwIfAborted();
+					const binding = this.session.captureResultOwnerBinding?.();
+					const aggregate = this.#aggregate;
+					if (!aggregate) throw new ToolError(`Could not find workpool job ${this.name}`);
+					const owner =
+						binding && manager.getJob(this.name, { owner: binding.owner, identity: aggregate })
+							? binding.owner
+							: undefined;
+					if (binding && !owner) throw new ToolError("The workpool's conversation is no longer active");
+					const members: AggregateMember[] = [];
+					for (const batch of this.batches) {
+						if (!owner || !batch.identity) continue;
+						const claim = manager.claimAggregateMember(aggregate, batch.identity, owner);
+						if (claim) members.push({ batch, claim });
+					}
+					signal.throwIfAborted();
 					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
-					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
-					await reportProgress(summary, { agentResults: settledWorkerResults(this.peek().batches, drainedAt) });
-					return this.#renderAggregateResult();
+					this.#card("completed", this.ownerId, summary);
+					await reportProgress(summary);
+					signal.throwIfAborted();
+					return this.#prepareAggregateResult(manager, aggregate, members);
 				} finally {
 					signal.removeEventListener("abort", onAbort);
+					this.#release();
+					await this.#discardsWritten;
 				}
 			},
-			{ id: this.name, ownerId: this.ownerId, queued: true },
+			{ id: this.name, ownerId: this.ownerId, ownerBinding, queued: true, aggregate: true },
 		);
 		if (id !== this.name) {
 			// A stop of a job no batch runs under yet.
 			manager.cancel(id, { ownerId: this.ownerId }, plainTurnAbortReason("stop"));
 			throw new ToolError(`workpool job id "${this.name}" is unavailable`);
 		}
+		const aggregate = manager.getJob(id);
+		if (!aggregate) throw new ToolError(`Could not open workpool job ${id}`);
+		this.#aggregate = { jobIncarnation: aggregate.jobIncarnation, resultId: aggregate.resultId };
 	}
 
 	/**
@@ -439,13 +457,6 @@ export class WorkPool {
 		const index = this.#nextAgentIndex++;
 		const id = await reserveStructuredSubagentId(this.session, { label: `${this.name}-${index}` });
 		if (this.closed || item.status !== "queued") return;
-		// The worker's run is owed to the pool's owner until a result of its batch is handed over: record that,
-		// on disk, before the worker starts, so `omp --restore` relaunches a worker the owner still waits on
-		// after the call that pushed the work has finished. A `peek` that returns the worker's latest batch
-		// settled writes the handover that settles it; the aggregate result settles it where the owner takes it
-		// (its delivery, a `wait`, a kill), whose report names the worker.
-		for (const entryId of await recordEvalAgentJobs(this.session, [id], "owed")) this.#spawnEntryIds.add(entryId);
-		if (this.closed || item.status !== "queued") return;
 		const agent: WorkPoolAgent = {
 			id,
 			index,
@@ -499,7 +510,15 @@ export class WorkPool {
 		this.batches.push(batch);
 		const message = this.#batchMessage(batch);
 		if (agent.turns > 0) this.#card("batch", agent.id, message);
-		this.#startTurn(agent, batch, message);
+		void this.#startTurn(agent, batch, message).catch(error => {
+			const output = error instanceof Error ? error.message : String(error);
+			return this.#finishTurn(agent, batch, {
+				exitCode: 1,
+				output,
+				error: output,
+				aborted: this.#aggregateSignal?.aborted,
+			});
+		});
 	}
 
 	#batchMessage(batch: WorkPoolBatch): string {
@@ -510,9 +529,30 @@ export class WorkPool {
 		});
 	}
 
-	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): void {
+	async #startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): Promise<void> {
 		const manager = this.session.asyncJobManager;
 		if (!manager) throw new ToolError("workpool() needs the session's async job manager; unavailable here");
+		const ownerBinding = this.session.captureResultOwnerBinding?.();
+		if (
+			ownerBinding &&
+			this.#aggregate &&
+			!manager.getJob(this.name, { owner: ownerBinding.owner, identity: this.#aggregate })
+		) {
+			throw new ToolError("The workpool's conversation is no longer active");
+		}
+		const callIds =
+			agent.turns > 0
+				? [...new Set(batch.items.flatMap(item => (item.spawnCallId ? [item.spawnCallId] : [])))]
+				: undefined;
+		const [durableRunId] = await recordEvalAgentJobs(this.session, [agent.id], "owed", callIds, ids => {
+			for (const id of ids) this.#spawnEntryIds.add(id);
+		});
+		batch.durableRunId = durableRunId;
+		this.#aggregateSignal?.throwIfAborted();
+		const current = this.session.captureResultOwnerBinding?.();
+		if (ownerBinding && (!current || !sameResultOwner(ownerBinding.owner, current.owner))) {
+			throw new ToolError("The workpool's conversation changed before its batch started");
+		}
 		const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
 			id: item.id,
 			index: index + 1,
@@ -541,6 +581,7 @@ export class WorkPool {
 							session: this.session,
 							invocationKind: "eval",
 							spawnCallId: agent.spawnCallId,
+							durableRunId,
 							assignment: message,
 							...(this.context ? { context: this.context } : {}),
 							agent: this.policy.agentName,
@@ -558,19 +599,11 @@ export class WorkPool {
 						});
 						result = execution.result;
 					} else {
-						// A kept-alive worker's later batch holds items later calls pushed: the run is owed for those
-						// calls, on disk before the turn starts, so `omp --restore` matches a cut-off one of them to it
-						// (its spawn record names only the call that pushed its first item).
-						const callIds = [
-							...new Set(batch.items.flatMap(item => (item.spawnCallId ? [item.spawnCallId] : []))),
-						];
-						for (const entryId of await recordEvalAgentJobs(this.session, [agent.id], "owed", callIds)) {
-							this.#spawnEntryIds.add(entryId);
-						}
 						result = await runSubagentFollowUpTurn({
 							id: agent.id,
 							agent: this.policy.agent,
 							message,
+							durableRunId,
 							outputSchema,
 							outputSchemaMode: "strict",
 							outputSchemaSource: "caller",
@@ -592,11 +625,15 @@ export class WorkPool {
 				}
 				return this.#settleTurn(agent, batch, result);
 			},
-			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
+			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId, ownerBinding, durableRunId },
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;
-		manager.watchJobs([jobId]);
+		const job = manager.getJob(jobId);
+		if (!job) throw new ToolError(`Could not open workpool batch ${jobId}`);
+		batch.identity = { jobIncarnation: job.jobIncarnation, resultId: job.resultId };
+		batch.settled = job.promise;
+		if (this.#aggregate) manager.watchAggregateMember(this.#aggregate, batch.identity);
 	}
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
@@ -682,21 +719,62 @@ export class WorkPool {
 		this.#notifyDrained();
 	}
 
-	#renderAggregateResult(): string {
-		const lines = [
-			`Pool \`${this.name}\` completed (${this.items.length} item(s), ${this.batches.length} batch(es)).`,
-		];
-		for (const batch of this.batches) {
-			lines.push("", `## ${batch.id} · agent \`${batch.agentId}\` · ${batch.status}`);
-			for (const item of batch.items) {
-				lines.push(`- [${item.id}] ${item.status} — ${oneLineLabel(item.text)}`);
-			}
-			const output = batch.output?.trim();
-			if (output) lines.push("", output);
-			lines.push(`Transcript: history://${batch.agentId} · full output: agent://${batch.agentId}`);
+	#prepareAggregateResult(
+		manager: AsyncJobManagerApi,
+		aggregate: ResultIdentity,
+		members: readonly AggregateMember[],
+	): string {
+		const handedAt = Date.now();
+		const prepare = (count: number): string | undefined => {
+			const prefix = members.slice(0, count);
+			const bodies = new Map(prefix.map(({ batch, claim }) => [batch, claim.payload.text]));
+			const text = [
+				`Pool \`${this.name}\` completed (${this.items.length} item(s), ${this.batches.length} batch(es)).`,
+				...this.batches.map(batch =>
+					bodies.has(batch)
+						? `${batch.jobId}: included result\n${bodies.get(batch)}`
+						: `${batch.jobId}: pending delivery`,
+				),
+				"Pool queue drained.",
+			].join("\n\n");
+			const agentResults: EvalHeldAgentResult[] = prefix.map(({ batch, claim }) => ({
+				id: claim.payload.agentId ?? batch.agentId,
+				durableRunId: claim.payload.durableRunId,
+				handedAt,
+			}));
+			const details = agentResults.length ? { agentResults } : undefined;
+			return manager.prepareAggregateResult(
+				aggregate,
+				text,
+				details,
+				prefix.map(({ claim }) => claim.token),
+			)
+				? text
+				: undefined;
+		};
+		const full = prepare(members.length);
+		if (full !== undefined) return full;
+		let best = members.length ? prepare(0) : undefined;
+		if (best === undefined) {
+			const fallback = `Pool ${this.name}: ${this.batches.length} batches pending delivery; each arrives once by push.`;
+			if (manager.prepareAggregateResult(aggregate, fallback, undefined, [])) return fallback;
+			throw new ToolError(`The summary of workpool ${this.name} exceeded the custody payload bound`);
 		}
-		lines.push("", "Pool queue drained.");
-		return lines.join("\n");
+
+		// Replacing a pending line with its body and handover only increases the serialized size.
+		let low = 1;
+		let high = members.length - 1;
+		while (low <= high) {
+			const count = Math.floor((low + high) / 2);
+			const candidate = prepare(count);
+			if (candidate === undefined) {
+				high = count - 1;
+			} else {
+				best = candidate;
+				low = count + 1;
+			}
+		}
+		return best;
 	}
 
 	#renderTurnResult(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): string {
@@ -747,13 +825,63 @@ export class WorkPool {
 	peek(): WorkPoolPeekResult {
 		return {
 			batches: this.batches.map(batch => ({
-				id: batch.id,
+				id: batch.jobId,
 				agent: batch.agentId,
 				items: batch.items.map(item => item.id),
 				status: batch.status,
 				...(batch.output !== undefined ? { output: batch.output } : {}),
 			})),
 			pending: this.items.filter(item => item.status === "queued" || item.status === "running").length,
+		};
+	}
+
+	preparePeek(session: ToolSession, receipt?: ToolCallReceipt): { result: WorkPoolPeekResult; release?: () => void } {
+		const owner = session.captureResultOwnerBinding?.()?.owner;
+		const manager = session.asyncJobManager;
+		const result = this.peek();
+		const latest = new Map(this.batches.map(batch => [batch.agentId, batch]));
+		const claimed: ResultIdentity["resultId"][] = [];
+		try {
+			for (const [index, batch] of this.batches.entries()) {
+				const snapshot = result.batches[index]!;
+				delete snapshot.output;
+				if (snapshot.status !== "completed" && snapshot.status !== "failed") continue;
+				const { identity, durableRunId, agentId } = batch;
+				const deliveredIn = owner && identity && evalHandoverCall(session, identity, owner);
+				snapshot.delivery = deliveredIn ? `delivered in call ${deliveredIn}` : "pending delivery";
+				if (
+					deliveredIn ||
+					this.#draining ||
+					!receipt ||
+					!owner ||
+					!manager ||
+					!identity ||
+					!durableRunId ||
+					latest.get(agentId) !== batch
+				)
+					continue;
+				const job = manager.getJob(batch.jobId, { owner, identity });
+				if (job?.status !== "completed" && job?.status !== "failed") continue;
+				const payload = claimEvalHandover(receipt, manager, identity, owner, batch.jobId, "eval:workpool-peek");
+				if (!payload) continue;
+				claimed.push(identity.resultId);
+				receipt.present(identity.resultId, payload.text);
+				snapshot.output = payload.text;
+				delete snapshot.delivery;
+			}
+		} catch (error) {
+			for (const id of claimed) receipt?.unregister(id);
+			throw error;
+		}
+		if (!claimed.length) return { result };
+		const pending = Promise.withResolvers<void>();
+		this.#pendingPeeks.add(pending.promise);
+		return {
+			result,
+			release: () => {
+				this.#pendingPeeks.delete(pending.promise);
+				pending.resolve();
+			},
 		};
 	}
 

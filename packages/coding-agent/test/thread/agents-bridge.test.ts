@@ -33,6 +33,7 @@ import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 import { runEach } from "../helpers/cleanup";
 
 /** The timeout of each case's teardown: far past what its cleanups take. */
@@ -515,8 +516,9 @@ describe("agent bridging across subagent workers", () => {
 		const manager = new AsyncJobManager({});
 		cleanups.push(() => manager.dispose());
 		const notices: string[] = [];
-		manager.registerDeliverySink("Sender", jobId => {
+		manager.registerDeliverySink(resultOwner("Sender"), (jobId, _text, _job, receipt) => {
 			notices.push(jobId);
+			return commitOffer(manager, receipt);
 		});
 		const sent = await sender.writePeer(manager, "Sender", "W1", "queued across threads");
 		const failed = await sender.writePeer(manager, "Sender", "Missing", "private payload");
@@ -598,8 +600,9 @@ describe("agent bridging across subagent workers", () => {
 		const manager = new AsyncJobManager({});
 		cleanups.push(() => manager.dispose());
 		const notices: string[] = [];
-		manager.registerDeliverySink("Main", id => {
+		manager.registerDeliverySink(resultOwner("Main"), (id, _text, _job, receipt) => {
 			notices.push(id);
+			return commitOffer(manager, receipt);
 		});
 		await probe.registerPeerNoticeSink(manager, "Sender");
 		const bus = IrcBus.global();

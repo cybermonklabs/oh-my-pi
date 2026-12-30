@@ -16,13 +16,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ResultIdentity } from "../src/async/result-custody";
 
-/**
- * An eval cell awaiting a subagent consumes the subagent's output after the
- * delivery sink parked an async-result for it on the yield queue. Once
- * consumed, that entry is stale and the step-boundary drain drops it, so a
- * peek that skips the staleness check acts on a notice that never arrives.
- */
+/** A foreground claim can settle a completion while its push is still queued. */
 describe("AgentSession peek at consumed background completions", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -51,11 +47,20 @@ describe("AgentSession peek at consumed background completions", () => {
 	});
 
 	/** Register a job owned by the session that runs until its gate resolves. */
-	function gatedJob(id: string, type: "bash" | "task"): PromiseWithResolvers<string> {
-		const gate = Promise.withResolvers<string>();
+	function gatedJob(id: string, type: "bash" | "task", gate: PromiseWithResolvers<string>): ResultIdentity {
 		gates.push(gate);
-		manager.register(type, id, async () => await gate.promise, { id, ownerId: "Main" });
-		return gate;
+		const jobId = manager.register(type, id, async () => await gate.promise, { id, ownerId: "Main" });
+		const job = manager.getJob(jobId);
+		if (!job) throw new Error(`Missing registered job ${jobId}`);
+		return job;
+	}
+
+	function acceptQueuedResult(active: AgentSession, job: ResultIdentity): void {
+		const binding = active.captureResultOwnerBinding();
+		if (!binding) throw new Error("Expected an attached conversation");
+		const claim = manager.claim(job, "test foreground receiver", binding.owner);
+		if (!claim) throw new Error("Expected the queued result to be claimable");
+		expect(manager.confirmClaims([claim.token])).toBe(true);
 	}
 
 	function createSession(responses: MockHandler[], options: { launch?: boolean } = {}): AgentSession {
@@ -66,6 +71,7 @@ describe("AgentSession peek at consumed background completions", () => {
 			agentRegistry: AgentRegistry.global(),
 			asyncJobManager: manager,
 			getAgentId: () => "Main",
+			captureResultOwnerBinding: () => session?.captureResultOwnerBinding(),
 		} as unknown as ToolSession);
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -97,21 +103,23 @@ describe("AgentSession peek at consumed background completions", () => {
 		});
 	}
 
-	it("does not interrupt a wait for a completion the eval cell already consumed", async () => {
-		const subagent = gatedJob("subagent", "task");
-		const cell = gatedJob("cell", "bash");
+	it("does not interrupt a wait for a completion a foreground receiver already accepted", async () => {
+		const subagent = Promise.withResolvers<string>();
+		const cell = Promise.withResolvers<string>();
 		const queued = Promise.withResolvers<void>();
 		const active = createSession([
 			async () => {
-				// While the model streams, the cell's subagent finishes and the cell
-				// takes its result after the delivery was queued.
+				// The subagent finishes while the model streams. The receiver claims
+				// the result after the push enters the yield queue.
 				subagent.resolve("subagent report");
 				await queued.promise;
-				manager.consumeJobResults(["subagent"]);
+				acceptQueuedResult(active, subagentJob);
 				return { content: [{ type: "toolCall", name: "wait", arguments: {} }] };
 			},
 			{ content: ["Done"] },
 		]);
+		const subagentJob = gatedJob("subagent", "task", subagent);
+		const cellJob = gatedJob("cell", "bash", cell);
 		observeAsyncResultQueued(active, queued);
 		// Pass-through hook that marks when the run loop has asked whether a
 		// completion is queued, so the cell can finish only after that decision.
@@ -124,10 +132,12 @@ describe("AgentSession peek at consumed background completions", () => {
 			return pending;
 		};
 		const watch = manager.watchJobs.bind(manager);
-		vi.spyOn(manager, "watchJobs").mockImplementation(ids => {
-			const watched = watch(ids);
+		vi.spyOn(manager, "watchJobs").mockImplementation(jobs => {
+			const watched = watch(jobs);
 			// The cell finishes once the wait is blocked on it and the loop has peeked.
-			if (ids.includes("cell")) void peeked.promise.then(() => cell.resolve("cell finished"));
+			if (jobs.some(job => job.resultId === cellJob.resultId)) {
+				void peeked.promise.then(() => cell.resolve("cell finished"));
+			}
 			return watched;
 		});
 
@@ -141,14 +151,15 @@ describe("AgentSession peek at consumed background completions", () => {
 	});
 
 	it("reports no pending async work once the only queued result was consumed", async () => {
-		const subagent = gatedJob("subagent", "task");
+		const subagent = Promise.withResolvers<string>();
 		const active = createSession([{ content: ["Done"] }]);
+		const subagentJob = gatedJob("subagent", "task", subagent);
 		const queued = Promise.withResolvers<void>();
 		observeAsyncResultQueued(active, queued);
 
 		subagent.resolve("subagent report");
 		await queued.promise;
-		manager.consumeJobResults(["subagent"]);
+		acceptQueuedResult(active, subagentJob);
 
 		expect(active.hasPendingAsyncWork()).toBe(false);
 	});
@@ -167,7 +178,7 @@ describe("AgentSession peek at consumed background completions", () => {
 			onCompletion: () => () => {},
 		} as unknown as DaemonBrokerClient;
 		vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(broker);
-		const build = gatedJob("build", "bash");
+		const build = Promise.withResolvers<string>();
 		const queued = Promise.withResolvers<void>();
 		const active = createSession(
 			[
@@ -181,6 +192,7 @@ describe("AgentSession peek at consumed background completions", () => {
 			],
 			{ launch: true },
 		);
+		gatedJob("build", "bash", build);
 		observeAsyncResultQueued(active, queued);
 
 		await active.prompt("wait for the build");

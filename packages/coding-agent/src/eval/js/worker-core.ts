@@ -1,5 +1,6 @@
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { EVAL_ACCEPT_BRIDGE_NAME } from "../result-replies";
 import { JsRuntime, type RuntimeCallIdentity, type RuntimeHooks, shadowSnapshotDigest } from "./shared/runtime";
 import type {
 	RunErrorPayload,
@@ -484,7 +485,11 @@ export class WorkerCore {
 			reject(error);
 		}
 		try {
-			return await promise;
+			const reply = await promise;
+			if (name !== EVAL_ACCEPT_BRIDGE_NAME && isRecord(reply) && typeof reply.__ompEvalAccept === "string") {
+				return await this.#callTool(active, EVAL_ACCEPT_BRIDGE_NAME, { token: reply.__ompEvalAccept });
+			}
+			return reply;
 		} catch (error) {
 			// Bridge errors are constructed outside the cell, so retain its origin
 			// even when the call rejects after the run has finished.

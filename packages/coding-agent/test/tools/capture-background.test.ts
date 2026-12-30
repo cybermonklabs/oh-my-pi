@@ -10,6 +10,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { commitOffer } from "../helpers/async-result-owner";
 
 function sessionFor(root: string, manager?: AsyncJobManager): ToolSession {
 	return {
@@ -69,9 +70,10 @@ describe("capture failure across background and cancellation boundaries", () => 
 	it("delivers capture warnings for successful async bash without changing its outcome", async () => {
 		await using temp = await TempDir.create("@capture-background-bash-");
 		const deliveries: string[] = [];
-		const manager = new AsyncJobManager({
-			onJobComplete: async (_id, text) => {
+		const manager: AsyncJobManager = new AsyncJobManager({
+			onJobComplete: async (_id, text, _job, receipt) => {
 				deliveries.push(text);
+				return commitOffer(manager, receipt);
 			},
 		});
 		const session = sessionFor(temp.path(), manager);
@@ -106,9 +108,10 @@ describe("capture failure across background and cancellation boundaries", () => 
 	it("delivers an eval background capture failure without failing the completed cell", async () => {
 		await using temp = await TempDir.create("@capture-background-eval-");
 		const deliveries: string[] = [];
-		const manager = new AsyncJobManager({
-			onJobComplete: async (_id, text) => {
+		const manager: AsyncJobManager = new AsyncJobManager({
+			onJobComplete: async (_id, text, _job, receipt) => {
 				deliveries.push(text);
+				return commitOffer(manager, receipt);
 			},
 		});
 		try {

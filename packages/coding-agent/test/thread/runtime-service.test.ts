@@ -8,16 +8,20 @@ import {
 	type AsyncJobManager,
 	type AsyncJobRegisterOptions,
 } from "../../src/async/job-manager";
+import { newResultIdentity } from "../../src/async/result-custody";
 import { Settings } from "../../src/config/settings";
 import type { JobWidgetInputs } from "../../src/job-widgets/types";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
+import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import { cfgSessionMaxCost } from "../../src/session/settings";
 import type { RemoteObject } from "../../src/thread/rpc";
 import type { AsyncJobManagerProtocol, AsyncJobWire, WireJobRun } from "../../src/thread/services/async-jobs-protocol";
 import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { EventBus } from "../../src/utils/event-bus";
+import { currentResult, resultOwner } from "../helpers/async-result-owner";
 import { runEach } from "../helpers/cleanup";
 import { collectGarbage } from "../helpers/heap-snapshot";
 import { type Probe, RuntimeWorkers } from "../helpers/runtime-service-workers";
@@ -118,7 +122,16 @@ class InThreadJobsLink implements RemoteObject<AsyncJobManagerProtocol> {
 				if (id === undefined) throw new Error("the in-thread link gives out no ids");
 				const registrationId = this.#nextRegistration++;
 				const hasWidgetInputs = options?.feed?.brief !== undefined;
-				this.#rows.set(id, { id, type, label, status: "running", startTime: 0, hasWidgetInputs, registrationId });
+				this.#rows.set(id, {
+					...newResultIdentity(),
+					id,
+					type,
+					label,
+					status: "running",
+					startTime: 0,
+					hasWidgetInputs,
+					registrationId,
+				});
 				this.#bodies.set(registrationId, run);
 				return { id, registrationId };
 			},
@@ -172,7 +185,7 @@ describe("runtime thread services: async jobs", () => {
 	it("runs a worker-registered job in the worker, visible on main, delivering to a worker sink", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
-		await probe("sink", manager, "Worker");
+		await probe("sink", manager, resultOwner("Worker"));
 
 		const id = await jobId(probe, manager, "Worker");
 		expect(id).toBe("bg_1");
@@ -204,39 +217,48 @@ describe("runtime thread services: async jobs", () => {
 	it("returns and consumes a job settled during a worker-homed eval wait", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
+		const binding = resultOwner("Worker");
+		await probe("sink", manager, binding, "hold");
 		const id = await jobId(probe, manager, "Worker");
 
-		const waited = probe("evalWait", manager, "Worker", id);
+		const waited = probe("evalWait", manager, binding, id);
 		await probe("awaitWaitStart", id);
 		await probe("finish", id, "all done");
 
-		expect(await waited).toEqual({ items: [{ kind: "agent", id, status: "completed", text: "all done" }] });
-		expect(manager.isJobResultConsumed(id)).toBe(true);
+		expect(await waited).toMatchObject({ items: [{ kind: "agent", id, status: "completed", text: "all done" }] });
+		expect(manager.isJobResultConsumed(currentResult(manager, id))).toBe(true);
 	}, 30_000);
 
 	it("emits progress published while a worker-homed eval wait is open", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
+		const binding = resultOwner("Worker");
+		await probe("sink", manager, binding, "hold");
 		const id = await jobId(probe, manager, "Worker");
+		const agentId = currentResult(manager, id).agentId;
+		expect(agentId).toBeDefined();
+		expect(agentId).not.toBe(id);
 
-		const waited = probe("evalWaitProgress", manager, "Worker", id);
+		const waited = probe("evalWaitProgress", manager, binding, id);
 		await probe("awaitWaitStart", id);
 		await probe("progress", id, "halfway", "investigate");
 		await probe("finish", id, "all done");
 
 		expect(await waited).toMatchObject({
 			result: { items: [{ kind: "agent", id, status: "completed", text: "all done" }] },
-			progress: [{ op: "agent", id, taskPreview: "investigate" }],
+			progress: [{ op: "agent", id: agentId, taskPreview: "investigate" }],
 		});
 	}, 30_000);
 
 	it("retains a settled result after eviction while another handle remains running", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
+		const binding = resultOwner("Worker");
+		await probe("sink", manager, binding, "hold");
 		const first = await jobId(probe, manager, "Worker");
 		const second = await jobId(probe, manager, "Worker");
 
-		const waited = probe("evalWait", manager, "Worker", first, second);
+		const waited = probe("evalWait", manager, binding, first, second);
 		await probe("awaitWaitStart", first);
 		await probe("finish", first, "first done");
 		await probe("awaitJob", manager, first);
@@ -244,7 +266,7 @@ describe("runtime thread services: async jobs", () => {
 		expect(manager.getJob(first)).toBeUndefined();
 		await probe("finish", second, "second done");
 
-		expect(await waited).toEqual({
+		expect(await waited).toMatchObject({
 			items: [
 				{ kind: "agent", id: first, status: "completed", text: "first done" },
 				{ kind: "agent", id: second, status: "completed", text: "second done" },
@@ -464,13 +486,15 @@ describe("runtime thread services: async jobs", () => {
 		await job.promise;
 	});
 
-	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
+	it("holds a result for the captured worker owner after the link closes", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
-		await probe("sink", manager, "Worker");
+		const binding = resultOwner("Worker");
+		await probe("sink", manager, binding);
 		workers.exitLatest("crash");
-		manager.publishCompleted("task", "after exit", { text: "late" }, { ownerId: "Worker" });
+		const id = manager.publishCompleted("task", "after exit", { text: "late" }, { ownerBinding: binding });
 		expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+		expect(manager.getResultCustodyState(currentResult(manager, id))?.kind).toBe("held");
 	}, 30_000);
 });
 
@@ -554,6 +578,32 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		if (!file) throw new Error("saved artifact not found on main");
 		expect(fs.readFileSync(file, "utf8")).toBe("worker content");
 	}, 30_000);
+
+	it("removes a discarded worker spill after the owner moved its store", async () => {
+		const parent = SessionManager.create(tmp, path.join(tmp, "from"), new FileSessionStorage());
+		try {
+			await parent.ensureOnDisk();
+			const worker = await startWorker();
+			const payload = "unpublished spill written by the worker";
+			const saved = await worker("saveSpill", parent.getArtifactManager(), payload);
+			const { id, discard } = saved as { id?: string; discard?: () => Promise<void> };
+			const neighbor = await parent.saveArtifact("unrelated worker artifact", "neighbor");
+			if (id === undefined || neighbor === undefined || !discard) throw new Error("The artifacts were not saved");
+			const source = await parent.getArtifactPath(id);
+			if (!source) throw new Error("The worker spill did not reach the shared store");
+			const destination = path.join(tmp, "to");
+			await parent.moveTo(tmp, destination);
+			const moved = path.join(destination, path.basename(path.dirname(source)), path.basename(source));
+			expect(await Bun.file(source).exists()).toBe(false);
+			expect(await Bun.file(moved).text()).toBe(payload);
+			await discard();
+			const movedNeighbor = await parent.getArtifactPath(neighbor);
+			expect(await Bun.file(movedNeighbor!).text()).toBe("unrelated worker artifact");
+			expect(await Bun.file(moved).exists(), "discard left the worker's exact moved spill readable").toBe(false);
+		} finally {
+			await parent.close();
+		}
+	});
 
 	it("gives worker settings mirrors main's storage", async () => {
 		const storage = await AgentStorage.open(path.join(tmp, "agent.db"));

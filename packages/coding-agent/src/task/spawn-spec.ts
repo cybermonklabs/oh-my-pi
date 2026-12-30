@@ -322,6 +322,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	outputSchemaMode: "S",
 	requireYieldTool: "S",
 	bindProcessState: "N",
+	resultScope: "N",
 	taskDepth: "S",
 	parentHindsightSessionState: "L",
 	parentMnemopiSessionState: "L",

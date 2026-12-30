@@ -1,8 +1,10 @@
 import { type } from "@oh-my-pi/omptype";
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type ToolCallReceipt,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
@@ -11,7 +13,8 @@ import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
-import { buildJobResult, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import { buildJobResult, captureJobOwner, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import type { ResultId, ResultOwnerIdentity, ResultPayload } from "../async/result-custody";
 import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletion } from "../launch/services";
 import { drainPendingInbox, messageResult } from "../irc/messaging";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
@@ -36,6 +39,7 @@ const WAIT_NOTICE_RUNG = 1;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */
 const WAIT_SETTLE_WINDOW_MS = 1500;
 const PROGRESS_INTERVAL_MS = 500;
+const NO_RESULTS: ReadonlyMap<ResultId, ResultPayload> = new Map();
 
 /** Back-to-back waits that each elapsed with nothing new. */
 interface IdleStreak {
@@ -174,6 +178,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		_params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
+		context?: Pick<AgentToolContext, "toolCallReceipt">,
 	): Promise<AgentToolResult<CoordinationDetails>> {
 		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
@@ -185,7 +190,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// was not handed over by this call (#16052).
 		const callStartedAt = Date.now();
 		const manager = this.session.asyncJobManager;
-		const settledAtEntry = manager ? settledJobIds(manager, senderId) : undefined;
+		const entryOwner = captureJobOwner(this.session);
+		const settledAtEntry = manager && entryOwner ? settledJobIds(manager, entryOwner) : undefined;
 
 		if (messaging) {
 			const queued = takeQueuedMessages(messaging);
@@ -207,15 +213,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				if (queued.length > 0) return messageResult(messaging.senderId, queued);
 			}
 		}
-		const jobs = manager?.getRunningJobs({ ownerId: senderId }) ?? [];
-		// An accepted completion whose delivery has not reached the transcript
-		// yet (queued, parked on the yield queue, or skipped while an earlier
-		// wait watched it) is exactly what this wait is for: return it now.
-		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
+		const owner = entryOwner && captureJobOwner(this.session, entryOwner);
+		const jobs = manager && owner ? manager.getRunningJobs({ owner }) : [];
+		const undelivered = manager && owner ? undeliveredJobs(manager, owner) : [];
 		if (manager && undelivered.length > 0) {
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				owner,
+				toolCallReceipt: context?.toolCallReceipt,
 			});
 		}
 		const serviceRunning = hasLiveOwnedService(this.session);
@@ -237,6 +243,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		return this.#blockUntilWake({
 			jobs,
 			manager,
+			owner,
 			messaging,
 			serviceRunning,
 			idle,
@@ -244,6 +251,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			onUpdate,
 			startedAtMs: callStartedAt,
 			settledAtEntry,
+			toolCallReceipt: context?.toolCallReceipt,
 		});
 	}
 
@@ -254,6 +262,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	async #blockUntilWake(args: {
 		jobs: AsyncJob[];
 		manager: AsyncJobManagerApi | undefined;
+		owner: ResultOwnerIdentity | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
 		idle: IdleStreak | undefined;
@@ -263,12 +272,26 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		startedAtMs: number;
 		/** Jobs already settled when this call started; see {@link JobResultOptions.settledAtEntry}. */
 		settledAtEntry: ReadonlySet<string> | undefined;
+		toolCallReceipt: ToolCallReceipt | undefined;
 	}): Promise<AgentToolResult<CoordinationDetails>> {
-		const { jobs, manager, messaging, serviceRunning, idle, signal, onUpdate, startedAtMs, settledAtEntry } = args;
+		const {
+			jobs,
+			manager,
+			owner,
+			messaging,
+			serviceRunning,
+			idle,
+			signal,
+			onUpdate,
+			startedAtMs,
+			settledAtEntry,
+			toolCallReceipt,
+		} = args;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
 		const rung = streak ? Math.min(streak.rung + 1, WAIT_LADDER_MS.length - 1) : 0;
-		const watchedIds = jobs.map(job => job.id);
-		manager?.watchJobs(watchedIds);
+		manager?.watchJobs(jobs);
+		// Keep the watches until either the reply owns claims or another wake wins.
+		using _watch = manager ? { [Symbol.dispose]: () => manager.unwatchJobs(jobs) } : undefined;
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const replyWait = messaging !== undefined && jobs.length === 0 && !serviceRunning;
@@ -330,12 +353,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const emitProgress = () =>
 			onUpdate?.({
 				content: [{ type: "text", text: "" }],
-				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
+				details: {
+					op: "wait",
+					jobs: owner && captureJobOwner(this.session, owner) ? snapshotJobs(this.session, jobs, NO_RESULTS) : [],
+				},
 			});
 		const progressTimer = onUpdate && jobs.length > 0 ? setInterval(emitProgress, PROGRESS_INTERVAL_MS) : undefined;
-		if (jobs.length > 0) emitProgress();
 		let wake: "job" | "message" | "service" | "unanswerable" | "timeout" | "abort";
 		try {
+			if (jobs.length > 0) emitProgress();
 			const otherLegs = [
 				...(busLeg ? [busLeg.then(() => "message" as const)] : []),
 				...(serviceLeg ? [serviceLeg.then(() => "service" as const)] : []),
@@ -366,77 +392,62 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			releaseHold?.();
 			signal?.removeEventListener("abort", onAbort);
 		}
-		// Unwatch only after the result is built: a job recovered below is
-		// consumed first, while one left unreported (message or interrupt won
-		// the race) is re-enqueued for its ordinary async delivery.
-		try {
-			// A dequeued message wins a photo-finish with a job: the job remains
-			// deliverable, whereas a lost message cannot be recovered from the bus.
-			const message = await busLeg;
-			if (message && messaging) return messageResult(messaging.senderId, takeQueuedMessages(messaging, message));
-			if (signal?.aborted) {
-				// Steering, a peer IRC, or a completion notice cut the wait short:
-				// the designed wake path, so the message injects after a normal
-				// result. Any other abort stops the run.
-				if (signal.reason === TOOL_INTERRUPT_ABORT_REASON) {
-					// A direct message queued in the session inbox (it missed the
-					// bus waiter) is returned here rather than injected after.
-					if (messaging) {
-						const queued = takeQueuedMessages(messaging);
-						if (queued.length > 0) return messageResult(messaging.senderId, queued);
-					}
-					// Not `useless`: a message woke the agent, which the loop guard
-					// must treat as progress rather than an idle poll.
-					return {
-						content: [{ type: "text", text: "Wait interrupted by message." }],
-						details: { op: "wait", jobs: [], interrupted: true },
-					};
+		// A dequeued peer message wins a race with a job. Releasing the watches
+		// lets any unclaimed result return to the ordinary delivery path.
+		const message = await busLeg;
+		if (message && messaging) return messageResult(messaging.senderId, takeQueuedMessages(messaging, message));
+		if (signal?.aborted) {
+			if (signal.reason === TOOL_INTERRUPT_ABORT_REASON) {
+				if (messaging) {
+					const queued = takeQueuedMessages(messaging);
+					if (queued.length > 0) return messageResult(messaging.senderId, queued);
 				}
-				throwIfAborted(signal);
-			}
-			if (manager && jobs.length > 0) {
-				const result = buildJobResult(this.session, manager, "wait", jobs, [], [], {
-					startedAtMs,
-					settledAtEntry,
-				});
-				if (wake === "timeout") {
-					// The report is one text block (`buildJobResult`); the timeout line joins it.
-					const report = result.content.find(block => block.type === "text")?.text ?? "";
-					const text = `${report}\n\n${elapsedReport("No job finished", rung)}`;
-					return this.#elapsed({ ...result, content: [{ type: "text", text }] }, rung, streak);
-				}
-				// A finished service is news even while every watched job still runs.
-				if (wake !== "service") return result;
-				const { useless: _idle, ...woke } = result;
-				return woke;
-			}
-			if (wake === "timeout") {
-				const text = replyWait
-					? elapsedReport("No reply", rung)
-					: `${elapsedReport("No service finished", rung)} Read proc:// for status.`;
-				// A wait that ran out with nothing to report is an idle poll.
-				const result: AgentToolResult<CoordinationDetails> = {
-					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [] },
-					useless: true,
+				return {
+					content: [{ type: "text", text: "Wait interrupted by message." }],
+					details: { op: "wait", jobs: [], interrupted: true },
 				};
-				return this.#elapsed(result, rung, streak);
 			}
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							wake === "unanswerable" && noReply
-								? noReplyText(noReply)
-								: "A service finished. Read proc:// for its status and output.",
-					},
-				],
-				details: { op: "wait", jobs: [] },
-			};
-		} finally {
-			manager?.unwatchJobs(watchedIds);
+			throwIfAborted(signal);
 		}
+		if (manager && owner && jobs.length > 0) {
+			const result = buildJobResult(this.session, manager, "wait", jobs, [], [], {
+				startedAtMs,
+				settledAtEntry,
+				owner,
+				toolCallReceipt,
+			});
+			if (wake === "timeout") {
+				const report = result.content.find(block => block.type === "text")?.text ?? "";
+				const text = `${report}\n\n${elapsedReport("No job finished", rung)}`;
+				return this.#elapsed({ ...result, content: [{ type: "text", text }] }, rung, streak);
+			}
+			if (wake !== "service") return result;
+			const { useless: _idle, ...woke } = result;
+			return woke;
+		}
+		if (wake === "timeout") {
+			const text = replyWait
+				? elapsedReport("No reply", rung)
+				: `${elapsedReport("No service finished", rung)} Read proc:// for status.`;
+			const result: AgentToolResult<CoordinationDetails> = {
+				content: [{ type: "text", text }],
+				details: { op: "wait", jobs: [] },
+				useless: true,
+			};
+			return this.#elapsed(result, rung, streak);
+		}
+		return {
+			content: [
+				{
+					type: "text",
+					text:
+						wake === "unanswerable" && noReply
+							? noReplyText(noReply)
+							: "A service finished. Read proc:// for its status and output.",
+				},
+			],
+			details: { op: "wait", jobs: [] },
+		};
 	}
 
 	/**

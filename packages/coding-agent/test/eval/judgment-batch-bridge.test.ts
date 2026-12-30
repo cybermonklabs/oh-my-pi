@@ -25,6 +25,7 @@ import { EventBus } from "../../src/utils/event-bus";
 import type { PythonResult } from "../../src/eval/py/executor";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
 
 const SMOL: Model<Api> = {
 	id: "smol",
@@ -83,12 +84,12 @@ function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean;
 		getAgentId: () => opts.agentId ?? "Main",
 	};
 	if (opts.jobs === false) return { session: session as unknown as ToolSession };
-	const manager = new AsyncJobManager({
-		retentionMs: 60_000,
-		onJobComplete: () => {},
-	});
+	const manager = new AsyncJobManager({ retentionMs: 60_000 });
+	const agentId = opts.agentId ?? "Main";
+	attachTestResultOwner(manager, agentId, (_id, _text, _job, receipt) => commitOffer(manager, receipt));
 	managers.add(manager);
 	session.asyncJobManager = manager;
+	session.captureResultOwnerBinding = () => manager.getResultOwnerBinding(agentId);
 	return { session: session as unknown as ToolSession, manager };
 }
 

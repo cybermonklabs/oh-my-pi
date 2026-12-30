@@ -2,9 +2,18 @@ import { expect, setSystemTime, test, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "../../src/async";
-import { EVAL_STATUS_BRIDGE_NAME, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
+import { buildJobResult } from "../../src/async/job-control";
+import {
+	EVAL_STATUS_BRIDGE_NAME,
+	EVAL_WAIT_BRIDGE_NAME,
+	runEvalStatus,
+	runEvalWait,
+} from "../../src/eval/handle-bridge";
 import { callSessionTool } from "../../src/eval/js/tool-bridge";
+import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
 import type { ToolSession } from "../../src/tools";
+import { currentResult } from "../helpers/async-result-owner";
+import { attachEvalFixture, fixtureHandle } from "./receipt-fixture";
 
 /** A session manager that logs each eval job record appended and each flush, in order, into `log`. */
 function loggingSessionManager(log: string[]) {
@@ -20,8 +29,27 @@ function loggingSessionManager(log: string[]) {
 	};
 }
 
+function receiptSession(manager: AsyncJobManager, log: string[], persisted = Promise.resolve()): ToolSession {
+	return {
+		...attachEvalFixture(manager),
+		async acceptEvalResultBatch(batch) {
+			const markers = batch.flatMap(({ markers }) => markers);
+			if (markers.length === 1) {
+				const [{ agentId, durableRunId }] = markers;
+				log.push(`append ${agentId} ${durableRunId}`);
+				await persisted;
+				log.push("flushed");
+			} else {
+				log.push(JSON.stringify(markers));
+			}
+			return manager.confirmClaims(batch.map(({ claim }) => claim));
+		},
+	} as ToolSession;
+}
+
 test("settled eval progress is emitted once", async () => {
 	const manager = new AsyncJobManager({});
+	const session = attachEvalFixture(manager) as ToolSession;
 	const progress = { status: "completed", assignment: "investigate", toolCount: 7 };
 	const id = manager.register(
 		"task",
@@ -37,9 +65,9 @@ test("settled eval progress is emitted once", async () => {
 	await job.promise;
 	const events: Array<{ op: string }> = [];
 	await runEvalWait(
-		{ items: [{ kind: "agent", id }] },
+		{ items: [fixtureHandle(manager, id)] },
 		{
-			session: { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession,
+			session,
 			emitStatus: event => events.push(event),
 		},
 	);
@@ -51,26 +79,28 @@ test("eval wait reports the agent result it hands the cell, and status reports n
 	// If this regresses, a `status()` or `done()` poll, which gives the cell only the run's state, reads to
 	// `omp --restore` as the handover of a result the cell never got.
 	const manager = new AsyncJobManager({});
+	const session = receiptSession(manager, []);
 	const id = manager.register("task", "Scout", async () => "done", {
 		id: "settled-agent-result",
 		ownerId: "Main",
 		agentId: "Scout",
+		durableRunId: "owed-Scout",
 	});
 	const job = manager.getJob(id);
 	if (!job) throw new Error("missing job");
 	await job.promise;
-	const held: Array<{ id: string; handedAt?: number }> = [];
+	const held: EvalHeldAgentResult[] = [];
 	const options = {
-		session: { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession,
-		onAgentResults: (results: Array<{ id: string; handedAt: number }>) => held.push(...results),
+		session,
+		onAgentResults: (results: EvalHeldAgentResult[]) => held.push(...results),
 	};
 
-	runEvalStatus({ item: { kind: "agent", id } }, options);
+	runEvalStatus({ item: fixtureHandle(manager, id) }, options);
 	expect(held).toEqual([]);
 	const before = Date.now();
-	await runEvalWait({ items: [{ kind: "agent", id }] }, options);
-	expect(held).toEqual([{ id: "Scout", handedAt: expect.any(Number) }]);
-	expect(held[0]!.handedAt).toBeGreaterThanOrEqual(before);
+	await callSessionTool(EVAL_WAIT_BRIDGE_NAME, { items: [fixtureHandle(manager, id)] }, options);
+	expect(held).toEqual([{ id: "Scout", durableRunId: "owed-Scout", handedAt: expect.any(Number) }]);
+	expect(held[0]!.handedAt!).toBeGreaterThanOrEqual(before);
 	await manager.dispose();
 });
 
@@ -80,26 +110,27 @@ test("eval wait writes `delivered` once, to disk, before the cell gets a settled
 	// wait() moves the handover's time past a turn the parent then messaged the subagent for; or every status poll
 	// writes a false handover and flushes the disk.
 	const manager = new AsyncJobManager({});
+	const log: string[] = [];
+	const session = receiptSession(manager, log);
 	const ids = ["Waited", "Statused"].map(agentId =>
-		manager.register("task", agentId, async () => "done", { id: agentId, ownerId: "Main", agentId }),
+		manager.register("task", agentId, async () => "done", {
+			id: agentId,
+			ownerId: "Main",
+			agentId,
+			durableRunId: `owed-${agentId}`,
+		}),
 	);
 	await Promise.all(ids.map(id => manager.getJob(id)?.promise));
-	const log: string[] = [];
-	const session = {
-		asyncJobManager: manager,
-		getAgentId: () => "Main",
-		sessionManager: loggingSessionManager(log),
-	} as unknown as ToolSession;
 
-	await runEvalWait({ items: [{ kind: "agent", id: "Waited" }] }, { session });
+	await callSessionTool(EVAL_WAIT_BRIDGE_NAME, { items: [fixtureHandle(manager, "Waited")] }, { session });
 	log.push("wait returned");
-	await runEvalWait({ items: [{ kind: "agent", id: "Waited" }] }, { session });
+	await callSessionTool(EVAL_WAIT_BRIDGE_NAME, { items: [fixtureHandle(manager, "Waited")] }, { session });
 	log.push("second wait returned");
-	await callSessionTool(EVAL_STATUS_BRIDGE_NAME, { item: { kind: "agent", id: "Statused" } }, { session });
+	await callSessionTool(EVAL_STATUS_BRIDGE_NAME, { item: fixtureHandle(manager, "Statused") }, { session });
 	log.push("status returned");
 
 	expect(log).toEqual([
-		'append eval-agent-job {"agentId":"Waited","state":"delivered"}',
+		"append Waited owed-Waited",
 		"flushed",
 		"wait returned",
 		"second wait returned",
@@ -113,87 +144,82 @@ test("eval wait records a run's handover once, and names it with its first hando
 	// once-per-run check: each later wait() appends `delivered` again, or names the run in the eval result with a
 	// later time, and either settles a follow-up turn the cell started between the two waits.
 	const manager = new AsyncJobManager({});
+	const log: string[] = [];
+	const session = receiptSession(manager, log);
 	const id = manager.register("task", "Worker", async () => "done", {
 		id: "Worker",
 		ownerId: "Main",
 		agentId: "Worker",
+		durableRunId: "owed-Worker",
 	});
 	await manager.getJob(id)?.promise;
 	const getJob = manager.getJob.bind(manager);
-	vi.spyOn(manager, "getJob").mockImplementation(jobId => {
-		const job = getJob(jobId);
+	vi.spyOn(manager, "getJob").mockImplementation((jobId, filter) => {
+		const job = getJob(jobId, filter);
 		return job && { ...job };
 	});
-	const log: string[] = [];
-	const session = {
-		asyncJobManager: manager,
-		getAgentId: () => "Main",
-		sessionManager: loggingSessionManager(log),
-	} as unknown as ToolSession;
-	const held: Array<{ id: string; handedAt: number }> = [];
-	const onAgentResults = (results: Array<{ id: string; handedAt: number }>) => held.push(...results);
+	const held: EvalHeldAgentResult[] = [];
+	const onAgentResults = (results: typeof held) => held.push(...results);
 
 	try {
 		setSystemTime(new Date("2026-11-17T12:00:00.000Z"));
-		await runEvalWait({ items: [{ kind: "agent", id }] }, { session, onAgentResults });
+		await callSessionTool(
+			EVAL_WAIT_BRIDGE_NAME,
+			{ items: [fixtureHandle(manager, id)] },
+			{ session, onAgentResults },
+		);
 		setSystemTime(new Date("2026-11-17T12:05:00.000Z"));
-		await runEvalWait({ items: [{ kind: "agent", id }] }, { session, onAgentResults });
+		await callSessionTool(
+			EVAL_WAIT_BRIDGE_NAME,
+			{ items: [fixtureHandle(manager, id)] },
+			{ session, onAgentResults },
+		);
 	} finally {
 		setSystemTime();
 	}
 
-	expect(log).toEqual(['append eval-agent-job {"agentId":"Worker","state":"delivered"}', "flushed"]);
+	expect(log).toEqual(["append Worker owed-Worker", "flushed"]);
 	const first = Date.parse("2026-11-17T12:00:00.000Z");
-	expect(held).toEqual([
-		{ id: "Worker", handedAt: first },
-		{ id: "Worker", handedAt: first },
-	]);
+	expect(held).toEqual([{ id: "Worker", durableRunId: "owed-Worker", handedAt: first }]);
 	await manager.dispose();
 });
 
-test("a concurrent eval wait of the same run waits for the first wait's record to reach the disk", async () => {
-	// If this regresses, a second wait() that finds the handover being recorded returns at once: its caller takes the
-	// result before the `delivered` record is durable, and a process that goes away then leaves the job `owed`.
+test("a concurrent eval wait returns a pending status while the owning wait records its result", async () => {
 	const manager = new AsyncJobManager({});
+	const log: string[] = [];
+	const disk = Promise.withResolvers<void>();
+	const session = receiptSession(manager, log, disk.promise);
+	const appending = Promise.withResolvers<void>();
+	const acceptBatch = session.acceptEvalResultBatch!;
+	session.acceptEvalResultBatch = batch => {
+		appending.resolve();
+		return acceptBatch(batch);
+	};
 	const id = manager.register("task", "Worker", async () => "done", {
 		id: "Worker",
 		ownerId: "Main",
 		agentId: "Worker",
+		durableRunId: "owed-Worker",
 	});
 	await manager.getJob(id)?.promise;
-	const log: string[] = [];
-	const disk = Promise.withResolvers<void>();
-	const session = {
-		asyncJobManager: manager,
-		getAgentId: () => "Main",
-		sessionManager: {
-			appendCustomEntry: (customType: string, data?: unknown) => {
-				log.push(`append ${customType} ${JSON.stringify(data)}`);
-				return "entry";
-			},
-			flush: async () => {
-				await disk.promise;
-				log.push("flushed");
-			},
-		},
-	} as unknown as ToolSession;
 
-	const first = runEvalWait({ items: [{ kind: "agent", id }] }, { session }).then(() =>
-		log.push("first wait returned"),
-	);
-	const second = runEvalWait({ items: [{ kind: "agent", id }] }, { session }).then(() =>
-		log.push("second wait returned"),
-	);
-	// A real wait, on purpose: the test shows that no wait returns while the disk is held, an absence no event
-	// signals. A wait that returns early has this long to do so; under load the test can only miss it, not fail falsely.
-	await Bun.sleep(50);
-	log.push("disk done");
-	disk.resolve();
-	await Promise.all([first, second]);
-
-	expect(log.slice(0, 2)).toEqual(['append eval-agent-job {"agentId":"Worker","state":"delivered"}', "disk done"]);
-	expect(log.slice(2).sort()).toEqual(["first wait returned", "flushed", "second wait returned"].sort());
-	expect(log.indexOf("flushed")).toBeLessThan(log.indexOf("second wait returned"));
+	const args = { items: [fixtureHandle(manager, id)] };
+	const first = callSessionTool(EVAL_WAIT_BRIDGE_NAME, args, { session });
+	try {
+		await Promise.race([
+			appending.promise,
+			first.then(() => {
+				throw new Error("Owning wait returned before recording its result");
+			}),
+		]);
+		const second = await callSessionTool(EVAL_WAIT_BRIDGE_NAME, args, { session });
+		expect(second).toMatchObject({ items: [{ delivery: expect.stringMatching(/pending delivery/i) }] });
+		expect(log).toEqual(["append Worker owed-Worker"]);
+	} finally {
+		disk.resolve();
+	}
+	expect(await first).toMatchObject({ items: [{ text: "done" }] });
+	expect(log).toEqual(["append Worker owed-Worker", "flushed"]);
 	await manager.dispose();
 });
 
@@ -250,48 +276,28 @@ test("a bridged tool.wait records each subagent result it hands the cell before 
 	// `agent()` job stays `owed` and a background `task` spawn stays "started", so the subagent runs again for a
 	// parent that already acted on its failure.
 	const manager = new AsyncJobManager({});
+	const log: string[] = [];
+	const session = receiptSession(manager, log);
 	const id = manager.register("task", "Worker", async () => "done", {
 		id: "Worker",
 		ownerId: "Main",
 		agentId: "Worker",
+		durableRunId: "owed-Worker",
 	});
 	await manager.getJob(id)?.promise;
-	const log: string[] = [];
 	const waitTool: AgentTool = {
 		name: "wait",
 		label: "Wait",
 		description: "Waits for background jobs",
 		parameters: type({}),
-		async execute() {
+		async execute(_id, _args, _signal, _update, context) {
 			log.push("wait ran");
-			return {
-				content: [{ type: "text", text: "Worker failed." }],
-				details: {
-					op: "wait",
-					jobs: [
-						{
-							id: "Worker",
-							type: "task",
-							status: "failed",
-							label: "Worker",
-							durationMs: 5,
-							agentUrlId: "Worker",
-						},
-						{ id: "Busy", type: "task", status: "running", label: "Busy", durationMs: 5, agentUrlId: "Busy" },
-						{ id: "bash-1", type: "bash", status: "completed", label: "ls", durationMs: 5 },
-					],
-				},
-			};
+			return buildJobResult(session, manager, "wait", [currentResult(manager, id)], [], [], { ...context });
 		},
 	};
-	const session = {
-		asyncJobManager: manager,
-		getAgentId: () => "Main",
-		sessionManager: loggingSessionManager(log),
-		getToolByName: (name: string) => (name === "wait" ? waitTool : undefined),
-	} as unknown as ToolSession;
-	const held: Array<{ id: string; handedAt?: number }> = [];
-	const onAgentResults = (results: Array<{ id: string; handedAt?: number }>) => held.push(...results);
+	session.getToolByName = name => (name === "wait" ? waitTool : undefined);
+	const held: Array<{ id: string; durableRunId?: string; handedAt?: number }> = [];
+	const onAgentResults = (results: typeof held) => held.push(...results);
 
 	await callSessionTool("wait", {}, { session, onAgentResults });
 	log.push("cell got the result");
@@ -300,16 +306,13 @@ test("a bridged tool.wait records each subagent result it hands the cell before 
 
 	expect(log).toEqual([
 		"wait ran",
-		'append eval-agent-job {"agentId":"Worker","state":"delivered"}',
+		"append Worker owed-Worker",
 		"flushed",
 		"cell got the result",
 		"wait ran",
 		"cell got it again",
 	]);
-	expect(held).toEqual([
-		{ id: "Worker", handedAt: expect.any(Number) },
-		{ id: "Worker", handedAt: expect.any(Number) },
-	]);
+	expect(held).toEqual([{ id: "Worker", durableRunId: "owed-Worker", handedAt: expect.any(Number) }]);
 	await manager.dispose();
 });
 
@@ -322,37 +325,44 @@ for (const [label, toolName] of [
 		// cell's time, after the drain, and the eval result names that time: `omp --restore` reads a turn an IRC
 		// message started on a kept-alive worker after the drain as handed over, and leaves it when it ends on its key.
 		const drainedAt = Date.parse("2026-11-17T12:00:00.000Z");
-		const pool = {
-			id: "pool",
-			type: "task",
-			status: "completed",
-			label: "pool",
-			durationMs: 5,
-			agentResults: [
-				{ id: "WorkerA", handedAt: drainedAt },
-				{ id: "WorkerB", aborted: true, handedAt: drainedAt },
-			],
-		};
+		const manager = new AsyncJobManager({});
 		const log: string[] = [];
+		const session = receiptSession(manager, log);
+		const id = manager.register(
+			"task",
+			"pool",
+			async ({ reportProgress }) => {
+				await reportProgress("The pool drained.", {
+					agentResults: [
+						{ id: "WorkerA", durableRunId: "owed-A", handedAt: drainedAt },
+						{ id: "WorkerB", durableRunId: "owed-B", handedAt: drainedAt },
+					],
+				});
+				return "The pool drained.";
+			},
+			{ id: "pool", ownerId: "Main" },
+		);
+		await currentResult(manager, id).promise;
 		const tool: AgentTool = {
 			name: toolName,
 			label: toolName,
 			description: "Takes a settled job's result",
 			parameters: type({}),
-			async execute() {
+			async execute(_id, _args, _signal, _update, context) {
 				log.push(`${toolName} ran`);
-				return {
-					content: [{ type: "text", text: "The pool drained." }],
-					details: toolName === "wait" ? { op: "wait", jobs: [pool] } : { proc: { op: "cancel", jobs: [pool] } },
-				};
+				const result = buildJobResult(session, manager, "wait", [currentResult(manager, id)], [], [], {
+					...context,
+				});
+				return toolName === "wait"
+					? result
+					: {
+							...result,
+							details: { proc: { ...result.details, op: "cancel" } },
+						};
 			},
 		};
-		const session = {
-			getAgentId: () => "Main",
-			sessionManager: loggingSessionManager(log),
-			getToolByName: (name: string) => (name === toolName ? tool : undefined),
-		} as unknown as ToolSession;
-		const held: Array<{ id: string; aborted?: boolean; handedAt?: number }> = [];
+		session.getToolByName = name => (name === toolName ? tool : undefined);
+		const held: Array<{ id: string; durableRunId?: string; aborted?: boolean; handedAt?: number }> = [];
 		setSystemTime(new Date(drainedAt + 60_000));
 		try {
 			await callSessionTool(toolName, {}, { session, onAgentResults: results => held.push(...results) });
@@ -362,18 +372,22 @@ for (const [label, toolName] of [
 
 		expect(log).toEqual([
 			`${toolName} ran`,
-			`append eval-agent-job ${JSON.stringify({ agentId: "WorkerA", state: "delivered", handedAt: drainedAt })}`,
-			"flushed",
+			JSON.stringify([
+				{ agentId: "WorkerA", durableRunId: "owed-A", handedAt: drainedAt },
+				{ agentId: "WorkerB", durableRunId: "owed-B", handedAt: drainedAt },
+			]),
 		]);
 		expect(held).toEqual([
-			{ id: "WorkerA", handedAt: drainedAt },
-			{ id: "WorkerB", aborted: true, handedAt: drainedAt },
+			{ id: "WorkerA", durableRunId: "owed-A", handedAt: drainedAt },
+			{ id: "WorkerB", durableRunId: "owed-B", handedAt: drainedAt },
 		]);
+		await manager.dispose();
 	});
 }
 
 test("each awaited batch job reports its own agent's progress (issue #18393)", async () => {
 	const manager = new AsyncJobManager({});
+	const session = attachEvalFixture(manager) as ToolSession;
 	// A batch `task` call shares one progress array across its jobs.
 	const batch = [
 		{ id: "Alpha", status: "running", assignment: "alpha work", toolCount: 1 },
@@ -393,9 +407,9 @@ test("each awaited batch job reports its own agent's progress (issue #18393)", a
 	await Promise.all(ids.map(id => manager.getJob(id)?.promise));
 	const events: Array<{ op: string; id?: string; toolCount?: number; taskPreview?: string }> = [];
 	await runEvalWait(
-		{ items: ids.map(id => ({ kind: "agent", id })) },
+		{ items: ids.map(id => fixtureHandle(manager, id)) },
 		{
-			session: { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession,
+			session,
 			emitStatus: event => events.push(event),
 		},
 	);
@@ -411,6 +425,7 @@ test("each awaited batch job reports its own agent's progress (issue #18393)", a
 
 test("agent progress events keep scalar fields and cut long text", async () => {
 	const manager = new AsyncJobManager({});
+	const session = attachEvalFixture(manager) as ToolSession;
 	const assignment = `Review the parser\n${"x".repeat(20_000)}`;
 	const progress = {
 		status: "completed",
@@ -439,9 +454,9 @@ test("agent progress events keep scalar fields and cut long text", async () => {
 	const events: Array<Record<string, unknown>> = [];
 	try {
 		await runEvalWait(
-			{ items: [{ kind: "agent", id }] },
+			{ items: [fixtureHandle(manager, id)] },
 			{
-				session: { asyncJobManager: manager, getAgentId: () => "Main" } as unknown as ToolSession,
+				session,
 				emitStatus: event => events.push(event),
 			},
 		);
@@ -469,6 +484,7 @@ test("agent progress events keep scalar fields and cut long text", async () => {
 
 test("timeouts past the 32-bit timer limit do not fire instantly (issue #12375)", async () => {
 	const manager = new AsyncJobManager({});
+	const session = attachEvalFixture(manager) as ToolSession;
 	const id = manager.register(
 		"task",
 		"Scout",
@@ -486,9 +502,9 @@ test("timeouts past the 32-bit timer limit do not fire instantly (issue #12375)"
 		// "timeout" while the job was still running; now the natural settle at
 		// ~200ms must win instead.
 		const result = await runEvalWait(
-			{ items: [{ kind: "agent", id }], timeoutMs: 2_400_000_000 },
+			{ items: [fixtureHandle(manager, id)], timeoutMs: 2_400_000_000 },
 			{
-				session: { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession,
+				session,
 				emitStatus: () => {},
 			},
 		);

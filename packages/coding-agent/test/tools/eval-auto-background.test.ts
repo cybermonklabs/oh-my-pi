@@ -6,6 +6,7 @@ import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { commitOffer } from "../helpers/async-result-owner";
 
 function makeSession(settings: Settings, asyncJobManager: AsyncJobManager): ToolSession {
 	return {
@@ -89,9 +90,10 @@ describe("EvalTool auto-background", () => {
 
 	it("keeps fast cells inline without a job row or delivery", async () => {
 		const deliveries: string[] = [];
-		const asyncJobManager = new AsyncJobManager({
-			onJobComplete: async (_jobId, text) => {
+		const asyncJobManager: AsyncJobManager = new AsyncJobManager({
+			onJobComplete: async (_jobId, text, _job, receipt) => {
 				deliveries.push(text);
+				return commitOffer(asyncJobManager, receipt);
 			},
 		});
 		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation((async () =>
@@ -123,9 +125,10 @@ describe("EvalTool auto-background", () => {
 	it("backgrounds a cell that outlives the threshold and delivers its result", async () => {
 		const deliveries: Array<{ jobId: string; text: string }> = [];
 		const updates: Array<{ text: string; state?: string }> = [];
-		const asyncJobManager = new AsyncJobManager({
-			onJobComplete: async (jobId, text) => {
+		const asyncJobManager: AsyncJobManager = new AsyncJobManager({
+			onJobComplete: async (jobId, text, _job, receipt) => {
 				deliveries.push({ jobId, text });
+				return commitOffer(asyncJobManager, receipt);
 			},
 		});
 		const cell = mockGatedCell("start\ndone\n");

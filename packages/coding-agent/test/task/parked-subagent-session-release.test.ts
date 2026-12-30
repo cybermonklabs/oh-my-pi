@@ -25,7 +25,6 @@ import { createMockModel, type MockHandler, type MockModel, registerMockApi } fr
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -56,6 +55,7 @@ import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { __resetDirsFromEnvForTests, getAgentDir, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { testUnownedJobManager } from "../helpers/async-result-owner";
 
 const AGENT_ID = "ParkedRelease";
 const TASK_AGENT: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
@@ -1133,7 +1133,7 @@ async function vibeParent(skills: () => readonly Skill[]): Promise<VibeParent> {
 	const { authStorage, modelRegistry, settings, releaseRecordings } = childModel();
 	// The workers' transcripts and artifacts go next to the parent's session file, under the test's root.
 	const sessionManager = SessionManager.create(cwd, path.join(root, "sessions"));
-	const asyncJobManager = new AsyncJobManager({ onJobComplete: () => {} });
+	const asyncJobManager = testUnownedJobManager();
 	const session: ToolSession = {
 		cwd,
 		hasUI: false,

@@ -62,7 +62,15 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import {
+	cloneJsonTree,
+	errorText,
+	logger,
+	sanitizeText,
+	sleepLong,
+	structuredCloneJSON,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -87,6 +95,7 @@ import {
 	trackTelemetryAuthKind,
 } from "./telemetry";
 import { validateAgentToolArguments } from "./tool-arguments";
+import { receiptOnlyToolContext, snapshotToolContent, ToolCallReceipt } from "./tool-call-receipt";
 import {
 	createAdditionalContextMessage,
 	isNonBlankContext,
@@ -625,6 +634,10 @@ function hasSubstantiveToolResultContent(content: AgentToolResult["content"]): b
 		if (block.type === "text" && block.text.trim().length > 0) return true;
 	}
 	return false;
+}
+
+function unavailableToolResult(): AgentToolResult {
+	return { content: [{ type: "text", text: "Result is no longer available to this conversation." }], isError: true };
 }
 
 function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; malformed: boolean } {
@@ -1468,6 +1481,30 @@ async function runLoopBody(
 		signal = signal ? AbortSignal.any([signal, deadlineAbortController.signal]) : deadlineAbortController.signal;
 	}
 
+	const runEndCleanups: Array<() => void> = [];
+	let runEnded = false;
+	const onRunEnd = (cleanup: () => void): void => {
+		if (!runEnded) {
+			runEndCleanups.push(cleanup);
+			return;
+		}
+		try {
+			cleanup();
+		} catch (error) {
+			logger.warn("Tool call cleanup failed at run end", { error: errorText(error) });
+		}
+	};
+	const runEndCleanupsOnce = (): void => {
+		if (runEnded) return;
+		runEnded = true;
+		for (const cleanup of runEndCleanups) onRunEnd(cleanup);
+		runEndCleanups.length = 0;
+	};
+	const endRun = (): void => {
+		runEndCleanupsOnce();
+		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+	};
+
 	const softRequirementState = config.softToolRequirementState ?? { escalations: 0 };
 	let preserveSoftRequirementState = false;
 	// Keep the run's usual cache key until a tagged request accepts its own.
@@ -1668,7 +1705,7 @@ async function runLoopBody(
 			dropMessages(currentContext.messages, generated);
 			dropMessages(newMessages, generated);
 		}
-		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+		endRun();
 		return true;
 	};
 	// Streams whose arguments completed, with their call ids, until their calls are over. Keyed by the
@@ -1691,7 +1728,7 @@ async function runLoopBody(
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
 			await emitRecordOnly(messagesToEmit);
-			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+			endRun();
 			return;
 		}
 		// The run's route, chosen before the run dequeues, records or emits anything (so the history the host rebuilds
@@ -1788,6 +1825,7 @@ async function runLoopBody(
 				config,
 				telemetry,
 				invokeAgentSpan,
+				onRunEnd,
 				[],
 			);
 			for (const result of executionResult.toolResults) {
@@ -1809,7 +1847,7 @@ async function runLoopBody(
 			// yield) — same stop-before-next-model-call rule as the main loop — and the
 			// host may end the run at this turn (`endsRunAfterTurn`).
 			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON || config.endsRunAfterTurn?.()) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endRun();
 				return;
 			}
 		}
@@ -1864,7 +1902,7 @@ async function runLoopBody(
 				settleArgStreams();
 				if (isDeadlineExceeded(config.deadline)) {
 					await emitRecordOnly(messagesToEmit);
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endRun();
 					return;
 				}
 				// Park at the turn boundary while the process-wide pause gate is
@@ -2213,7 +2251,7 @@ async function runLoopBody(
 						turnOpen = false;
 					}
 					preserveSoftRequirementState = !signal?.aborted;
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endRun();
 					return;
 				}
 
@@ -2586,6 +2624,7 @@ async function runLoopBody(
 						config,
 						telemetry,
 						invokeAgentSpan,
+						onRunEnd,
 						[...liveAccepted, ...liveDeferred],
 						preparedProviderCall.liveSteering?.accepted,
 					);
@@ -2726,7 +2765,7 @@ async function runLoopBody(
 				turnOpen = false;
 
 				if (isDeadlineExceeded(config.deadline) || config.endsRunAfterTurn?.()) {
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endRun();
 					return;
 				}
 				// On external abort (user interrupt), leave the steering queue intact: the
@@ -2773,7 +2812,7 @@ async function runLoopBody(
 			}
 
 			if (isDeadlineExceeded(config.deadline)) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endRun();
 				return;
 			}
 
@@ -2781,7 +2820,7 @@ async function runLoopBody(
 			await config.onBeforeYield?.();
 
 			if (isDeadlineExceeded(config.deadline)) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endRun();
 				return;
 			}
 			// Skip queue drains when externally aborted (same stranding hazard as above).
@@ -2801,8 +2840,9 @@ async function runLoopBody(
 			break;
 		}
 
-		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+		endRun();
 	} finally {
+		runEndCleanupsOnce();
 		settleArgStreams();
 		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		if (!preserveSoftRequirementState) {
@@ -4389,6 +4429,7 @@ async function executeToolCalls(
 	config: AgentLoopConfig,
 	telemetry: AgentTelemetry | undefined,
 	invokeAgentSpan: Span | undefined,
+	onRunEnd: (cleanup: () => void) => void,
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
@@ -4488,8 +4529,10 @@ async function executeToolCalls(
 			result: undefined as AgentToolResult<any> | undefined,
 			isError: false,
 			skipped: false,
-			toolResultMessage: undefined as ToolResultMessage | undefined,
-			resultEmitted: false,
+			finishedAt: 0,
+			receipt: undefined as ToolCallReceipt | undefined,
+			unpublishable: false,
+			finishSpan: undefined as ((result: AgentToolResult, isError: boolean) => void) | undefined,
 			validationErrorMessage: prepared.validationErrorMessage,
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
@@ -4507,8 +4550,8 @@ async function executeToolCalls(
 			agentPauseGate.paused &&
 				!signal?.aborted &&
 				!speculationCoordinator?.isRunning &&
-				records.some(record => !record.started && !record.skipped && !record.toolResultMessage) &&
-				!records.some(record => record.started && !record.toolResultMessage),
+				records.some(record => !record.started && !record.skipped && !record.result) &&
+				!records.some(record => record.started && !record.result),
 		);
 	};
 	if (speculationCoordinator) speculationCoordinator.onIdle = refreshPauseState;
@@ -4593,20 +4636,93 @@ async function executeToolCalls(
 		await checkAsideInterrupts();
 	};
 
+	const pendingDiscards: Promise<void>[] = [];
+	const discardReceipt = (record: (typeof records)[number]): void => {
+		const receipt = record.receipt;
+		if (!receipt) return;
+		const claims = receipt.claims;
+		if (claims.length && (record.reportedContext.length || record.preparedContext !== undefined)) {
+			logger.info("Dropped staged context for unpublished tool result", {
+				toolCallId: record.toolCall.id,
+				resultIds: claims.map(claim => claim.resultId),
+			});
+			record.reportedContext.length = 0;
+			record.preparedContext = undefined;
+		}
+		const cleanup = receipt.discard();
+		// A deadline can leave the tool and its spill save running. The receipt
+		// closes now and lets the captured handle clean up when that save settles.
+		if (claims.length && !record.deadline?.expired) pendingDiscards.push(cleanup);
+	};
+
+	const decideToolResult = (record: (typeof records)[number], result: AgentToolResult): AgentToolResult => {
+		const receipt = record.receipt;
+		if (!receipt?.claims.length) return result;
+		let published = false;
+		try {
+			// These are dispatcher-generated placeholders with no tool payload.
+			if (record.deadline?.expired || record.skipped) return result;
+			if (!record.unpublishable && !receipt.closed && !stream.done && !signal?.aborted) {
+				const decision = receipt.decide(result);
+				if (decision.kind === "withhold") {
+					record.isError = false;
+					return decision.result;
+				}
+				if (!stream.done && !signal?.aborted && receipt.confirm(decision)) {
+					published = true;
+					return decision.result;
+				}
+			}
+		} catch (error) {
+			logger.warn("Tool result acceptance failed", { toolCallId: record.toolCall.id, error: errorText(error) });
+		} finally {
+			if (!published) discardReceipt(record);
+		}
+		record.isError = true;
+		return unavailableToolResult();
+	};
+
+	const publishExecutionEnd = (record: (typeof records)[number]): void => {
+		stream.push({
+			type: "tool_execution_end",
+			toolCallId: record.toolCall.id,
+			toolName: record.toolCall.name,
+			result: record.result,
+			isError: record.isError,
+		});
+	};
+
 	// Index of the first record whose result message has not been emitted yet.
 	let nextResultIndex = 0;
 	const flushResultMessages = (): void => {
 		for (; nextResultIndex < records.length; nextResultIndex++) {
-			const message = records[nextResultIndex].toolResultMessage;
-			if (!message) return;
+			const record = records[nextResultIndex];
+			if (!record.result) return;
+			const result = decideToolResult(record, record.result);
+			record.result = result;
+			if (record.receipt?.claims.length) publishExecutionEnd(record);
+			const message: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: record.toolCall.id,
+				toolName: record.toolCall.name,
+				content: result.content,
+				details: result.details,
+				providerMetadata: result.providerMetadata,
+				isError: record.isError,
+				...(result.useless && !record.isError ? { useless: true } : {}),
+				timestamp: record.finishedAt,
+			};
 			emittedToolResults.push(message);
 			stream.push({ type: "message_start", message });
 			stream.push({ type: "message_end", message });
+			const finishSpan = record.finishSpan;
+			record.finishSpan = undefined;
+			finishSpan?.(result, record.isError);
 		}
 	};
 
 	const emitToolResult = (record: (typeof records)[number], result: AgentToolResult<any>, isError: boolean): void => {
-		if (record.resultEmitted) return;
+		if (record.result) return;
 		const { toolCall } = record;
 		if (!record.started) {
 			stream.push({
@@ -4617,29 +4733,13 @@ async function executeToolCalls(
 				intent: toolCall.intent,
 			});
 		}
-		stream.push({
-			type: "tool_execution_end",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			result,
-			isError,
-		});
-
-		const toolResultMessage: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: result.content,
-			details: result.details,
-			providerMetadata: result.providerMetadata,
-			isError,
-			...(result.useless && !isError ? { useless: true } : {}),
-			timestamp: Date.now(),
-		};
 		record.result = result;
 		record.isError = isError;
-		record.toolResultMessage = toolResultMessage;
-		record.resultEmitted = true;
+		record.finishedAt = Date.now();
+		if (!record.receipt?.claims.length) {
+			discardReceipt(record);
+			publishExecutionEnd(record);
+		}
 		flushResultMessages();
 	};
 
@@ -4768,11 +4868,9 @@ async function executeToolCalls(
 					if (abortBeforeToolExecution()) return;
 					// The cooperative steering signal and the passive-context sink
 					// ride the loop-owned ToolCallContext (surfacing as
-					// `ctx.toolCall.*`); the host surfaces the sink on the context it
-					// builds, and the loop hands that object to the tool untouched.
-					// Wrapper-dispatched nested calls (for example `write xd://…`)
-					// inherit the context, so their passive hook context joins this
-					// root call at the batch boundary.
+					// `ctx.toolCall.*`). Preserve the host's context and give this
+					// execution its own receipt. Nested calls can use the context
+					// sink without inheriting the right to settle this call.
 					// The run this call is about to make, prepared first so the context the
 					// host builds for it is bound to this run and not to a later one that
 					// reuses the id.
@@ -4781,7 +4879,8 @@ async function executeToolCalls(
 					let streamSession: ToolSpeculationStreamSession | undefined;
 					let rawResult: unknown;
 					try {
-						const toolContext = getToolContext?.({
+						const receipt = (record.receipt = new ToolCallReceipt(toolCall.id, onRunEnd));
+						const hostContext = getToolContext?.({
 							execution,
 							batchId,
 							index,
@@ -4790,15 +4889,19 @@ async function executeToolCalls(
 							steeringSignal: steeringSoftController.signal,
 							providerMetadata: toolCall.providerMetadata,
 							addAdditionalContext: context => {
-								// A call past its deadline has its one result already; what it reports after
-								// that is no part of it.
-								if (deadline?.expired) return;
+								if (deadline?.expired || (receipt.closed && receipt.claims.length > 0)) return;
 								if (isNonBlankContext(context)) record.reportedContext.push(context);
 							},
 							holdDeadline: deadline ? () => deadline.hold() : undefined,
 						});
+						// The core can run without a host. Consumer augmentations such
+						// as the coding agent's session fields exist only with one, and
+						// a receipt-only context still reads as no host context.
+						const toolContext = hostContext
+							? { ...hostContext, toolCallReceipt: receipt }
+							: receiptOnlyToolContext(receipt);
 						streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);
-						if (streamSession && toolContext) {
+						if (streamSession && hostContext) {
 							toolContext[SPECULATIVE_STREAM_SESSION] = streamSession;
 						} else if (streamSession && !streamSession.contextIndependent) {
 							await streamSession.discard("outer tool context cannot carry stream speculation");
@@ -4818,8 +4921,8 @@ async function executeToolCalls(
 								executionArgs,
 								record.signal,
 								partialResult => {
-									// A call past its deadline has its one result already; it streams nothing more.
-									if (deadline?.expired) return;
+									// Once the tool claims a result, only its decided output may reach listeners.
+									if (deadline?.expired || receipt.claims.length) return;
 									const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
 										type: "tool_execution_update",
 										toolCallId: toolCall.id,
@@ -4838,6 +4941,7 @@ async function executeToolCalls(
 						rawResult = await (deadline ? deadline.race(running) : running);
 					} finally {
 						if (deadline?.expired) {
+							discardReceipt(record);
 							// The body may still run, but this run is over for everything that holds
 							// it, and nothing tied to the abandoned body may hold the batch.
 							expireToolExecution(execution);
@@ -4857,11 +4961,15 @@ async function executeToolCalls(
 					const coerced = coerceToolResult(rawResult);
 					result = coerced.result;
 					if (coerced.malformed || result.isError) isError = true;
+					record.unpublishable = coerced.malformed;
 				}
 			} catch (e) {
-				caughtError = e;
+				record.unpublishable = true;
+				caughtError = record.deadline?.expired ? record.deadline.signal.reason : e;
 				result = {
-					content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
+					content: [
+						{ type: "text", text: caughtError instanceof Error ? caughtError.message : String(caughtError) },
+					],
 					details: {},
 				};
 				isError = true;
@@ -4869,6 +4977,8 @@ async function executeToolCalls(
 
 			if (afterToolCall && (!record.signal.aborted || completedToolExecution)) {
 				try {
+					const receipt = record.receipt;
+					const before = receipt?.claims.length ? snapshotToolContent(result.content) : undefined;
 					const after = await afterToolCall(
 						{
 							assistantMessage,
@@ -4894,11 +5004,16 @@ async function executeToolCalls(
 						});
 						result = coerced.result;
 						isError = coerced.malformed || (after.isError ?? isError);
+						record.unpublishable ||= coerced.malformed;
+						if (before && !record.unpublishable) {
+							receipt?.recordHook("afterToolCall", before, result.content, after.details != null);
+						}
 						if (isNonBlankContext(after.additionalContext)) {
 							record.reportedContext.push(after.additionalContext);
 						}
 					}
 				} catch (e) {
+					record.unpublishable = true;
 					caughtError = e;
 					result = {
 						content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
@@ -4913,6 +5028,31 @@ async function executeToolCalls(
 		const interrupted = interruptState.triggered;
 		const perToolAborted = record.signal.aborted;
 		const abortedDuringExecution = perToolAborted && isError && !completedToolExecution;
+		const hasClaims = !!record.receipt?.claims.length;
+		const errorObject = hasClaims && !record.deadline?.expired ? undefined : caughtError;
+		const finishSpan = (decided: AgentToolResult, decidedIsError: boolean): void => {
+			const firstTextBlock = decided.content[0];
+			const status = abortedDuringExecution
+				? "aborted"
+				: errorObject instanceof ToolCallBlockedError
+					? "blocked"
+					: decidedIsError
+						? "error"
+						: "ok";
+			finishExecuteToolSpan(telemetry, toolSpan, {
+				result: decided,
+				isError: decidedIsError,
+				status,
+				errorMessage:
+					errorObject === undefined && decidedIsError && firstTextBlock?.type === "text"
+						? firstTextBlock.text
+						: undefined,
+				errorObject,
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+			});
+		};
+		if (hasClaims) record.finishSpan = finishSpan;
 		if (
 			record.interruptible &&
 			interrupted &&
@@ -4934,25 +5074,7 @@ async function executeToolCalls(
 			emitToolResult(record, result, isError);
 		}
 
-		const firstTextBlock = result.content?.[0];
-		const errorMessageForSpan =
-			caughtError === undefined && isError && firstTextBlock?.type === "text" ? firstTextBlock.text : undefined;
-		const status = abortedDuringExecution
-			? "aborted"
-			: caughtError instanceof ToolCallBlockedError
-				? "blocked"
-				: isError
-					? "error"
-					: "ok";
-		finishExecuteToolSpan(telemetry, toolSpan, {
-			result,
-			isError,
-			status,
-			errorMessage: errorMessageForSpan,
-			errorObject: caughtError,
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-		});
+		if (!hasClaims) finishSpan(result, isError);
 
 		// Best-effort steering probe: its own failure is surfaced by the
 		// dedicated watch path (which guards the identical call), so a rejecting
@@ -5062,46 +5184,48 @@ async function executeToolCalls(
 		}
 	}
 	try {
-		await Promise.allSettled(tasks);
-	} finally {
-		if (speculationCoordinator) speculationCoordinator.onIdle = undefined;
-		config.onPauseChange?.(false);
-		steeringWatchAbortController.abort();
-		await steeringWatchPromise?.catch(() => undefined);
-		clearInterval(steeringWatchTimer);
-	}
-
-	for (const record of records) {
-		if (!record.toolResultMessage) {
-			record.skipped = true;
-			recordSkippedTool(telemetry, {
-				toolCallId: record.toolCall.id,
-				toolName: record.toolCall.name,
-				status: "skipped",
-			});
-			emitToolResult(record, createSkippedToolResult(interruptState.source, false), true);
+		try {
+			await Promise.allSettled(tasks);
+		} finally {
+			if (speculationCoordinator) speculationCoordinator.onIdle = undefined;
+			config.onPauseChange?.(false);
+			steeringWatchAbortController.abort();
+			await steeringWatchPromise?.catch(() => undefined);
+			clearInterval(steeringWatchTimer);
 		}
-	}
-	await speculationCoordinator?.discardAll("candidate was not dispatched");
 
-	// Skipped calls never ran. Hook-prepared context also requires a non-error
-	// final result; context the tool itself reported during execution stands.
-	// Within a call, tool-reported context (including nested `xd://` dispatch)
-	// precedes the hook's: wrappers release hook context only after the call
-	// succeeds, so this is the one order every dispatch path can produce.
-	const additionalContext = joinAdditionalContext(
-		records
-			.filter(record => !record.skipped)
-			.flatMap(record => [
-				...record.reportedContext,
-				record.toolResultMessage?.isError ? undefined : record.preparedContext,
-			]),
-	);
-	return {
-		toolResults: emittedToolResults,
-		...(additionalContext !== undefined ? { additionalContext } : {}),
-		executionStarted: records.some(record => record.executionStarted),
-	};
+		for (const record of records) {
+			if (!record.result) {
+				record.skipped = true;
+				recordSkippedTool(telemetry, {
+					toolCallId: record.toolCall.id,
+					toolName: record.toolCall.name,
+					status: "skipped",
+				});
+				emitToolResult(record, createSkippedToolResult(interruptState.source, false), true);
+			}
+		}
+		await speculationCoordinator?.discardAll("candidate was not dispatched");
+
+		// Tool and hook context are released in call order, after the results.
+		// Refusal clears the entire buffer of a call that held a claim.
+		const additionalContext = joinAdditionalContext(
+			records
+				.filter(record => !record.skipped)
+				.flatMap(record => [...record.reportedContext, record.isError ? undefined : record.preparedContext]),
+		);
+		return {
+			toolResults: emittedToolResults,
+			...(additionalContext !== undefined ? { additionalContext } : {}),
+			executionStarted: records.some(record => record.executionStarted),
+		};
+	} finally {
+		for (const record of records) {
+			if (record.receipt && !record.receipt.closed) discardReceipt(record);
+			record.finishSpan?.(unavailableToolResult(), true);
+		}
+		if (pendingDiscards.length) await Promise.all(pendingDiscards);
+	}
 }
 
 /**

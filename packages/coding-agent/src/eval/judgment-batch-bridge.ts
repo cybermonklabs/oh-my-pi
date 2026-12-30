@@ -19,6 +19,7 @@
 import type { ImageContent, JudgmentState, Question } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { type ResultIdentity, type ResultOwnerIdentity, sameResultOwner } from "../async/result-custody";
 import type { ChainJudge } from "../judgment";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -171,7 +172,9 @@ function ownerOf(session: ToolSession): string {
 
 /** A host-owned bulk judgment run with a single pull cursor. */
 export class JudgmentBatch {
-	readonly id: string;
+	#id: string;
+	#jobIdentity?: ResultIdentity;
+	readonly #owner?: ResultOwnerIdentity;
 	readonly ownerId: string;
 	readonly intent: string;
 	readonly total: number;
@@ -201,7 +204,8 @@ export class JudgmentBatch {
 		options: BatchOptions,
 		intent: string,
 	) {
-		this.id = `jdgb-${Snowflake.next()}`;
+		this.#id = `jdgb-${Snowflake.next()}`;
+		this.#owner = session.captureResultOwnerBinding?.()?.owner;
 		this.ownerId = ownerOf(session);
 		this.intent = intent;
 		this.total = inputs.length;
@@ -211,20 +215,32 @@ export class JudgmentBatch {
 		this.#session = session;
 	}
 
+	get id(): string {
+		return this.#id;
+	}
+
+	isOwnedBy(session: ToolSession): boolean {
+		const owner = session.captureResultOwnerBinding?.()?.owner;
+		if (!owner || !this.#owner) return session === this.#session && !owner && !this.#owner;
+		if (sameResultOwner(owner, this.#owner)) return true;
+		return !!(this.#jobIdentity && session.asyncJobManager?.getJob(this.id, { owner, identity: this.#jobIdentity }));
+	}
+
 	/**
 	 * Kick off the fan-out and register the async job; returns once registered,
 	 * not once done. Without a job manager (or at the running-job limit) the run
 	 * still proceeds — only auto-delivery and `hub` addressing are lost.
 	 */
 	start(): void {
-		this.#emitProgressEvent();
 		const manager = this.#session.asyncJobManager;
 		if (manager) {
 			try {
-				manager.register(
+				this.#id = manager.register(
 					"eval",
 					this.intent,
-					async ({ signal, reportProgress }) => {
+					async ({ jobId, signal, reportProgress }) => {
+						this.#id = jobId;
+						this.#emitProgressEvent();
 						const onAbort = (): void => {
 							this.cancel();
 						};
@@ -238,8 +254,10 @@ export class JudgmentBatch {
 						if (this.#error) throw new Error(this.#error);
 						return this.#summary();
 					},
-					{ id: this.id, ownerId: this.ownerId },
+					{ id: this.id, ownerId: this.ownerId, ownerBinding: this.#session.captureResultOwnerBinding?.() },
 				);
+				const row = manager.getJob(this.id);
+				if (row) this.#jobIdentity = { jobIncarnation: row.jobIncarnation, resultId: row.resultId };
 				return;
 			} catch (error) {
 				logger.debug("judge_batch: running without an async job", {
@@ -248,6 +266,7 @@ export class JudgmentBatch {
 				});
 			}
 		}
+		this.#emitProgressEvent();
 		void this.#run(undefined);
 	}
 
@@ -310,7 +329,13 @@ export class JudgmentBatch {
 	cancel(): boolean {
 		if (!this.#running || this.#controller.signal.aborted) return false;
 		this.#controller.abort(new ToolError("judge_batch cancelled"));
-		this.#session.asyncJobManager?.cancel(this.id, { ownerId: this.ownerId }, plainTurnAbortReason("stop"));
+		if (this.#jobIdentity) {
+			this.#session.asyncJobManager?.cancel(
+				this.id,
+				{ owner: this.#owner, identity: this.#jobIdentity },
+				plainTurnAbortReason("stop"),
+			);
+		}
 		return true;
 	}
 
@@ -508,7 +533,7 @@ const batches = new Map<string, JudgmentBatch>();
 /** Resolve a batch owned by the calling session. */
 export function getJudgmentBatch(id: string, session: ToolSession): JudgmentBatch | undefined {
 	const batch = batches.get(id);
-	return batch && batch.ownerId === ownerOf(session) ? batch : undefined;
+	return batch?.isOwnedBy(session) ? batch : undefined;
 }
 
 /** Cancel and forget every batch owned by an agent session. */
@@ -546,8 +571,8 @@ export async function runEvalJudgmentBatch(
 				parseBatchOptions(args, items.length),
 				parseIntent(args.intent),
 			);
-			batches.set(batch.id, batch);
 			batch.start();
+			batches.set(batch.id, batch);
 			return batch.status();
 		}
 		case "attach":

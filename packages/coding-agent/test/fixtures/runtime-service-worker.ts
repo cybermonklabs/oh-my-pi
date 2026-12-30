@@ -1,4 +1,5 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
+import { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { raceJobSettlement, ToolCallBackgrounder } from "../../src/async/auto-background";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
@@ -7,12 +8,15 @@ import {
 	type AsyncJobRun,
 	type AsyncJobRunResult,
 } from "../../src/async/job-manager";
+import type { ResultOwnerBinding } from "../../src/async/result-custody";
 import { Settings } from "../../src/config/settings";
-import { runEvalWait } from "../../src/eval/handle-bridge";
+import { EVAL_WAIT_BRIDGE_NAME } from "../../src/eval/handle-bridge";
+import { callSessionTool } from "../../src/eval/js/tool-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
 import { TextTap } from "../../src/job-widgets/text-tap";
 import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { CostCapError, type CostGateApi } from "../../src/session/cost-gate";
+import { SessionManager } from "../../src/session/session-manager";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
@@ -22,6 +26,7 @@ import { RemoteArtifactManager, RemoteCostGate, RemoteEventBus } from "../../src
 import { settingsThreadService } from "../../src/thread/services/settings";
 import type { ToolSession } from "../../src/tools";
 import { EventBus, emitSubagentFrame } from "../../src/utils/event-bus";
+import { commitOffer } from "../helpers/async-result-owner";
 import { collectGarbage } from "../helpers/heap-snapshot";
 
 /** Worker-side probe the test calls through the function it registers at boot. */
@@ -95,6 +100,7 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 		},
 		{
 			ownerId,
+			agentId: crypto.randomUUID(),
 			...(tap
 				? {
 						process: { command: "fixture --run", cwd: "/fixture", pids: () => [4242] },
@@ -221,18 +227,31 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "evalWait":
 		case "evalWaitProgress": {
 			const jobs = manager(args[0]);
+			const binding = args[1] as ResultOwnerBinding;
 			const session: ToolSession = {
 				cwd: process.cwd(),
 				hasUI: false,
 				settings: Settings.isolated(),
 				getSessionFile: () => null,
 				getSessionSpawns: () => null,
-				getAgentId: () => String(args[1]),
+				getAgentId: () => binding.owner.agentId,
+				captureResultOwnerBinding: () => binding,
 				asyncJobManager: jobs,
 			};
-			const items = args.slice(2).map(id => ({ kind: "agent", id: String(id) }));
+			const items = args.slice(2).map(id => {
+				const job = jobs.getJob(String(id), { owner: binding.owner });
+				if (!job?.agentId) throw new Error(`No owned eval job ${String(id)}`);
+				return {
+					kind: "agent",
+					id: job.id,
+					agentId: job.agentId,
+					jobIncarnation: job.jobIncarnation,
+					resultId: job.resultId,
+				};
+			});
 			const statusEvents: JsStatusEvent[] = [];
-			const pending = runEvalWait(
+			const pending = callSessionTool(
+				EVAL_WAIT_BRIDGE_NAME,
 				{ items, timeoutMs: 5_000 },
 				{ session, emitStatus: op === "evalWaitProgress" ? event => statusEvents.push(event) : undefined },
 			);
@@ -316,11 +335,33 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "cancelAllShutdown":
 			manager(args[0]).cancelAll(undefined, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 			return true;
-		case "sink":
-			manager(args[0]).registerDeliverySink(String(args[1]), (jobId, text, job) => {
-				deliveries.push({ jobId, text, status: job?.status, isRow: job instanceof RemoteAsyncJob });
+		case "sink": {
+			const jobs = manager(args[0]);
+			const binding = args[1] as ResultOwnerBinding;
+			jobs.registerDeliverySink(binding, (jobId, text, job, receipt) => {
+				if (job.jobIncarnation !== receipt.jobIncarnation || job.resultId !== receipt.resultId) {
+					throw new Error("Receipt did not identify the offered job");
+				}
+				deliveries.push({ jobId, text, status: job.status, isRow: job instanceof RemoteAsyncJob });
+				if (args[2] === "decline") return { kind: "declined", reason: "worker has no destination yet" };
+				if (args[2] === "hold") return Promise.withResolvers<never>().promise;
+				return commitOffer(jobs, receipt);
 			});
 			return true;
+		}
+		case "claimResult": {
+			const jobs = manager(args[0]);
+			const binding = args[1] as ResultOwnerBinding;
+			const job = jobs.getJob(String(args[2]), { owner: binding.owner });
+			if (!job) return null;
+			const claim = jobs.claim(job, "worker foreground", binding.owner);
+			if (!claim) return null;
+			return {
+				resultId: claim.token.resultId,
+				text: claim.payload.text,
+				accepted: jobs.confirmClaims([claim.token]),
+			};
+		}
 		case "deliveries":
 			return deliveries.splice(0);
 		case "cost": {
@@ -361,6 +402,19 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			const artifacts = artifactManager(args[0]);
 			const id = await artifacts.save(String(args[1]), "fixture");
 			return { id, dir: artifacts.dir };
+		}
+		case "saveSpill": {
+			const child = SessionManager.inMemory();
+			const receipt = new ToolCallReceipt("worker spill");
+			try {
+				child.adoptArtifactManager(artifactManager(args[0]));
+				const id = await child.saveArtifact(String(args[1]), "fixture", (remove, keep) =>
+					receipt.trackSpill(remove, keep),
+				);
+				return { id, discard: () => receipt.discard() };
+			} finally {
+				await child.close();
+			}
 		}
 		case "storage": {
 			const target = args[0];

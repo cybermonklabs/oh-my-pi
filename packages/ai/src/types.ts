@@ -1440,6 +1440,8 @@ export interface UserMessage {
 	attribution?: MessageAttribution;
 	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). Never sent to providers. */
 	tag?: string;
+	/** The parent's owed entry for this child turn. Persisted for restore. */
+	durableRunId?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds

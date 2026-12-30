@@ -244,7 +244,6 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 				result: "JOB_DELIVERY_MARKER",
 				job: undefined,
 				durationMs: 0,
-				epoch: 0,
 			});
 			let delivered = false;
 			void receipt.then(() => {

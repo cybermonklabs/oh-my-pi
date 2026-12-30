@@ -19,7 +19,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
@@ -33,6 +33,7 @@ import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 const AGENT_ID = "accepted-result";
 
@@ -193,6 +194,8 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		trackIrcReply: () => {},
 		holdIrcWakes: () => () => {},
 		subscribeRunState: () => () => {},
+		hasQueuedIrcFrom: () => false,
+		waitForIrcReplies: async () => {},
 		isParentIrcSteer: (message: AgentMessage) => parentSteers.has(message),
 		asyncJobManager: options?.asyncJobManager,
 	};
@@ -207,6 +210,22 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitParentSteer,
 		wakeObserver: () => wakeObserver,
 	};
+}
+
+function createWakeParent(manager: AsyncJobManager) {
+	const binding = resultOwner("Parent");
+	manager.registerDeliverySink(binding, (_id, _text, _job, receipt) => commitOffer(manager, receipt));
+	return {
+		cwd: "/tmp",
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "launch.enabled": false }),
+		agentRegistry: AgentRegistry.global(),
+		asyncJobManager: manager,
+		getAgentId: () => "Parent",
+		captureResultOwnerBinding: () => binding,
+	} satisfies ToolSession;
 }
 
 function registerRunning(session: AgentSession) {
@@ -286,8 +305,11 @@ describe("runSubprocess result acceptance", () => {
 		const harness = createHarness({ hangPrompt: true });
 		const registered = createRegisteredSession(harness.session);
 		const delivered = Promise.withResolvers<{ id: string; text: string }>();
-		const manager = new AsyncJobManager({
-			onJobComplete: (id, text) => delivered.resolve({ id, text }),
+		const manager: AsyncJobManager = new AsyncJobManager({
+			onJobComplete: (id, text, _job, receipt) => {
+				delivered.resolve({ id, text });
+				return commitOffer(manager, receipt);
+			},
 		});
 		const jobId = manager.register("task", AGENT_ID, async ({ signal }) => {
 			const result = await runSubprocess({
@@ -373,8 +395,9 @@ describe("runSubprocess result acceptance", () => {
 	it("delivers every yield of a woken agent to its parent as a job completion", async () => {
 		const manager = new AsyncJobManager({});
 		const delivered: string[] = [];
-		manager.registerDeliverySink("Parent", (_jobId, text) => {
+		manager.registerDeliverySink(resultOwner("Parent"), (_jobId, text, _job, receipt) => {
 			delivered.push(text);
+			return commitOffer(manager, receipt);
 		});
 		const harness = createHarness({ asyncJobManager: manager });
 		AgentRegistry.global().register({
@@ -540,8 +563,9 @@ describe("runSubprocess result acceptance", () => {
 		manager.register("bash", "busy", () => blocker.promise, { ownerId: "Other" });
 		expect(manager.atCapacity).toBe(true);
 		const delivered: string[] = [];
-		manager.registerDeliverySink("Parent", (_jobId, text) => {
+		manager.registerDeliverySink(resultOwner("Parent"), (_jobId, text, _job, receipt) => {
 			delivered.push(text);
+			return commitOffer(manager, receipt);
 		});
 		const harness = createHarness({ asyncJobManager: manager });
 		harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
@@ -598,6 +622,7 @@ describe("runSubprocess result acceptance", () => {
 		const tempDir = TempDir.createSync("@omp-cancelled-wake-result-");
 		const artifactsDir = tempDir.path();
 		const manager = new AsyncJobManager({});
+		createWakeParent(manager);
 		const harness = createHarness({ asyncJobManager: manager });
 		harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
 		AgentRegistry.global().register({
@@ -644,10 +669,12 @@ describe("runSubprocess result acceptance", () => {
 		}
 	});
 
-	it("gives a turn the owner woke a job whose widget reads the turn's tool calls and whose progress wait reads", async () => {
+	it.each([false, true])("gives a turn the owner woke a job with tools and progress (at capacity: %s)", async full => {
 		const tempDir = TempDir.createSync("@omp-wake-job-widget-");
 		const artifactsDir = tempDir.path();
-		const manager = new AsyncJobManager({});
+		const manager = new AsyncJobManager({ maxRunningJobs: 1 });
+		const occupied = Promise.withResolvers<void>();
+		createWakeParent(manager);
 		const harness = createHarness({ asyncJobManager: manager });
 		harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
 		AgentRegistry.global().register({
@@ -669,6 +696,19 @@ describe("runSubprocess result acceptance", () => {
 		if (!observer) throw new Error("wake-turn observer was not registered");
 
 		try {
+			if (full) {
+				manager.register(
+					"bash",
+					"occupies the execution slot",
+					async () => {
+						await occupied.promise;
+						return "";
+					},
+					{ foreground: true },
+				);
+				expect(() => manager.register("bash", "new work", async () => "")).toThrow("Background job limit reached");
+			}
+			expect(manager.atCapacity).toBe(full);
 			const finish = observer([
 				{
 					role: "custom",
@@ -692,6 +732,7 @@ describe("runSubprocess result acceptance", () => {
 			const details = manager.getJob(AGENT_ID)?.latestDetails;
 			expect(details?.progress).toMatchObject([{ id: AGENT_ID }]);
 		} finally {
+			occupied.resolve();
 			await manager.dispose({ timeoutMs: 1000 });
 			tempDir.removeSync();
 		}
@@ -732,13 +773,16 @@ describe("runSubprocess result acceptance", () => {
 		"reports an IRC-only wake accurately to the parent (already messaged: %s)",
 		async alreadyMessaged => {
 			const manager = new AsyncJobManager({});
+			const parent = createWakeParent(manager);
 			const harness = createHarness({ asyncJobManager: manager });
 			const registry = AgentRegistry.global();
+			const parentSession = createHarness().session;
+			parentSession.captureResultOwnerBinding = parent.captureResultOwnerBinding;
 			registry.register({
 				id: "Parent",
 				displayName: "Parent",
 				kind: "main",
-				session: createHarness().session,
+				session: parentSession,
 				status: "running",
 			});
 			registry.register({
@@ -752,13 +796,6 @@ describe("runSubprocess result acceptance", () => {
 			attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
 			const observer = harness.wakeObserver();
 			if (!observer) throw new Error("wake-turn observer was not registered");
-			const parent = {
-				cwd: "/tmp",
-				settings: Settings.isolated({ "launch.enabled": false }),
-				agentRegistry: registry,
-				asyncJobManager: manager,
-				getAgentId: () => "Parent",
-			} as unknown as ToolSession;
 
 			try {
 				const finish = observer([
@@ -779,12 +816,17 @@ describe("runSubprocess result acceptance", () => {
 					expect(receipt.outcome).not.toBe("failed");
 					expect((await reply)?.body).toBe("Found the cause.");
 				}
-				const waiting = new WaitTool(parent).execute("parent-wait", {});
+				const handover = new ToolCallReceipt("parent-wait");
+				const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+					toolCallReceipt: handover,
+				});
 				// No yield or assistant prose: only the optional IRC message above.
 				await finish?.(undefined);
 				const result = await waiting;
 				const job = result.details?.jobs?.[0];
 				expect(job?.status).toBe("failed");
+				expect(handover.claims).toHaveLength(1);
+				expect(handover.confirm(handover.decide(result))).toBe(true);
 			} finally {
 				await manager.dispose({ timeoutMs: 1000 });
 			}
@@ -793,6 +835,7 @@ describe("runSubprocess result acceptance", () => {
 
 	it("blocks the parent's wait on a turn its message woke and returns the turn's answer once", async () => {
 		const manager = new AsyncJobManager({});
+		const parent = createWakeParent(manager);
 		const harness = createHarness({ asyncJobManager: manager });
 		AgentRegistry.global().register({
 			id: AGENT_ID,
@@ -810,13 +853,6 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const observer = harness.wakeObserver();
 		if (!observer) throw new Error("wake-turn observer was not registered");
-		const parent = {
-			cwd: "/tmp",
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: AgentRegistry.global(),
-			asyncJobManager: manager,
-			getAgentId: () => "Parent",
-		} as unknown as ToolSession;
 
 		try {
 			const finish = observer([
@@ -830,7 +866,10 @@ describe("runSubprocess result acceptance", () => {
 					timestamp: Date.now(),
 				} as unknown as AgentMessage,
 			]);
-			const waiting = new WaitTool(parent).execute("parent-wait", {});
+			const handover = new ToolCallReceipt("parent-wait");
+			const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+				toolCallReceipt: handover,
+			});
 			// A conversational answer: the turn ends without a yield.
 			harness.emitAssistantText("mask path fixed too");
 			await finish?.(undefined);
@@ -841,6 +880,8 @@ describe("runSubprocess result acceptance", () => {
 				status: "completed",
 				resultText: "mask path fixed too",
 			});
+			expect(handover.claims).toHaveLength(1);
+			expect(handover.confirm(handover.decide(result))).toBe(true);
 			// The job carries the answer; a relay message would deliver it twice.
 			expect(IrcBus.global().take("Parent")).toBeUndefined();
 		} finally {
@@ -850,6 +891,7 @@ describe("runSubprocess result acceptance", () => {
 
 	it("owes the parent no reply once the wake job its message started has delivered the turn's answer", async () => {
 		const manager = new AsyncJobManager({});
+		const parent = createWakeParent(manager);
 		const harness = createHarness({ asyncJobManager: manager });
 		AgentRegistry.global().register({
 			id: AGENT_ID,
@@ -874,27 +916,26 @@ describe("runSubprocess result acceptance", () => {
 			},
 		} as unknown as IrcBridgeHost);
 		Object.assign(harness.session, { deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg) });
-		const parent = {
-			cwd: "/tmp",
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: AgentRegistry.global(),
-			asyncJobManager: manager,
-			getAgentId: () => "Parent",
-		} as unknown as ToolSession;
 
 		try {
 			const receipt = await IrcBus.global().send({ from: "Parent", to: AGENT_ID, body: "fix the mask path too" });
 			expect(receipt.outcome).toBe("woken");
-			const waiting = new WaitTool(parent).execute("parent-wait", {});
+			const handover = new ToolCallReceipt("parent-wait");
+			const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+				toolCallReceipt: handover,
+			});
 			harness.emitAssistantText("mask path fixed too");
 			await finish?.(undefined);
-			expect((await waiting).details?.jobs?.[0]).toMatchObject({
+			const result = await waiting;
+			expect(result.details?.jobs?.[0]).toMatchObject({
 				id: AGENT_ID,
 				status: "completed",
 				resultText: expect.stringContaining(
 					"SYSTEM WARNING: Structured subagent replied without calling yield.\n\nmask path fixed too",
 				),
 			});
+			expect(handover.claims).toHaveLength(1);
+			expect(handover.confirm(handover.decide(result))).toBe(true);
 
 			// The job carried the answer: the child is not silent, and nothing is owed.
 			const again = await new WaitTool(parent).execute("parent-wait-again", {});
@@ -992,13 +1033,7 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const observer = harness.wakeObserver();
 		if (!observer) throw new Error("wake-turn observer was not registered");
-		const parent = {
-			cwd: "/tmp",
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: AgentRegistry.global(),
-			asyncJobManager: manager,
-			getAgentId: () => "Parent",
-		} as unknown as ToolSession;
+		const parent = createWakeParent(manager);
 		const warning = "SYSTEM WARNING: Structured subagent replied without calling yield.";
 
 		try {
@@ -1013,15 +1048,21 @@ describe("runSubprocess result acceptance", () => {
 					timestamp: Date.now(),
 				} as unknown as AgentMessage,
 			]);
-			const waiting = new WaitTool(parent).execute("parent-wait", {});
+			const handover = new ToolCallReceipt("parent-wait");
+			const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+				toolCallReceipt: handover,
+			});
 			harness.emitAssistantText("Everything verified; writing the report now.");
 			await finish?.(undefined);
 
-			const job = (await waiting).details?.jobs?.[0];
+			const result = await waiting;
+			const job = result.details?.jobs?.[0];
 			expect(job?.status).toBe("completed");
 			expect(job?.resultText).toContain(warning);
 			expect(job?.resultText).toContain("Everything verified; writing the report now.");
 			expect(job?.resultText).not.toContain("after 3 reminders");
+			expect(handover.claims).toHaveLength(1);
+			expect(handover.confirm(handover.decide(result))).toBe(true);
 		} finally {
 			await manager.dispose({ timeoutMs: 1000 });
 		}
@@ -1046,13 +1087,7 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const observer = harness.wakeObserver();
 		if (!observer) throw new Error("wake-turn observer was not registered");
-		const parent = {
-			cwd: "/tmp",
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: AgentRegistry.global(),
-			asyncJobManager: manager,
-			getAgentId: () => "Parent",
-		} as unknown as ToolSession;
+		const parent = createWakeParent(manager);
 
 		try {
 			const finish = observer([
@@ -1066,13 +1101,19 @@ describe("runSubprocess result acceptance", () => {
 					timestamp: Date.now(),
 				} as unknown as AgentMessage,
 			]);
-			const waiting = new WaitTool(parent).execute("parent-wait", {});
+			const handover = new ToolCallReceipt("parent-wait");
+			const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+				toolCallReceipt: handover,
+			});
 			harness.emitAssistantText(reply);
 			await finish?.(undefined);
 
-			const job = (await waiting).details?.jobs?.[0];
+			const result = await waiting;
+			const job = result.details?.jobs?.[0];
 			expect(job?.status).toBe("failed");
 			expect(job?.resultText).toBeUndefined();
+			expect(handover.claims).toHaveLength(1);
+			expect(handover.confirm(handover.decide(result))).toBe(true);
 		} finally {
 			await manager.dispose({ timeoutMs: 1000 });
 		}
@@ -1109,13 +1150,7 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const observer = harness.wakeObserver();
 		if (!observer) throw new Error("wake-turn observer was not registered");
-		const parent = {
-			cwd: "/tmp",
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: registry,
-			asyncJobManager: manager,
-			getAgentId: () => "Parent",
-		} as unknown as ToolSession;
+		const parent = createWakeParent(manager);
 
 		try {
 			// A peer starts the turn; the parent's queued request enters it afterwards.
@@ -1131,17 +1166,23 @@ describe("runSubprocess result acceptance", () => {
 				} as unknown as AgentMessage,
 			]);
 			harness.emitParentSteer("report your findings");
-			const waiting = new WaitTool(parent).execute("parent-wait", {});
+			const handover = new ToolCallReceipt("parent-wait");
+			const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+				toolCallReceipt: handover,
+			});
 			harness.emitAssistantText(reply);
 			await finish?.(undefined);
 
-			const job = (await waiting).details?.jobs?.[0];
+			const result = await waiting;
+			const job = result.details?.jobs?.[0];
 			expect(job?.status).toBe(status);
 			if (status === "completed") {
 				expect(job?.resultText).toContain('missing-yield="wake"');
 				expect(job?.resultText).toContain("SYSTEM WARNING: Structured subagent replied without calling yield.");
 				expect(job?.resultText).toContain(reply);
 			}
+			expect(handover.claims).toHaveLength(1);
+			expect(handover.confirm(handover.decide(result))).toBe(true);
 		} finally {
 			await manager.dispose({ timeoutMs: 1000 });
 		}
@@ -1166,13 +1207,7 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const observer = harness.wakeObserver();
 		if (!observer) throw new Error("wake-turn observer was not registered");
-		const parent = {
-			cwd: "/tmp",
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: AgentRegistry.global(),
-			asyncJobManager: manager,
-			getAgentId: () => "Parent",
-		} as unknown as ToolSession;
+		const parent = createWakeParent(manager);
 
 		try {
 			const finish = observer([
@@ -1186,7 +1221,10 @@ describe("runSubprocess result acceptance", () => {
 					timestamp: Date.now(),
 				} as unknown as AgentMessage,
 			]);
-			const waiting = new WaitTool(parent).execute("parent-wait", {});
+			const handover = new ToolCallReceipt("parent-wait");
+			const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+				toolCallReceipt: handover,
+			});
 			harness.emitAssistantContent([
 				{ type: "text", text: "Checking." },
 				{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } },
@@ -1195,13 +1233,16 @@ describe("runSubprocess result acceptance", () => {
 			harness.emitAgentEnd();
 			await finish?.(undefined);
 
-			const job = (await waiting).details?.jobs?.[0];
+			const result = await waiting;
+			const job = result.details?.jobs?.[0];
 			expect(job?.status).toBe("completed");
 			expect(job?.resultText).toContain('missing-yield="wake"');
 			expect(job?.resultText).toContain(
 				"SYSTEM WARNING: Structured subagent replied without calling yield.\n\nAnswer.",
 			);
 			expect(job?.resultText).not.toContain("Checking.");
+			expect(handover.claims).toHaveLength(1);
+			expect(handover.confirm(handover.decide(result))).toBe(true);
 		} finally {
 			await manager.dispose({ timeoutMs: 1000 });
 		}

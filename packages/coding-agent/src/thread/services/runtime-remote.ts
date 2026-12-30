@@ -6,12 +6,12 @@
  */
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
+import { type ArtifactManagerApi, type CaptureArtifactRemoval, writeArtifact } from "../../session/artifacts";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
 import type { RemoteObject, RpcMethod } from "../rpc";
-import { localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
+import { ignoreSettle, localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
 
 /** Remote-object kind of a session tree's cost gate. */
 export const COST_GATE_KIND = "cost-gate";
@@ -48,6 +48,10 @@ export type ArtifactManagerProtocol = {
 	dir: RpcMethod<[], string>;
 	allocateId: RpcMethod<[], number>;
 	allocatePath: RpcMethod<[toolType: string], { id: string; path: string }>;
+	saveSpill: RpcMethod<
+		[content: string, toolType: string],
+		{ id: string; remove: WireUnsubscribe; keep: WireUnsubscribe }
+	>;
 	exists: RpcMethod<[id: string], boolean>;
 	listFiles: RpcMethod<[], string[]>;
 	getPath: RpcMethod<[id: string], string | null>;
@@ -233,7 +237,7 @@ export class RemoteEventBus extends EventBus {
 	};
 }
 
-/** Worker-side {@link ArtifactManagerApi}: ids and paths come from main; content is written here. */
+/** Worker-side artifact manager. The owner tracks each receipt spill against moves of its store. */
 export class RemoteArtifactManager implements ArtifactManagerApi {
 	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
 	#dir: string | undefined;
@@ -255,7 +259,18 @@ export class RemoteArtifactManager implements ArtifactManagerApi {
 		return this.#remote.call("allocatePath", toolType);
 	}
 
-	async save(content: string, toolType: string): Promise<string> {
+	async save(content: string, toolType: string, captureRemoval?: CaptureArtifactRemoval): Promise<string> {
+		if (captureRemoval) {
+			const saving = this.#remote.call("saveSpill", content, toolType);
+			captureRemoval(
+				async () => {
+					const spill = await saving.catch(() => undefined);
+					await spill?.remove();
+				},
+				() => ignoreSettle(saving.then(spill => spill.keep())),
+			);
+			return (await saving).id;
+		}
 		const { id, path } = await this.allocatePath(toolType);
 		await writeArtifact(path, content);
 		return id;

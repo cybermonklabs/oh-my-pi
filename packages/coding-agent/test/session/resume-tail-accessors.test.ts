@@ -86,6 +86,13 @@ const REDUCED: Record<string, Read> = {
 	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
 	// by design, and each ends with the branch from the cut.
 	getLoadedBranch: manager => manager.getLoadedBranch().slice(-manager.getBranchFromCut().length),
+	// The reset key a background result attaches to, and the confirmed ids of the active branch its launch witness can
+	// come from. A partial open holds that branch from the cut on, by design, so the census compares the ids from the
+	// cut, as for getLoadedBranch. The key itself must be the full open's, read without loading older entries.
+	getResultJournalEvidence: manager => {
+		const evidence = manager.getResultJournalEvidence();
+		return evidence && { ...evidence, entryIds: evidence.entryIds.slice(-manager.getBranchFromCut().length) };
+	},
 	buildTranscriptSinceCompaction: manager => manager.buildTranscriptSinceCompaction(),
 	// A read time after the records were built, the same for both opens: the answer's document time is the read's.
 	readReducerWindow: manager =>

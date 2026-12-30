@@ -24,6 +24,7 @@ import { finalizeSubagentLifecycle } from "@oh-my-pi/pi-coding-agent/task/execut
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
+import { currentResult } from "./helpers/async-result-owner";
 
 function createTtsrRule(name: string): Rule {
 	return {
@@ -427,7 +428,11 @@ describe("createAgentSession session storage isolation", () => {
 			},
 			{ ownerId: MAIN_AGENT_ID },
 		);
-		VibeSessionRegistry.global().registerRecordForTests({ id: "worker", ownerId: MAIN_AGENT_ID, jobId });
+		VibeSessionRegistry.global().registerRecordForTests({
+			id: "worker",
+			ownerId: MAIN_AGENT_ID,
+			job: currentResult(manager, jobId),
+		});
 
 		await session.dispose();
 

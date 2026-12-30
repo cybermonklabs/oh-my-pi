@@ -177,6 +177,7 @@ export interface StructuredSubagentRequest {
 	parentToolCallId?: string;
 	/** The parent's top-level call the spawn was requested under ({@link ExecutorOptions.spawnCallId}). */
 	spawnCallId?: string;
+	durableRunId?: string;
 	detached?: boolean;
 	invokedAt?: number;
 	acquiredAt?: number;
@@ -924,6 +925,7 @@ function buildExecutorOptions(
 		index: request.index ?? 0,
 		parentToolCallId: request.parentToolCallId,
 		spawnCallId: request.spawnCallId,
+		durableRunId: request.durableRunId,
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,

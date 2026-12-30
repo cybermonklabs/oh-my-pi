@@ -23,6 +23,7 @@ import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agen
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 const AGENT_ID = "Reporter";
 const PARENT_ID = "Main";
@@ -134,8 +135,9 @@ async function startRun(options: {
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 	const deliveries: string[] = [];
-	const unregisterSink = manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
+	const unregisterSink = manager.registerDeliverySink(resultOwner(PARENT_ID), (_jobId, text, _job, receipt) => {
 		deliveries.push(text);
+		return commitOffer(manager, receipt);
 	});
 	// The peer has no session: what the subagent sends it lands on this bus waiter.
 	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });

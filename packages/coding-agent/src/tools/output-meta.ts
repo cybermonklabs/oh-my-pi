@@ -582,9 +582,11 @@ async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
 	context: AgentToolContext | undefined,
+	expectedSessionId: string | undefined,
 ): Promise<AgentToolResult> {
 	const sessionManager = context?.sessionManager;
 	if (!sessionManager) return result;
+	const receipt = context.toolCallReceipt?.claims.length ? context.toolCallReceipt : undefined;
 	const { threshold, tailBytes, tailLines, headBytes } = getSpillConfig(context?.settings);
 
 	// Skip if tool already saved an artifact
@@ -626,17 +628,41 @@ async function spillLargeResultToArtifact(
 	// `enforceInlineByteCap`: always truncate past the threshold, and only
 	// attach the `artifact://` recovery link when the save actually succeeded.
 	let artifactId: string | undefined;
+	let removeSpill: (() => Promise<void>) | undefined;
+	let keepSpill: (() => void) | undefined;
 	// A failed stream capture only left a preview here. Saving that preview
 	// would invent a misleading full-output recovery link, not recover the log.
-	if (!existingMeta?.artifactError) {
+	if (
+		!existingMeta?.artifactError &&
+		(!receipt || (!receipt.closed && sessionManager.getSessionId() === expectedSessionId))
+	) {
 		try {
-			artifactId = await sessionManager.saveArtifact(fullText, toolName);
+			if (receipt) {
+				const save = sessionManager.saveArtifact(fullText, toolName, (remove, keep) => {
+					removeSpill = remove;
+					keepSpill = keep;
+				});
+				receipt.trackSpill(
+					async () => {
+						await save.catch(() => undefined);
+						await removeSpill?.();
+					},
+					() => keepSpill?.(),
+				);
+				artifactId = await save;
+			} else {
+				artifactId = await sessionManager.saveArtifact(fullText, toolName);
+			}
 		} catch (error) {
 			logger.warn("Failed to spill large tool result to artifact", {
 				tool: toolName,
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+	}
+	if (receipt && (artifactId === undefined || !removeSpill || sessionManager.getSessionId() !== expectedSessionId)) {
+		receipt.failSpill();
+		artifactId = undefined;
 	}
 
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
@@ -762,10 +788,23 @@ export async function postProcessToolResult(
 	result: AgentToolResult,
 	toolName: string,
 	context?: AgentToolContext,
+	expectedSessionId = context?.toolCallReceipt && context.sessionManager?.getSessionId(),
 ): Promise<AgentToolResult> {
-	const processed = await spillLargeResultToArtifact(result, toolName, context);
+	const processed = await spillLargeResultToArtifact(result, toolName, context, expectedSessionId);
 	const meta: OutputMeta | undefined = processed.details?.meta;
-	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
+	if (!meta) return processed;
+	const content = appendOutputNotice(processed.content, meta);
+	const artifactId = meta.truncation?.artifactId;
+	if (processed !== result && artifactId !== undefined) {
+		context?.toolCallReceipt?.presentSpill(content, details => {
+			if (!isRecord(details) || !isRecord(details.meta)) return details;
+			const { meta } = details;
+			if (!isRecord(meta.truncation) || meta.truncation.artifactId !== artifactId) return details;
+			const { artifactId: _spillPointer, ...truncation } = meta.truncation;
+			return { ...details, meta: { ...meta, truncation } };
+		});
+	}
+	return { ...processed, content };
 }
 
 async function wrappedExecute(
@@ -777,23 +816,14 @@ async function wrappedExecute(
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
 	const originalExecute = this[kUnwrappedExecute];
+	const sessionId = context?.toolCallReceipt && context.sessionManager?.getSessionId();
 
 	let own: AgentToolResult;
 	let result: AgentToolResult;
 	try {
 		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 
-		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(own, this.name, context);
-
-		// Append notices from meta
-		const meta: OutputMeta | undefined = result.details?.meta;
-		if (meta) {
-			result = {
-				...result,
-				content: appendOutputNotice(result.content, meta),
-			};
-		}
+		result = await postProcessToolResult(own, this.name, context, sessionId);
 	} catch (e) {
 		// Re-throw with formatted message so agent-loop sets isError flag
 		throw new Error(renderError(e));

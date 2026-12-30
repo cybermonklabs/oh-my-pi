@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { attachEvalFixture } from "./receipt-fixture";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { runEvalAgent, type EvalAgentBridgeOptions, type EvalAgentResult } from "../../src/eval/agent-bridge";
@@ -58,13 +59,15 @@ function isEvalAgentResult(value: unknown): value is EvalAgentResult {
 
 async function runEvalAgentAndWait(args: unknown, options: EvalAgentBridgeOptions): Promise<EvalAgentResult> {
 	const handle = await runEvalAgent(args, options);
-	const waited = await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, options);
+	const waited = await runEvalWait({ items: [handle] }, options);
 	const snapshot = waited.items[0];
 	if (!snapshot || snapshot.status === "running") throw new Error(`Agent handle ${handle.id} did not settle`);
+	const job = options.session.asyncJobManager?.getJob(handle.id, { identity: handle });
+	if (!job) throw new Error(`Agent handle ${handle.id} lost its test job`);
 	if (snapshot.status === "failed" || snapshot.status === "cancelled") {
-		throw new Error(snapshot.error || `Agent handle ${handle.id} failed`);
+		throw new Error(job.errorText || `Agent handle ${handle.id} failed`);
 	}
-	const result = options.session.asyncJobManager?.getJob(handle.id)?.latestDetails?.evalResult;
+	const result = job.latestDetails?.evalResult;
 	if (!isEvalAgentResult(result)) throw new Error(`Agent handle ${handle.id} returned no eval result`);
 	return result;
 }
@@ -100,7 +103,7 @@ function makeSession(options: SessionOptions = {}): ToolSession {
 		cwd: options.cwd ?? process.cwd(),
 		hasUI: false,
 		settings,
-		asyncJobManager,
+		...attachEvalFixture(asyncJobManager),
 		taskDepth: options.depth ?? 0,
 		enableLsp: options.enableLsp ?? true,
 		agentOutputManager: options.outputManager,

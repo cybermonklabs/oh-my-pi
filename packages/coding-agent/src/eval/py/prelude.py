@@ -501,7 +501,10 @@ if "__omp_prelude_loaded__" not in globals():
         if not isinstance(data, dict) or not data.get("ok"):
             msg = (data or {}).get("error") if isinstance(data, dict) else None
             raise RuntimeError(msg or f"bridge call {name!r} failed")
-        return data.get("value")
+        value = data.get("value")
+        if name != "__accept__" and isinstance(value, dict) and isinstance(value.get("__ompEvalAccept"), str):
+            return _bridge_call("__accept__", {"token": value["__ompEvalAccept"]})
+        return value
 
     def _surface_bridged_tool_images(value):
         """Surface bridge metadata/images without leaking opaque payloads to cell code."""
@@ -753,11 +756,14 @@ if "__omp_prelude_loaded__" not in globals():
             self._schema = schema
             self._result = _HANDLE_UNSET
 
+        def _ref(self):
+            return {"kind": self.kind, "id": self.id}
+
         @property
         def status(self):
             snapshot = _bridge_call(
                 "__status__",
-                {"item": {"kind": self.kind, "id": self.id}},
+                {"item": self._ref()},
             )
             return snapshot.get("status") if isinstance(snapshot, dict) else "failed"
 
@@ -772,7 +778,7 @@ if "__omp_prelude_loaded__" not in globals():
         def cancel(self):
             result = _bridge_call(
                 "__cancel__",
-                {"item": {"kind": self.kind, "id": self.id}},
+                {"item": self._ref()},
             )
             return bool(result.get("cancelled")) if isinstance(result, dict) else False
 
@@ -784,13 +790,24 @@ if "__omp_prelude_loaded__" not in globals():
     class AgentHandle(_Handle):
         """Background subagent handle returned by ``agent()``."""
 
-        __slots__ = ("agent", "handle")
+        __slots__ = ("agent", "agent_id", "handle", "_job_incarnation", "_result_id")
         kind = "agent"
 
-        def __init__(self, id, agent, schema=None):
-            super().__init__(id, schema)
+        def __init__(self, ref, agent, schema=None):
+            super().__init__(ref["id"], schema)
             self.agent = agent
-            self.handle = f"agent://{id}"
+            self.agent_id = ref["agentId"]
+            self.handle = f"agent://{self.agent_id}"
+            self._job_incarnation = ref["jobIncarnation"]
+            self._result_id = ref["resultId"]
+
+        def _ref(self):
+            return {
+                **super()._ref(),
+                "agentId": self.agent_id,
+                "jobIncarnation": self._job_incarnation,
+                "resultId": self._result_id,
+            }
 
         def __repr__(self):
             return f"<agent {self.id} ({self.agent})>"
@@ -806,7 +823,7 @@ if "__omp_prelude_loaded__" not in globals():
             )
 
         def output(self, **kwargs):
-            return output(self.id, **kwargs)
+            return output(self.agent_id, **kwargs)
 
     class CompletionHandle(_Handle):
         """Background one-shot completion handle returned by ``completion()``."""
@@ -818,7 +835,7 @@ if "__omp_prelude_loaded__" not in globals():
         def attempts(self):
             snapshot = _bridge_call(
                 "__status__",
-                {"item": {"kind": self.kind, "id": self.id}},
+                {"item": self._ref()},
             )
             return snapshot.get("attempts", []) if isinstance(snapshot, dict) else []
 
@@ -827,6 +844,8 @@ if "__omp_prelude_loaded__" not in globals():
 
     def _handle_value(handle, snapshot):
         status = snapshot.get("status") if isinstance(snapshot, dict) else "failed"
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("delivery"), str):
+            return snapshot["delivery"]
         if status == "running":
             raise TimeoutError(f"{handle.kind} handle {handle.id} is still running")
         if status in ("failed", "cancelled"):
@@ -841,7 +860,9 @@ if "__omp_prelude_loaded__" not in globals():
         else:
             text = snapshot.get("text", "") if isinstance(snapshot, dict) else ""
             value = json.loads(text) if handle._schema is not None else text
-        handle._result = value
+        # Agent values are retained on the host for the accepting run and conversation.
+        if handle.kind == "completion":
+            handle._result = value
         return value
 
     def wait(handles, timeout=None, *, raise_errors=True):
@@ -855,7 +876,7 @@ if "__omp_prelude_loaded__" not in globals():
         pending_indexes = []
         for index, handle in enumerate(items):
             if handle._result is _HANDLE_UNSET:
-                pending.append({"kind": handle.kind, "id": handle.id})
+                pending.append(handle._ref())
                 pending_indexes.append(index)
             else:
                 results[index] = handle._result
@@ -864,6 +885,8 @@ if "__omp_prelude_loaded__" not in globals():
             if timeout is not None:
                 args["timeoutMs"] = max(0, float(timeout) * 1000)
             response = _bridge_call("__wait__", args)
+            if isinstance(response, str):
+                raise RuntimeError(response)
             snapshots = response.get("items", []) if isinstance(response, dict) else []
             for index, handle, snapshot in zip(
                 pending_indexes,
@@ -1094,7 +1117,7 @@ if "__omp_prelude_loaded__" not in globals():
         result = _bridge_call("__agent__", args)
         if not isinstance(result, dict) or not isinstance(result.get("id"), str):
             raise RuntimeError("agent() did not return a handle")
-        return AgentHandle(result["id"], result.get("agent"), schema)
+        return AgentHandle(result, result.get("agent"), schema)
 
     class WorkPool:
         """Pool of keep-alive subagents fed through the host workpool bridge."""

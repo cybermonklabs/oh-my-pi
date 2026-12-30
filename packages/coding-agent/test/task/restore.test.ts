@@ -18,7 +18,7 @@ import {
 	type AsyncResultDetails,
 	ASYNC_RESULT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
-import { recordEvalAgentJobs, recordHandovers } from "@oh-my-pi/pi-coding-agent/eval/agent-job-records";
+import { recordEvalAgentJobs } from "@oh-my-pi/pi-coding-agent/eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
 	collectPendingToolCalls,
@@ -46,6 +46,7 @@ import { type RestoreOutcome, restoreSession } from "@oh-my-pi/pi-coding-agent/t
 import { readRestoreTranscripts } from "@oh-my-pi/pi-coding-agent/task/restore-transcripts";
 import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
 import { VIBE_CLI_AGENT, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
@@ -441,7 +442,7 @@ describe("restoreSession (omp --restore)", () => {
 	/** Restores the parent session `sessionManager` gives ({@link restoringSessionManager}), as {@link restoreParent} does. */
 	async function restoreWith(sessionManager: RestoringSessionManager, storage?: SessionStorage) {
 		manager = new AsyncJobManager({});
-		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		attachTestResultOwner(manager, MAIN_AGENT_ID, (_id, _text, _job, receipt) => commitOffer(manager!, receipt));
 		const followUp = vi
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockImplementation(async options => subagentResult(options.id));
@@ -553,8 +554,10 @@ describe("restoreSession (omp --restore)", () => {
 
 		manager = new AsyncJobManager({});
 		const delivered: string[] = [];
-		manager.registerDeliverySink(MAIN_AGENT_ID, jobId => {
-			delivered.push(jobId);
+		attachTestResultOwner(manager, MAIN_AGENT_ID, (jobId, _text, _job, receipt) => {
+			const outcome = commitOffer(manager!, receipt);
+			if (outcome.kind === "adopted") delivered.push(jobId);
+			return outcome;
 		});
 		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(subagentResult("Cut"));
 		const restoreTurn = vi.fn(async () => true);
@@ -1230,7 +1233,7 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(mainFile, cwd, "Cut", cutOff);
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		manager = new AsyncJobManager({});
-		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		attachTestResultOwner(manager, MAIN_AGENT_ID, (_id, _text, _job, receipt) => commitOffer(manager!, receipt));
 		const { promise: turnEnds, resolve: endTurn } = Promise.withResolvers<SingleResult>();
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(() => turnEnds);
 		const load = subSessionsModule.loadSubSession;
@@ -1296,7 +1299,7 @@ describe("restoreSession (omp --restore)", () => {
 		);
 
 		manager = new AsyncJobManager({});
-		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		attachTestResultOwner(manager, MAIN_AGENT_ID, (_id, _text, _job, receipt) => commitOffer(manager!, receipt));
 		const followUp = vi
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockResolvedValue(subagentResult("Stranded"));
@@ -1362,7 +1365,7 @@ describe("restoreSession (omp --restore)", () => {
 		});
 
 		manager = new AsyncJobManager({});
-		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		attachTestResultOwner(manager, MAIN_AGENT_ID, (_id, _text, _job, receipt) => commitOffer(manager!, receipt));
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(subagentResult("ErrorHere"));
 		const session = {
 			sessionManager: restoringSessionManager(mainFile, mainEntries, mainLeafId),
@@ -1438,7 +1441,7 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime();
 
 		manager = new AsyncJobManager({});
-		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		attachTestResultOwner(manager, MAIN_AGENT_ID, (_id, _text, _job, receipt) => commitOffer(manager!, receipt));
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(subagentResult("Current"));
 		const session = {
 			sessionManager: restoringSessionManager(mainFile, mainEntries, mainLeafId),
@@ -2073,8 +2076,9 @@ describe("restoreSession (omp --restore)", () => {
 		agentResults: [{ id: "PoolWorker" }],
 	};
 	const POOL_HANDOVERS: Record<string, ((main: SessionManager, records: ToolSession) => Promise<void>) | undefined> = {
-		"a peek's handover record": async (_main, records) => {
-			await recordHandovers(records, [{ agentId: "PoolWorker", jobId: "PoolWorker-b1" }]);
+		"a peek's legacy handover record": async main => {
+			main.appendCustomEntry("eval-agent-job", { agentId: "PoolWorker", state: "delivered" });
+			await main.flush();
 		},
 		"the pool's delivery, which names its workers": async main => {
 			const details: AsyncResultDetails = {
@@ -2239,6 +2243,64 @@ describe("restoreSession (omp --restore)", () => {
 		});
 		await worker.close();
 	}
+
+	it.each([
+		{ lastMarker: "first", relaunched: ["PoolWorker"] },
+		{ lastMarker: "second", relaunched: [] },
+	] as const)(
+		"Eval exact owed id restore with equal times (marker for $lastMarker batch)",
+		async ({ lastMarker, relaunched }) => {
+			const start = new Date("2026-11-17T12:00:00.000Z");
+			setSystemTime(start);
+			const { main, mainFile, cwd } = openParent();
+			const records = { sessionManager: main } as unknown as ToolSession;
+			main.appendMessage(toolCallMessage("call_pool", "eval"));
+			const [first] = await recordEvalAgentJobs(records, ["PoolWorker"], "owed");
+			const worker = await openPoolWorker(mainFile, cwd);
+			const [second] = await recordEvalAgentJobs(records, ["PoolWorker"], "owed", ["call_pool"]);
+			if (!first || !second || first === second) throw new Error("Expected separate persisted owed entries");
+			const secondInput = {
+				role: "user" as const,
+				content: "Second batch still waits for credentials.",
+				timestamp: start.getTime(),
+				attribution: "agent" as const,
+				durableRunId: second,
+			};
+			worker.appendMessage(secondInput);
+			await endOnKey(worker);
+			const marker = main.appendCustomEntry("eval-agent-job", {
+				agentId: "PoolWorker",
+				state: "delivered",
+				durableRunId: lastMarker === "first" ? first : second,
+				resultId: "fixture-pool-result",
+				jobIncarnation: "fixture-pool-incarnation",
+				handedAt: start.getTime(),
+			});
+			main.appendMessage(toolResultMessage("call_pool", "eval", {}));
+			main.appendMessage(assistant({ content: [{ type: "text", text: "One worker batch was delivered." }] }));
+			await main.close();
+			setSystemTime();
+
+			const saved = await SessionManager.open(mainFile, undefined, undefined, { suppressBreadcrumb: true });
+			expect(saved.getEntry(marker)).toMatchObject({ parentId: second });
+			await saved.close();
+			const probe = Bun.spawn(
+				[process.execPath, path.join(import.meta.dir, "../fixtures/eval-receipt-restore-process.ts"), mainFile],
+				{ stdout: "pipe", stderr: "pipe" },
+			);
+			try {
+				const [stdout, stderr, status] = await Promise.all([
+					new Response(probe.stdout).text(),
+					new Response(probe.stderr).text(),
+					probe.exited,
+				]);
+				if (status !== 0) throw new Error(`Fresh restore failed: ${stderr}`);
+				expect(JSON.parse(stdout)).toMatchObject({ subagents: relaunched, registrations: relaunched });
+			} finally {
+				if (probe.exitCode == null) probe.kill();
+			}
+		},
+	);
 
 	for (const [label, stopped] of [
 		[

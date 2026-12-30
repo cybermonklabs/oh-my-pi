@@ -201,6 +201,7 @@ import mcpXdevGuidanceTemplate from "./prompts/system/mcp-xdev-guidance.md" with
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
 import {
+	agentAncestors,
 	type AgentKind,
 	type AgentRef,
 	AgentRegistry,
@@ -1039,6 +1040,8 @@ export interface CreateAgentSessionOptions {
 	 * {@link jobWidgetAuthor}.
 	 */
 	jobCaptionWriter?: JobCaptionWriter;
+	/** Reserved for the worker's throwaway startup session. */
+	resultScope?: "worker-warm-up";
 	/**
 	 * Registry id of the spawning agent, recorded as this subagent's parent in
 	 * the agent registry. Distinct from `parentTaskPrefix`, which is this agent's
@@ -2858,6 +2861,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const asyncJobManager = !options.parentTaskPrefix
 		? new AsyncJobManager({
 				maxRunningJobs: () => cfgAsyncMaxJobs.get(settings),
+				resultScope: options.resultScope,
 			})
 		: undefined;
 	if (asyncJobManager) {
@@ -3044,6 +3048,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// unrelated global ref. With no lifecycle, explicit cancellation falls back to
 			// dispose + unregister on the session's own registry.
 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+			captureResultOwnerBinding: () => session?.captureResultOwnerBinding(),
+			acceptEvalResult: (claim, marker) => session?.acceptEvalResult(claim, marker) ?? Promise.resolve(false),
+			acceptEvalResultBatch: batch => session?.acceptEvalResultBatch(batch) ?? Promise.resolve(false),
 			getSessionSpawns: () => options.spawns ?? "*",
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
 			authorizeModelAliasForToolCall: name => session?.authorizeModelAliasForToolCall(name),
@@ -6235,6 +6242,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		const rootToken = agentAncestors(agentRegistry, registeredAgentRef)
+			.map(id => scopedAsyncJobManager?.getResultOwnerBinding(id)?.owner.rootToken)
+			.find(token => token !== undefined);
+		await session.attachResultDelivery(registeredAgentRef.generation, rootToken, options.expectedAgentRef != null);
 		// A live agent does not stay on the journal it was built on: `switchSession`
 		// (the resume picker, the extension API, RPC `switch_session`, an ACP load)
 		// hands it another transcript, `newSession` and `/fork` start one, `/move`

@@ -27,6 +27,7 @@ import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { AgentTelemetryConfig } from "./telemetry";
+import type { ToolCallReceipt } from "./tool-call-receipt";
 import type { ToolExecution } from "./tool-context";
 
 /** Stream function - can return sync or Promise for async config lookup */
@@ -1439,6 +1440,8 @@ export type ToolApproval = ToolApprovalDecision | ((args: unknown, context?: Age
  * Apps can extend via declaration merging.
  */
 export interface AgentToolContext {
+	/** Settlement capability for this dispatcher's own tool call. */
+	toolCallReceipt?: ToolCallReceipt;
 	/**
 	 * Attach trusted, agent-authored instructions to the next provider request.
 	 * The host emits them after tool results with developer/system priority where

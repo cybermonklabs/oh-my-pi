@@ -4,13 +4,16 @@ import { formatBytes, logger, sanitizeText, truncate } from "@oh-my-pi/pi-utils"
 import type { AsyncJob } from "../async";
 import {
 	agentStaleNote,
+	buildJobResult,
 	cancelAgentRegistration,
+	captureJobOwner,
 	executeCancel,
 	runningAgentsOutsideJobs,
 	runningTaskProgressSuffix,
 	settledJobIds,
 	snapshotJobs,
 } from "../async/job-control";
+import type { ResultOwnerIdentity } from "../async/result-custody";
 import {
 	findService,
 	listServicesTolerant,
@@ -23,6 +26,7 @@ import {
 } from "../launch/services";
 import type { ProcReadDetails } from "@oh-my-pi/pi-tui/tools/proc-render";
 import procPromptDoc from "../prompts/internal-urls/proc.md" with { type: "text" };
+import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import type { ToolSession } from "../tools";
 import type {
 	InternalResource,
@@ -77,8 +81,10 @@ function writeOnlyError(id: string, action: "kill" | "mode"): string {
 	return `proc://${id}/mode is write-only; modes and stdin are services-only, not available for in-process jobs or agents. To set a service's mode, call write with ${JSON.stringify({ path: `proc://${id}/mode`, content: "persist" })} (persist, session, or detached); read proc://${id} for its current mode.`;
 }
 
-function ownerJobs(session: ToolSession): AsyncJob[] {
-	return session.asyncJobManager?.getAllJobs({ ownerId: session.getAgentId?.() ?? undefined }) ?? [];
+function ownerJobs(session: ToolSession, owner: ResultOwnerIdentity | undefined): AsyncJob[] {
+	if (owner) return session.asyncJobManager?.getAllJobs({ owner }) ?? [];
+	if (session.getAgentId?.() != null) return [];
+	return session.asyncJobManager?.getAllJobs({ ownerId: undefined }).filter(job => !job.ownerBinding) ?? [];
 }
 
 /**
@@ -114,7 +120,7 @@ function textResource(
  * and control sequences are stripped, as for the job's output.
  */
 function streamsResource(url: InternalUrl, session: ToolSession, id: string, stream?: number): InternalResource {
-	const job = ownerJobs(session).find(item => item.id === id);
+	const job = ownerJobs(session, captureJobOwner(session)).find(item => item.id === id);
 	if (!job) throw new Error(`Background job not found: ${id}`);
 	const streams = job.process?.streams;
 	if (!streams) throw new Error(`proc://${id} has no pipe streams: only bash jobs record them.`);
@@ -165,7 +171,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (!session) throw new Error("proc:// requires a tool session");
 		const { id, action } = target(url);
 		if (!id || action !== "stdin" || !cfgLaunchEnabled.get(session.settings)) return null;
-		if (ownerJobs(session).some(job => job.id === id)) return null;
+		if (ownerJobs(session, captureJobOwner(session)).some(job => job.id === id)) return null;
 		if (runningAgentsOutsideJobs(session).some(agent => agent.id === id)) return null;
 		const logPath = await serviceLogPath(session, id);
 		return options?.create || (await Bun.file(logPath).exists()) ? logPath : null;
@@ -178,11 +184,12 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		const { id } = procTarget;
 		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
-		const jobs = ownerJobs(session);
+		const entryOwner = captureJobOwner(session);
 		// Jobs and agents are in-process; a hung broker must not hide them.
 		const { services, error: servicesError } = cfgLaunchEnabled.get(session.settings)
 			? await listServicesTolerant(session, context?.signal)
 			: { services: [], error: undefined };
+		const jobs = ownerJobs(session, entryOwner && captureJobOwner(session, entryOwner));
 		if (!id) {
 			const now = Date.now();
 			const snapshots = snapshotJobs(session, jobs);
@@ -271,13 +278,14 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				"Write requires proc://<service> for stdin, proc://<id>/kill, or proc://<service>/mode; stdin and modes are services-only.",
 			);
 		const ownerId = session.getAgentId?.() ?? undefined;
+		const owner = captureJobOwner(session);
 		// Stamped before the broker lookup below: a job that settles while that
 		// await runs finished during this call, and the kill snapshot must say so
 		// rather than calling the result genuinely late (#16052 review).
 		const callStartedAt = Date.now();
 		const manager = session.asyncJobManager;
-		const settledAtEntry = manager ? settledJobIds(manager, ownerId) : undefined;
-		const jobs = ownerJobs(session);
+		const settledAtEntry = manager && owner ? settledJobIds(manager, owner) : undefined;
+		const jobs = ownerJobs(session, owner);
 		const exactJob = jobs.find(item => item.id === id);
 		const agentJob = exactJob ? undefined : runningJobOfAgent(jobs, id);
 		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
@@ -295,6 +303,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
+		}
+		if ((exactJob || agentJob || agent) && owner && !captureJobOwner(session, owner)) {
+			throw new Error(`The conversation owning ${id} changed during the request.`);
 		}
 		// A service named like an agent wins over that agent's suffixed turn job.
 		const job = exactJob ?? (service ? undefined : agentJob);
@@ -329,12 +340,42 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				details: { proc: { action: "stop", daemon: updated } },
 			};
 		}
-		if ((job || agent) && session.asyncJobManager) {
-			const result = await executeCancel(session, session.asyncJobManager, ownerId, [job?.id ?? id], {
+		if ((job || agent) && manager && owner) {
+			const result = await executeCancel(session, manager, owner, [{ id: job?.id ?? id, identity: job }], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				toolCallReceipt: context?.toolCall?.context?.toolCallReceipt,
+				detailsKey: "proc",
 			});
-			return { content: result.content, details: { proc: result.details } };
+			return {
+				content: result.content,
+				details: { proc: result.details },
+			};
+		}
+		// A standalone tool session can cancel its own unbound job. It has no
+		// conversation authority to expose or settle a completed job's payload.
+		if (job && manager && ownerId === undefined && !captureJobOwner(session)) {
+			const filter = { ownerId, identity: job };
+			const current = manager.getJob(job.id, filter);
+			if (current && !current.ownerBinding) {
+				const cancelled = manager.cancel(job.id, filter, plainTurnAbortReason("stop"));
+				const result = buildJobResult(
+					session,
+					manager,
+					"cancel",
+					[],
+					[
+						cancelled
+							? { id, status: "cancelled", message: `Cancelled background job ${id}.` }
+							: {
+									id,
+									status: "already_completed",
+									message: `Background job ${id} is already ${current.status}.`,
+								},
+					],
+				);
+				return { content: result.content, details: { proc: result.details } };
+			}
 		}
 		if (agent) {
 			const outcome = await cancelAgentRegistration(session, ownerId, id);

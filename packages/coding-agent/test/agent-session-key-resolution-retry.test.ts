@@ -63,6 +63,7 @@ import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { commitOffer, resultOwner } from "./helpers/async-result-owner";
 
 type AutoRetryStartEvent = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -1102,7 +1103,9 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			// A new process restores the parent: no subagent goes on.
 			const manager = new AsyncJobManager({});
 			cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
-			manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+			manager.registerDeliverySink(resultOwner(MAIN_AGENT_ID), (_id, _text, _job, receipt) =>
+				commitOffer(manager, receipt),
+			);
 			const followUp = vi
 				.spyOn(executorModule, "runSubagentFollowUpTurn")
 				.mockRejectedValue(new Error("relaunched a subagent whose parent stopped it"));

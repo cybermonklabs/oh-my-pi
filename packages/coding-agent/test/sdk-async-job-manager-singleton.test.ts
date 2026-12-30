@@ -11,7 +11,7 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { isRecord, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 describe("AsyncJobManager ownership across concurrent top-level sessions", () => {
 	const tempDirs: string[] = [];
@@ -260,6 +260,21 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		return { session, ctx: await context.promise };
 	}
 
+	function observeAsyncResults(session: AgentSession, onResult: (id: string, text: string) => void) {
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		return vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
+			await enqueue(kind, entry);
+			if (
+				kind === "async-result" &&
+				isRecord(entry) &&
+				typeof entry.jobId === "string" &&
+				typeof entry.result === "string"
+			)
+				onResult(entry.jobId, entry.result);
+		});
+	}
+
 	it("promotes only the selected shell call when two sessions share a job manager and call ID", async () => {
 		const { session, ctx } = await startPromotionSession({ "bash.autoBackground.thresholdMs": 60_000 });
 		const sibling = await spawnSubagent(session, {
@@ -280,9 +295,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		});
 		const manager = session.asyncJobManager!;
 		const deliveries: Array<{ id: string; text: string }> = [];
-		const unregister = manager.registerDeliverySink(session.getAgentId()!, (id, text) => {
-			deliveries.push({ id, text });
-		});
+		const observed = observeAsyncResults(session, (id, text) => deliveries.push({ id, text }));
 		const callId = "same-call-id";
 		const selected = session.getToolByName("bash")!.execute(callId, {
 			command: `curl -fsS ${server.url}selected`,
@@ -315,7 +328,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 			for (const gate of release) gate.resolve();
 			await Promise.allSettled([selected, other]);
 			await manager.waitForAll();
-			unregister();
+			observed.mockRestore();
 			await server.stop(true);
 			await sibling.dispose();
 			await session.dispose();
@@ -392,9 +405,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 			});
 			const manager = session.asyncJobManager!;
 			const notices: string[] = [];
-			const unregister = manager.registerDeliverySink(session.getAgentId()!, (_id, text) => {
-				notices.push(text);
-			});
+			const observed = observeAsyncResults(session, (_id, text) => notices.push(text));
 			const reached = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const cancelled = Promise.withResolvers<void>();
@@ -454,7 +465,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 				timers.mockRestore();
 				backend.mockRestore();
 				availability.mockRestore();
-				unregister();
+				observed.mockRestore();
 				await session.dispose();
 			}
 		},

@@ -171,6 +171,7 @@ describe("AgentSession aside delivery", () => {
 				settings,
 				asyncJobManager: manager,
 				getAgentId: () => "Main",
+				captureResultOwnerBinding: () => session?.captureResultOwnerBinding(),
 				...(withRegistry ? { agentRegistry: AgentRegistry.global() } : {}),
 			} as ToolSession);
 			const agent = new Agent({
@@ -647,7 +648,8 @@ describe("AgentSession aside delivery", () => {
 		});
 		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
 
-		manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+		const id = manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+		const job = manager.getJob(id)!;
 		await flushed.promise;
 		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
 		if (!receipt) throw new Error("Expected the job result's delivery");
@@ -663,11 +665,11 @@ describe("AgentSession aside delivery", () => {
 			},
 		);
 		for (let turn = 0; turn < 50; turn++) await setImmediate();
-		return { current, mock, settled, outcome: () => outcome, discardReason: () => discardReason };
+		return { current, manager, job, mock, settled, outcome: () => outcome, discardReason: () => discardReason };
 	}
 
 	it("keeps a job result's receipt pending while its aside waits for the running turn, and discards it when newSession clears the aside first", async () => {
-		const { current, settled, outcome } = await deliverJobResultDuringAnotherRun({
+		const { current, manager, job, settled, outcome } = await deliverJobResultDuringAnotherRun({
 			content: ["working"],
 			delayMs: 60_000,
 		});
@@ -679,11 +681,12 @@ describe("AgentSession aside delivery", () => {
 		expect(await current.newSession()).toBe(true);
 		await settled;
 		expect(outcome()).toBe("discarded");
+		expect(manager.getResultCustodyState(job)?.kind).toBe("held");
 	});
 
 	it("settles a job result's receipt when the running turn writes its aside", async () => {
 		const release = Promise.withResolvers<void>();
-		const { current, mock, settled, outcome } = await deliverJobResultDuringAnotherRun(async () => {
+		const { current, manager, job, mock, settled, outcome } = await deliverJobResultDuringAnotherRun(async () => {
 			await release.promise;
 			return { content: ["working"] };
 		});
@@ -694,6 +697,7 @@ describe("AgentSession aside delivery", () => {
 		await settled;
 		await current.waitForIdle();
 		expect(outcome()).toBe("delivered");
+		expect(manager.isJobResultConsumed(job)).toBe(true);
 		expect(mock.calls).toHaveLength(2);
 		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("BUILD_RESULT_TEXT");
 		expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("BUILD_RESULT_TEXT");

@@ -299,6 +299,20 @@ describe("YieldQueue", () => {
 		expect(harness.streamingMessages.map(messageText)).toEqual(["fresh"]);
 	});
 
+	test("propagates the producer's stale reason to the rejected delivery receipt", async () => {
+		const harness = createHarness(true);
+		const reason = "the pending delivery was consumed while queued";
+		harness.queue.register<Entry>("items", {
+			isStale: entry => (entry.stale ? reason : false),
+			build: entries => userMessage(entries.map(entry => entry.id).join(",")),
+		});
+		const rejection = rejectionOf(harness.queue.enqueueWithReceipt("items", { id: "old", stale: true }));
+		harness.queue.enqueue("items", { id: "fresh" });
+		await harness.queue.flush("streaming");
+		expect(await rejection).toMatchObject({ message: expect.stringContaining(reason) });
+		expect(harness.streamingMessages.map(messageText)).toEqual(["fresh"]);
+	});
+
 	test("build returning null does not inject", async () => {
 		const harness = createHarness(true);
 		harness.queue.register<Entry>("items", {

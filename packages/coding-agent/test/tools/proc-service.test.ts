@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { procmgr, setProcessName, TempDir } from "@oh-my-pi/pi-utils";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolContext, ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../../src/config/settings";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
@@ -26,6 +26,7 @@ import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
 import type { ToolSession } from "../../src/tools";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { withoutAmbientShellPrefix } from "../helpers/ambient-shell-prefix";
+import { currentResult, testJobManager } from "../helpers/async-result-owner";
 
 function startBroker(projectDir: string, runtimeDir: string): Promise<void> {
 	const previous = [
@@ -78,6 +79,7 @@ function toolSession(
 		getSessionId: () => "Main",
 		getSessionFile: () => null,
 		asyncJobManager: manager,
+		captureResultOwnerBinding: () => manager?.getResultOwnerBinding("Main"),
 		settings: Settings.isolated({
 			"launch.enabled": options.launch ?? true,
 			"async.enabled": options.async ?? false,
@@ -116,7 +118,7 @@ function steeringContext(steeringSignal: AbortSignal): AgentToolContext {
 async function wokenAgentSession(
 	options: { launch?: boolean } = {},
 ): Promise<{ manager: AsyncJobManager; session: ToolSession }> {
-	const manager = new AsyncJobManager({});
+	const manager = testJobManager();
 	const registry = new AgentRegistry();
 	registry.register({ id: "Quick", displayName: "Quick", kind: "sub", parentId: "Main", session: null });
 	const session = toolSession(process.cwd(), manager, { launch: options.launch ?? false });
@@ -139,7 +141,7 @@ async function wokenAgentSession(
 
 describe("proc:// background jobs", () => {
 	it("lists owned jobs, preserves delivery on read, and scopes kill to the owner", async () => {
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const pending = Promise.withResolvers<string>();
 		const id = manager.register(
 			"bash",
@@ -200,7 +202,7 @@ describe("proc:// background jobs", () => {
 			await manager.getJob(settledId)?.promise;
 			const settled = await protocol.resolve(parseInternalUrl(`proc://${settledId}`), { session });
 			expect(settled.content).toContain("DONE");
-			expect(manager.isJobResultConsumed(settledId)).toBeFalse();
+			expect(manager.isJobResultConsumed(currentResult(manager, settledId))).toBeFalse();
 		} finally {
 			await manager.dispose();
 		}
@@ -220,7 +222,7 @@ describe("proc:// background jobs", () => {
 				},
 			};
 			const broker = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
-			const manager = new AsyncJobManager({});
+			const manager = testJobManager();
 			const pending = Promise.withResolvers<string>();
 			const id = manager.register(
 				"bash",
@@ -255,7 +257,7 @@ describe("proc:// background jobs", () => {
 					expect(missing).not.toContain("in-process");
 				}
 				expect(manager.getJob(id)?.status).toBe("running");
-				expect(manager.isJobResultConsumed(id)).toBeFalse();
+				expect(manager.isJobResultConsumed(currentResult(manager, id))).toBeFalse();
 				if (!launch) expect(broker).not.toHaveBeenCalled();
 			} finally {
 				broker.mockRestore();
@@ -303,7 +305,7 @@ describe("proc:// background jobs", () => {
 	});
 
 	it("answers a read of a write-only action with the write that performs it, leaving the job running", async () => {
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const pending = Promise.withResolvers<string>();
 		const id = manager.register(
 			"bash",
@@ -333,7 +335,7 @@ describe("proc:// background jobs", () => {
 	});
 
 	it("kills without content and never interprets bare job writes as cancellation", async () => {
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const pending = Promise.withResolvers<string>();
 		const id = manager.register(
 			"bash",
@@ -372,7 +374,7 @@ describe("proc:// background jobs", () => {
 		{ label: "plan mode", deviceOnlyWrite: false },
 		{ label: "plan mode with device-only write", deviceOnlyWrite: true },
 	])("kills owned jobs under $label while stdin stays guarded (issue #13803)", async ({ deviceOnlyWrite }) => {
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const pending = Promise.withResolvers<string>();
 		const id = manager.register(
 			"task",
@@ -407,7 +409,7 @@ describe("proc:// background jobs", () => {
 	});
 
 	it("scopes a caller without an agent id to unowned jobs and parentless agents", async () => {
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const pending = Promise.withResolvers<string>();
 		manager.register(
 			"bash",
@@ -423,6 +425,7 @@ describe("proc:// background jobs", () => {
 		registry.register({ id: "Foreign", displayName: "Foreign", kind: "sub", parentId: "Main", session: null });
 		const session = toolSession(process.cwd(), manager, { launch: false });
 		session.getAgentId = () => null;
+		session.captureResultOwnerBinding = () => undefined;
 		session.agentRegistry = registry;
 		const protocol = new ProcProtocolHandler();
 		try {
@@ -442,7 +445,7 @@ describe("proc:// background jobs", () => {
 	});
 
 	it.each([false, true])("kills only owned jobless agents (job manager: %s)", async withManager => {
-		const manager = withManager ? new AsyncJobManager({}) : undefined;
+		const manager = withManager ? testJobManager() : undefined;
 		const registry = new AgentRegistry();
 		registry.register({ id: "Worker", displayName: "Worker", kind: "sub", parentId: "Main", session: null });
 		registry.register({ id: "Foreign", displayName: "Foreign", kind: "sub", parentId: "Other", session: null });
@@ -574,7 +577,7 @@ describe("proc:// background jobs", () => {
 	});
 
 	it("shows a running task's progress in the proc:// listing and its own read, but not a bash job's", async () => {
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const pending = Promise.withResolvers<string>();
 		const reported = Promise.withResolvers<void>();
 		const taskId = manager.register(
@@ -616,7 +619,7 @@ describe("proc:// background jobs", () => {
 			},
 			onCompletion: () => () => {},
 		} as unknown as daemonClient.DaemonBrokerClient);
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const blocked = Promise.withResolvers<string>();
 		manager.register(
 			"bash",
@@ -669,14 +672,18 @@ describe("proc:// background jobs", () => {
 			request: async () => gate.promise,
 			onCompletion: () => () => {},
 		} as unknown as daemonClient.DaemonBrokerClient);
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const settled = Promise.withResolvers<string>();
 		const id = manager.register("bash", "late build", async () => settled.promise, { ownerId: "Main" });
 		const session = toolSession(process.cwd(), manager, { launch: true });
 		const proc = new ProcProtocolHandler();
 		try {
 			// The call is parked on the broker lookup, so the job settles during it.
-			const killing = proc.write(parseInternalUrl(`proc://${id}/kill`), "", { session });
+			const toolCallReceipt = new ToolCallReceipt("kill-during");
+			const killing = proc.write(parseInternalUrl(`proc://${id}/kill`), "", {
+				session,
+				toolCall: { id: toolCallReceipt.toolCallId, context: { toolCallReceipt } as AgentToolContext },
+			});
 			settled.resolve("late result");
 			await manager.getJob(id)?.promise;
 			gate.resolve({ op: "list", daemons: [] });
@@ -684,6 +691,7 @@ describe("proc:// background jobs", () => {
 			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
 			expect(text).toContain("Delivery: delivered by this call");
 			expect(text).not.toContain("not auto-delivered");
+			expect(toolCallReceipt.confirm(toolCallReceipt.decide(killed))).toBe(true);
 		} finally {
 			broker.mockRestore();
 			await manager.dispose();
@@ -698,19 +706,35 @@ describe("proc:// background jobs", () => {
 			request: async () => ({ op: "list", daemons: [] }) as DaemonRpcResult,
 			onCompletion: () => () => {},
 		} as unknown as daemonClient.DaemonBrokerClient);
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const id = manager.register("bash", "earlier build", async () => "done earlier", { ownerId: "Main" });
 		await manager.getJob(id)?.promise;
-		manager.getJob(id)!.endTime = Date.now() - 5_000;
+		const earlier = currentResult(manager, id);
+		earlier.endTime = Date.now() - 5_000;
+		const pending = manager.isDeliveryPending.bind(manager);
+		// A live attachment currently schedules every claimable result. Exercise the report's no-push input directly.
+		const latePush = vi
+			.spyOn(manager, "isDeliveryPending")
+			.mockImplementation(identity =>
+				identity.resultId === earlier.resultId && identity.jobIncarnation === earlier.jobIncarnation
+					? false
+					: pending(identity),
+			);
 		const session = toolSession(process.cwd(), manager, { launch: true });
 		const proc = new ProcProtocolHandler();
 		try {
-			const killed = await proc.write(parseInternalUrl(`proc://${id}/kill`), "", { session });
+			const toolCallReceipt = new ToolCallReceipt("kill-earlier");
+			const killed = await proc.write(parseInternalUrl(`proc://${id}/kill`), "", {
+				session,
+				toolCall: { id: toolCallReceipt.toolCallId, context: { toolCallReceipt } as AgentToolContext },
+			});
 			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
 			expect(text).toContain("Delivery: not auto-delivered; recovered by this snapshot");
 			expect(text).toMatch(/already finished \d+(ms|\.\ds) before this call/);
 			expect(text).not.toContain("delivered by this call");
+			expect(toolCallReceipt.confirm(toolCallReceipt.decide(killed))).toBe(true);
 		} finally {
+			latePush.mockRestore();
 			broker.mockRestore();
 			await manager.dispose();
 		}
@@ -727,7 +751,7 @@ describe("bash services via proc://", () => {
 		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
 		const oldTitle = process.title;
 		const broker = startBroker(cwd, runtimeDir);
-		const manager = new AsyncJobManager({});
+		const manager = testJobManager();
 		const session = toolSession(cwd, manager);
 		const bash = new BashTool(session);
 		const proc = new ProcProtocolHandler();

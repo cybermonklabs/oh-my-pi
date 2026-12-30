@@ -24,10 +24,26 @@ import {
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
+	type AsyncJobPublishOptions,
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
 	type AsyncJobType,
 } from "../../async/job-manager";
+import type {
+	AttemptReceipt,
+	ClaimToken,
+	ClaimedResult,
+	EvalClaimRun,
+	PendingResultMarker,
+	PendingResultTransfer,
+	ResultCustodyState,
+	ResultDeliveryOutcome,
+	ResultIdentity,
+	ResultOwnerBinding,
+	ResultOwnerIdentity,
+	ResultWitnessProof,
+	ResultWitnessReader,
+} from "../../async/result-custody";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
 import type { WireCallback, WireUnsubscribe } from "./support";
@@ -36,7 +52,7 @@ import type { WireCallback, WireUnsubscribe } from "./support";
 export const ASYNC_JOB_MANAGER_KIND = "async-job-manager";
 
 /** Cloneable projection of one job row. */
-export interface AsyncJobWire {
+export interface AsyncJobWire extends ResultIdentity {
 	readonly id: string;
 	readonly type: AsyncJobType;
 	readonly status: AsyncJob["status"];
@@ -50,6 +66,8 @@ export interface AsyncJobWire {
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
+	readonly ownerBinding?: ResultOwnerBinding;
+	readonly durableRunId?: string;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
@@ -97,11 +115,15 @@ export interface WireJobFeed {
 export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly ownerId?: string;
+	readonly ownerBinding?: ResultOwnerBinding;
+	readonly durableRunId?: string;
 	readonly messageFailureOwners?: readonly string[];
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
+	readonly alreadyRunning?: boolean;
 	readonly foreground?: boolean;
+	readonly aggregate?: boolean;
 	readonly intent?: string;
 	readonly feed?: WireJobFeed;
 	/**
@@ -126,7 +148,12 @@ export interface WireRunContext {
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
 /** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job: AsyncJobWire,
+	receipt: AttemptReceipt,
+) => ResultDeliveryOutcome | Promise<ResultDeliveryOutcome>;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {
@@ -140,16 +167,11 @@ export type AsyncJobManagerProtocol = {
 		{ id: string; registrationId: number }
 	>;
 	publishCompleted: RpcMethod<
-		[
-			type: AsyncJobType,
-			label: string,
-			result: AsyncJobRunResult,
-			options: { id?: string; ownerId?: string; agentId?: string },
-		],
+		[type: AsyncJobType, label: string, result: AsyncJobRunResult, options: AsyncJobPublishOptions],
 		string
 	>;
 	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, reason: unknown], boolean>;
-	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
+	getJob: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getAllJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
@@ -157,29 +179,70 @@ export type AsyncJobManagerProtocol = {
 	releaseForegroundJob: RpcMethod<[jobId: string], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobDeliveryState>;
 	hasPendingDeliveries: RpcMethod<[filter: AsyncJobFilter | undefined], boolean>;
-	watchJobs: RpcMethod<[jobIds: string[]], number>;
-	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
-	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
-	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
-	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
+	watchJobs: RpcMethod<[jobs: readonly ResultIdentity[]], number>;
+	unwatchJobs: RpcMethod<[jobs: readonly ResultIdentity[]], number>;
+	isJobResultConsumed: RpcMethod<[identity: ResultIdentity], boolean>;
+	getResultCustodyState: RpcMethod<[identity: ResultIdentity], ResultCustodyState | undefined>;
+	getResultOwnerBinding: RpcMethod<[ownerId: string], ResultOwnerBinding | undefined>;
+	isDeliveryCurrent: RpcMethod<[receipt: AttemptReceipt], boolean>;
+	adoptDelivery: RpcMethod<[receipt: AttemptReceipt, receiver: string], ClaimToken | undefined>;
+	claim: RpcMethod<
+		[identity: ResultIdentity, receiver: string, destination: ResultOwnerIdentity],
+		ClaimedResult | undefined
+	>;
+	watchAggregateMember: RpcMethod<[aggregate: ResultIdentity, member: ResultIdentity], boolean>;
+	claimAggregateMember: RpcMethod<
+		[aggregate: ResultIdentity, member: ResultIdentity, owner: ResultOwnerIdentity],
+		ClaimedResult | undefined
+	>;
+	prepareAggregateResult: RpcMethod<
+		[aggregate: ResultIdentity, text: string, details: AsyncJobDetails | undefined, included: readonly ClaimToken[]],
+		boolean
+	>;
+	isCurrentClaim: RpcMethod<[token: ClaimToken], boolean>;
+	matchesEvalClaim: RpcMethod<[token: ClaimToken, agentId: string, durableRunId: string], boolean>;
+	getEvalClaimRuns: RpcMethod<[token: ClaimToken], EvalClaimRun[] | undefined>;
+	confirm: RpcMethod<[token: ClaimToken], boolean>;
+	confirmClaims: RpcMethod<[tokens: readonly ClaimToken[], markerEntryId?: string], boolean>;
+	abandon: RpcMethod<[token: ClaimToken, markerEntryId?: string], boolean>;
+	markClaimsSubmitted: RpcMethod<[tokens: readonly ClaimToken[], markerEntryId: string], boolean>;
+	markResultMarkerWriterFenced: RpcMethod<[token: ClaimToken], boolean>;
+	getPendingResultMarkers: RpcMethod<[owner: ResultOwnerIdentity], PendingResultMarker[]>;
+	freezeResultOwner: RpcMethod<[owner: ResultOwnerIdentity], WireUnsubscribe>;
+	retireResultOwner: RpcMethod<[owner: ResultOwnerIdentity], void>;
+	beginResultTransfer: RpcMethod<[source: ResultOwnerBinding, target: ResultOwnerBinding], string>;
+	finishResultTransfer: RpcMethod<[transferId: string, outcome: "source" | "destination"], boolean>;
+	getPendingResultTransfers: RpcMethod<[owner: ResultOwnerIdentity], PendingResultTransfer[]>;
+	supplyResultWitness: RpcMethod<[binding: ResultOwnerBinding], void>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;
-	registerDeliverySink: RpcMethod<[ownerId: string, sink: WireDeliverySink], WireUnsubscribe>;
+	registerDeliverySink: RpcMethod<
+		[
+			binding: ResultOwnerBinding,
+			sink: WireDeliverySink,
+			proof: ResultWitnessProof | undefined,
+			readProof?: ResultWitnessReader,
+		],
+		WireUnsubscribe
+	>;
 	waitForOwnerJobs: RpcMethod<
 		[ownerId: string, options: { timeoutMs?: number; excludeSuppressed?: boolean } | undefined],
 		boolean
 	>;
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number, reason: unknown], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
-	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
-	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
-	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
+	isDeliverySuppressed: RpcMethod<[identity: ResultIdentity], boolean>;
+	isDeliveryPending: RpcMethod<[identity: ResultIdentity], boolean>;
+	isDeliverySuperseded: RpcMethod<[identity: ResultIdentity], boolean>;
 	/** Resolves once the job's run promise settled (immediately for unknown ids). */
-	whenSettled: RpcMethod<[jobId: string], void>;
+	whenSettled: RpcMethod<[jobId: string, identity: ResultIdentity], void>;
 	/** The job's abort signal in wire form, or undefined for unknown ids. */
-	signal: RpcMethod<[jobId: string], AbortSignal | undefined>;
-	setRetainedArtifactsCleanup: RpcMethod<[jobId: string, cleanup: (() => Promise<void>) | undefined], void>;
+	signal: RpcMethod<[jobId: string, identity: ResultIdentity], AbortSignal | undefined>;
+	setRetainedArtifactsCleanup: RpcMethod<
+		[jobId: string, identity: ResultIdentity, cleanup: (() => Promise<void>) | undefined],
+		void
+	>;
 	widgetView: RpcMethod<[jobId: string], JobWidgetView | undefined>;
 	widgetCaption: RpcMethod<[jobId: string], string | undefined>;
 	widgetRequestCaption: RpcMethod<[jobId: string], void>;

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -17,6 +17,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import { testUnownedJobManager } from "../helpers/async-result-owner";
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.find(part => part.type === "text")?.text ?? "";
@@ -274,7 +275,7 @@ describe("taskFile dispatch", () => {
 
 	it("keeps the dispatch-time contents and hash for a queued async child", async () => {
 		const taskFile = await writeTaskFile("async.md", "Stale contents before dispatch.");
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		managers.push(manager);
 		const tool = await createTool(true, manager, { "task.maxConcurrency": 1 });
 		const gate = Promise.withResolvers<void>();
@@ -343,7 +344,7 @@ describe("taskFile dispatch", () => {
 	});
 
 	it("rejects a file over 4 MiB before starting any batch item, and accepts exactly 4 MiB", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		managers.push(manager);
 		const tool = await createTool(true, manager);
 		const oversize = await writeTaskFile("oversize.md", "a".repeat(4 * 1024 * 1024 + 1));

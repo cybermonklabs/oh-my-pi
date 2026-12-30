@@ -3,8 +3,10 @@ import type { EditStore } from "@oh-my-pi/pi-natives";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async/job-manager";
+import type { ClaimToken, ResultOwnerBinding } from "../async/result-custody";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import type { EvalResultMarker } from "../eval/agent-job-records";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
@@ -504,6 +506,14 @@ export interface ToolSession {
 	agentOutputManager?: AgentOutputManager;
 	/** Manager of this session's root, shared only with that root's subagents. */
 	asyncJobManager?: AsyncJobManagerApi;
+	/** Capture the authorized owner and journal witness at the start of a result-producing operation. */
+	captureResultOwnerBinding?: () => ResultOwnerBinding | undefined;
+	/** Publish the exact claimed eval handover before allowing the worker to expose the reply. */
+	acceptEvalResult?: (claim: ClaimToken, marker: EvalResultMarker) => Promise<boolean>;
+	/** Publish the claims covered by one provisional eval bridge reply together. */
+	acceptEvalResultBatch?: (
+		batch: readonly { claim: ClaimToken; markers: readonly EvalResultMarker[] }[],
+	) => Promise<boolean>;
 	/** MCP manager visible to subagents without relying on the process-global singleton. */
 	mcpManager?: MCPManagerApi;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */

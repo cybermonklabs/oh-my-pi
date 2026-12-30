@@ -43,6 +43,7 @@ import {
 	agentPauseGate,
 	AppendOnlyContextManager,
 	type AsideMessage,
+	ASIDE_MESSAGE_DISCARD,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	currentToolExecution,
@@ -119,6 +120,7 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { type EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
 import {
 	$env,
+	errorText,
 	escapeXmlText,
 	formatDuration,
 	getAgentDbPath,
@@ -146,6 +148,20 @@ import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import { type LoadAdvisorTranscriptCostsOptions, loadAdvisorTranscriptCosts } from "../advisor";
 import { type AsyncJob, AsyncJobManager, type AsyncJobManagerApi } from "../async";
+import {
+	type AttemptReceipt,
+	type ClaimToken,
+	type ConversationAuthorityKey,
+	type PendingResultMarker,
+	type PendingResultTransfer,
+	type ResultDeliveryOutcome,
+	type ResultOwnerBinding,
+	type ResultOwnerIdentity,
+	type ResultWitnessProof,
+	sameConversation,
+	sameResultOwner,
+} from "../async/result-custody";
+import { EVAL_AGENT_JOB_CUSTOM_TYPE, type EvalResultMarker, readEvalAgentJobRecord } from "../eval/agent-job-records";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -634,6 +650,7 @@ import {
 	SessionExclusiveStopError,
 	type SessionManager,
 } from "./session-manager";
+import type { Journal } from "./compaction-summary-entry";
 import { movesConversation } from "./session-listing";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
@@ -1222,6 +1239,18 @@ interface NextTurnTake {
 interface AcceptedAliasOwner {
 	readonly signal?: AbortSignal;
 	state: "pending" | "recorded" | "discarded";
+}
+
+interface AsyncResultOffer extends AsyncResultEntry {
+	receipt: AttemptReceipt;
+	adopted: boolean;
+}
+
+interface ResultDestination {
+	binding: ResultOwnerBinding;
+	journal: Journal;
+	selection: number;
+	proof: ResultWitnessProof;
 }
 
 interface DrainedAsideRun {
@@ -1876,13 +1905,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
 	#unsubscribeAsyncJobSettled: (() => void) | undefined;
 	#unsubscribeAsyncDeliverySettled: (() => void) | undefined;
-	/**
-	 * Async-delivery generation, bumped on every session transition that evicts
-	 * this owner's jobs (see {@link AgentSession.#cancelOwnAsyncJobs}). Stamped
-	 * onto each queued async-result follow-up so a delivery formatted or drained
-	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
-	 */
-	#asyncDeliveryEpoch = 0;
+	#resultRootToken: string = crypto.randomUUID();
+	#resultOwnerGeneration: number | undefined;
+	#awaitingResultRevival = false;
+	readonly #resultMemoryIds = new WeakMap<object, string>();
+	#resultAttachment: ResultDestination | undefined;
+	readonly #resultTransitionFreezes = new Map<string, () => void>();
+	readonly #resultContinuations = new Map<
+		string,
+		PendingResultTransfer & { journal: ReturnType<SessionManager["getJournal"]> }
+	>();
+	readonly #resultMarkerPublications = new Set<Promise<boolean>>();
+	readonly #resultMarkerOwners = new Map<
+		ClaimToken["resultId"],
+		{
+			entryId: string;
+			owner: ResultOwnerIdentity;
+			journal: ReturnType<SessionManager["getJournal"]>;
+		}
+	>();
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
@@ -2200,9 +2241,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const resolve = this.#resolveSessionTransition;
 			this.#sessionTransitionSettled = undefined;
 			this.#resolveSessionTransition = undefined;
-			resolve?.();
-			// Deliveries held while the transcript was swapped go to whichever session it settled on.
-			this.yieldQueue.requestIdleFlush();
+			try {
+				this.#refreshResultDelivery();
+			} finally {
+				resolve?.();
+				this.yieldQueue.requestIdleFlush();
+			}
 		},
 	};
 	#promptSequence = 0;
@@ -3011,7 +3055,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await run;
 		} catch (error) {
 			releaseOpeners?.();
-			if (error instanceof AgentBusyError) {
+			let busy = false;
+			try {
+				busy = error instanceof AgentBusyError;
+			} catch {
+				// A revoked proxy cannot be classified as a busy wake.
+			}
+			if (busy) {
 				// Lost the prompt race after passing the checks above: an
 				// ordinary running turn takes these as asides, but a pooled
 				// turn must not flush them, so park them instead.
@@ -3024,9 +3074,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			} else {
 				turnError = error;
-				logger.warn("IRC wake turn failed", { error: String(error) });
-				// A record the failed turn never wrote to the transcript is discarded; one it wrote settled there.
-				this.#discardIrcRecords(records, toError(error));
+				try {
+					logger.warn("IRC wake turn failed", { error: errorText(error) });
+				} finally {
+					this.#discardIrcRecords(records, toError(error));
+				}
 			}
 		} finally {
 			releaseOpeners?.();
@@ -4032,6 +4084,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return;
 					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
+					this.#discardUnsettledAsyncAsides(messages);
 				} catch (error) {
 					turnError = error;
 					throw error;
@@ -4100,7 +4153,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const records = this.#irc.drainPending({ keepPeerMessages });
 			this.#trackDrainedAsides(records);
 			const thunks: AsideMessage[] = records.map(record => () => record);
-			thunks.push(...this.yieldQueue.drainLazy());
+			for (const take of this.yieldQueue.drainLazy()) {
+				thunks.push(() => {
+					const message = take();
+					if (message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE) {
+						void this.agent.waitForIdle().then(() => this.#discardUnsettledAsyncAsides([message]));
+					}
+					return message;
+				});
+			}
 			// Mid-run todo reconciliation — evaluated at injection time so a turn
 			// that flips a todo just before this poll suppresses the nudge.
 			thunks.push(() => this.#todo.takeMidRunNudge());
@@ -4322,25 +4383,60 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#accountPoolScope = config.accountPoolScope;
 		this.#inheritedProviderPromptCacheKey =
 			config.providerPromptCacheKeySource === "fork" ? this.agent.promptCacheKey : undefined;
-		// Owner-routed async delivery: completions for jobs this agent owns are
-		// injected into THIS session's run as async-result follow-ups. Without a
-		// registered sink the manager dead-letters owned deliveries, so this
-		// registration is what makes background jobs usable — for the main
-		// session and for subagents inheriting the process manager alike.
+		// An SDK-managed session attaches only once its registry has accepted it.
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
-			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
-				this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
-			);
+			if (!this.#agentRegistry) {
+				void this.attachResultDelivery(0).catch(error => {
+					logger.warn("Could not attach the result owner", { error: errorText(error) });
+				});
+			}
 			if (this.#agentKind === "main") {
 				const checkDeferredEnd = () => this.#inLogContext(() => this.#maybeFinishDeferredAgentEnd());
 				this.#unsubscribeAsyncJobSettled = manager.onJobSettled(checkDeferredEnd);
 				this.#unsubscribeAsyncDeliverySettled = manager.onDeliverySettled(checkDeferredEnd);
 			}
-			this.yieldQueue.register<AsyncResultEntry>("async-result", {
-				isStale: entry => entry.epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(entry.jobId),
+			this.yieldQueue.register<AsyncResultOffer>(ASYNC_RESULT_MESSAGE_TYPE, {
+				isStale: ({ receipt }) => {
+					if (this.#isDisposed || this.isSessionTransitioning) return "old session epoch";
+					this.#refreshReselectedResultDelivery();
+					if (manager.isDeliveryCurrent(receipt)) return false;
+					if (manager.isDeliverySuperseded(receipt)) return "delivered in the foreground";
+					if (manager.isDeliverySuppressed(receipt)) return "delivery suppressed";
+					return "delivery offer is no longer current";
+				},
+				adopt: entry => {
+					const claim = manager.adoptDelivery(entry.receipt, ASYNC_RESULT_MESSAGE_TYPE);
+					if (!claim) return undefined;
+					entry.adopted = true;
+					return {
+						commit: () => {
+							manager.confirm(claim);
+						},
+						discard: () => {
+							manager.abandon(claim);
+						},
+					};
+				},
 				build: buildAsyncResultBatchMessage,
 			});
+			this.addDisposer(
+				this.sessionManager.onResultJournalContinuation(({ from, unprovedPath }) =>
+					this.#continueResultJournal(from, false, unprovedPath),
+				),
+			);
+			this.addDisposer(
+				this.sessionManager.onResultJournalConfirmed(() => {
+					if (
+						!this.isSessionTransitioning &&
+						(!this.#resultAttachment?.binding.witness ||
+							this.#resultAttachment.selection !== this.sessionManager.getBranchSelectionVersion() ||
+							this.#resultContinuations.size)
+					) {
+						this.#refreshResultDelivery();
+					}
+				}),
+			);
 		}
 		this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			this.#loopGuards.onAssistantEvent(message, assistantMessageEvent);
@@ -5043,6 +5139,539 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#asyncJobManager;
 	}
 
+	async attachResultDelivery(
+		generation: number,
+		rootToken = this.#resultRootToken,
+		awaitingRevival = false,
+	): Promise<void> {
+		this.#resultOwnerGeneration = generation;
+		this.#resultRootToken = rootToken;
+		this.#awaitingResultRevival = awaitingRevival;
+		if (this.#agentRegistry) {
+			this.addDisposer(
+				this.#agentRegistry.onChange(event => {
+					if (event.ref.id !== this.#agentId || this.#resultOwnerGeneration !== generation) return;
+					if (
+						this.#awaitingResultRevival &&
+						event.type === "status_changed" &&
+						event.ref.generation === generation &&
+						event.ref.session === this &&
+						event.ref.status === "idle"
+					) {
+						this.#awaitingResultRevival = false;
+						this.#refreshResultDelivery();
+					}
+					const replaced = event.type === "registered" && event.ref.generation !== generation;
+					const removed = event.type === "removed" && event.ref.generation === generation;
+					if (!replaced && !removed) return;
+					this.#resultOwnerGeneration = undefined;
+					const owner = this.#resultAttachment?.binding.owner;
+					if (owner) this.#asyncJobManager?.retireResultOwner(owner);
+					this.#unregisterAsyncDeliverySink?.();
+					this.#unregisterAsyncDeliverySink = undefined;
+				}),
+			);
+		}
+		this.#refreshResultDelivery();
+	}
+
+	captureResultOwnerBinding(): ResultOwnerBinding | undefined {
+		this.#refreshReselectedResultDelivery();
+		const attached = this.#resultAttachment;
+		if (this.#isDisposed || !attached) return undefined;
+		const current = this.#readResultDestination();
+		if (!current || !this.#sameResultSelection(attached, current)) return undefined;
+		const manager = this.#asyncJobManager;
+		const registered = manager?.getResultOwnerBinding(current.binding.owner.agentId);
+		if (!registered?.attachmentId || !sameResultOwner(registered.owner, current.binding.owner)) return undefined;
+		const binding = { ...current.binding, attachmentId: registered.attachmentId };
+		if (binding.witness && !attached.binding.witness) {
+			manager?.supplyResultWitness(binding);
+			this.#resultAttachment = current;
+		}
+		return binding;
+	}
+
+	acceptEvalResult(claim: ClaimToken, marker: EvalResultMarker): Promise<boolean> {
+		return this.acceptEvalResultBatch([{ claim, markers: [marker] }]);
+	}
+
+	acceptEvalResultBatch(
+		batch: readonly { claim: ClaimToken; markers: readonly EvalResultMarker[] }[],
+	): Promise<boolean> {
+		if (this.isSessionTransitioning || !batch.some(({ markers }) => markers.length)) return Promise.resolve(false);
+		const binding = this.captureResultOwnerBinding();
+		const manager = this.#asyncJobManager;
+		if (
+			!manager ||
+			!binding ||
+			batch.some(
+				({ claim }) =>
+					claim.attachmentId !== binding.attachmentId ||
+					!sameConversation(claim.destination, binding.owner.conversation),
+			)
+		)
+			return Promise.resolve(false);
+		const publication = this.#publishEvalResultMarkers(manager, binding, batch);
+		this.#resultMarkerPublications.add(publication);
+		void publication.finally(() => this.#resultMarkerPublications.delete(publication)).catch(() => undefined);
+		return publication;
+	}
+
+	async #publishEvalResultMarkers(
+		manager: AsyncJobManagerApi,
+		binding: ResultOwnerBinding,
+		batch: readonly { claim: ClaimToken; markers: readonly EvalResultMarker[] }[],
+	): Promise<boolean> {
+		const store = this.sessionManager;
+		const journal = store.getJournal();
+		const file = store.getSessionFile();
+		const selection = store.getBranchSelectionVersion();
+		const writerIsCurrent = () =>
+			store.getJournal() === journal &&
+			store.getSessionFile() === file &&
+			store.getBranchSelectionVersion() === selection;
+		const claims = batch.map(({ claim }) => claim);
+		const receipts = batch.map(({ claim: { resultId, jobIncarnation }, markers }) => ({
+			resultId,
+			jobIncarnation,
+			handovers: markers.map(({ agentId, durableRunId, handedAt }) => ({ agentId, durableRunId, handedAt })),
+		}));
+		const first = receipts[0]!;
+		const data =
+			receipts.length !== 1
+				? { state: "delivered", receipts }
+				: first.handovers.length === 1
+					? {
+							state: "delivered",
+							resultId: first.resultId,
+							jobIncarnation: first.jobIncarnation,
+							...first.handovers[0],
+						}
+					: { state: "delivered", ...first };
+		const leaf = store.getLeafId();
+		let stagedId: string | undefined;
+		let rolledBack = false;
+		try {
+			if (!store.isHistoryLoaded()) {
+				const residentIds = new Set(store.getLoadedBranch().map(entry => entry.id));
+				if (receipts.some(({ handovers }) => handovers.some(marker => !residentIds.has(marker.durableRunId)))) {
+					await store.loadHistory();
+				}
+			}
+			const inserted = await store.appendEntriesAtomically(
+				() => {
+					if (this.isSessionTransitioning) return false;
+					const current = this.captureResultOwnerBinding();
+					if (
+						!current ||
+						!writerIsCurrent() ||
+						!sameResultOwner(current.owner, binding.owner) ||
+						current.attachmentId !== binding.attachmentId
+					)
+						return false;
+					const branch = store.getLoadedBranch();
+					if (leaf && !branch.some(entry => entry.id === leaf)) return false;
+					const byId = new Map(branch.map(entry => [entry.id, entry]));
+					const resultIds = new Set<string>();
+					const owedIds = new Set<string>();
+					for (const [index, { resultId, handovers }] of receipts.entries()) {
+						if (resultIds.has(resultId) || !this.#matchesEvalResultMarkers(manager, claims[index]!, handovers)) {
+							return false;
+						}
+						resultIds.add(resultId);
+						for (const marker of handovers) {
+							if (owedIds.has(marker.durableRunId)) return false;
+							const entry = byId.get(marker.durableRunId);
+							const owed = entry && readEvalAgentJobRecord(entry);
+							if (owed?.state !== "owed" || owed.agentId !== marker.agentId) return false;
+							owedIds.add(marker.durableRunId);
+						}
+					}
+					const parentId = store.getLeafId();
+					const entryId = store.appendCustomEntry(EVAL_AGENT_JOB_CUSTOM_TYPE, data);
+					const entry = store.getEntry(entryId);
+					if (
+						entry?.type !== "custom" ||
+						entry.customType !== EVAL_AGENT_JOB_CUSTOM_TYPE ||
+						entry.parentId !== parentId ||
+						store.getLeafId() !== entryId ||
+						!Bun.deepEquals(entry.data, data)
+					) {
+						throw new Error("The claimed eval handover marker was not inserted");
+					}
+					stagedId = entryId;
+					if (!manager.markClaimsSubmitted(claims, entryId)) {
+						throw new Error("An eval handover claim expired during staging");
+					}
+					for (const claim of claims) {
+						this.#resultMarkerOwners.set(claim.resultId, { entryId, owner: binding.owner, journal });
+					}
+					return true;
+				},
+				() => {
+					rolledBack = writerIsCurrent() && (!stagedId || store.getEntry(stagedId) === undefined);
+				},
+			);
+			if (!inserted) {
+				for (const claim of claims) manager.abandon(claim);
+				return false;
+			}
+			if (
+				!stagedId ||
+				!writerIsCurrent() ||
+				(file && !store.getResultJournalEvidence()?.entryIds.includes(stagedId))
+			) {
+				throw new Error("Cannot verify publication of the claimed eval handover marker");
+			}
+			const accepted = manager.confirmClaims(claims, stagedId);
+			if (accepted) {
+				for (const claim of claims) this.#resultMarkerOwners.delete(claim.resultId);
+			}
+			return accepted;
+		} catch (error) {
+			if (rolledBack || !stagedId) {
+				for (const claim of claims) {
+					if (stagedId && manager.abandon(claim, stagedId)) this.#resultMarkerOwners.delete(claim.resultId);
+					else manager.abandon(claim);
+				}
+			} else {
+				logger.warn("Eval result marker publication remains unresolved", {
+					resultIds: claims.map(claim => claim.resultId),
+					markerEntryId: stagedId,
+					error: errorText(error),
+				});
+			}
+			return false;
+		}
+	}
+
+	#matchesEvalResultMarkers(manager: AsyncJobManagerApi, claim: ClaimToken, markers: readonly unknown[]): boolean {
+		const runs = manager.getEvalClaimRuns(claim);
+		if (!runs || runs.length !== markers.length) return false;
+		const expected = new Map(runs.map(run => [run.durableRunId, run]));
+		for (const marker of markers) {
+			if (
+				!isRecord(marker) ||
+				typeof marker.durableRunId !== "string" ||
+				typeof marker.handedAt !== "number" ||
+				!Number.isFinite(marker.handedAt)
+			)
+				return false;
+			const run = expected.get(marker.durableRunId);
+			if (
+				!run ||
+				run.agentId !== marker.agentId ||
+				(run.handedAt !== undefined && marker.handedAt !== run.handedAt)
+			) {
+				return false;
+			}
+			expected.delete(marker.durableRunId);
+		}
+		return expected.size === 0;
+	}
+
+	async #reconcileResultMarkers(): Promise<void> {
+		const manager = this.#asyncJobManager;
+		if (!manager) return;
+		for (const [resultId, { entryId, owner, journal }] of this.#resultMarkerOwners) {
+			const conversation = owner.conversation;
+			if (conversation.kind !== "persistent") continue;
+			const pending = manager
+				.getPendingResultMarkers(owner)
+				.find(marker => marker.claim.resultId === resultId && marker.markerEntryId === entryId);
+			if (!pending) {
+				this.#resultMarkerOwners.delete(resultId);
+				continue;
+			}
+			if (!pending.writerFenced) {
+				if (!(await this.sessionManager.resultWriterFenced(journal, conversation.journalPath))) continue;
+				if (!manager.markResultMarkerWriterFenced(pending.claim)) continue;
+			}
+			this.#resultMarkerOwners.delete(resultId);
+			await this.#reconcileFencedResultMarker(manager, pending);
+		}
+	}
+
+	async #reconcileFencedResultMarker(manager: AsyncJobManagerApi, pending: PendingResultMarker): Promise<void> {
+		const { claim, markerEntryId } = pending;
+		const conversation = claim.destination;
+		if (conversation.kind !== "persistent") return;
+		const evidence = { resultId: claim.resultId, markerEntryId, journalPath: conversation.journalPath };
+		try {
+			const journal = await this.sessionManager.inspectResultJournal(conversation.journalPath, markerEntryId);
+			if (!journal) {
+				logger.warn("The original eval result journal is missing", evidence);
+				return;
+			}
+			if (journal.sessionId !== conversation.sessionId) return;
+			if (!journal.marker) {
+				if (journal.resetEntryId === conversation.resetEntryId) manager.abandon(claim, markerEntryId);
+				return;
+			}
+			const { customType, data } = journal.marker;
+			if (customType !== EVAL_AGENT_JOB_CUSTOM_TYPE || !isRecord(data) || data.state !== "delivered") return;
+			const receipts: readonly unknown[] = Array.isArray(data.receipts) ? data.receipts : [data];
+			const exact = receipts.filter(
+				receipt =>
+					isRecord(receipt) &&
+					receipt.resultId === claim.resultId &&
+					receipt.jobIncarnation === claim.jobIncarnation,
+			);
+			if (exact.length !== 1 || !isRecord(exact[0])) return;
+			const receipt = exact[0];
+			const markers = Array.isArray(receipt.handovers) ? receipt.handovers : [receipt];
+			if (this.#matchesEvalResultMarkers(manager, claim, markers)) manager.confirmClaims([claim], markerEntryId);
+		} catch (error) {
+			logger.warn("Could not reconcile the original eval result marker", { ...evidence, error: errorText(error) });
+		}
+	}
+
+	#readResultDestination(): ResultDestination | undefined {
+		if (!this.#agentId || this.#resultOwnerGeneration === undefined || this.#awaitingResultRevival) return undefined;
+		const store = this.sessionManager;
+		const journal = store.getJournal();
+		const evidence = store.getResultJournalEvidence();
+		if (!evidence) return undefined;
+		const { resetEntryId, entryIds, header, empty } = evidence;
+		const file = store.getSessionFile();
+		let conversation: ConversationAuthorityKey;
+		if (file) {
+			conversation = { kind: "persistent", journalPath: file, sessionId: store.getSessionId(), resetEntryId };
+		} else {
+			let memoryId = this.#resultMemoryIds.get(journal);
+			if (!memoryId) {
+				memoryId = crypto.randomUUID();
+				this.#resultMemoryIds.set(journal, memoryId);
+			}
+			conversation = { kind: "memory", memoryId, resetEntryId };
+		}
+		const entryId = entryIds.at(-1);
+		const binding: ResultOwnerBinding = {
+			owner: {
+				rootToken: this.#resultRootToken,
+				agentId: this.#agentId,
+				generation: this.#resultOwnerGeneration,
+				conversation,
+			},
+			witness: !file
+				? { kind: "live" }
+				: entryId
+					? { kind: "entry", entryId }
+					: empty
+						? { kind: "header" }
+						: undefined,
+		};
+		return { binding, journal, selection: store.getBranchSelectionVersion(), proof: { entryIds, header } };
+	}
+
+	#sameResultSelection(left: ResultDestination, right: ResultDestination): boolean {
+		return (
+			left.journal === right.journal &&
+			left.selection === right.selection &&
+			sameResultOwner(left.binding.owner, right.binding.owner)
+		);
+	}
+
+	async #readResultSelectionProof(destination: ResultDestination): Promise<ResultWitnessProof | undefined> {
+		const { conversation } = destination.binding.owner;
+		const anchor = destination.proof.entryIds.at(-1);
+		if (conversation.kind !== "persistent" || !anchor || this.#isDisposed) return undefined;
+		const before = this.#readResultDestination();
+		if (!before || !this.#sameResultSelection(destination, before)) return undefined;
+		const stored = await this.sessionManager.inspectResultJournal(conversation.journalPath);
+		const after = this.#readResultDestination();
+		if (
+			this.#isDisposed ||
+			!after ||
+			!this.#sameResultSelection(destination, after) ||
+			!after.proof.entryIds.includes(anchor) ||
+			stored?.sessionId !== conversation.sessionId ||
+			stored.resetEntryId !== conversation.resetEntryId ||
+			!stored.entryIds.includes(anchor)
+		) {
+			return undefined;
+		}
+		// A persisted branch may have grown since attachment. Only its
+		// ancestors through the confirmed anchor belong to this snapshot.
+		return { entryIds: stored.entryIds.slice(0, stored.entryIds.indexOf(anchor) + 1), header: true };
+	}
+
+	#refreshResultDelivery(): void {
+		const manager = this.#asyncJobManager;
+		if (!manager || this.#isDisposed) return;
+		const destination = this.#readResultDestination();
+		if (!destination) {
+			this.#unregisterAsyncDeliverySink?.();
+			this.#unregisterAsyncDeliverySink = undefined;
+			this.#resultAttachment = undefined;
+			return;
+		}
+		const { binding, proof } = destination;
+		const prior = this.#resultAttachment;
+		const transfers = manager
+			.getPendingResultTransfers(binding.owner)
+			.filter(({ target }) => sameConversation(target.owner.conversation, binding.owner.conversation));
+		const verifies = (target: ResultOwnerBinding, evidence: ResultWitnessProof) => {
+			const witness = target.witness;
+			return (
+				witness?.kind === "live" ||
+				(witness?.kind === "entry" && evidence.entryIds.includes(witness.entryId)) ||
+				(witness?.kind === "header" && evidence.header)
+			);
+		};
+		const verified = transfers.filter(({ target }) => verifies(target, proof));
+		const sameSelection = prior && this.#sameResultSelection(prior, destination);
+		const readProof = this.sessionManager.isHistoryLoaded()
+			? undefined
+			: () => this.#readResultSelectionProof(destination);
+		if (sameSelection && !prior.binding.witness && binding.witness) {
+			const registered = manager.getResultOwnerBinding(binding.owner.agentId);
+			if (registered?.attachmentId && sameResultOwner(registered.owner, binding.owner)) {
+				manager.supplyResultWitness({ ...binding, attachmentId: registered.attachmentId });
+			}
+			this.#resultAttachment = destination;
+		}
+		if (!sameSelection || verified.length > 0) {
+			this.#unregisterAsyncDeliverySink?.();
+			if (this.isSessionTransitioning) this.#freezeResultDelivery(binding);
+			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
+				binding,
+				(jobId, text, job, receipt) =>
+					this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job, receipt)),
+				proof,
+				readProof,
+			);
+			this.#resultAttachment = destination;
+			if (proof.header) {
+				for (const pending of manager.getPendingResultMarkers(binding.owner)) {
+					if (pending.writerFenced) void this.#reconcileFencedResultMarker(manager, pending);
+				}
+			}
+		}
+		for (const { transferId } of verified) {
+			manager.finishResultTransfer(transferId, "destination");
+			this.#resultContinuations.delete(transferId);
+		}
+		if (readProof && verified.length < transfers.length) {
+			void readProof().then(
+				evidence => {
+					const current = this.#readResultDestination();
+					if (!evidence || !current || !this.#sameResultSelection(destination, current)) return;
+					for (const { transferId, target } of transfers) {
+						if (verifies(target, evidence) && manager.finishResultTransfer(transferId, "destination")) {
+							this.#resultContinuations.delete(transferId);
+						}
+					}
+				},
+				error => logger.warn("Could not verify a result journal continuation", { error: errorText(error) }),
+			);
+		}
+	}
+
+	#refreshReselectedResultDelivery(): void {
+		const attached = this.#resultAttachment;
+		if (attached && attached.selection !== this.sessionManager.getBranchSelectionVersion()) {
+			this.#refreshResultDelivery();
+		}
+	}
+
+	#freezeResultDelivery(binding: ResultOwnerBinding): void {
+		const manager = this.#asyncJobManager;
+		const key = JSON.stringify(binding.owner);
+		if (manager && !this.#resultTransitionFreezes.has(key)) {
+			this.#resultTransitionFreezes.set(key, manager.freezeResultOwner(binding.owner));
+		}
+	}
+
+	#continueResultJournal(from: string | undefined, emptySelection = false, unprovedPath?: string): void {
+		const manager = this.#asyncJobManager;
+		const prior = this.#resultAttachment;
+		const destination = this.#readResultDestination();
+		if (!manager || !prior || !destination || this.#isDisposed) return;
+		const source = prior.binding.owner.conversation;
+		if ((source.kind === "persistent" ? source.journalPath : undefined) !== from) return;
+		const journal = this.sessionManager.getJournal();
+		if (journal !== prior.journal && journal.copiedFrom !== prior.journal && !emptySelection) return;
+		const conversation = destination.binding.owner.conversation;
+		const owner =
+			unprovedPath && conversation.kind === "persistent"
+				? { ...destination.binding.owner, conversation: { ...conversation, journalPath: unprovedPath } }
+				: destination.binding.owner;
+		if (sameResultOwner(prior.binding.owner, owner)) return;
+		const leaf = this.sessionManager.getLeafId();
+		const target: ResultOwnerBinding = {
+			owner,
+			witness:
+				conversation.kind === "memory"
+					? { kind: "live" }
+					: journal === prior.journal && prior.binding.witness
+						? prior.binding.witness
+						: leaf
+							? { kind: "entry", entryId: leaf }
+							: { kind: "header" },
+		};
+		const transferId = manager.beginResultTransfer(prior.binding, target);
+		this.#resultContinuations.set(transferId, { transferId, source: prior.binding, target, journal });
+		if (unprovedPath) return;
+		if (!this.isSessionTransitioning) this.#refreshResultDelivery();
+	}
+
+	async #reconcileResultContinuations(): Promise<void> {
+		const manager = this.#asyncJobManager;
+		if (!manager) return;
+		for (const { transferId, source, target, journal } of this.#resultContinuations.values()) {
+			try {
+				const targetKey = target.owner.conversation;
+				const sourceKey = source.owner.conversation;
+				if (targetKey.kind !== "persistent" || sourceKey.kind !== "persistent") continue;
+				if (!(await this.sessionManager.resultWriterFenced(journal, targetKey.journalPath))) continue;
+				const stored = await this.sessionManager.inspectResultJournal(targetKey.journalPath);
+				if (
+					stored?.sessionId === targetKey.sessionId &&
+					stored.resetEntryId === targetKey.resetEntryId &&
+					(target.witness?.kind === "header" ||
+						(target.witness?.kind === "entry" && stored.entryIds.includes(target.witness.entryId)))
+				) {
+					if (manager.finishResultTransfer(transferId, "destination"))
+						this.#resultContinuations.delete(transferId);
+				} else if (!stored) {
+					const original = await this.sessionManager.inspectResultJournal(sourceKey.journalPath);
+					if (
+						original?.sessionId === sourceKey.sessionId &&
+						original.resetEntryId === sourceKey.resetEntryId &&
+						(source.witness?.kind === "header" ||
+							(source.witness?.kind === "entry" && original.entryIds.includes(source.witness.entryId)))
+					) {
+						if (manager.finishResultTransfer(transferId, "source")) this.#resultContinuations.delete(transferId);
+					}
+				}
+			} catch (error) {
+				logger.warn("Could not reconcile the original result journal continuation", {
+					transferId,
+					error: errorText(error),
+				});
+			}
+		}
+	}
+
+	#discardUnsettledAsyncAsides(messages: readonly AgentMessage[]): void {
+		for (const message of messages) {
+			if (
+				message.role !== "custom" ||
+				message.customType !== ASYNC_RESULT_MESSAGE_TYPE ||
+				!Reflect.has(message, ASIDE_MESSAGE_DISCARD)
+			)
+				continue;
+			const reason = new Error("Agent run ended before its background result was submitted");
+			try {
+				logger.warn(reason.message, { sessionId: this.sessionId });
+			} finally {
+				discardRecordReceipts([message], reason);
+			}
+		}
+	}
+
 	getAgentId(): string | undefined {
 		return this.#agentId;
 	}
@@ -5321,14 +5950,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * transitions (newSession, switchSession, handoff, dispose) so a subagent
 	 * cleans up its own background work without touching its parent's jobs.
 	 *
-	 * Cleanup runs against this session's scoped manager: running jobs are
-	 * cancelled, finished rows are evicted with their pending deliveries, and any
-	 * async-result follow-up already queued for injection is dropped. Subagents have
-	 * unique agent ids and inherit the parent's manager to clean up their own
-	 * jobs. A secondary in-process top-level session gets no scoped manager,
-	 * because it defaults to `MAIN_AGENT_ID`; reaching through the global
-	 * singleton would tear down the owning primary session's bash/task jobs at
-	 * dispose time (issue #1923).
+	 * Finished job rows are retired independently of the holder's accepted results.
 	 *
 	 * No-op when no manager is reachable or this session has no agent id.
 	 *
@@ -5343,13 +5965,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		releaseJudgmentBatches(this.#agentId);
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
 		const manager = this.#asyncJobManager;
-		manager?.cancelAll({ ownerId: this.#agentId }, reason);
-		manager?.evictCompletedJobs({ ownerId: this.#agentId });
-		// Invalidate this owner's in-flight/drained deliveries against the new
-		// generation, then drop any async-result follow-up already queued, so a
-		// prior session's background result cannot inject into the next transcript.
-		this.#asyncDeliveryEpoch += 1;
-		this.yieldQueue.clear("async-result");
+		const owner = this.#resultAttachment?.binding.owner;
+		const filter = owner ? { owner } : { ownerId: this.#agentId };
+		manager?.cancelAll(filter, reason);
+		manager?.evictCompletedJobs(filter);
 	}
 
 	/**
@@ -5373,10 +5992,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#hasPendingAsyncWake(): boolean {
 		const manager = this.#asyncJobManager;
-		if (!manager || !this.#agentId) return false;
-		const ownerFilter = { ownerId: this.#agentId };
+		const owner = this.#resultAttachment?.binding.owner;
+		if (!manager || !owner) return false;
+		const ownerFilter = { owner };
 		return (
-			manager.getRunningJobs(ownerFilter).some(job => !manager.isDeliverySuppressed(job.id)) ||
+			manager.getRunningJobs(ownerFilter).some(job => !manager.isDeliverySuppressed(job)) ||
 			manager.hasPendingDeliveries(ownerFilter) ||
 			// Delivered but not yet injected: the sink has enqueued the
 			// async-result follow-up on the yield queue, and the manager no
@@ -6029,37 +6649,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.waitForIdle();
 	}
 
-	/**
-	 * Delivery sink for async jobs owned by this agent: format the result
-	 * (spilling oversized output to an artifact), enqueue it as an async-result
-	 * follow-up, and settle only after the yield queue injects or discards it.
-	 * This keeps the job body recoverable through `proc://` while injection is pending.
-	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
 		text: string,
-		job?: AsyncJob,
-	): Promise<void> {
-		if (this.#isDisposed) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
-		// Snapshot the generation before the async format step: a `/new` during it
-		// bumps the epoch, so this delivery belongs to the replaced session and
-		// must not enqueue — the suppression marker alone is unreliable because
-		// job-id reuse clears it.
-		const epoch = this.#asyncDeliveryEpoch;
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
-		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
+		job: AsyncJob,
+		receipt: AttemptReceipt,
+	): Promise<ResultDeliveryOutcome> {
+		this.#refreshReselectedResultDelivery();
+		if (this.#isDisposed || this.isSessionTransitioning || !manager.isDeliveryCurrent(receipt)) {
+			return { kind: "declined", reason: "attachment unavailable" };
+		}
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job.latestDetails?.meta);
+		this.#refreshReselectedResultDelivery();
+		if (this.#isDisposed || this.isSessionTransitioning || !manager.isDeliveryCurrent(receipt)) {
+			return { kind: "declined", reason: "offer was revoked before enqueue" };
+		}
+		const entry: AsyncResultOffer = {
 			jobId,
 			result: formatted,
 			job,
-			durationMs,
-			epoch,
-		});
+			receipt,
+			durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
+			adopted: false,
+		};
+		try {
+			await this.yieldQueue.enqueueWithReceipt(ASYNC_RESULT_MESSAGE_TYPE, entry);
+		} catch (error) {
+			if (!entry.adopted) return { kind: "declined", reason: errorText(error) };
+		}
+		return { kind: "adopted" };
 	}
 
 	/**
@@ -6145,7 +6764,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} catch (error) {
 			logger.warn("Failed to persist async follow-up artifact", {
-				error: error instanceof Error ? error.message : String(error),
+				error: errorText(error),
 			});
 		}
 		return preview;
@@ -9720,7 +10339,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const done = Promise.withResolvers<void>();
 		parent.childTail = done.promise;
 		const fromOutside = parent === this.#sessionTransitionRoot;
-		if (fromOutside) this.#queuedSessionTransitions++;
+		if (fromOutside) {
+			this.#queuedSessionTransitions++;
+			if (this.#resultAttachment) this.#freezeResultDelivery(this.#resultAttachment.binding);
+		}
 		const turn: SessionTransitionTurn = { parent, nested: new Set(), childTail: Promise.resolve(), released: false };
 		const turns = new Map(outerTurns);
 		turns.set(this, turn);
@@ -9731,9 +10353,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#isDisposed && !disposedWhenRequested) {
 					throw new Error("The session was disposed before this session transition could run.");
 				}
+				if (this.#resultMarkerPublications.size) await Promise.allSettled(this.#resultMarkerPublications);
 				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
 			} finally {
-				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
+				try {
+					this.#refreshResultDelivery();
+					if (this.#resultContinuations.size) await this.#reconcileResultContinuations();
+					if (this.#resultMarkerOwners.size) await this.#reconcileResultMarkers();
+				} finally {
+					void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
+				}
 			}
 		})();
 		if (!fromOutside) {
@@ -9753,7 +10382,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<void> {
 		while (turn.nested.size > 0) await Promise.allSettled(turn.nested);
 		turn.released = true;
-		if (fromOutside) this.#queuedSessionTransitions--;
+		if (fromOutside && --this.#queuedSessionTransitions === 0) {
+			for (const release of this.#resultTransitionFreezes.values()) release();
+			this.#resultTransitionFreezes.clear();
+		}
 		done.resolve();
 	}
 
@@ -9980,6 +10612,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#unregisterAsyncDeliverySink?.();
+		this.#unregisterAsyncDeliverySink = undefined;
 		// Disposal is the one cancellation no resume follows: the records below are flushed into
 		// the transcript with no turn, and #resumeStrandedIrcAsides refuses from here on. Decide
 		// the end an earlier run left open for that turn now, while listeners are still attached,
@@ -10360,12 +10994,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// with keepEntries, so the end of a held close's send leaves the manager's
 		// entries too (see SessionManager.seal); after a close that lands, the
 		// release below still drops them.
+		if (this.#resultMarkerPublications.size) await Promise.allSettled(this.#resultMarkerPublications);
 		this.sessionManager.seal({ keepEntries: options.keepTranscriptAfterFailedClose === true });
 		let closeError: { error: unknown } | undefined;
 		try {
 			await this.sessionManager.close();
 		} catch (error) {
 			closeError = { error };
+		}
+		if (this.#resultContinuations.size) await this.#reconcileResultContinuations();
+		if (this.#resultMarkerOwners.size) await this.#reconcileResultMarkers();
+		if (this.#resultMarkerOwners.size || this.#resultContinuations.size) {
+			void this.sessionManager
+				.whenHeldTranscriptReleased()
+				?.then(async () => {
+					await this.#reconcileResultContinuations();
+					await this.#reconcileResultMarkers();
+				})
+				.catch(error => {
+					logger.warn("Could not reconcile result custody after releasing the held transcript", {
+						error: errorText(error),
+					});
+				});
 		}
 
 		// Release retained conversation memory. dispose() is terminal, and every
@@ -12995,6 +13645,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				durableRunId: options?.durableRunId,
 				prependMessages: options?.synthetic ? keywordNotices : this.#queuedPromptNotices(keywordNotices, admission),
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
@@ -13102,6 +13753,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				durableRunId: options?.durableRunId,
 				prependMessages: options?.synthetic ? keywordNotices : this.#queuedPromptNotices(keywordNotices, admission),
 				rawText: typedText,
 				tag: options?.tag,
@@ -13146,6 +13798,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 					...(options?.tag !== undefined && { tag: options.tag }),
+					...(options?.durableRunId !== undefined && { durableRunId: options.durableRunId }),
 				};
 
 		const preludeMessages: AgentMessage[] = [];
@@ -14995,6 +15648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText?: string;
 			/** Caller correlation id recorded as `tag` on the queued user message. */
 			tag?: string;
+			durableRunId?: string;
 			inputAdmission?: QueuedInputAdmission;
 			inputEffects?: TaggedInputEffects;
 			/**
@@ -15047,6 +15701,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preprocessed = options?.preprocessed;
 		const prependMessages = options?.prependMessages ?? [];
 		const tagField = options?.tag !== undefined ? { tag: options.tag } : undefined;
+		const userMetadata = {
+			...tagField,
+			...(options?.durableRunId !== undefined && { durableRunId: options.durableRunId }),
+		};
 		// Captured before any await below so the aside branch can detect a
 		// newSession()/switchSession() that completed while normalization/vision
 		// description was in flight and drop a record that would otherwise land in a
@@ -15129,7 +15787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				content,
 				attribution,
 				timestamp: timestamp ?? Date.now(),
-				...tagField,
+				...userMetadata,
 			};
 			this.#bindInputModelMentions(options?.inputAdmission, userMessage);
 			if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
@@ -15154,7 +15812,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution,
 			timestamp ?? Date.now(),
 			rawText,
-			tagField,
+			userMetadata,
 			options?.inputAdmission,
 			inputEffects ? { ...inputEffects, resumeAtInterrupt } : undefined,
 		);
@@ -15188,8 +15846,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
-		/** The caller's `tag`, already shaped for spreading, or undefined when it sent none. */
-		tagField?: { tag: string },
+		metadata?: { tag?: string; durableRunId?: string },
 		inputAdmission?: QueuedInputAdmission,
 		inputEffects?: TaggedInputEffects,
 	): AgentMessage[] | undefined {
@@ -15199,8 +15856,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#routeStopped = false;
 		const userMessage: AgentMessage =
 			mode === "followUp"
-				? { role: "user", content, attribution, timestamp, ...tagField }
-				: { role: "user", content, steering: true, attribution, timestamp, ...tagField };
+				? { role: "user", content, attribution, timestamp, ...metadata }
+				: { role: "user", content, steering: true, attribution, timestamp, ...metadata };
 		this.#bindInputModelMentions(inputAdmission, userMessage);
 		if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
 		this.#queuedMessageRawText.set(userMessage, rawText);
@@ -18310,6 +18967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
+			this.#refreshResultDelivery();
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -18453,6 +19111,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#memory.resetContextForNewTranscript();
 			this.#recordActivation();
 
+			this.#refreshResultDelivery();
 			// Emit session_switch event with reason "fork" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -18526,6 +19185,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
+		const queued = this.#enterSessionTransition(() => this.moveSession(newCwd, targetSessionDir));
+		if (queued) return queued;
+		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
@@ -20565,6 +21227,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 
 			this.#reseedCostGate();
+			this.#refreshResultDelivery();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -21028,6 +21691,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
 					await this.sessionManager.newSession({ parentSession: previousSessionFile });
+					this.#continueResultJournal(previousSessionFile, true);
+					if (previousSessionFile) await this.sessionManager.ensureOnDisk();
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
 					imageDrops = recordedImageDrops(this.sessionManager.getEntries());

@@ -5,9 +5,13 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { restoringSessionManager } from "../helpers/restoring-session-manager";
-import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJobDeliverySink, AsyncJobManager } from "../../src/async";
+import type { ClaimToken } from "../../src/async/result-custody";
 import { Settings } from "../../src/config/settings";
-import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
+import type { EvalResultMarker } from "../../src/eval/agent-job-records";
+import { callSessionTool } from "../../src/eval/js/tool-bridge";
+import { EVAL_ACCEPT_BRIDGE_NAME, EvalResultReplies } from "../../src/eval/result-replies";
+import { EVAL_WORKPOOL_BRIDGE_NAME, runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { plainTurnAbortReason } from "../../src/session/exit-diagnostics";
@@ -19,8 +23,10 @@ import { restoreSession } from "../../src/task/restore";
 import * as structured from "../../src/task/structured-subagent";
 import { readDiscardedLaunch } from "../../src/task/speculative-launch";
 import type { AgentDefinition } from "../../src/task/types";
-import { WorkPoolRegistry } from "../../src/task/workpool";
+import { type WorkPoolPeekResult, WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
+import { attachEvalFixture } from "./receipt-fixture";
 
 const SCOUT: AgentDefinition = {
 	name: "scout",
@@ -31,8 +37,12 @@ const SCOUT: AgentDefinition = {
 
 const managers = new Set<AsyncJobManager>();
 
-function makeSession(settings: Record<string, unknown> = {}): ToolSession {
-	const manager = new AsyncJobManager({ retentionMs: 0 });
+function makeSession(
+	settings: Record<string, unknown> = {},
+	retentionMs = 0,
+	deliverySink?: (manager: AsyncJobManager) => AsyncJobDeliverySink,
+): ToolSession {
+	const manager = new AsyncJobManager({ retentionMs });
 	managers.add(manager);
 	return {
 		cwd: "/tmp",
@@ -44,8 +54,7 @@ function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 			"task.enableLsp": false,
 			...settings,
 		}),
-		asyncJobManager: manager,
-		getAgentId: () => "Main",
+		...attachEvalFixture(manager, deliverySink?.(manager)),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
@@ -204,7 +213,7 @@ describe("workpool model validation", () => {
 		expect(log).toEqual(["append eval-agent-job owed", "flushed", "worker started"]);
 	});
 
-	it("records a peek's handover of a worker's settled batch, and names every worker in the drained pool's report, with the time it drained, instead of a record", async () => {
+	it("records a peek's handover once and gives the drained report the other worker's exact owed ID", async () => {
 		// If this regresses, the drained pool writes each worker's handover before its aggregate result reaches the
 		// owner (which holds it in memory until a step boundary), so a process end in between leaves a worker whose
 		// failure the owner never got, and `omp --restore` does not relaunch it. Or the report gives no drain time,
@@ -224,14 +233,27 @@ describe("workpool model validation", () => {
 			throw new Error("No API key for provider: anthropic");
 		});
 		const session: ToolSession = {
-			...makeSession(),
+			...makeSession({}, 60_000),
 			sessionManager: {
 				appendCustomEntry: (customType: string, data?: unknown) => {
 					const record = data as { agentId?: string; state?: string } | undefined;
 					log.push(`${customType} ${record?.state} ${record?.agentId}`);
-					return "entry";
+					return `owed-${record?.agentId}`;
 				},
 				flush: async () => {},
+			},
+			async acceptEvalResultBatch(batch: readonly { claim: ClaimToken; markers: readonly EvalResultMarker[] }[]) {
+				const manager = session.asyncJobManager!;
+				for (const { claim, markers } of batch) {
+					if (markers.some(marker => !manager.matchesEvalClaim(claim, marker.agentId, marker.durableRunId))) {
+						return false;
+					}
+				}
+				if (!manager.confirmClaims(batch.map(({ claim }) => claim))) return false;
+				for (const { markers } of batch) {
+					for (const marker of markers) log.push(`eval-agent-job delivered ${marker.agentId}`);
+				}
+				return true;
 			},
 		} as unknown as ToolSession;
 		const options = { session, spawnCallId: "call_pool_eval" };
@@ -241,13 +263,39 @@ describe("workpool model validation", () => {
 		// The first worker's batch, dispatched first, failed at once: its job settles after the pool recorded that.
 		const firstBatch = WorkPoolRegistry.global().get("Main", "handed")!.batches[0]!;
 		await session.asyncJobManager!.getJob(firstBatch.jobId)?.promise.catch(() => {});
-		const peeked = (await runEvalWorkpool({ op: "peek", name: "handed" }, options)) as {
-			batches: Array<{ agent: string; status: string }>;
-		};
+		const peek = { op: "peek", name: "handed" };
+		const replies = new EvalResultReplies();
+		const provisional = await callSessionTool(EVAL_WORKPOOL_BRIDGE_NAME, peek, {
+			...options,
+			toolCallId: "first-peek",
+			resultReplies: replies,
+		});
+		if (typeof provisional !== "object" || !("__ompEvalAccept" in provisional)) {
+			throw new Error("Expected the failed worker's result to wait for its owning call");
+		}
+		const overlapping = await callSessionTool(EVAL_WORKPOOL_BRIDGE_NAME, peek, {
+			...options,
+			toolCallId: "overlapping-peek",
+		});
+		const peeked = (await callSessionTool(
+			EVAL_ACCEPT_BRIDGE_NAME,
+			{ token: provisional.__ompEvalAccept },
+			{
+				...options,
+				resultReplies: replies,
+			},
+		)) as WorkPoolPeekResult;
+		replies.close();
+		expect(JSON.stringify(overlapping)).not.toContain("No API key for provider: anthropic");
+		expect(JSON.stringify(overlapping)).toContain("pending delivery");
 		const withStatus = (status: string) => peeked.batches.find(batch => batch.status === status)?.agent;
 		const [failed, running] = [withStatus("failed")!, withStatus("running")!];
 		expect(failed).toBe(firstBatch.agentId);
 		expect(running).toBeDefined();
+		expect(JSON.stringify(peeked)).toContain("No API key for provider: anthropic");
+		const reread = await callSessionTool(EVAL_WORKPOOL_BRIDGE_NAME, peek, { ...options, toolCallId: "next-peek" });
+		expect(JSON.stringify(reread)).not.toContain("No API key for provider: anthropic");
+		expect(JSON.stringify(reread)).toContain("delivered in call first-peek");
 
 		expect(log.filter(line => line.includes("delivered"))).toEqual([`eval-agent-job delivered ${failed}`]);
 
@@ -265,10 +313,7 @@ describe("workpool model validation", () => {
 		// The report gives each worker the time the pool drained: restore settles only the turns begun before it,
 		// wherever the result is taken later.
 		const agentResults = poolJob.latestDetails?.agentResults;
-		expect(agentResults).toEqual([
-			{ id: failed, handedAt: expect.any(Number) },
-			{ id: running, handedAt: expect.any(Number) },
-		]);
+		expect(agentResults).toEqual([{ id: running, durableRunId: `owed-${running}`, handedAt: expect.any(Number) }]);
 		for (const result of agentResults ?? []) {
 			expect(result.handedAt).toBeGreaterThanOrEqual(releasedAt);
 			expect(result.handedAt).toBeLessThanOrEqual(settledAt);
@@ -315,11 +360,16 @@ describe("workpool model validation", () => {
 		await runEvalWorkpool({ op: "push", name: "reused", items: ["one", "two"] }, { session });
 		// The follow-up turn runs inside the worker's second batch, which the pool started after the first one failed.
 		await secondTurnStarted.promise;
-		const peeked = (await runEvalWorkpool({ op: "peek", name: "reused" }, { session })) as {
-			batches: Array<{ id: string; agent: string; status: string }>;
-		};
+		const peeked = (await callSessionTool(
+			EVAL_WORKPOOL_BRIDGE_NAME,
+			{ op: "peek", name: "reused" },
+			{
+				session,
+			},
+		)) as WorkPoolPeekResult;
 
 		expect(peeked.batches.map(batch => batch.status)).toEqual(["failed", "running"]);
+		expect(JSON.stringify(peeked)).not.toContain("No API key for provider: anthropic");
 		expect(log.filter(line => line.includes("delivered"))).toEqual([]);
 
 		secondTurn.resolve();
@@ -678,7 +728,7 @@ describe("workpool model validation", () => {
 		await resumed.close();
 		const jobs = new AsyncJobManager({ retentionMs: 0 });
 		managers.add(jobs);
-		jobs.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		attachTestResultOwner(jobs, MAIN_AGENT_ID, (_jobId, _text, _job, receipt) => commitOffer(jobs, receipt));
 		vi.spyOn(executor, "runSubagentFollowUpTurn").mockImplementation(async (options): Promise<SingleResult> => ({
 			index: 0,
 			id: options.id,
@@ -752,4 +802,99 @@ describe("workpool model validation", () => {
 			});
 		});
 	}
+});
+
+describe("Eval workpool result receipt", () => {
+	it("reports a suffixed batch job id that opens the actual worker result", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
+		const worker = Promise.withResolvers<void>();
+		const workerStarted = Promise.withResolvers<void>();
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async () => {
+			workerStarted.resolve();
+			await worker.promise;
+			throw new Error("worker found a broken latch");
+		});
+		const session = makeSession({}, 60_000);
+		const manager = session.asyncJobManager!;
+		const register = manager.register.bind(manager);
+		let occupiedId: string | undefined;
+		let actualId: string | undefined;
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			if (!options?.id || options.id === "inspection") return register(type, label, run, options);
+			occupiedId = manager.publishCompleted(
+				"bash",
+				"unrelated",
+				{ text: "an unrelated job", silent: true },
+				{
+					id: options.id,
+					ownerId: MAIN_AGENT_ID,
+				},
+			);
+			actualId = register(type, label, run, options);
+			return actualId;
+		});
+		const options = { session };
+		await runEvalWorkpool({ op: "create", name: "inspection", agent: "scout" }, options);
+		try {
+			await runEvalWorkpool({ op: "push", name: "inspection", items: ["inspect the latch"] }, options);
+			await workerStarted.promise;
+			if (!actualId || !occupiedId) throw new Error("The real registration must encounter the occupied id");
+			expect(actualId).not.toBe(occupiedId);
+			expect(manager.getJob(occupiedId)?.resultText).toBe("an unrelated job");
+			worker.resolve();
+			await manager.getJob(actualId)?.promise;
+			const peek = await runEvalWorkpool({ op: "peek", name: "inspection" }, options);
+			if (!("batches" in peek) || !Array.isArray(peek.batches)) throw new Error("Expected the batch listing");
+			const [batch] = peek.batches;
+			expect(batch?.id).toBe(actualId);
+			expect(manager.getJob(batch!.id)?.errorText).toContain("worker found a broken latch");
+		} finally {
+			worker.resolve();
+		}
+	});
+
+	it("keeps a drained batch deliverable when the pool is interrupted before publishing its aggregate", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
+		vi.spyOn(structured, "runStructuredSubagent").mockRejectedValue(new Error("worker found a broken latch"));
+		const delivered: { id: string; text: string }[] = [];
+		const session = makeSession({}, 60_000, manager => (id, text, _job, receipt) => {
+			const outcome = commitOffer(manager, receipt);
+			if (outcome.kind === "adopted") delivered.push({ id, text });
+			return outcome;
+		});
+		const manager = session.asyncJobManager!;
+		const register = manager.register.bind(manager);
+		let batchId: string | undefined;
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			const id = register(
+				type,
+				label,
+				async context => {
+					const result = await run(context);
+					// The real aggregate finished building, but the holder has not yet accepted its job result.
+					if (options?.id === "inspection") {
+						manager.cancel("inspection", { ownerId: MAIN_AGENT_ID }, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+					}
+					return result;
+				},
+				options,
+			);
+			if (options?.agentId) batchId = id;
+			return id;
+		});
+		const options = { session };
+		await runEvalWorkpool({ op: "create", name: "inspection", agent: "scout" }, options);
+		await runEvalWorkpool({ op: "push", name: "inspection", items: ["inspect the latch"] }, options);
+		await manager.getJob("inspection")?.promise;
+		expect(manager.getJob("inspection")?.status).toBe("cancelled");
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		if (!batchId) throw new Error("Expected the interrupted pool's worker batch");
+		expect(delivered).toEqual([
+			{
+				id: batchId,
+				text: expect.stringContaining("worker found a broken latch"),
+			},
+		]);
+		expect(delivered[0]?.id).not.toBe("inspection");
+	});
 });

@@ -6,7 +6,6 @@
  * background bash job, and the brief misses the agent's own stage and watch hint.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TextTap } from "@oh-my-pi/pi-coding-agent/job-widgets/text-tap";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -16,6 +15,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import { testUnownedJobManager } from "../helpers/async-result-owner";
 
 beforeEach(() => {
 	AgentRegistry.resetGlobalForTests();
@@ -34,7 +34,7 @@ describe("task job widget inputs", () => {
 			agents: [{ name: "task", description: "test", systemPrompt: "test", source: "bundled" }],
 			projectAgentsDir: null,
 		});
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		const childOut = new TextTap("out", "bench --stream");
 		const midRun = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();

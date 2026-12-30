@@ -6,6 +6,7 @@ import type { AgentEvent, AgentLoopConfig, AgentMessage, AsideMessage } from "@o
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AttemptReceipt } from "@oh-my-pi/pi-coding-agent/async/result-custody";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { applyToolProxy } from "@oh-my-pi/pi-coding-agent/extensibility/tool-proxy";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -16,6 +17,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { attachTestResultOwner, commitOffer, currentResult } from "./helpers/async-result-owner";
 
 const sources = ["background", "peer", "parent"] as const;
 type Source = (typeof sources)[number];
@@ -84,12 +86,14 @@ describe("agent-loop wait wake delivery", () => {
 		});
 		const payload = `${source} wake payload`;
 		const queuedCompletion = Promise.withResolvers<void>();
-		let completionPending = false;
-		manager.registerDeliverySink("Main", async () => {
-			completionPending = true;
+		let pendingOffer: AttemptReceipt | undefined;
+		attachTestResultOwner(manager, "Main", async (_id, _text, _job, receipt) => {
+			pendingOffer = receipt;
 			queuedCompletion.resolve();
 			await deliveryReceipt.promise;
+			return commitOffer(manager, receipt);
 		});
+		attachTestResultOwner(manager, "Other");
 		const jobId = manager.register("bash", "owned job", async () => releaseJob.promise, { ownerId: "Main" });
 		const foreignId = manager.publishCompleted(
 			"bash",
@@ -99,7 +103,9 @@ describe("agent-loop wait wake delivery", () => {
 				ownerId: "Other",
 			},
 		);
-		const consumed = vi.spyOn(manager, "consumeJobResults");
+		const job = currentResult(manager, jobId);
+		const foreignJob = currentResult(manager, foreignId);
+		const consumed = vi.spyOn(manager, "confirmClaims");
 		const wait = new WaitTool({
 			cwd: "/tmp",
 			hasUI: false,
@@ -109,6 +115,7 @@ describe("agent-loop wait wake delivery", () => {
 			agentRegistry: registry,
 			asyncJobManager: manager,
 			getAgentId: () => "Main",
+			captureResultOwnerBinding: () => manager.getResultOwnerBinding("Main"),
 		} satisfies ToolSession);
 		const execute = vi.spyOn(wait, "execute");
 		let parentPending = false;
@@ -253,7 +260,10 @@ describe("agent-loop wait wake delivery", () => {
 				return undefined;
 			},
 			hasBackgroundCompletions: () =>
-				source === "background" && completionPending && !manager.isDeliverySuppressed(jobId),
+				source === "background" &&
+				pendingOffer !== undefined &&
+				manager.isDeliveryCurrent(pendingOffer) &&
+				!manager.isDeliverySuppressed(job),
 			hasIrcInterrupts: () => source === "peer" && inbox.length > 0,
 			hasSteeringMessages: () => ({ queued: parentPending, source: "agent" }),
 			getSteeringMessages: async () => {
@@ -263,9 +273,11 @@ describe("agent-loop wait wake delivery", () => {
 			},
 			getAsideMessages: async (): Promise<AsideMessage[]> => {
 				const messages: AsideMessage[] = inbox.splice(0).map(message => userMessage(message.body));
-				if (completionPending) {
-					completionPending = false;
-					if (!manager.isDeliverySuppressed(jobId)) messages.push(userMessage(payload));
+				if (pendingOffer) {
+					if (manager.isDeliveryCurrent(pendingOffer) && !manager.isDeliverySuppressed(job)) {
+						messages.push(userMessage(payload));
+					}
+					pendingOffer = undefined;
 					deliveryReceipt.resolve();
 				}
 				return messages;
@@ -299,15 +311,15 @@ describe("agent-loop wait wake delivery", () => {
 				event.type === "tool_execution_end" && event.toolName === target.name,
 		);
 		expect(results).toHaveLength(1);
-		expect(manager.isJobResultConsumed(foreignId)).toBe(false);
+		expect(manager.isJobResultConsumed(foreignJob)).toBe(false);
 		if (stage === "queued before execute") expect(pausedBeforeExecute).toBe(true);
-		return { result: results[0], messages, payload, jobId, consumed, execute, ordinaryExecute, cancellationReached };
+		return { result: results[0], messages, payload, job, consumed, execute, ordinaryExecute, cancellationReached };
 	}
 
 	for (const source of sources) {
 		for (const stage of stages) {
 			it(`delivers a ${source} wake exactly once when ${stage}`, async () => {
-				const { result, messages, payload, jobId, consumed, execute } = await run(source, stage);
+				const { result, messages, payload, job, consumed, execute } = await run(source, stage);
 				expect(result.isError).toBe(false);
 				expect(execute).toHaveBeenCalledTimes(1);
 				expect(result.result.details).not.toHaveProperty("__synthetic");
@@ -316,8 +328,14 @@ describe("agent-loop wait wake delivery", () => {
 					expect(execute.mock.calls[0][2]?.reason).toBe(TOOL_INTERRUPT_ABORT_REASON);
 				}
 				if (source === "background") {
-					expect(manager.isJobResultConsumed(jobId)).toBe(true);
-					expect(consumed.mock.calls.filter(([ids]) => ids.includes(jobId))).toHaveLength(1);
+					expect(manager.isJobResultConsumed(job)).toBe(true);
+					expect(
+						consumed.mock.calls.filter(([claims]) =>
+							claims.some(
+								claim => claim.resultId === job.resultId && claim.jobIncarnation === job.jobIncarnation,
+							),
+						),
+					).toHaveLength(1);
 				} else if (source === "parent") {
 					expect(result.result.details).toMatchObject({ interrupted: true });
 				} else {
@@ -335,14 +353,14 @@ describe("agent-loop wait wake delivery", () => {
 		});
 
 		it(`honors an external cancellation after a queued ${source} interrupt`, async () => {
-			const { result, execute, jobId } = await run(source, "queued before execute", { cancel: "after interrupt" });
+			const { result, execute, job } = await run(source, "queued before execute", { cancel: "after interrupt" });
 			expect(result.isError).toBe(true);
 			expect(result.result.content).toContainEqual({
 				type: "text",
 				text: expect.stringContaining("cancelled by user"),
 			});
 			expect(execute).not.toHaveBeenCalled();
-			expect(manager.isJobResultConsumed(jobId)).toBe(false);
+			expect(manager.isJobResultConsumed(job)).toBe(false);
 		});
 	}
 
@@ -354,7 +372,7 @@ describe("agent-loop wait wake delivery", () => {
 
 	for (const cancel of ["transform", "claim", "context", "stream discard"] as const) {
 		it(`does not consume a settled job when externally cancelled during ${cancel} after a queued steer`, async () => {
-			const { result, execute, jobId, consumed, cancellationReached } = await run("parent", "queued at admission", {
+			const { result, execute, job, consumed, cancellationReached } = await run("parent", "queued at admission", {
 				cancel,
 				settledJob: true,
 			});
@@ -366,7 +384,7 @@ describe("agent-loop wait wake delivery", () => {
 			});
 			expect(execute).not.toHaveBeenCalled();
 			expect(consumed).not.toHaveBeenCalled();
-			expect(manager.isJobResultConsumed(jobId)).toBe(false);
+			expect(manager.isJobResultConsumed(job)).toBe(false);
 		});
 	}
 

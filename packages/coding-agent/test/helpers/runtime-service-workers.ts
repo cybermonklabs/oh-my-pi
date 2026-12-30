@@ -98,10 +98,12 @@ export class RuntimeWorkers {
 
 	/** Main's side of the latest linked worker's exit with `reason`: its services' exit hooks run and its link closes. */
 	exitLatest(reason: string): void {
-		const peer = this.#started.at(-1)?.peer;
-		if (!peer) throw new Error("no linked worker");
-		for (const service of SERVICES) service.onWorkerExit?.(peer, reason);
+		const entry = this.#started.at(-1);
+		const peer = entry?.peer;
+		if (!entry || !peer) throw new Error("no linked worker");
+		entry.worker.terminate();
 		peer.link.close(reason);
+		for (const service of SERVICES) service.onWorkerExit?.(peer, reason);
 	}
 
 	/**
@@ -112,6 +114,8 @@ export class RuntimeWorkers {
 		const spawned = new Worker(new URL("../fixtures/runtime-service-worker.ts", import.meta.url).href, {
 			type: "module",
 		});
+		const ended = Promise.withResolvers<void>();
+		spawned.addEventListener("close", () => ended.resolve(), { once: true });
 		const channel = new MessageChannel();
 		const entry: Started = { worker: spawned, frames, ports: [channel.port1, channel.port2] };
 		this.#started.push(entry);
@@ -145,7 +149,7 @@ export class RuntimeWorkers {
 			},
 			{ name: `main↔${threadId}`, syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
 		);
-		const peer: WorkerPeer = { threadId, link };
+		const peer: WorkerPeer = { threadId, link, ended: ended.promise };
 		entry.peer = peer;
 		link.handle("ping", nonce => nonce);
 		for (const service of SERVICES) service.installMain?.(peer);

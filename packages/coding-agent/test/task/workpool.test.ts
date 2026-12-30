@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type AgentToolContext, ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -14,6 +15,7 @@ import type { AgentDefinition } from "../../src/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { WorkPool, WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
 
 const AGENT: AgentDefinition = {
 	name: "scout",
@@ -46,11 +48,16 @@ function makeSession(
 	deliveries?: Array<{ id: string; text: string }>,
 ): ToolSession {
 	const manager = new AsyncJobManager({ retentionMs: 0 });
-	if (deliveries) {
-		manager.registerDeliverySink("Main", (id, text) => {
-			deliveries.push({ id, text });
-		});
-	}
+	attachTestResultOwner(
+		manager,
+		"Main",
+		deliveries
+			? (id, text, _job, receipt) => {
+					deliveries.push({ id, text });
+					return commitOffer(manager, receipt);
+				}
+			: undefined,
+	);
 	managers.add(manager);
 	const session = {
 		cwd: "/tmp",
@@ -63,6 +70,7 @@ function makeSession(
 		}),
 		asyncJobManager: manager,
 		getAgentId: () => "Main",
+		captureResultOwnerBinding: () => manager.getResultOwnerBinding("Main"),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
@@ -317,6 +325,7 @@ describe("WorkPool dispatch", () => {
 		gates.get(firstId)?.resolve();
 		await until(() => workpool.items[2]?.agentId !== firstId && workpool.items[2]?.status === "running");
 		expect(workpool.agents.some(agent => agent.id === firstId)).toBe(false);
+		await until(() => gates.has(workpool.items[2]!.agentId!));
 		for (const [id, gate] of gates) {
 			if (id !== firstId) gate.resolve();
 		}
@@ -331,20 +340,30 @@ describe("WorkPool dispatch", () => {
 			return execution(id);
 		});
 		const manager = session.asyncJobManager!;
-		const consume = vi.spyOn(manager, "consumeJobResults");
 		const workpool = pool(session, "waiter");
 		workpool.push(["one"]);
 		const poolJob = manager.getJob("waiter");
 		expect(poolJob?.id).toBe("waiter");
 		expect(poolJob?.label).toBe("waiter");
-		const polled = await new WaitTool(session).execute("wait-workpool", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-workpool");
+		const callContext = { toolCallReceipt } as AgentToolContext;
+		const polled = await new WaitTool(session).execute(
+			toolCallReceipt.toolCallId,
+			{},
+			undefined,
+			undefined,
+			callContext,
+		);
 		const details = polled.details;
 		if (!details?.jobs) throw new Error("Expected a background-job wait result");
 		expect(details.jobs?.map(job => job.id)).toEqual(["waiter"]);
 		expect(details.jobs?.map(job => job.status)).toEqual(["completed"]);
 		expect(workpool.peek().pending).toBe(0);
 		expect(workpool.peek().batches).toHaveLength(1);
-		expect(consume).toHaveBeenCalledWith([workpool.batches[0]!.jobId]);
+		const batch = workpool.batches[0]!;
+		expect(batch.identity).toBeDefined();
+		expect(manager.isJobResultConsumed(batch.identity!)).toBe(true);
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(polled))).toBe(true);
 	});
 
 	it("auto-delivers one aggregate completion under the pool id", async () => {

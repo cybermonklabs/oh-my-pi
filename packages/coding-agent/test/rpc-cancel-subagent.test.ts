@@ -36,6 +36,7 @@ import {
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "./helpers/session-defaults";
+import { testUnownedJobManager } from "./helpers/async-result-owner";
 
 describe("handleRpcCancelSubagent", () => {
 	let registry: RpcSubagentRegistry;
@@ -133,7 +134,7 @@ describe("handleRpcCancelSubagent", () => {
 	 * streams meets `AgentBusyError`.
 	 */
 	function startSubagentAwaitingEvalJob(options: { firstTurnFails?: boolean; setupFails?: boolean } = {}) {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		const id = "Worker";
 		const childId = "Worker.Child";
 		const childResult = Promise.withResolvers<string>();

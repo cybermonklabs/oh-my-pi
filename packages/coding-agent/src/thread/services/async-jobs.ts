@@ -6,9 +6,7 @@
  * rows, the running-job cap, delivery queues and sinks stay on the root's
  * manager; a worker-registered job's body runs in the worker (its `run`
  * function crosses), and main's cancellation aborts it through the run
- * context's signal. Delivery sinks, settle listeners and widget subscriptions a
- * worker registered are dropped when it exits, so owned deliveries dead-letter
- * exactly as for a disposed in-process session.
+ * context's signal. Closing a worker link revokes its offers and watches.
  *
  * A worker job's `process` and `widgetInputs` arrive as a {@link WireJobFeed};
  * {@link JobFeedMirror} keeps the latest pids, brief and source text main
@@ -35,10 +33,10 @@ import {
 	type AsyncJobRegisterOptions,
 	type AsyncJobRunContext,
 } from "../../async/job-manager";
+import type { ClaimToken, ResultId, ResultIdentity, ResultOwnerIdentity } from "../../async/result-custody";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
-import type { ThreadId } from "../identity";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	ASYNC_JOB_MANAGER_KIND,
@@ -153,6 +151,8 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 	const process = job.process;
 	return {
 		id: job.id,
+		resultId: job.resultId,
+		jobIncarnation: job.jobIncarnation,
 		type: job.type,
 		status: job.status,
 		startTime: job.startTime,
@@ -165,6 +165,8 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		progressText: job.progressText,
 		latestDetails: job.latestDetails,
 		ownerId: job.ownerId,
+		ownerBinding: job.ownerBinding,
+		durableRunId: job.durableRunId,
 		agentId: job.agentId,
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
@@ -196,11 +198,15 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	const result: AsyncJobRegisterOptions = {
 		id: options?.id,
 		ownerId: options?.ownerId,
+		ownerBinding: options?.ownerBinding,
+		durableRunId: options?.durableRunId,
 		messageFailureOwners: options?.messageFailureOwners,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
 		queued: options?.queued,
+		alreadyRunning: options?.alreadyRunning,
 		foreground: options?.foreground,
+		aggregate: options?.aggregate,
 		intent: options?.intent,
 		process: feed?.process,
 		widgetInputs: feed?.widgetInputs,
@@ -245,8 +251,66 @@ function workerRunContext(ctx: AsyncJobRunContext, feed: JobFeedMirror | undefin
 
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 const cleanups = new PeerCleanups(ASYNC_JOB_MANAGER_KIND);
+const claimCleanups = new PeerCleanups(ASYNC_JOB_MANAGER_KIND);
+/** Exit releases the sink immediately; an adopted attempt needs separate proof the thread ended. */
+const closedPeers = new WeakSet<WorkerPeer>();
 
-function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
+interface PeerWatch {
+	identity: ResultIdentity;
+	count: number;
+}
+
+function serveManager(peer: WorkerPeer): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
+	const { threadId } = peer;
+	const watchesByManager = new WeakMap<AsyncJobManager, Map<ResultId, PeerWatch>>();
+	const claimsByManager = new WeakMap<AsyncJobManager, Map<string, ClaimToken>>();
+	const offers = new Map<string, AsyncJobManager>();
+	const bindings = new WeakMap<AsyncJobManager, Set<string>>();
+	const activeAggregates = new Set<ResultId>();
+
+	function ownsAttachment(manager: AsyncJobManager, owner: ResultOwnerIdentity): boolean {
+		const attachmentId = manager.getResultAttachmentId(owner);
+		return attachmentId !== undefined && (bindings.get(manager)?.has(attachmentId) ?? false);
+	}
+
+	function watchesFor(manager: AsyncJobManager): Map<ResultId, PeerWatch> {
+		let watches = watchesByManager.get(manager);
+		if (!watches) {
+			const registered = new Map<ResultId, PeerWatch>();
+			cleanups.track(threadId, () => {
+				for (const { identity, count } of registered.values()) {
+					for (let i = 0; i < count; i++) manager.unwatchJobs([identity]);
+				}
+				registered.clear();
+			});
+			watchesByManager.set(manager, registered);
+			watches = registered;
+		}
+		return watches;
+	}
+
+	function trackClaim(manager: AsyncJobManager, claim: ClaimToken | undefined): ClaimToken | undefined {
+		if (!claim) return undefined;
+		let claims = claimsByManager.get(manager);
+		if (!claims) {
+			const registered = new Map<string, ClaimToken>();
+			claimCleanups.track(threadId, () => {
+				for (const token of registered.values()) {
+					const state = manager.getResultCustodyState(token);
+					if (state?.kind === "adopted" && state.markerEntryId === undefined) manager.abandon(token);
+				}
+				registered.clear();
+			});
+			claimsByManager.set(manager, registered);
+			claims = registered;
+		}
+		for (const [attemptId, previous] of claims) {
+			if (!manager.isCurrentClaim(previous)) claims.delete(attemptId);
+		}
+		claims.set(claim.attemptId, claim);
+		return claim;
+	}
+
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -267,10 +331,13 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 				label,
 				async ctx => {
 					const context = workerRunContext(ctx, feed);
+					const aggregateId = options?.aggregate ? manager.getJob(ctx.jobId)?.resultId : undefined;
+					if (aggregateId) activeAggregates.add(aggregateId);
 					try {
 						return await run(context.wire);
 					} finally {
 						context.revoke();
+						if (aggregateId) activeAggregates.delete(aggregateId);
 					}
 				},
 				mainRegisterOptions(options, feed),
@@ -287,8 +354,8 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
 		cancel: (manager, id, filter, reason) => manager.cancel(id, filter, fromWireReason(reason)),
-		getJob: (manager, id) => {
-			const job = manager.getJob(id);
+		getJob: (manager, id, filter) => {
+			const job = manager.getJob(id, filter);
 			return job ? toJobWire(job) : undefined;
 		},
 		getRunningJobs: (manager, filter) => toJobWires(manager.getRunningJobs(filter)),
@@ -298,21 +365,109 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		releaseForegroundJob: (manager, jobId) => manager.releaseForegroundJob(jobId),
 		getDeliveryState: (manager, filter) => manager.getDeliveryState(filter),
 		hasPendingDeliveries: (manager, filter) => manager.hasPendingDeliveries(filter),
-		watchJobs: (manager, jobIds) => manager.watchJobs(jobIds),
-		unwatchJobs: (manager, jobIds) => manager.unwatchJobs(jobIds),
-		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
-		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
-		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
+		watchJobs: (manager, jobs) => {
+			const watches = watchesFor(manager);
+			let accepted = 0;
+			for (const identity of new Map(jobs.map(job => [job.resultId, job])).values()) {
+				if (!manager.watchJobs([identity])) continue;
+				const watch = watches.get(identity.resultId);
+				if (watch) watch.count++;
+				else watches.set(identity.resultId, { identity, count: 1 });
+				accepted++;
+			}
+			return accepted;
+		},
+		unwatchJobs: (manager, jobs) => {
+			const watches = watchesByManager.get(manager);
+			let removed = 0;
+			for (const identity of new Map(jobs.map(job => [job.resultId, job])).values()) {
+				const watch = watches?.get(identity.resultId);
+				if (!watch || watch.identity.jobIncarnation !== identity.jobIncarnation) continue;
+				if (--watch.count === 0) watches?.delete(identity.resultId);
+				removed += manager.unwatchJobs([identity]);
+			}
+			return removed;
+		},
+		isJobResultConsumed: (manager, identity) => manager.isJobResultConsumed(identity),
+		getResultCustodyState: (manager, identity) => manager.getResultCustodyState(identity),
+		getResultOwnerBinding: (manager, ownerId) => manager.getResultOwnerBinding(ownerId),
+		isDeliveryCurrent: (manager, receipt) =>
+			offers.get(receipt.attemptId) === manager && manager.isDeliveryCurrent(receipt),
+		adoptDelivery: (manager, receipt, receiver) =>
+			offers.get(receipt.attemptId) === manager
+				? trackClaim(manager, manager.adoptDelivery(receipt, receiver))
+				: undefined,
+		claim: (manager, identity, receiver, destination) => {
+			if (!ownsAttachment(manager, destination)) return undefined;
+			const claimed = manager.claim(identity, receiver, destination);
+			trackClaim(manager, claimed?.token);
+			return claimed;
+		},
+		watchAggregateMember: (manager, aggregate, member) =>
+			activeAggregates.has(aggregate.resultId) && manager.watchAggregateMember(aggregate, member),
+		claimAggregateMember: (manager, aggregate, member, owner) =>
+			activeAggregates.has(aggregate.resultId) && ownsAttachment(manager, owner)
+				? manager.claimAggregateMember(aggregate, member, owner)
+				: undefined,
+		prepareAggregateResult: (manager, aggregate, text, details, included) =>
+			activeAggregates.has(aggregate.resultId) && manager.prepareAggregateResult(aggregate, text, details, included),
+		isCurrentClaim: (manager, token) => manager.isCurrentClaim(token),
+		matchesEvalClaim: (manager, token, agentId, durableRunId) =>
+			manager.matchesEvalClaim(token, agentId, durableRunId),
+		getEvalClaimRuns: (manager, token) => manager.getEvalClaimRuns(token),
+		confirm: (manager, token) => {
+			const confirmed = manager.confirm(token);
+			if (confirmed) claimsByManager.get(manager)?.delete(token.attemptId);
+			return confirmed;
+		},
+		confirmClaims: (manager, tokens, markerEntryId) => {
+			if (!manager.confirmClaims(tokens, markerEntryId)) return false;
+			const claims = claimsByManager.get(manager);
+			for (const token of tokens) claims?.delete(token.attemptId);
+			return true;
+		},
+		abandon: (manager, token, markerEntryId) => {
+			const abandoned = manager.abandon(token, markerEntryId);
+			if (abandoned) claimsByManager.get(manager)?.delete(token.attemptId);
+			return abandoned;
+		},
+		markClaimsSubmitted: (manager, tokens, markerEntryId) => manager.markClaimsSubmitted(tokens, markerEntryId),
+		markResultMarkerWriterFenced: (manager, token) => manager.markResultMarkerWriterFenced(token),
+		getPendingResultMarkers: (manager, owner) => manager.getPendingResultMarkers(owner),
+		freezeResultOwner: (manager, owner) => rpcSync(cleanups.track(threadId, manager.freezeResultOwner(owner))),
+		retireResultOwner: (manager, owner) => manager.retireResultOwner(owner),
+		beginResultTransfer: (manager, source, target) => manager.beginResultTransfer(source, target),
+		finishResultTransfer: (manager, transferId, outcome) => manager.finishResultTransfer(transferId, outcome),
+		getPendingResultTransfers: (manager, owner) => manager.getPendingResultTransfers(owner),
+		supplyResultWitness: (manager, binding) => manager.supplyResultWitness(binding),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink) =>
-			cleanups.track(
-				threadId,
-				manager.registerDeliverySink(ownerId, (jobId, text, job) =>
-					sink(jobId, text, job ? toJobWire(job) : undefined),
-				),
-			),
+		registerDeliverySink: (manager, binding, sink, proof, readProof) => {
+			const owners = bindings.get(manager) ?? new Set<string>();
+			const detach = manager.registerDeliverySink(
+				binding,
+				async (jobId, text, job, receipt) => {
+					offers.set(receipt.attemptId, manager);
+					try {
+						return await sink(jobId, text, toJobWire(job), receipt);
+					} finally {
+						offers.delete(receipt.attemptId);
+					}
+				},
+				proof,
+				readProof,
+			);
+			const attachmentId = manager.getResultAttachmentId(binding.owner);
+			if (attachmentId) owners.add(attachmentId);
+			bindings.set(manager, owners);
+			return rpcSync(
+				cleanups.track(threadId, () => {
+					if (attachmentId) owners.delete(attachmentId);
+					detach(closedPeers.has(peer) ? "worker-lost" : undefined);
+				}),
+			);
+		},
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
 		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt, reason) =>
 			manager.cancelAndReapOwnerJobs(ownerId, deadlineAt, fromWireReason(reason)),
@@ -320,15 +475,15 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
-		whenSettled: async (manager, jobId) => {
-			await manager.getJob(jobId)?.promise;
+		whenSettled: async (manager, jobId, identity) => {
+			await manager.getJob(jobId, { identity })?.promise;
 		},
-		signal: (manager, jobId) => {
-			const job = manager.getJob(jobId);
+		signal: (manager, jobId, identity) => {
+			const job = manager.getJob(jobId, { identity });
 			return job ? toWireSignal(job.abortController.signal) : undefined;
 		},
-		setRetainedArtifactsCleanup: (manager, jobId, cleanup) => {
-			const job = manager.getJob(jobId);
+		setRetainedArtifactsCleanup: (manager, jobId, identity, cleanup) => {
+			const job = manager.getJob(jobId, { identity });
 			if (job) job.retainedArtifactsCleanup = cleanup;
 		},
 		widgetView: (manager, jobId) => {
@@ -359,7 +514,7 @@ function installMain(peer: WorkerPeer): void {
 	peer.link.exportClass<AsyncJobManager, AsyncJobManagerProtocol>(
 		ASYNC_JOB_MANAGER_KIND,
 		(value): value is AsyncJobManager => value instanceof AsyncJobManager,
-		serveManager(peer.threadId),
+		serveManager(peer),
 	);
 }
 
@@ -370,7 +525,11 @@ function installMain(peer: WorkerPeer): void {
 export const asyncJobsThreadService: ThreadService = {
 	name: ASYNC_JOB_MANAGER_KIND,
 	installMain,
-	onWorkerExit: peer => cleanups.release(peer.threadId),
+	onWorkerExit(peer) {
+		closedPeers.add(peer);
+		cleanups.release(peer.threadId);
+		void peer.ended?.then(() => claimCleanups.release(peer.threadId));
+	},
 	installWorker(link) {
 		link.importClass<RemoteAsyncJobManager, AsyncJobManagerProtocol>(
 			ASYNC_JOB_MANAGER_KIND,

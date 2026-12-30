@@ -10,8 +10,12 @@ import {
 	type AgentToolUpdateCallback,
 	currentToolExecution,
 	type ToolExecution,
+	hostToolContext,
 	isNonBlankContext,
 	joinAdditionalContext,
+	snapshotToolContent,
+	type ToolCallReceipt,
+	withoutToolCallReceipt,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
@@ -880,7 +884,7 @@ export class ExtensionRunner {
 			params as never,
 			options?.signal,
 			options?.onUpdate as never,
-			options?.callerContext ?? resolved.makeContext(),
+			withoutToolCallReceipt(hostToolContext(options?.callerContext) ?? resolved.makeContext()),
 		)) as AgentToolResult<TDetails>;
 	}
 
@@ -2454,10 +2458,12 @@ export class ExtensionRunner {
 	async emitToolResult(
 		event: ToolResultEvent,
 		agent?: ExtensionAgentIdentity,
-	): Promise<ToolResultEventResult | undefined> {
+		receipt?: ToolCallReceipt,
+	): Promise<(ToolResultEventResult & { detailsReturned?: boolean }) | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
 		const currentEvent: ToolResultEvent = { ...event };
 		let modified = false;
+		let detailsReturned = false;
 		const contexts: string[] = [];
 
 		for (const ext of this.extensions) {
@@ -2465,6 +2471,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
+				const before = receipt?.claims.length ? snapshotToolContent(currentEvent.content) : undefined;
 				const handlerResult = (await this.#runHandlerWithTimeout(
 					handler,
 					currentEvent,
@@ -2476,10 +2483,12 @@ export class ExtensionRunner {
 
 				if (handlerResult.content !== undefined) {
 					currentEvent.content = handlerResult.content;
+					if (before) receipt?.recordHook("tool_result", before, currentEvent.content, false);
 					modified = true;
 				}
 				if (handlerResult.details !== undefined) {
 					currentEvent.details = handlerResult.details;
+					detailsReturned = true;
 					modified = true;
 				}
 				if (handlerResult.isError !== undefined) {
@@ -2498,6 +2507,7 @@ export class ExtensionRunner {
 		return {
 			content: currentEvent.content,
 			details: currentEvent.details,
+			...(receipt?.claims.length ? { detailsReturned: detailsReturned && currentEvent.details != null } : {}),
 			isError: currentEvent.isError,
 			...(additionalContext !== undefined ? { additionalContext } : {}),
 		};

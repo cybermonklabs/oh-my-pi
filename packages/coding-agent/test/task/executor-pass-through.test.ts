@@ -81,6 +81,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 function createMockSession(
 	onPrompt: (params: { emit: (event: AgentSessionEvent) => void }) => void | Promise<void>,
@@ -1662,8 +1663,9 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 				cleanups.add(() => ownerJobDone.resolve("The owner's job, ended with the test."));
 				const ownerDeliveries: string[] = [];
 				cleanups.add(
-					jobs.registerDeliverySink(OWNER_ID, jobId => {
+					jobs.registerDeliverySink(resultOwner(OWNER_ID), (jobId, _text, _job, receipt) => {
 						ownerDeliveries.push(jobId);
+						return commitOffer(jobs, receipt);
 					}),
 				);
 				const ownerJob = jobs.register(

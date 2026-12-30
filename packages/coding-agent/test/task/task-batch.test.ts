@@ -19,7 +19,7 @@ import * as path from "node:path";
 import { Agent, type AgentTool, type AgentToolResult, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -33,6 +33,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 import { cfgTaskDisabledAgents, cfgTaskEnableEffort, cfgTaskStructured } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { testUnownedJobManager } from "../helpers/async-result-owner";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -539,7 +540,7 @@ describe("task.batch spawning", () => {
 	const managers: AsyncJobManager[] = [];
 
 	function createManager(): AsyncJobManager {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		managers.push(manager);
 		return manager;
 	}

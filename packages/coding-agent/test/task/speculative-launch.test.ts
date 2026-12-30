@@ -17,7 +17,7 @@ import {
 	type SpeculativeOperationSink,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -30,6 +30,7 @@ import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-ag
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import { testUnownedJobManager } from "../helpers/async-result-owner";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -154,7 +155,7 @@ describe("task speculative launch", () => {
 	async function openSession(
 		extraSettings: Record<string, unknown> = {},
 	): Promise<{ tool: TaskTool; manager: AsyncJobManager; session: TaskLaunchSession }> {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		managers.push(manager);
 		const tool = await TaskTool.create(createSession(manager, extraSettings));
 		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });

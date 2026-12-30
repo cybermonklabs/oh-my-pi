@@ -17,6 +17,7 @@ import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 import { cfgTaskIsolationEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { attachEvalFixture } from "./receipt-fixture";
 
 const jobManagers = new Set<AsyncJobManager>();
 
@@ -36,18 +37,20 @@ async function runEvalAgentAndWait(args: unknown, options: EvalAgentBridgeOption
 	let manager = options.session.asyncJobManager;
 	if (!manager) {
 		const created = new AsyncJobManager({});
-		Object.assign(options.session, { asyncJobManager: created });
+		Object.assign(options.session, attachEvalFixture(created));
 		jobManagers.add(created);
 		manager = created;
 	}
 	const handle = await runEvalAgent(args, options);
-	const waited = await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, options);
+	const waited = await runEvalWait({ items: [handle] }, options);
 	const snapshot = waited.items[0];
 	if (!snapshot || snapshot.status === "running") throw new Error(`Agent handle ${handle.id} did not settle`);
+	const job = manager.getJob(handle.id, { identity: handle });
+	if (!job) throw new Error(`Agent handle ${handle.id} lost its test job`);
 	if (snapshot.status === "failed" || snapshot.status === "cancelled") {
-		throw new Error(snapshot.error || `Agent handle ${handle.id} failed`);
+		throw new Error(job.errorText || `Agent handle ${handle.id} failed`);
 	}
-	const result = manager.getJob(handle.id)?.latestDetails?.evalResult;
+	const result = job.latestDetails?.evalResult;
 	if (!isEvalAgentResult(result)) throw new Error(`Agent handle ${handle.id} returned no eval result`);
 	return result;
 }

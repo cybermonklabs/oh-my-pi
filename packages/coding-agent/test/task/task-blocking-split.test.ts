@@ -18,7 +18,7 @@
  *    and reports the failed spawn.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -28,6 +28,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { testUnownedJobManager } from "../helpers/async-result-owner";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -91,7 +92,7 @@ describe("task per-item blocking split", () => {
 	const managers: AsyncJobManager[] = [];
 
 	function createManager(): AsyncJobManager {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		managers.push(manager);
 		return manager;
 	}
@@ -256,7 +257,7 @@ describe("task per-item blocking split", () => {
 		// A running non-queued filler job exhausts maxRunningJobs, so the
 		// worker spawn's registration throws while the scout still runs inline.
 		const filler = Promise.withResolvers<string>();
-		const manager = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: () => {} });
+		const manager = testUnownedJobManager({ maxRunningJobs: 1 });
 		managers.push(manager);
 		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
 

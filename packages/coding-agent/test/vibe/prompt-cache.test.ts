@@ -15,6 +15,7 @@ import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stre
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -44,13 +45,15 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 	});
-	const manager = new AsyncJobManager({ onJobComplete: () => {} });
+	const manager = new AsyncJobManager({});
+	attachTestResultOwner(manager, "Main", (_id, _text, _job, receipt) => commitOffer(manager, receipt));
 	const parent = {
 		cwd: directory.path(),
 		settings,
 		authStorage,
 		modelRegistry,
 		asyncJobManager: manager,
+		captureResultOwnerBinding: () => manager.getResultOwnerBinding("Main"),
 		getSessionId: () => "vibe-parent-session",
 		getSessionFile: () => null,
 		getArtifactsDir: () => null,

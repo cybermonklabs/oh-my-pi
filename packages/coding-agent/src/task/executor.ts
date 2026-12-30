@@ -463,6 +463,8 @@ export interface ExecutorOptions {
 	 * started a subagent it relaunches.
 	 */
 	spawnCallId?: string;
+	/** The parent's owed entry for the initial prompt. */
+	durableRunId?: string;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
 	 * Rides the subagent lifecycle/progress payloads so HUD-style surfaces can
@@ -2602,6 +2604,7 @@ async function driveSessionToResult(
 	options: {
 		/** Open-endedness description forwarded to the session's `auto` thinking classifier. */
 		solutionSpace?: string;
+		durableRunId?: string;
 		/** `false` = no `yield` tool; the final assistant message is the result. Default `true`. */
 		structured?: boolean;
 		/**
@@ -2710,7 +2713,12 @@ async function driveSessionToResult(
 			for (;;) {
 				try {
 					if (restore) await awaitAbortable(session.restoreInterruptedTurn(restoreSkipped));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					else
+						await dispatchPrompt(
+							task,
+							{ attribution: "agent", solutionSpace, durableRunId: options.durableRunId },
+							"initial prompt",
+						);
 					break;
 				} catch (error) {
 					promptAttempts++;
@@ -3553,8 +3561,6 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				.filter(Boolean)
 				.join("\n\n") || "IRC follow-up";
 		const turnStartTime = Date.now();
-		const relay = Promise.withResolvers<void>();
-		session.trackIrcReply(relay.promise);
 		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
 		// ordinary async-result delivery, and what its `wait` blocks on. A
@@ -3562,6 +3568,14 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
+		const manager = session.asyncJobManager;
+		const parent = ownerId === undefined ? undefined : AgentRegistry.global().get(ownerId)?.session;
+		const ownerBinding =
+			ownerId === undefined || !manager
+				? undefined
+				: parent && isLocalAgentSession(parent)
+					? parent.captureResultOwnerBinding()
+					: manager.getResultOwnerBinding(ownerId);
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
@@ -3571,8 +3585,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
-			const manager = session.asyncJobManager;
-			if (!ownerId || !manager) return;
+			if (!ownerId || !ownerBinding || !manager) return;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
 				manager.register(
@@ -3590,6 +3603,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						id,
 						agentId: id,
 						ownerId,
+						ownerBinding,
+						alreadyRunning: true,
 						widgetInputs: createTaskWidgetInputs({
 							manager,
 							agentId: id,
@@ -3666,6 +3681,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// hold the relay sends a waker the answer it already has, and revives it
 		// when it is parked.
 		const releaseSentMarks = IrcBus.global().holdSentMarks(id);
+		const relay = Promise.withResolvers<void>();
+		session.trackIrcReply(relay.promise);
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
@@ -3771,10 +3788,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
 					(userPrompted || ownerPrompted) && options.structured === false && result?.outputPath !== undefined;
-				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
+				if (messageResult && !wakeJob && ownerId && ownerBinding && manager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
-						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
+						manager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId, ownerBinding });
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
@@ -4010,6 +4027,7 @@ export interface FollowUpTurnOptions {
 	agent: AgentDefinition;
 	/** The follow-up message; sent as the turn's user prompt (with {@link restore}, only the run's label). */
 	message: string;
+	durableRunId?: string;
 	/**
 	 * Go on with the turn the previous process left unfinished instead of sending
 	 * `message` (`omp --restore`: {@link AgentSession.restoreInterruptedTurn}).
@@ -4241,6 +4259,7 @@ async function driveFollowUpTurn(
 		try {
 			outcome = await driveSessionToResult(session, monitor, message, {
 				structured,
+				durableRunId: options.durableRunId,
 				restore: options.restore,
 				restoreSkipped: options.restoreSkipped,
 				onPromptBusy: async () => {
@@ -5380,6 +5399,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			try {
 				outcome = await driveSessionToResult(session, monitor, task, {
 					solutionSpace: options.solutionSpace,
+					durableRunId: options.durableRunId,
 					structured,
 				});
 				// Acceptance boundary (#11079): the run's final result is settled, so

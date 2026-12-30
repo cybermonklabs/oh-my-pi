@@ -6,14 +6,17 @@ import {
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
 import { type AsyncJob, AsyncJobManager, type AsyncJobType } from "@oh-my-pi/pi-coding-agent/async";
+import type { AttemptReceipt } from "@oh-my-pi/pi-coding-agent/async/result-custody";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
+import { commitOffer } from "./helpers/async-result-owner";
 
 type AsyncEntry = {
 	jobId: string;
 	result: string;
 	job: AsyncJob | undefined;
 	durationMs: number | undefined;
+	receipt?: AttemptReceipt;
 };
 
 type AsyncDetails = {
@@ -55,6 +58,7 @@ function createHarness(initialStreaming: boolean) {
 	const followUps: AgentMessage[] = [];
 	const prompts: AgentMessage[][] = [];
 	const scheduledFlushes: Array<() => Promise<void>> = [];
+	const enqueued: string[] = [];
 	const queue = new YieldQueue({
 		isStreaming: () => streaming,
 		injectStreaming: message => {
@@ -68,18 +72,21 @@ function createHarness(initialStreaming: boolean) {
 		},
 	});
 	queue.register<AsyncEntry>("async-result", {
-		isStale: entry => manager.isDeliverySuppressed(entry.jobId),
+		isStale: entry => entry.receipt !== undefined && !manager.isDeliveryCurrent(entry.receipt),
 		build: buildAsyncMessage,
 	});
-	const manager = new AsyncJobManager({
-		onJobComplete: (jobId, result, job) => {
-			if (manager.isDeliverySuppressed(jobId)) return;
-			queue.enqueue<AsyncEntry>("async-result", {
+	const manager: AsyncJobManager = new AsyncJobManager({
+		onJobComplete: async (jobId, result, job, receipt) => {
+			const delivered = queue.enqueueWithReceipt<AsyncEntry>("async-result", {
 				jobId,
 				result,
 				job,
-				durationMs: job ? Math.max(0, Date.now() - job.startTime) : undefined,
+				durationMs: Math.max(0, Date.now() - job.startTime),
+				receipt,
 			});
+			enqueued.push(jobId);
+			await delivered;
+			return commitOffer(manager, receipt);
 		},
 	});
 	AsyncJobManager.setInstance(manager);
@@ -89,6 +96,7 @@ function createHarness(initialStreaming: boolean) {
 		followUps,
 		prompts,
 		scheduledFlushes,
+		enqueued,
 		setStreaming: (value: boolean) => {
 			streaming = value;
 		},
@@ -110,8 +118,9 @@ describe("async result yield queue delivery", () => {
 		const secondJobId = harness.manager.register("task", "second", async () => "second result");
 
 		await harness.manager.waitForAll();
-		expect(await harness.manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		expect(harness.enqueued).toEqual([firstJobId, secondJobId]);
 		await harness.queue.flush("streaming");
+		expect(await harness.manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
 
 		expect(harness.followUps).toHaveLength(1);
 		const deliveredIds = asyncDetails(harness.followUps[0]!)
@@ -125,11 +134,12 @@ describe("async result yield queue delivery", () => {
 		const jobId = harness.manager.register("bash", "idle job", async () => "idle result");
 
 		await harness.manager.waitForAll();
-		expect(await harness.manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		expect(harness.enqueued).toEqual([jobId]);
 
 		expect(harness.scheduledFlushes).toHaveLength(1);
 		expect(harness.prompts).toHaveLength(0);
 		await harness.scheduledFlushes[0]!();
+		expect(await harness.manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
 
 		expect(harness.prompts).toHaveLength(1);
 		expect(harness.prompts[0]).toHaveLength(1);

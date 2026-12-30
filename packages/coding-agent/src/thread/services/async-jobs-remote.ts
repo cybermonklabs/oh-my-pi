@@ -24,6 +24,7 @@
  * `registrationId`): a later job main gives the same id gets none of them.
  */
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import { errorText } from "@oh-my-pi/pi-utils";
 import type {
 	AsyncJob,
 	AsyncJobBackgroundOptions,
@@ -33,6 +34,7 @@ import type {
 	AsyncJobFilter,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
+	AsyncJobPublishOptions,
 	AsyncJobReapResult,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
@@ -40,6 +42,21 @@ import type {
 	AsyncJobRunResult,
 	AsyncJobType,
 } from "../../async/job-manager";
+import type {
+	AttemptReceipt,
+	ClaimToken,
+	ClaimedResult,
+	EvalClaimRun,
+	PendingResultMarker,
+	PendingResultTransfer,
+	ResultCustodyState,
+	ResultId,
+	ResultIdentity,
+	ResultOwnerBinding,
+	ResultOwnerIdentity,
+	ResultWitnessProof,
+	ResultWitnessReader,
+} from "../../async/result-custody";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
 import {
@@ -147,6 +164,8 @@ class WorkerJobFeed {
 /** Worker-side job row: a projection of main's row plus local stand-ins for its live fields. */
 export class RemoteAsyncJob implements AsyncJob {
 	readonly id: string;
+	readonly resultId: ResultId;
+	readonly jobIncarnation: ResultIdentity["jobIncarnation"];
 	readonly type: AsyncJobType;
 	readonly status: AsyncJob["status"];
 	readonly startTime: number;
@@ -159,6 +178,8 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
+	readonly ownerBinding?: ResultOwnerBinding;
+	readonly durableRunId?: string;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
@@ -171,6 +192,8 @@ export class RemoteAsyncJob implements AsyncJob {
 	constructor(manager: RemoteAsyncJobManager, wire: AsyncJobWire, local: LocalInputs | undefined) {
 		this.#manager = manager;
 		this.id = wire.id;
+		this.resultId = wire.resultId;
+		this.jobIncarnation = wire.jobIncarnation;
 		this.type = wire.type;
 		this.status = wire.status;
 		this.startTime = wire.startTime;
@@ -183,6 +206,8 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.progressText = wire.progressText;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
+		this.ownerBinding = wire.ownerBinding;
+		this.durableRunId = wire.durableRunId;
 		this.agentId = wire.agentId;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
@@ -196,12 +221,12 @@ export class RemoteAsyncJob implements AsyncJob {
 
 	/** Settles when main's run promise settles; never rejects. */
 	get promise(): Promise<void> {
-		return this.#manager.whenSettled(this.id);
+		return this.#manager.whenSettled(this.id, this);
 	}
 
 	/** Local controller aborted when main aborts the job. */
 	get abortController(): AbortController {
-		return this.#manager.controllerFor(this.id);
+		return this.#manager.controllerFor(this.id, this);
 	}
 
 	get retainedArtifactsCleanup(): (() => Promise<void>) | undefined {
@@ -211,7 +236,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	/** Hands the cleanup to main's row, which runs it on eviction. */
 	set retainedArtifactsCleanup(cleanup: (() => Promise<void>) | undefined) {
 		this.#cleanup = cleanup;
-		this.#manager.setRetainedArtifactsCleanup(this.id, cleanup);
+		this.#manager.setRetainedArtifactsCleanup(this.id, this, cleanup);
 	}
 }
 
@@ -260,6 +285,14 @@ function localRunContext(ctx: WireRunContext): AsyncJobRunContext {
 	};
 }
 
+function resultIdentity({ resultId, jobIncarnation }: ResultIdentity): ResultIdentity {
+	return { resultId, jobIncarnation };
+}
+
+function wireFilter(filter?: AsyncJobFilter): AsyncJobFilter | undefined {
+	return filter?.identity ? { ...filter, identity: resultIdentity(filter.identity) } : filter;
+}
+
 /** Worker-side root job manager; see the module doc. */
 export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	readonly #remote: Remote;
@@ -270,8 +303,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	readonly #discarded = (jobId: string, registrationId: number): void => {
 		if (this.#local.get(jobId)?.registrationId === registrationId) this.#dropLocal(jobId);
 	};
-	readonly #settled = new Map<string, Promise<void>>();
-	readonly #controllers = new Map<string, AbortController>();
+	readonly #settled = new Map<ResultId, Promise<void>>();
+	readonly #controllers = new Map<ResultId, AbortController>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
 	constructor(remote: Remote) {
@@ -326,11 +359,15 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		const wireOptions: WireRegisterOptions = {
 			id: options?.id,
 			ownerId: options?.ownerId,
+			ownerBinding: options?.ownerBinding,
+			durableRunId: options?.durableRunId,
 			messageFailureOwners: options?.messageFailureOwners,
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
+			alreadyRunning: options?.alreadyRunning,
 			foreground: options?.foreground,
+			aggregate: options?.aggregate,
 			intent: options?.intent,
 			feed: feed?.wire(),
 			onDiscard: inputs ? this.#discarded : undefined,
@@ -346,7 +383,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: AsyncJobPublishOptions,
 	): string {
 		const id = this.#remote.callSync("publishCompleted", type, label, result, options);
 		// A reused id drops what the earlier job left here; a published row has no live inputs.
@@ -355,28 +392,28 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
-		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
+		return this.#remote.callSync("cancel", id, wireFilter(filter), toWireReason(reason));
 	}
 
-	getJob(id: string): AsyncJob | undefined {
-		const wire = this.#remote.callSync("getJob", id);
+	getJob(id: string, filter?: AsyncJobFilter): AsyncJob | undefined {
+		const wire = this.#remote.callSync("getJob", id, wireFilter(filter));
 		if (!wire) {
-			this.#dropLocal(id);
+			if (!filter) this.#dropLocal(id);
 			return undefined;
 		}
 		return this.#row(wire);
 	}
 
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[] {
-		return this.#rows(this.#remote.callSync("getRunningJobs", filter));
+		return this.#rows(this.#remote.callSync("getRunningJobs", wireFilter(filter)));
 	}
 
 	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[] {
-		return this.#rows(this.#remote.callSync("getRecentJobs", limit, filter));
+		return this.#rows(this.#remote.callSync("getRecentJobs", limit, wireFilter(filter)));
 	}
 
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[] {
-		return this.#rows(this.#remote.callSync("getAllJobs", filter));
+		return this.#rows(this.#remote.callSync("getAllJobs", wireFilter(filter)));
 	}
 
 	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
@@ -392,49 +429,162 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState {
-		return this.#remote.callSync("getDeliveryState", filter);
+		return this.#remote.callSync("getDeliveryState", wireFilter(filter));
 	}
 
 	hasPendingDeliveries(filter?: AsyncJobFilter): boolean {
-		return this.#remote.callSync("hasPendingDeliveries", filter);
+		return this.#remote.callSync("hasPendingDeliveries", wireFilter(filter));
 	}
 
-	watchJobs(jobIds: string[]): number {
-		return this.#remote.callSync("watchJobs", jobIds);
+	watchJobs(jobs: readonly ResultIdentity[]): number {
+		return this.#remote.callSync("watchJobs", jobs.map(resultIdentity));
 	}
 
-	unwatchJobs(jobIds: string[]): number {
-		return this.#remote.callSync("unwatchJobs", jobIds);
+	unwatchJobs(jobs: readonly ResultIdentity[]): number {
+		return this.#remote.callSync("unwatchJobs", jobs.map(resultIdentity));
 	}
 
-	acknowledgeDeliveries(jobIds: string[]): number {
-		return this.#remote.callSync("acknowledgeDeliveries", jobIds);
+	isJobResultConsumed(identity: ResultIdentity): boolean {
+		return this.#remote.callSync("isJobResultConsumed", resultIdentity(identity));
 	}
 
-	consumeJobResults(jobIds: string[]): number {
-		return this.#remote.callSync("consumeJobResults", jobIds);
+	getResultCustodyState(identity: ResultIdentity): ResultCustodyState | undefined {
+		return this.#remote.callSync("getResultCustodyState", resultIdentity(identity));
 	}
 
-	isJobResultConsumed(jobId: string): boolean {
-		return this.#remote.callSync("isJobResultConsumed", jobId);
+	getResultOwnerBinding(ownerId: string): ResultOwnerBinding | undefined {
+		return this.#remote.callSync("getResultOwnerBinding", ownerId);
+	}
+
+	isDeliveryCurrent(receipt: AttemptReceipt): boolean {
+		return this.#remote.callSync("isDeliveryCurrent", receipt);
+	}
+
+	adoptDelivery(receipt: AttemptReceipt, receiver: string): ClaimToken | undefined {
+		return this.#remote.callSync("adoptDelivery", receipt, receiver);
+	}
+
+	claim(identity: ResultIdentity, receiver: string, destination: ResultOwnerIdentity): ClaimedResult | undefined {
+		return this.#remote.callSync("claim", resultIdentity(identity), receiver, destination);
+	}
+
+	watchAggregateMember(aggregate: ResultIdentity, member: ResultIdentity): boolean {
+		return this.#remote.callSync("watchAggregateMember", resultIdentity(aggregate), resultIdentity(member));
+	}
+
+	claimAggregateMember(
+		aggregate: ResultIdentity,
+		member: ResultIdentity,
+		owner: ResultOwnerIdentity,
+	): ClaimedResult | undefined {
+		return this.#remote.callSync("claimAggregateMember", resultIdentity(aggregate), resultIdentity(member), owner);
+	}
+
+	prepareAggregateResult(
+		aggregate: ResultIdentity,
+		text: string,
+		details: AsyncJobDetails | undefined,
+		included: readonly ClaimToken[],
+	): boolean {
+		return this.#remote.callSync("prepareAggregateResult", resultIdentity(aggregate), text, details, included);
+	}
+
+	isCurrentClaim(token: ClaimToken): boolean {
+		return this.#remote.callSync("isCurrentClaim", token);
+	}
+
+	matchesEvalClaim(token: ClaimToken, agentId: string, durableRunId: string): boolean {
+		return this.#remote.callSync("matchesEvalClaim", token, agentId, durableRunId);
+	}
+
+	getEvalClaimRuns(token: ClaimToken): EvalClaimRun[] | undefined {
+		return this.#remote.callSync("getEvalClaimRuns", token);
+	}
+
+	confirm(token: ClaimToken): boolean {
+		return this.#remote.callSync("confirm", token);
+	}
+
+	confirmClaims(tokens: readonly ClaimToken[], markerEntryId?: string): boolean {
+		return this.#remote.callSync("confirmClaims", tokens, markerEntryId);
+	}
+
+	abandon(token: ClaimToken, markerEntryId?: string): boolean {
+		return this.#remote.callSync("abandon", token, markerEntryId);
+	}
+
+	markClaimSubmitted(token: ClaimToken, markerEntryId: string): boolean {
+		return this.markClaimsSubmitted([token], markerEntryId);
+	}
+
+	markClaimsSubmitted(tokens: readonly ClaimToken[], markerEntryId: string): boolean {
+		return this.#remote.callSync("markClaimsSubmitted", tokens, markerEntryId);
+	}
+
+	markResultMarkerWriterFenced(token: ClaimToken): boolean {
+		return this.#remote.callSync("markResultMarkerWriterFenced", token);
+	}
+
+	getPendingResultMarkers(owner: ResultOwnerIdentity): PendingResultMarker[] {
+		return this.#remote.callSync("getPendingResultMarkers", owner);
+	}
+
+	freezeResultOwner(owner: ResultOwnerIdentity): () => void {
+		return localUnsubscribe(this.#remote.callSync("freezeResultOwner", owner));
+	}
+
+	retireResultOwner(owner: ResultOwnerIdentity): void {
+		this.#remote.callSync("retireResultOwner", owner);
+	}
+
+	beginResultTransfer(source: ResultOwnerBinding, target: ResultOwnerBinding): string {
+		return this.#remote.callSync("beginResultTransfer", source, target);
+	}
+
+	finishResultTransfer(transferId: string, outcome: "source" | "destination"): boolean {
+		return this.#remote.callSync("finishResultTransfer", transferId, outcome);
+	}
+
+	getPendingResultTransfers(owner: ResultOwnerIdentity): PendingResultTransfer[] {
+		return this.#remote.callSync("getPendingResultTransfers", owner);
+	}
+
+	supplyResultWitness(binding: ResultOwnerBinding): void {
+		this.#remote.callSync("supplyResultWitness", binding);
 	}
 
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
-		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
+		this.#remote.callSync("cancelAll", wireFilter(filter), toWireReason(reason));
 	}
 
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
-		return this.#remote.callSync("evictCompletedJobs", filter);
+		return this.#remote.callSync("evictCompletedJobs", wireFilter(filter));
 	}
 
 	waitForAll(): Promise<void> {
 		return this.#remote.call("waitForAll");
 	}
 
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
+	registerDeliverySink(
+		binding: ResultOwnerBinding,
+		sink: AsyncJobDeliverySink,
+		proof?: ResultWitnessProof,
+		readProof?: ResultWitnessReader,
+	): () => void {
 		return localUnsubscribe(
-			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) =>
-				sink(jobId, text, job ? this.#row(job) : undefined),
+			this.#remote.callSync(
+				"registerDeliverySink",
+				binding,
+				async (jobId, text, job, receipt) => {
+					try {
+						const outcome = await sink(jobId, text, new RemoteAsyncJob(this, job, undefined), receipt);
+						return outcome.kind === "failed" ? { kind: "failed", error: errorText(outcome.error) } : outcome;
+					} catch (error) {
+						return { kind: "failed", error: errorText(error) };
+					}
+				},
+				proof,
+				readProof,
 			),
 		);
 	}
@@ -448,61 +598,63 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean> {
-		return this.#remote.call("drainDeliveries", options);
+		return this.#remote.call("drainDeliveries", options && { ...options, filter: wireFilter(options.filter) });
 	}
 
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuppressed", jobId);
+	isDeliverySuppressed(identity: ResultIdentity): boolean {
+		return this.#remote.callSync("isDeliverySuppressed", resultIdentity(identity));
 	}
 
-	isDeliveryPending(jobId: string): boolean {
-		return this.#remote.callSync("isDeliveryPending", jobId);
+	isDeliveryPending(identity: ResultIdentity): boolean {
+		return this.#remote.callSync("isDeliveryPending", resultIdentity(identity));
 	}
 
-	isDeliverySuperseded(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuperseded", jobId);
+	isDeliverySuperseded(identity: ResultIdentity): boolean {
+		return this.#remote.callSync("isDeliverySuperseded", resultIdentity(identity));
 	}
 
-	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
-	whenSettled(jobId: string): Promise<void> {
-		let settled = this.#settled.get(jobId);
+	/** Share the wait only among snapshots of the same job incarnation. */
+	whenSettled(jobId: string, identity: ResultIdentity): Promise<void> {
+		const { resultId } = identity;
+		let settled = this.#settled.get(resultId);
 		if (!settled) {
-			settled = this.#remote.call("whenSettled", jobId).then(
-				() => {
-					this.#settled.delete(jobId);
-				},
-				() => {
-					this.#settled.delete(jobId);
-				},
-			);
-			this.#settled.set(jobId, settled);
+			const forget = () => {
+				this.#settled.delete(resultId);
+			};
+			settled = this.#remote.call("whenSettled", jobId, resultIdentity(identity)).then(forget, forget);
+			this.#settled.set(resultId, settled);
 		}
 		return settled;
 	}
 
-	/** Local controller for `jobId`, aborted with main's (unmapped) reason; one per job while it runs. */
-	controllerFor(jobId: string): AbortController {
-		const existing = this.#controllers.get(jobId);
+	/** Local controller for this job incarnation, aborted with main's reason. */
+	controllerFor(jobId: string, identity: ResultIdentity): AbortController {
+		const { resultId } = identity;
+		const existing = this.#controllers.get(resultId);
 		if (existing) return existing;
 		const controller = new AbortController();
-		const signal = this.#remote.callSync("signal", jobId);
+		const signal = this.#remote.callSync("signal", jobId, resultIdentity(identity));
 		if (!signal) return controller;
 		const local = fromWireSignal(signal);
 		if (local.aborted) {
 			controller.abort(local.reason);
 			return controller;
 		}
-		this.#controllers.set(jobId, controller);
+		this.#controllers.set(resultId, controller);
 		local.addEventListener("abort", () => controller.abort(local.reason), { once: true });
-		void this.whenSettled(jobId).then(() => {
-			if (this.#controllers.get(jobId) === controller) this.#controllers.delete(jobId);
+		void this.whenSettled(jobId, identity).then(() => {
+			if (this.#controllers.get(resultId) === controller) this.#controllers.delete(resultId);
 		});
 		return controller;
 	}
 
 	/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
-	setRetainedArtifactsCleanup(jobId: string, cleanup: (() => Promise<void>) | undefined): void {
-		this.#remote.notify("setRetainedArtifactsCleanup", jobId, cleanup);
+	setRetainedArtifactsCleanup(
+		jobId: string,
+		identity: ResultIdentity,
+		cleanup: (() => Promise<void>) | undefined,
+	): void {
+		this.#remote.notify("setRetainedArtifactsCleanup", jobId, resultIdentity(identity), cleanup);
 	}
 
 	/** A row of `wire`, with this worker's live inputs only when it is the row their registration made. */

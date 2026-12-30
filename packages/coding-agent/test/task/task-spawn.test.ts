@@ -13,10 +13,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel, ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
@@ -45,6 +45,7 @@ import {
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { contentText } from "../fixtures/queued-withdrawal";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { attachTestResultOwner, commitOffer, testUnownedJobManager } from "../helpers/async-result-owner";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -115,7 +116,7 @@ describe("task spawn routing", () => {
 	const managers: AsyncJobManager[] = [];
 
 	function createManager(): AsyncJobManager {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		managers.push(manager);
 		return manager;
 	}
@@ -185,17 +186,21 @@ describe("task spawn routing", () => {
 			return makeResult(options.id ?? "?", { output: "Mask path checked too." });
 		});
 		const manager = createManager();
+		const binding = attachTestResultOwner(manager, "Main", (_id, _text, _job, receipt) =>
+			commitOffer(manager, receipt),
+		);
 		const registry = AgentRegistry.global();
 		const parent = {
 			...createSession({ manager, settings: { "launch.enabled": false } }),
 			agentRegistry: registry,
 			getAgentId: () => "Main",
+			captureResultOwnerBinding: () => binding,
 		} as unknown as ToolSession;
 		registry.register({
 			id: "Main",
 			displayName: "Main",
 			kind: "main",
-			session: { isStreaming: true } as never,
+			session: { isStreaming: true, captureResultOwnerBinding: parent.captureResultOwnerBinding } as never,
 			status: "running",
 		});
 		const tool = await TaskTool.create(parent);
@@ -206,7 +211,13 @@ describe("task spawn routing", () => {
 		} as TaskParams);
 		const job = manager.getJob(spawned.details!.async!.jobId!)!;
 		// The child is mid-run when its parent sends it a follow-up.
-		const child = { isStreaming: true, deliverIrcMessage: async () => "injected" as const };
+		const child = {
+			isStreaming: true,
+			deliverIrcMessage: async () => "injected" as const,
+			hasQueuedIrcFrom: () => false,
+			subscribeRunState: () => () => {},
+			waitForIrcReplies: async () => {},
+		};
 		registry.register({
 			id: "Spawnling",
 			displayName: "Spawnling",
@@ -217,10 +228,16 @@ describe("task spawn routing", () => {
 		const receipt = await IrcBus.global().send({ from: "Main", to: "Spawnling", body: "check the mask path too" });
 		expect(receipt.outcome).toBe("injected");
 
-		const waiting = new WaitTool(parent).execute("wait-job", {});
+		const handover = new ToolCallReceipt("wait-job");
+		const waiting = new WaitTool(parent).execute(handover.toolCallId, {}, undefined, undefined, {
+			toolCallReceipt: handover,
+		});
 		child.isStreaming = false;
 		gate.resolve();
-		expect((await waiting).details?.jobs?.[0]).toMatchObject({ id: job.id, status: "completed" });
+		const result = await waiting;
+		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "completed" });
+		expect(handover.claims).toHaveLength(1);
+		expect(handover.confirm(handover.decide(result))).toBe(true);
 
 		// The job carried the child's result: it did not end without replying, and nothing is owed.
 		const again = await new WaitTool(parent).execute("wait-again", {});
@@ -703,8 +720,7 @@ describe("task spawn routing", () => {
 		// retentionMs: 0 evicts synchronously once the job settles so the
 		// test does not have to wait out the real 5-minute default
 		// retention window.
-		const manager = new AsyncJobManager({
-			onJobComplete: () => {},
+		const manager = testUnownedJobManager({
 			retentionMs: 0,
 			retainedArtifactsCleanupGraceMs: 0,
 		});

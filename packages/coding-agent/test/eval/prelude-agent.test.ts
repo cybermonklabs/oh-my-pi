@@ -37,6 +37,8 @@ function loadPrelude(callTool: (name: string, args: unknown) => Promise<unknown>
 
 type AgentHelper = (prompt: string, opts?: Record<string, unknown>) => Promise<unknown>;
 
+const agentIdentity = { agentId: "Scout", jobIncarnation: "incarnation-1", resultId: "result-1" };
+
 describe("eval js agent() handle", () => {
 	it("returns an AgentHandle carrying the bridge id, agent name, and agent:// uri", async () => {
 		let seenName: string | undefined;
@@ -44,7 +46,7 @@ describe("eval js agent() handle", () => {
 		const sandbox = loadPrelude(async (name, args) => {
 			seenName = name;
 			seenArgs = args as Record<string, unknown>;
-			return { id: "abc123", agent: "task" };
+			return { id: "Scout-2", ...agentIdentity, agent: "task" };
 		});
 		const handle = (await (sandbox.agent as AgentHelper)("say hi", {
 			label: "Greeter",
@@ -52,16 +54,16 @@ describe("eval js agent() handle", () => {
 		expect(seenName).toBe("__agent__");
 		expect(seenArgs).toEqual({ prompt: "say hi", label: "Greeter" });
 		expect(handle.kind).toBe("agent");
-		expect(handle.id).toBe("abc123");
+		expect(handle.id).toBe("Scout-2");
 		expect(handle.agent).toBe("task");
-		expect(handle.handle).toBe("agent://abc123");
+		expect(handle.handle).toBe("agent://Scout");
 	});
 
 	it("maps positional args onto named options in order", async () => {
 		let seenArgs: Record<string, unknown> | undefined;
 		const sandbox = loadPrelude(async (_name, args) => {
 			seenArgs = args as Record<string, unknown>;
-			return { id: "legacy", agent: "reviewer" };
+			return { id: "legacy", ...agentIdentity, agent: "reviewer" };
 		});
 		const positionalAgent = sandbox.agent as (
 			prompt: string,
@@ -96,7 +98,7 @@ describe("eval js agent() handle", () => {
 
 	it("parses wait() text as JSON only when a schema was given", async () => {
 		const sandbox = loadPrelude(async name => {
-			if (name === "__agent__") return { id: "id-9", agent: "task" };
+			if (name === "__agent__") return { id: "id-9", ...agentIdentity, agent: "task" };
 			if (name === "__wait__") return { items: [{ status: "completed", text: '{"k":1}' }] };
 			throw new Error(`unexpected bridge call ${name}`);
 		});
@@ -131,7 +133,7 @@ describe("eval js immediate-handle contract", () => {
 
 	it("treats an un-awaited factory result as a single handle in wait()", async () => {
 		const sandbox = loadPrelude(async name => {
-			if (name === "__agent__") return { id: "a-2", agent: "task" };
+			if (name === "__agent__") return { id: "a-2", ...agentIdentity, agent: "task" };
 			if (name === "__wait__") return { items: [{ status: "completed", text: "done" }] };
 			throw new Error(`unexpected bridge call ${name}`);
 		});
@@ -149,7 +151,7 @@ describe("eval js wait() timeout (issue #12549)", () => {
 	function loadWaitPrelude(): { sandbox: Record<string, unknown>; waitCalls: WaitCall[] } {
 		const waitCalls: WaitCall[] = [];
 		const sandbox = loadPrelude(async (name, args) => {
-			if (name === "__agent__") return { id: "a-1", agent: "task" };
+			if (name === "__agent__") return { id: "a-1", ...agentIdentity, agent: "task" };
 			if (name === "__wait__") {
 				waitCalls.push(args as WaitCall);
 				return { items: [{ status: "completed", text: "done" }] };
@@ -164,7 +166,14 @@ describe("eval js wait() timeout (issue #12549)", () => {
 		const handle = await (sandbox.agent as AgentHelper)("go");
 
 		expect(await (sandbox.wait as WaitHelper)([handle], 30)).toEqual(["done"]);
-		expect(waitCalls).toEqual([{ items: [{ kind: "agent", id: "a-1" }], timeoutMs: 30_000 }]);
+		expect(waitCalls).toEqual([
+			{
+				items: [
+					{ kind: "agent", id: "a-1", agentId: "Scout", jobIncarnation: "incarnation-1", resultId: "result-1" },
+				],
+				timeoutMs: 30_000,
+			},
+		]);
 	});
 
 	it("treats a positional handle.wait() timeout as seconds on resolved and pending handles", async () => {

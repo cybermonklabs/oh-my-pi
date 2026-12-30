@@ -35,6 +35,7 @@ import {
 	type AgentToolUpdateCallback,
 	type ToolLoadMode,
 	validateAgentToolArguments,
+	withoutToolCallReceipt,
 } from "@oh-my-pi/pi-agent-core";
 import { type Tool as AiTool, jsonSchemaToTypeScript, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
@@ -482,9 +483,10 @@ export async function dispatchXdevTool(
 					})
 			: undefined;
 		const executable = state.decorateExecution?.(canonical) ?? canonical;
-		const executionContext = context
+		const delegatedContext = withoutToolCallReceipt(context);
+		const executionContext = delegatedContext
 			? {
-					...context,
+					...delegatedContext,
 					xdevTierResolved: (effectiveTier: ToolTier) => {
 						xdev = { ...xdev, tier: effectiveTier };
 					},

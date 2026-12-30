@@ -1,19 +1,13 @@
+import type { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
-import { recordHandovers } from "./agent-job-records";
 import { borrowEvalToolKernels, createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	resolveEffectiveSubagentPolicy,
 } from "../task/structured-subagent";
-import {
-	settledWorkerResults,
-	type WorkPool,
-	type WorkPoolPeekResult,
-	type WorkPoolStatus,
-	WorkPoolRegistry,
-} from "../task/workpool";
+import { type WorkPool, type WorkPoolPeekResult, type WorkPoolStatus, WorkPoolRegistry } from "../task/workpool";
 import type { ToolSession } from "../tools";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -27,6 +21,8 @@ interface EvalWorkpoolBridgeOptions {
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** The parent's top-level `eval` call the cell runs under; the workers a push starts record it. */
 	spawnCallId?: string;
+	receipt?: ToolCallReceipt;
+	onFinally?: (release: () => void) => void;
 }
 
 export type EvalWorkpoolResult =
@@ -68,7 +64,7 @@ function optionalTools(args: Record<string, unknown>): string[] | undefined {
 function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	const pool = WorkPoolRegistry.global().get(ownerId, name);
-	if (!pool) throw new ToolError(`unknown workpool "${name}"`);
+	if (!pool || !pool.isOwnedBy(options.session)) throw new ToolError(`unknown workpool "${name}"`);
 	return pool;
 }
 
@@ -146,19 +142,12 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 	}
 	if (op === "status") return pool.status();
 	if (op === "peek") {
-		const peeked = pool.peek();
-		// A settled batch's output reaches the cell here: record that handover, on disk, before the cell gets it,
-		// so `omp --restore` does not run that worker's turn again for an owner that already holds its result.
-		// Only a worker whose latest batch settled: a peek that shows a kept-alive worker's earlier batch while its
-		// newer one runs hands over nothing of the turn it owes. A cancelled batch's aborted run settles nothing.
-		const latest = new Map(peeked.batches.map(batch => [batch.agent, batch.id]));
-		await recordHandovers(
-			options.session,
-			settledWorkerResults(peeked.batches)
-				.filter(result => !result.aborted)
-				.map(result => ({ agentId: result.id, jobId: latest.get(result.id)! })),
-		);
-		return peeked;
+		const { result, release } = pool.preparePeek(options.session, options.receipt);
+		if (release) {
+			if (options.onFinally) options.onFinally(release);
+			else release();
+		}
+		return result;
 	}
 	if (op === "close") {
 		const result = pool.close();

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { VibeToolDetails } from "@oh-my-pi/pi-tui/tools/vibe";
-import { AsyncJobManager } from "../../src/async/job-manager";
+import type { AsyncJobManager } from "../../src/async/job-manager";
 import type { ToolSession } from "../../src/tools";
 import { VibeListTool, VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
+import { currentResult, testJobManager } from "../helpers/async-result-owner";
 
 const OWNER = "test-owner";
 
@@ -15,12 +16,13 @@ const textOf = (result: { content: Array<{ type: string; text?: string }> }): st
 
 beforeEach(() => {
 	VibeSessionRegistry.resetGlobalForTests();
-	manager = new AsyncJobManager({});
+	manager = testJobManager(OWNER);
 	session = {
 		getAgentId: () => OWNER,
 		getSessionId: () => "test-parent-session",
 		getSessionFile: () => null,
 		asyncJobManager: manager,
+		captureResultOwnerBinding: () => manager.getResultOwnerBinding(OWNER),
 	} as unknown as ToolSession;
 });
 
@@ -30,7 +32,13 @@ afterEach(async () => {
 });
 
 function register(id: string, state: "idle" | "running" | "dead", killed = false, jobId?: string): void {
-	VibeSessionRegistry.global().registerRecordForTests({ id, ownerId: OWNER, state, killed, jobId });
+	VibeSessionRegistry.global().registerRecordForTests({
+		id,
+		ownerId: OWNER,
+		state,
+		killed,
+		job: jobId ? currentResult(manager, jobId) : undefined,
+	});
 }
 
 describe("vibe wall hides director-killed sessions", () => {

@@ -270,9 +270,13 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			this._result = HANDLE_UNSET;
 		}
 
+		_ref() {
+			return { kind: this.kind, id: this.id };
+		}
+
 		async status() {
 			const snapshot = await globalThis.__omp_call_tool__("__status__", {
-				item: { kind: this.kind, id: this.id },
+				item: this._ref(),
 			});
 			return snapshot?.status ?? "failed";
 		}
@@ -289,17 +293,29 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 
 		async cancel() {
 			const result = await globalThis.__omp_call_tool__("__cancel__", {
-				item: { kind: this.kind, id: this.id },
+				item: this._ref(),
 			});
 			return Boolean(result?.cancelled);
 		}
 	}
 
 	class AgentHandle extends EvalHandle {
-		constructor(id, agentName, schema) {
-			super("agent", id, schema);
+		constructor(ref, agentName, schema) {
+			super("agent", ref.id, schema);
 			this.agent = agentName;
-			this.handle = `agent://${id}`;
+			this.agentId = ref.agentId;
+			this.handle = `agent://${ref.agentId}`;
+			this.jobIncarnation = ref.jobIncarnation;
+			this.resultId = ref.resultId;
+		}
+
+		_ref() {
+			return {
+				...super._ref(),
+				agentId: this.agentId,
+				jobIncarnation: this.jobIncarnation,
+				resultId: this.resultId,
+			};
 		}
 
 		toString() {
@@ -315,7 +331,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		}
 
 		async output(opts = {}) {
-			return await output(this.id, opts);
+			return await output(this.agentId, opts);
 		}
 	}
 
@@ -326,7 +342,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 
 		async attempts() {
 			const snapshot = await globalThis.__omp_call_tool__("__status__", {
-				item: { kind: this.kind, id: this.id },
+				item: this._ref(),
 			});
 			return snapshot?.attempts ?? [];
 		}
@@ -391,6 +407,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 
 	const resolveHandleSnapshot = (handle, snapshot) => {
 		const status = snapshot?.status ?? "failed";
+		if (typeof snapshot?.delivery === "string") return snapshot.delivery;
 		if (status === "running") throw timeoutError(`${handle.kind} handle ${handle.id} is still running`);
 		if (status === "failed" || status === "cancelled") {
 			throw new Error(snapshot?.error || `${handle.kind} handle ${handle.id} failed`);
@@ -400,7 +417,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			: handle._schema !== undefined
 				? JSON.parse(snapshot?.text ?? "")
 				: (snapshot?.text ?? "");
-		handle._result = value;
+		// Agent values are retained on the host for the accepting run and conversation.
+		if (handle.kind === "completion") handle._result = value;
 		return value;
 	};
 
@@ -418,7 +436,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		for (let index = 0; index < items.length; index++) {
 			const handle = items[index];
 			if (handle._result === HANDLE_UNSET) {
-				pending.push({ kind: handle.kind, id: handle.id });
+				pending.push(handle._ref());
 				pendingIndexes.push(index);
 			} else {
 				results[index] = handle._result;
@@ -428,6 +446,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			const args = { items: pending };
 			if (timeout !== undefined) args.timeoutMs = Math.max(0, Number(timeout) * 1000);
 			const response = await globalThis.__omp_call_tool__("__wait__", args);
+			if (typeof response === "string") throw new Error(response);
 			const snapshots = Array.isArray(response?.items) ? response.items : [];
 			if (snapshots.length !== pending.length) throw new Error("wait() returned an incomplete handle result");
 			for (let offset = 0; offset < pendingIndexes.length; offset++) {
@@ -614,7 +633,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			);
 			const result = await globalThis.__omp_call_tool__("__agent__", { prompt, ...options });
 			if (!result || typeof result.id !== "string") throw new Error("agent() did not return a handle");
-			return new AgentHandle(result.id, result.agent, options.schema);
+			return new AgentHandle(result, result.agent, options.schema);
 		})();
 		return new PendingHandle(promise);
 	};

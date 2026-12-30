@@ -25,6 +25,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { currentResult } from "../../helpers/async-result-owner";
 
 interface CapturedJobRunContext {
 	jobId: string;
@@ -813,7 +814,7 @@ describe("TanCommandController: the jobs a tan's clone owns", () => {
 	 * Runs a tan whose clone (a session on the job manager, as the parent's is) starts a job it
 	 * owns in its turn, as its eval `agent()` handle or background `task` does, and resolves with
 	 * the reason that job aborted with. `endTan` ends the tan's job while the tan waits on the
-	 * clone's job; without it, the clone acknowledged its job's delivery, so the tan finishes
+	 * clone's job; without it, the clone watches its job's result, so the tan finishes
 	 * without waiting for it.
 	 */
 	async function cloneJobAbortReason(endTan?: (tan: AbortController) => void): Promise<unknown> {
@@ -855,7 +856,7 @@ describe("TanCommandController: the jobs a tan's clone owns", () => {
 					},
 					{ ownerId: cloneId, agentId: "Reader" },
 				);
-				if (!endTan) manager.acknowledgeDeliveries([jobId]);
+				if (!endTan) manager.watchJobs([currentResult(manager, jobId)]);
 				return true;
 			});
 			return { session: clone } as unknown as CreateAgentSessionResult;

@@ -1,7 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { visibleWidth } from "@oh-my-pi/pi-tui";
-import { AsyncJobManager } from "../src/async/job-manager";
 import { resetSettingsForTest, Settings, settings } from "../src/config/settings";
 import { getThemeByName, setThemeInstance, type Theme } from "@oh-my-pi/pi-tui/theme";
 import type { ToolSession } from "../src/tools";
@@ -10,6 +9,7 @@ import { snapshotJobs } from "../src/async/job-control";
 import { formatDuration, thinkingLevelGlyph } from "@oh-my-pi/pi-tui/render/render-utils";
 
 import { cfgTaskShowResolvedModelBadge } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { testUnownedJobManager } from "./helpers/async-result-owner";
 
 const ansiPattern = /\x1b\[[0-9;]*m/g;
 const hyperlinkPattern = /\x1b\]8;[^\x1b\x07]*(?:\x07|\x1b\\)/g;
@@ -142,7 +142,7 @@ describe("hub jobs task model badges", () => {
 		const identity = "p/runtime:max";
 		const reported = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<string>();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = testUnownedJobManager();
 		const id = manager.register(
 			"task",
 			"Architect",
@@ -180,6 +180,7 @@ describe("hub jobs task model badges", () => {
 		} finally {
 			finish.resolve("done");
 			await manager.getJob(id)?.promise;
+			await manager.dispose();
 		}
 	});
 

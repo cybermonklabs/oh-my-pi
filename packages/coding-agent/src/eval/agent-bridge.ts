@@ -2,6 +2,7 @@
  * Host-side handler for the eval `agent()` helper.
  */
 import { type } from "@oh-my-pi/omptype";
+import { sameResultOwner } from "../async/result-custody";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { borrowEvalToolKernels, createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
@@ -22,6 +23,7 @@ import type { ToolSession } from "../tools";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { JsStatusEvent } from "./js/shared/types";
 import { recordEvalAgentJobs } from "./agent-job-records";
+import type { EvalAgentHandleRef } from "./handle-bridge";
 
 /** Synthetic bridge name reserved for the `agent()` helper across both runtimes. */
 export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
@@ -62,8 +64,7 @@ export interface EvalAgentBridgeOptions {
 }
 
 /** Handle returned immediately after an eval subagent job is registered. */
-export interface EvalAgentHandleResult {
-	id: string;
+export interface EvalAgentHandleResult extends EvalAgentHandleRef {
 	agent: string;
 }
 
@@ -179,6 +180,10 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 /** Register a background subagent and return its handle immediately. */
 export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOptions): Promise<EvalAgentHandleResult> {
 	const parsed = parseAgentArgs(args, options.session.settings);
+	const ownerBinding = options.session.captureResultOwnerBinding?.();
+	if (options.session.captureResultOwnerBinding && !ownerBinding) {
+		throw new ToolError("agent() needs an active conversation");
+	}
 	const turnBudget = options.session.getTurnBudget?.();
 	if (turnBudget?.hard && turnBudget.total !== null && turnBudget.spent >= turnBudget.total) {
 		throw new ToolError(
@@ -223,9 +228,17 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		}
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
-		// On disk before the job starts: until its result is handed over, the owner still waits on it.
-		await recordEvalAgentJobs(options.session, [id], "owed");
-		manager.register(
+		const current = options.session.captureResultOwnerBinding?.();
+		if (ownerBinding && (!current || !sameResultOwner(ownerBinding.owner, current.owner))) {
+			throw new ToolError("The conversation changed before agent() could start");
+		}
+		const [durableRunId] = await recordEvalAgentJobs(options.session, [id], "owed");
+		options.signal?.throwIfAborted();
+		const launchBinding = options.session.captureResultOwnerBinding?.();
+		if (current && (!launchBinding || !sameResultOwner(current.owner, launchBinding.owner))) {
+			throw new ToolError("The conversation changed before agent() could start");
+		}
+		const jobId = manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
@@ -236,6 +249,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						session: options.session,
 						invocationKind: "eval",
 						spawnCallId: options.spawnCallId,
+						durableRunId,
 						assignment: parsed.prompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
@@ -265,9 +279,20 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					releaseKernels();
 				}
 			},
-			{ id, agentId: id, ownerId },
+			{ id, agentId: id, ownerId, ownerBinding: launchBinding, durableRunId },
 		);
-		return { id, agent: policy.agentName };
+		const job = manager.getJob(jobId, launchBinding ? { owner: launchBinding.owner } : undefined);
+		if (!job || job.agentId !== id || job.durableRunId !== durableRunId) {
+			throw new ToolError(`agent() could not open its registered job ${jobId}`);
+		}
+		return {
+			kind: "agent",
+			id: jobId,
+			agentId: id,
+			jobIncarnation: job.jobIncarnation,
+			resultId: job.resultId,
+			agent: policy.agentName,
+		};
 	} catch (error) {
 		releaseKernels();
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);

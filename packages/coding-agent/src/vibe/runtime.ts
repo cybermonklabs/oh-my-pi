@@ -24,8 +24,11 @@ import {
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { captureJobOwner, claimJobForReceipt } from "../async/job-control";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
+import type { ResultId, ResultIdentity } from "../async/result-custody";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
 import { spawnedSubagentSkills } from "../extensibility/skills";
@@ -129,8 +132,14 @@ interface ResolvedVibeWorker {
 	modelInherited?: true;
 }
 
+type VibeJob = { id: string } & ResultIdentity;
+
+export function renderVibeWaitSegment(entry: VibeWaitOutcome["settled"][number]): string {
+	return `## \`${entry.id}\` — ${entry.status}\n${entry.resultText}`.trimEnd();
+}
+
 interface VibeTurn {
-	jobId: string;
+	job?: VibeJob;
 	message: string;
 	startedAt: number;
 	/** Trace of tool calls completed during this turn, oldest first. */
@@ -170,8 +179,8 @@ interface VibeRecord {
 		/** Latest streamed assistant text lines, oldest first. */
 		outputTail: string[];
 	};
-	/** Job id of the most recently settled turn (wait snapshots after settle). */
-	lastJobId?: string;
+	/** The exact most recently settled turn, for a later wait. */
+	lastJob?: VibeJob;
 	/** Messages queued while a turn was in flight; drained into the next turn. */
 	queue: string[];
 	turnCount: number;
@@ -288,7 +297,7 @@ export class VibeSessionRegistry {
 		ownerId: string;
 		state?: VibeSessionState;
 		killed?: boolean;
-		jobId?: string;
+		job?: VibeJob;
 	}): void {
 		const now = Date.now();
 		const scope: VibeOwnerScope = {
@@ -307,8 +316,8 @@ export class VibeSessionRegistry {
 			state: record.state ?? "running",
 			createdAt: now,
 			lastActivityAt: now,
-			turn: record.jobId
-				? { jobId: record.jobId, message: "test turn", startedAt: now, trace: [], toolCount: 0 }
+			turn: record.job
+				? { job: record.job, message: "test turn", startedAt: now, trace: [], toolCount: 0 }
 				: undefined,
 			queue: [],
 			turnCount: 0,
@@ -956,21 +965,20 @@ export class VibeSessionRegistry {
 
 	/**
 	 * Block until one watched session's in-flight turn settles, the timeout
-	 * elapses, or `signal` aborts — `hub` wait semantics. Settled turns are
-	 * acknowledged against the job manager so their results are not delivered
-	 * a second time as async follow-ups.
+	 * elapses, or `signal` aborts. A dispatcher receipt owns any handed-over turn.
 	 */
 	async wait(
 		session: ToolSession,
-		args: { sessions?: string[]; timeoutMs?: number; signal?: AbortSignal },
+		args: { sessions?: string[]; timeoutMs?: number; signal?: AbortSignal; toolCallReceipt?: ToolCallReceipt },
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
 		const manager = this.#manager(session);
+		const owner = captureJobOwner(session);
 		// Named sessions are watched regardless of state (a just-settled turn is
 		// reported from its retained job); the no-args form watches every
 		// session with a turn actually in flight.
 		const watched = args.sessions?.length
-			? args.sessions.map(id => this.#record(scope, id))
+			? [...new Set(args.sessions.map(id => this.#record(scope, id)))]
 			: [...this.#records.values()].filter(record => matchesScope(record, scope) && record.turn !== undefined);
 
 		// Snapshot each watched turn's job at entry: #finishTurn installs a
@@ -978,38 +986,22 @@ export class VibeSessionRegistry {
 		// job's promise resolves), so re-reading record.turn after the race
 		// would inspect the *next* running job and silently drop the settled
 		// result — whose async delivery watchJobs is suppressing on our behalf.
-		const snapshots: Array<{ record: VibeRecord; jobId: string }> = [];
-		for (const record of watched) {
-			const jobId = record.turn?.jobId ?? record.lastJobId;
-			if (jobId) snapshots.push({ record, jobId });
-		}
-
-		const collectSettled = (): VibeWaitOutcome["settled"] => {
-			const settled: VibeWaitOutcome["settled"] = [];
-			for (const { record, jobId } of snapshots) {
-				const job = manager.getJob(jobId);
-				if (!job || job.status === "running") continue;
-				settled.push({
-					id: record.id,
-					jobId,
-					status: job.status,
-					resultText: job.resultText ?? job.errorText ?? "(no output)",
-				});
+		const snapshots: Array<{ record: VibeRecord; job: AsyncJob }> = [];
+		if (owner) {
+			for (const record of watched) {
+				const ref = record.turn?.job ?? record.lastJob;
+				const job = ref && manager.getJob(ref.id, { owner, identity: ref });
+				if (job) snapshots.push({ record, job });
 			}
-			return settled;
-		};
-
-		const runningJobs: AsyncJob[] = [];
-		for (const { jobId } of snapshots) {
-			const job = manager.getJob(jobId);
-			if (job?.status === "running") runningJobs.push(job);
 		}
+		const runningJobs = snapshots.map(({ job }) => job).filter(job => job.status === "running");
+		const shouldWait = runningJobs.length > 0 && runningJobs.length === snapshots.length;
+		if (shouldWait) manager.watchJobs(runningJobs);
+		using _watch = shouldWait ? { [Symbol.dispose]: () => manager.unwatchJobs(runningJobs) } : undefined;
 
 		let waitEndedByTimeout = false;
-		if (runningJobs.length > 0 && collectSettled().length === 0) {
+		if (shouldWait) {
 			const timeoutMs = Math.max(1, Math.trunc(args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS));
-			const watchedJobIds = runningJobs.map(job => job.id);
-			manager.watchJobs(watchedJobIds);
 			const { promise: timeoutPromise, resolve: timeoutResolve } = Promise.withResolvers<"timeout">();
 			const timeoutHandle = setTimeout(() => timeoutResolve("timeout"), timeoutMs);
 			const racePromises: Array<Promise<"settled" | "timeout" | "aborted">> = [
@@ -1031,18 +1023,49 @@ export class VibeSessionRegistry {
 			try {
 				waitEndedByTimeout = (await Promise.race(racePromises)) === "timeout";
 			} finally {
-				manager.unwatchJobs(watchedJobIds);
 				clearTimeout(timeoutHandle);
 				abortCleanup?.();
 			}
 		}
 
-		const settled = collectSettled();
-		manager.consumeJobResults(settled.map(entry => entry.jobId));
-		// Current in-flight state, independent of the snapshot: a session whose
-		// watched turn settled may already be mid queued follow-up.
-		const stillRunning = watched.filter(record => record.turn !== undefined).map(record => record.id);
-		return { settled, stillRunning, timedOut: waitEndedByTimeout && settled.length === 0 };
+		const settled: VibeWaitOutcome["settled"] = [];
+		const claims = new Set<ResultId>();
+		const receipt = args.toolCallReceipt;
+		const currentOwner = owner && captureJobOwner(session, owner);
+		try {
+			if (currentOwner && !args.signal?.aborted) {
+				for (const { record, job: original } of snapshots) {
+					const job = manager.getJob(original.id, { owner: currentOwner, identity: original }) ?? original;
+					if (job.status === "running") continue;
+					const cancelled = job.status === "cancelled";
+					if (!cancelled && manager.isJobResultConsumed(job)) continue;
+					const payload =
+						!cancelled && receipt
+							? claimJobForReceipt(manager, receipt, job, "vibe_wait", currentOwner)
+							: undefined;
+					if (payload) claims.add(job.resultId);
+					const entry = {
+						id: record.id,
+						jobId: job.id,
+						status: job.status,
+						resultText: cancelled ? "(cancelled)" : (payload?.text ?? "Result pending delivery."),
+					};
+					if (payload) receipt?.present(job.resultId, renderVibeWaitSegment(entry));
+					settled.push(entry);
+				}
+			}
+			const stillRunning = currentOwner
+				? watched.filter(record => record.turn !== undefined).map(record => record.id)
+				: [];
+			return {
+				settled,
+				stillRunning,
+				timedOut: waitEndedByTimeout && settled.length === 0,
+			};
+		} catch (error) {
+			for (const resultId of claims) receipt?.unregister(resultId);
+			throw error;
+		}
 	}
 
 	/**
@@ -1057,7 +1080,8 @@ export class VibeSessionRegistry {
 		const teardown = records.map(record => ({
 			record,
 			ref: this.#registeredAgent(record),
-			job: record.turn && manager ? manager.getJob(record.turn.jobId) : undefined,
+			job:
+				record.turn?.job && manager ? manager.getJob(record.turn.job.id, { identity: record.turn.job }) : undefined,
 		}));
 		for (const { record } of teardown) {
 			record.suspended = true;
@@ -1066,7 +1090,8 @@ export class VibeSessionRegistry {
 			record.lastActivityAt = Date.now();
 			record.lastActivity = "suspended for parent-session switch";
 			this.#records.delete(scopeKey(scope, record.id));
-			if (record.turn && manager) manager.cancel(record.turn.jobId, { ownerId: record.ownerId }, turnAbortReason);
+			const turn = record.turn?.job;
+			if (turn && manager) manager.cancel(turn.id, { ownerId: record.ownerId, identity: turn }, turnAbortReason);
 		}
 		const deadline = Date.now() + this.#teardownGraceMs;
 		const cleanup = teardown.map(entry => ({
@@ -1183,8 +1208,9 @@ export class VibeSessionRegistry {
 	): Promise<VibeKillOutcome> {
 		const registered = this.#registeredAgent(record);
 		const settlingJobs = new Set<AsyncJob>();
-		if (record.turn && manager) {
-			const job = manager.getJob(record.turn.jobId);
+		const initialTurn = record.turn?.job;
+		if (initialTurn && manager) {
+			const job = manager.getJob(initialTurn.id, { identity: initialTurn });
 			if (job) settlingJobs.add(job);
 		}
 		let persistenceError: unknown;
@@ -1208,10 +1234,12 @@ export class VibeSessionRegistry {
 		record.killed = true;
 		record.queue.length = 0;
 		let cancelledTurn = false;
-		if (record.turn && manager) {
-			const job = manager.getJob(record.turn.jobId);
+		const turn = record.turn?.job;
+		if (turn && manager) {
+			const filter = { ownerId: record.ownerId, identity: turn };
+			const job = manager.getJob(turn.id, filter);
 			if (job) settlingJobs.add(job);
-			cancelledTurn = manager.cancel(record.turn.jobId, { ownerId: record.ownerId }, plainTurnAbortReason("stop"));
+			cancelledTurn = manager.cancel(turn.id, filter, plainTurnAbortReason("stop"));
 		}
 		record.state = "dead";
 		record.lastActivityAt = Date.now();
@@ -1395,7 +1423,6 @@ export class VibeSessionRegistry {
 	): string {
 		const turnIndex = record.turnCount + 1;
 		const turn: VibeTurn = {
-			jobId: "",
 			message,
 			startedAt: Date.now(),
 			trace: [],
@@ -1421,7 +1448,7 @@ export class VibeSessionRegistry {
 		const jobId = manager.register(
 			"task",
 			`vibe ${record.cli} ${record.id}: ${firstLine(message, 60)}`,
-			async ({ jobId: ownJobId, signal }) => {
+			async ({ signal }) => {
 				record.state = "running";
 				record.turnCount = turnIndex;
 				record.lastActivityAt = Date.now();
@@ -1452,10 +1479,10 @@ export class VibeSessionRegistry {
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
 								storeMaskCwd: session.settings.getCwd(),
 							});
-					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result);
+					return await this.#settleTurn(session, manager, record, turn, turnIndex, result);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;
-					await this.#finishTurn(session, manager, record, ownJobId);
+					await this.#finishTurn(session, manager, record, turn);
 					const reason = error instanceof Error ? error.message : String(error);
 					record.lastActivity = firstLine(`turn failed: ${reason}`);
 					throw new VibeTurnError(
@@ -1463,9 +1490,16 @@ export class VibeSessionRegistry {
 					);
 				}
 			},
-			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },
+			{
+				id: `${record.id}-t${turnIndex}`,
+				agentId: record.id,
+				ownerId: record.ownerId,
+				ownerBinding: session.captureResultOwnerBinding?.(),
+			},
 		);
-		turn.jobId = jobId;
+		const registered = manager.getJob(jobId);
+		if (!registered) throw new Error(`Registered Vibe turn ${jobId} has no job identity.`);
+		turn.job = { id: registered.id, jobIncarnation: registered.jobIncarnation, resultId: registered.resultId };
 		record.turn = turn;
 		return jobId;
 	}
@@ -1475,9 +1509,10 @@ export class VibeSessionRegistry {
 		session: ToolSession,
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
-		settledJobId: string,
+		turn: VibeTurn,
 	): Promise<void> {
-		record.lastJobId = settledJobId;
+		if (record.turn !== turn) return;
+		record.lastJob = turn.job;
 		record.turn = undefined;
 		record.live = undefined;
 		record.lastActivityAt = Date.now();
@@ -1525,11 +1560,10 @@ export class VibeSessionRegistry {
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		turn: VibeTurn,
-		settledJobId: string,
 		turnIndex: number,
 		result: SingleResult,
 	): Promise<AsyncJobRunResult> {
-		await this.#finishTurn(session, manager, record, settledJobId);
+		await this.#finishTurn(session, manager, record, turn);
 		const failed = result.exitCode !== 0 || result.aborted === true;
 		const status = result.aborted ? "aborted" : failed ? "failed" : "completed";
 		record.lastActivity = firstLine(

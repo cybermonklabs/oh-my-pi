@@ -6,6 +6,7 @@ import {
 	type AgentToolContext,
 	type AgentToolUpdateCallback,
 	isNonBlankContext,
+	withoutToolCallReceipt,
 } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
 import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
@@ -87,7 +88,13 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 
 		// Execute the actual tool, forwarding onUpdate for progress streaming
 		try {
-			const result = await this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context);
+			const result = await this.tool.execute(
+				toolCallId,
+				effectiveParams,
+				signal,
+				onUpdate,
+				withoutToolCallReceipt(context),
+			);
 
 			// Emit tool_result event - hooks can modify the result
 			let resultResult: ToolResultEventResult | undefined;

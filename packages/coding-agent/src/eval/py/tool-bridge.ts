@@ -16,6 +16,7 @@ import {
 	type JsStatusEvent,
 	type ToolBridgeOptions,
 } from "../js/tool-bridge";
+import { EVAL_ACCEPT_BRIDGE_NAME, EvalResultReplies } from "../result-replies";
 import type { EvalShadowCellSession } from "../speculation/cell-session";
 
 export interface PyToolBridgeEntry {
@@ -54,7 +55,12 @@ interface BridgeServer {
 	stop: () => Promise<void>;
 }
 
-const registrations = new Map<string, PyToolBridgeEntry>();
+interface LiveRegistration extends PyToolBridgeEntry {
+	resultReplies: EvalResultReplies;
+	close(): void;
+}
+
+const registrations = new Map<string, LiveRegistration>();
 let serverPromise: Promise<BridgeServer> | null = null;
 
 function markExpectedBridgeShutdownError(error: unknown): error is Error {
@@ -115,9 +121,9 @@ async function waitForSpeculativeClaim<T>(claim: Promise<T>, name: string, signa
 async function callSessionToolPromptOnAbort(
 	name: string,
 	args: unknown,
-	entry: PyToolBridgeEntry,
+	entry: LiveRegistration,
 	identity?: RuntimeCallIdentity,
-): Promise<unknown> {
+): Promise<Response> {
 	if (entry.abortRequested?.()) {
 		throw new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
 	}
@@ -131,8 +137,21 @@ async function callSessionToolPromptOnAbort(
 		if (claimSignal?.aborted || entry.abortRequested?.()) {
 			throw new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
 		}
-		if (claimed) return bridgeValueFromToolResult(name, args, claimed, entry.emitStatus);
+		if (claimed)
+			return Response.json({ ok: true, value: bridgeValueFromToolResult(name, args, claimed, entry.emitStatus) });
 	}
+	const signal = entry.shieldedSignal ?? entry.signal;
+	if (signal?.aborted) {
+		entry.resultReplies.close();
+		throw new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
+	}
+	let acceptedResponse: Response | undefined;
+	const { promise: aborted, reject } = Promise.withResolvers<never>();
+	const onAbort = () => {
+		entry.resultReplies.close();
+		reject(new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`));
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
 	const call = callSessionTool(name, args, {
 		session: entry.toolSession,
 		signal: entry.signal,
@@ -141,20 +160,22 @@ async function callSessionToolPromptOnAbort(
 		onAgentResults: entry.onAgentResults,
 		spawnCallId: entry.spawnCallId,
 		identity,
+		resultReplies: entry.resultReplies,
+		publishAcceptedReply(value, settle) {
+			const response = Response.json({ ok: true, value });
+			if (signal?.aborted || entry.abortRequested?.() || !settle()) return false;
+			acceptedResponse = response;
+			return true;
+		},
 	});
-	const signal = entry.shieldedSignal ?? entry.signal;
-	if (!signal) return await call;
-	if (signal.aborted) {
-		void call.catch(() => {});
-		throw new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
-	}
-	const { promise: aborted, reject } = Promise.withResolvers<never>();
-	const onAbort = () => reject(new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`));
-	signal.addEventListener("abort", onAbort, { once: true });
 	try {
-		return await Promise.race([call, aborted]);
+		const value = await (signal ? Promise.race([call, aborted]) : call);
+		return acceptedResponse ?? Response.json({ ok: true, value });
+	} catch (error) {
+		if (acceptedResponse) return acceptedResponse;
+		throw error;
 	} finally {
-		signal.removeEventListener("abort", onAbort);
+		signal?.removeEventListener("abort", onAbort);
 		// `call` may still be settling (subagent teardown after its own abort);
 		// swallow its outcome so an abort-won race can't surface as unhandled.
 		void call.catch(() => {});
@@ -194,7 +215,9 @@ async function startServer(): Promise<BridgeServer> {
 				return Response.json({ ok: false, error: "Missing session/run/name" }, { status: 400 });
 			}
 			const registrationKey = bridgeRegistrationKey(sessionId, runId);
-			const entry = registrations.get(registrationKey) ?? registrations.get(sessionId);
+			const entry =
+				registrations.get(registrationKey) ??
+				(name === EVAL_ACCEPT_BRIDGE_NAME ? undefined : registrations.get(sessionId));
 			if (!entry) {
 				return Response.json(
 					{ ok: false, error: `No active Python tool bridge session: ${registrationKey}` },
@@ -216,8 +239,7 @@ async function startServer(): Promise<BridgeServer> {
 						? identityRecord.occurrence
 						: undefined;
 				const identity = siteId !== undefined && occurrence !== undefined ? { siteId, occurrence } : undefined;
-				const value = await callSessionToolPromptOnAbort(name, body.args, entry, identity);
-				return Response.json({ ok: true, value });
+				return await callSessionToolPromptOnAbort(name, body.args, entry, identity);
 			} catch (err) {
 				return Response.json({
 					ok: false,
@@ -282,16 +304,29 @@ function bridgeRegistrationKey(sessionId: string, runId: string): string {
 
 export function registerPyToolBridge(sessionId: string, runId: string, entry: PyToolBridgeEntry): () => void {
 	const key = bridgeRegistrationKey(sessionId, runId);
-	registrations.set(key, entry);
+	registrations.get(key)?.close();
+	const resultReplies = new EvalResultReplies();
+	const abort = () => resultReplies.close();
+	entry.signal?.addEventListener("abort", abort, { once: true });
+	if (entry.signal?.aborted) abort();
+	const live = {
+		...entry,
+		resultReplies,
+		close() {
+			entry.signal?.removeEventListener("abort", abort);
+			resultReplies.close();
+		},
+	};
+	registrations.set(key, live);
 	return () => {
-		if (registrations.get(key) === entry) {
-			registrations.delete(key);
-		}
+		live.close();
+		if (registrations.get(key) === live) registrations.delete(key);
 	};
 }
 
 /** Stop the bridge and clear registrations. Test-only / shutdown helper. */
 export async function disposePyToolBridge(): Promise<void> {
+	for (const entry of registrations.values()) entry.close();
 	registrations.clear();
 	const pending = serverPromise;
 	serverPromise = null;

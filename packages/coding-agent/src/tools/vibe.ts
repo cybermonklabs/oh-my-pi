@@ -13,7 +13,7 @@ import { type VibeToolDetails } from "@oh-my-pi/pi-tui/tools/vibe";
  */
 
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 
 import { prompt } from "@oh-my-pi/pi-utils";
 
@@ -23,8 +23,8 @@ import vibeSendDescription from "../prompts/tools/vibe-send.md" with { type: "te
 import vibeSpawnDescription from "../prompts/tools/vibe-spawn.md" with { type: "text" };
 import vibeWaitDescription from "../prompts/tools/vibe-wait.md" with { type: "text" };
 
-import { type VibeScreenSnapshot, type VibeWaitOutcome } from "@oh-my-pi/pi-tui/tools/vibe";
-import { VibeSessionRegistry } from "../vibe/runtime";
+import type { VibeScreenSnapshot, VibeWaitOutcome } from "@oh-my-pi/pi-tui/tools/vibe";
+import { renderVibeWaitSegment, VibeSessionRegistry } from "../vibe/runtime";
 import type { Tool, ToolSession } from "./index";
 
 export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
@@ -77,6 +77,12 @@ function wallOf(
 		else screens.push(screen);
 	}
 	return hiddenKilled.length > 0 ? { screens, hiddenKilled } : { screens };
+}
+
+function waitWallOf(session: ToolSession, ids?: string[], keep?: ReadonlySet<string>) {
+	const wall = wallOf(session, ids, keep);
+	// The last activity can be the first line of an earlier turn's result.
+	return { ...wall, screens: wall.screens.map(({ lastActivity: _lastActivity, ...screen }) => screen) };
 }
 
 function textResult(text: string, details: VibeToolDetails): AgentToolResult<VibeToolDetails> {
@@ -148,6 +154,7 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 		params: typeof vibeWaitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<VibeToolDetails>,
+		context?: Pick<AgentToolContext, "toolCallReceipt">,
 	): Promise<AgentToolResult<VibeToolDetails>> {
 		const registry = VibeSessionRegistry.global();
 		// Live TV-wall frames while the wait blocks: each tick re-snapshots the
@@ -160,50 +167,55 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 				content: [{ type: "text", text: "" }],
 				details: {
 					op: "wait",
-					...wallOf(this.session, params.sessions, shown),
+					...waitWallOf(this.session, params.sessions, shown),
 					wait: { settled: [], stillRunning: [], timedOut: false, waiting: true },
 				},
 			});
 		};
 		const progressTimer = onUpdate ? setInterval(emitProgress, WAIT_PROGRESS_INTERVAL_MS) : undefined;
-		emitProgress();
 		let outcome: VibeWaitOutcome;
 		try {
+			emitProgress();
 			outcome = await registry.wait(this.session, {
 				sessions: params.sessions,
 				timeoutMs: params.timeout !== undefined ? params.timeout * 1000 : undefined,
 				signal,
+				toolCallReceipt: context?.toolCallReceipt,
 			});
 		} finally {
 			clearInterval(progressTimer);
 		}
-		// A worker that died as its turn settled keeps its card for the settled footer.
-		for (const entry of outcome.settled) shown.add(entry.id);
-		const details: VibeToolDetails = {
-			op: "wait",
-			...wallOf(this.session, params.sessions, shown),
-			wait: {
-				settled: outcome.settled.map(({ id, jobId, status }) => ({ id, jobId, status })),
-				stillRunning: outcome.stillRunning,
-				timedOut: outcome.timedOut,
-			},
-		};
-		if (outcome.settled.length === 0 && outcome.stillRunning.length === 0) {
-			return { ...textResult("No turns in flight to wait for.", details), useless: true };
+		try {
+			// Keep the card of a worker that died as its turn settled.
+			for (const entry of outcome.settled) shown.add(entry.id);
+			const details: VibeToolDetails = {
+				op: "wait",
+				...waitWallOf(this.session, params.sessions, shown),
+				wait: {
+					settled: outcome.settled.map(({ id, jobId, status }) => ({ id, jobId, status })),
+					stillRunning: outcome.stillRunning,
+					timedOut: outcome.timedOut,
+				},
+			};
+			if (outcome.settled.length === 0 && outcome.stillRunning.length === 0) {
+				return { ...textResult("No turns in flight to wait for.", details), useless: true };
+			}
+			const lines: string[] = [];
+			for (const entry of outcome.settled) {
+				lines.push(renderVibeWaitSegment(entry), "");
+			}
+			if (outcome.stillRunning.length > 0) {
+				lines.push(`Still running: ${outcome.stillRunning.map(id => `\`${id}\``).join(", ")}.`);
+			}
+			if (outcome.timedOut) {
+				lines.push("Wait window elapsed before any turn settled — re-issue vibe_wait to keep waiting.");
+			}
+			const result = textResult(lines.join("\n").trimEnd(), details);
+			return outcome.settled.length === 0 ? { ...result, useless: true } : result;
+		} catch (error) {
+			await context?.toolCallReceipt?.discard();
+			throw error;
 		}
-		const lines: string[] = [];
-		for (const entry of outcome.settled) {
-			lines.push(`## \`${entry.id}\` — ${entry.status}`, entry.resultText, "");
-		}
-		if (outcome.stillRunning.length > 0) {
-			lines.push(`Still running: ${outcome.stillRunning.map(id => `\`${id}\``).join(", ")}.`);
-		}
-		if (outcome.timedOut) {
-			lines.push("Wait window elapsed before any turn settled — re-issue vibe_wait to keep waiting.");
-		}
-		const result = textResult(lines.join("\n").trimEnd(), details);
-		// A pure "still waiting" frame is noise once a newer wait exists.
-		return outcome.settled.length === 0 ? { ...result, useless: true } : result;
 	}
 }
 

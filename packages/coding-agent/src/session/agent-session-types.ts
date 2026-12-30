@@ -563,6 +563,8 @@ export interface QueuedInputAdmission {
 export interface PromptOptions {
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
+	/** Owed entry in the parent journal that identifies this delegated turn. */
+	durableRunId?: string;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**

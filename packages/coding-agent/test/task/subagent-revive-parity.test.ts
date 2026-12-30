@@ -214,6 +214,7 @@ const OPTION_COMPARES = {
 	parentHindsightSessionState: "data",
 	parentMnemopiSessionState: "data",
 	asyncJobManager: "data",
+	resultScope: "data",
 	mcpManager: "data",
 	localProtocolOptions: "data",
 	telemetry: "data",

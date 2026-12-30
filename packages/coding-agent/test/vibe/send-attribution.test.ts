@@ -16,6 +16,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { attachTestResultOwner, commitOffer } from "../helpers/async-result-owner";
 
 const ATTRIBUTION_OWNER = "vibe-parent";
 
@@ -41,11 +42,13 @@ describe("vibe_send attribution", () => {
 	let parent: ToolSession;
 
 	beforeEach(() => {
-		manager = new AsyncJobManager({ onJobComplete: () => {} });
+		manager = new AsyncJobManager({});
+		attachTestResultOwner(manager, ATTRIBUTION_OWNER, (_id, _text, _job, receipt) => commitOffer(manager, receipt));
 		parent = {
 			cwd: "/tmp",
 			settings: Settings.isolated(),
 			asyncJobManager: manager,
+			captureResultOwnerBinding: () => manager.getResultOwnerBinding(ATTRIBUTION_OWNER),
 			getAgentId: () => ATTRIBUTION_OWNER,
 			getSessionId: () => "vibe-parent-session",
 			getSessionFile: () => null,

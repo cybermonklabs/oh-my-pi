@@ -44,6 +44,7 @@ import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task"
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { commitOffer, resultOwner } from "./helpers/async-result-owner";
 
 type AutoRetryStartEvent = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -445,8 +446,10 @@ describe("omp --restore after the user cleared the parent of nested subagents", 
 		await main.close();
 		setSystemTime();
 
-		manager = new AsyncJobManager({});
-		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		const restoreManager = (manager = new AsyncJobManager({}));
+		restoreManager.registerDeliverySink(resultOwner(MAIN_AGENT_ID), (_id, _text, _job, receipt) =>
+			commitOffer(restoreManager, receipt),
+		);
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 			subagentResult(options.id, 0),
 		);

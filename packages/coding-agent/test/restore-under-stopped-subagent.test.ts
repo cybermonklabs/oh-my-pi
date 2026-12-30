@@ -63,6 +63,7 @@ import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@o
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { commitOffer, resultOwner } from "./helpers/async-result-owner";
 
 const MOCK_API_SOURCE = "restore-under-stopped-subagent-test";
 const LOGIN_DISABLED_CAUSE = 'oauth refresh failed: HTTP 400 {"error":"invalid_grant"}';
@@ -393,7 +394,9 @@ async function restoreInNewProcess(
 	await reopened.close();
 	const manager = new AsyncJobManager({});
 	cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
-	manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+	manager.registerDeliverySink(resultOwner(MAIN_AGENT_ID), (_id, _text, _job, receipt) =>
+		commitOffer(manager, receipt),
+	);
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => subagentResult(options.id));
 	const outcome = await restoreSession({
 		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
@@ -988,7 +991,9 @@ describe("omp --restore reads how the last turn of a subagent above a stranded s
 
 			const manager = new AsyncJobManager({});
 			cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
-			manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+			manager.registerDeliverySink(resultOwner(MAIN_AGENT_ID), (_id, _text, _job, receipt) =>
+				commitOffer(manager, receipt),
+			);
 			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 				subagentResult(options.id),
 			);

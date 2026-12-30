@@ -4,20 +4,22 @@
  * running-agents roster for activity with no job entry.
  */
 
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult, ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
+import { isRecord } from "@oh-my-pi/pi-utils";
 
+import { type AsyncJob, type AsyncJobManagerApi, agentProgress } from "./job-manager";
 import {
-	type AsyncJob,
-	type AsyncJobDetails,
-	type AsyncJobManagerApi,
-	type AsyncJobType,
-	agentProgress,
-} from "./job-manager";
+	type ClaimToken,
+	type ResultId,
+	type ResultIdentity,
+	type ResultOwnerIdentity,
+	type ResultPayload,
+	sameResultOwner,
+} from "./result-custody";
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 
 import type { ToolSession } from "../tools";
@@ -32,36 +34,53 @@ import type {
 
 import { isWaitingPollDetails } from "@oh-my-pi/pi-tui/tools/wait";
 
-/**
- * Resolve a list of job ids to job records visible to the calling agent.
- * Drops missing ids and ids owned by other agents, preventing cross-agent inspection.
- * An unowned caller (`ownerId` undefined) sees only unowned jobs.
- */
-export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId: string | undefined): AsyncJob[] {
-	const out: AsyncJob[] = [];
-	for (const id of ids) {
-		const job = manager.getJob(id);
-		if (!job) continue;
-		if (job.ownerId !== ownerId) continue;
-		out.push(job);
-	}
-	return out;
+export function captureJobOwner(session: ToolSession, expected?: ResultOwnerIdentity): ResultOwnerIdentity | undefined {
+	const owner = session.captureResultOwnerBinding?.()?.owner;
+	return owner && (!expected || sameResultOwner(owner, expected)) ? owner : undefined;
 }
 
-/**
- * Settled jobs owned by `ownerId` whose completion was accepted but has not
- * reached the owner yet: delivery queued or awaiting yield-queue injection,
- * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded.
- */
-export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
+/** Claim a job only for a dispatcher that can settle its output. */
+export function claimJobForReceipt(
+	manager: AsyncJobManagerApi,
+	receipt: ToolCallReceipt,
+	job: AsyncJob,
+	receiver: string,
+	owner: ResultOwnerIdentity,
+	stripDetails?: (details: unknown, payload: ResultPayload) => unknown,
+): ResultPayload | undefined {
+	const claim = manager.claim(job, receiver, owner);
+	if (!claim) return undefined;
+	const { token, payload } = claim;
+	try {
+		if (
+			receipt.register({
+				resultId: token.resultId,
+				jobId: job.id,
+				token,
+				abandon: () => manager.abandon(token),
+				confirm: claims => manager.confirmClaims(claims.map(claim => claim.token as ClaimToken)),
+				stripDetails: stripDetails && (details => stripDetails(details, payload)),
+			})
+		) {
+			return payload;
+		}
+	} catch (error) {
+		manager.abandon(token);
+		throw error;
+	}
+	manager.abandon(token);
+	return undefined;
+}
+
+/** Settled results that can be recovered by a new wait. */
+export function undeliveredJobs(manager: AsyncJobManagerApi, owner: ResultOwnerIdentity): AsyncJob[] {
 	return manager
-		.getAllJobs({ ownerId })
+		.getAllJobs({ owner })
 		.filter(
 			job =>
 				(job.status === "completed" || job.status === "failed") &&
-				!manager.isJobResultConsumed(job.id) &&
-				!manager.isDeliverySuppressed(job.id),
+				!manager.isJobResultConsumed(job) &&
+				!manager.isDeliverySuppressed(job),
 		);
 }
 
@@ -89,8 +108,9 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	// (e.g. via a peer message) and is running again without a job.
 	const covered = new Set<string>();
 	const manager = session.asyncJobManager;
-	if (manager) {
-		for (const job of manager.getRunningJobs({ ownerId: selfId })) {
+	const owner = captureJobOwner(session);
+	if (manager && owner) {
+		for (const job of manager.getRunningJobs({ owner })) {
 			covered.add(job.id);
 			if (job.agentId) covered.add(job.agentId);
 		}
@@ -151,31 +171,53 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 	return lines;
 }
 
-interface TrackedJobLike {
-	id: string;
-	type: AsyncJobType;
-	status: string;
-	label: string;
-	/** See {@link AsyncJob.intent}. */
-	intent?: string;
-	startTime: number;
-	endTime?: number;
-	latestDetails?: AsyncJobDetails;
-	resultText?: string;
-	errorText?: string;
-	structured?: StructuredSubagentOutput;
-	/** See {@link AsyncJob.agentOutputPublished}. */
-	agentOutputPublished?: boolean;
+/** Fields a job report can publish only when it includes the result. */
+function projectJobResult(result: AsyncJob | ResultPayload, jobId: string) {
+	const resultText = "text" in result ? (result.status === "completed" ? result.text : undefined) : result.resultText;
+	const errorText = "text" in result ? (result.status === "failed" ? result.text : undefined) : result.errorText;
+	const { structured, latestDetails, durableRunId, agentOutputPublished } = result;
+	return {
+		...(resultText ? { resultText } : {}),
+		...(errorText ? { errorText } : {}),
+		...(latestDetails?.meta ? { meta: latestDetails.meta } : {}),
+		...(structured ? { structured } : {}),
+		...(latestDetails?.agentResults ? { agentResults: latestDetails.agentResults } : {}),
+		...(durableRunId ? { durableRunId } : {}),
+		...(result.type === "task" ? { agentUrlId: result.agentId ?? jobId } : {}),
+		...(agentOutputPublished !== undefined ? { agentOutputPublished } : {}),
+	};
 }
 
-export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobSnapshot[] {
+function stripJobResult(details: unknown, jobId: string, payload: ResultPayload, key: "proc" | undefined): unknown {
+	if (!isRecord(details)) return details;
+	const report = key ? details[key] : details;
+	if (!isRecord(report) || !Array.isArray(report.jobs)) return details;
+	const payloadKeys = Object.keys(projectJobResult(payload, jobId));
+	const jobs = report.jobs.map(job => {
+		if (!isRecord(job) || job.id !== jobId) return job;
+		const status = { ...job };
+		for (const field of payloadKeys) delete status[field];
+		return status;
+	});
+	const stripped = { ...report, jobs };
+	return key ? { ...details, [key]: stripped } : stripped;
+}
+
+export function snapshotJobs(
+	session: ToolSession,
+	jobs: readonly AsyncJob[],
+	results?: ReadonlyMap<ResultId, ResultPayload>,
+): JobSnapshot[] {
 	const now = Date.now();
 	return jobs.map(j => {
-		const current = session.asyncJobManager?.getJob(j.id);
+		const current = session.asyncJobManager?.getJob(j.id, { identity: j });
 		const latest = current ?? j;
-		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
+		const running = latest.status === "running";
+		const payload = results?.get(latest.resultId);
+		const result = results ? payload : session.asyncJobManager?.isJobResultConsumed(latest) ? undefined : latest;
 		let resolvedModel: string | undefined;
-		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
+		const details = latest.latestDetails;
+		const exitCode = typeof details?.exitCode === "number" ? details.exitCode : undefined;
 		let resolvedModelIdentity: string | undefined;
 		let resolvedThinkingLevel: JobSnapshot["resolvedThinkingLevel"];
 		let advisor = false;
@@ -187,7 +229,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 		let contextWindow: number | undefined;
 		if (latest.type === "task") {
 			// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
-			const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
+			const progressRecord = agentProgress(details, latest.agentId ?? latest.id);
 			if (progressRecord) {
 				const modelValue = progressRecord?.resolvedModel;
 				if (typeof modelValue === "string") {
@@ -219,8 +261,9 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 				contextWindow = finiteNumber(progressRecord?.contextWindow);
 			}
 		}
-		const running = latest.status === "running";
-		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
+		// A terminal widget can contain captured output, so a foreground report
+		// displays it only while the job is still running.
+		const widget = current && (!results || running) ? session.asyncJobManager?.widgets?.view(current) : undefined;
 		return {
 			id: latest.id,
 			type: latest.type,
@@ -241,15 +284,13 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
 			...(widget ? { widget } : {}),
-			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
-			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
-			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
-			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
-			// A settled job's result hands over its subagents' results too (a work pool's workers): a `wait` or a kill
-			// that lists the job carries them, or `omp --restore` reads the owner as still waiting on them.
-			...(!running && latest.latestDetails?.agentResults ? { agentResults: latest.latestDetails.agentResults } : {}),
-			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
-			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
+			...(latest.type === "task" && (!results || running || latest.status === "cancelled")
+				? { agentUrlId: latest.agentId ?? latest.id }
+				: {}),
+			...(!results && latest.agentOutputPublished !== undefined
+				? { agentOutputPublished: latest.agentOutputPublished }
+				: {}),
+			...(result ? projectJobResult(result, latest.id) : {}),
 		};
 	});
 }
@@ -285,13 +326,13 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	return ` — ${parts.join(" · ")}`;
 }
 
-/** Ids of `ownerId`'s jobs that have already settled — a call's entry state. */
-export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | undefined): Set<string> {
+/** Result IDs already settled when a foreground call began. */
+export function settledJobIds(manager: AsyncJobManagerApi, owner: ResultOwnerIdentity): Set<string> {
 	return new Set(
 		manager
-			.getAllJobs({ ownerId })
+			.getAllJobs({ owner })
 			.filter(job => job.status !== "running")
-			.map(job => job.id),
+			.map(job => job.resultId),
 	);
 }
 
@@ -313,45 +354,27 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	owner?: ResultOwnerIdentity;
+	toolCallReceipt?: ToolCallReceipt;
+	detailsKey?: "proc";
 }
 
-/**
- * Model-facing delivery line for one settled job. Three very different
- * situations used to read as the same "not auto-delivered" failure:
- *
- * - the job finished while this call was already running: the call is what
- *   handed the result over — the completion push was never lost, the call
- *   simply won the race;
- * - it had already finished and its push was still queued when this snapshot
- *   consumed it: the snapshot superseded that push, so the follow-up cannot
- *   arrive — promising one would make the model expect a duplicate;
- * - it had already finished and nothing is on the way: a genuinely late
- *   result, reported with how long before the call it settled.
- *
- * A queued push this snapshot consumed is always reported as superseded:
- * `consumeJobResults` re-checks `isDeliveryPending` per id before it
- * acknowledges the queue, so every pending push the snapshot reads lands in
- * the superseded set — a "push still on the way" line could never be reached.
- *
- * `watchedByWait` is the fallback evidence for a snapshot that did not capture
- * its entry state (a direct `buildJobResult` call): a suppressed delivery means
- * a `wait` was watching the job when it settled, so that wait handed the result
- * over. It keeps the wording #17040 gave it. Entry-state membership decides
- * whenever it is available, because a job suppressed by an earlier, interrupted
- * wait is settled at this call's entry and was not delivered by it.
- */
+/** Describe the handover using the exact result's state before the call and before the claim. */
 function describeDelivery(
 	job: JobSnapshot,
-	op: "wait" | "cancel" | "jobs",
+	op: "wait" | "cancel",
 	options: JobResultOptions,
+	resultId: ResultId,
+	claimed: boolean,
 	alreadyConsumed: boolean,
 	deliverySuperseded: boolean,
 	watchedByWait: boolean,
 ): string {
 	if (alreadyConsumed) return "Delivery: already delivered or recovered.";
+	if (!claimed) return "Result pending delivery.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
-	} else if (!options.settledAtEntry.has(job.id)) {
+	} else if (!options.settledAtEntry.has(resultId)) {
 		const surface = op === "wait" ? "this wait" : "this call";
 		const when = op === "wait" ? "it finished while you were waiting" : "it finished as the call ran";
 		return `Delivery: delivered by ${surface} — ${when}.`;
@@ -375,39 +398,77 @@ export function buildJobResult(
 	session: ToolSession,
 	manager: AsyncJobManagerApi,
 	op: "wait" | "cancel",
-	jobs: TrackedJobLike[],
+	jobs: AsyncJob[],
 	cancelOutcomes: CancelOutcome[],
 	agents: AgentActivitySnapshot[] = [],
 	options: JobResultOptions = {},
 ): AgentToolResult<CoordinationDetails> {
-	// Deduplicate by id (cancelled jobs may also appear in the watched set).
-	const seen = new Set<string>();
-	const uniqueJobs = jobs.filter(j => {
-		if (seen.has(j.id)) return false;
-		seen.add(j.id);
-		return true;
-	});
-	const jobResults = snapshotJobs(session, uniqueJobs);
-	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
-	const watchedByWait = new Set(
-		op === "wait"
-			? jobResults
-					.filter(job => !alreadyConsumed.has(job.id) && manager.isDeliverySuppressed(job.id))
-					.map(job => job.id)
-			: [],
-	);
+	const owner = captureJobOwner(session, options.owner);
+	const uniqueJobs = new Map<ResultId, AsyncJob>();
+	if (owner) {
+		for (const job of jobs) {
+			const current = manager.getJob(job.id, { owner, identity: job });
+			const owned =
+				current ?? (job.ownerBinding && sameResultOwner(job.ownerBinding.owner, owner) ? job : undefined);
+			if (owned) uniqueJobs.set(owned.resultId, owned);
+		}
+	}
+	const receipt = options.toolCallReceipt;
+	const claims = new Map<ResultId, ResultPayload>();
+	const alreadyConsumed = new Set<ResultId>();
+	const watchedByWait = new Set<ResultId>();
+	const deliverySuperseded = new Set<ResultId>();
+	try {
+		if (owner) {
+			for (const job of uniqueJobs.values()) {
+				if (job.status !== "completed" && job.status !== "failed") continue;
+				if (manager.isJobResultConsumed(job)) {
+					alreadyConsumed.add(job.resultId);
+					continue;
+				}
+				if (!receipt) continue;
+				if (op === "wait" && manager.isDeliverySuppressed(job)) watchedByWait.add(job.resultId);
+				if (manager.isDeliveryPending(job)) deliverySuperseded.add(job.resultId);
+				const payload = claimJobForReceipt(manager, receipt, job, op, owner, (details, payload) =>
+					stripJobResult(details, job.id, payload, options.detailsKey),
+				);
+				if (payload) claims.set(job.resultId, payload);
+			}
+		}
+		return renderJobReport(
+			session,
+			op,
+			[...uniqueJobs.values()],
+			cancelOutcomes,
+			agents,
+			options,
+			claims,
+			alreadyConsumed,
+			watchedByWait,
+			deliverySuperseded,
+		);
+	} catch (error) {
+		for (const resultId of claims.keys()) receipt?.unregister(resultId);
+		throw error;
+	}
+}
 
-	manager.consumeJobResults(jobResults.filter(j => j.status !== "running").map(j => j.id));
-
-	// Read AFTER `consumeJobResults`: that call is what supersedes a queued push,
-	// so reading before it would always miss the jobs this snapshot handed over
-	// and the line would promise a follow-up that cannot arrive (#16135 review).
-	const deliverySuperseded = new Set(
-		jobResults.filter(job => manager.isDeliverySuperseded(job.id)).map(job => job.id),
-	);
-
-	const completed = jobResults.filter(j => j.status !== "running");
-	const running = jobResults.filter(j => j.status === "running");
+function renderJobReport(
+	session: ToolSession,
+	op: "wait" | "cancel",
+	jobs: AsyncJob[],
+	cancelOutcomes: CancelOutcome[],
+	agents: AgentActivitySnapshot[],
+	options: JobResultOptions,
+	claimed: ReadonlyMap<ResultId, ResultPayload>,
+	alreadyConsumed: ReadonlySet<ResultId>,
+	watchedByWait: ReadonlySet<ResultId>,
+	deliverySuperseded: ReadonlySet<ResultId>,
+): AgentToolResult<CoordinationDetails> {
+	const jobResults = snapshotJobs(session, jobs, claimed);
+	const rows = jobResults.map((snapshot, index) => ({ snapshot, resultId: jobs[index].resultId }));
+	const completed = rows.filter(({ snapshot }) => snapshot.status !== "running");
+	const running = jobResults.filter(job => job.status === "running");
 
 	const lines: string[] = [];
 
@@ -419,35 +480,37 @@ export function buildJobResult(
 
 	if (completed.length > 0) {
 		lines.push(`## Completed (${completed.length})\n`);
-		for (const j of completed) {
-			lines.push(`### ${j.id} [${j.type}] — ${j.status}`);
-			if (j.intent) lines.push(`Intent: ${j.intent}`);
-			lines.push(`Label: ${j.label}`);
+		for (const { snapshot: j, resultId } of completed) {
+			const segment = [`### ${j.id} [${j.type}] — ${j.status}`];
+			if (j.intent) segment.push(`Intent: ${j.intent}`);
+			segment.push(`Label: ${j.label}`);
 			const handles = taskAgentHandles(j.id, j, j.agentUrlId);
 			if (handles) {
-				lines.push(
+				segment.push(
 					handles === "agent"
 						? `Agent: agent://${j.agentUrlId}, history://${j.agentUrlId}`
 						: `Agent: history://${j.agentUrlId}`,
 				);
 			}
 			if (j.status !== "cancelled") {
-				lines.push(
+				segment.push(
 					describeDelivery(
 						j,
 						op,
 						options,
-						alreadyConsumed.has(j.id),
-						deliverySuperseded.has(j.id),
-						watchedByWait.has(j.id),
+						resultId,
+						claimed.has(resultId),
+						alreadyConsumed.has(resultId),
+						deliverySuperseded.has(resultId),
+						watchedByWait.has(resultId),
 					),
 				);
 			}
 			if (j.resultText) {
-				lines.push("```", j.resultText, "```");
+				segment.push("```", j.resultText, "```");
 			}
 			if (j.errorText) {
-				lines.push(`Error: ${j.errorText}`);
+				segment.push(`Error: ${j.errorText}`);
 			}
 			if (j.structured) {
 				const hasData = Object.hasOwn(j.structured, "data");
@@ -459,13 +522,15 @@ export function buildJobResult(
 				// to `agent://<id>` instead (PR #10625 review).
 				if (hasData)
 					header += `; full payload at agent://${j.agentUrlId}, fields via agent://${j.agentUrlId}/<field>`;
-				lines.push(header);
+				segment.push(header);
 				if (j.structured.status !== "valid") {
 					const block = renderStructuredJson(j.structured);
-					if (block) lines.push("```json", block, "```");
+					if (block) segment.push("```json", block, "```");
 				}
 			}
-			lines.push("");
+			const text = segment.join("\n");
+			if (claimed.has(resultId)) options.toolCallReceipt?.present(resultId, text);
+			lines.push(text, "");
 		}
 	}
 
@@ -512,32 +577,36 @@ export function buildJobResult(
 export async function executeCancel(
 	session: ToolSession,
 	manager: AsyncJobManagerApi,
-	ownerId: string | undefined,
-	ids: string[],
-	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string> } = {},
+	owner: ResultOwnerIdentity | undefined,
+	targets: readonly { id: string; identity?: ResultIdentity }[],
+	options: Pick<JobResultOptions, "startedAtMs" | "settledAtEntry" | "toolCallReceipt" | "detailsKey"> = {},
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	// Same rule as `wait`: a job that settled after this call began is one this
 	// call is handing over, not a lost completion push (#16052). The caller may
 	// pass its own start time — `write proc://<id>/kill` awaits a broker lookup
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
-	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
+	const settledAtEntry = options.settledAtEntry ?? (owner ? settledJobIds(manager, owner) : undefined);
 	const cancelOutcomes: CancelOutcome[] = [];
-	for (const id of ids) {
-		const existing = manager.getJob(id);
-		if (!existing || existing.ownerId !== ownerId) {
-			// No job by this id (or it belongs to another agent): a budget-aborted
-			// keep-alive subagent lives on as a jobless registration long after its
-			// job row is reaped, so let cancel reach the agent registration too.
-			cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id));
+	const jobs: AsyncJob[] = [];
+	for (const { id, identity } of targets) {
+		if (!owner || !captureJobOwner(session, owner)) break;
+		const existing = identity ? manager.getJob(id, { owner, identity }) : undefined;
+		if (!identity) {
+			cancelOutcomes.push(await cancelAgentRegistration(session, owner.agentId, id));
 			continue;
 		}
+		if (!existing) {
+			cancelOutcomes.push({ id, status: "not_found", message: `Background job not found: ${id}` });
+			continue;
+		}
+		jobs.push(existing);
 		if (existing.status !== "running") {
 			// The job row settled but may still be inside the retention window.
 			// The agent registration behind it (job id == agent id for task
 			// spawns) can outlive the row as an idle/parked zombie — try the
 			// registration kill before reporting the row as already done.
-			const regOutcome = await cancelAgentRegistration(session, ownerId, id);
+			const regOutcome = await cancelAgentRegistration(session, owner.agentId, existing.agentId ?? id);
 			cancelOutcomes.push(
 				regOutcome.status === "cancelled"
 					? regOutcome
@@ -550,16 +619,19 @@ export async function executeCancel(
 			continue;
 		}
 		// The owner's cancel stops the job's run: a subagent of the job reads its kind from the reason.
-		const cancelled = manager.cancel(id, { ownerId }, plainTurnAbortReason("stop"));
+		const cancelled = manager.cancel(id, { owner, identity: existing }, plainTurnAbortReason("stop"));
 		cancelOutcomes.push(
 			cancelled
 				? { id, status: "cancelled", message: `Cancelled background job ${id}.` }
 				: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
 		);
 	}
-	return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
+	return buildJobResult(session, manager, "cancel", jobs, cancelOutcomes, [], {
 		startedAtMs: callStartedAt,
 		settledAtEntry,
+		owner,
+		toolCallReceipt: options.toolCallReceipt,
+		detailsKey: options.detailsKey,
 	});
 }
 

@@ -26,6 +26,7 @@ export * from "./speculative-execution";
 export * from "./telemetry";
 // Thinking selectors
 export * from "./thinking";
+export * from "./tool-call-receipt";
 // Tool-context augmentation
 export * from "./tool-context";
 // Per-call tool execution deadline

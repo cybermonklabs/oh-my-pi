@@ -104,6 +104,8 @@ export interface JobSnapshot {
 	 * turn's output; undefined where the body does not report it.
 	 */
 	agentOutputPublished?: boolean;
+	/** The ID of the parent's journal entry that recorded this exact run as owed. */
+	durableRunId?: string;
 	/**
 	 * The subagents whose results a settled job's result hands over (a work pool's workers): a
 	 * snapshot that lists the job hands them over with it.

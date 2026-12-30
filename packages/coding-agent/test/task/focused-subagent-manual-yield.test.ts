@@ -15,11 +15,16 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 const AGENT_ID = "FocusedYield";
 const PARENT_ID = "Main";
@@ -97,7 +102,12 @@ function resultForLatestPrompt(messages: ReadonlyArray<{ role: string; content: 
 }
 
 /** Starts an idle child with an accepted result and records subsequent parent deliveries. */
-async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured?: boolean; enableIrc?: boolean }) {
+async function spawnKeptAliveChild(options?: {
+	handler?: MockHandler;
+	structured?: boolean;
+	enableIrc?: boolean;
+	parentStorage?: FileSessionStorage;
+}) {
 	// Under the isolated HOME: project discovery walks up from cwd and stops at os.homedir(). On Windows
 	// os.tmpdir() lives under the real home, so a cwd outside the fake HOME would walk into the real
 	// ~/.omp and load the developer's installed plugins as project plugins.
@@ -122,13 +132,47 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	const parent = options?.parentStorage
+		? (
+				await createAgentSession({
+					cwd,
+					authStorage,
+					modelRegistry,
+					model: mock,
+					sessionManager: SessionManager.create(cwd, path.join(root, "parent-sessions"), options.parentStorage),
+					settings: Settings.isolated({
+						"task.agentIdleTtlMs": 0,
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						"todo.enabled": false,
+						"todo.reminders": false,
+						"advisor.enabled": false,
+						"autolearn.enabled": false,
+					}),
+					toolNames: ["read"],
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					rules: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+				})
+			).session
+		: undefined;
+	const childJobs = parent?.asyncJobManager ?? manager;
 
 	const deliveries: string[] = [];
 	const firstDelivery = Promise.withResolvers<string>();
-	const unregisterSink = manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
-		deliveries.push(text);
-		firstDelivery.resolve(text);
-	});
+	const unregisterSink = parent
+		? () => {}
+		: manager.registerDeliverySink(resultOwner(PARENT_ID), (_jobId, text, _job, receipt) => {
+				deliveries.push(text);
+				firstDelivery.resolve(text);
+				return commitOffer(manager, receipt);
+			});
 	const close = (): void => {
 		unregisterSink();
 		authStorage.close();
@@ -142,7 +186,7 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 			index: 0,
 			id: AGENT_ID,
 			parentAgentId: PARENT_ID,
-			asyncJobManager: manager,
+			asyncJobManager: childJobs,
 			structured: options?.structured,
 			modelOverride: "mock/mock-model",
 			authStorage,
@@ -162,6 +206,7 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 		});
 		expect(result.exitCode).toBe(0);
 	} catch (error) {
+		await parent?.dispose();
 		close();
 		throw error;
 	}
@@ -170,10 +215,20 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 	else expect(await Bun.file(artifact).text()).toContain("initial result");
 	const session = AgentRegistry.global().get(AGENT_ID)?.session;
 	if (!session) {
+		await parent?.dispose();
 		close();
 		throw new Error("kept-alive subagent has no live session");
 	}
-	return { session: localSession(session), artifact, deliveries, firstDelivery: firstDelivery.promise, close, mock };
+	return {
+		session: localSession(session),
+		artifact,
+		deliveries,
+		firstDelivery: firstDelivery.promise,
+		close,
+		mock,
+		parent,
+		childJobs,
+	};
 }
 
 it("a focused manual prompt's yield rewrites the artifact and notifies the parent", async () => {
@@ -348,3 +403,144 @@ for (const source of ["queued steering", "async completion"] as const) {
 		}
 	}, 15_000);
 }
+
+class ParentWitnessStorage extends FileSessionStorage {
+	readonly entered = Promise.withResolvers<void>();
+	readonly reply = Promise.withResolvers<void>();
+
+	override async writeTextAtomic(
+		file: string,
+		body: string,
+		options?: { commitGuard?: () => boolean },
+	): Promise<void> {
+		if (body.includes('"unrelated pending marker"')) {
+			this.entered.resolve();
+			await this.reply.promise;
+			throw new Error("refuse unrelated marker publication");
+		}
+		await super.writeTextAtomic(file, body, options);
+	}
+}
+
+async function focusedDeliveriesAt(parent: AgentSession, file: string, text: string): Promise<number> {
+	if (parent.sessionManager.getSessionFile() === file) await parent.sessionManager.flush();
+	const records = Bun.JSONL.parse(await Bun.file(file).text()) as Array<{
+		type?: string;
+		customType?: string;
+		content?: unknown;
+	}>;
+	return records.filter(
+		entry =>
+			entry.type === "custom_message" &&
+			entry.customType === "async-result" &&
+			JSON.stringify(entry.content).includes(text),
+	).length;
+}
+
+it.each([false, true])(
+	"Eval parent capture sends the focused child result only to the originally opened parent (staged leaf=%s)",
+	async staged => {
+		const started = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const resultText = "FINAL: the focused worker found the blue ledger.";
+		const storage = new ParentWitnessStorage();
+		const child = await spawnKeptAliveChild({
+			structured: false,
+			parentStorage: storage,
+			handler: async context => {
+				const text = JSON.stringify(context.messages);
+				if (text.includes("focus on the ledger")) {
+					started.resolve();
+					await answer.promise;
+					return { content: [resultText] };
+				}
+				return { content: ["INITIAL_FINAL"] };
+			},
+		});
+		const parent = child.parent;
+		if (!parent) throw new Error("Expected a real parent session");
+		const journal = parent.sessionManager;
+		const confirmed = journal.appendMessage({
+			role: "user",
+			content: "Confirmed parent history.",
+			timestamp: Date.now(),
+		});
+		await journal.ensureOnDisk();
+		await journal.flush();
+		const outgoing = journal.getSessionFile();
+		if (!outgoing) throw new Error("Expected the original parent journal");
+		const originalJournal = journal.getJournal();
+		const target = SessionManager.create(journal.getCwd(), path.dirname(outgoing));
+		target.appendMessage({ role: "user", content: "A different conversation.", timestamp: Date.now() });
+		await target.ensureOnDisk();
+		const later = target.getSessionFile();
+		await target.close();
+		if (!later) throw new Error("Expected an independent replacement journal");
+		const marker = staged
+			? journal
+					.appendEntriesAtomically(() =>
+						journal.appendCustomEntry("eval-agent-job", {
+							agentId: "Unrelated",
+							state: "delivered",
+							note: "unrelated pending marker",
+						}),
+					)
+					.then(
+						() => "committed",
+						error => String(error),
+					)
+			: undefined;
+		let prompt: Promise<boolean> | undefined;
+		try {
+			if (marker) {
+				const publication = await Promise.race([storage.entered.promise.then(() => "held"), marker]);
+				expect(publication).toBe("held");
+				expect(journal.getLeafId()).not.toBe(confirmed);
+			}
+			const publish = child.childJobs.publishCompleted.bind(child.childJobs);
+			const published: string[] = [];
+			vi.spyOn(child.childJobs, "publishCompleted").mockImplementation((type, label, result, options) => {
+				const jobId = publish(type, label, result, options);
+				if (result.text.includes(resultText)) published.push(jobId);
+				return jobId;
+			});
+			prompt = child.session.prompt("focus on the ledger");
+			await Promise.race([
+				started.promise,
+				prompt.then(() => {
+					throw new Error("The focused turn exited before the model was held");
+				}),
+			]);
+			expect(child.childJobs.getRunningJobs({ ownerId: PARENT_ID })).toEqual([]);
+			expect(
+				journal
+					.getBranch()
+					.filter(entry => entry.type === "custom" && JSON.stringify(entry.data)?.includes(AGENT_ID)),
+			).toEqual([]);
+			if (marker) {
+				storage.reply.resolve();
+				expect(await marker).toContain("refuse unrelated marker publication");
+				expect(journal.getEntry(confirmed)).toBeDefined();
+				expect(await Bun.file(outgoing).text()).not.toContain("unrelated pending marker");
+			}
+			expect(await parent.switchSession(later, { keepModel: true })).toBe(true);
+			answer.resolve();
+			await prompt;
+			await child.session.waitForIrcReplies();
+			expect(published).toHaveLength(1);
+			await parent.settleAsyncWork();
+			expect(await focusedDeliveriesAt(parent, later, resultText)).toBe(0);
+			expect(await parent.switchSession(outgoing, { keepModel: true })).toBe(true);
+			expect(parent.sessionManager.getJournal()).not.toBe(originalJournal);
+			await parent.settleAsyncWork();
+			expect(await focusedDeliveriesAt(parent, outgoing, resultText)).toBe(1);
+		} finally {
+			storage.reply.resolve();
+			answer.resolve();
+			await marker;
+			await prompt;
+			await parent.dispose();
+			child.close();
+		}
+	},
+);

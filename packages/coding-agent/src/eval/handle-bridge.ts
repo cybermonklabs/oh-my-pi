@@ -1,13 +1,23 @@
+import type { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { isRecord, truncate } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, type AsyncJobManagerApi, agentProgress } from "../async";
+import {
+	type JobIncarnation,
+	type ResultId,
+	type ResultIdentity,
+	type ResultOwnerIdentity,
+	type ResultPayload,
+	sameResultOwner,
+} from "../async/result-custody";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { recordHandovers } from "./agent-job-records";
+import { claimEvalHandover, evalHandoverCall } from "./agent-job-records";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type CompletionAttempt, getCompletionHandle, type CompletionHandleEntry } from "./completion-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
+import type { EvalResultReplies } from "./result-replies";
 
 /** Synthetic bridge name reserved for waiting on eval handles. */
 export const EVAL_WAIT_BRIDGE_NAME = "__wait__";
@@ -20,32 +30,42 @@ export type EvalHandleKind = "agent" | "completion";
 export type EvalHandleState = "running" | "completed" | "failed" | "cancelled";
 
 /** Stable process-local reference sent by eval runtimes. */
-export interface EvalHandleRef {
-	kind: EvalHandleKind;
+export interface EvalAgentHandleRef extends ResultIdentity {
+	kind: "agent";
 	id: string;
+	agentId: string;
 }
 
+type EvalCompletionHandleRef = { kind: "completion"; id: string };
+export type EvalHandleRef = EvalAgentHandleRef | EvalCompletionHandleRef;
+
 /** Current or terminal state returned to an eval handle. */
-export interface EvalHandleSnapshot extends EvalHandleRef {
+export type EvalHandleSnapshot = EvalHandleRef & {
 	status: EvalHandleState;
 	text?: string;
 	data?: unknown;
 	error?: string;
+	/** A settled result owned by another reply, or still pending delivery. */
+	delivery?: string;
 	/** Completion fallback attempts; only on `__status__` snapshots. */
 	attempts?: CompletionAttempt[];
-}
+};
 
 interface EvalHandleBridgeOptions {
 	session: ToolSession;
 	signal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/** Receives the agent handles whose settled results a call hands the cell, and when it handed them over. */
-	onAgentResults?: (results: Array<{ id: string; handedAt: number }>) => void;
+	toolCallReceipt?: ToolCallReceipt;
+	resultReplies?: EvalResultReplies;
 }
 
-type ResolvedHandle =
-	| { ref: EvalHandleRef; job: AsyncJob; manager: AsyncJobManagerApi }
-	| { ref: EvalHandleRef; completion: CompletionHandleEntry };
+type ResolvedAgentHandle = {
+	ref: EvalAgentHandleRef;
+	job: AsyncJob;
+	manager: AsyncJobManagerApi;
+	owner: ResultOwnerIdentity;
+};
+type ResolvedHandle = ResolvedAgentHandle | { ref: EvalCompletionHandleRef; completion: CompletionHandleEntry };
 
 function parseRef(value: unknown): EvalHandleRef {
 	if (!isRecord(value)) throw new ToolError("handle must be an object with kind and id");
@@ -53,7 +73,19 @@ function parseRef(value: unknown): EvalHandleRef {
 	if ((kind !== "agent" && kind !== "completion") || typeof id !== "string" || id.length === 0) {
 		throw new ToolError("handle must contain kind agent|completion and a non-empty id");
 	}
-	return { kind, id };
+	if (kind === "completion") return { kind, id };
+	const { agentId, jobIncarnation, resultId } = value;
+	if (
+		typeof agentId !== "string" ||
+		!agentId ||
+		typeof jobIncarnation !== "string" ||
+		!jobIncarnation ||
+		typeof resultId !== "string" ||
+		!resultId
+	) {
+		throw new ToolError("agent handle requires its agent address and exact result identity");
+	}
+	return { kind, id, agentId, jobIncarnation: jobIncarnation as JobIncarnation, resultId: resultId as ResultId };
 }
 
 function parseRefs(args: unknown): { items: EvalHandleRef[]; timeoutMs?: number } {
@@ -73,15 +105,18 @@ function parseSingleRef(args: unknown): EvalHandleRef {
 	return parseRef(args.item);
 }
 
+function expired(handle: EvalAgentHandleRef): string {
+	return `unknown agent handle ${handle.id}; result expired — read agent://${handle.agentId}`;
+}
+
 function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): ResolvedHandle {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	if (ref.kind === "agent") {
 		const manager = options.session.asyncJobManager;
-		const job = manager?.getJob(ref.id);
-		if (!manager || !job || job.ownerId !== ownerId) {
-			throw new ToolError(`unknown agent handle ${ref.id}; result expired — read agent://${ref.id}`);
-		}
-		return { ref, job, manager };
+		const owner = options.session.captureResultOwnerBinding?.()?.owner;
+		const job = owner && manager?.getJob(ref.id, { owner, identity: ref });
+		if (!manager || !owner || !job || job.agentId !== ref.agentId) throw new ToolError(expired(ref));
+		return { ref, job, manager, owner };
 	}
 	const completion = getCompletionHandle(ref.id);
 	if (!completion || completion.ownerId !== ownerId) {
@@ -90,17 +125,10 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 	return { ref, completion };
 }
 
-function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnapshot {
-	if (job.status === "running") return { ...ref, status: "running" };
-	if (job.status === "failed") {
-		return { ...ref, status: "failed", error: job.errorText || "Agent failed" };
-	}
-	if (job.status === "cancelled") {
-		return { ...ref, status: "cancelled", error: job.errorText || job.resultText || "Agent cancelled" };
-	}
-
-	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: job.resultText ?? "" };
-	const evalResult = job.latestDetails?.evalResult;
+function agentSnapshot(ref: EvalAgentHandleRef, payload: ResultPayload): EvalHandleSnapshot {
+	if (payload.status === "failed") return { ...ref, status: "failed", error: payload.text || "Agent failed" };
+	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: payload.text };
+	const evalResult = payload.latestDetails?.evalResult;
 	if (isRecord(evalResult)) {
 		if (typeof evalResult.text === "string") snapshot.text = evalResult.text;
 		if (Object.hasOwn(evalResult, "data")) snapshot.data = evalResult.data;
@@ -122,12 +150,6 @@ function completionSnapshot(ref: EvalHandleRef, entry: CompletionHandleEntry): E
 	return snapshot;
 }
 
-function snapshot(resolved: ResolvedHandle): EvalHandleSnapshot {
-	return "job" in resolved
-		? agentSnapshot(resolved.ref, resolved.job)
-		: completionSnapshot(resolved.ref, resolved.completion);
-}
-
 /**
  * Cancel a handle's work with `reason`. An agent's job aborts with it too, so its subagent
  * reads the kind of the abort ({@link turnAbortKind}): a cell stopped by its turn's stop, or
@@ -135,7 +157,7 @@ function snapshot(resolved: ResolvedHandle): EvalHandleSnapshot {
  */
 function cancelResolved(resolved: ResolvedHandle, reason?: unknown): boolean {
 	if ("job" in resolved) {
-		return resolved.manager.cancel(resolved.job.id, { ownerId: resolved.job.ownerId }, reason);
+		return resolved.manager.cancel(resolved.job.id, { owner: resolved.owner, identity: resolved.ref }, reason);
 	}
 	if (resolved.completion.settled) return false;
 	resolved.completion.controller.abort(reason);
@@ -171,7 +193,7 @@ function emitProgress(
 	previousProgress: unknown,
 ): unknown {
 	if (!emitStatus || !("job" in resolved)) return previousProgress;
-	const id = resolved.job.agentId ?? resolved.job.id;
+	const id = resolved.ref.agentId;
 	const progress = agentProgress(resolved.job.latestDetails, id);
 	if (!progress || progress === previousProgress) return previousProgress;
 	const task = typeof progress.assignment === "string" ? progress.assignment : progress.task;
@@ -233,83 +255,159 @@ async function waitForSettlement(
 	}
 }
 
-/** Wait for agent/completion handles and consume settled agent job deliveries. */
+/** Wait for handles and prepare an exact handover for each available agent result. */
 export async function runEvalWait(
 	args: unknown,
 	options: EvalHandleBridgeOptions,
 ): Promise<{ items: EvalHandleSnapshot[] }> {
 	const { items, timeoutMs } = parseRefs(args);
-	const resolved = items.map(item => resolveHandle(item, options));
-	// Worker job rows are snapshots: re-read each row when it settles, before
-	// another handle can hold this wait open past the row's retention.
-	const refresh = (handle: ResolvedHandle): void => {
-		if ("job" in handle) handle.job = handle.manager.getJob(handle.ref.id) ?? handle.job;
-	};
-	for (const handle of resolved) {
-		if ("job" in handle) void handle.job.promise.then(() => refresh(handle));
+	const ownerAtStart = options.session.captureResultOwnerBinding?.()?.owner;
+	const seen = new Map<ResultId, number>();
+	const snapshots: Array<EvalHandleSnapshot | null | undefined> = items.map((ref, index) => {
+		if (ref.kind !== "agent" || !ownerAtStart) return undefined;
+		// Resolve repeated handles once, while retaining their places in the reply.
+		if (seen.has(ref.resultId)) return null;
+		seen.set(ref.resultId, index);
+		const callId = evalHandoverCall(options.session, ref, ownerAtStart);
+		const retained = options.resultReplies?.readRetained(ref, ownerAtStart);
+		return (
+			retained ?? (callId ? { ...ref, status: "completed", delivery: `delivered in call ${callId}` } : undefined)
+		);
+	});
+	const unresolved = items.flatMap((ref, index) =>
+		snapshots[index] === undefined ? [{ index, handle: resolveHandle(ref, options) }] : [],
+	);
+	const resolved = unresolved.map(({ handle }) => handle);
+	const agents = resolved.filter((handle): handle is ResolvedAgentHandle => "job" in handle);
+	const alreadyClaimed = new Set<ResultId>();
+	for (const { ref, manager } of agents) {
+		// Keep this wait status-only if it entered while another attempt owned the result.
+		if (manager.getResultCustodyState(ref)?.kind === "adopted") alreadyClaimed.add(ref.resultId);
 	}
+	const manager = options.session.asyncJobManager;
+	const watched = agents.map(handle => handle.ref);
+	if (watched.length > 0) manager?.watchJobs(watched);
+	// A worker's row is a snapshot. Save the exact settled row before another handle outlives its retention.
+	const refresh = (handle: ResolvedHandle): void => {
+		if (!("job" in handle)) return;
+		const next = handle.manager.getJob(handle.ref.id, { owner: handle.owner, identity: handle.ref });
+		if (next?.agentId === handle.ref.agentId) handle.job = next;
+	};
+	for (const handle of agents)
+		void handle.job.promise.then(
+			() => refresh(handle),
+			() => {},
+		);
 	const emittedProgress = new Map<string, unknown>();
 	const emitLatestProgress = (handle: ResolvedHandle): void => {
 		if (!options.emitStatus || !("job" in handle)) return;
 		refresh(handle);
-		const progress = emitProgress(handle, options.emitStatus, emittedProgress.get(handle.ref.id));
-		if (progress) emittedProgress.set(handle.ref.id, progress);
+		const progress = emitProgress(handle, options.emitStatus, emittedProgress.get(handle.ref.jobIncarnation));
+		if (progress) emittedProgress.set(handle.ref.jobIncarnation, progress);
 	};
-	return await withBridgeTimeoutPause(
-		options.emitStatus,
-		async () => {
-			for (const handle of resolved) emitLatestProgress(handle);
-			const interval = setInterval(() => {
+	try {
+		return await withBridgeTimeoutPause(
+			options.emitStatus,
+			async () => {
 				for (const handle of resolved) emitLatestProgress(handle);
-			}, 1_000);
-			interval.unref?.();
-			let outcome: "settled" | "timeout" | "aborted";
-			// An untimed wait keeps the eval call open until every awaited agent
-			// finishes: no message to the caller lands before then.
-			const waiter = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
-			const awaits = (options.session.agentRegistry ?? AgentRegistry.global()).awaits;
-			const releaseHolds =
-				timeoutMs === undefined
-					? resolved.flatMap(handle =>
-							"job" in handle && handle.job.agentId
-								? [awaits.hold(waiter, [handle.job.agentId], { interruptible: false })]
-								: [],
-						)
-					: [];
-			try {
-				outcome = await waitForSettlement(resolved, timeoutMs, options.signal);
-			} finally {
-				clearInterval(interval);
-				for (const release of releaseHolds) release();
-			}
-			for (const handle of resolved) {
-				refresh(handle);
-				emitLatestProgress(handle);
-			}
-			if (outcome === "aborted") {
-				for (const handle of resolved) cancelResolved(handle, options.signal?.reason);
-				await Promise.allSettled(
-					resolved.map(handle => ("job" in handle ? handle.job.promise : handle.completion.promise)),
-				);
-				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
-			}
-			const snapshots = resolved.map(snapshot);
-			const settled = resolved.flatMap((handle): Array<Extract<ResolvedHandle, { job: unknown }>> =>
-				"job" in handle && handle.job.status !== "running" ? [handle] : [],
-			);
-			const runs = settled.map(handle => ({ agentId: handle.job.agentId ?? handle.job.id, jobId: handle.job.id }));
-			// `delivered` reaches the disk before the cell gets the results: a process that goes away in between
-			// leaves `delivered`, which `omp --restore` never runs again. Each run is named with when its result
-			// first reached the cell, however often the cell waits on it.
-			const handedAt = await recordHandovers(options.session, runs);
-			const manager = options.session.asyncJobManager;
-			if (manager && settled.length > 0) manager.consumeJobResults(settled.map(handle => handle.ref.id));
-			if (runs.length > 0)
-				options.onAgentResults?.(runs.map((run, index) => ({ id: run.agentId, handedAt: handedAt[index]! })));
-			return { items: snapshots };
-		},
-		resolved.some(handle => "job" in handle) ? { deferExternalAbort: true } : undefined,
-	);
+				const interval = setInterval(() => {
+					for (const handle of resolved) emitLatestProgress(handle);
+				}, 1_000);
+				interval.unref?.();
+				let outcome: "settled" | "timeout" | "aborted";
+				// An untimed wait keeps the eval call open until every awaited agent
+				// finishes: no message to the caller lands before then.
+				const waiter = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+				const awaits = (options.session.agentRegistry ?? AgentRegistry.global()).awaits;
+				const releaseHolds =
+					timeoutMs === undefined
+						? resolved.flatMap(handle =>
+								"job" in handle && handle.job.agentId
+									? [awaits.hold(waiter, [handle.job.agentId], { interruptible: false })]
+									: [],
+							)
+						: [];
+				try {
+					outcome = await waitForSettlement(resolved, timeoutMs, options.signal);
+				} finally {
+					clearInterval(interval);
+					for (const release of releaseHolds) release();
+				}
+				for (const handle of resolved) {
+					refresh(handle);
+					emitLatestProgress(handle);
+				}
+				if (outcome === "aborted") {
+					for (const handle of resolved) cancelResolved(handle, options.signal?.reason);
+					await Promise.allSettled(
+						resolved.map(handle => ("job" in handle ? handle.job.promise : handle.completion.promise)),
+					);
+					throw new ToolAbortError(undefined, { cause: options.signal?.reason });
+				}
+				options.signal?.throwIfAborted();
+				const currentOwner = options.session.captureResultOwnerBinding?.()?.owner;
+				const current = !!ownerAtStart && !!currentOwner && sameResultOwner(ownerAtStart, currentOwner);
+				const receipt = options.toolCallReceipt;
+				const registered: ResultId[] = [];
+				try {
+					for (const { index, handle } of unresolved) {
+						if ("completion" in handle) {
+							snapshots[index] = completionSnapshot(handle.ref, handle.completion);
+							continue;
+						}
+						const { ref, job, manager, owner } = handle;
+						const { status } = job;
+						if (status === "running" || status === "cancelled") {
+							snapshots[index] = { ...ref, status };
+							continue;
+						}
+						const callId = current ? evalHandoverCall(options.session, ref, owner) : undefined;
+						const payload =
+							current && !callId && !alreadyClaimed.has(ref.resultId)
+								? claimEvalHandover(receipt, manager, ref, owner, job.id, "eval:wait")
+								: undefined;
+						if (!payload) {
+							snapshots[index] = {
+								...ref,
+								status,
+								delivery: callId ? `delivered in call ${callId}` : "Result pending delivery",
+							};
+							continue;
+						}
+						registered.push(ref.resultId);
+						const snapshot = agentSnapshot(ref, payload);
+						receipt?.present(ref.resultId, JSON.stringify(snapshot));
+						snapshots[index] = snapshot;
+					}
+				} catch (error) {
+					for (const id of registered) receipt?.unregister(id);
+					throw error;
+				}
+				return {
+					items: items.map((ref, index) => {
+						if (ref.kind === "agent" && !current) {
+							return { ...ref, status: "completed", delivery: "Result pending delivery" };
+						}
+						if (ref.kind === "agent" && snapshots[index] === null) {
+							const original = snapshots[seen.get(ref.resultId)!]!;
+							if (original.status === "running" || original.status === "cancelled") {
+								return { ...ref, status: original.status };
+							}
+							return {
+								...ref,
+								status: original.status,
+								delivery: original.delivery ?? "Result pending delivery",
+							};
+						}
+						return snapshots[index]!;
+					}),
+				};
+			},
+			agents.length ? { deferExternalAbort: true } : undefined,
+		);
+	} finally {
+		if (watched.length > 0) manager?.unwatchJobs(watched);
+	}
 }
 
 /**
@@ -319,8 +417,9 @@ export async function runEvalWait(
  */
 export function runEvalStatus(args: unknown, options: EvalHandleBridgeOptions): EvalHandleSnapshot {
 	const resolved = resolveHandle(parseSingleRef(args), options);
-	const result = snapshot(resolved);
-	if ("completion" in resolved) result.attempts = resolved.completion.attempts.map(attempt => ({ ...attempt }));
+	if ("job" in resolved) return { ...resolved.ref, status: resolved.job.status };
+	const result = completionSnapshot(resolved.ref, resolved.completion);
+	result.attempts = resolved.completion.attempts.map(attempt => ({ ...attempt }));
 	return result;
 }
 

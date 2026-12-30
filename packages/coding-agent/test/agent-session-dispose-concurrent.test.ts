@@ -13,6 +13,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { testUnownedJobManager } from "./helpers/async-result-owner";
 
 async function flushMicrotasks(): Promise<void> {
 	await Promise.resolve();
@@ -108,6 +109,7 @@ describe("AgentSession concurrent disposal", () => {
 		// which disposes with `ownedJobsEnd: "stop"`) must NOT tag its owned jobs as shutdown, or
 		// nested children would be rediscovered as parked instead of terminal.
 		const shared = new AsyncJobManager({ maxRunningJobs: 1 });
+		const current = createSession(undefined, { agentId: "Sub", asyncJobManager: shared });
 		const started = Promise.withResolvers<void>();
 		let abortReason: unknown;
 		shared.register(
@@ -129,7 +131,6 @@ describe("AgentSession concurrent disposal", () => {
 			},
 			{ ownerId: "Sub", agentId: "NestedChild" },
 		);
-		const current = createSession(undefined, { agentId: "Sub", asyncJobManager: shared });
 
 		await started.promise;
 		await current.dispose({ ownedJobsEnd: "stop" });
@@ -141,7 +142,7 @@ describe("AgentSession concurrent disposal", () => {
 	});
 
 	it("starts independent writers together and closes persistence after their barrier", async () => {
-		const owned = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 1_000, onJobComplete: () => {} });
+		const owned = testUnownedJobManager({ maxRunningJobs: 1, retentionMs: 1_000 });
 		const asyncGate = Promise.withResolvers<void>();
 		const hindsightGate = Promise.withResolvers<void>();
 		const mnemopiGate = Promise.withResolvers<void>();
@@ -225,7 +226,7 @@ describe("AgentSession concurrent disposal", () => {
 
 	it("clears the owned async manager when its dispose rejects", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const owned = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 1_000, onJobComplete: () => {} });
+		const owned = testUnownedJobManager({ maxRunningJobs: 1, retentionMs: 1_000 });
 		vi.spyOn(owned, "dispose").mockRejectedValue(new Error("async dispose failed"));
 		AsyncJobManager.setInstance(owned);
 		const current = createSession(owned);

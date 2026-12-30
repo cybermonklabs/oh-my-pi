@@ -30,6 +30,7 @@ import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { commitOffer } from "./helpers/async-result-owner";
 
 type Answer = "observe" | "continue" | "block";
 type Family = "openai-responses" | "anthropic-messages";
@@ -720,11 +721,11 @@ const asyncWait: Case = {
 		expect(passCount(f)).toBe(0);
 		const waiting = end(TARGET, true, true);
 		expect(f.events).toEqual([waiting]);
-		jobs.acknowledgeDeliveries([held.id]);
+		jobs.watchJobs([held.job]);
 		held.finish();
 		await held.job.promise;
 		await idle(f);
-		expect(jobs.isDeliverySuppressed(held.id)).toBe(true);
+		expect(jobs.isDeliverySuppressed(held.job)).toBe(true);
 		verify(f, answer, "allowed", 1, TARGET, [waiting]);
 	},
 };
@@ -737,7 +738,12 @@ const deliveredAsyncWait: Case = {
 		cleanups.push(() => jobs.dispose().then(() => undefined));
 		const f = await setup([reply(TARGET), reply(FOLLOW_UP)], answer, { jobs });
 		const received = Promise.withResolvers<string>();
-		cleanups.push(jobs.registerDeliverySink("Main", (_jobId, text) => received.resolve(text)));
+		cleanups.push(
+			jobs.registerDeliverySink(f.session.captureResultOwnerBinding()!, (_jobId, text, _job, receipt) => {
+				received.resolve(text);
+				return commitOffer(jobs, receipt);
+			}),
+		);
 		const held = holdOwnedJob(jobs);
 		await prompt(f);
 		const waiting = end(TARGET, true, true);
@@ -772,7 +778,7 @@ for (const suppressDelivery of [false, true]) {
 		expect(passCount(f)).toBe(0);
 		expect(f.events).toEqual([waiting]);
 
-		if (suppressDelivery) jobs.acknowledgeDeliveries([held.id]);
+		if (suppressDelivery) jobs.watchJobs([held.job]);
 		held.finish();
 		await held.job.promise;
 		await f.session.settleAsyncWork();
@@ -1055,7 +1061,7 @@ it.each(settleCompactionStops)("passes the compacted history after %s", async ro
 	}
 	if (held && jobs) {
 		expect(f.events).toEqual([end(TARGET, true, true)]);
-		jobs.acknowledgeDeliveries([held.id]);
+		jobs.watchJobs([held.job]);
 		held.finish();
 		await held.job.promise;
 		await idle(f);
@@ -1272,7 +1278,7 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 		},
 	);
 
-	jobs.acknowledgeDeliveries([held.id]);
+	jobs.watchJobs([held.job]);
 	held.finish();
 	await held.job.promise;
 	await reached(hookEntered.promise, "the deferred stop hook");

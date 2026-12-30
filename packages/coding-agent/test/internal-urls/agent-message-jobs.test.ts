@@ -9,6 +9,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 let manager: AsyncJobManager;
 let notices: string[];
@@ -23,15 +24,18 @@ beforeEach(() => {
 	otherNotices = [];
 	manager = new AsyncJobManager({
 		maxRunningJobs: 8,
-		onJobComplete: (_id, text) => {
+		onJobComplete: (_id, text, _job, receipt) => {
 			otherNotices.push(text);
+			return commitOffer(manager, receipt);
 		},
 	});
-	manager.registerDeliverySink("Main", (_id, text) => {
+	manager.registerDeliverySink(resultOwner("Main"), (_id, text, _job, receipt) => {
 		notices.push(text);
+		return commitOffer(manager, receipt);
 	});
-	manager.registerDeliverySink("Other", (_id, text) => {
+	manager.registerDeliverySink(resultOwner("Other"), (_id, text, _job, receipt) => {
 		otherNotices.push(text);
+		return commitOffer(manager, receipt);
 	});
 });
 

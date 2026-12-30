@@ -28,6 +28,7 @@ import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { WriteTool } from "../../src/tools/write";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -268,7 +269,7 @@ const probe: AgentsProbe = {
 		return result.details?.message?.jobId;
 	},
 	registerPeerNoticeSink: async (manager, ownerId) => {
-		manager.registerDeliverySink(ownerId, () => {});
+		manager.registerDeliverySink(resultOwner(ownerId), (_id, _text, _job, receipt) => commitOffer(manager, receipt));
 	},
 	grab: async id => {
 		const ref = AgentRegistry.global().get(id);

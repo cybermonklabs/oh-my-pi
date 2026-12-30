@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { AsyncJobManager } from "../../src/async/job-manager";
+import { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
+import type { AsyncJobManager } from "../../src/async/job-manager";
 import type { ToolSession } from "../../src/tools";
 import { VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
+import { attachTestResultOwner, commitOffer, currentResult, testJobManager } from "../helpers/async-result-owner";
 
 const OWNER = "test-owner";
 const WORKER = "test-worker";
@@ -18,7 +20,10 @@ let session: ToolSession;
 function startTurn(options?: { onDelivery?: (jobId: string, text: string) => void }): TestTurn {
 	const completion = Promise.withResolvers<string>();
 	if (options?.onDelivery) {
-		manager.registerDeliverySink(OWNER, options.onDelivery);
+		attachTestResultOwner(manager, OWNER, (id, text, _job, receipt) => {
+			options.onDelivery?.(id, text);
+			return commitOffer(manager, receipt);
+		});
 	}
 	const jobId = manager.register(
 		"task",
@@ -36,17 +41,22 @@ function startTurn(options?: { onDelivery?: (jobId: string, text: string) => voi
 		},
 		{ ownerId: OWNER },
 	);
-	VibeSessionRegistry.global().registerRecordForTests({ id: WORKER, ownerId: OWNER, jobId });
+	VibeSessionRegistry.global().registerRecordForTests({
+		id: WORKER,
+		ownerId: OWNER,
+		job: currentResult(manager, jobId),
+	});
 	return { jobId, complete: completion.resolve };
 }
 
 beforeEach(() => {
-	manager = new AsyncJobManager({});
+	manager = testJobManager(OWNER);
 	session = {
 		getAgentId: () => OWNER,
 		getSessionId: () => "test-parent-session",
 		getSessionFile: () => null,
 		asyncJobManager: manager,
+		captureResultOwnerBinding: () => manager.getResultOwnerBinding(OWNER),
 	} as unknown as ToolSession;
 });
 
@@ -72,16 +82,20 @@ describe("vibe wait completion classification", () => {
 
 	it("returns a settled worker result instead of timing out", async () => {
 		const turn = startTurn();
-		const pending = VibeSessionRegistry.global().wait(session, { timeoutMs: 1_000 });
+		const toolCallReceipt = new ToolCallReceipt("vibe-wait");
+		const pending = new VibeWaitTool(session).execute("vibe-wait", { timeout: 1 }, undefined, undefined, {
+			toolCallReceipt,
+		});
 		turn.complete("worker result");
 
 		const outcome = await pending;
-
-		expect(outcome.timedOut).toBe(false);
-		expect(outcome.settled).toEqual([
-			{ id: WORKER, jobId: turn.jobId, status: "completed", resultText: "worker result" },
-		]);
-		expect(manager.isJobResultConsumed(turn.jobId)).toBe(true);
+		expect(outcome.details?.wait?.timedOut).toBe(false);
+		expect(outcome.details?.wait?.settled).toMatchObject([{ id: WORKER, jobId: turn.jobId, status: "completed" }]);
+		expect(outcome.content).toContainEqual({ type: "text", text: expect.stringContaining("worker result") });
+		const job = currentResult(manager, turn.jobId);
+		expect(manager.isJobResultConsumed(job)).toBe(false);
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(outcome))).toBe(true);
+		expect(manager.isJobResultConsumed(job)).toBe(true);
 	});
 
 	it("does not render an abort as an elapsed wait window, even with a long timeout", async () => {

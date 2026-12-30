@@ -5,16 +5,29 @@
  * instead, and can emit invalid JSON once truncated at 4k), and any result
  * carrying data must advertise the `agent://<id>` handle (PR #10625 review).
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
+import type { AsyncJob, AsyncJobManager, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { currentResult, testJobManager } from "../helpers/async-result-owner";
 
 const SELF_ID = "Main";
+const managers = new Set<AsyncJobManager>();
+
+function makeJobManager(): AsyncJobManager {
+	const manager = testJobManager(SELF_ID);
+	managers.add(manager);
+	return manager;
+}
+
+async function disposeManagers(): Promise<void> {
+	await Promise.all([...managers].map(manager => manager.dispose({ timeoutMs: 0 })));
+	managers.clear();
+}
 
 function makeSession(manager: AsyncJobManager): ToolSession {
 	const stub = {
@@ -28,9 +41,17 @@ function makeSession(manager: AsyncJobManager): ToolSession {
 		agentRegistry: AgentRegistry.global(),
 		asyncJobManager: manager,
 		getAgentId: () => SELF_ID,
+		captureResultOwnerBinding: () => manager.getResultOwnerBinding(SELF_ID),
 	};
 	// Structurally-partial test session: snapshot rendering only touches these fields.
 	return stub as unknown as ToolSession;
+}
+
+function renderForegroundJobs(manager: AsyncJobManager, jobs: AsyncJob[]) {
+	const toolCallReceipt = new ToolCallReceipt("render-wait");
+	const result = buildJobResult(makeSession(manager), manager, "wait", jobs, [], [], { toolCallReceipt });
+	expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
+	return result;
 }
 
 /** Register a job that immediately settles with the given text + structured payload. */
@@ -49,13 +70,14 @@ describe("wait structured output rendering", () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 	});
-	afterEach(() => {
+	afterEach(async () => {
+		await disposeManagers();
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 	});
 
 	test("a schema-valid result advertises the agent:// pointer instead of inlining JSON", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const jobId = registerSettledJob(
 			manager,
 			"ValidJob",
@@ -65,7 +87,7 @@ describe("wait structured output rendering", () => {
 		);
 		await manager.getJob(jobId)!.promise;
 
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
+		const result = renderForegroundJobs(manager, [manager.getJob(jobId)!]);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Structured output: schema valid");
@@ -76,7 +98,7 @@ describe("wait structured output rendering", () => {
 	});
 
 	test("a schema-invalid result keeps the truncated JSON preview alongside the pointer", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const jobId = registerSettledJob(
 			manager,
 			"InvalidJob",
@@ -86,7 +108,7 @@ describe("wait structured output rendering", () => {
 		);
 		await manager.getJob(jobId)!.promise;
 
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
+		const result = renderForegroundJobs(manager, [manager.getJob(jobId)!]);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Structured output: schema invalid: missing field");
@@ -99,7 +121,7 @@ describe("wait structured output rendering", () => {
 		// Production 2026-09-21: the delivery read `Structured output: schema
 		// invalid: Anthropic stream envelope error: ...` with the half-streamed
 		// prose as a JSON preview. No payload existed to judge.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const error = "Anthropic stream envelope error: stream ended before message_stop";
 		const jobId = registerSettledJob(
 			manager,
@@ -110,7 +132,7 @@ describe("wait structured output rendering", () => {
 		);
 		await manager.getJob(jobId)!.promise;
 
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
+		const result = renderForegroundJobs(manager, [manager.getJob(jobId)!]);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain(`Structured output: unavailable: ${error}`);
@@ -124,7 +146,7 @@ describe("wait structured output rendering", () => {
 		// A task job can reuse a vibe turn's job id, forcing the manager to
 		// suffix `jobId` (e.g. `Foo` -> `Foo-2`) while the task's artifacts
 		// are still written under its own agent id.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const { promise: hangs } = Promise.withResolvers<AsyncJobRunResult>();
 		manager.register("task", "collider", async () => hangs, { ownerId: SELF_ID, id: "Foo" });
 		const jobId = registerSettledJob(
@@ -136,7 +158,7 @@ describe("wait structured output rendering", () => {
 		);
 		expect(jobId).not.toBe("Foo");
 		await manager.getJob(jobId)!.promise;
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
+		const result = renderForegroundJobs(manager, [manager.getJob(jobId)!]);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain(`full payload at agent://Foo,`);
@@ -147,7 +169,7 @@ describe("wait structured output rendering", () => {
 		// turn's job is retained, the manager suffixes the new one (`Quick-2`).
 		// `agent://Quick-2` and `history://Quick-2` do not resolve, so the
 		// completed block must name the agent's own id.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const first = manager.register("task", "Quick", async () => ({ text: "DONE1" }), {
 			ownerId: SELF_ID,
 			id: "Quick",
@@ -161,7 +183,7 @@ describe("wait structured output rendering", () => {
 		});
 		expect(jobId).toBe("Quick-2");
 		await manager.getJob(jobId)!.promise;
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
+		const result = renderForegroundJobs(manager, [manager.getJob(jobId)!]);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("### Quick-2 [task]");
@@ -174,7 +196,7 @@ describe("wait structured output rendering", () => {
 		// the previous turn's output, and a cancelled /tan clone is unregistered
 		// with none, so `agent://` would answer with another turn's output or
 		// not at all; only the transcript is this turn's record.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const first = manager.register("task", "Quick", async () => ({ text: "DONE1" }), {
 			ownerId: SELF_ID,
 			id: "Quick",
@@ -205,7 +227,7 @@ describe("wait structured output rendering", () => {
 		await manager.getJob(cancelledId)!.promise;
 		const jobs = [manager.getJob(failedId)!, manager.getJob(cancelledId)!];
 		expect(jobs.map(job => job.status)).toEqual(["failed", "cancelled"]);
-		const result = buildJobResult(makeSession(manager), manager, "wait", jobs, []);
+		const result = renderForegroundJobs(manager, jobs);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Agent: history://Quick");
@@ -218,7 +240,7 @@ describe("wait structured output rendering", () => {
 		// A woken agent that neither yields nor reports a message result ends
 		// its turn completed, but `finalizeRunResult` writes no new `Quick.md`,
 		// so `agent://Quick` still holds the previous turn's output.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const first = manager.register("task", "Quick", async () => ({ text: "DONE1" }), {
 			ownerId: SELF_ID,
 			id: "Quick",
@@ -234,7 +256,7 @@ describe("wait structured output rendering", () => {
 		expect(jobId).toBe("Quick-2");
 		await manager.getJob(jobId)!.promise;
 		expect(manager.getJob(jobId)!.status).toBe("completed");
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
+		const result = renderForegroundJobs(manager, [manager.getJob(jobId)!]);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Agent: history://Quick");
@@ -242,7 +264,7 @@ describe("wait structured output rendering", () => {
 	});
 
 	test("distinguishes jobs watched by wait from un-watched snapshot recoveries", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const watchedJobId = registerSettledJob(
 			manager,
 			"WatchedJob",
@@ -250,11 +272,12 @@ describe("wait structured output rendering", () => {
 			{ source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
 			"WatchedJob",
 		);
-		manager.watchJobs([watchedJobId]);
-		await manager.getJob(watchedJobId)!.promise;
+		const watchedJob = currentResult(manager, watchedJobId);
+		manager.watchJobs([watchedJob]);
+		await watchedJob.promise;
 
-		const watchedResult = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(watchedJobId)!], []);
-		manager.unwatchJobs([watchedJobId]);
+		const watchedResult = renderForegroundJobs(manager, [watchedJob]);
+		manager.unwatchJobs([watchedJob]);
 		const watchedText = watchedResult.content[0]?.type === "text" ? watchedResult.content[0].text : "";
 		expect(watchedText).toContain("Delivery: delivered directly to wait.");
 
@@ -265,16 +288,21 @@ describe("wait structured output rendering", () => {
 			{ source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
 			"UnwatchedJob",
 		);
-		await manager.getJob(unwatchedJobId)!.promise;
-		const unwatchedResult = buildJobResult(
-			makeSession(manager),
-			manager,
-			"wait",
-			[manager.getJob(unwatchedJobId)!],
-			[],
-		);
+		const unwatchedJob = currentResult(manager, unwatchedJobId);
+		await unwatchedJob.promise;
+		const pending = manager.isDeliveryPending.bind(manager);
+		// A live attachment currently schedules every claimable result. Exercise the report's no-push input directly.
+		const pendingSpy = vi
+			.spyOn(manager, "isDeliveryPending")
+			.mockImplementation(identity =>
+				identity.resultId === unwatchedJob.resultId && identity.jobIncarnation === unwatchedJob.jobIncarnation
+					? false
+					: pending(identity),
+			);
+		const unwatchedResult = renderForegroundJobs(manager, [unwatchedJob]);
 		const unwatchedText = unwatchedResult.content[0]?.type === "text" ? unwatchedResult.content[0].text : "";
 		expect(unwatchedText).toContain("Delivery: not auto-delivered; recovered by this snapshot.");
+		pendingSpy.mockRestore();
 	});
 });
 
@@ -285,8 +313,9 @@ describe("running task progress in wait and jobs rows", () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 	});
-	afterEach(() => {
+	afterEach(async () => {
 		for (const pending of pendingRuns.splice(0)) pending.resolve({ text: "done" });
+		await disposeManagers();
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 	});
@@ -330,7 +359,7 @@ describe("running task progress in wait and jobs rows", () => {
 	}
 
 	test("#given a running task job with progress #when wait renders #then the Still Running row carries duration, requests, cost, context and stage", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const jobId = await registerRunningJob(manager, "task", "AcpSurface", progress);
 
 		const row = renderText(manager, [jobId])
@@ -345,7 +374,7 @@ describe("running task progress in wait and jobs rows", () => {
 	});
 
 	test("#given a running bash job and a running task job without a progress record #when wait renders #then both rows are exactly the id, type and label", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const bashId = await registerRunningJob(manager, "bash", "bun test");
 		const taskId = await registerRunningJob(manager, "task", "Quiet");
 
@@ -357,7 +386,7 @@ describe("running task progress in wait and jobs rows", () => {
 	});
 
 	test("#given a batch job whose job id collided #when wait renders #then its row shows its own agent's progress, not the batch's first record", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		// A running job already holds `Beta`, so the batch's Beta job is registered as `Beta-2`
 		// while its agent id (and its progress record's id) stays `Beta`.
 		const holder = Promise.withResolvers<AsyncJobRunResult>();
@@ -391,7 +420,7 @@ describe("running task progress in wait and jobs rows", () => {
 	});
 
 	test("#given a running task whose cost is below one cent #when wait renders #then the cost reads <$0.01, not $0.00", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const jobId = await registerRunningJob(manager, "task", "Cheap", { requests: 2, cost: 0.0031 });
 
 		const row = renderText(manager, [jobId])

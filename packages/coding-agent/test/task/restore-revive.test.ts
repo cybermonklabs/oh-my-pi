@@ -31,6 +31,7 @@ import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { restoringSessionManager } from "../helpers/restoring-session-manager";
+import { commitOffer, resultOwner } from "../helpers/async-result-owner";
 
 const AGENT_ID = "Restored";
 const MOCK_API_SOURCE = "test/restore-revive";
@@ -229,8 +230,9 @@ async function restoreInterruptedChild(
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
-	manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => {
+	manager.registerDeliverySink(resultOwner(MAIN_AGENT_ID), (_jobId, text, _job, receipt) => {
 		delivered.resolve(text);
+		return commitOffer(manager, receipt);
 	});
 
 	let releaseRescan: (() => Promise<void>) | undefined;

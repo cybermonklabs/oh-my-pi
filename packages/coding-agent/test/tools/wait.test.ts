@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import { type Agent, type AgentMessage, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, TOOL_INTERRUPT_ABORT_REASON, ToolCallReceipt } from "@oh-my-pi/pi-agent-core";
 import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { ResultDeliveryOutcome } from "@oh-my-pi/pi-coding-agent/async/result-custody";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -16,6 +17,15 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { attachTestResultOwner, commitOffer, currentResult, testJobManager } from "../helpers/async-result-owner";
+
+const managers = new Set<AsyncJobManager>();
+
+function makeJobManager(...args: Parameters<typeof testJobManager>): AsyncJobManager {
+	const manager = testJobManager(...args);
+	managers.add(manager);
+	return manager;
+}
 
 function session(manager?: AsyncJobManager, agentId = "Main", launch = false): ToolSession {
 	return {
@@ -24,6 +34,7 @@ function session(manager?: AsyncJobManager, agentId = "Main", launch = false): T
 		agentRegistry: AgentRegistry.global(),
 		asyncJobManager: manager,
 		getAgentId: () => agentId,
+		captureResultOwnerBinding: () => manager?.getResultOwnerBinding(agentId),
 	} as unknown as ToolSession;
 }
 
@@ -74,45 +85,52 @@ describe("wait", () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 	});
-	afterEach(() => {
+	afterEach(async () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
+		await Promise.all([...managers].map(manager => manager.dispose({ timeoutMs: 0 })));
+		managers.clear();
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 	});
 
 	test("a settling job is recovered once, suppressing its async duplicate", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const { promise, resolve } = Promise.withResolvers<string>();
 		const id = manager.register("bash", "build", async () => promise, { ownerId: "Main" });
-		const waiting = new WaitTool(session(manager)).execute("wait-1", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-1");
+		const waiting = new WaitTool(session(manager)).execute("wait-1", {}, undefined, undefined, { toolCallReceipt });
 		resolve("build complete");
 		const result = await waiting;
 		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "build complete" });
-		expect(manager.isJobResultConsumed(id)).toBe(true);
-		expect(manager.isDeliverySuppressed(id)).toBe(true);
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
+		expect(manager.isJobResultConsumed(currentResult(manager, id))).toBe(true);
+		expect(manager.isDeliverySuppressed(currentResult(manager, id))).toBe(true);
 	});
 
 	// Fake timers freeze the settle window: a wait that ends without the clock advancing added no delay.
 	test("jobs finishing moments apart are reported by one wait", async () => {
 		vi.useFakeTimers();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const a = Promise.withResolvers<string>();
 		const b = Promise.withResolvers<string>();
 		const first = manager.register("bash", "a", async () => a.promise, { ownerId: "Main" });
 		const second = manager.register("bash", "b", async () => b.promise, { ownerId: "Main" });
-		const waiting = new WaitTool(session(manager)).execute("wait-1", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-1");
+		const waiting = new WaitTool(session(manager)).execute("wait-1", {}, undefined, undefined, { toolCallReceipt });
 		a.resolve("a done");
 		await flushMicrotasks();
 		b.resolve("b done");
-		const jobs = (await waiting).details?.jobs ?? [];
+		const result = await waiting;
+		const jobs = result.details?.jobs ?? [];
 		expect(jobs.find(job => job.id === first)).toMatchObject({ status: "completed", resultText: "a done" });
 		expect(jobs.find(job => job.id === second)).toMatchObject({ status: "completed", resultText: "b done" });
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 	});
 
 	test("a job still running past the settle window does not hold the settled one back", async () => {
 		vi.useFakeTimers();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const slow = Promise.withResolvers<string>();
 		const done = manager.register("bash", "a", async () => "a done", { ownerId: "Main" });
 		const running = manager.register("bash", "b", async () => slow.promise, { ownerId: "Main" });
@@ -133,7 +151,7 @@ describe("wait", () => {
 
 	test("a single job adds no settle delay", async () => {
 		vi.useFakeTimers();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const id = manager.register("bash", "a", async () => "a done", { ownerId: "Main" });
 		const result = await new WaitTool(session(manager)).execute("wait-1", {});
 		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed" });
@@ -141,7 +159,7 @@ describe("wait", () => {
 
 	test("back-to-back idle waits climb the ladder and, from the 10s rung on, send the agent back to work", async () => {
 		vi.useFakeTimers();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const build = Promise.withResolvers<string>();
 		const id = manager.register("bash", "build", async () => build.promise, { ownerId: "Main" });
 		const tool = new WaitTool(session(manager));
@@ -164,7 +182,7 @@ describe("wait", () => {
 
 	test("news or a minute away from wait restarts the ladder at the floor", async () => {
 		vi.useFakeTimers();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const build = Promise.withResolvers<string>();
 		manager.register("bash", "build", async () => build.promise, { ownerId: "Main" });
 		const tool = new WaitTool(session(manager));
@@ -174,12 +192,15 @@ describe("wait", () => {
 		await elapse(tool, 10_000);
 		const lint = Promise.withResolvers<string>();
 		manager.register("bash", "lint", async () => lint.promise, { ownerId: "Main" });
-		const woke = tool.execute("wait-news", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-news");
+		const woke = tool.execute("wait-news", {}, undefined, undefined, { toolCallReceipt });
 		await flushMicrotasks();
 		lint.resolve("clean");
 		await flushMicrotasks();
 		vi.advanceTimersByTime(1_500);
-		expect((await woke).useless).toBeUndefined();
+		const result = await woke;
+		expect(result.useless).toBeUndefined();
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 		expect(notice(await elapse(tool, 5_000))).toBeUndefined();
 		build.resolve("done");
 	});
@@ -189,16 +210,20 @@ describe("wait", () => {
 		// The old wording ("not auto-delivered; recovered by this snapshot") read
 		// as a lost completion push and produced delivery-reliability reports
 		// (#16052).
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const { promise, resolve } = Promise.withResolvers<string>();
 		manager.register("bash", "build", async () => promise, { ownerId: "Main" });
-		const waiting = new WaitTool(session(manager)).execute("wait-during", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-during");
+		const waiting = new WaitTool(session(manager)).execute("wait-during", {}, undefined, undefined, {
+			toolCallReceipt,
+		});
 		resolve("build complete");
 		const result = await waiting;
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Delivery: delivered by this wait");
 		expect(text).not.toContain("not auto-delivered");
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 	});
 
 	test("reports a push this snapshot superseded instead of one still on the way", async () => {
@@ -207,21 +232,24 @@ describe("wait", () => {
 		// supersedes that push — the follow-up cannot arrive, and saying it is
 		// "still on the way" would make the model expect a duplicate (#16135
 		// review). A sink that never resolves pins the queued push.
-		const parked = Promise.withResolvers<void>();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		manager.registerDeliverySink("Main", () => parked.promise);
+		const parked = Promise.withResolvers<ResultDeliveryOutcome>();
+		const manager = makeJobManager("Main", () => parked.promise);
 		const id = manager.register("bash", "queued", async () => "queued result", { ownerId: "Main" });
 		await manager.getJob(id)?.promise;
-		expect(manager.isDeliveryPending(id)).toBe(true);
+		expect(manager.isDeliveryPending(currentResult(manager, id))).toBe(true);
 
-		const result = await new WaitTool(session(manager)).execute("wait-pending", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-pending");
+		const result = await new WaitTool(session(manager)).execute("wait-pending", {}, undefined, undefined, {
+			toolCallReceipt,
+		});
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Delivery: handed over by this snapshot");
 		expect(text).toContain("superseded its queued completion push");
 		expect(text).not.toContain("still on the way");
 		expect(text).not.toContain("not auto-delivered");
-		parked.resolve();
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
+		parked.resolve({ kind: "declined", reason: "foreground wait received the result" });
 	});
 
 	test("reports a watched job's in-flight push as superseded, not missed", async () => {
@@ -229,43 +257,59 @@ describe("wait", () => {
 		// watching suppresses new enqueue attempts, not a delivery already
 		// queued or in flight. Treating it as lost mislabels the result this
 		// snapshot hands over (#18635).
-		const parked = Promise.withResolvers<void>();
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		manager.registerDeliverySink("Main", () => parked.promise);
+		const parked = Promise.withResolvers<ResultDeliveryOutcome>();
+		const manager = makeJobManager("Main", () => parked.promise);
 		const id = manager.register("bash", "watched", async () => "watched result", { ownerId: "Main" });
 		await manager.getJob(id)?.promise;
-		expect(manager.isDeliveryPending(id)).toBe(true);
+		expect(manager.isDeliveryPending(currentResult(manager, id))).toBe(true);
 
-		manager.watchJobs([id]);
-		expect(manager.isDeliveryPending(id)).toBe(true);
+		const watched = currentResult(manager, id);
+		manager.watchJobs([watched]);
+		expect(manager.isDeliveryPending(currentResult(manager, id))).toBe(true);
 
-		const result = buildJobResult(session(manager), manager, "wait", [manager.getJob(id)!], [], [], {
+		const toolCallReceipt = new ToolCallReceipt("wait-watched");
+		const result = buildJobResult(session(manager), manager, "wait", [watched], [], [], {
 			startedAtMs: Date.now(),
-			settledAtEntry: new Set([id]),
+			settledAtEntry: new Set([watched.resultId]),
+			toolCallReceipt,
 		});
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Delivery: handed over by this snapshot");
 		expect(text).toContain("superseded its queued completion push");
 		expect(text).not.toContain("not auto-delivered");
-		parked.resolve();
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
+		manager.unwatchJobs([watched]);
+		parked.resolve({ kind: "declined", reason: "foreground wait received the result" });
 	});
 
 	test("keeps the missed-push wording, with the age, for a result that settled before the wait", async () => {
 		// A genuinely late result: it settled before this call began with no push
 		// on the way. The label must stay honest and say how long it had waited.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const id = manager.register("bash", "earlier", async () => "done earlier", { ownerId: "Main" });
 		await manager.getJob(id)?.promise;
-		const job = manager.getJob(id)!;
+		const job = currentResult(manager, id);
 		job.endTime = Date.now() - 5_000;
+		// Exercise the renderer with a claimable result and no pending push. A live
+		// attachment currently schedules every result it can receive.
+		const pending = manager.isDeliveryPending.bind(manager);
+		vi.spyOn(manager, "isDeliveryPending").mockImplementation(identity =>
+			identity.resultId === job.resultId && identity.jobIncarnation === job.jobIncarnation
+				? false
+				: pending(identity),
+		);
 
-		const result = await new WaitTool(session(manager)).execute("wait-late", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-late");
+		const result = await new WaitTool(session(manager)).execute("wait-late", {}, undefined, undefined, {
+			toolCallReceipt,
+		});
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
 		expect(text).toContain("Delivery: not auto-delivered; recovered by this snapshot");
 		expect(text).toMatch(/already finished \d+(ms|\.\ds) before this call/);
 		expect(text).not.toContain("delivered by this wait");
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 	});
 
 	test("finds nothing to wait for in a subagent whose only running work is its parent's job on it", async () => {
@@ -281,8 +325,9 @@ describe("wait", () => {
 			status: "running",
 		});
 		// Subagents share the process job manager with their owner.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const childRun = Promise.withResolvers<string>();
+		attachTestResultOwner(manager, "Child");
 		manager.register("task", "Child", async () => childRun.promise, {
 			id: "Child",
 			agentId: "Child",
@@ -295,10 +340,11 @@ describe("wait", () => {
 	});
 
 	test("an interrupted wait leaves later job completion auto-deliverable", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = new AsyncJobManager({});
 		const delivered: string[] = [];
-		manager.registerDeliverySink("Main", (_id, text) => {
+		attachTestResultOwner(manager, "Main", (_id, text, _job, receipt) => {
 			delivered.push(text);
+			return commitOffer(manager, receipt);
 		});
 		const { promise, resolve } = Promise.withResolvers<string>();
 		manager.register("bash", "still running", async () => promise, { ownerId: "Main" });
@@ -313,10 +359,11 @@ describe("wait", () => {
 	});
 
 	test("a message interrupt returns a non-error result and leaves the completion auto-deliverable", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = new AsyncJobManager({});
 		const delivered: string[] = [];
-		manager.registerDeliverySink("Main", (_id, text) => {
+		attachTestResultOwner(manager, "Main", (_id, text, _job, receipt) => {
 			delivered.push(text);
+			return commitOffer(manager, receipt);
 		});
 		const { promise, resolve } = Promise.withResolvers<string>();
 		manager.register("bash", "still running", async () => promise, { ownerId: "Main" });
@@ -338,9 +385,10 @@ describe("wait", () => {
 		// The owner's sink parks the result like a yield-queue receipt awaiting injection.
 		const injected = Promise.withResolvers<void>();
 		const sinkEntered = Promise.withResolvers<string>();
-		manager.registerDeliverySink("Main", async (_id, text) => {
+		attachTestResultOwner(manager, "Main", async (_id, text, _job, receipt) => {
 			sinkEntered.resolve(text);
 			await injected.promise;
+			return commitOffer(manager, receipt);
 		});
 		const id = manager.register("task", "EchoPeer", async () => "received=kestrel42", {
 			ownerId: "Main",
@@ -348,9 +396,13 @@ describe("wait", () => {
 		});
 		expect(await sinkEntered.promise).toBe("received=kestrel42");
 
-		const result = await new WaitTool(session(manager)).execute("wait-undelivered", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-undelivered");
+		const result = await new WaitTool(session(manager)).execute("wait-undelivered", {}, undefined, undefined, {
+			toolCallReceipt,
+		});
 		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "received=kestrel42" });
-		expect(manager.isDeliverySuppressed(id)).toBe(true);
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
+		expect(manager.isDeliverySuppressed(currentResult(manager, id))).toBe(true);
 		injected.resolve();
 	});
 
@@ -358,7 +410,7 @@ describe("wait", () => {
 		const registry = AgentRegistry.global();
 		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null });
 		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", parentId: "Main", session: null });
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const { promise } = Promise.withResolvers<string>();
 		const id = manager.register("bash", "unfinished", async () => promise, { ownerId: "Main" });
 		const waiting = new WaitTool(session(manager)).execute("wait-3", {});
@@ -404,10 +456,13 @@ describe("wait", () => {
 
 		test("a broadcast and a progress note leave a wait on its own job blocking, and inject after it", async () => {
 			const bridge = streamingMain();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const build = Promise.withResolvers<string>();
 			const id = manager.register("bash", "build", async () => build.promise, { ownerId: "Main" });
-			const waiting = new WaitTool(session(manager)).execute("wait-chatter", {});
+			const toolCallReceipt = new ToolCallReceipt("wait-chatter");
+			const waiting = new WaitTool(session(manager)).execute("wait-chatter", {}, undefined, undefined, {
+				toolCallReceipt,
+			});
 			await IrcBus.global().send({ from: "Peer", to: "Main", body: "editing auth.ts", broadcast: true });
 			await IrcBus.global().send({ from: "Other", to: "Main", body: "halfway", progress: true });
 			expect(await stillPending(waiting)).toBe(true);
@@ -417,6 +472,7 @@ describe("wait", () => {
 			const result = await waiting;
 			expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "built" });
 			expect(result.details?.waited).toBeUndefined();
+			expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 			// Both still reach the caller, as asides at its next step boundary.
 			expect(details(bridge.drainPending())).toMatchObject([
 				{ from: "Peer", message: "editing auth.ts", broadcast: true },
@@ -426,7 +482,7 @@ describe("wait", () => {
 
 		test("a direct message still ends the wait, returning the chatter queued before it, oldest first", async () => {
 			const bridge = streamingMain();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const id = manager.register("bash", "build", async () => Promise.withResolvers<string>().promise, {
 				ownerId: "Main",
 			});
@@ -447,7 +503,7 @@ describe("wait", () => {
 
 		test("returns every message queued before the wait in one result, oldest first", async () => {
 			const bridge = streamingMain();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const id = manager.register("bash", "build", async () => Promise.withResolvers<string>().promise, {
 				ownerId: "Main",
 			});
@@ -468,7 +524,7 @@ describe("wait", () => {
 
 		test("does not return early for chatter alone queued before the wait", async () => {
 			const bridge = streamingMain();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const build = Promise.withResolvers<string>();
 			manager.register("bash", "build", async () => build.promise, { ownerId: "Main" });
 			await IrcBus.global().send({ from: "Peer", to: "Main", body: "editing auth.ts", broadcast: true });
@@ -488,13 +544,23 @@ describe("wait", () => {
 			onCompletion: () => () => {},
 		} as unknown as DaemonBrokerClient;
 		vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(hungBroker);
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const manager = makeJobManager();
 		const { promise, resolve } = Promise.withResolvers<string>();
 		const id = manager.register("bash", "build", async () => promise, { ownerId: "Main" });
-		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-hung-broker", {});
+		const toolCallReceipt = new ToolCallReceipt("wait-hung-broker");
+		const waiting = new WaitTool(session(manager, "Main", true)).execute(
+			"wait-hung-broker",
+			{},
+			undefined,
+			undefined,
+			{
+				toolCallReceipt,
+			},
+		);
 		resolve("build complete");
 		const result = await waiting;
 		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "build complete" });
+		expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 	});
 
 	describe("an interrupt that aborts the service refresh", () => {
@@ -513,20 +579,25 @@ describe("wait", () => {
 			const manager = new AsyncJobManager({});
 			const injected = Promise.withResolvers<void>();
 			const sinkEntered = Promise.withResolvers<void>();
-			manager.registerDeliverySink("Main", async () => {
+			attachTestResultOwner(manager, "Main", async (_id, _text, _job, receipt) => {
 				sinkEntered.resolve();
 				await injected.promise;
+				return commitOffer(manager, receipt);
 			});
 			const id = manager.register("bash", "build", async () => "build complete", { ownerId: "Main" });
 			await sinkEntered.promise;
 			const controller = new AbortController();
 			controller.abort(TOOL_INTERRUPT_ABORT_REASON);
+			const toolCallReceipt = new ToolCallReceipt("interrupted-refresh-settled");
 			const result = await new WaitTool(session(manager, "Main", true)).execute(
 				"interrupted-refresh-settled",
 				{},
 				controller.signal,
+				undefined,
+				{ toolCallReceipt },
 			);
 			expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "build complete" });
+			expect(toolCallReceipt.confirm(toolCallReceipt.decide(result))).toBe(true);
 			injected.resolve();
 		});
 
@@ -549,7 +620,7 @@ describe("wait", () => {
 				onCompletion: () => () => {},
 			} as unknown as DaemonBrokerClient;
 			vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(broker);
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const id = manager.register("bash", "unfinished", async () => Promise.withResolvers<string>().promise, {
 				ownerId: "Main",
 			});
@@ -563,7 +634,7 @@ describe("wait", () => {
 		});
 
 		test("ends as an interrupted wait, as after the refresh, when only running jobs remain", async () => {
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const id = manager.register("bash", "still running", async () => Promise.withResolvers<string>().promise, {
 				ownerId: "Main",
 			});
@@ -732,7 +803,7 @@ describe("wait", () => {
 
 		test("ends once the agent asked starts waiting on the caller's result instead of answering", async () => {
 			registerParentAndChild();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const childRun = registerChildJob(manager);
 			await ask();
 			const waiting = childWait(manager);
@@ -748,7 +819,7 @@ describe("wait", () => {
 
 		test("keeps waiting while the agent asked waits on the caller or other work, whichever ends first", async () => {
 			registerParentAndChild();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const childRun = registerChildJob(manager);
 			const build = Promise.withResolvers<string>();
 			manager.register("bash", "build", async () => build.promise, { ownerId: "Main" });
@@ -838,10 +909,14 @@ describe("wait", () => {
 
 		test("returns at once while the agent asked waits on the caller's eval handle with no timeout", async () => {
 			registerParentAndChild();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const childRun = registerChildJob(manager);
-			const parentSession = { asyncJobManager: manager, getAgentId: () => "Main" } as unknown as ToolSession;
-			const handleWait = runEvalWait({ items: [{ kind: "agent", id: "Child" }] }, { session: parentSession });
+			const parentSession = session(manager);
+			const { id, jobIncarnation, resultId } = currentResult(manager, "Child");
+			const handleWait = runEvalWait(
+				{ items: [{ kind: "agent", id, agentId: "Child", jobIncarnation, resultId }] },
+				{ session: parentSession },
+			);
 			await ask();
 			expect(await idleText(childWait(manager))).toContain("`Main` cannot reply before you finish");
 			childRun.resolve("done");
@@ -850,11 +925,12 @@ describe("wait", () => {
 
 		test("keeps waiting while the agent asked runs a timed eval handle wait on the caller", async () => {
 			registerParentAndChild();
-			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const manager = makeJobManager();
 			const childRun = registerChildJob(manager);
-			const parentSession = { asyncJobManager: manager, getAgentId: () => "Main" } as unknown as ToolSession;
+			const parentSession = session(manager);
+			const { id, jobIncarnation, resultId } = currentResult(manager, "Child");
 			const handleWait = runEvalWait(
-				{ items: [{ kind: "agent", id: "Child" }], timeoutMs: 60_000 },
+				{ items: [{ kind: "agent", id, agentId: "Child", jobIncarnation, resultId }], timeoutMs: 60_000 },
 				{ session: parentSession },
 			);
 			await ask();

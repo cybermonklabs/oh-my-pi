@@ -2,11 +2,15 @@ import {
 	type AgentTool,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	receiptOnlyToolContext,
+	ToolCallReceipt,
+	type ToolCallDecision,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { errorText, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { type ClaimToken, sameResultOwner } from "../../async/result-custody";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
 import { isReplyWrite, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
@@ -17,7 +21,12 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 import { findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
-import { recordEvalAgentJobs, recordHandovers, waitHandedSubagents } from "../agent-job-records";
+import {
+	type EvalResultMarker,
+	recordEvalAgentJobs,
+	recordEvalHandoverCalls,
+	waitHandedSubagents,
+} from "../agent-job-records";
 import { EVAL_BUDGET_BRIDGE_NAME, type EvalBudgetResult, runEvalBudget } from "../budget-bridge";
 import { withBridgeTimeoutPause } from "../bridge-timeout";
 import { EVAL_COMPLETION_BRIDGE_NAME, type EvalCompletionHandleResult, runEvalCompletion } from "../completion-bridge";
@@ -37,6 +46,13 @@ import {
 	runEvalStatus,
 	runEvalWait,
 } from "../handle-bridge";
+import {
+	EVAL_ACCEPT_BRIDGE_NAME,
+	type EvalProvisionalReply,
+	type EvalReplyPublisher,
+	type EvalReplySettlement,
+	type EvalResultReplies,
+} from "../result-replies";
 import type { EvalShadowCellSession } from "../speculation/cell-session";
 import { getActiveEvalShadowCell } from "../speculation/runtime-context";
 import { isEvalBridgeToolCallable } from "../tool-bridge-policy";
@@ -56,7 +72,10 @@ export interface ToolBridgeOptions {
 	session: ToolSession;
 	signal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
+	toolCallId?: string;
 	identity?: RuntimeCallIdentity;
+	resultReplies?: EvalResultReplies;
+	publishAcceptedReply?: EvalReplyPublisher;
 	shadowCell?: EvalShadowCellSession;
 	/**
 	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
@@ -91,9 +110,11 @@ type ToolValue =
 			images?: Omit<ImageContent, "type">[];
 			hasError?: boolean;
 	  };
-function toolResultHasError(result: AgentToolResult): boolean {
-	if (isRecord(result) && result.isError === true) return true;
-	return isRecord(result.details) && result.details.isError === true;
+function toolResultHasError(result: AgentToolResult, toolDetailsIsError?: boolean): boolean {
+	return (
+		(isRecord(result) && result.isError === true) ||
+		(toolDetailsIsError ?? (isRecord(result.details) && result.details.isError === true))
+	);
 }
 
 function getTool(session: ToolSession, name: string): AgentTool {
@@ -190,6 +211,7 @@ export function bridgeValueFromToolResult(
 	result: AgentToolResult,
 	emitStatus?: (event: JsStatusEvent) => void,
 	summarize: StatusSummarizer = summarizeToolResult,
+	toolDetailsIsError?: boolean,
 ): ToolValue {
 	const textBlocks = result.content.filter(
 		(content): content is { type: "text"; text: string } =>
@@ -200,7 +222,7 @@ export function bridgeValueFromToolResult(
 			content.type === "image" && typeof content.mimeType === "string" && typeof content.data === "string",
 	);
 	const text = textBlocks.map(block => block.text).join("");
-	const hasError = toolResultHasError(result);
+	const hasError = toolResultHasError(result, toolDetailsIsError);
 	if (emitStatus) {
 		const event = summarize(name, args, result, text, hasError);
 		if (event) emitStatus(event);
@@ -236,7 +258,143 @@ function waitForSpeculativeClaim<T>(claim: Promise<T>, signal?: AbortSignal): Pr
 	return promise;
 }
 
-export async function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
+const EVAL_CANDIDATE = Symbol("eval candidate");
+
+interface EvalCandidate {
+	[EVAL_CANDIDATE]: AgentToolResult;
+	project(decision: ToolCallDecision): { value: ToolValue; publishEffects?: () => void };
+	hasEffects?: boolean;
+}
+
+async function prepareJobHandover(
+	decision: ToolCallDecision,
+	session: ToolSession,
+): Promise<{ durable: boolean; results: EvalHeldAgentResult[] } | undefined> {
+	const manager = session.asyncJobManager;
+	const now = Date.now();
+	const batch: Array<{ claim: ClaimToken; markers: EvalResultMarker[] }> = [];
+	const results = new Map<string, EvalHeldAgentResult>();
+	for (const entry of decision.claims) {
+		const claim = entry.token as ClaimToken;
+		const runs = manager?.getEvalClaimRuns(claim);
+		if (!runs) return undefined;
+		const markers: EvalResultMarker[] = [];
+		for (const run of runs) {
+			const { agentId, durableRunId, aborted, workerLost } = run;
+			markers.push({ agentId, durableRunId, handedAt: run.handedAt ?? now });
+			results.set(durableRunId, {
+				id: agentId,
+				durableRunId,
+				handedAt: Math.min(run.handedAt ?? now, now),
+				...(aborted ? { aborted } : {}),
+				...(workerLost ? { workerLost } : {}),
+			});
+		}
+		batch.push({ claim, markers });
+	}
+	const durable = batch.some(({ markers }) => markers.length > 0);
+	if (durable && !(await session.acceptEvalResultBatch?.(batch))) return undefined;
+	return { durable, results: [...results.values()] };
+}
+
+export async function callSessionTool(
+	name: string,
+	args: unknown,
+	options: ToolBridgeOptions,
+): Promise<ToolValue | EvalProvisionalReply> {
+	if (name === EVAL_ACCEPT_BRIDGE_NAME) {
+		const replies = options.resultReplies;
+		if (!replies) throw new ToolError("No active eval result reply");
+		return await withBridgeTimeoutPause(
+			options.emitStatus,
+			async () => (await replies.accept(args, options.publishAcceptedReply)) as ToolValue,
+		);
+	}
+	const receipt = new ToolCallReceipt(options.toolCallId ?? `eval-${name}-${crypto.randomUUID()}`);
+	const owner = options.session.captureResultOwnerBinding?.()?.owner;
+	const finallyCallbacks: Array<() => void> = [];
+	const contexts: Array<() => void> = [];
+	let hasEffects = false;
+	let published = false;
+	let held = false;
+	let cleanup: Promise<void> | undefined;
+	// A closed reply registry calls discard synchronously from track().
+	let untrack: (() => void) | undefined = undefined;
+	let loggedDrop = false;
+	const onFinally = (release: () => void): void => {
+		if (cleanup) release();
+		else finallyCallbacks.push(release);
+	};
+	const discard = (): Promise<void> => {
+		const resultIds = receipt.claims.map(claim => claim.resultId);
+		if (!published && !loggedDrop && resultIds.length > 0 && (hasEffects || contexts.length > 0)) {
+			loggedDrop = true;
+			logger.warn("Dropped staged eval reply effects", { toolCallId: receipt.toolCallId, resultIds });
+		}
+		contexts.length = 0;
+		if (cleanup) return cleanup;
+		untrack?.();
+		cleanup = receipt.discard();
+		for (const callback of finallyCallbacks) callback();
+		finallyCallbacks.length = 0;
+		return cleanup;
+	};
+	untrack = options.resultReplies?.track(discard);
+	try {
+		const run = await executeSessionTool(name, args, options, receipt, onFinally, contexts);
+		if (typeof run === "string" || !(EVAL_CANDIDATE in run)) return run;
+		hasEffects = run.hasEffects ?? false;
+		options.signal?.throwIfAborted();
+		const settlement: EvalReplySettlement = {
+			async prepare() {
+				const decision = receipt.decide(run[EVAL_CANDIDATE]);
+				if (decision.kind === "withhold") return () => bridgeValueFromToolResult(name, args, decision.result);
+				const pending = () => bridgeValueFromToolResult(name, args, receipt.pendingDeliveryResult());
+				const currentOwner = () => {
+					const current = options.session.captureResultOwnerBinding?.()?.owner;
+					return owner && current && sameResultOwner(owner, current) && !options.signal?.aborted
+						? owner
+						: undefined;
+				};
+				if (!currentOwner()) return pending;
+				const handover = await prepareJobHandover(decision, options.session);
+				if (!handover) return pending;
+				return publish => {
+					const current = currentOwner();
+					if (!current) return pending();
+					const projection = run.project(decision);
+					const settle = () =>
+						!!currentOwner() && (handover.durable ? receipt.publish(decision) : receipt.confirm(decision));
+					if (!(publish ? publish(projection.value, settle) : settle())) return pending();
+					published = true;
+					recordEvalHandoverCalls(options.session, decision.claims, current, receipt.toolCallId);
+					for (const context of contexts) context();
+					if (handover.results.length > 0) options.onAgentResults?.(handover.results);
+					projection.publishEffects?.();
+					return projection.value;
+				};
+			},
+			discard,
+		};
+		if (options.resultReplies) {
+			const provisional = options.resultReplies.hold(settlement);
+			held = true;
+			return provisional;
+		}
+		return (await settlement.prepare())() as ToolValue;
+	} finally {
+		if (!held) await discard();
+	}
+}
+
+async function executeSessionTool(
+	name: string,
+	args: unknown,
+	options: ToolBridgeOptions,
+	receipt: ToolCallReceipt,
+	onFinally: (release: () => void) => void,
+	contexts: Array<() => void>,
+): Promise<ToolValue | EvalCandidate> {
 	if (name === "__prelude__") {
 		const request = parsePreludeRequest(args);
 		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
@@ -287,7 +445,25 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 		return await runEvalShell(args, options);
 	}
 	if (name === EVAL_WAIT_BRIDGE_NAME) {
-		return await runEvalWait(args, options);
+		const result = await runEvalWait(args, { ...options, toolCallReceipt: receipt });
+		if (!receipt.claims.length) return result;
+		return {
+			[EVAL_CANDIDATE]: { content: result.items.map(item => ({ type: "text", text: JSON.stringify(item) })) },
+			project(decision) {
+				return {
+					value: result,
+					publishEffects() {
+						const accepted = new Set(decision.claims.map(claim => claim.resultId));
+						const owner = options.session.captureResultOwnerBinding?.()?.owner;
+						for (const item of result.items) {
+							if (owner && item.kind === "agent" && !item.delivery && accepted.has(item.resultId)) {
+								options.resultReplies?.retain(item, owner);
+							}
+						}
+					},
+				};
+			},
+		};
 	}
 	if (name === EVAL_STATUS_BRIDGE_NAME) {
 		return runEvalStatus(args, options);
@@ -296,7 +472,20 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 		return runEvalCancel(args, options);
 	}
 	if (name === EVAL_WORKPOOL_BRIDGE_NAME) {
-		return await runEvalWorkpool(args, options);
+		const result = await runEvalWorkpool(args, {
+			...options,
+			receipt,
+			onFinally,
+		});
+		if (!receipt.claims.length || !("batches" in result) || typeof result.batches === "number") return result;
+		return {
+			[EVAL_CANDIDATE]: {
+				content: result.batches.flatMap(batch =>
+					batch.output === undefined ? [] : [{ type: "text", text: batch.output }],
+				),
+			},
+			project: () => ({ value: result }),
+		};
 	}
 	const tool = getTool(options.session, name);
 	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
@@ -306,7 +495,7 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 		// messages; a bridged call would report success without taking effect.
 		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
 	}
-	const toolCallId = `js-${name}-${crypto.randomUUID()}`;
+	const toolCallId = receipt.toolCallId;
 	// A schema-owned name stays tool data across alternatives. Deleting an
 	// invalid value to make another branch match could select a different operation.
 	// Harness `i` is dropped here exactly as `extractIntent` drops it on the direct
@@ -356,12 +545,19 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
 				}
 			: undefined;
-	// The call's spawns record the `eval` call the cell runs under; a session with no tool context records none.
 	const toolContext = options.session.getToolContext?.();
-	const callContext =
-		toolContext === undefined || options.spawnCallId === undefined
-			? toolContext
-			: { ...toolContext, spawnCallId: options.spawnCallId };
+	// Some embedded sessions have no host context. They still own this call's receipt, and the
+	// receipt-only context still reads as no host context to the tool's wrappers.
+	const callContext = toolContext
+		? { ...toolContext, spawnCallId: options.spawnCallId ?? toolContext.spawnCallId, toolCallReceipt: receipt }
+		: receiptOnlyToolContext(receipt);
+	const addContext = toolContext?.addAdditionalContext;
+	if (addContext) {
+		callContext.addAdditionalContext = text => {
+			if (receipt.claims.length) contexts.push(() => addContext.call(toolContext, text));
+			else addContext.call(toolContext, text);
+		};
+	}
 	try {
 		// A delegated-work tool pauses only the cell's runtime-work watchdog; the turn's
 		// signal still reaches it. Without a status sink the pause wrapper is a no-op.
@@ -375,6 +571,22 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 				}
 			},
 		);
+		if (!receipt.claims.length) {
+			const jobReport = name === "wait" ? result.details : killJobReport(name, result.details);
+			const ended = waitHandedSubagents(jobReport).filter(run => run.aborted || run.workerLost);
+			if (ended.length > 0) {
+				const handedAt = Date.now();
+				options.onAgentResults?.(
+					ended.map(run => ({
+						id: run.agentId,
+						durableRunId: run.durableRunId,
+						aborted: run.aborted,
+						workerLost: run.workerLost,
+						handedAt: Math.min(run.handedAt ?? handedAt, handedAt),
+					})),
+				);
+			}
+		}
 		if (name === "todo") {
 			// A bridged call emits no `todo` toolResult entry, the only thing branch
 			// rehydration reads; without this the in-memory update is lost on the
@@ -404,34 +616,48 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 				);
 			}
 		}
-		// A wait hands the cell its settled jobs' results and consumes them, so no delivery records the
-		// handover: record each subagent's before the cell gets it, and name it in the eval result. A kill
-		// (`tool.write` to `proc://<id>/kill`; the prelude's `write()` rejects protocol paths) of a job that had
-		// settled does the same, and its result is the same job report. Each settled job's report names the
-		// subagents its result hands over too (a work pool's workers, with the time the pool drained, which the
-		// record and the eval result keep). An aborted run is named, not recorded.
-		const jobReport = name === "wait" ? result.details : killJobReport(name, result.details);
-		const handed = waitHandedSubagents(jobReport);
-		if (handed.length > 0) {
-			const settled = handed.filter(run => !run.aborted && !run.workerLost);
-			const handedAt = await recordHandovers(options.session, settled);
-			const at = new Map(settled.map((run, index) => [run, handedAt[index]!]));
-			const now = Date.now();
-			options.onAgentResults?.(
-				handed.map(run => ({
-					id: run.agentId,
-					...(run.aborted ? { aborted: true } : {}),
-					...(run.workerLost ? { workerLost: true } : {}),
-					handedAt: at.get(run) ?? Math.min(run.handedAt ?? now, now),
-				})),
-			);
-		}
 		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
-		if (replies.length > 0) {
-			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
-			for (const text of replies) options.onReply(text);
+		if (replies.length && !options.onReply) throw new ToolError(NO_REPLY_SINK);
+		if (receipt.claims.length) {
+			return {
+				[EVAL_CANDIDATE]: result,
+				hasEffects: replies.length > 0 || !!options.emitStatus,
+				project(decision) {
+					const statuses: JsStatusEvent[] = [];
+					const value = bridgeValueFromToolResult(
+						name,
+						validatedArgs,
+						decision.result,
+						options.emitStatus && (event => statuses.push(event)),
+						summarizeToolResult,
+						receipt.toolDetailsIsError,
+					);
+					return {
+						value,
+						publishEffects() {
+							const acceptedReplies = reply === undefined ? toolResultReplies(decision.result.details) : [reply];
+							for (const text of acceptedReplies) {
+								try {
+									options.onReply?.(text);
+								} catch (error) {
+									logger.warn("Accepted eval reply callback failed", { toolCallId, error: errorText(error) });
+								}
+							}
+							for (const status of statuses) options.emitStatus?.(status);
+						},
+					};
+				},
+			};
 		}
-		return bridgeValueFromToolResult(name, validatedArgs, result, options.emitStatus);
+		for (const text of replies) options.onReply?.(text);
+		return bridgeValueFromToolResult(
+			name,
+			validatedArgs,
+			result,
+			options.emitStatus,
+			summarizeToolResult,
+			receipt.toolDetailsIsError,
+		);
 	} catch (error) {
 		options.emitStatus?.({
 			op: name,

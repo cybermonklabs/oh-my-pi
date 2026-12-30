@@ -1,7 +1,12 @@
 /**
  * CustomToolAdapter wraps CustomTool instances into AgentTool for use with the agent.
  */
-import type { AgentTool, AgentToolUpdateCallback, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentTool,
+	type AgentToolUpdateCallback,
+	hostToolContext,
+	type ToolLoadMode,
+} from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -36,7 +41,7 @@ export class CustomToolAdapter<
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParams>,
 		context?: CustomToolContext,
 	) {
-		return this.tool.execute(toolCallId, params, onUpdate, context ?? this.getContext(), signal);
+		return this.tool.execute(toolCallId, params, onUpdate, hostToolContext(context) ?? this.getContext(), signal);
 	}
 
 	/**

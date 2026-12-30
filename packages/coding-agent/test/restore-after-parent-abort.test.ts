@@ -49,6 +49,7 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { commitOffer, resultOwner } from "./helpers/async-result-owner";
 
 const MOCK_API_SOURCE = "restore-after-parent-abort-test";
 const LOGIN_DISABLED_CAUSE = 'oauth refresh failed: HTTP 400 {"error":"invalid_grant"}';
@@ -341,8 +342,9 @@ async function restoreInNewProcess(
 	const manager = new AsyncJobManager({});
 	cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 	const delivered: string[] = [];
-	manager.registerDeliverySink(MAIN_AGENT_ID, jobId => {
+	manager.registerDeliverySink(resultOwner(MAIN_AGENT_ID), (jobId, _text, _job, receipt) => {
 		delivered.push(jobId);
+		return commitOffer(manager, receipt);
 	});
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => subagentResult(options.id));
 	const restoreTurn = vi.fn(async (_options?: unknown) => false);

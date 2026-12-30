@@ -6,6 +6,7 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	hostToolContext,
 	isNonBlankContext,
 	isToolDeadlineMs,
 	ToolCallDeadline,
@@ -273,9 +274,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// runner is touched — an already-denied tool never emits `tool_call` — while the full gate below
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
 		// newly prompt-gated command and have it run unapproved.
-		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
+		// A caller with no host passes this call's receipt alone, which inherits the runner's settings as no context does.
+		const hostContext = hostToolContext(context);
+		const approvalSettings = hostContext?.settings ?? this.runner.sessionSettings;
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(
-			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
+			hostContext ?? (approvalSettings ? { settings: approvalSettings } : undefined),
 		);
 		// `always-ask-cached` grants for this conversation, shared by the pre-check, the full gate,
 		// and the record after an approval.
@@ -527,6 +530,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
+		const receipt = context?.toolCallReceipt;
 		let executionError: Error | undefined;
 		// A deadline ends the wait and suppresses late updates and context, even if the tool ignores its signal.
 		const executeSignal = deadline ? AbortSignal.any(signal ? [signal, deadline.signal] : [deadline.signal]) : signal;
@@ -558,7 +562,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				),
 			);
 			result = await (deadline ? deadline.race(running) : running);
+			receipt?.captureToolDetails(result.details);
 		} catch (err) {
+			if (deadline?.expired) void receipt?.discard();
 			executionError = toError(err);
 			result = {
 				content: [{ type: "text", text: executionError.message }],
@@ -588,6 +594,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					isError: !!executionError || result.isError === true,
 				},
 				this.#agent,
+				receipt,
 			);
 
 			// Handler context reports into this call's sink like tool-authored
@@ -601,6 +608,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			if (resultResult?.content !== undefined) {
 				const modifiedContent: (TextContent | ImageContent)[] = resultResult.content;
 				const modifiedDetails = (resultResult.details ?? result.details) as TDetails;
+				if (resultResult.detailsReturned) receipt?.preserveHookDetails();
 
 				// Effective error state: an explicit handler override wins; otherwise the
 				// original execution outcome stands. This lets a handler rewrite a failed

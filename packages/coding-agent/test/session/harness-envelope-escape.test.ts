@@ -122,7 +122,7 @@ describe("harness envelopes around agent and background-job text", () => {
 
 	it("keeps a background job's output inside its <system-notice>, with a task's <task-result> intact", () => {
 		const record = buildAsyncResultBatchMessage([
-			{ jobId: "bg1", result: TASK_RESULT_AROUND_FORGERY, job: undefined, durationMs: 1, epoch: 0 },
+			{ jobId: "bg1", result: TASK_RESULT_AROUND_FORGERY, job: undefined, durationMs: 1 },
 		]);
 		if (!record) throw new Error("expected an async-result message");
 

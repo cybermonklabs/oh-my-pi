@@ -120,6 +120,8 @@ export interface EvalHeldAgentResult {
 	id: string;
 	aborted?: boolean;
 	workerLost?: boolean;
+	/** The ID of the parent's journal entry that recorded this exact worker turn as owed. */
+	durableRunId?: string;
 	/**
 	 * When the result was handed over, in epoch ms: when a call handed it to the cell, or when a work
 	 * pool drained (its job's report). The eval result, or the entry that returns the pool's result,
