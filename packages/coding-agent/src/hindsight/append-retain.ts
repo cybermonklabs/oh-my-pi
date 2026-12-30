@@ -72,6 +72,16 @@ export interface AppendRetainHost {
 	readonly session: AgentSession;
 	readonly banksSet: HindsightBankSet;
 	readonly sessionId: string;
+	/** The session store's mask now, or null while it masks nothing ({@link RetainTextMask}). */
+	readonly storeMask: () => RetainTextMask | null;
+}
+
+/**
+ * The masking of secret values that the session store applies to what it writes. A transcript
+ * retain masks the text it sends with it, so the bank holds no value the session file hides.
+ */
+export interface RetainTextMask {
+	maskText(text: string): string;
 }
 
 /** The session a retain started on and the scope it writes: what it checks it still owns after each wait. */
@@ -248,7 +258,10 @@ export class HindsightAppendRetainer {
 								{ includeTimestamps: true },
 							).transcript
 						: null;
-				const parts = transcript ? cutParts(transcript) : [];
+				// Masked whole, then cut, as the store would miss a value a cut splits; the operation id is made from it.
+				const storeMask = this.#host.storeMask();
+				const stored = (value: string): string => storeMask?.maskText(value) ?? value;
+				const parts = transcript ? cutParts(stored(transcript)) : [];
 				const text = appendRequestText(entries, scope, documentId, replace, parts);
 				const lastEntryId = window.at(-1)?.entryId ?? retainedEntryId(entries, scope);
 				if (!text || lastEntryId === undefined) {
@@ -264,12 +277,14 @@ export class HindsightAppendRetainer {
 					state.lastOperationId,
 					text,
 				);
+				const storedMetadata: Record<string, string> = {};
+				for (const [key, value] of Object.entries(metadata)) storedMetadata[key] = stored(value);
 				const files = [...new Set(window.flatMap(record => record.files))];
 				const entities: RetainEntity[] = [
 					...(config.retainEntityKeys ?? []).flatMap(key =>
-						metadata[key] ? [{ text: metadata[key], type: key }] : [],
+						storedMetadata[key] ? [{ text: storedMetadata[key], type: key }] : [],
 					),
-					...files.map(file => ({ text: file, type: "file" })),
+					...files.map(file => ({ text: stored(file), type: "file" })),
 				];
 				const data = {
 					version: 1 as const,
@@ -281,7 +296,7 @@ export class HindsightAppendRetainer {
 					parts,
 					sourceTime: sessionSourceTime(sessionManager) ?? Date.now(),
 					sessionIdCodes: toCodes(headerId),
-					metadata,
+					metadata: storedMetadata,
 					entities,
 					...(window[0] ? { firstEntryCodes: toCodes(window[0].entryId) } : {}),
 				};

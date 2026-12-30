@@ -7,7 +7,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
 import type { HindsightClientApi, MentalModelSummary, RecallOptions, RecallResponse, RetainResponse } from "./client";
-import { HindsightAppendRetainer } from "./append-retain";
+import { HindsightAppendRetainer, type RetainTextMask } from "./append-retain";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -88,6 +88,11 @@ export interface HindsightSessionStateOptions {
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
+	/**
+	 * The mask the session store applies now, or null while it masks nothing. Each transcript retain
+	 * sends its text masked with it. Unset: the text goes as the session holds it.
+	 */
+	storeMask?: () => RetainTextMask | null;
 	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/**
@@ -486,6 +491,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	readonly retainQueue: HindsightRetainQueue;
 	/** The `append` mode's retains ({@link HindsightAppendRetainer}). */
 	readonly #appendRetainer: HindsightAppendRetainer;
+	/** See {@link HindsightSessionStateOptions.storeMask}. */
+	readonly storeMask: () => RetainTextMask | null;
 
 	constructor(options: HindsightSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -504,6 +511,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		this.aliasOf = options.aliasOf;
 		this.retainQueue = new HindsightRetainQueue(this, options.agentDir ?? getAgentDir());
+		this.storeMask = options.storeMask ?? (() => null);
 		this.#appendRetainer = new HindsightAppendRetainer(this, kind => void this.#requestRetain(kind));
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
@@ -680,6 +688,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (!windowTranscript) return;
 			transcript = windowTranscript;
 		}
+		// The bank, and the outbox copy, hold no value the session store masks; the cache keeps the text as read.
+		transcript = this.storeMask()?.maskText(transcript) ?? transcript;
 
 		const { conversationTags } = this.config;
 		const tags = conversationTags.length

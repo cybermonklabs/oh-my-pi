@@ -92,7 +92,11 @@ class AppendProcess {
 	readonly state: HindsightSessionState;
 	readonly #listeners = new Set<(event: AgentSessionEvent) => void>();
 
-	constructor(dir: TempDir, overrides: Readonly<Record<string, unknown>> = {}) {
+	constructor(
+		dir: TempDir,
+		overrides: Readonly<Record<string, unknown>> = {},
+		storeMask?: () => { maskText(text: string): string } | null,
+	) {
 		this.sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
 		const settings = hindsightSettings(overrides);
 		const session = {
@@ -112,6 +116,7 @@ class AppendProcess {
 			session,
 			banksSet: new Set<string>(),
 			agentDir: dir.join("agent"),
+			storeMask,
 		});
 		this.state.attachSessionListeners();
 	}
@@ -255,5 +260,49 @@ describe("the append mode's settings and hindsight.recallReferenceKeys", () => {
 		expect(omp.bank.recalls[0]?.options.include).toEqual({ source_facts: { max_tokens: -1 } });
 		expect(outcome.context).toContain("- fact with its own metadata — source: repo: owner/own");
 		expect(outcome.context).toContain("- observation from a source fact — sources: repo: owner/source");
+	});
+});
+
+describe("a session store mask", () => {
+	const SECRET = "s3cr3t-value-0123456789";
+	const mask = () => ({ maskText: (text: string) => text.replaceAll(SECRET, "#MASKED#") });
+	let dir: TempDir;
+	let omp: AppendProcess | undefined;
+
+	beforeEach(() => {
+		dir = TempDir.createSync("@hindsight-store-mask-");
+	});
+
+	afterEach(async () => {
+		await omp?.exit();
+		omp = undefined;
+		dir.removeSync();
+		delete Bun.env.HS_APPEND_TEST_SECRET;
+	});
+
+	it("keeps a masked value out of an append retain's text, metadata and entities", async () => {
+		Bun.env.HS_APPEND_TEST_SECRET = SECRET;
+		omp = new AppendProcess(
+			dir,
+			{
+				"hindsight.retainMetadata": { key: "env:HS_APPEND_TEST_SECRET" },
+				"hindsight.retainEntityKeys": ["key"],
+			},
+			mask,
+		);
+		await omp.turn(`question one with ${SECRET}`);
+
+		const [sent] = omp.bank.retains;
+		expect(sent.transcript).toContain("question one with #MASKED#");
+		expect(JSON.stringify(sent)).not.toContain(SECRET);
+	});
+
+	it("keeps a masked value out of a full-session retain", async () => {
+		omp = new AppendProcess(dir, { "hindsight.retainMode": "full-session" }, mask);
+		await omp.turn(`question one with ${SECRET}`);
+
+		const [sent] = omp.bank.retains;
+		expect(sent.transcript).toContain("question one with #MASKED#");
+		expect(sent.transcript).not.toContain(SECRET);
 	});
 });
