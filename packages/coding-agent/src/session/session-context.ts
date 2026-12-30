@@ -962,9 +962,11 @@ export function buildBranchContext(
 		const firstKeptIdx = path.findIndex(
 			(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
 		);
-		const snapshotIdx = compaction.providerReplayThroughEntryId
-			? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-			: -1;
+		const snapshotId = compaction.providerReplayThroughEntryId;
+		const snapshotIdx = snapshotId ? path.findIndex(entry => entry.id === snapshotId) : -1;
+		// A load skips a damaged line. Where that was the snapshot's entry, the path starts right after it, and its id
+		// survives only as the first entry's parent.
+		const snapshotFound = snapshotIdx >= 0 || (!!snapshotId && path[0]?.parentId === snapshotId);
 		// Remote replacement items take the place of raw kept turns for the
 		// provider, but never for the display transcript.
 		const replaced = remoteReplacementHistory !== undefined && !options?.transcript;
@@ -972,7 +974,7 @@ export function buildBranchContext(
 			!replaced && firstKeptIdx >= 0
 				? firstKeptIdx
 				: (replaced || (anthropicPayload && compaction.firstKeptEntryId === "")) &&
-					  snapshotIdx >= 0 &&
+					  snapshotFound &&
 					  snapshotIdx < compactionIdx
 					? snapshotIdx + 1
 					: compactionIdx;

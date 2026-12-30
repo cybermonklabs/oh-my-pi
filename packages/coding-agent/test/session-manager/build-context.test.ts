@@ -9,6 +9,9 @@ import type {
 	SessionEntry,
 	SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 const T = "2025-01-01T00:00:00Z";
@@ -349,6 +352,42 @@ describe("buildSessionContext", () => {
 			expect(summaryAt(ctx).providerPayload).toMatchObject({ signature: "sig" });
 			expect(summaryAt(ctx).historyRewriteAt).toBeLessThan(new Date(newTurn.timestamp).getTime());
 		});
+
+		it.each([
+			["OpenAI", { openaiRemoteCompaction: { provider: "openai", replacementHistory: [{ type: "compaction" }] } }],
+			[
+				"Anthropic",
+				{ anthropicCompaction: { provider: "anthropic", content: "Snapshot summary", signature: "sig" } },
+			],
+		])(
+			"replays the turns made while %s compacted when the snapshot's own line is damaged",
+			async (_, preserveData) => {
+				using dir = TempDir.createSync("@omp-damaged-snapshot-");
+				const header = { type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp: T, cwd: dir.path() };
+				const lines = [
+					header,
+					msg("1", null, "user", "summarized snapshot"),
+					msg("2", "1", "assistant", "its answer"),
+					msg("3", "2", "user", "asked meanwhile"),
+					msg("4", "3", "assistant", "answered meanwhile"),
+					{ ...compaction("5", "4", "Snapshot summary", "", preserveData), providerReplayThroughEntryId: "2" },
+					msg("6", "5", "user", "after compact"),
+				].map(entry => JSON.stringify(entry));
+				const reopened = async (name: string, stored: string[]) => {
+					const file = dir.join(name);
+					await Bun.write(file, `${stored.join("\n")}\n`);
+					const manager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+						suppressBreadcrumb: true,
+					});
+					const sent = texts(manager.buildSessionContext());
+					await manager.close();
+					return sent;
+				};
+				const sent = ["summary:Snapshot summary", "asked meanwhile", "answered meanwhile", "after compact"];
+				expect(await reopened("whole.jsonl", lines)).toEqual(sent);
+				expect(await reopened("damaged.jsonl", lines.with(2, lines[2]!.slice(0, 40)))).toEqual(sent);
+			},
+		);
 
 		it("keeps context notes behind a native Anthropic summary so its block opens the request", () => {
 			const ctx = buildSessionContext([
