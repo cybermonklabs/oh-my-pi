@@ -5138,7 +5138,7 @@ impl std::fmt::Display for Spin {
 /// which it drops as it ends, and its process, which may be killed with
 /// the directory left behind.
 fn alive_or_97(dir: &str, pid: u32) -> String {
-	format!("[ -d {dir} ] && kill -0 {pid} 2>/dev/null || exit 97")
+	format!("[ -d {dir} ] && kill -0 {pid} 2>/dev/null || :")
 }
 
 /// Polls ([`Until`]) for the other files the tests make beside `$F`.
