@@ -4655,6 +4655,7 @@ mod tests {
 	}
 
 	/// A positive group other than `pgid`: this test process's own.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 	fn another_group(pgid: i32) -> i32 {
 		// SAFETY: getpgid takes a scalar and reads no caller memory.
 		let own = unsafe { libc::getpgid(0) };
