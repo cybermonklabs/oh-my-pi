@@ -24,6 +24,7 @@ import {
 	type PersistedRecall,
 	persistRecall,
 	type RecalledMemory,
+	withdrawRecall,
 } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
@@ -279,6 +280,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/** Load of the retained-turn cursor from the retain bank; cleared when the conversation changes. */
 	#retentionCursor: Promise<void> | undefined;
 	#recallGeneration = 0;
+	/** Counts adopted first-turn recalls, so a give-back leaves a recall adopted after it in place. */
+	#recallAdoptions = 0;
 	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
 	readonly #automaticRecallTimeoutMs: number;
 
@@ -808,7 +811,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					content: changes.content,
 					details: { scope, memories: changes.memories } satisfies MemoryRecallChangesDetails,
 				},
-				commit: () => this.#commitRecall(generation, persisted.text, undefined),
+				...this.#stageRecall(generation, persisted.text, undefined),
 			};
 		}
 		const truncated = withLoopPhase("mnemopi.recall", () => {
@@ -826,20 +829,62 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// full one, which every later prompt render cuts to the current budget.
 		return {
 			context: record?.text || undefined,
-			commit: () => this.#commitRecall(generation, recall?.text ?? "", record),
+			...this.#stageRecall(generation, recall?.text ?? "", record),
+		};
+	}
+
+	/**
+	 * Commits a first-turn recall at delivery and gives it back if that turn is cancelled before it
+	 * is sent: the state it replaced returns, and a recall it wrote to the transcript is withdrawn,
+	 * so the next turn recalls afresh.
+	 */
+	#stageRecall(
+		generation: number,
+		text: string,
+		record: PersistedRecall | undefined,
+	): Pick<MemoryPromptPreparation, "commit" | "rollback"> {
+		let given:
+			| { adoption: number; hadRecalled: boolean; snippet: string | undefined; entryId: string | undefined }
+			| undefined;
+		return {
+			commit: () => {
+				const hadRecalled = this.hasRecalledForFirstTurn;
+				const snippet = this.lastRecallSnippet;
+				const adopted = this.#commitRecall(generation, text, record);
+				if (!adopted) return false;
+				given = { adoption: this.#recallAdoptions, hadRecalled, snippet, entryId: adopted.entryId };
+				return true;
+			},
+			rollback: () => {
+				if (!given || this.#recallGeneration !== generation) return;
+				const { adoption, hadRecalled, snippet, entryId } = given;
+				given = undefined;
+				if (entryId) withdrawRecall(this.session.sessionManager, entryId);
+				// A recall adopted since, such as a background agent_start recall, keeps its place.
+				if (this.#recallAdoptions !== adoption) return;
+				this.hasRecalledForFirstTurn = hadRecalled;
+				this.lastRecallSnippet = snippet;
+			},
 		};
 	}
 
 	/**
 	 * Adopts a first-turn recall block unless a newer turn or reset superseded it, and
-	 * writes a fresh recall, `record`, to the transcript.
+	 * writes a fresh recall, `record`, to the transcript. Returns the written entry's id,
+	 * or undefined when superseded.
 	 */
-	#commitRecall(generation: number, text: string, record: PersistedRecall | undefined): boolean {
-		if (this.#recallGeneration !== generation) return false;
+	#commitRecall(
+		generation: number,
+		text: string,
+		record: PersistedRecall | undefined,
+	): { entryId: string | undefined } | undefined {
+		if (this.#recallGeneration !== generation) return undefined;
+		this.#recallAdoptions++;
 		this.hasRecalledForFirstTurn = true;
 		if (text) this.lastRecallSnippet = text;
-		if (record) persistRecall(this.session.sessionManager, getMnemopiRecallScope(this.config), record);
-		return true;
+		return {
+			entryId: record && persistRecall(this.session.sessionManager, getMnemopiRecallScope(this.config), record),
+		};
 	}
 
 	async recallForCompaction(messages: AgentMessage[], signal?: AbortSignal): Promise<string | undefined> {

@@ -1539,6 +1539,8 @@ interface ToolCommandPromptDelivery {
 interface PreparedRunStart {
 	messages: readonly AgentMessage[];
 	toolCommandDelivery: ToolCommandPromptDelivery;
+	/** Gives back what the preparation's commit took (a memory recall), for a run whose messages never reach the transcript. */
+	rollback(): void;
 }
 
 /**
@@ -2018,6 +2020,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
 	/** Tagged inputs that open a run, from its setup until the transcript records them. */
 	readonly #runOpeners = new Set<AgentMessage>();
+	/** A prompted turn's messages, from its preparation's commit until the transcript records one of them. */
+	readonly #preparedTurnDeliveries = new Map<AgentMessage, { delivered: boolean }>();
 	#drainedAsideRun?: DrainedAsideRun;
 	/** Asides a session switch would restore on rollback. */
 	readonly #ircRollbackSnapshots = new Set<IrcPendingSnapshot>();
@@ -14745,7 +14749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
-	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
+	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery; rollback(): void }> {
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
 		const isCurrent = () =>
@@ -14754,7 +14758,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!this.#isDisposed || alreadyDisposing) &&
 			this.#disposeEndedTurns() === undefined &&
 			!signal?.aborted;
-		const cancelled = { toolCommandDelivery: { catalog: false, routes: false }, commit: () => undefined };
+		const cancelled = {
+			toolCommandDelivery: { catalog: false, routes: false },
+			commit: () => undefined,
+			rollback: () => {},
+		};
 		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
 		const recallText = (message.role === "custom" && titleTextFromSkillPrompt(message)) || prompt;
 		const laps = new Laps();
@@ -14798,6 +14806,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			if (!overrideIsCurrent()) continue;
 			const messages: AgentMessage[] = [];
+			if (basePreparation.memoryRecall) messages.push(basePreparation.memoryRecall);
 			if (basePreparation.memoryNotice) {
 				messages.push({
 					role: "custom",
@@ -14849,6 +14858,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					return messages;
 				},
+				// A direct prompt cancelled after its commit, before it reaches the agent, gives back the recall.
+				rollback: () => basePreparation.rollback?.(),
 			};
 		}
 		if (origin === "queued") {
@@ -14915,8 +14926,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages = commit();
 		}
 		if (!messages) return undefined;
-		await this.#serveUsageFallback();
-		return { messages, toolCommandDelivery: preparation.toolCommandDelivery };
+		try {
+			await this.#serveUsageFallback();
+		} catch (error) {
+			preparation.rollback();
+			throw error;
+		}
+		return { messages, toolCommandDelivery: preparation.toolCommandDelivery, rollback: preparation.rollback };
 	}
 
 	/** The usage check of a run about to start. */
@@ -14979,6 +14995,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#resetPromptReturns.push(preparation);
 		let nextTurnTake: NextTurnTake | undefined;
 		let claimed = false;
+		// What this turn's preparation took; given back unless the turn's messages reach the transcript.
+		let giveBackPreparation: (() => void) | undefined;
 		try {
 			options?.onPromptAdmitted?.();
 			// Begun after the dispose ended the session's turns ({@link #beginTurnSetup}).
@@ -15169,6 +15187,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				),
 			);
 			if (!prepared) return false;
+			giveBackPreparation = prepared.rollback;
 			messages.push(...prepared.messages);
 			const { catalog: baseCatalogDelivered, routes: baseRoutesDelivered } = prepared.toolCommandDelivery;
 
@@ -15354,6 +15373,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A busy-retry waiting behind a run the dispose ended starts no run on the closing session.
 			const refused = (): boolean =>
 				setupAbort.signal.aborted || this.#resetWindowDepth > 0 || this.#sessionGeneration !== sessionGeneration;
+			if (giveBackPreparation) giveBackPreparation = this.#holdUntilSent(messages, giveBackPreparation);
 			try {
 				for (;;) {
 					const started = await this.#recovery.promptAgentWithIdleRetry(
@@ -15410,6 +15430,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
+			giveBackPreparation?.();
 			if (!claimed && options?.queuedTake && this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
 			this.#returnPromptPreparation(preparation);
 			if (nextTurnTake) this.#endNextTurnTake(nextTurnTake);
@@ -16677,6 +16698,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		let prepared: AgentMessage[] | undefined;
+		// What the wake's preparation took; given back unless its messages reach the transcript.
+		let giveBackPreparation: (() => void) | undefined;
 		try {
 			// The usage check ({@link #admitRun}, in {@link #prepareUserAuthoredWake}) takes the setup's signal: the
 			// dispose's abort point ends it, and a setup begun cancelled ({@link #beginTurnSetup}) sends none.
@@ -16685,9 +16708,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration, undo => {
+			const wake = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration, undo => {
 				returnSystemPrompt = undo;
 			});
+			prepared = wake?.messages;
+			if (wake?.rollback) giveBackPreparation = this.#holdUntilSent(wake.messages, wake.rollback);
 			// A transition stopped the preparation, or began during it.
 			if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 			// An aside that starts a turn only because the session was idle gets none once a dispose began.
@@ -16716,6 +16741,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
 			throw error;
 		} finally {
+			giveBackPreparation?.();
 			if (!claimed) returnSystemPrompt?.();
 			// A notice the preparation took for a turn that did not start goes to the next turn start or step.
 			if (prepared && (!claimed || turnError !== undefined)) this.#tools.returnPromptChangeNotice(prepared);
@@ -16751,17 +16777,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A user-authored message starts user work, so it gets the same before_agent_start preparation as a
 	 * prompt; agent-attributed wakes go out unprepared, matching queued delivery. Both pass the usage check
 	 * ({@link #admitRun}). Returns the messages
-	 * to send, or undefined when preparation was cancelled: a user-authored message is then kept in the transcript
-	 * without a turn (dropped only when the session it belonged to is gone).
+	 * to send with the preparation's give-back, or undefined when preparation was cancelled: a user-authored message
+	 * is then kept in the transcript without a turn (dropped only when the session it belonged to is gone).
 	 */
 	async #prepareUserAuthoredWake(
 		message: CustomMessage,
 		signal: AbortSignal,
 		sessionGeneration: number,
 		onSystemPrompt: (undo: () => void) => void,
-	): Promise<AgentMessage[] | undefined> {
+	): Promise<{ messages: AgentMessage[]; rollback?: () => void } | undefined> {
 		if (!isUserAuthoredQueuedMessage(message)) {
-			return (await this.#admitRun(signal)) ? this.#leadWithPromptChangeNotice([message]) : undefined;
+			return (await this.#admitRun(signal))
+				? { messages: await this.#leadWithPromptChangeNotice([message]) }
+				: undefined;
 		}
 		const images =
 			typeof message.content === "string"
@@ -16788,7 +16816,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return undefined;
 		}
 		const notice = this.#tools.takePromptChangeNotice();
-		return notice ? [notice, message, ...prepared.messages] : [message, ...prepared.messages];
+		return {
+			messages: notice ? [notice, message, ...prepared.messages] : [message, ...prepared.messages],
+			rollback: prepared.rollback,
+		};
 	}
 
 	/**
@@ -16800,6 +16831,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#tools.preparePromptChangeNotice();
 		const notice = this.#tools.takePromptChangeNotice();
 		return notice ? [notice, ...messages] : messages;
+	}
+
+	/**
+	 * Holds a committed preparation's `rollback` until the agent hands one of `messages` to the
+	 * transcript. Returns the release, which gives the preparation back when none got there: the run
+	 * was refused, threw before its loop started, or was cancelled first.
+	 */
+	#holdUntilSent(messages: readonly AgentMessage[], rollback: () => void): () => void {
+		const held = [...messages];
+		const delivery = { delivered: false };
+		for (const message of held) this.#preparedTurnDeliveries.set(message, delivery);
+		return () => {
+			for (const message of held) {
+				if (this.#preparedTurnDeliveries.get(message) === delivery) this.#preparedTurnDeliveries.delete(message);
+			}
+			if (!delivery.delivered) rollback();
+		};
 	}
 
 	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
@@ -17549,6 +17597,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The transcript records these inputs now, so they can no longer be withdrawn. */
 	#onInputMessagesEmitted = (messages: readonly AgentMessage[]): void => {
+		for (const message of messages) {
+			const delivery = this.#preparedTurnDeliveries.get(message);
+			if (delivery) delivery.delivered = true;
+		}
 		// While a cut run collects its input, the session takes these groups later, tagged ones too.
 		if (!this.#unsubscribeAgent && !this.#cutRun) {
 			// These emitted groups have no transcript listener and are no longer queued.

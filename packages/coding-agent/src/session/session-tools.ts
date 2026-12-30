@@ -56,6 +56,7 @@ import {
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
+import { MEMORY_RECALL_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
@@ -220,6 +221,8 @@ export interface SettingsGatedToolDelta {
  * Renders the base prompt for an active tool set. `toolCommands` is the tool command state
  * to render: the live state, or the committed head's roster when a fold
  * re-renders it. `hiddenSkillNames` is the visibility selected for this render.
+ * `carriedRecalls` are memory recalls the conversation carries as hidden messages, which the
+ * render leaves out of the memory instructions.
  * Supplied by `sdk.ts`; called on every head render.
  */
 export type SystemPromptRebuilder = (
@@ -227,6 +230,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
+	carriedRecalls?: readonly string[],
 ) => Promise<BuildSystemPromptResult>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
@@ -322,8 +326,15 @@ interface SystemPromptPreparation {
 	systemPrompt: string[];
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
+	/**
+	 * A recall the committed head cannot take without a fold, to deliver after the turn's newest content as a hidden
+	 * message ({@link MEMORY_RECALL_MESSAGE_TYPE}), so the cached prompt keeps its bytes.
+	 */
+	memoryRecall?: CustomMessage;
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
+	/** Give back what {@link commit} published when its turn is cancelled before it is sent. */
+	rollback?(): void;
 }
 
 export interface MountedMCPToolRouteSource {
@@ -702,6 +713,24 @@ interface ToolCommandMountNoticeProjection {
 	announcedMounts: Set<string>;
 }
 
+/** A recall a committed turn will deliver as a hidden message, and whether that turn is still current. */
+interface StagedRecall {
+	readonly recall: string;
+	readonly isCurrent: () => boolean;
+}
+
+/** The hidden message that delivers `recall` after the turn's newest content ({@link MEMORY_RECALL_MESSAGE_TYPE}). */
+function memoryRecallMessage(recall: string): CustomMessage {
+	return {
+		role: "custom",
+		customType: MEMORY_RECALL_MESSAGE_TYPE,
+		content: recall,
+		attribution: "agent",
+		display: false,
+		timestamp: Date.now(),
+	};
+}
+
 /**
  * Owns tool registration, presentation, prompt rendering, skills, and permissions.
  *
@@ -760,6 +789,12 @@ export class SessionTools {
 	 * (a removed tool enabled again before a fold) is told too. Empty once a fold declares the roster.
 	 */
 	#rosterAdvertised: ToolRosterNoticeDetails = NO_ROSTER_DIFFERENCE;
+	/**
+	 * A recall a committed turn preparation will deliver as a hidden message, until the message reaches the
+	 * conversation, the turn stops being current or gives the recall back: a fold in between must leave it out
+	 * of the prompt too.
+	 */
+	#stagedRecall: StagedRecall | undefined;
 	/**
 	 * The unsent head a request captured ({@link noteHeadInFlight}) and has not sent yet: replacing it
 	 * would change bytes that request is about to send, so it counts as sent until the request goes
@@ -2242,7 +2277,13 @@ export class SessionTools {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
+			rebuildSystemPrompt(
+				activeToolNames,
+				this.#toolRegistry,
+				this.#toolCommands,
+				candidate.hiddenSkillNames,
+				this.#carriedRecalls(),
+			),
 		);
 		return { built, candidate, signature, activeToolNames };
 	}
@@ -3889,6 +3930,26 @@ export class SessionTools {
 		};
 	}
 
+	/** The current model's committed head. */
+	#currentHead(): CommittedHead | undefined {
+		return this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+	}
+
+	/**
+	 * Renders the head again when a fold since `previous` made it and no request has sent it: that fold
+	 * rendered memory that a cancelled turn has since given back, which the next request must not carry.
+	 * Decided in the serialized head work, after a fold still rendering when this is called has published.
+	 */
+	#refoldUnsentHeadSince(previous: CommittedHead | undefined): void {
+		this.runToolRegistryMutation(async () => {
+			const head = this.#currentHead();
+			if (!head || head === previous || this.#headSent(head)) return;
+			await this.proposeHeadRefresh();
+		}).catch(error => {
+			logger.debug("Head refresh after a given-back memory recall failed", { error: String(error) });
+		});
+	}
+
 	/** Stages memory prompt injection; the owning turn commits it together with extension policy. */
 	async buildSystemPromptForAgentStart(
 		promptText: string,
@@ -3903,13 +3964,37 @@ export class SessionTools {
 			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
 			if (!isCurrent() || !memory) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory.context;
+			const carried = injected !== undefined && this.#historyRecalls().includes(injected);
 			// Promotion appends to the head, so it only lands where a fold is free (a transcript's
-			// first turn); a warm resumed transcript keeps its head and gets the notice alone.
-			if (!injected || !this.#headFoldAllowed(false)) {
+			// first turn) and the conversation does not carry the recall already. Elsewhere a recall
+			// the conversation has not seen goes after the turn's newest content as a hidden message,
+			// so the cached prompt keeps its bytes.
+			if (!injected || carried || !this.#headFoldAllowed(false)) {
+				const hidden =
+					injected && !carried && !this.#baseSystemPrompt.some(block => block.includes(injected))
+						? memoryRecallMessage(injected)
+						: undefined;
+				let staged: StagedRecall | undefined;
+				let headAtCommit: CommittedHead | undefined;
 				return {
 					systemPrompt: this.#baseSystemPrompt,
 					memoryNotice: memory.notice,
-					commit: () => isCurrent() && memory.commit(),
+					memoryRecall: hidden,
+					commit: () => {
+						if (!isCurrent() || !memory.commit()) return false;
+						if (injected && hidden) {
+							staged = { recall: injected, isCurrent };
+							this.#stagedRecall = staged;
+						}
+						headAtCommit = this.#currentHead();
+						return true;
+					},
+					// A turn that never reached the agent leaves nothing for a fold to hold back.
+					rollback: () => {
+						if (staged && this.#stagedRecall === staged) this.#stagedRecall = undefined;
+						memory.rollback?.();
+						this.#refoldUnsentHeadSince(headAtCommit);
+					},
 				};
 			}
 
@@ -3926,6 +4011,7 @@ export class SessionTools {
 
 			const preparedBase = refreshed?.systemPrompt ?? this.#baseSystemPrompt;
 			const stablePrompt = [...preparedBase, injected];
+			// A promoted recall is not given back: the head keeps it for the next turn's request.
 			return {
 				systemPrompt: stablePrompt,
 				memoryNotice: memory.notice,
@@ -3948,6 +4034,28 @@ export class SessionTools {
 			});
 			return { systemPrompt: this.#baseSystemPrompt };
 		}
+	}
+
+	/** The recalls the conversation's context carries as hidden recall messages (a turn or an earlier process sent them). */
+	#historyRecalls(): string[] {
+		const recalls: string[] = [];
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "custom" || message.customType !== MEMORY_RECALL_MESSAGE_TYPE) continue;
+			if (typeof message.content === "string" && message.content) recalls.push(message.content);
+		}
+		return recalls;
+	}
+
+	/**
+	 * The recalls a rendered prompt leaves out of the memory instructions: those the context carries as hidden
+	 * messages, and the one a current turn has committed to deliver but not yet added to the context.
+	 */
+	#carriedRecalls(): string[] {
+		const recalls = this.#historyRecalls();
+		const staged = this.#stagedRecall;
+		if (staged && (recalls.includes(staged.recall) || !staged.isCurrent())) this.#stagedRecall = undefined;
+		else if (staged) recalls.push(staged.recall);
+		return recalls;
 	}
 
 	/**

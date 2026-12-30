@@ -224,6 +224,7 @@ import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
+import { withoutDeliveredRecalls } from "./memory-backend/recall-entry";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import { keepMnemopiEmbedClient, mnemopiEmbedClient } from "./mnemopi/embed-client";
@@ -5097,6 +5098,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tools,
 			toolCommands,
 			hiddenSkillNames,
+			carriedRecalls = [],
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
 			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
@@ -5209,7 +5211,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						learn: hasSession ? session.hasBuiltInTool("learn") : builtInRegistryToolNames.has("learn"),
 					});
 			const appendParts: string[] = [];
-			if (memoryInstructions) appendParts.push(memoryInstructions);
+			// A recall the conversation carries as a hidden message stays out of the rebuilt prompt.
+			const promptMemoryInstructions = withoutDeliveredRecalls(memoryInstructions, carriedRecalls);
+			if (promptMemoryInstructions) appendParts.push(promptMemoryInstructions);
 			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
 			// List each mounted MCP tool once. A routed tool that the command catalog
 			// would list carries its catalog summary on the route line and gets no

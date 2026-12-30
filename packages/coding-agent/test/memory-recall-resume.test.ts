@@ -256,6 +256,93 @@ describe("Mnemopi recall across a resume", () => {
 		expect((await firstTurn(await resume(dir, sessionFile))).notice).toBeUndefined();
 	});
 
+	it("recalls afresh for the next turn after a cancelled turn gives its recall back", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		await live.rememberScoped("The deploy host is alpha-7.");
+		const cancelled = await mnemopiBackend.beforeAgentStartPrompt?.(live.session, PROMPT);
+		if (!cancelled) throw new Error("no first-turn recall was prepared");
+		expect(cancelled.commit()).toBe(true);
+		expect(live.lastRecallSnippet).toContain("alpha-7");
+
+		cancelled.rollback?.();
+		expect(live.hasRecalledForFirstTurn).toBe(false);
+		expect(live.lastRecallSnippet).toBeUndefined();
+		expect(await firstTurn(live)).toEqual({ block: cancelled.context, notice: undefined });
+		expect(live.lastRecallSnippet).toContain("alpha-7");
+		// The cancelled turn's entry was withdrawn, so the next turn recalled and recorded afresh.
+		expect(recallEntryCount(live.session.sessionManager)).toBe(2);
+	});
+
+	it("does not give back a recall that a context reset and a newer turn superseded", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		await live.rememberScoped("The deploy host is alpha-7.");
+		const stale = await mnemopiBackend.beforeAgentStartPrompt?.(live.session, PROMPT);
+		if (!stale) throw new Error("no first-turn recall was prepared");
+		expect(stale.commit()).toBe(true);
+		live.resetConversationTracking();
+		const { block } = await firstTurn(live);
+
+		stale.rollback?.();
+		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(live.lastRecallSnippet).toBe(block);
+	});
+
+	it("keeps an agent_start recall adopted before a cancelled turn's commit when that turn gives back", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		await live.rememberScoped("The deploy host is alpha-7.");
+		const cancelled = await mnemopiBackend.beforeAgentStartPrompt?.(live.session, PROMPT);
+		if (!cancelled) throw new Error("no first-turn recall was prepared");
+		// Another run's background recall adopts a block while this turn's preparation waits for its commit.
+		live.session.sessionManager.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
+		await live.maybeRecallOnAgentStart();
+		const adopted = live.lastRecallSnippet;
+		expect(adopted).toContain("alpha-7");
+		expect(cancelled.commit()).toBe(true);
+
+		cancelled.rollback?.();
+		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(live.lastRecallSnippet).toBe(adopted);
+		expect(await mnemopiBackend.beforeAgentStartPrompt?.(live.session, PROMPT)).toBeUndefined();
+	});
+
+	it("keeps an agent_start recall adopted after a cancelled turn's commit when that turn gives back", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		await live.rememberScoped("The deploy host is alpha-7.");
+		const cancelled = await mnemopiBackend.beforeAgentStartPrompt?.(live.session, PROMPT);
+		if (!cancelled) throw new Error("no first-turn recall was prepared");
+		live.session.sessionManager.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
+		// The background recall starts before the commit and adopts its block after it.
+		const background = live.maybeRecallOnAgentStart();
+		expect(cancelled.commit()).toBe(true);
+		await background;
+		const adopted = live.lastRecallSnippet;
+
+		cancelled.rollback?.();
+		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(live.lastRecallSnippet).toBe(adopted);
+	});
+
+	it("does not reuse a cancelled turn's recall after a later turn follows it", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		await live.rememberScoped("The deploy host is alpha-7.");
+		const cancelled = await mnemopiBackend.beforeAgentStartPrompt?.(live.session, PROMPT);
+		if (!cancelled) throw new Error("no first-turn recall was prepared");
+		expect(cancelled.commit()).toBe(true);
+		cancelled.rollback?.();
+		// A later turn that recalled nothing follows the cancelled turn's recall entry.
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		const resumed = await resume(dir, sessionFile);
+		await firstTurn(resumed);
+		// The resumed turn recalled and recorded afresh instead of reusing a block no model was sent.
+		expect(recallEntryCount(resumed.session.sessionManager)).toBe(2);
+	});
+
 	it("keeps a first turn that recalled nothing memory-free after the store fills", async () => {
 		const dir = tempDir();
 		const live = startProcess(dir, newSession(dir));
@@ -909,6 +996,52 @@ describe("Hindsight recall across a resume", () => {
 		expect(preparation?.commit()).toBe(true);
 		return preparation?.context;
 	}
+
+	it("recalls afresh for the next turn after a cancelled turn gives its recall back", async () => {
+		const dir = tempDir();
+		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.");
+		const cancelled = await live.beforeAgentStartPrompt(PROMPT);
+		if (!cancelled) throw new Error("no first-turn recall was prepared");
+		expect(cancelled.commit()).toBe(true);
+		expect(live.lastRecallSnippet).toContain("alpha-7");
+
+		cancelled.rollback?.();
+		expect(live.hasRecalledForFirstTurn).toBe(false);
+		expect(live.lastRecallSnippet).toBeUndefined();
+		expect(await hindsightFirstTurn(live)).toBe(cancelled.context);
+		expect(live.lastRecallSnippet).toContain("alpha-7");
+		// The cancelled turn's entry was withdrawn, so the next turn recalled and recorded afresh.
+		expect(recallEntryCount(live.session.sessionManager)).toBe(2);
+	});
+
+	it("does not give back a recall that a context reset and a newer turn superseded", async () => {
+		const dir = tempDir();
+		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.");
+		const stale = await live.beforeAgentStartPrompt(PROMPT);
+		if (!stale) throw new Error("no first-turn recall was prepared");
+		expect(stale.commit()).toBe(true);
+		live.resetConversationTracking();
+		const sent = await hindsightFirstTurn(live);
+
+		stale.rollback?.();
+		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(live.lastRecallSnippet).toBe(sent);
+	});
+
+	it("does not reuse a cancelled turn's recall after a later turn follows it", async () => {
+		const dir = tempDir();
+		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.");
+		const cancelled = await live.beforeAgentStartPrompt(PROMPT);
+		if (!cancelled) throw new Error("no first-turn recall was prepared");
+		expect(cancelled.commit()).toBe(true);
+		cancelled.rollback?.();
+		// A later turn that recalled nothing follows the cancelled turn's recall entry.
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		const sessions = dir.join("sessions");
+		const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "moved to beta-9");
+		expect(await hindsightFirstTurn(resumed)).toContain("beta-9");
+	});
 
 	it("reuses the transcript's recall for the same server, account, bank and tag filter only", async () => {
 		const dir = tempDir();
