@@ -17,14 +17,8 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
-<<<<<<< HEAD
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
-||||||| 571236a1085b
-import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
-=======
-import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
->>>>>>> 899836acd5f0
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -540,12 +534,8 @@ async function generateTitleOnlineWithModels(
 							// transport, where no credential or header await follows.
 							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							signal,
-<<<<<<< HEAD
 							oneOff: true,
-||||||| 571236a1085b
-=======
 							retryRateLimits: nextModelUsable ? false : undefined,
->>>>>>> 899836acd5f0
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,

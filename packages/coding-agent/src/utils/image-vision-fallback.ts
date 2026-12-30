@@ -11,12 +11,8 @@
  *
  * Without this the provider layer drops the image entirely (NON_VISION_IMAGE_PLACEHOLDER).
  */
-<<<<<<< HEAD
 import { AsyncLocalStorage } from "node:async_hooks";
-||||||| 571236a1085b
-=======
 import * as fs from "node:fs";
->>>>>>> 899836acd5f0
 import * as path from "node:path";
 import {
 	type AgentMessage,
@@ -736,26 +732,21 @@ interface DescriptionEntry {
 export class ImageDescriptions {
 	readonly #getDeps: () => ImageDescriptionDeps;
 	readonly #entries = new LRUCache<string, DescriptionEntry>({ max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES });
-<<<<<<< HEAD
 	/** The text each image was first sent to a model as in its current {@link ImageDescriptionDeps.sentFormEpoch}, keyed per model. */
 	readonly #sentForms = new LRUCache<string, SentImageForm>({
 		max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES,
 	});
 	/** Set while a side request's context is built (see {@link sideRequest}). */
 	readonly #sideRequest = new AsyncLocalStorage<true>();
-||||||| 571236a1085b
-=======
 	readonly #lifetime = new AbortController();
 	readonly #owners = new Map<AgentMessage, Set<string>>();
 	readonly #imageOwners = new Map<string, Set<AgentMessage>>();
 	readonly #ownedEntries = new Map<string, DescriptionEntry>();
->>>>>>> 899836acd5f0
 
 	constructor(getDeps: () => ImageDescriptionDeps) {
 		this.#getDeps = getDeps;
 	}
 
-<<<<<<< HEAD
 	/**
 	 * Runs `build`, a side request's context build (`/btw`), so the images its transform sends count
 	 * as sent by that side request only: they share the main conversation's forms and descriptions,
@@ -764,8 +755,8 @@ export class ImageDescriptions {
 	 */
 	sideRequest<T>(build: () => Promise<T>): Promise<T> {
 		return this.#sideRequest.run(true, build);
-||||||| 571236a1085b
-=======
+	}
+
 	/** End shared work with its owning session, not with any one caller. */
 	dispose(): void {
 		this.#lifetime.abort(new Error("Session disposed"));
@@ -910,7 +901,6 @@ export class ImageDescriptions {
 				if (result === "accept") for (const message of originals) this.#releaseInput(message, true);
 			},
 		};
->>>>>>> 899836acd5f0
 	}
 
 	/** Whether images sent to `model` must be replaced by their descriptions. */
@@ -1119,11 +1109,18 @@ export class ImageDescriptions {
 		const sentPrefix = frozenFor ? sentFormPrefix(frozenFor) : "";
 		const side = this.#sideRequest.getStore() === true;
 		let replaced = false;
-<<<<<<< HEAD
-		const described = content.map(block => {
-			if (block.type !== "image" || !block.data) return block;
-			const key = `${localRoot}\0${imageFileName(block)}`;
-			let text = this.#entries.get(key)?.text;
+		const described = content.flatMap(block => {
+			if (block.type !== "image" || !block.data) return [block];
+			const identity = imageDescriptionKey(block);
+			if (identity === undefined) return [block];
+			const key = `${localRoot}\0${identity}`;
+			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
+			// An excluded image stays out of the request, also when it has a sent form.
+			if (entry?.excluded) {
+				replaced = true;
+				return [];
+			}
+			let text = entry?.text;
 			// A sent message keeps its form; a newer description reaches the model through
 			// {@link takeLateDescriptions}, appended after it.
 			if (frozenFor) {
@@ -1137,27 +1134,9 @@ export class ImageDescriptions {
 				}
 				text = sent.text ?? undefined;
 			}
-			if (text === undefined) return block;
-||||||| 571236a1085b
-		const described = content.map(block => {
-			if (block.type !== "image" || !block.data) return block;
-			const text = this.#entries.get(`${localRoot}\0${imageFileName(block)}`)?.text;
-			if (text === undefined) return block;
-=======
-		const described = content.flatMap(block => {
-			if (block.type !== "image" || !block.data) return [block];
-			const identity = imageDescriptionKey(block);
-			if (identity === undefined) return [block];
-			const key = `${localRoot}\0${identity}`;
-			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
-			if (entry?.excluded) {
-				replaced = true;
-				return [];
-			}
-			if (entry?.text === undefined) return [block];
->>>>>>> 899836acd5f0
+			if (text === undefined) return [block];
 			replaced = true;
-			return [{ type: "text", text: entry.text } satisfies TextContent];
+			return [{ type: "text", text } satisfies TextContent];
 		});
 		return replaced ? { ...message, content: described } : message;
 	}

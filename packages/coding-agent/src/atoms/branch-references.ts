@@ -36,7 +36,12 @@ export function branchReferences(session: Pick<SessionManager, "getBranchView" |
 	const { editRevision } = session;
 	let walk = walks.get(branch);
 	if (walk === undefined || walk.editRevision !== editRevision) {
-		walk = { editRevision, length: 0, atomRefs: { image: 0, video: 0, attachment: 0 }, secretIds: new Set() };
+		walk = {
+			editRevision,
+			length: 0,
+			atomRefs: { image: 0, video: 0, audio: 0, attachment: 0 },
+			secretIds: new Set(),
+		};
 		walks.set(branch, walk);
 	}
 	const { atomRefs, secretIds } = walk;
