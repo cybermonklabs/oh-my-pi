@@ -2901,11 +2901,12 @@ class CodexStreamProcessor {
 
 	/**
 	 * Handles `websocket_connection_limit_reached` errors by closing the stale connection
-	 * and opening a fresh websocket. If content has already been emitted to the caller,
-	 * falls back to SSE replay (same as other WS failures) since we cannot safely
-	 * continue a partial response on a new connection. If a tool call was already
-	 * delivered (`canSafelyReplayWebsocketOverSse` is false), the error surfaces
-	 * instead — replaying would re-emit the same tool calls.
+	 * and opening a fresh websocket. Once output of this attempt reached the caller
+	 * (`#hasDeliveredOutput`) or a tool call was delivered
+	 * (`canSafelyReplayWebsocketOverSse` is false), the error surfaces instead, as it does
+	 * for a provider retry: a replay would emit that output a second time. An attempt
+	 * that only opened an empty block falls back to SSE replay, since a partial response
+	 * cannot continue on a new connection.
 	 */
 	async #tryReconnectWebSocketOnConnectionLimit(error: unknown): Promise<boolean> {
 		if (!(error instanceof CodexProviderStreamError) || error.code !== "websocket_connection_limit_reached") {
@@ -2921,9 +2922,10 @@ class CodexStreamProcessor {
 		websocketState.connection = undefined;
 		resetCodexWebSocketAppendState(websocketState);
 
-		if (this.output.content.length > 0 && !this.runtime.canSafelyReplayWebsocketOverSse) {
-			// A toolcall_end already reached the consumer; a full replay would emit
-			// the same tool calls a second time. Let the error surface instead.
+		const toolCallDelivered = this.output.content.length > 0 && !this.runtime.canSafelyReplayWebsocketOverSse;
+		if (toolCallDelivered || this.#hasDeliveredOutput()) {
+			// A delta or a toolcall_end already reached the consumer; a full replay
+			// would emit it a second time. Let the error surface instead.
 			return false;
 		}
 
@@ -2934,7 +2936,7 @@ class CodexStreamProcessor {
 			});
 
 		if (this.output.content.length > 0) {
-			// Content already emitted to the caller — cannot safely continue on a new WS.
+			// Only an empty block was opened — cannot safely continue on a new WS.
 			// Reset and replay the full request over SSE.
 			this.runtime.resetAccumulators();
 			resetOutputState(this.output);
@@ -3160,26 +3162,31 @@ class CodexStreamProcessor {
 		}
 	}
 
+	/**
+	 * Whether output of this attempt already reached the consumer, so that no recovery path may replay it. A
+	 * leading `response.output_item.added` opens an empty block and emits only a `*_start` before any delta; that
+	 * is replay-safe. But once any text or thinking delta has streamed — including a whitespace-only
+	 * `output_text.delta`, which still reaches consumers as `text_delta` — or a visible tool/image block exists,
+	 * replaying would duplicate/reorder those already-delivered events, so the attempt is committed. Emptiness is
+	 * measured by the streamed block length (whitespace counts), not by visible final content.
+	 */
+	#hasDeliveredOutput(): boolean {
+		return (
+			hasVisibleAssistantContent(this.output) ||
+			this.output.content.some(
+				block =>
+					(block.type === "text" && block.text.length > 0) ||
+					(block.type === "thinking" && block.thinking.length > 0),
+			)
+		);
+	}
+
 	async #tryRetryProviderError(error: unknown): Promise<boolean> {
 		const retryable =
 			error instanceof CodexProviderStreamError ? error.retryable : AIError.isProviderRetryableError(error);
-		// A leading `response.output_item.added` opens an empty block and emits only
-		// a `*_start` before any delta; that is replay-safe. But once any text or
-		// thinking delta has streamed — including a whitespace-only
-		// `output_text.delta`, which still reaches consumers as `text_delta` — or a
-		// visible tool/image block exists, replaying would duplicate/reorder those
-		// already-delivered events, so treat the attempt as committed. Emptiness is
-		// measured by the streamed block length (whitespace counts), not by visible
-		// final content.
-		const streamedContent = this.output.content.some(
-			block =>
-				(block.type === "text" && block.text.length > 0) ||
-				(block.type === "thinking" && block.thinking.length > 0),
-		);
 		if (
 			!retryable ||
-			hasVisibleAssistantContent(this.output) ||
-			streamedContent ||
+			this.#hasDeliveredOutput() ||
 			!this.runtime.canSafelyReplayWebsocketOverSse ||
 			this.runtime.providerRetryAttempt >= CODEX_MAX_RETRIES ||
 			this.options?.signal?.aborted

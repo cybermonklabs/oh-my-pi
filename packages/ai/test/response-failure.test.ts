@@ -1422,3 +1422,45 @@ describe("content a failed reply repeats, a failed root, a twice-encoded relay, 
 		expect(responseFailure(event)).toEqual({ code: "cyber_policy" });
 	});
 });
+
+// A relay that is JSON is read decoded and nowhere else: a code that a request copy inside it names decides
+// nothing, and a relay still encoded past the decode bound is unknown, never a refusal.
+describe("a relay read decoded and nowhere else", () => {
+	const SERVER_ERROR = { code: "server_error", message: "Service unavailable." };
+
+	/** `value` relayed in `metadata.raw` as JSON text encoded `times` times, under a server-error wrapper. */
+	function relay(value: object, times: number) {
+		let raw = JSON.stringify(value);
+		for (let time = 1; time < times; time++) raw = JSON.stringify(raw);
+		return { error: { ...SERVER_ERROR, metadata: { raw } } };
+	}
+
+	const echoes: [string, object][] = [
+		["an object", { error: { request: { code: "cyber_policy" } } }],
+		["a code token in its text", { error: { request: { text: "diagnostic sample code=cyber_policy ." } } }],
+	];
+
+	it.each(echoes)("keeps the server error over a relayed request copy that holds %s", (_case, value) => {
+		const body = relay(value, 1);
+		expect(responseFailure(body)).toEqual({ code: "server_error" });
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	it("reads a request copy relayed past the decode bound as unknown, never a refusal", () => {
+		const body = relay({ error: { request: { text: "sample code=cyber_policy ." } } }, 5);
+		expect(responseFailure(body)).toStrictEqual({ code: "server_error", unread: true });
+		expect(AIError.bodyRefusalVerdict(body)).toBe("unknown");
+	});
+
+	// Controls: the provider's own refusal in the relay is still read, encoded once or four times.
+	const encodings: [string, number][] = [
+		["once", 1],
+		["four times", 4],
+	];
+
+	it.each(encodings)("reads the provider's own refusal relayed %s (control)", (_case, times) => {
+		const body = relay({ error: { code: "cyber_policy", message: "Request rejected." } }, times);
+		expect(responseFailure(body)).toEqual({ code: "cyber_policy" });
+		expect(AIError.bodyRefusalVerdict(body)).toBe("refusal");
+	});
+});

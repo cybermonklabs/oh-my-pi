@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { addModelCallGuard, type JudgmentRequest, ModelCallRefusedError, NativeJudge } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import * as attestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import type { Context, FetchImpl, StopReason } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, ProviderSessionState, StopReason } from "@oh-my-pi/pi-ai/types";
 import { withReplaySafeStreamRetry } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
@@ -935,7 +936,167 @@ describe("the wire and a refusal anywhere in the body", () => {
 			relayed(JSON.stringify(JSON.stringify({ error: { code: "server_error", message: "x" } }))),
 			3,
 		],
+		[
+			"a server error relaying a copy of the request that names the refusal code",
+			relayed(JSON.stringify({ error: { request: { text: "sample code=cyber_policy ." } } })),
+			3,
+		],
 	])("sends a 500 that carries %s %i time(s)", async (_label, body, expected) => {
 		expect(await sends(body)).toBe(expected);
+	});
+});
+
+// A Codex WebSocket failure that reports the connection limit after output reached the consumer surfaces, as an
+// ordinary server error does: a replay over a new socket or over SSE would emit that output a second time. Before
+// any output, the same failure reconnects and the answer arrives once.
+describe("a connection-limit failure after output reached the consumer", () => {
+	const PREFIX = "FIRST already shown";
+	const LIMIT = "websocket_connection_limit_reached";
+	const wsModel = createCodexModel("gpt-5.3-codex-spark", {
+		baseUrl: "https://chatgpt.com/backend-api",
+		preferWebsockets: true,
+	});
+
+	beforeEach(() => {
+		vi.spyOn(attestation, "getCodexAttestationHeader").mockResolvedValue(undefined);
+	});
+
+	/** A message that streams PREFIX; with `done`, the message's end and the reply's completion follow. */
+	function textFrames(id: string, done: boolean): object[] {
+		const frames: object[] = [
+			{
+				type: "response.output_item.added",
+				item: { type: "message", id, role: "assistant", status: "in_progress", content: [] },
+			},
+			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+			{ type: "response.output_text.delta", delta: PREFIX },
+		];
+		if (!done) return frames;
+		const content = [{ type: "output_text", text: PREFIX }];
+		const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 };
+		return [
+			...frames,
+			{
+				type: "response.output_item.done",
+				item: { type: "message", id, role: "assistant", status: "completed", content },
+			},
+			{ type: "response.completed", response: { status: "completed", usage } },
+		];
+	}
+
+	/** What one request did: sockets opened, sends on each transport, the deltas read, and the final message. */
+	interface Trial {
+		sockets: number;
+		wireSends: number;
+		httpSends: number;
+		deltas: string[];
+		stopReason: StopReason;
+		finalText: string;
+	}
+
+	/**
+	 * One Codex request over a fake WebSocket whose first attempt fails with a `response.failed` frame of `code`:
+	 * after a text delta the consumer has read when `withText`, with a partial-output echo when `withEcho`.
+	 */
+	async function trial(account: string, code: string, withEcho: boolean, withText: boolean): Promise<Trial> {
+		const original = globalThis.WebSocket;
+		const delivered = Promise.withResolvers<void>();
+		const abort = new AbortController();
+		let sockets = 0;
+		let wireSends = 0;
+		let httpSends = 0;
+		const failed = {
+			type: "response.failed",
+			response: {
+				status: "failed",
+				error: { code, message: "Socket provider failed." },
+				...(withEcho ? { output: [{ code: "cyber_policy" }] } : {}),
+			},
+		};
+		class FakeWebSocket {
+			static readonly OPEN = 1;
+			static readonly CLOSED = 3;
+			readyState = 0;
+			onopen: ((event: Event) => void) | null = null;
+			onmessage: ((event: MessageEvent) => void) | null = null;
+			constructor() {
+				sockets++;
+				queueMicrotask(() => {
+					this.readyState = FakeWebSocket.OPEN;
+					this.onopen?.(new Event("open"));
+				});
+			}
+			send() {
+				wireSends++;
+				if (wireSends > 1) {
+					for (const frame of textFrames("msg_second", true)) this.emit(frame);
+				} else if (withText) {
+					for (const frame of textFrames("msg_first", false)) this.emit(frame);
+					void delivered.promise.then(() => this.emit(failed));
+				} else {
+					this.emit(failed);
+				}
+			}
+			close() {
+				this.readyState = FakeWebSocket.CLOSED;
+			}
+			emit(frame: object) {
+				this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) }));
+			}
+		}
+		globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+		try {
+			const fetch: FetchImpl = async () => {
+				httpSends++;
+				const data = textFrames("msg_sse", true)
+					.map(frame => `data: ${JSON.stringify(frame)}\n\n`)
+					.join("");
+				return new Response(data, { headers: { "content-type": "text/event-stream" } });
+			};
+			const stream = streamOpenAICodexResponses(wsModel, context, {
+				apiKey: codexToken(account),
+				fetch,
+				signal: abort.signal,
+				sessionId: account,
+				providerSessionState: new Map<string, ProviderSessionState>(),
+			});
+			const deltas: string[] = [];
+			for await (const event of stream) {
+				if (event.type !== "text_delta") continue;
+				deltas.push(event.delta);
+				delivered.resolve();
+			}
+			const result = await stream.result();
+			const finalText = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+			return { sockets, wireSends, httpSends, deltas, stopReason: result.stopReason, finalText };
+		} finally {
+			abort.abort();
+			globalThis.WebSocket = original;
+		}
+	}
+
+	/** One socket and one send: the text the consumer read is kept once, and the failure surfaces. */
+	const KEPT: Trial = {
+		sockets: 1,
+		wireSends: 1,
+		httpSends: 0,
+		deltas: [PREFIX],
+		stopReason: "error",
+		finalText: PREFIX,
+	};
+	const rows: [string, string, boolean][] = [
+		["a connection-limit failure", LIMIT, false],
+		["a connection-limit failure with a partial-output echo", LIMIT, true],
+		["a server failure (control)", "server_error", false],
+		["a server failure with a partial-output echo (control)", "server_error", true],
+	];
+
+	it.each(rows)("keeps the text the consumer read once after %s", async (label, code, withEcho) => {
+		expect(await trial(`acct-ws-${label}`, code, withEcho, true)).toEqual(KEPT);
+	});
+
+	it("reconnects after a connection-limit failure before any text and sends the answer once (control)", async () => {
+		const once: Trial = { ...KEPT, sockets: 2, wireSends: 2, stopReason: "stop" };
+		expect(await trial("acct-ws-limit-empty", LIMIT, false, false)).toEqual(once);
 	});
 });

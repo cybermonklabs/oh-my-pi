@@ -99,25 +99,32 @@ const CONTENT_KEYS: Record<string, true> = {
 	tools: true,
 };
 
-/** How many times the reader decodes a relayed JSON string that holds JSON again (a doubly encoded body). */
+/** How many times in all the reader decodes a relay's `metadata.raw`, a body encoded once included. */
 const MAX_RELAY_DECODES = 4;
 
-/** What an OpenRouter envelope relays in `metadata.raw` as JSON, as {@link relayedRaw} reads it. */
+/** Text that opens as JSON that can hold another encoding: an object, an array or a string. */
+const OPENS_AS_ENCODED_JSON = /^\s*[[{"]/;
+
+/**
+ * What an OpenRouter envelope relays in `metadata.raw` as JSON, as {@link relayedRaw} reads it: none of these for a
+ * JSON scalar (`null`, `42`), which says nothing.
+ */
 interface RelayedRaw {
 	/** The provider's body: an object or an array. */
 	body?: object;
 	/** The provider's text, when the JSON is a string: read decoded, as any other string of the body. */
 	text?: string;
-	/** The JSON string still held JSON after {@link MAX_RELAY_DECODES} decodings, so it was not read to its end. */
+	/** The relay was still encoded after {@link MAX_RELAY_DECODES} decodings, so it was not read to its end. */
 	unread?: true;
 }
 
 /**
- * What an OpenRouter envelope relays as JSON text in `metadata.raw`: the provider's body, an object or an array
- * alike, or the decoded text of a JSON string (`code\u003dcyber_policy` reads `code=cyber_policy`). A JSON string
- * that is itself JSON (a doubly encoded body) is decoded again, up to {@link MAX_RELAY_DECODES} times. A `raw` that
- * is no JSON is read as any other string of the body, and one that is already an object is walked as any other
- * value.
+ * What an OpenRouter envelope relays as JSON text in `metadata.raw`, decoded: the provider's body, an object or an
+ * array alike, or the decoded text of a JSON string (`code\u003dcyber_policy` reads `code=cyber_policy`). A JSON
+ * string that opens as JSON again (a body encoded more than once) is decoded again; the reader decodes `raw` at
+ * most {@link MAX_RELAY_DECODES} times in all, and a relay still encoded after that is unread, never parsed
+ * further. `undefined` means `raw` is no JSON: its text is then what the gateway said, read as any other string of
+ * the body. A `raw` that is already an object is walked as any other value.
  */
 function relayedRaw(error: Record<string, unknown>): RelayedRaw | undefined {
 	const raw = isRecord(error.metadata) ? error.metadata.raw : undefined;
@@ -129,17 +136,20 @@ function relayedRaw(error: Record<string, unknown>): RelayedRaw | undefined {
 		return undefined;
 	}
 	for (let decodes = 1; typeof parsed === "string"; decodes++) {
-		let inner: unknown;
+		if (!OPENS_AS_ENCODED_JSON.test(parsed)) return { text: parsed };
+		if (decodes >= MAX_RELAY_DECODES) return { unread: true };
 		try {
-			inner = JSON.parse(parsed);
+			parsed = JSON.parse(parsed);
 		} catch {
 			return { text: parsed };
 		}
-		if (inner === null || (typeof inner !== "object" && typeof inner !== "string")) return { text: parsed };
-		if (decodes >= MAX_RELAY_DECODES) return { unread: true };
-		parsed = inner;
 	}
-	return parsed !== null && typeof parsed === "object" ? { body: parsed } : undefined;
+	return parsed !== null && typeof parsed === "object" ? { body: parsed } : {};
+}
+
+/** A relay's `metadata` without its `raw`, which {@link relayedRaw} reads decoded. */
+function withoutRaw(metadata: Record<string, unknown>): Record<string, unknown> {
+	return Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== "raw"));
 }
 
 /**
@@ -239,11 +249,12 @@ interface BodyFacts {
 /**
  * The body walked once to {@link MAX_BODY_DEPTH}: the root, every value of every object whatever its key
  * (`errors`, an `error` array, `innererror`, a root `upstream`), every element of every array, and each provider
- * body an OpenRouter envelope relays in `metadata.raw`, a JSON array, an object or a string. Content the body only
- * repeats ({@link CONTENT_KEYS}: a partial output, a request's copy) is not walked. It reads a refusal or
- * server-error code in the `code` and `type` fields of every object, a refusal or server-error code in a code
- * position of every string (`code=cyber_policy`, `code=server_error`), and keeps every string as a message, for
- * the words. A walk the bound stops is reported unread, never as read in full.
+ * body an OpenRouter envelope relays in `metadata.raw`, a JSON array, an object or a string, read decoded in place
+ * of its encoded text. Content the body only repeats ({@link CONTENT_KEYS}: a partial output, a request's copy)
+ * is not walked. It reads a refusal or server-error code in the `code` and `type` fields of every object, a
+ * refusal or server-error code in a code position of every string (`code=cyber_policy`, `code=server_error`),
+ * and keeps every string as a message, for the words. A walk the bound stops is reported unread, never as read
+ * in full.
  */
 function bodyFacts(root: unknown): BodyFacts {
 	const facts: BodyFacts = {
@@ -285,6 +296,14 @@ function bodyFacts(root: unknown): BodyFacts {
 				facts.serverCode = code;
 			}
 			const relayed = relayedRaw(value);
+			if (relayed !== undefined) {
+				// A relay that is JSON is read decoded and nowhere else: its encoded text in `raw` is no string of the
+				// failure, so a code that a request copy inside it names, or a relay past the decode bound, decides
+				// nothing.
+				for (const child of children) {
+					if (child[0] === "metadata" && isRecord(child[1])) child[1] = withoutRaw(child[1]);
+				}
+			}
 			if (relayed?.body !== undefined) children.push([undefined, relayed.body]);
 			if (relayed?.text !== undefined) children.push([undefined, relayed.text]);
 			if (relayed?.unread) facts.unread = true;
@@ -363,7 +382,8 @@ function readBody(body: unknown): BodyReading | undefined {
  * `null`, `false`, `0` or empty `error` is none) is no failure by its own content, whatever codes or words that
  * content holds: only the failures its envelope lists in `errors` are read. Otherwise one order decides, over the
  * whole body ({@link bodyFacts}): every object, array and string at any depth, whatever its key, but the content
- * the body only repeats ({@link CONTENT_KEYS}), and each body relayed in `metadata.raw`:
+ * the body only repeats ({@link CONTENT_KEYS}), and each body relayed in `metadata.raw`, read decoded and never as
+ * its encoded text ({@link relayedRaw}):
  *
  * 1. a refusal code anywhere is the refusal: a `code` or `type` field (`CYBER_POLICY` is that refusal), or the
  *    exact code in a code position of any string (`code=cyber_policy`, not `cyber_policy-v2`). The provider
