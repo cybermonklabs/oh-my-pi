@@ -669,6 +669,62 @@ describe("Claude history estimate", () => {
 		expect(tokenizer.countMessage(gemini)).toBe(toolCallOnly);
 		expect(tokenizer.countMessage(own, floor)).toBeGreaterThan(toolCallOnly + 1000);
 	});
+
+	test("recounts after a model is registered again as a model router, or no longer one", () => {
+		const fixed = buildModel({
+			id: "adaptive",
+			name: "Adaptive",
+			api: "devin-agent",
+			provider: "devin",
+			baseUrl: "https://server.codeium.com",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 32_000,
+		});
+		const router = { ...fixed, compat: { ...fixed.compat, modelRouter: true } };
+		const gemini: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: THINKING, thinkingSignature: "reasoning_content" }, toolCall],
+			api: "openai-completions",
+			provider: "vertex",
+			model: "google/gemini-3.1-pro-preview",
+			usage: {
+				input: 100,
+				output: 3_000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 3_100,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 1,
+		};
+		const agent = new Agent({ initialState: { model: fixed, systemPrompt: [], tools: [], messages: [] } });
+		const toolCallOnly = agent.tokenizer.countMessage({ ...gemini, content: [toolCall] });
+		const counted = agent.tokenizer.countMessage(gemini);
+		expect(counted).toBeGreaterThan(toolCallOnly + 1000);
+
+		expect(agent.tokenizer.countsAlike(router)).toBe(false);
+		agent.setModel(router);
+		expect(agent.tokenizer.countMessage({ ...gemini })).toBe(toolCallOnly);
+		agent.setModel(fixed);
+		expect(agent.tokenizer.countMessage({ ...gemini })).toBe(counted);
+		// Any other field of the reader (here the wire id) also gets a tokenizer of its own; an equal copy does not.
+		expect(agent.tokenizer.countsAlike({ ...fixed, requestModelId: "adaptive-wire" })).toBe(false);
+		expect(agent.tokenizer.countsAlike({ ...fixed })).toBe(true);
+		// The same compat in another key order is the same reader: the agent keeps its tokenizer.
+		const reordered = {
+			...fixed,
+			compat: Object.fromEntries(Object.entries(fixed.compat ?? {}).reverse()),
+		} as typeof fixed;
+		expect(Object.keys(reordered.compat ?? {})).not.toEqual(Object.keys(fixed.compat ?? {}));
+		const kept = agent.tokenizer;
+		expect(kept.countsAlike(reordered)).toBe(true);
+		agent.setModel(reordered);
+		expect(agent.tokenizer).toBe(kept);
+	});
 });
 
 // Contract: a replayed signed thinking block costs what the reading model bills
