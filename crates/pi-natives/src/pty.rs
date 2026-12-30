@@ -98,11 +98,16 @@ pub struct PtyArgvStartOptions<'env> {
 #[napi(object)]
 pub struct PtyRunResult {
 	/// Exit code when the command completes.
-	pub exit_code: Option<i32>,
+	pub exit_code:          Option<i32>,
 	/// Whether command was cancelled by signal/user kill.
-	pub cancelled: bool,
+	pub cancelled:          bool,
 	/// Whether command timed out.
-	pub timed_out: bool,
+	pub timed_out:          bool,
+	/// When the child may hold a descriptor of this process open (it could
+	/// not be shown to have marked every one close-on-exec): the warning
+	/// naming the limit. omp's log file gets it too; when that file cannot
+	/// take it, the warning says so.
+	pub descriptor_warning: Option<String>,
 }
 
 #[derive(Clone)]
@@ -367,10 +372,13 @@ impl PtySession {
 /// directory), it marks each number below the hard `RLIMIT_NOFILE`: a
 /// descriptor at or above a hard limit lowered after it was opened stays open
 /// in the program. The child reports which way it marked; unless this
-/// process reads that the child reached every descriptor, it writes a warning
-/// naming the limit to its stderr: once per process, and again for a later
-/// spawn under a lower hard limit than every warning written names. A PTY call
-/// never waits for stderr to take the warning (see `unix_spawn::warning`).
+/// process reads that the child reached every descriptor, it warns, naming the
+/// limit: in the PTY result (`descriptor_warning`) and in omp's log file (the
+/// part the JS logger named last, see `crate::log_file`) for each such spawn,
+/// and on its stderr once per process, and again for a later spawn under a
+/// lower hard limit than every warning written names. A PTY call only queues
+/// the stderr warning; one thread writes it (see `unix_spawn::warning`), so
+/// the warning may wait there for a reader while no PTY call does.
 #[cfg(unix)]
 mod unix_spawn {
 	use std::{
@@ -401,7 +409,7 @@ mod unix_spawn {
 		argv: &[String],
 		cwd: Option<&str>,
 		env: Option<&HashMap<String, String>>,
-	) -> anyhow::Result<Child> {
+	) -> anyhow::Result<(Child, Option<String>)> {
 		let (program, args) = argv.split_first().context("no program to run")?;
 		let env = child_env(env);
 		let home = home_dir(&env);
@@ -440,10 +448,9 @@ mod unix_spawn {
 		// `exec` (or the child's report of its error), so the byte is already
 		// in the pipe when there is one: the read never waits.
 		drop(report_write);
-		if spawned.is_ok() {
-			warning::after_spawn(unreached(&report_read).map(|cause| (ceiling, cause)));
-		}
-		Ok(spawned?)
+		let child = spawned?;
+		let warning = warning::after_spawn(unreached(&report_read).map(|cause| (ceiling, cause)));
+		Ok((child, warning))
 	}
 
 	/// The child's report bytes: it marked every descriptor by `close_range`
@@ -493,21 +500,16 @@ mod unix_spawn {
 		Ok(())
 	}
 
-	/// The stderr warning that a child may have left a descriptor at or
-	/// above the hard `RLIMIT_NOFILE` open. It is due once per process, and
-	/// again for a later spawn under a lower hard limit than every warning
-	/// written names. A PTY call never waits for stderr: each write is one
-	/// write that takes what the pipe holds room for now (`RWF_NOWAIT` on
-	/// Linux; elsewhere, and where the file has no such write, one `write`
-	/// when `poll` finds descriptor 2 writable). A warning stderr cannot take
-	/// is kept and counted: a thread waits for stderr to take it, and the
-	/// next spawn tries too. A warning counts as written when its last byte
-	/// is; a write that takes part of it leaves the rest for the next try.
+	/// The descriptor warning. Each spawn that may have left a descriptor
+	/// open gets it in its PTY result and in omp's log file; this process's
+	/// stderr gets it once per process, and again under a lower hard limit.
+	/// A spawn only queues the stderr warning, under a short lock; one thread
+	/// writes it, with the lock released (see `write_queued`).
 	mod warning {
 		use std::{
-			sync::{Mutex, MutexGuard, PoisonError},
+			sync::{Condvar, Mutex, MutexGuard, PoisonError},
 			thread,
-			time::Duration,
+			time::{Duration, Instant},
 		};
 
 		use super::Unreached;
@@ -515,141 +517,136 @@ mod unix_spawn {
 		struct State {
 			/// The lowest hard limit a whole written warning named;
 			/// `c_int::MAX` until one is.
-			warned:  libc::c_int,
-			/// The lowest hard limit due to be named, and the warning's
-			/// opening, until a write of it begins.
-			pending: Option<(libc::c_int, String)>,
-			/// A warning a write took part of: its limit, its bytes, and how
+			warned:    libc::c_int,
+			/// The lowest hard limit due to be named, with the warning's
+			/// opening, until the writer takes it.
+			pending:   Option<(libc::c_int, String)>,
+			/// The limit of the warning the writer is writing.
+			writing:   Option<libc::c_int>,
+			/// A warning whose write failed: its limit, its bytes, and how
 			/// many of them are written.
-			partial: Option<(libc::c_int, Vec<u8>, usize)>,
-			/// Counted spawns that returned with a warning not yet written.
-			late:    u32,
-			/// Whether a thread waits for stderr to take the warning.
-			waiting: bool,
+			failed:    Option<(libc::c_int, Vec<u8>, usize)>,
+			/// Whether the writer is to write what is due. A spawn sets it while
+			/// a warning is due, failed or being written; the writer clears it
+			/// when it takes a warning and sets it again when the write
+			/// succeeds. So after a failed write it holds only when a spawn
+			/// came during that write.
+			requested: bool,
+			/// Whether the writer thread runs.
+			writer:    bool,
 		}
 
 		static STATE: Mutex<State> = Mutex::new(State {
-			warned:  libc::c_int::MAX,
-			pending: None,
-			partial: None,
-			late:    0,
-			waiting: false,
+			warned:    libc::c_int::MAX,
+			pending:   None,
+			writing:   None,
+			failed:    None,
+			requested: false,
+			writer:    false,
 		});
+		static WAKE: Condvar = Condvar::new();
+
+		/// How long the writer waits for a nonblocking stderr that takes
+		/// nothing (`EAGAIN`; `O_NONBLOCK` belongs to the open file description,
+		/// so any process sharing it can set it) before it leaves the warning
+		/// for the next spawn.
+		const STDERR_WAIT: Duration = Duration::from_secs(5);
+		/// How often, in milliseconds, that wait looks at descriptor 2 again,
+		/// so a stderr put back in the meantime gets the warning.
+		const STDERR_LOOK_MS: libc::c_int = 100;
 
 		fn lock() -> MutexGuard<'static, State> {
 			STATE.lock().unwrap_or_else(PoisonError::into_inner)
 		}
 
-		/// After each spawn that started its program: note the warning
-		/// `fallback` makes due, if any, and write what is due without
-		/// waiting.
-		pub(super) fn after_spawn(fallback: Option<(libc::c_int, Unreached)>) {
-			let counted = fallback.is_some();
+		/// After each spawn that started its program. When `fallback` names a
+		/// limit the child may have left a descriptor at or above, log the
+		/// warning and return it for the PTY result, which also names a log file
+		/// that could not take it. Then ask the writer for what stderr is due (a
+		/// failed write is tried again) and wake it. Never waits for stderr.
+		pub(super) fn after_spawn(fallback: Option<(libc::c_int, Unreached)>) -> Option<String> {
+			let noted = fallback.map(|(ceiling, cause)| {
+				let opening = opening(&cause);
+				let warning = format!("pi-natives: warning: {}", sentence(&opening, ceiling));
+				let reported = match crate::log_file::warn(&warning) {
+					Err(reason) => format!("{warning} This warning is not in omp's log file: {reason}."),
+					Ok(_) => warning,
+				};
+				(ceiling, opening, reported)
+			});
 			let mut state = lock();
-			if let Some((ceiling, cause)) = fallback {
-				state.note(ceiling, &cause);
+			if let Some((ceiling, opening, _)) = &noted {
+				state.note(*ceiling, opening);
 			}
-			let flush = state.write_due();
-			if matches!(flush, Flush::Done) {
-				return;
-			}
-			if counted {
-				state.late += 1;
-			}
-			// Only a stderr with no room now is worth waiting for; after a
-			// failed write the next spawn tries again.
-			if matches!(flush, Flush::Full) && !state.waiting {
-				state.waiting = thread::Builder::new()
-					.name("pi-natives-warning".into())
-					.spawn(wait_for_stderr)
-					.is_ok();
-			}
-		}
-
-		/// Write the kept warning once stderr has room for it; stop when it
-		/// is written or a write fails.
-		fn wait_for_stderr() {
-			loop {
-				let mut fd =
-					libc::pollfd { fd: libc::STDERR_FILENO, events: libc::POLLOUT, revents: 0 };
-				// SAFETY: poll reads and writes one live pollfd.
-				unsafe { libc::poll(&raw mut fd, 1, 200) };
-				let mut state = lock();
-				if !matches!(state.write_due(), Flush::Full) {
-					state.waiting = false;
-					return;
+			if state.pending.is_some() || state.failed.is_some() || state.writing.is_some() {
+				state.requested = true;
+				if !state.writer {
+					state.writer = thread::Builder::new()
+						.name("pi-natives-warning".into())
+						.spawn(write_queued)
+						.is_ok();
 				}
-				drop(state);
-				thread::sleep(Duration::from_millis(50));
+				WAKE.notify_one();
 			}
+			drop(state);
+			noted.map(|(_, _, warning)| warning)
 		}
 
-		/// What writing the due warning came to.
-		enum Flush {
-			/// Nothing is left to write.
-			Done,
-			/// stderr had no room for (the rest of) it.
-			Full,
-			/// A write failed (a closed or read-only descriptor, a pipe with
-			/// no reader).
-			Failed,
+		/// The writer thread: write each warning due to descriptor 2, with the
+		/// lock released. It waits while stderr takes nothing: in write(2) on
+		/// a blocking stderr, as long as the kernel holds it there, and by
+		/// poll for up to `STDERR_WAIT` on a nonblocking one. A write that
+		/// fails is tried again at once when a spawn came during it, else when
+		/// the next spawn asks.
+		fn write_queued() {
+			let mut state = lock();
+			loop {
+				if !state.requested || (state.pending.is_none() && state.failed.is_none()) {
+					state.requested = false;
+					state = WAKE.wait(state).unwrap_or_else(PoisonError::into_inner);
+					continue;
+				}
+				state.requested = false;
+				let (ceiling, text, mut written) = if let Some(failed) = state.failed.take() {
+					failed
+				} else if let Some((ceiling, opening)) = state.pending.take() {
+					if ceiling >= state.warned {
+						state.requested = true;
+						continue;
+					}
+					(ceiling, stderr_line(&opening, ceiling).into_bytes(), 0)
+				} else {
+					continue;
+				};
+				state.writing = Some(ceiling);
+				drop(state);
+				let whole = write_all(&text, &mut written);
+				state = lock();
+				state.writing = None;
+				if whole {
+					state.warned = state.warned.min(ceiling);
+					state.requested = true;
+				} else {
+					state.failed = Some((ceiling, text, written));
+				}
+			}
 		}
 
 		impl State {
 			/// A child may have left a descriptor at or above `ceiling` open:
-			/// a warning is due unless one written, begun or due names
-			/// `ceiling` or a lower limit.
-			fn note(&mut self, ceiling: libc::c_int, cause: &Unreached) {
-				let named = [self.partial.as_ref().map(|p| p.0), self.pending.as_ref().map(|p| p.0)]
-					.into_iter()
-					.flatten()
-					.fold(self.warned, libc::c_int::min);
+			/// a stderr warning is due unless one written, being written,
+			/// failed or due names `ceiling` or a lower limit.
+			fn note(&mut self, ceiling: libc::c_int, opening: &str) {
+				let named = [
+					self.writing,
+					self.failed.as_ref().map(|f| f.0),
+					self.pending.as_ref().map(|p| p.0),
+				]
+				.into_iter()
+				.flatten()
+				.fold(self.warned, libc::c_int::min);
 				if ceiling < named {
-					self.pending = Some((ceiling, opening(cause)));
-				}
-			}
-
-			/// Write what is due, without waiting.
-			fn write_due(&mut self) -> Flush {
-				loop {
-					if let Some((ceiling, text, written)) = &mut self.partial {
-						let Some(took) = write_nowait(&text[*written..]) else {
-							return Flush::Failed;
-						};
-						*written += took;
-						if *written < text.len() {
-							return Flush::Full;
-						}
-						self.warned = self.warned.min(*ceiling);
-						self.partial = None;
-						self.late = 0;
-						continue;
-					}
-					let Some((ceiling, opening)) = self.pending.take() else {
-						return Flush::Done;
-					};
-					if ceiling >= self.warned {
-						continue;
-					}
-					let text = line(&opening, ceiling, self.late).into_bytes();
-					match write_nowait(&text) {
-						Some(written) if written == text.len() => {
-							self.warned = ceiling;
-							self.late = 0;
-						},
-						Some(0) => {
-							self.pending = Some((ceiling, opening));
-							return Flush::Full;
-						},
-						Some(written) => {
-							self.partial = Some((ceiling, text, written));
-							return Flush::Full;
-						},
-						None => {
-							self.pending = Some((ceiling, opening));
-							return Flush::Failed;
-						},
-					}
+					self.pending = Some((ceiling, opening.to_owned()));
 				}
 			}
 		}
@@ -673,70 +670,62 @@ mod unix_spawn {
 			}
 		}
 
-		/// The warning: `opening`, the limit, and how many spawns returned
-		/// before stderr took it.
-		fn line(opening: &str, ceiling: libc::c_int, late: u32) -> String {
-			let late = match late {
-				0 => String::new(),
-				1 => {
-					" This warning is late: stderr could not take it when 1 PTY spawn returned.".into()
-				},
-				n => format!(
-					" This warning is late: stderr could not take it when {n} PTY spawns returned."
-				),
-			};
+		/// The warning's body: `opening` and the limit.
+		fn sentence(opening: &str, ceiling: libc::c_int) -> String {
 			format!(
-				"pi-natives: warning: {opening} below the hard RLIMIT_NOFILE, {ceiling}; any \
-				 descriptor this process holds at or above {ceiling} without close-on-exec may stay \
-				 open in the program. This warning is shown once per process, and again for a later \
-				 spawn under a lower hard limit.{late}\n"
+				"{opening} below the hard RLIMIT_NOFILE, {ceiling}; any descriptor this process holds \
+				 at or above {ceiling} without close-on-exec may stay open in the program."
 			)
 		}
 
-		/// One write of `text` to descriptor 2 that does not wait for room:
-		/// how many bytes it took (0 when there was no room), or None when
-		/// the write failed.
-		fn write_nowait(text: &[u8]) -> Option<usize> {
-			#[cfg(target_os = "linux")]
-			loop {
-				let iov =
-					libc::iovec { iov_base: text.as_ptr().cast_mut().cast(), iov_len: text.len() };
-				// SAFETY: pwritev2 reads `iov_len` bytes of a live slice; offset
-				// -1 writes at the file's own position, as write does.
-				let wrote = unsafe {
-					libc::pwritev2(libc::STDERR_FILENO, &raw const iov, 1, -1, libc::RWF_NOWAIT)
-				};
-				if let Ok(wrote) = usize::try_from(wrote) {
-					return Some(wrote);
-				}
-				match std::io::Error::last_os_error().raw_os_error() {
-					Some(libc::EINTR) => {},
-					Some(libc::EAGAIN) => return Some(0),
-					// A file with no such write (a regular file waits for no
-					// reader, so a write when poll finds it writable is fine).
-					Some(libc::EOPNOTSUPP) => break,
-					_ => return None,
-				}
-			}
-			write_when_writable(text)
+		/// The stderr line.
+		fn stderr_line(opening: &str, ceiling: libc::c_int) -> String {
+			format!(
+				"pi-natives: warning: {} This warning is shown once per process, and again for a \
+				 later spawn under a lower hard limit.\n",
+				sentence(opening, ceiling)
+			)
 		}
 
-		/// One `write` of `text` to descriptor 2 if `poll` finds it writable
-		/// now: how many bytes it took, or None when the write failed.
-		fn write_when_writable(text: &[u8]) -> Option<usize> {
-			let mut fd =
-				libc::pollfd { fd: libc::STDERR_FILENO, events: libc::POLLOUT, revents: 0 };
-			// SAFETY: poll reads and writes one live pollfd.
-			let ready = unsafe { libc::poll(&raw mut fd, 1, 0) };
-			if ready == 1 && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-				return None;
+		/// Write `text[*written..]` to descriptor 2: whether the whole of it is
+		/// written. A blocking stderr is waited for in write(2). A nonblocking
+		/// one that takes nothing (`EAGAIN`) is waited for by poll, looking at
+		/// descriptor 2 again every `STDERR_LOOK_MS`, until it takes a byte, and
+		/// for at most `STDERR_WAIT` since it last took one.
+		fn write_all(text: &[u8], written: &mut usize) -> bool {
+			let mut stalled: Option<Instant> = None;
+			while *written < text.len() {
+				let rest = &text[*written..];
+				// SAFETY: write reads `rest.len()` bytes of a live slice.
+				let wrote =
+					unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
+				if let Ok(took) = usize::try_from(wrote) {
+					if took == 0 {
+						return false;
+					}
+					*written += took;
+					stalled = None;
+					continue;
+				}
+				match std::io::Error::last_os_error().kind() {
+					std::io::ErrorKind::Interrupted => {},
+					std::io::ErrorKind::WouldBlock => {
+						let since = *stalled.get_or_insert_with(Instant::now);
+						if since.elapsed() >= STDERR_WAIT {
+							return false;
+						}
+						let mut stderr = libc::pollfd {
+							fd:      libc::STDERR_FILENO,
+							events:  libc::POLLOUT,
+							revents: 0,
+						};
+						// SAFETY: poll reads and fills one live pollfd.
+						unsafe { libc::poll(&raw mut stderr, 1, STDERR_LOOK_MS) };
+					},
+					_ => return false,
+				}
 			}
-			if ready != 1 || fd.revents & libc::POLLOUT == 0 {
-				return Some(0);
-			}
-			// SAFETY: write reads `text.len()` bytes of a live slice.
-			let wrote = unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
-			usize::try_from(wrote).ok()
+			true
 		}
 	}
 
@@ -1172,13 +1161,27 @@ fn run_pty_sync(
 	};
 
 	let argv = config.command.argv();
+	// The writer and the reader come from the master before the child starts:
+	// a failure here starts no child, so none is left unreaped, and no
+	// descriptor warning is logged for a call that returns this error.
+	let mut writer = pair
+		.master
+		.take_writer()
+		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
+	let mut reader = pair
+		.master
+		.try_clone_reader()
+		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
 
 	#[cfg(unix)]
 	let spawned =
-		unix_spawn::spawn(&*pair.master, &argv, config.cwd.as_deref(), config.env.as_ref())
-			.map(|child| Box::new(child) as Box<dyn portable_pty::Child + Send + Sync>);
+		unix_spawn::spawn(&*pair.master, &argv, config.cwd.as_deref(), config.env.as_ref()).map(
+			|(child, warning)| {
+				(Box::new(child) as Box<dyn portable_pty::Child + Send + Sync>, warning)
+			},
+		);
 	#[cfg(not(unix))]
 	let spawned = {
 		let mut cmd =
@@ -1198,9 +1201,9 @@ fn run_pty_sync(
 				cmd.env(key, value);
 			}
 		}
-		pair.slave.spawn_command(cmd)
+		pair.slave.spawn_command(cmd).map(|child| (child, None))
 	};
-	let mut child =
+	let (mut child, descriptor_warning) =
 		spawned.map_err(|err| Error::from_reason(format!("Failed to spawn PTY command: {err}")))?;
 	drop(pair.slave);
 	let child_process_id = child.process_id();
@@ -1219,9 +1222,6 @@ fn run_pty_sync(
 	// kills, and whose waiter thread reaps, correctly.
 
 	let master = pair.master;
-	let mut writer = master
-		.take_writer()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
 	// ConPTY sends ESC[6n (cursor position query) and blocks until we reply.
 	// Reply with cursor at 1,1 so it unblocks the child spawn.
 	// Only needed on Windows; on Unix/macOS this would corrupt stdin.
@@ -1230,9 +1230,6 @@ fn run_pty_sync(
 		let _ = writer.write_all(b"\x1b[1;1R");
 		let _ = writer.flush();
 	}
-	let mut reader = master
-		.try_clone_reader()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
 
 	// The reader→JS queue is bounded like the bash bridge (#4078): a full queue
 	// parks the reader's `send`, filling the OS PTY buffer and backpressuring
@@ -1429,7 +1426,7 @@ fn run_pty_sync(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	Ok(PtyRunResult { exit_code, cancelled, timed_out, descriptor_warning })
 }
 
 /// Wait for the JS pump after the child has exited and the master is dropped.
