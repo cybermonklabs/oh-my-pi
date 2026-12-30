@@ -1,4 +1,6 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
@@ -6,6 +8,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
+import { admitSideCall, type CostGateApi, type CostLedger, type SideCallCharge } from "../session/cost-gate";
 import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
@@ -13,7 +16,6 @@ import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16 } from "./wav";
 
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
-import type { CostGateApi } from "../session/cost-gate";
 import { noConversation, sendTranscription, withSendGates } from "../session/provider-send";
 
 export type SttState = "idle" | "recording" | "transcribing";
@@ -50,6 +52,16 @@ export interface STTControllerDependencies {
 	settings: Settings;
 	registry: SttRegistry;
 	getSessionId?: () => string;
+	/**
+	 * The cost gate of the session the dictation is typed into. A cloud transcription is billed
+	 * (`TranscriptionResult.usage`), so the session's cap holds it, read right before each POST leaves, and it is
+	 * charged what it cost. It passes the model-call guards too, in the send point's ticket (`sendTranscription`): a
+	 * cooling transcription model holds dictation as it holds every other model call, and a session that reached
+	 * `session.maxCost` sends nothing more, dictation included.
+	 */
+	costGate?: () => CostGateApi | undefined;
+	/** That session's journal: a transcription's cost is written there too, so a gate rebuilt from it counts it. */
+	ledger?: CostLedger;
 	/** The cost gate of the session tree the dictation is for: the send point reads it for each transcription. */
 	getCostGate?: () => CostGateApi | undefined;
 }
@@ -67,6 +79,8 @@ export class STTController {
 	readonly #settings: Settings;
 	readonly #registry: SttRegistry | undefined;
 	readonly #getSessionId: (() => string) | undefined;
+	readonly #costGate: (() => CostGateApi | undefined) | undefined;
+	readonly #ledger: CostLedger | undefined;
 	readonly #getCostGate: (() => CostGateApi | undefined) | undefined;
 
 	// Live streaming capture.
@@ -98,12 +112,16 @@ export class STTController {
 			this.#settings = dependencies?.settings ?? settings;
 			this.#registry = dependencies?.registry;
 			this.#getSessionId = dependencies?.getSessionId;
+			this.#costGate = dependencies?.costGate;
+			this.#ledger = dependencies?.ledger;
 			this.#getCostGate = dependencies?.getCostGate;
 		} else {
 			this.#createCapture = onAudio => new AudioCapture(16_000, onAudio);
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
+			this.#costGate = createCaptureOrDependencies?.costGate;
+			this.#ledger = createCaptureOrDependencies?.ledger;
 			this.#getCostGate = createCaptureOrDependencies?.getCostGate;
 		}
 	}
@@ -342,8 +360,12 @@ export class STTController {
 		let failed = false;
 		let finalText = "";
 		try {
+			let charge: SideCallCharge | undefined;
 			const language = cfgSttLanguage.get(this.#settings);
 			const registry = this.#registry;
+			// The fetch the transport sends with when its caller gives none: a request `OPENAI_BASE_URL` redirects away
+			// from OpenAI trusts the `NODE_EXTRA_CA_CERTS` CA (`vendorRequestFetch`), as the transport's own does.
+			const send = vendorRequestFetch(undefined, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(model)));
 			// The send point puts the transcription under the session tree's gates: a cost gate at its cap refuses it.
 			const result = await withSendGates(
 				{ costGate: () => this.#getCostGate?.(), settings: () => this.#settings },
@@ -360,11 +382,28 @@ export class STTController {
 						{
 							apiKey: registry.resolver(model, this.#getSessionId?.()),
 							signal: abort.signal,
+							// The ticket's fetch calls this one in the step that sends each POST, after every wait the
+							// request made (the credential lookup, a refresh after a 401, the in-flight slot, `/pause`):
+							// the cap is read there, and a session past it sends nothing (`CostCapError`). The POST itself is
+							// the fetch the send point would use without this one: this one only adds the read, and never
+							// replaces how the request is sent.
+							fetch: (input, init) => {
+								charge = admitSideCall(this.#costGate, this.#ledger);
+								return send(input, init);
+							},
 						},
 						noConversation("stt-dictation"),
 					),
 			);
 			finalText = result.text.trim();
+			charge?.({
+				purpose: "dictation",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: result.usage,
+				stopReason: "stop",
+			});
 		} catch (err) {
 			failed = true;
 			if (!this.#disposed) {

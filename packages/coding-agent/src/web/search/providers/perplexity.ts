@@ -17,6 +17,7 @@ import {
 	type Usage,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { $env, asRecord, readSseJson, tryParseJson } from "@oh-my-pi/pi-utils";
@@ -779,13 +780,14 @@ async function callPerplexityAsk(
 	// HTTP response (handled below) the outcome — including non-2xx — is final and
 	// never retried, so a real 401/429 is never papered over by a second attempt.
 	// Each attempt goes out through the send point's fetch, which waits out `/pause` and checks the ticket, the cost
-	// gate and the cooldown of the ask model in the step that sends, and waits for the in-flight caps first.
+	// gate and the cooldown of the ask model in the step that sends, and waits for the in-flight caps first. A refusal
+	// held there (the cost cap, a cooling route) sent nothing and is final: it is not retried.
 	const askFetch = ticketedFetch(ASK_TICKET, params.fetch, buildPerplexityAskModel(subscriptionModel));
 	let response: Response;
 	try {
 		response = await askFetch(PERPLEXITY_OAUTH_ASK_URL, requestInit);
 	} catch (error) {
-		if (params.signal?.aborted) throw error;
+		if (params.signal?.aborted || AIError.isHeldModelCall(error)) throw error;
 		response = await askFetch(PERPLEXITY_OAUTH_ASK_URL, requestInit);
 	}
 
@@ -1020,6 +1022,9 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 	).filter(auth => auth.type !== "anonymous" || params.explicit === true);
 	let lastError: unknown;
 
+	// A provider error moves on to the next authentication method. A held refusal (the cost cap, a cooling route) sent
+	// nothing and was reported where it was held: it is final for the search, and another method would only be refused
+	// and reported again.
 	for (const auth of authMethods) {
 		if (auth.type === "api_key") {
 			try {
@@ -1027,7 +1032,7 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 				result.authMode = "api_key";
 				return applySourceLimit(result, params.num_results);
 			} catch (error) {
-				if (params.signal?.aborted) throw error;
+				if (params.signal?.aborted || AIError.isHeldModelCall(error)) throw error;
 				lastError = error;
 			}
 		} else {
@@ -1054,7 +1059,7 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 					params.num_results,
 				);
 			} catch (error) {
-				if (params.signal?.aborted) throw error;
+				if (params.signal?.aborted || AIError.isHeldModelCall(error)) throw error;
 				lastError = error;
 			}
 		}

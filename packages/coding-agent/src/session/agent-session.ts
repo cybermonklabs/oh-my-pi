@@ -2771,10 +2771,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transitionGeneration++;
 	};
 	/**
-	 * This session's sender: it issues the request builder's tickets ({@link #requestConversation}) and checks each at
-	 * the send, as the last step before bytes leave ({@link #checkTicketBinding}).
-	 */
-	/**
 	 * The gates every send of this session meets at the send point (`provider-send.ts`), with its own ticket or a
 	 * no-conversation one made in its model-call scope: the tree's cost gate and the settings of the in-flight caps. A
 	 * refusal of the cost gate in the step that sends is this session's, reported as its cost cap's guard reports the
@@ -2785,6 +2781,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		settings: () => this.settings,
 		reportCostRefusal: refusal => this.reportCostCapRefusal(refusal),
 	};
+	/**
+	 * This session's sender: it issues the request builder's tickets ({@link #requestConversation}) and checks each at
+	 * the send, as the last step before bytes leave ({@link #checkTicketBinding}).
+	 */
 	readonly #sender = new SessionSender(ticket => this.#checkTicketBinding(ticket), this.#sendGates);
 	/** The ticket each run's latest model-call admission took, by run ordinal, for the provider call it admitted. */
 	readonly #modelCallTickets = new Map<number | undefined, SessionRequestTicket>();
@@ -5710,8 +5710,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				ownScopeOnly: true,
 			}),
 		);
-		// A no-conversation send made in this session's scope (a tool's own model call) meets its gates.
-		this.addDisposer(installSendGates(this.#modelCallScope, this.#sendGates));
+		// A no-conversation send made in this session's scope (a tool's own model call) meets its gates. The cap's
+		// refusal above is the send point's read of it too (`capGuard`), so a model call it refuses is refused once, in
+		// the step that sends, with the held reply and the one report above, whether that step's own read of the
+		// guards or the ticket's hold makes it. A send under these gates that is no model call, or that runs outside
+		// this scope (`withSendGates`), meets the hold's own read of the cap, which the gates report (`#sendGates`).
+		this.addDisposer(
+			installSendGates(this.#modelCallScope, this.#sendGates, {
+				capGuard: () => this.#refuseOverCostCap()?.message,
+			}),
+		);
 		// Restore provider fallback state before conversion, independently of input preparation and recording.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#providerFallbacks.sync()));
 		// Every run's route goes through the session's one commit point: it prepares the candidate and installs it

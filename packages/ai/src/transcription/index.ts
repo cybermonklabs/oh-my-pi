@@ -7,9 +7,10 @@ export * from "./openai-transcriptions";
 export * from "./types";
 
 /**
- * Dispatch an audio transcription through the transport selected by the catalog model. It passes no
- * model-call guard: its input is recorded audio, in coding-agent only a person's own dictated speech, so a
- * hold does not keep a person from dictating.
+ * Dispatch an audio transcription through the transport selected by the catalog model. It reads no model-call guard
+ * itself: a caller that holds model calls reads the guards in the fetch it gives this transport. coding-agent's send
+ * point does (`sendTranscription`), so a cooling transcription model holds dictation as it holds every other model
+ * call.
  */
 export function transcribeAudio(
 	model: Model<Api>,

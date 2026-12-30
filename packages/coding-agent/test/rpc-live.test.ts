@@ -331,6 +331,64 @@ describe("live commands over RPC", () => {
 		}
 	}, 60_000);
 
+	// A call that went on through the change would be capped by, and charged to, the session that replaced its own.
+	const liveAtChange = [
+		["a running call", false],
+		["a call stopped first", true],
+	] as const;
+	test.each(liveAtChange)(
+		"a new session ends the live call (%s)",
+		async (_label, stoppedFirst) => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-live-new-session-"));
+			const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "live-rpc-agent.ts")], {
+				cwd: dir,
+				env: { ...process.env, PI_CODING_AGENT_DIR: dir, PI_NO_TITLE: "1" },
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const stderr = new Response(child.stderr).text();
+			const lines = readLines(child.stdout, AbortSignal.timeout(30_000));
+			const decoder = new TextDecoder();
+			const receive = async (): Promise<Record<string, unknown> | undefined> => {
+				const line = await lines.next();
+				return line.done ? undefined : (JSON.parse(decoder.decode(line.value)) as Record<string, unknown>);
+			};
+			let id = 0;
+			const command = async (fields: object): Promise<Record<string, unknown>> => {
+				const requestId = String(++id);
+				child.stdin.write(`${JSON.stringify({ ...fields, id: requestId })}\n`);
+				await child.stdin.flush();
+				for (;;) {
+					const frame = await receive();
+					if (!frame) throw new Error(await stderr);
+					if (frame.type === "response" && frame.id === requestId) return frame;
+				}
+			};
+			try {
+				while ((await receive())?.type !== "ready") {}
+				expect(await command({ type: "live_start" })).toMatchObject({ success: true });
+				if (stoppedFirst) expect(await command({ type: "live_stop" })).toMatchObject({ success: true });
+				const stoppedFile = Bun.file(path.join(dir, "live-stopped.json"));
+				expect(await stoppedFile.exists()).toBe(stoppedFirst);
+
+				expect(await command({ type: "new_session" })).toMatchObject({ success: true, data: { cancelled: false } });
+
+				expect(await stoppedFile.exists()).toBe(true);
+				expect(await command({ type: "live_mute" })).toMatchObject({
+					success: false,
+					error: "No live session is active",
+				});
+			} finally {
+				child.kill();
+				await child.exited;
+				await stderr;
+				await removeWithRetries(dir);
+			}
+		},
+		60_000,
+	);
+
 	test("/live on|off|status typed as RPC prompts run at once during a turn and answer in one line", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-live-typed-"));
 		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "live-rpc-agent.ts")], {

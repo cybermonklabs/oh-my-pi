@@ -74,6 +74,7 @@ import {
 	isRecord,
 	logger,
 	prompt,
+	sendFollowingRedirects,
 	stringifyDeepJson,
 	stringifyJson,
 	structuredCloneJSON,
@@ -1092,12 +1093,18 @@ async function sendOpenAiRemoteCompaction(
 		signal,
 		() => {
 			assertModelCallAllowed(guardedModel);
-			return fetchImpl(endpoint, {
-				method: "POST",
-				headers: wireHeaders,
-				body: stringifyJson(request),
-				signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
-			});
+			// Each redirect hop reads the guards again before it goes out (`sendFollowingRedirects`).
+			return sendFollowingRedirects(
+				fetchImpl,
+				endpoint,
+				{
+					method: "POST",
+					headers: wireHeaders,
+					body: stringifyJson(request),
+					signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+				},
+				() => assertModelCallAllowed(guardedModel),
+			);
 		},
 		isCodexResponses
 			? async () => {
@@ -1236,12 +1243,18 @@ async function postRemoteCompaction(
 	// guards are read in that step too.
 	const response = await dispatchWhenOpen(opts.beforeDispatch, signal, () => {
 		assertModelCallAllowed(model);
-		return (opts.fetch ?? fetch)(endpoint, {
-			method: "POST",
-			headers,
-			body: stringifyJson(body),
-			signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
-		});
+		// Each redirect hop reads the guards again before it goes out (`sendFollowingRedirects`).
+		return sendFollowingRedirects(
+			opts.fetch ?? fetch,
+			endpoint,
+			{
+				method: "POST",
+				headers,
+				body: stringifyJson(body),
+				signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+			},
+			() => assertModelCallAllowed(model),
+		);
 	});
 
 	if (!response.ok) {

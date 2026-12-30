@@ -1,6 +1,8 @@
 import { type ApiKey, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { sendFollowingRedirects } from "@oh-my-pi/pi-utils";
 
 import { configuredModel } from "../guard-model";
 import { getDiagnostics } from "./diagnostics";
@@ -90,6 +92,9 @@ export class ExtractionClient {
 						try {
 							return await this.callApi(model, messages, temperature, maxTokens, key);
 						} catch (exc) {
+							// A call a guard held sent nothing, and the guard holds the next attempt and every other
+							// model too (a session's cost cap refuses them all): no backoff, no retry, no walk.
+							if (AIError.isHeldModelCall(exc)) throw exc;
 							// OpenAI's refusal judges the content: no wait, model or credential cures it.
 							if (AIError.isCyberPolicyRefusal(exc)) throw exc;
 							const flags = AIError.classify(exc);
@@ -108,6 +113,10 @@ export class ExtractionClient {
 				}
 				return result;
 			} catch (exc) {
+				if (AIError.isHeldModelCall(exc)) {
+					diag.recordFailure("cloud", exc, "held");
+					throw exc;
+				}
 				lastError = exc;
 				if (walk.note(configuredModel(model, this.baseUrl), exc)) refusal ??= exc;
 			}
@@ -125,12 +134,23 @@ export class ExtractionClient {
 		maxTokens: number,
 		apiKey = "",
 	): Promise<string> {
-		const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-			method: "POST",
-			headers: authHeader(apiKey),
-			body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
-			signal: AbortSignal.timeout(60000),
-		});
+		// The guards' read right before the request leaves, in the step that sends it: a guard of the session that
+		// asked for this extraction (its cost cap, a cooling route) holds it, nothing is sent, and the attempt rejects
+		// with `ModelCallRefusedError` carrying the guard's reason. Each redirect hop reads them again
+		// (`sendFollowingRedirects`).
+		const guardModel = configuredModel(model, this.baseUrl);
+		assertModelCallAllowed(guardModel);
+		const response = await sendFollowingRedirects(
+			this.fetchImpl,
+			`${this.baseUrl}/chat/completions`,
+			{
+				method: "POST",
+				headers: authHeader(apiKey),
+				body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
+				signal: AbortSignal.timeout(60000),
+			},
+			() => assertModelCallAllowed(guardModel),
+		);
 		if (!response.ok) {
 			// The body's reason and code, through pi-ai's shared reader, so a refusal's code reaches the classifier.
 			const { detail, code } = AIError.responseErrorDetail(await response.text());

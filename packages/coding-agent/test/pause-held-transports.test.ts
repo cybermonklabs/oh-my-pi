@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import * as connectionPrewarm from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
@@ -153,6 +154,39 @@ describe("ticketedFetch", () => {
 		expect(sentWhilePaused).toEqual([]);
 		expect(cancelled).toContain(1);
 	});
+
+	// `fetch` sends a `post` as a POST: a request whose caller spelled its method in lower case is a model request,
+	// and reads the guards in its send step like an upper-case one.
+	for (const held of [false, true]) {
+		test(
+			held
+				? "a lowercase post a guard holds is not sent"
+				: "control: a lowercase post goes out when no guard holds it",
+			async () => {
+				const sent: string[] = [];
+				const removeGuard = addModelCallGuard({
+					refuse: candidate => (held && candidate.id === model.id ? "held by the test guard" : undefined),
+				});
+				try {
+					const pending = ticketedFetch(
+						noConversation("tts-tool"),
+						async (input, init) => {
+							sent.push(
+								(input instanceof Request ? new Request(input, init) : new Request(String(input), init)).method,
+							);
+							return new Response("ok");
+						},
+						model,
+					)("https://speech.example.test/v1/audio/speech", { method: "post" });
+					if (held) await expect(pending).rejects.toBeInstanceOf(ModelCallRefusedError);
+					else expect(await (await pending).text()).toBe("ok");
+					expect(sent).toEqual(held ? [] : ["POST"]);
+				} finally {
+					removeGuard();
+				}
+			},
+		);
+	}
 });
 
 // Speech-to-text checked its ticket as the transcription started and sent it

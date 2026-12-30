@@ -4296,6 +4296,10 @@ export class Agent {
 							credentialUnavailable,
 							timestamp: Date.now(),
 						};
+			// A call a guard held sent nothing, whichever layer ended the run with the hold's error (a dispatch hold's
+			// probe that refused it, say): the reply is the hold's (`isHeldModelCall`), so turn recovery neither retries
+			// it nor falls back from it, and no classifier reads a provider refusal into its reason.
+			if (!stoppedForAbort && AIError.isHeldModelCall(err)) AIError.markHeldModelCall(errorMsg);
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {

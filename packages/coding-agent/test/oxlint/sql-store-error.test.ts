@@ -33,6 +33,7 @@ const KINDS: ReadonlyArray<readonly [string, RegExp]> = [
 	["importName", /is imported by the store module but not listed for that module/],
 	["namespaceRead", /reads the namespace import of/],
 	["dynamicImport", /loads a module at run time/],
+	["importAlias", /reads a value under another name/],
 	["loader", /other than through a member the rule lists/],
 	["abortThrow", /throws an abort signal's reason/],
 	["unresolvedKey", /reads a computed key the rule cannot resolve/],
@@ -559,6 +560,235 @@ describe("omp/sql-store-error", () => {
 		] as const;
 		expect(await shaped([], exported, "export = { Store, SqlBlobTier, held: globalThis };\n")).toEqual([
 			`${STORE}:32 globalObject`,
+		]);
+	});
+
+	it("trusts a helper's call only where it names the helper's own method, never by the name alone", async () => {
+		const methods = [
+			"\t#alterRefusal = (column: string): string => `a plain text about ${column}`;",
+			"\t#grantsRefusal(lacking: string): StoreError {",
+			"\t\treturn new StoreError(`the tier's login lacks ${lacking}`);",
+			"\t}",
+			"",
+			"\trefuse(hash: string): void {",
+			'\t\tif (hash === "granted") throw this.#grantsRefusal(hash);',
+			'\t\tif (hash === "kept") this.#failed.set(hash, this.#grantsRefusal(hash));',
+			'\t\tif (hash === "field") throw this.#alterRefusal(hash);',
+			"\t\tthis.#failed.set(hash, this.#alterRefusal(hash));",
+			"\t}",
+		];
+		const tail = [
+			"export class FieldHelper {",
+			"\t#sqliteRollbackFailure = async (err: unknown): Promise<StoreError> => new StoreError(String(err));",
+			"",
+			"\tasync refuse(err: unknown): Promise<never> {",
+			"\t\tthrow await this.#sqliteRollbackFailure(err);",
+			"\t}",
+			"}",
+			"export class GeneratorHelper {",
+			"\t*#alterRefusal(column: string): Generator<never, StoreError> {",
+			"\t\treturn new StoreError(column);",
+			"\t}",
+			"",
+			"\trefuse(column: string): never {",
+			"\t\tthrow this.#alterRefusal(column);",
+			"\t}",
+			"}",
+			"export class AccessorHelper {",
+			"\tget #grantsRefusal(): (lacking: string) => StoreError {",
+			"\t\treturn lacking => new StoreError(lacking);",
+			"\t}",
+			"",
+			"\trefuse(lacking: string): never {",
+			"\t\tthrow this.#grantsRefusal(lacking);",
+			"\t}",
+			"}",
+			"export class StaticHelper {",
+			"\tstatic #alterRefusal(column: string): StoreError {",
+			"\t\treturn new StoreError(column);",
+			"\t}",
+			"",
+			"\trefuse(column: string): never {",
+			"\t\tthrow this.#alterRefusal(column);",
+			"\t}",
+			"}",
+			"export class NestedHelper {",
+			"\t#alterRefusal(column: string): StoreError {",
+			"\t\treturn new StoreError(column);",
+			"\t}",
+			"",
+			"\tlater(column: string): () => never {",
+			"\t\treturn () => {",
+			"\t\t\tthrow this.#alterRefusal(column);",
+			"\t\t};",
+			"\t}",
+			"",
+			"\tunbound(column: string): () => never {",
+			"\t\treturn function (this: NestedHelper) {",
+			"\t\t\tthrow this.#alterRefusal(column);",
+			"\t\t};",
+			"\t}",
+			"}",
+			"",
+		].join("\n");
+		// SqlBlobTier declares #grantsRefusal as a method (its throw at 38 and its set at 39 are taken) and #alterRefusal
+		// as a field, whose call throws a string (40) and sets it into the held map (41), while the store's class
+		// declares the real #alterRefusal. A class that declares a listed name as an async field (48), a generator (57),
+		// an accessor (66) or a static method called on an instance (75) gets no trust, and neither does a function's
+		// own `this` (91); an arrow function's `this` is its method's (85).
+		expect(await shaped(methods, [], tail)).toEqual([
+			`${STORE}:40 throwOperand`,
+			`${STORE}:41 heldWrite`,
+			`${STORE}:48 throwOperand`,
+			`${STORE}:57 throwOperand`,
+			`${STORE}:66 throwOperand`,
+			`${STORE}:75 throwOperand`,
+			`${STORE}:91 throwOperand`,
+		]);
+	});
+
+	it("refuses a value set into the held map that a `catch` clause or a rejection handler caught, or a helper returns from one", async () => {
+		const methods = [
+			"\t#grantsRefusal(lacking: string): StoreError {",
+			"\t\ttry {",
+			"\t\t\tslotReader();",
+			"\t\t} catch (failure) {",
+			"\t\t\treturn failure as StoreError;",
+			"\t\t}",
+			"\t\treturn new StoreError(`the tier's login lacks ${lacking}`);",
+			"\t}",
+			"",
+			"\tcaught(hash: string): Promise<void> {",
+			"\t\ttry {",
+			"\t\t\tslotReader();",
+			"\t\t} catch (failure) {",
+			'\t\t\tif (hash === "again") throw failure;',
+			'\t\t\tif (hash === "wrapped") this.#failed.set(hash, new StoreError("a probe failed", { cause: failure }));',
+			"\t\t\tconst kept = failure;",
+			'\t\t\tif (hash === "kept") this.#failed.set(hash, kept);',
+			"\t\t\tif (failure instanceof Error) this.#failed.set(hash, failure);",
+			"\t\t}",
+			'\t\tif (hash === "boundary") this.#failed.set(hash, slotProbe());',
+			'\t\tif (hash === "helper") throw this.#grantsRefusal(hash);',
+			"\t\tthis.#failed.set(hash, this.#grantsRefusal(hash));",
+			"\t\treturn Promise.resolve().then(slotReader, failure => {",
+			"\t\t\tthis.#failed.set(hash, failure);",
+			"\t\t});",
+			"\t}",
+		];
+		const tail = [
+			"function slotReader(): never {",
+			'\tthrow new Error("an engine assertion");',
+			"}",
+			"function slotProbe(): Error {",
+			'\treturn new Error("an engine assertion");',
+			"}",
+			"",
+		].join("\n");
+		// The caught boundary error set as it is (49), through a `const` (48) and from a rejection handler (55) is held
+		// as a boundary function's own Error is (51), and so is a helper's call one of whose returns is a caught value
+		// (53). Thrown again (45), wrapped in a StoreError (46) and thrown through that helper (52), it is taken.
+		expect(await shaped(methods, [], tail)).toEqual([
+			`${STORE}:48 heldWrite`,
+			`${STORE}:49 heldWrite`,
+			`${STORE}:51 heldWrite`,
+			`${STORE}:53 heldWrite`,
+			`${STORE}:55 heldWrite`,
+		]);
+	});
+
+	it("reads the name an `import x = N.y` aliases as a value, and refuses the alias", async () => {
+		const tail = [
+			"import aliasGlobal = globalThis;",
+			"import aliasReflect = Reflect;",
+			"import aliasReject = Promise.reject;",
+			"import aliasNested = globalThis.Reflect;",
+			"export const aliases = [aliasGlobal, aliasReflect, aliasReject, aliasNested];",
+			"",
+		].join("\n");
+		expect(await shaped([], [], tail)).toEqual([
+			`${STORE}:32 globalObject`,
+			`${STORE}:32 importAlias`,
+			`${STORE}:33 builder`,
+			`${STORE}:33 importAlias`,
+			`${STORE}:34 importAlias`,
+			`${STORE}:35 globalObject`,
+			`${STORE}:35 importAlias`,
+		]);
+	});
+
+	/** The byte-view copy over the module's own map of the engine's kinds (clean), each edit written, `extra` after. */
+	const KINDS_LIST =
+		'\t([Uint8Array, ...(typeof float16Kind === "function" ? [float16Kind] : [])] as Uint8ArrayConstructor[]).map(kind => [kind.name, kind]),';
+	const TO_ERROR = 'import { toError } from "@oh-my-pi/pi-utils";';
+	const views = (edits: ReadonlyArray<readonly [string, string]> = [], extra: readonly string[] = []) => {
+		let text = [
+			'const float16Kind: unknown = Reflect.get(globalThis, "Float16Array");',
+			"const byteViewKinds = new Map<string, Uint8ArrayConstructor>(",
+			KINDS_LIST,
+			");",
+			"export function byteViewCopy(view: Uint8Array, named: string): ArrayBufferView {",
+			"\tconst kind = named ? byteViewKinds.get(named) : undefined;",
+			"\treturn kind !== undefined ? new kind(view.buffer, 0, view.length) : view;",
+			"}",
+			"",
+		].join("\n");
+		for (const [from, to] of edits) {
+			expect(text.split(from)).toHaveLength(2);
+			text = text.replace(from, to);
+		}
+		return text + extra.map(line => `${line}\n`).join("");
+	};
+
+	it("takes a byte view's kind from the module's own map of the engine's typed array kinds", async () => {
+		expect(await shaped([], [], views())).toEqual([]);
+	});
+
+	it.each([
+		[
+			"takes a kind handed in",
+			[],
+			[
+				"export function supply(key: string, supplied: Uint8ArrayConstructor): void {",
+				"\tbyteViewKinds.set(key, supplied);",
+				"}",
+			],
+		],
+		[
+			"holds an entry that is no kind",
+			[[KINDS_LIST, '\t[["Uint8Array", Uint8Array], ["Error", toError as unknown as Uint8ArrayConstructor]],']],
+			[TO_ERROR],
+		],
+		[
+			"picks another value than the kind",
+			[["[kind.name, kind]", "[kind.name, toError as unknown as Uint8ArrayConstructor]"]],
+			[TO_ERROR],
+		],
+		["is exported", [["const byteViewKinds", "export const byteViewKinds"]], []],
+		["is handed on", [], ["export const kinds = byteViewKinds;"]],
+		["is exported by name", [], ["export { byteViewKinds };"]],
+	] as const)("refuses a byte view's kind where the map %s", async (_form, edits, extra) => {
+		expect(await shaped([], [], views(edits, extra))).toEqual([`${STORE}:38 construction`]);
+	});
+
+	it("refuses each reach of the held map past its own called members", async () => {
+		const reach = [
+			"\treach(hash: string, plain: Error): void {",
+			"\t\tMap.prototype.set.call(this.#failed, hash, plain);",
+			"\t\tthis.#failed.set?.(hash, plain as StoreError);",
+			"\t\tconst self = this;",
+			"\t\tself.#failed.set(hash, plain as StoreError);",
+			"\t\tconst { set } = this.#failed;",
+			"\t\tset.call(this.#failed, hash, plain);",
+			"\t}",
+		];
+		// `Map.prototype.set.call`, an optional call, an alias of `this`, a destructured member and its `.call`.
+		expect(await shaped(reach)).toEqual([
+			`${STORE}:33 heldUse`,
+			`${STORE}:34 heldUse`,
+			`${STORE}:36 heldUse`,
+			`${STORE}:37 heldUse`,
+			`${STORE}:38 heldUse`,
 		]);
 	});
 });

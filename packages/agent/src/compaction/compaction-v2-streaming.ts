@@ -45,7 +45,14 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isUnexpectedSocketCloseMessage, logger, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	sendFollowingRedirects,
+	stringifyJson,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -463,12 +470,18 @@ async function attemptCompactionV2Streaming(
 	}
 
 	assertModelCallAllowed(guardedModel);
-	const response = await fetchImpl(endpoint, {
-		method: "POST",
-		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
-		body: stringifyJson(body),
-		signal,
-	});
+	// Each redirect hop reads the guards again before it goes out (`sendFollowingRedirects`).
+	const response = await sendFollowingRedirects(
+		fetchImpl,
+		endpoint,
+		{
+			method: "POST",
+			headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
+			body: stringifyJson(body),
+			signal,
+		},
+		() => assertModelCallAllowed(guardedModel),
+	);
 
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);

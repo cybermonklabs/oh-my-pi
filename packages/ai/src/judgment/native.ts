@@ -24,7 +24,7 @@ import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgmen
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { $env, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, parseImageMetadata, sendFollowingRedirects } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { assertModelCallAllowed, guardModelRequest } from "../model-call-guard";
@@ -572,7 +572,9 @@ export class NativeJudge implements Judge {
 					if (catalogModel) assertModelCallAllowed(catalogModel);
 					sent = true;
 					const timeout = AbortSignal.timeout(this.#timeoutMs);
-					return this.#fetch(
+					// Each redirect hop reads the guards again before it goes out (`sendFollowingRedirects`).
+					return sendFollowingRedirects(
+						this.#fetch,
 						target.url,
 						withInferenceUserAgent(target.url, {
 							method: "POST",
@@ -580,12 +582,16 @@ export class NativeJudge implements Judge {
 							body,
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 						}),
+						() => {
+							if (catalogModel) assertModelCallAllowed(catalogModel);
+						},
 					);
 				});
 			} catch (error) {
 				// A hold that failed or was cancelled fails the judgment as itself:
-				// nothing was sent, so there is nothing to retry.
-				if (!sent || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				// nothing was sent, so there is nothing to retry. A redirect hop the
+				// model-call guards refused ends it too: the refusal holds the call.
+				if (!sent || signal?.aborted || AIError.isHeldModelCall(error) || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}

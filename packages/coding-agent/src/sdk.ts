@@ -287,8 +287,10 @@ import { StaleRequestError } from "./session/session-request-census";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
 import {
+	carriedTicketStreamFn,
 	carrySendTicket,
 	noConversation,
+	reportingLoopCapRefusals,
 	type SendTicket,
 	type SessionSend,
 	sendCodexPrewarm,
@@ -3175,8 +3177,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
+		// The warm-up is a priced ranking, so it waits for the session that pays for it: `currentCostGate` answers
+		// only once `session` exists, and a resumed session already past its cap must send nothing at all.
 		const spotlightExperiment =
-			options.bindProcessState === false ? undefined : startSpotlightExperiment(settings, sessionManager);
+			options.bindProcessState === false
+				? undefined
+				: startSpotlightExperiment(settings, sessionManager, currentCostGate, { warm: false });
 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
 		let browserPrelude: EvalPreludeDefinition | undefined;
 		let computerPrelude: EvalPreludeDefinition | undefined;
@@ -5355,14 +5361,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// concurrency slot for the one request alone, not the whole subagent
 		// lifecycle (the nested-spawn deadlock of issue #3749), and the cost gate,
 		// read when the attempt starts and when it goes out, and charged its cost.
+		// A refusal of the cap there for the main loop's request (an image-source
+		// retry that waited) is reported as this run's, as the stream function's own read is.
 		const settingsBoundStreamFn = wrapStreamFnWithBlobUrlFallback(
-			createSettingsAwareStreamFn(settings, undefined, {
-				canAutoAccept: streamModel =>
-					anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
-				notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
-				onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-				disableServerSideFallback: options.disableServerSideFallback,
-			}),
+			createSettingsAwareStreamFn(
+				settings,
+				reportingLoopCapRefusals(carriedTicketStreamFn, refusal => session?.reportCostCapRefusal(refusal)),
+				{
+					canAutoAccept: streamModel =>
+						anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+					notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+					onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+					disableServerSideFallback: options.disableServerSideFallback,
+				},
+			),
 			() => blobBroker.current,
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
@@ -5465,6 +5477,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
+				// The refusal is held (`CostCapError`) and reported once, so turn recovery
+				// neither retries it nor falls back to another model.
 				const refusal = currentCostGate()?.check();
 				if (refusal) {
 					session.reportCostCapRefusal(refusal);
@@ -6070,6 +6084,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		session.beginInitialAdvisorCostRestore({ refresh: sessionHadEntries });
 		// Lines already seen follow the live context on their own (`getContextMessages`); a new session file starts over.
 		if (spotlightExperiment) session.registerSessionChangeCallback(() => spotlightExperiment.onSessionChange());
+		// The session's cost gate exists now: Spotlight's warm-up is admitted by it and charged to it.
+		spotlightExperiment?.client.warm();
 		// Extension factories normally register tools before session construction,
 		// but Pi-compatible extensions may discover them asynchronously from a
 		// session_start handler. Install those late registrations into the live

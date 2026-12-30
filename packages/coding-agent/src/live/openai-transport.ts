@@ -14,6 +14,7 @@ import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, sleepLong, toError } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { kNoAuth } from "../config/model-provider-discovery";
+import type { CostGateApi } from "../session/cost-gate";
 import {
 	type LiveClientMessage,
 	type LiveContextChannel,
@@ -246,6 +247,8 @@ export interface OpenAILiveTransportOptions {
 	 * sideband's attempts, and the connect rejects. Once the call is up an abort does nothing.
 	 */
 	signal?: AbortSignal;
+	/** The cost gate of the session the call serves; read as `LiveTransportOptions.costGate` is. */
+	costGate?: () => CostGateApi | undefined;
 }
 
 /** GPT-Live call over its public API, with a native or caller-owned media peer; the surface of {@link CodexLiveTransport}. */
@@ -383,6 +386,8 @@ export class OpenAILiveTransport implements Pick<
 			session: { model: route.model, instructions: this.#options.instructions, delegation: { type: "client" } },
 			transport: { type: "webrtc", sdp: offer },
 		};
+		// The cap's read in the step that opens the session, after the key resolution and the offer.
+		this.#options.costGate?.()?.admit();
 		const response = await fetch(url, {
 			method: "POST",
 			headers: {
@@ -743,6 +748,7 @@ export class OpenAILiveTransport implements Pick<
 			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
 				throw new Error("GPT-Live sideband is not connected");
 			}
+			if (message.type !== "session.close") this.#options.costGate?.()?.admit();
 			const wire = toOpenAIMessage(message);
 			const eventId = `omp_${++this.#sentCount}`;
 			this.#sentEventIds.set(eventId, wire.type);
