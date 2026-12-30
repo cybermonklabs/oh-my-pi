@@ -27,9 +27,12 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, restoreLeftOutTurns } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { formatShakeSummary, type ShakeResult } from "@oh-my-pi/pi-coding-agent/session/shake-types";
@@ -2487,6 +2490,289 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			// which writes the same `continued` again rather than a second mark.
 			expect(continuedTurns(sessionManager)).toEqual([`assistant[text:${FIRST_TEXT}]`]);
 			expect((await Bun.file(file).text()).includes('"continued":true')).toBe(true);
+		},
+	);
+
+	// The row above with an indeterminate failure latched before the mark: a first repair, run while the file
+	// still refuses writes, latches one. A second repair inside the mark's own write latches again, and that
+	// latch is the mark's: a session that counted a latch only while none was latched yet would leave the
+	// count where it was and read the mark as written. With the file writable for the second repair, it
+	// counts nothing and the mark reads as written; that row is the control.
+	it.each([{ fail: false }, { fail: true }] as const)(
+		"reports a mark written while a second repair latched over a failure latched before (fail: $fail)",
+		async ({ fail }) => {
+			const model = getBundledModel(PROVIDER, PRIMARY);
+			if (!model) throw new Error(`Expected bundled ${PROVIDER}/${PRIMARY}`);
+			const sessionManager = sessions.createSessionManager();
+			const prompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: "Answer in two parts" }],
+				timestamp: 1,
+			};
+			const turn: AssistantMessage & { runId: string } = {
+				role: "assistant",
+				content: [{ type: "text", text: FIRST_TEXT }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "error",
+				errorMessage: "Anthropic stream stalled while waiting for the next event",
+				errorId: AIError.create(AIError.Flag.Transient),
+				runId: "a-run-of-this-session",
+				timestamp: 2,
+			};
+			const messages: AgentMessage[] = [prompt, turn];
+			const host = {
+				agent: { state: { messages }, appendMessage: (message: AgentMessage) => messages.push(message) },
+				sessionManager,
+				settings: Settings.isolated(),
+				model: () => model,
+				textOutputCommitted: () => true,
+				stopEnded: () => false,
+				activeRunGeneration: () => 0,
+				isDisposed: () => false,
+				streamingEditAbortTriggered: () => false,
+				promptGeneration: () => 0,
+				scheduleAgentContinue: () => {},
+				waitForSessionMessagePersistence: () => Promise.resolve(),
+				persistedAssistantEntryId: () => undefined,
+			} as unknown as TurnRecoveryHost;
+			sessionManager.appendMessage(prompt);
+			sessionManager.appendMessage(turn);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("The session of the kept turn has no file");
+			const disk = installFullDisk(candidate => candidate === file, false);
+			const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+			// The turn is kept while the file still takes writes, and the reminder a kept turn is given is
+			// written after that call returns: the file takes it before anything below is refused.
+			expect(recovery.handleCommittedTextStreamStall(turn)).toBe(true);
+			for (let waited = 0; waited < 200 && disk.attempts.length === 0; waited++) await Bun.sleep(10);
+			await Bun.sleep(50);
+			expect(disk.attempts.length).toBeGreaterThan(0);
+			expect(sessionManager.getPersistenceFailureCount()).toBe(0);
+			// A repair rewrites the file from the journal, so the journal must be ahead of it, which one
+			// refused entry leaves it. A write let through appends what the file is missing, so the file stays
+			// refused from here until the repair of the arm that runs one is over.
+			disk.full = true;
+			sessionManager.appendCustomEntry("an entry of this row the full disk refuses");
+			for (let waited = 0; waited < 200 && sessionManager.getPersistenceFailureCount() === 0; waited++) {
+				await Bun.sleep(10);
+			}
+			expect(disk.refused).toBeGreaterThan(0);
+			expect(sessionManager.getPersistenceFailureCount()).toBeGreaterThan(0);
+			// A first repair with the file still refused latches the session indeterminate before the mark.
+			const firstRepair = await sessionManager.recoverPersistenceFromCurrentState().then(
+				() => "the first repair wrote the file",
+				(error: unknown) => error,
+			);
+			expect(firstRepair instanceof SessionPersistenceIndeterminateError ? "latched" : String(firstRepair)).toBe(
+				"latched",
+			);
+			expect(sessionManager.getPersistenceFailure() instanceof SessionPersistenceIndeterminateError).toBe(true);
+			const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+			let repairFailure: unknown;
+			let repairs = 0;
+			let countedForTheRepair = 0;
+			// The repair runs inside the mark's own write, which is where a session repairs a file it could not
+			// account for: the write that follows it lands, and only the latch moved the count.
+			const patches = vi.spyOn(sessionManager, "patchEntries").mockImplementation(async batch => {
+				if (repairs === 0) {
+					repairs++;
+					disk.full = fail;
+					const counted = sessionManager.getPersistenceFailureCount();
+					repairFailure = await sessionManager
+						.recoverPersistenceFromCurrentState()
+						.then(() => "the repair wrote the file")
+						.catch((error: unknown) => error);
+					countedForTheRepair = sessionManager.getPersistenceFailureCount() - counted;
+					disk.full = false;
+				}
+				await patchEntries(batch);
+			});
+			const marked = await recovery
+				.markKeptTurns()
+				?.then(() => "written" as const)
+				.catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+			patches.mockRestore();
+			disk.full = false;
+			// Nothing of this row writes after it: a write left in flight lands in the row after it.
+			await Bun.sleep(50);
+			expect(repairs).toBe(1);
+			// The repair threw its own failure to its own caller, and the session counted it there.
+			expect(
+				repairFailure instanceof SessionPersistenceIndeterminateError
+					? "the repair latched a failure it could not settle"
+					: repairFailure instanceof Error
+						? repairFailure.message
+						: String(repairFailure),
+			).toBe(fail ? "the repair latched a failure it could not settle" : "the repair wrote the file");
+			// The count the mark reads moves for what the repair latched, and for nothing else of its own.
+			expect(countedForTheRepair).toBe(fail ? 1 : 0);
+			const latched = sessionManager.getPersistenceFailure();
+			expect(marked).toBe(fail ? `The marks of the kept turns were not written: ${latched?.message}` : "written");
+			// The mark's own write landed either way. A mark reported refused keeps its turn for the next one,
+			// which writes the same `continued` again rather than a second mark.
+			expect(continuedTurns(sessionManager)).toEqual([`assistant[text:${FIRST_TEXT}]`]);
+			expect((await Bun.file(file).text()).includes('"continued":true')).toBe(true);
+		},
+	);
+
+	// A close that takes the turns kept when it ends (here the fail-fast cap on a stated wait past
+	// `retry.maxDelayMs`) waits for its terminal turn's write first, and the run it ended goes on meanwhile: a
+	// newer stream of that run can stall after its text, and the session keeps that turn too. The close's marks
+	// take it with the turns it read before its first await. A write of those marks that fails leaves them all
+	// unmarked, so the close keeps every one of them back for the next mark, the late one too: a close that
+	// kept back only the turns it read first would leave the late turn unmarked for good, and a reopen would
+	// drop the first half of an answer its continuation finished. With the write let through
+	// (`failWrite: false`) the close marks the late turn itself; that row is the control.
+	it.each([{ failWrite: false }, { failWrite: true }] as const)(
+		"keeps back a turn kept while a close waits for its terminal turn, when the close's marks fail (failWrite: $failWrite)",
+		async ({ failWrite }) => {
+			const model = getBundledModel(PROVIDER, PRIMARY);
+			if (!model) throw new Error(`Expected bundled ${PROVIDER}/${PRIMARY}`);
+			const sessionManager = sessions.createSessionManager();
+			const authStorage = await AuthStorage.create(
+				path.join(sessions.tempDir.path(), `late-kept-turn-${failWrite}.db`),
+			);
+			authStorage.keys.setRuntime(PROVIDER, "test-key");
+			const settings = Settings.isolated({ "retry.baseDelayMs": 1, "retry.maxDelayMs": 100 });
+			const modelRegistry = new ModelRegistry(
+				authStorage,
+				path.join(sessions.tempDir.path(), `late-kept-turn-${failWrite}.yml`),
+				{ settings },
+			);
+			const router = new ModelRouter({ registry: modelRegistry, settings });
+			const usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			const prompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: "Answer in two parts" }],
+				timestamp: 1,
+			};
+			// A rate limit that asks for a wait of about three hours, past `retry.maxDelayMs`.
+			const capped: AssistantMessage = {
+				role: "assistant",
+				content: [],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: { ...usage },
+				stopReason: "error",
+				errorMessage:
+					'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}} retry-after=11180.0005',
+				timestamp: 2,
+			};
+			const late: AssistantMessage & { runId: string } = {
+				role: "assistant",
+				content: [{ type: "text", text: FIRST_TEXT }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: { ...usage },
+				stopReason: "error",
+				errorMessage: "Anthropic stream stalled while waiting for the next event",
+				errorId: AIError.create(AIError.Flag.Transient),
+				runId: "a-run-of-this-session",
+				timestamp: 3,
+			};
+			const messages: AgentMessage[] = [prompt, capped];
+			sessionManager.appendMessage(prompt);
+			let keptLate: boolean | undefined;
+			const host = {
+				agent: {
+					state: { messages },
+					appendMessage: (message: AgentMessage) => messages.push(message),
+					replaceMessages: (replaced: AgentMessage[]) => messages.splice(0, messages.length, ...replaced),
+				},
+				sessionManager,
+				persistedAssistantEntryId: () => undefined,
+				settings,
+				modelRegistry,
+				configWarnings: [],
+				model: () => model,
+				requestedModel: () => model,
+				modelRouter: () => router,
+				contextFitsModel: () => true,
+				getContextUsage: () => undefined,
+				textOutputCommitted: () => true,
+				thinkingLevel: () => undefined,
+				configuredThinkingLevel: () => undefined,
+				setThinkingLevel: () => {},
+				thinkingLevelCeiling: () => undefined,
+				isDisposed: () => false,
+				isStreaming: () => false,
+				isCompacting: () => false,
+				// The run the close ended goes on: its newer stream may keep a turn.
+				stopEnded: () => false,
+				activeRunGeneration: () => 0,
+				streamingEditAbortTriggered: () => false,
+				promptGeneration: () => 0,
+				promptSequence: () => 0,
+				sessionId: () => sessionManager.getSessionId(),
+				emitSessionEvent: async () => {},
+				scheduleAgentContinue: () => {},
+				// The close waits here for its terminal turn's write, after it took the saga and read the turns kept
+				// then: a taken saga has its attempt count reset and still holds its retry promise until the close
+				// releases it, which no other wait of this row sees. The run's newer stream stalls after its text
+				// meanwhile, and its turn is written and kept.
+				waitForSessionMessagePersistence: async (message: AgentMessage) => {
+					if (message !== capped || keptLate !== undefined || !recovery.isRetrying || recovery.attempt !== 0) {
+						return;
+					}
+					messages.push(late);
+					sessionManager.appendMessage(late);
+					keptLate = recovery.handleCommittedTextStreamStall(late);
+				},
+				appendSessionMessage: (message: AssistantMessage) => sessionManager.appendMessage(message),
+				sessionMessageAlreadyPersisted: () => false,
+				resolveActiveEditMode: () => "hashline",
+				syncAfterModelChange: async () => {},
+				resetCurrentResponsesProviderSession: () => {},
+				maybeAutoRedeemReset: async () => ({ restored: false }),
+				runAutoCompaction: async () => ({ continuationScheduled: false }),
+				shakeForRequestBodyReadTimeout: async () => false,
+				withBashBranchTransition: <T>(operation: () => T): T => operation(),
+			} as unknown as TurnRecoveryHost;
+			const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+			const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+			let refusedMarks = 0;
+			const patches = vi.spyOn(sessionManager, "patchEntries").mockImplementation(async batch => {
+				if (failWrite && refusedMarks === 0) {
+					refusedMarks++;
+					throw new Error("The marks of this close could not be written");
+				}
+				await patchEntries(batch);
+			});
+			try {
+				// The cap ends the turn: nothing is retried.
+				expect(await recovery.handleRetryableError(capped)).toBe(false);
+				await recovery.waitForSagaEndWrites();
+			} finally {
+				patches.mockRestore();
+				authStorage.close();
+			}
+			expect(keptLate).toBe(true);
+			expect(refusedMarks).toBe(failWrite ? 1 : 0);
+			// The close kept the late turn back when its marks failed, so the next mark writes it; with the
+			// marks written, the close marked it and nothing is left kept.
+			const next = recovery.markKeptTurns();
+			expect(next !== undefined).toBe(failWrite);
+			await next;
+			expect(continuedTurns(sessionManager)).toEqual([`assistant[text:${FIRST_TEXT}]`]);
 		},
 	);
 

@@ -9,8 +9,8 @@
  * send none for a long time), every one of them must be collected: the Agent's messages, the append-only log
  * (whose entries include the session's own assistant messages, so the probe also reads what it holds), the
  * prompt-cache warmer's armed request, the conversion caches and the date/cwd reminder injector keep nothing
- * for a message before the cut, and no large heap string may still hold the body of a prompt, steer, tool
- * result or note. The mock declares a prompt cache lifetime, so the warmer keeps a run armed with the last
+ * for a message before the cut, and no string or byte store of the heap may still hold any part of the body of
+ * a prompt, steer, tool result or note. The mock declares a prompt cache lifetime, so the warmer keeps a run armed with the last
  * request while the session is idle, as it does for a real provider. After the next request the same holds,
  * the session entries before the cut hold their bodies only in the cold store, and the Agent's tokenizer
  * keeps no estimate for them.
@@ -32,9 +32,14 @@
  * local field reaches an api as a copy without it, and a turn with a tool call as fragments of its own, each
  * made for the one request. They are read apart from the holders above, by identity, because a holder that
  * keeps one after its request may discard the body first, leaving the message itself as all there is to see.
- * A body copied out of its string as bytes is in no string either: the readings count the heap's buffers of
- * a body's worth of bytes, and the probe keeps one of its own so that a reading showing none says it saw no
- * buffer at all rather than reading as a release.
+ * A body copied out of its string, as bytes or as pieces, is held in no message either. Each body carries its
+ * mark every 512 characters, and each reading reads every string and every byte store of the heap for those
+ * marks, however it was made and whatever view wrote it: a piece of a body of 523 characters or more holds a
+ * whole mark. The probe holds a string and a buffer of its own with part of the first prompt in each, which
+ * every reading must name, and a reading that could not read a string or a store says so: either is no
+ * release. Each form a program can hold the first prompt in is planted in a probe run of its own, and its
+ * readings must name the first prompt; the forms the readings cannot see (a `Blob`'s bytes, and a piece too
+ * short to hold a whole mark) have a run each that shows they are not seen.
  *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.
@@ -60,8 +65,12 @@ interface ProbeResult {
 	agentMessagesAtCompaction: string[];
 	appendOnlyLogAtCompaction: string[];
 	heapStringsAtCompaction: string[];
-	largeBuffersAtCompaction: string[];
-	bufferWitnessAtCompaction: number;
+	heapBuffersAtCompaction: string[];
+	stringWitnessAtCompaction: string[];
+	bufferWitnessAtCompaction: string[];
+	unreadAtCompaction: string[];
+	stringsReadAtCompaction: number;
+	storesReadAtCompaction: number;
 	persistedKeysAtCompaction: string[];
 	dateCwdKeysAtCompaction: string[];
 	dateCwdInjectionAtCompaction: boolean;
@@ -69,24 +78,22 @@ interface ProbeResult {
 	requestCopiesAfterNextRequest: string[];
 	dateCwdInjectionAfterNextRequest: boolean;
 	heapStringsAfterNextRequest: string[];
-	largeBuffersAfterNextRequest: string[];
-	bufferWitnessAfterNextRequest: number;
+	heapBuffersAfterNextRequest: string[];
+	stringWitnessAfterNextRequest: string[];
+	bufferWitnessAfterNextRequest: string[];
+	unreadAfterNextRequest: string[];
+	stringsReadAfterNextRequest: number;
+	storesReadAfterNextRequest: number;
 	persistedKeysAfterNextRequest: string[];
 	dateCwdKeysAfterNextRequest: string[];
 	tokenizerChecked: number;
 	tokenizerKeptEstimates: number;
 	preCutEntriesWhole: string[];
 	transcriptMissing: string[];
-	bufferBaseline: string[];
-	bufferBaselineOfBodySize: string[];
-	bufferOverhead: number;
-	byteCopyWitnessAtCompaction: string[];
-	byteCopyWitnessAfterNextRequest: string[];
-	heldBufferWitnessAtCompaction: string[];
-	heldBufferWitnessAfterNextRequest: string[];
-	heldBufferWitnessBytes: number;
-	bodyBytes: Record<string, number>;
-	bufferWitnessBytes: number;
+	layout: string;
+	witnessStringLength: number;
+	witnessBufferBytes: number;
+	plant: string | null;
 }
 
 const LIST_FIELDS = [
@@ -98,23 +105,23 @@ const LIST_FIELDS = [
 	"agentMessagesAtCompaction",
 	"appendOnlyLogAtCompaction",
 	"heapStringsAtCompaction",
-	"largeBuffersAtCompaction",
+	"heapBuffersAtCompaction",
+	"stringWitnessAtCompaction",
+	"bufferWitnessAtCompaction",
+	"unreadAtCompaction",
 	"persistedKeysAtCompaction",
 	"dateCwdKeysAtCompaction",
 	"reachableAfterNextRequest",
 	"requestCopiesAfterNextRequest",
 	"heapStringsAfterNextRequest",
-	"largeBuffersAfterNextRequest",
+	"heapBuffersAfterNextRequest",
+	"stringWitnessAfterNextRequest",
+	"bufferWitnessAfterNextRequest",
+	"unreadAfterNextRequest",
 	"persistedKeysAfterNextRequest",
 	"dateCwdKeysAfterNextRequest",
 	"preCutEntriesWhole",
 	"transcriptMissing",
-	"bufferBaseline",
-	"bufferBaselineOfBodySize",
-	"byteCopyWitnessAtCompaction",
-	"byteCopyWitnessAfterNextRequest",
-	"heldBufferWitnessAtCompaction",
-	"heldBufferWitnessAfterNextRequest",
 ];
 
 function isProbeResult(value: unknown): value is ProbeResult {
@@ -132,17 +139,19 @@ function isProbeResult(value: unknown): value is ProbeResult {
 		typeof fields.tokenizerChecked === "number" &&
 		typeof fields.tokenizerKeptEstimates === "number" &&
 		typeof fields.requestCopiesObserved === "number" &&
-		typeof fields.bufferWitnessAtCompaction === "number" &&
-		typeof fields.bufferWitnessAfterNextRequest === "number" &&
-		typeof fields.bufferWitnessBytes === "number" &&
-		typeof fields.heldBufferWitnessBytes === "number" &&
-		typeof fields.bufferOverhead === "number" &&
-		typeof fields.bodyBytes === "object"
+		typeof fields.stringsReadAtCompaction === "number" &&
+		typeof fields.storesReadAtCompaction === "number" &&
+		typeof fields.stringsReadAfterNextRequest === "number" &&
+		typeof fields.storesReadAfterNextRequest === "number" &&
+		typeof fields.layout === "string" &&
+		typeof fields.witnessStringLength === "number" &&
+		typeof fields.witnessBufferBytes === "number"
 	);
 }
 
-async function probe(root: string): Promise<{ output: string; result: ProbeResult }> {
-	const child = Bun.spawn([process.execPath, probePath, root], {
+/** Runs the probe in `root`, with the plant `plant` if given, and returns what it printed. */
+async function runProbe(root: string, plant?: string): Promise<{ output: string; json: unknown }> {
+	const child = Bun.spawn([process.execPath, probePath, root, ...(plant === undefined ? [] : [plant])], {
 		cwd: path.join(import.meta.dir, "../../../.."),
 		env: {
 			...process.env,
@@ -162,9 +171,13 @@ async function probe(root: string): Promise<{ output: string; result: ProbeResul
 	]);
 	expect(exitCode, stderr).toBe(0);
 	const output = stdout.trim();
-	const result: unknown = JSON.parse(output);
-	if (!isProbeResult(result)) throw new Error(`Unexpected probe output: ${output}`);
-	return { output, result };
+	return { output, json: JSON.parse(output) };
+}
+
+async function probe(root: string): Promise<{ output: string; result: ProbeResult }> {
+	const { output, json } = await runProbe(root);
+	if (!isProbeResult(json)) throw new Error(`Unexpected probe output: ${output}`);
+	return { output, result: json };
 }
 
 let probed: Promise<{ output: string; result: ProbeResult }> | undefined;
@@ -173,8 +186,8 @@ let probed: Promise<{ output: string; result: ProbeResult }> | undefined;
  * The probe's one run, which every case reads: its reading after the next request follows the one at the
  * compaction in the same session. No reading says anything unless the cut moved past every observed turn,
  * each holder kept values for those turns before it did, the probe was given copies of messages before the
- * cut to follow by identity, each buffer reading showed the probe's own buffer, and the heap snapshot showed
- * all but a couple of each holder's keys: a key it cannot show is one this precondition does not read as
+ * cut to follow by identity, each reading of the heap's strings and stores read all of them and named the
+ * probe's own string and buffer, and the heap snapshot showed all but a couple of each holder's keys: a key it cannot show is one this precondition does not read as
  * unheld. The readings after the cut still look for every key, and what they find is held.
  */
 function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
@@ -213,40 +226,24 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 		expect(result.dateCwdKeysSeenBefore, output).toBeGreaterThan(0);
 		expect(persistedUnseen, output).toBeLessThanOrEqual(unseenAllowed);
 		expect(dateCwdUnseen, output).toBeLessThanOrEqual(unseenAllowed);
-		// A reading over no copy, or one whose snapshot shows no buffer, is blind rather than clean: the
-		// copies of the request are what a holder of a message without its body keeps, and a body copied out
-		// of its string as bytes is in no string. The probe holds one buffer of a body's size to the end, and
-		// each buffer reading names what the session holds beyond the buffers it had before any body was sent,
-		// and every buffer the size of a body before the cut whatever it held then.
+		// A reading over no copy is blind rather than clean: the copies of the request are what a holder of a
+		// message without its body keeps.
 		expect(result.requestCopiesObserved, output).toBeGreaterThan(0);
-		expect(result.bufferWitnessBytes, output).toBeGreaterThan(0);
-		expect(result.bufferWitnessAtCompaction, output).toBeGreaterThanOrEqual(result.bufferWitnessBytes);
-		expect(result.bufferWitnessAfterNextRequest, output).toBeGreaterThanOrEqual(result.bufferWitnessBytes);
-		// Each body is its own length, which is how a buffer of its bytes is read as that body's: the reading
-		// counts that length plus what the snapshot counts for a buffer beyond its bytes, which the probe reads
-		// from its own buffer. A buffer of a body's length is named in the readings whatever the heap held before
-		// any body was sent, so one there that a copy took the place of still reads as that copy.
-		const bodyLengths = Object.values(result.bodyBytes);
-		expect(bodyLengths.length, output).toBeGreaterThan(0);
-		expect(new Set(bodyLengths).size, output).toBe(bodyLengths.length);
-		expect(result.bufferOverhead, output).toBeGreaterThanOrEqual(0);
-		expect(result.bufferOverhead, output).toBeLessThanOrEqual(256);
-		// A copy of part of a body has no body's length, and its size can be one the session always holds: the
-		// reading names a copy by what it holds, so the probe keeps one copy of the first prompt's first bytes
-		// to the end and every reading must name it. A reading that does not name it read no copy at all. Its
-		// size is in the baseline, so a reading that names it cannot be naming it by the baseline or a length.
-		const witness = `Uint8Array ${65_536 + result.bufferOverhead} PROMPT-0`;
-		expect(result.bufferBaseline, output).toContain(`Uint8Array ${65_536 + result.bufferOverhead}`);
-		expect(result.byteCopyWitnessAtCompaction, output).toEqual([witness]);
-		expect(result.byteCopyWitnessAfterNextRequest, output).toEqual([witness]);
-		// What made a view says nothing about the bytes behind it: a view of a kind no maker of a copy
-		// returns holds a body as well as one of a kind they all return. Every reading reads the bytes of
-		// the buffers themselves, and the probe writes the first prompt into one of its own through such a
-		// view and holds it to the end. A reading that does not name it read no buffer's bytes at all.
-		const heldBuffer = `ArrayBuffer ${result.heldBufferWitnessBytes} PROMPT-0`;
-		expect(result.heldBufferWitnessBytes, output).toBeGreaterThan(0);
-		expect(result.heldBufferWitnessAtCompaction, output).toEqual([heldBuffer]);
-		expect(result.heldBufferWitnessAfterNextRequest, output).toEqual([heldBuffer]);
+		// A reading of the heap's strings and stores that could not measure where their fields are, or could not
+		// read one of them, read nothing as released. The probe holds part of the first prompt in a string and in
+		// a buffer of its own to the end: a reading that does not name both read no string or no store at all.
+		expect(result.layout, output).toBe("measured");
+		for (const reading of ["AtCompaction", "AfterNextRequest"] as const) {
+			expect(result[`unread${reading}`], output).toEqual([]);
+			expect(result[`stringsRead${reading}`], output).toBeGreaterThan(0);
+			expect(result[`storesRead${reading}`], output).toBeGreaterThan(0);
+			expect(result[`stringWitness${reading}`], output).toEqual([`string ${result.witnessStringLength} PROMPT-0`]);
+			// A store is named by the first of its cells the snapshot lists: its buffer's or its view's.
+			expect(
+				result[`bufferWitness${reading}`].map(entry => entry.slice(entry.indexOf(" ") + 1)),
+				output,
+			).toEqual([`${result.witnessBufferBytes} PROMPT-0`]);
+		}
 		return run;
 	})();
 	return probed;
@@ -267,10 +264,10 @@ it("keeps nothing of the messages before a compaction's cut at the compaction, b
 	expect(result.agentMessagesAtCompaction, output).toEqual([]);
 	expect(result.appendOnlyLogAtCompaction, output).toEqual([]);
 	expect(result.heapStringsAtCompaction, output).toEqual([]);
-	expect(result.largeBuffersAtCompaction, output).toEqual([]);
+	expect(result.heapBuffersAtCompaction, output).toEqual([]);
 	expect(result.persistedKeysAtCompaction, output).toEqual([]);
 	expect(result.dateCwdKeysAtCompaction, output).toEqual([]);
-}, 180_000);
+}, 300_000);
 
 // If this regresses, a long session's memory grows with every compaction and is never given back: the
 // prompts, tool calls and results, steers and notes the compaction summarized stay in memory through a cache,
@@ -281,14 +278,14 @@ it("keeps nothing of the messages before a compaction's cut once the next reques
 	expect(result.reachableAfterNextRequest, output).toEqual([]);
 	expect(result.requestCopiesAfterNextRequest, output).toEqual([]);
 	expect(result.heapStringsAfterNextRequest, output).toEqual([]);
-	expect(result.largeBuffersAfterNextRequest, output).toEqual([]);
+	expect(result.heapBuffersAfterNextRequest, output).toEqual([]);
 	expect(result.dateCwdKeysAfterNextRequest, output).toEqual([]);
 	expect(result.tokenizerChecked, output).toBeGreaterThan(0);
 	expect(result.tokenizerKeptEstimates, output).toBe(0);
 	// The entries stay as the transcript, their bodies in the store.
 	expect(result.preCutEntriesWhole, output).toEqual([]);
 	expect(result.transcriptMissing, output).toEqual([]);
-}, 180_000);
+}, 300_000);
 
 // If this regresses, every lookup after a compaction (each persisted message, a new custom entry or label moving
 // the leaf first) builds the persisted-message index from the whole branch again, so a long session keeps a key
@@ -302,4 +299,121 @@ it("builds the persisted-message index again from the cut on after a compaction"
 	// the copy of the cut first turn it sent.
 	expect(result.dateCwdKeysAfterNextRequest, output).toEqual([]);
 	expect(result.dateCwdInjectionAfterNextRequest, output).toBe(false);
-}, 180_000);
+}, 300_000);
+
+/** Where a plant holds the first prompt: the reading of that form must name it, or none may for a limit. */
+type PlantForm = "store" | "string" | "limit";
+
+/**
+ * Each form a program can hold the first prompt in, planted in a probe run of its own
+ * (compaction-live-context-release-plants.ts), and the reading that must see it: the stores' for bytes, the
+ * strings' for characters. A limit is a form no reading sees, which the probe names: a `Blob`'s bytes, held
+ * by no string or store cell, and a copy of part of a body too short to hold a whole mark. A plant is checked
+ * by the reading of its own form, so a plant that kept the prompt's string by mistake does not pass as one
+ * that holds its bytes.
+ */
+const PLANTS: Array<{ plant: string; form: PlantForm }> = [
+	...[
+		"ctl-dv",
+		"ctl-u8new",
+		"u16",
+		"dvu8",
+		"rs",
+		"modload",
+		"chunk",
+		"decoy",
+		"resized16",
+		"split",
+		"native",
+		"utf16",
+		"grown",
+		"tracking",
+		"window",
+	].map(plant => ({ plant, form: "store" as const })),
+	...["ctl-strwhole", "strchunk", "shared", "piece"].map(plant => ({ plant, form: "string" as const })),
+	{ plant: "blob", form: "limit" },
+	{ plant: "sub-floor", form: "limit" },
+];
+/** Probe runs with a plant at once: each holds a session and reads its whole heap. */
+const PLANT_RUNS_AT_ONCE = 2;
+/**
+ * The lists a reading names what it found a body's marks in, by reading and by form; a field a probe lacks
+ * is no list. The `largeBuffers` lists are the byte readings of the probe before this one.
+ */
+const READING_LISTS = {
+	atCompaction: {
+		store: ["heapBuffersAtCompaction", "largeBuffersAtCompaction"],
+		string: ["heapStringsAtCompaction"],
+	},
+	afterNextRequest: {
+		store: ["heapBuffersAfterNextRequest", "largeBuffersAfterNextRequest"],
+		string: ["heapStringsAfterNextRequest"],
+	},
+} as const;
+
+interface PlantRun {
+	output: string;
+	json: Record<string, unknown>;
+}
+
+let plantRunsRunning = 0;
+const plantRunsWaiting: Array<() => void> = [];
+const plantRuns = new Map<string, Promise<PlantRun>>();
+
+async function runPlant(plant: string): Promise<PlantRun> {
+	if (plantRunsRunning >= PLANT_RUNS_AT_ONCE) await new Promise<void>(resolve => plantRunsWaiting.push(resolve));
+	plantRunsRunning++;
+	try {
+		using tempDir = TempDir.createSync("@omp-compaction-live-context-release-plant-");
+		const { output, json } = await runProbe(tempDir.path(), plant);
+		if (typeof json !== "object" || json === null) throw new Error(`Unexpected probe output: ${output}`);
+		return { output, json: { ...json } };
+	} finally {
+		plantRunsRunning--;
+		plantRunsWaiting.shift()?.();
+	}
+}
+
+/** The run of `plant`; the first call starts every plant's run, as many at once as {@link PLANT_RUNS_AT_ONCE}. */
+function plantRun(plant: string): Promise<PlantRun> {
+	if (plantRuns.size === 0) {
+		for (const { plant: name } of PLANTS) {
+			const run = runPlant(name);
+			// A run whose row has not started yet is awaited there: its failure is that row's.
+			run.catch(() => {});
+			plantRuns.set(name, run);
+		}
+	}
+	const run = plantRuns.get(plant);
+	if (!run) throw new Error(`No run for the plant ${plant}`);
+	return run;
+}
+
+/** The entries of a reading's lists that name the first prompt, by its marker. */
+function namingFirstPrompt(json: Record<string, unknown>, lists: readonly string[]): string[] {
+	return lists.flatMap(list => {
+		const entries = json[list];
+		if (!Array.isArray(entries)) return [];
+		return entries.filter(entry => typeof entry === "string" && entry.split(/[ ,]/).includes("PROMPT-0"));
+	});
+}
+
+// If this regresses, a release reading reads as clean while a finished turn's prompt is still held, in a form
+// it cannot see: a view of another kind, a buffer made natively or during a module load or resized, pieces
+// shorter than a size it reads, a substring that keeps the whole prompt alive. Each plant holds the first
+// prompt from the moment it is made to the end of the run, and the probe checks after its last reading that
+// it still did: both readings of the plant's form must name it. A limit is a form the probe names as one it
+// cannot see: its run shows no reading sees it, while the plant held the prompt to the end.
+it.each(PLANTS)(
+	"names the first prompt at both readings while a plant holds it, or names the plant a limit (plant: $plant)",
+	async ({ plant, form }) => {
+		const { output, json } = await plantRun(plant);
+		expect(json.plant, output).toBe(`${plant} verified`);
+		expect(json.preCut, output).toEqual(expect.arrayContaining(["PROMPT-0"]));
+		for (const lists of Object.values(READING_LISTS)) {
+			if (form === "limit") expect(namingFirstPrompt(json, [...lists.store, ...lists.string]), output).toEqual([]);
+			else expect(namingFirstPrompt(json, lists[form]), output).not.toEqual([]);
+		}
+	},
+	600_000,
+);

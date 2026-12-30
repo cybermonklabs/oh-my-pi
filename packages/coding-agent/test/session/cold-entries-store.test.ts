@@ -11,7 +11,7 @@ import {
 	type SessionBlobTier,
 } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { ColdEntryStore, type ColdRecord } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
@@ -214,6 +214,23 @@ function coldStoreDescriptors(dir = COLD_DIR): Map<string, string> {
 		if (target.startsWith(`${dir}${path.sep}`)) found.set(fd, target);
 	}
 	return found;
+}
+
+/** The bytes of the one cold store file in `dir` this process holds open, read through its descriptor. */
+function storeFileBytes(dir: string): number {
+	const descriptors = [...coldStoreDescriptors(dir).keys()];
+	if (descriptors.length !== 1) throw new Error(`${descriptors.length} cold store files open in ${dir}, not one`);
+	return fs.fstatSync(Number(descriptors[0])).size;
+}
+
+/** Three records appended to `store` in one synchronous pass, and what `kept` reads before that pass ends. */
+function appendInOnePass(
+	store: ColdEntryStore,
+	kept: () => number,
+): { records: ColdRecord[]; bytes: number; inPass: number } {
+	const data = ["c1", "c2", "c3"].map(id => Buffer.from(JSON.stringify({ type: "custom", id, data: BODY })));
+	const records = data.map(record => store.append(record));
+	return { records, bytes: data.reduce((sum, record) => sum + record.length, 0), inPass: kept() };
 }
 
 /**
@@ -984,6 +1001,51 @@ describe("cold entry store", () => {
 				largeLength: 2 * 1024 * 1024,
 				afterText: `after ${BODY}`,
 			});
+		} finally {
+			store.close();
+		}
+	});
+
+	// If this regresses, the records of the entries a compaction cools stay in memory as their bytes, each
+	// entry's text whole, until later records fill a batch: the turns before the cut stay held after it.
+	it.skipIf(!HAS_PROC_FD || process.getuid === undefined)(
+		"writes the records a pass gathered to the store's file once the pass ends",
+		async () => {
+			using tmp = TempDir.createSync("@omp-cold-pass-");
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+			const coldDir = coldDirIn(tmp.path());
+			const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+			try {
+				const { records, bytes, inPass } = appendInOnePass(store, () => storeFileBytes(coldDir));
+				await Bun.sleep(0);
+				expect({
+					inMemory: store.inMemory,
+					inPass,
+					afterPass: storeFileBytes(coldDir),
+					read: records.map(record => store.parse(record, false).id),
+				}).toEqual({ inMemory: false, inPass: 0, afterPass: bytes, read: ["c1", "c2", "c3"] });
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	// If this regresses, a store kept in memory holds the records of the entries a compaction cools as their
+	// bytes, uncompressed, until later records fill a block.
+	it("compresses the records a pass gathered into one block once the pass ends, when the store keeps them in memory", async () => {
+		using tmp = TempDir.createSync("@omp-cold-pass-");
+		withoutAccountId();
+		const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+		try {
+			const compress = vi.spyOn(Bun, "zstdCompressSync");
+			const { records, bytes, inPass } = appendInOnePass(store, () => compress.mock.calls.length);
+			await Bun.sleep(0);
+			expect({
+				inMemory: store.inMemory,
+				inPass,
+				blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+				read: records.map(record => store.parse(record, false).id),
+			}).toEqual({ inMemory: true, inPass: 0, blocks: [bytes], read: ["c1", "c2", "c3"] });
 		} finally {
 			store.close();
 		}

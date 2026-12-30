@@ -15,15 +15,24 @@
  * each holder's keys the snapshot before the compaction showed, and which it did not (it shows a live
  * string's text only while no other live string of its length hashes to the same 24 bits, and then only
  * for the first of the two it writes, so a key it does not show is one no reading can call unheld); at
- * each reading, which of the ones for messages before the cut are still reachable or held and which
- * markers of those messages the heap's large strings still hold; at the compaction, which of those
- * markers the Agent's messages and the append-only log still hold; after the next request, whether the
- * Agent's tokenizer still had an estimate for them. Two forms of retention a body carries nothing of are
- * read on their own: a message the request was given a copy of, by the identity of that copy, as a holder
- * of one may discard the body and keep the message; and a body copied out of its string as bytes, which is
- * in no string, read as the buffers of a body's worth of bytes the heap holds beside the probe's own, whose
- * bytes every such reading must show. The parent runs this with the JIT
- * off and HOME and PI_CODING_AGENT_DIR under a temp dir.
+ * each reading, which of the ones for messages before the cut are still reachable or held, and which marks
+ * of those messages the heap's strings and byte stores still hold; at the compaction, which of those marks
+ * the Agent's messages and the append-only log still hold; after the next request, whether the Agent's
+ * tokenizer still had an estimate for them.
+ *
+ * Each body carries its mark at the start of every {@link MARK_INTERVAL} characters, and each reading reads
+ * the characters of every string and the bytes of every byte store in the heap for those marks
+ * (test/helpers/heap-bytes.ts): a piece of a body as long as an interval and a mark holds a whole mark
+ * wherever it was cut, whatever form a program holds it in and whatever made or wrote that form. A reading
+ * names each string or store that holds a mark of a message before the cut, and what it could not read; the
+ * probe holds two witnesses of its own to the end, part of the first prompt as a string and in a buffer,
+ * which every reading must name. A message the request was given a copy of is read on its own, by the
+ * identity of that copy, as a holder of one may discard the body and keep the message.
+ *
+ * With a plant's name as its second argument (compaction-live-context-release-plants.ts), the probe has the
+ * plant hold the first prompt in one form from the moment that prompt is made, and checks after the last
+ * reading that the plant still held it: a reading that names no form of it read that form as released. The
+ * parent runs this with the JIT off and HOME and PI_CODING_AGENT_DIR under a temp dir.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -50,242 +59,97 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { type Encoding, type HeapHit, layout, readHeapBytes } from "../helpers/heap-bytes";
+import { plant, preparePlant, verifyPlant } from "./compaction-live-context-release-plants";
 
-const [root] = process.argv.slice(2);
-if (!root) throw new Error("usage: compaction-live-context-release-probe.ts <root>");
+const [root, plantName] = process.argv.slice(2);
+if (!root) throw new Error("usage: compaction-live-context-release-probe.ts <root> [plant]");
 
 /** Turns run before the compaction; the cut keeps none of them. */
 const TURNS = 4;
 /** Turns whose tool call steers the session while it runs. */
 const STEERED_TURNS = new Set([1, 2]);
-/** Bytes of random filler in each body: far past what a cold entry keeps in memory. */
-const BODY_BYTES = 32 * 1024;
-/** A heap string this large is a body or a copy of one. */
-const LARGE_STRING_BYTES = BODY_BYTES;
+/** Characters in each body: far past what a cold entry keeps in memory. */
+const BODY_BYTES = 64 * 1024;
+/**
+ * Each body carries its mark at the start of every interval of this many characters, so a piece of it as long
+ * as an interval and its mark holds a whole mark wherever it was cut. The longest mark is 12 characters.
+ */
+const MARK_INTERVAL = 512;
 /** How long a release reading polls for every expected value to be collected. */
 const RELEASE_DEADLINE_MS = 10_000;
 const MARKER = /\[\[([A-Z]+)-(\d+)\]\]/;
 const MARKERS = /\[\[([A-Z]+-\d+)\]\]/g;
 /** The first prompt, before the observed turns: it carries the date/cwd reminder. */
 const WARM_UP = "Warm-up turn.";
+/** The name of the mark each of the probe's witnesses carries before its part of the first prompt. */
+const WITNESS = "WITNESS";
+/** Characters of the first prompt each witness holds after its own mark. */
+const WITNESS_PROMPT_BYTES = 2_048;
+
 /**
- * The buffer kinds a reading counts: a body copied out of its string, as bytes, is held in one of them, and
- * the heap snapshot gives each its own node whose `self_size` holds its bytes. A node of this many bytes is
- * a body's worth of them.
+ * The probe's witnesses, each written with its own mark and the first prompt's first characters and held to
+ * the end: a string (one flat string, sharing nothing with the prompt) and a buffer written through a view.
+ * Every reading must name both: a reading that names neither read no string or no store at all.
  */
-const BUFFER_KINDS = new Set([
-	"ArrayBuffer",
-	"Buffer",
-	"BigInt64Array",
-	"BigUint64Array",
-	"DataView",
-	"Float32Array",
-	"Int16Array",
-	"Int32Array",
-	"Int8Array",
-	"SharedArrayBuffer",
-	"Uint16Array",
-	"Uint32Array",
-	"Uint8Array",
-	"Uint8ClampedArray",
-]);
-/**
- * The kind of the probe's own witness buffer, left out of {@link BUFFER_KINDS}: a reading that does not show
- * the witness saw no buffer at all, and says so rather than reading as a release.
- */
-const WITNESS_KIND = "Float64Array";
-/** Held to the end: every buffer reading must show it, as it is a body's worth of bytes nothing released. */
-const bufferWitness = new Float64Array(BODY_BYTES / Float64Array.BYTES_PER_ELEMENT);
+let stringWitness: string | undefined;
+const bufferWitness = new DataView(new ArrayBuffer(WITNESS_PROMPT_BYTES + 16));
 
 /**
- * Every byte copy a body's worth of bytes could fit in, held weakly from where it was made. A snapshot gives
- * a buffer its kind and its size, never its bytes, so a copy of a body is read as that body's only where the
- * probe can read what the copy holds: a copy the size of something the session held before any body was sent
- * is subtracted by {@link beyondBaseline}, and a copy of part of a body has no body's length
- * ({@link bodySized}). What the probe makes for itself is left out ({@link ownAllocation}).
- */
-const byteCopies: Array<WeakRef<ArrayBufferView<ArrayBuffer>>> = [];
-/**
- * Every buffer of bytes a body could fit in, held weakly from where it was made. A view is read through
- * the registry above, which sees one only after a maker it watches returns it; a buffer is read here, and
- * a view of any kind over a buffer this registry holds is read by what that buffer holds, whatever made
- * the view. The probe's own witness ({@link bufferBytesWitness}) is written through one such view.
- */
-const byteBuffers: Array<WeakRef<ArrayBufferLike>> = [];
-/** Set while the probe makes bytes of its own, which are no holder's copy. */
-let makingOwnBytes = false;
-/** The probe's own copy of the first prompt's bytes, held to the end: every reading must name it. */
-let byteCopyWitness: Uint8Array | undefined;
-/**
- * Reads a copy's bytes as text. A decoder is given the copy itself: reading a copy's `buffer` makes a buffer
- * object for it, which the reading after this one would then show as a buffer of the session's.
- */
-const copyText = new TextDecoder("latin1");
-
-/**
- * `view`'s bytes as text. A decoder takes a view of any kind, but its parameter names the kinds one by one,
- * which a view read as the interface they share is not one of.
- */
-function viewText(view: ArrayBufferView<ArrayBuffer>): string {
-	return copyText.decode(view as Uint8Array<ArrayBuffer>);
-}
-
-/** Runs `make` with the bytes it allocates left out of {@link byteCopies}. */
-function ownAllocation<T>(make: () => T): T {
-	makingOwnBytes = true;
-	try {
-		return make();
-	} finally {
-		makingOwnBytes = false;
-	}
-}
-
-/**
- * Whether `value` is a view of bytes this probe can read. Every view the makers below return is backed by an
- * `ArrayBuffer`; a shared one is read the same way, and none is made here.
- */
-function isByteView(value: unknown): value is ArrayBufferView<ArrayBuffer> {
-	return ArrayBuffer.isView(value);
-}
-
-function watchBytes(value: unknown): void {
-	if (makingOwnBytes || !isByteView(value) || value.byteLength < BODY_BYTES) return;
-	byteCopies.push(new WeakRef(value));
-}
-
-/** Whether `value` is a buffer of bytes this probe can read; a shared one is read like any other. */
-function isByteBuffer(value: unknown): value is ArrayBufferLike {
-	return (
-		value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)
-	);
-}
-
-function watchBuffer(value: unknown): void {
-	if (makingOwnBytes || !isByteBuffer(value) || value.byteLength < BODY_BYTES) return;
-	byteBuffers.push(new WeakRef(value));
-}
-
-/**
- * Watches the makers a copy of a message's body goes through: `new Uint8Array(...)`, the makers of `Buffer`,
- * `TextEncoder.encode`, and the methods of a view that return another one (`slice`, which copies the bytes,
- * and `subarray`, which keeps the whole buffer alive from a part of it). The constructor is watched through a
- * proxy, so what it makes is an ordinary `Uint8Array` and every `instanceof` reads as it did. Whatever it was
- * made by, what is watched is a view of bytes, of any kind: a reading names it by the bytes it holds. A copy
- * a build makes by a path none of these go through is not seen, which is what the witness below reads: a
- * reading that cannot name the probe's own copy names no copy.
- */
-function watchByteCopies(): void {
-	globalThis.Uint8Array = new Proxy(Uint8Array, {
-		construct(target, args: ConstructorParameters<Uint8ArrayConstructor>, newTarget) {
-			const made = Reflect.construct(target, args, newTarget) as Uint8Array;
-			watchBytes(made);
-			return made;
-		},
-	});
-	// The makers of a buffer itself: what a reading reads is the buffer's own bytes, so a `DataView` or a
-	// view of a kind no maker above returns is read by what its buffer holds, whatever made the view. A
-	// buffer is taken where it is made, never from a view: reading a view's `buffer` makes a buffer object
-	// the reading after it would count.
-	globalThis.ArrayBuffer = new Proxy(ArrayBuffer, {
-		construct(target, args: ConstructorParameters<ArrayBufferConstructor>, newTarget) {
-			const made = Reflect.construct(target, args, newTarget) as ArrayBuffer;
-			watchBuffer(made);
-			return made;
-		},
-	});
-	if (typeof SharedArrayBuffer !== "undefined") {
-		globalThis.SharedArrayBuffer = new Proxy(SharedArrayBuffer, {
-			construct(target, args: ConstructorParameters<SharedArrayBufferConstructor>, newTarget) {
-				const made = Reflect.construct(target, args, newTarget) as SharedArrayBuffer;
-				watchBuffer(made);
-				return made;
-			},
-		});
-	}
-	const buffered = ArrayBuffer.prototype as unknown as Record<string, unknown>;
-	for (const maker of ["slice", "transfer", "transferToFixedLength"] as const) {
-		if (!Object.hasOwn(buffered, maker)) continue;
-		const make = buffered[maker] as (this: unknown, ...args: never[]) => unknown;
-		buffered[maker] = function (this: unknown, ...args: never[]): unknown {
-			const made = make.apply(this, args);
-			watchBuffer(made);
-			return made;
-		};
-	}
-	const encode = TextEncoder.prototype.encode;
-	TextEncoder.prototype.encode = function (this: TextEncoder, input?: string) {
-		const made = encode.call(this, input);
-		watchBytes(made);
-		return made;
-	} as typeof TextEncoder.prototype.encode;
-	for (const maker of ["from", "alloc", "allocUnsafe", "concat"] as const) {
-		const make = Buffer[maker] as (...args: never[]) => Buffer;
-		(Buffer as unknown as Record<string, unknown>)[maker] = (...args: never[]): Buffer => {
-			const made = make.apply(Buffer, args);
-			watchBytes(made);
-			return made;
-		};
-	}
-	// `Uint8Array.prototype.slice` copies the bytes into a view of its own, which no constructor above sees.
-	// Every kind of view has these on the prototype they share, and `Buffer` may hold its own.
-	const shared = Object.getPrototypeOf(Uint8Array.prototype) as Record<string, unknown>;
-	const buffers = Buffer.prototype as unknown as Record<string, unknown>;
-	for (const holder of [shared, buffers]) {
-		for (const maker of ["slice", "subarray"] as const) {
-			if (!Object.hasOwn(holder, maker)) continue;
-			const make = holder[maker] as (this: unknown, ...args: never[]) => unknown;
-			holder[maker] = function (this: unknown, ...args: never[]): unknown {
-				const made = make.apply(this, args);
-				watchBytes(made);
-				return made;
-			};
-		}
-	}
-}
-watchByteCopies();
-
-/** The bytes of the probe's own buffer witness: a length of its own, among the bodies and the baseline. */
-const WITNESS_BUFFER_BYTES = BODY_BYTES + 777;
-/**
- * The probe's own buffer, written through a `DataView` with the first prompt's bytes and held to the end:
- * every buffer reading must name it. Made before any body was sent, so its size is in the baseline and a
- * reading names it by what it holds; written through a view no maker of a copy watches, so a reading that
- * names it read a buffer's own bytes and not the makers a copy went through.
- */
-const bufferBytesWitness = new DataView(new ArrayBuffer(WITNESS_BUFFER_BYTES));
-
-/**
- * The bytes of each body by its marker. Each body is padded to a length of its own, so a buffer of a body's
- * bytes names which body it holds, whatever else the heap holds of a near size ({@link bodySized}).
- */
-const bodyBytes = new Map<string, number>();
-/** Bodies made so far, which gives each one its length. */
-let bodiesMade = 0;
-/** Between one body's length and the next one's. Wider than the longest marker, so no two lengths meet. */
-const BODY_LENGTH_STEP = 16;
-
-/**
- * A body starting with its marker, as one flat string. The filler is random hex: a repeated one reads as a
- * thinking loop when the model answers with it. Its length is unique among the bodies: the pad takes it to
- * one step past the body before it, whatever the marker's own length is.
+ * A body: its mark at the start of every {@link MARK_INTERVAL} characters, random hex between (a repeated
+ * filler reads as a thinking loop when the model answers with it), as one flat string. The first prompt is
+ * written into the witnesses and given to the plant as it is made.
  */
 function body(kind: string, turn: number): string {
-	const filler = ownAllocation(() => Buffer.from(crypto.getRandomValues(new Uint8Array(BODY_BYTES))).toString("hex"));
-	const head = `[[${kind}-${turn}]] ${filler}`;
-	const length = BODY_BYTES * 2 + BODY_LENGTH_STEP * (4 + bodiesMade++);
-	const text = ownAllocation(() =>
-		Buffer.from(`${head}${"0".repeat(length - head.length)}`, "latin1").toString("latin1"),
-	);
-	bodyBytes.set(`${kind}-${turn}`, Buffer.byteLength(text, "latin1"));
-	// The witness of the byte reading: part of the first prompt, the length of what the session held before
-	// any body was sent, so a reading names it by what it holds and not by its size.
+	const mark = `[[${kind}-${turn}]]`;
+	const filler = Buffer.from(crypto.getRandomValues(new Uint8Array(BODY_BYTES / 2))).toString("hex");
+	const parts: string[] = [];
+	for (let at = 0; at < BODY_BYTES; at += MARK_INTERVAL) {
+		parts.push(mark, filler.slice(at + mark.length, at + MARK_INTERVAL));
+	}
+	const text = Buffer.from(parts.join(""), "latin1").toString("latin1");
 	if (kind === "PROMPT" && turn === 0) {
-		byteCopyWitness = new Uint8Array(ownAllocation(() => Buffer.from(text.slice(0, BODY_BYTES * 2), "latin1")));
-		// The buffer witness holds the same prompt, written a byte at a time through a view of a kind no maker
-		// of a copy returns: what reads it is the buffer it is written over.
-		for (let at = 0; at < WITNESS_BUFFER_BYTES; at++) bufferBytesWitness.setUint8(at, text.charCodeAt(at));
+		const witness = `[[${WITNESS}]]${text.slice(0, WITNESS_PROMPT_BYTES)}`;
+		stringWitness = Buffer.from(witness, "latin1").toString("latin1");
+		for (let at = 0; at < witness.length; at++) bufferWitness.setUint8(at, witness.charCodeAt(at));
+		plant(text);
 	}
 	return text;
+}
+
+const OPEN = Buffer.from("[[", "latin1");
+const OPEN_WIDE = Buffer.from("[\0[\0", "latin1");
+
+/** Whether `code` is a character of a mark's name: a capital, a digit or `-`. */
+function isNameCode(code: number): boolean {
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39) || code === 0x2d;
+}
+
+/**
+ * The name of each mark in the first `length` bytes of `bytes`, written one byte a character or two (UTF-16),
+ * as `encoding` says: a store of bytes is read both ways.
+ */
+function* marksIn(bytes: Buffer, length: number, encoding: Encoding): Iterable<string> {
+	const run = bytes.subarray(0, length);
+	const widths = encoding === "latin1" ? [1] : encoding === "utf16" ? [2] : [1, 2];
+	for (const width of widths) {
+		const open = width === 1 ? OPEN : OPEN_WIDE;
+		for (let at = run.indexOf(open); at >= 0; at = run.indexOf(open, at + 1)) {
+			let name = "";
+			let end = at + open.length;
+			while (
+				end + width <= length &&
+				name.length < 24 &&
+				isNameCode(run[end]!) &&
+				(width === 1 || run[end + 1] === 0)
+			) {
+				name += String.fromCharCode(run[end]!);
+				end += width;
+			}
+			const closes = run[end] === 0x5d && run[end + width] === 0x5d;
+			if (name && closes && (width === 1 || (run[end + 1] === 0 && run[end + 3] === 0))) yield name;
+		}
+	}
 }
 
 /** The first marker in `value`'s JSON, as `KIND-turn`. */
@@ -398,14 +262,12 @@ const { session } = await createAgentSession({
 });
 liveSession = session;
 
+// The plant is made before the first turn, as a holder of the session would make its store.
+await preparePlant(plantName);
 // The date/cwd reminder rides on the first user turn: a short one of its own, whose copy with the reminder
 // the probe observes apart from the observed turns' values.
 await session.prompt(WARM_UP);
 await session.waitForIdle();
-// The buffers of a body's worth of bytes the session holds before a body was ever sent: a reading names the
-// ones beyond these, so a buffer of the product's own (a writer's, a store's) reads as no copy of a body.
-await collect(() => true);
-const bufferBaseline = readHeap(new Set(), () => new Map<string, string>()).buffers;
 for (let turn = 0; turn < TURNS; turn++) {
 	await session.prompt(body("PROMPT", turn));
 	await session.waitForIdle();
@@ -640,225 +502,62 @@ interface V8HeapSnapshot {
 }
 
 /**
- * One heap snapshot: the markers of `markers` that a large string in it contains, the label of each key of
- * `keys` a string in it equals, and the buffers of a body's worth of bytes it holds. `keys` runs after the
- * snapshot, so the strings it builds are not in it.
- *
- * A body copied out of its string, as bytes, is in no string the marker reading can read: it is a buffer,
- * which the snapshot gives a node of its own whose `self_size` holds its bytes. `buffers` is every such node
- * of {@link BUFFER_KINDS} as `kind bytes`, and `witness` the bytes of the probe's own buffer
- * ({@link WITNESS_KIND}, which nothing releases): a reading with no witness read no buffer at all.
+ * The label of each key of `keys` a string of one heap snapshot equals. `keys` runs after the snapshot, so the
+ * strings it builds are not in it.
  */
-function readHeap(
-	markers: ReadonlySet<string>,
-	keys: () => ReadonlyMap<string, string>,
-): { markers: string[]; keys: string[]; buffers: string[]; witness: number } {
+function readKeys(keys: () => ReadonlyMap<string, string>): string[] {
 	const heap = JSON.parse(Bun.generateHeapSnapshot("v8")) as V8HeapSnapshot;
 	const wanted = keys();
 	const { node_fields: nodeFields, node_types: nodeTypes } = heap.snapshot.meta;
 	const typeOffset = nodeFields.indexOf("type");
 	const nameOffset = nodeFields.indexOf("name");
-	const sizeOffset = nodeFields.indexOf("self_size");
 	const typeNames = nodeTypes[typeOffset];
-	if (typeOffset < 0 || nameOffset < 0 || sizeOffset < 0 || !Array.isArray(typeNames)) {
+	if (typeOffset < 0 || nameOffset < 0 || !Array.isArray(typeNames)) {
 		throw new Error("Unexpected V8 heap snapshot schema");
 	}
-	const found = new Set<string>();
 	const held = new Set<string>();
-	const buffers: string[] = [];
-	let witness = 0;
 	for (let offset = 0; offset < heap.nodes.length; offset += nodeFields.length) {
-		const size = heap.nodes[offset + sizeOffset]!;
-		const name = heap.strings[heap.nodes[offset + nameOffset]!] ?? "";
-		if (typeNames[heap.nodes[offset + typeOffset]!] !== "string") {
-			if (size < BODY_BYTES) continue;
-			if (name === WITNESS_KIND) witness += size;
-			else if (BUFFER_KINDS.has(name)) buffers.push(`${name} ${size}`);
-			continue;
-		}
-		const label = wanted.get(name);
+		if (typeNames[heap.nodes[offset + typeOffset]!] !== "string") continue;
+		const label = wanted.get(heap.strings[heap.nodes[offset + nameOffset]!] ?? "");
 		if (label !== undefined) held.add(label);
-		if (size < LARGE_STRING_BYTES) continue;
-		for (const marker of markersIn(name)) {
-			if (markers.has(marker)) found.add(marker);
-		}
 	}
-	return { markers: [...found].sort(), keys: [...held].sort(), buffers: buffers.sort(), witness };
+	return [...held].sort();
 }
 
-/** The buffers of a reading the session did not already hold before a body was ever sent. */
-function beyondBaseline(buffers: readonly string[]): string[] {
-	const baseline = [...bufferBaseline];
-	// The probe's own witness copy is in every reading by design, and is named by what it holds in the
-	// witness reading instead. A reading that lost it names no copy, which that reading says.
-	if (byteCopyWitness) baseline.push(`Uint8Array ${byteCopyWitness.byteLength + overhead}`);
-	const surplus: string[] = [];
-	for (const buffer of buffers) {
-		const at = baseline.indexOf(buffer);
-		if (at < 0) surplus.push(buffer);
-		else baseline.splice(at, 1);
-	}
-	return surplus;
+/** One reading of every string and byte store of the heap for the marks of `markers`. */
+interface ByteReading {
+	/** `string length marks` of each string holding a mark of `markers`, the probe's witness left out. */
+	strings: string[];
+	/** `kind bytes marks` of each byte store holding a mark of `markers`, the probe's witness left out. */
+	buffers: string[];
+	/** The probe's own witnesses, named as the lists above name what they find. */
+	stringWitness: string[];
+	bufferWitness: string[];
+	/** What the reading could not read: a reading that could not read everything names it here. */
+	unread: string[];
+	stringsRead: number;
+	storesRead: number;
 }
 
-/**
- * The buffers of a reading that hold the bytes of a body before the cut, each named with that body's marker.
- * A body's length is unique to it ({@link bodyBytes}), so a buffer of that length and `overhead`, what the
- * snapshot counts for a buffer beyond its bytes, holds that body's bytes. They are named whatever the
- * baseline holds: an allocation of the same kind and size made before any body, released since, would
- * otherwise stand in for the copy and hide it, as {@link beyondBaseline} subtracts by kind and size alone.
- */
-function bodySized(buffers: readonly string[], markers: ReadonlySet<string>, overhead: number): string[] {
-	const named: string[] = [];
-	for (const buffer of buffers) {
-		const bytes = Number(buffer.slice(buffer.lastIndexOf(" ") + 1));
-		for (const [marker, length] of bodyBytes) {
-			if (!markers.has(marker) || bytes !== length + overhead) continue;
-			named.push(`${buffer} ${marker}`);
-			break;
-		}
-	}
-	return named;
-}
-
-/**
- * The byte copies still held at a reading that hold a body before the cut, each by its kind, its bytes and
- * that body's marker, and whether it is the probe's own witness. Read from the copies themselves: a snapshot
- * names a buffer by its kind and its size alone, which no baseline subtraction and no body's length can tell
- * a copy of part of a body from an allocation the session always makes.
- */
-function heldByteCopies(
-	markers: ReadonlySet<string>,
-): Array<{ kind: string; bytes: number; marker: string; witness: boolean }> {
-	const held: Array<{ kind: string; bytes: number; marker: string; witness: boolean }> = [];
-	for (const ref of byteCopies) {
-		const view = ref.deref();
-		if (!view) continue;
-		const text = ownAllocation(() => viewText(view));
-		for (const marker of markersIn(text)) {
-			if (!markers.has(marker)) continue;
-			held.push({
-				kind: view.constructor.name,
-				bytes: view.byteLength,
-				marker,
-				witness: view === byteCopyWitness,
-			});
-			break;
-		}
-	}
-	return held;
-}
-
-/**
- * The copies of {@link heldByteCopies} the reading's own snapshot holds a buffer for. A `WeakRef` of this
- * engine outlives its target by some collections, so a copy with no buffer of its kind and size in the
- * snapshot is one the collector took and no holder keeps. Each copy takes a buffer of its own: two copies
- * of a size need two of them. The snapshot is read before any copy is, as reading a copy holds it.
- */
-function liveCopies(
-	copies: ReadonlyArray<{ kind: string; bytes: number; marker: string; witness: boolean }>,
-	buffers: readonly string[],
-	overhead: number,
-): Array<{ kind: string; bytes: number; marker: string; witness: boolean }> {
-	const left = [...buffers];
-	const live: Array<{ kind: string; bytes: number; marker: string; witness: boolean }> = [];
-	for (const copy of copies) {
-		const at = left.indexOf(`${copy.kind} ${copy.bytes + overhead}`);
-		if (at < 0) continue;
-		left.splice(at, 1);
-		live.push(copy);
-	}
-	return live;
-}
-
-/** {@link liveCopies} as a buffer reading names them: the snapshot counts `overhead` with the bytes. */
-function namedCopies(
-	copies: ReadonlyArray<{ kind: string; bytes: number; marker: string; witness: boolean }>,
-	overhead: number,
-	witness: boolean,
-): string[] {
-	return copies
-		.filter(copy => copy.witness === witness)
-		.map(copy => `${copy.kind} ${copy.bytes + overhead} ${copy.marker}`)
-		.sort();
-}
-
-/**
- * The buffers still held at a reading that hold a body before the cut, each by its kind, its bytes and that
- * body's marker, and whether it is the probe's own witness. Read from the buffer's own bytes: what made the
- * view a holder writes them through, what the snapshot counts for the buffer and what the heap held before
- * any body was sent all say nothing about them.
- */
-function heldBuffers(
-	markers: ReadonlySet<string>,
-): Array<{ kind: string; bytes: number; marker: string; witness: boolean }> {
-	const held: Array<{ kind: string; bytes: number; marker: string; witness: boolean }> = [];
-	const read = new Set<ArrayBufferLike>();
-	for (const ref of byteBuffers) {
-		const buffer = ref.deref();
-		if (!buffer || read.has(buffer)) continue;
-		read.add(buffer);
-		const text = ownAllocation(() => viewText(new Uint8Array(buffer as ArrayBuffer)));
-		for (const marker of markersIn(text)) {
-			if (!markers.has(marker)) continue;
-			held.push({
-				kind: buffer.constructor.name,
-				bytes: buffer.byteLength,
-				marker,
-				witness: buffer === bufferBytesWitness.buffer,
-			});
-			break;
-		}
-	}
-	return held;
-}
-
-/**
- * What a reading's snapshot counts for a buffer beyond its bytes, read from the probe's own buffer in that
- * reading: its length is its own, so the node of that length and a little more is it. A snapshot gives a
- * shared buffer the same node name as any other, which is what a reading matches a buffer against.
- */
-function bufferOverheadOf(buffers: readonly string[]): number | undefined {
-	for (const buffer of buffers) {
-		if (!buffer.startsWith("ArrayBuffer ")) continue;
-		const beyond = Number(buffer.slice("ArrayBuffer ".length)) - WITNESS_BUFFER_BYTES;
-		if (beyond >= 0 && beyond <= 1_024) return beyond;
-	}
-	return undefined;
-}
-
-/**
- * The buffers of {@link heldBuffers} the reading's own snapshot holds a node for, as {@link liveCopies}
- * reads a copy: a `WeakRef` of this engine outlives its target by some collections. A reading that cannot
- * place its own witness names every buffer it read, so a reading that lost its footing over-reports rather
- * than reading as a release; its witness list says which it was.
- */
-function liveBuffers(
-	buffers: ReadonlyArray<{ kind: string; bytes: number; marker: string; witness: boolean }>,
-	nodes: readonly string[],
-): Array<{ kind: string; bytes: number; marker: string; witness: boolean }> {
-	const beyond = bufferOverheadOf(nodes);
-	if (beyond === undefined) return [...buffers];
-	const left = [...nodes];
-	const live: Array<{ kind: string; bytes: number; marker: string; witness: boolean }> = [];
-	for (const buffer of buffers) {
-		const at = left.indexOf(`ArrayBuffer ${buffer.bytes + beyond}`);
-		if (at < 0) continue;
-		left.splice(at, 1);
-		live.push(buffer);
-	}
-	return live;
-}
-
-/** {@link liveBuffers} as a reading names them: by the bytes the buffer holds, never by its node's size. */
-function namedBuffers(
-	buffers: ReadonlyArray<{ kind: string; bytes: number; marker: string; witness: boolean }>,
-	witness: boolean,
-): string[] {
-	return buffers
-		.filter(buffer => buffer.witness === witness)
-		.map(buffer => `${buffer.kind} ${buffer.bytes} ${buffer.marker}`)
-		.sort();
+function readBytes(markers: ReadonlySet<string>): ByteReading {
+	const reading = readHeapBytes(marksIn);
+	const named = (hits: readonly HeapHit[], witness: boolean): string[] =>
+		hits
+			.filter(hit => hit.found.includes(WITNESS) === witness)
+			.flatMap(hit => {
+				const held = hit.found.filter(marker => markers.has(marker));
+				return held.length > 0 ? [`${hit.kind} ${hit.length} ${held.join(",")}`] : [];
+			})
+			.sort();
+	return {
+		strings: named(reading.strings, false),
+		buffers: named(reading.stores, false),
+		stringWitness: named(reading.strings, true),
+		bufferWitness: named(reading.stores, true),
+		unread: reading.unread,
+		stringsRead: reading.stringsRead,
+		storesRead: reading.storesRead,
+	};
 }
 
 observeLiveContext();
@@ -871,12 +570,12 @@ if (!injectionReachable()) unheldBefore.push("date/cwd reminder injection");
 // The keys each holder kept before the compaction that the snapshot showed, by label. A target it did not
 // show is one no reading can judge ({@link seenOf}).
 const keysHeldBefore = new Set(
-	readHeap(new Set(), () =>
+	readKeys(() =>
 		heldKeyTargets(
 			sessionManager.getBranch().map(entry => entry.id),
 			lastRequestTurns,
 		),
-	).keys,
+	),
 );
 
 compacting = true;
@@ -904,14 +603,14 @@ const liveTurns = new Set(
 const preCutTurns = lastRequestTurns.filter(turn => !liveTurns.has(turnId(turn)));
 
 // Every value of a message before the cut released: the live ones, the copies a request was sent as, and the
-// reminder's injection. A byte copy is left out: reading one holds it to the end of the task that read it
-// (and reads its buffer, which makes a wrapper for it), so a poll on one would hold what it waits for.
+// reminder's injection.
 const released = (): boolean =>
 	reachable(preCut).length === 0 && copiesHeld(preCut).length === 0 && !injectionReachable();
 
 // At the compaction itself, before any further request: an idle session after `/compact` may send none for a
-// long time.
+// long time. The heap's bytes are read first, before the probe makes anything of its own to read the rest.
 await collect(released);
+const bytesAtCompaction = readBytes(preCut);
 const reachableAtCompaction = reachable(preCut);
 const requestCopiesAtCompaction = copiesHeld(preCut);
 const dateCwdInjectionAtCompaction = injectionReachable();
@@ -924,13 +623,7 @@ const appendOnlyLogAtCompaction = [
 ]
 	.filter(marker => preCut.has(marker))
 	.sort();
-const atCompaction = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
-// What the snapshot counts for a buffer beyond its bytes, read from the probe's own: a buffer of a body's
-// bytes is that body's by its length plus this.
-const overhead = atCompaction.witness - bufferWitness.byteLength;
-const copiesAtCompaction = liveCopies(heldByteCopies(preCut), atCompaction.buffers, overhead);
-const buffersAtCompaction = liveBuffers(heldBuffers(preCut), atCompaction.buffers);
-const heapStringsAtCompaction = atCompaction.markers;
+const keysAtCompaction = readKeys(() => heldKeyTargets(preCutIds, preCutTurns));
 
 // A non-message entry moves the leaf, so the next request's persistence builds the persisted-message index
 // again rather than reading the one it had.
@@ -940,13 +633,12 @@ await session.prompt(body("PROMPT", TURNS));
 await session.waitForIdle();
 mock.reset();
 await collect(released);
+const bytesAfterNextRequest = readBytes(preCut);
 const reachableAfterNextRequest = reachable(preCut);
 const requestCopiesAfterNextRequest = copiesHeld(preCut);
 const dateCwdInjectionAfterNextRequest = injectionReachable();
-const afterNextRequest = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
-const copiesAfterNextRequest = liveCopies(heldByteCopies(preCut), afterNextRequest.buffers, overhead);
-const buffersAfterNextRequest = liveBuffers(heldBuffers(preCut), afterNextRequest.buffers);
-const heapStringsAfterNextRequest = afterNextRequest.markers;
+const keysAfterNextRequest = readKeys(() => heldKeyTargets(preCutIds, preCutTurns));
+const plantVerified = await verifyPlant(plantName);
 
 const preCutEntries = sessionManager
 	.getBranch()
@@ -997,47 +689,35 @@ process.stdout.write(
 		requestCopiesAtCompaction,
 		agentMessagesAtCompaction,
 		appendOnlyLogAtCompaction,
-		heapStringsAtCompaction,
-		largeBuffersAtCompaction: [
-			...new Set([
-				...beyondBaseline(atCompaction.buffers),
-				...bodySized(atCompaction.buffers, preCut, overhead),
-				...namedCopies(copiesAtCompaction, overhead, false),
-				...namedBuffers(buffersAtCompaction, false),
-			]),
-		].sort(),
-		byteCopyWitnessAtCompaction: namedCopies(copiesAtCompaction, overhead, true),
-		heldBufferWitnessAtCompaction: namedBuffers(buffersAtCompaction, true),
-		bufferWitnessAtCompaction: atCompaction.witness,
-		persistedKeysAtCompaction: ofHolder(atCompaction.keys, PERSISTED_INDEX),
-		dateCwdKeysAtCompaction: ofHolder(atCompaction.keys, DATE_CWD_REMINDER),
+		heapStringsAtCompaction: bytesAtCompaction.strings,
+		heapBuffersAtCompaction: bytesAtCompaction.buffers,
+		stringWitnessAtCompaction: bytesAtCompaction.stringWitness,
+		bufferWitnessAtCompaction: bytesAtCompaction.bufferWitness,
+		unreadAtCompaction: bytesAtCompaction.unread,
+		stringsReadAtCompaction: bytesAtCompaction.stringsRead,
+		storesReadAtCompaction: bytesAtCompaction.storesRead,
+		persistedKeysAtCompaction: ofHolder(keysAtCompaction, PERSISTED_INDEX),
+		dateCwdKeysAtCompaction: ofHolder(keysAtCompaction, DATE_CWD_REMINDER),
 		dateCwdInjectionAtCompaction,
 		reachableAfterNextRequest,
 		requestCopiesAfterNextRequest,
 		dateCwdInjectionAfterNextRequest,
-		heapStringsAfterNextRequest,
-		largeBuffersAfterNextRequest: [
-			...new Set([
-				...beyondBaseline(afterNextRequest.buffers),
-				...bodySized(afterNextRequest.buffers, preCut, overhead),
-				...namedCopies(copiesAfterNextRequest, overhead, false),
-				...namedBuffers(buffersAfterNextRequest, false),
-			]),
-		].sort(),
-		byteCopyWitnessAfterNextRequest: namedCopies(copiesAfterNextRequest, overhead, true),
-		heldBufferWitnessAfterNextRequest: namedBuffers(buffersAfterNextRequest, true),
-		bufferWitnessAfterNextRequest: afterNextRequest.witness,
-		persistedKeysAfterNextRequest: ofHolder(afterNextRequest.keys, PERSISTED_INDEX),
-		dateCwdKeysAfterNextRequest: ofHolder(afterNextRequest.keys, DATE_CWD_REMINDER),
+		heapStringsAfterNextRequest: bytesAfterNextRequest.strings,
+		heapBuffersAfterNextRequest: bytesAfterNextRequest.buffers,
+		stringWitnessAfterNextRequest: bytesAfterNextRequest.stringWitness,
+		bufferWitnessAfterNextRequest: bytesAfterNextRequest.bufferWitness,
+		unreadAfterNextRequest: bytesAfterNextRequest.unread,
+		stringsReadAfterNextRequest: bytesAfterNextRequest.stringsRead,
+		storesReadAfterNextRequest: bytesAfterNextRequest.storesRead,
+		persistedKeysAfterNextRequest: ofHolder(keysAfterNextRequest, PERSISTED_INDEX),
+		dateCwdKeysAfterNextRequest: ofHolder(keysAfterNextRequest, DATE_CWD_REMINDER),
 		tokenizerChecked,
 		tokenizerKeptEstimates,
 		preCutEntriesWhole,
 		transcriptMissing,
-		bufferWitnessBytes: bufferWitness.byteLength,
-		heldBufferWitnessBytes: WITNESS_BUFFER_BYTES,
-		bufferBaseline,
-		bufferOverhead: overhead,
-		bufferBaselineOfBodySize: bodySized(bufferBaseline, preCut, overhead),
-		bodyBytes: Object.fromEntries([...bodyBytes].filter(([marker]) => preCut.has(marker))),
+		layout: typeof layout === "string" ? layout : "measured",
+		witnessStringLength: stringWitness?.length ?? 0,
+		witnessBufferBytes: bufferWitness.byteLength,
+		plant: plantVerified ?? null,
 	})}\n`,
 );

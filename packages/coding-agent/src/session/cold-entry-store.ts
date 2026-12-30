@@ -28,8 +28,12 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  * the store keeps them in memory, in batches of at most this size: a batch
  * closes before the record that would take it past this size, so a larger
  * record goes alone and a read of a record near it decompresses no more than
- * this. A file store's read of a record still gathered writes the batch at
- * once, so a write can be smaller and so can the block a failed write leaves.
+ * this. A batch also closes when the synchronous pass that gathered it ends
+ * (a compaction's or a load's conversion of entries to cold ones), so no
+ * record's bytes stay in memory as they are after the pass that wrote them:
+ * an entry goes cold to leave memory. A file store's read of a record still
+ * gathered writes the batch at once, so a write can be smaller and so can the
+ * block a failed write leaves.
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
 /**
@@ -132,18 +136,18 @@ interface CachedRecord {
  * records are kept in memory: where the platform has no account ids (Windows,
  * see {@link open}), where that file cannot be made, and from a failed write
  * to it on (a full disk), they are zstd-compressed in blocks of whole records
- * of at most {@link WRITE_BATCH_BYTES} (a larger record alone); the records
- * gathered for the next block stay as bytes, and the records the file already
- * holds are read from it. A read of a record in a block decompresses that
- * block, and the reads after it in the same synchronous pass share it while
- * they stay in that block, so a pass over the records in store order
- * decompresses each block once; the block is dropped as soon as the pass ends
- * (in a microtask), leaving only the parsed records in the record cache. No
- * other directory is used. A record is the entry exactly as the manager held
- * it, with image data replaced by blob references. Every cold entry refers to
- * its store, so a clone sharing the entries keeps it open as long as it needs
- * it; the last manager holding it closes it when that manager closes
- * ({@link release}).
+ * of at most {@link WRITE_BATCH_BYTES} (a larger record alone), each block
+ * closed by the end of the pass that gathered its records at the latest, and
+ * the records the file already holds are read from it. A read of a record in
+ * a block decompresses that block, and the reads after it in the same
+ * synchronous pass share it while they stay in that block, so a pass over the
+ * records in store order decompresses each block once; the block is dropped
+ * as soon as the pass ends (in a microtask), leaving only the parsed records
+ * in the record cache. No other directory is used. A record is the entry
+ * exactly as the manager held it, with image data replaced by blob
+ * references. Every cold entry refers to its store, so a clone sharing the
+ * entries keeps it open as long as it needs it; the last manager holding it
+ * closes it when that manager closes ({@link release}).
  */
 export class ColdEntryStore {
 	readonly #blobs: BlobStore;
@@ -164,7 +168,11 @@ export class ColdEntryStore {
 	 * microtask, so nothing of it outlives the pass ({@link #readBlock}).
 	 */
 	#decompressed: DecompressedBlock | undefined;
-	/** The records after the file and the blocks, gathered for the next write or block, in offset order. */
+	/**
+	 * The records after the file and the blocks, gathered for the next write or
+	 * block, in offset order; written or compressed when the synchronous pass
+	 * that gathered them ends at the latest ({@link append}).
+	 */
 	#pending: Buffer[] = [];
 	#pendingBytes = 0;
 	/** Managers holding the store ({@link retain}). */
@@ -333,7 +341,11 @@ export class ColdEntryStore {
 		this.#file.close();
 	}
 
-	/** Write one record; its entry becomes cold through `convertToColdEntry` (cold-entries.ts). Only while {@link writable}. */
+	/**
+	 * Write one record; its entry becomes cold through `convertToColdEntry` (cold-entries.ts). Only while
+	 * {@link writable}. The record is gathered with the others of the same synchronous pass and written with
+	 * them when the pass ends, in a microtask, or sooner when the batch fills or one of them is read.
+	 */
 	append(data: Buffer): ColdRecord {
 		if (!this.writable) throw new Error("A cold entry store that closed cannot take a record.");
 		// A record that would take the batch past its size starts the next one,
@@ -344,8 +356,35 @@ export class ColdEntryStore {
 		this.#pendingBytes += data.length;
 		this.#bytes += data.length;
 		if (this.#pendingBytes >= WRITE_BATCH_BYTES) this.#flush();
+		else {
+			if (ColdEntryStore.#gatheredInPass.size === 0) queueMicrotask(ColdEntryStore.#flushPass);
+			ColdEntryStore.#gatheredInPass.add(this);
+		}
 		return record;
 	}
+
+	/** The stores the current synchronous pass gathered records in, each written when the pass ends ({@link append}). */
+	static readonly #gatheredInPass = new Set<ColdEntryStore>();
+
+	/**
+	 * Write the records each store gathered in the pass that just ended, so their bytes, which hold the entries
+	 * as they were, do not stay in memory until a later pass fills the batch. One callback for every store, and
+	 * no store in it: a store nothing else refers to stays collectable, and its file closes with it.
+	 */
+	static readonly #flushPass = (): void => {
+		for (const store of ColdEntryStore.#gatheredInPass) {
+			if (store.#closed) continue;
+			try {
+				store.#flush();
+			} catch (error) {
+				// The records stay gathered and are read from there; the next batch tries again.
+				logger.warn("Older session entries could not be compressed; they stay in memory as they are", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		ColdEntryStore.#gatheredInPass.clear();
+	};
 
 	/** Whether `record` of this store holds exactly `data`, so an entry that goes cold unchanged can take it back. */
 	holds(record: ColdRecord, data: Buffer): boolean {
@@ -357,13 +396,12 @@ export class ColdEntryStore {
 	 * when the store keeps its records in memory. A failed write (a full disk)
 	 * moves the store to blocks, the records that write held first, and tries
 	 * no write again, so a full disk costs one attempt; the file keeps serving
-	 * the records it holds.
+	 * the records it holds. The records leave the gathered ones only once they
+	 * are written or compressed, so a compression that throws loses none.
 	 */
 	#flush(): void {
 		if (this.#pendingBytes === 0) return;
 		const data = this.#pending.length === 1 ? this.#pending[0]! : Buffer.concat(this.#pending, this.#pendingBytes);
-		this.#pending = [];
-		this.#pendingBytes = 0;
 		if (this.#file && !this.#inMemory) {
 			const fd = this.#file.fd;
 			try {
@@ -372,6 +410,8 @@ export class ColdEntryStore {
 					done += fs.writeSync(fd, data, done, data.length - done, this.#written + done);
 				}
 				this.#written += data.length;
+				this.#pending = [];
+				this.#pendingBytes = 0;
 				return;
 			} catch (error) {
 				this.#inMemory = true;
@@ -386,6 +426,8 @@ export class ColdEntryStore {
 			end: this.#bytes,
 			data: Bun.zstdCompressSync(data, { level: BLOCK_ZSTD_LEVEL }),
 		};
+		this.#pending = [];
+		this.#pendingBytes = 0;
 		this.#blocks.push(block);
 	}
 
