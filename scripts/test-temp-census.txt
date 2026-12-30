@@ -15,25 +15,25 @@ scripts/test-temp-guard.ts gives each test file a temporary directory of its own
 changes the system's.
 
 ## Test, bench and test-helper files (packages/*/test/**, packages/*/bench/**)
-files read: 4742
-sites: 3918 in 1339 files
+files read: 5120
+sites: 4028 in 1402 files
 
 kind            sites  files  meaning
-literal-temp     1586    412  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
+literal-temp     1603    423  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
 fixed-temp         33     15  os.tmpdir() or TMPDIR/TMP/TEMP joined with only fixed parts
 dynamic-temp      148    108  os.tmpdir() or TMPDIR joined with a computed part, not through mkdtemp
-bare-temp          80     47  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
-owned-temp       1761    849  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
+bare-temp          96     56  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
+owned-temp       1831    896  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
 restore-temp       16      9  TMPDIR saved to put it back
-literal-home      110     51  a string or template that starts with ~ or $HOME
-fixed-home         59     38  os.homedir(), HOME or an XDG_* directory joined with only fixed parts
+literal-home      111     52  a string or template that starts with ~ or $HOME
+fixed-home         61     40  os.homedir(), HOME or an XDG_* directory joined with only fixed parts
 dynamic-home       18     11  os.homedir(), HOME or an XDG_* directory joined with a computed part
-bare-home          93     73  os.homedir(), HOME or an XDG_* directory used alone
+bare-home          97     77  os.homedir(), HOME or an XDG_* directory used alone
 owned-home          1      1  the prefix of an mkdtemp call under the home directory
 restore-home       13     10  HOME or an XDG_* directory saved to put it back
 
 ## Product source (packages/*/src/**)
-files read: 3063
+files read: 3106
 sites: 280 in 132 files
 
 kind            sites  files  meaning
@@ -47,7 +47,7 @@ fixed-home         24     17  os.homedir(), HOME or an XDG_* directory joined wi
 dynamic-home       21     20  os.homedir(), HOME or an XDG_* directory joined with a computed part
 bare-home          57     39  os.homedir(), HOME or an XDG_* directory used alone
 
-## Test files with a site that is not an mkdtemp prefix or a saved value (643)
+## Test files with a site that is not an mkdtemp prefix or a saved value (661)
 
 packages/agent/test/agent-loop.test.ts  literal-temp=1
 packages/agent/test/agent.test.ts  literal-temp=1
@@ -106,6 +106,7 @@ packages/coding-agent/test/anonymize-cli.test.ts  literal-temp=1
 packages/coding-agent/test/artifacts-concurrency.test.ts  dynamic-temp=1
 packages/coding-agent/test/artifacts-integrity.test.ts  dynamic-temp=1
 packages/coding-agent/test/artifacts-sanitization.test.ts  dynamic-temp=1
+packages/coding-agent/test/async-job-eviction-row.test.ts  literal-temp=1
 packages/coding-agent/test/async-job-registrations.test.ts  literal-temp=1
 packages/coding-agent/test/auth-storage-rotation.test.ts  dynamic-temp=1
 packages/coding-agent/test/autolearn-tools-gating.test.ts  literal-temp=3
@@ -153,10 +154,12 @@ packages/coding-agent/test/command-controller-new-session.test.ts  literal-temp=
 packages/coding-agent/test/commit-agentic-attribution.test.ts  literal-temp=2
 packages/coding-agent/test/compaction-hooks.test.ts  dynamic-temp=1
 packages/coding-agent/test/context-notes.test.ts  literal-temp=1
+packages/coding-agent/test/continuation-claim-census.test.ts  literal-temp=1
 packages/coding-agent/test/core/js-tool-bridge.test.ts  literal-temp=4
 packages/coding-agent/test/core/python-executor-owner-cleanup.test.ts  literal-temp=19
 packages/coding-agent/test/core/python-executor.lifecycle.test.ts  literal-temp=4
 packages/coding-agent/test/core/python-kernel-env.test.ts  literal-home=1
+packages/coding-agent/test/cost-cap-image-retry.test.ts  literal-temp=1
 packages/coding-agent/test/cost-gate-skill-description.test.ts  fixed-home=1
 packages/coding-agent/test/cursor-exec.test.ts  literal-temp=7 bare-temp=1
 packages/coding-agent/test/cursor-todo-persistence.test.ts  literal-temp=2
@@ -203,7 +206,9 @@ packages/coding-agent/test/extensibility/legacy-pi-settings-manager.test.ts  lit
 packages/coding-agent/test/extension-context-agent-identity.test.ts  dynamic-temp=1
 packages/coding-agent/test/extension-context-async-jobs.test.ts  literal-temp=2
 packages/coding-agent/test/extensions-runner.test.ts  literal-temp=4
+packages/coding-agent/test/fixtures/base-memory-probe.ts  literal-home=1
 packages/coding-agent/test/fixtures/bash-autobg-exit-probe.ts  literal-temp=1
+packages/coding-agent/test/fixtures/bash-trace-unit-rss.ts  bare-temp=1
 packages/coding-agent/test/fixtures/cache-publication-worker.ts  bare-home=1
 packages/coding-agent/test/fixtures/integrations-worker.ts  literal-temp=2
 packages/coding-agent/test/fixtures/legacy-pi-extension-cache-probe.ts  literal-temp=1
@@ -215,6 +220,7 @@ packages/coding-agent/test/gc-cli.test.ts  literal-temp=4 bare-temp=2
 packages/coding-agent/test/getalltools-toolinfo.test.ts  literal-temp=1
 packages/coding-agent/test/helpers/native-lock-holder.ts  fixed-home=1
 packages/coding-agent/test/helpers/redis-session-fixture.ts  literal-home=5
+packages/coding-agent/test/helpers/second-filesystem.ts  literal-temp=1 bare-temp=1
 packages/coding-agent/test/helpers/snapshot-host.ts  bare-home=1
 packages/coding-agent/test/hindsight-backend.test.ts  literal-temp=41
 packages/coding-agent/test/hindsight-conversation-timestamps.test.ts  literal-temp=2
@@ -243,6 +249,7 @@ packages/coding-agent/test/internal-urls/ssh-home-paths.test.ts  literal-temp=1 
 packages/coding-agent/test/internal-urls/ssh-protocol.test.ts  literal-temp=5
 packages/coding-agent/test/internal-urls/stale-roster-reads.test.ts  literal-temp=2
 packages/coding-agent/test/irc-bus-parked-state.test.ts  literal-temp=1
+packages/coding-agent/test/irc-bus-queued-send-ownership.test.ts  literal-temp=2
 packages/coding-agent/test/irc-origin-instance-ids.test.ts  literal-temp=12
 packages/coding-agent/test/issue-12067-repro.test.ts  literal-temp=1
 packages/coding-agent/test/issue-1528-discovery-default-max-tokens.test.ts  dynamic-temp=1
@@ -316,6 +323,7 @@ packages/coding-agent/test/modes/controllers/selector-controller-overlay-focus.t
 packages/coding-agent/test/modes/controllers/session-selector-delete.test.ts  literal-temp=2
 packages/coding-agent/test/modes/internal-url-autocomplete.test.ts  literal-temp=1
 packages/coding-agent/test/modes/print-persistence-failure.test.ts  literal-home=2
+packages/coding-agent/test/modes/resume-from-cut-cli.test.ts  bare-temp=1
 packages/coding-agent/test/modes/theme/mermaid-rendering.test.ts  literal-temp=1
 packages/coding-agent/test/modes/utils/render-initial-messages.test.ts  literal-temp=10
 packages/coding-agent/test/modes/warp-events.test.ts  literal-temp=2
@@ -333,7 +341,7 @@ packages/coding-agent/test/read-edit-out-of-cwd.test.ts  literal-home=1 bare-hom
 packages/coding-agent/test/read-tool-group-freeze.test.ts  literal-temp=3
 packages/coding-agent/test/read-tool-group.test.ts  literal-temp=24
 packages/coding-agent/test/redirected-endpoint-roster.test.ts  dynamic-temp=1
-packages/coding-agent/test/registry/agent-lifecycle.test.ts  literal-temp=23
+packages/coding-agent/test/registry/agent-lifecycle.test.ts  literal-temp=27
 packages/coding-agent/test/registry/agent-tombstone-storage.test.ts  literal-temp=1
 packages/coding-agent/test/registry/persisted-mid-spawn-stub.test.ts  literal-temp=1
 packages/coding-agent/test/registry/persisted-roster-latch.test.ts  literal-temp=3
@@ -376,6 +384,11 @@ packages/coding-agent/test/session-loader-stream.test.ts  literal-temp=1 dynamic
 packages/coding-agent/test/session-manager-on-disk-8860.test.ts  literal-temp=1
 packages/coding-agent/test/session-manager/file-operations.test.ts  literal-temp=9 dynamic-temp=3 bare-temp=1
 packages/coding-agent/test/session-manager/migration.test.ts  literal-temp=2
+packages/coding-agent/test/session-manager/move-error-after-unlink.test.ts  literal-temp=2 bare-temp=1 bare-home=1
+packages/coding-agent/test/session-manager/move-exit-during-publish.test.ts  literal-temp=2 bare-temp=1 bare-home=1
+packages/coding-agent/test/session-manager/move-loop-gap-under-load.test.ts  literal-temp=1 bare-temp=1 bare-home=1
+packages/coding-agent/test/session-manager/move-source-outcome.test.ts  literal-temp=2 bare-temp=1 bare-home=1
+packages/coding-agent/test/session-manager/move-to.test.ts  bare-temp=1
 packages/coding-agent/test/session-manager/move-transcript-recovery.test.ts  literal-temp=3 bare-temp=1
 packages/coding-agent/test/session-manager/signature-persistence.test.ts  literal-temp=1
 packages/coding-agent/test/session-manager/workspace-directories.test.ts  literal-temp=1 literal-home=3 fixed-home=2 bare-home=1
@@ -389,6 +402,7 @@ packages/coding-agent/test/session/emit-listener-isolation.test.ts  dynamic-temp
 packages/coding-agent/test/session/entry-patch-projections.test.ts  literal-temp=2
 packages/coding-agent/test/session/infra-6536-prefix-causes.test.ts  literal-temp=1
 packages/coding-agent/test/session/infra-6974-append-only.test.ts  bare-temp=1 bare-home=1
+packages/coding-agent/test/session/journal-ns/native.test.ts  fixed-home=1
 packages/coding-agent/test/session/messages.test.ts  literal-temp=4
 packages/coding-agent/test/session/peek-session-init.test.ts  literal-temp=1
 packages/coding-agent/test/session/postgres-left-settings.test.ts  dynamic-temp=4
@@ -407,7 +421,7 @@ packages/coding-agent/test/session/skill-title-input.test.ts  literal-temp=1
 packages/coding-agent/test/session/sql-session-id-lease.test.ts  bare-temp=1
 packages/coding-agent/test/session/sql-session-lease-picker.test.ts  bare-temp=2
 packages/coding-agent/test/session/sql-session-lease-signal.test.ts  bare-temp=1
-packages/coding-agent/test/session/sql-session-lease-startup-exit.test.ts  bare-temp=1
+packages/coding-agent/test/session/sql-session-lease-startup-exit.test.ts  bare-temp=2
 packages/coding-agent/test/session/sql-session-lease-startup-keys.test.ts  literal-temp=1 fixed-temp=1 bare-temp=1
 packages/coding-agent/test/session/sql-session-load-race.test.ts  literal-temp=3
 packages/coding-agent/test/session/zz-r3-e2e.test.ts  literal-temp=1
@@ -445,6 +459,7 @@ packages/coding-agent/test/task/autoload-skills.test.ts  literal-temp=2
 packages/coding-agent/test/task/create-memo.test.ts  literal-temp=10
 packages/coding-agent/test/task/executor-async-quiescence.test.ts  literal-temp=6
 packages/coding-agent/test/task/executor-deferred-cleanup.test.ts  literal-temp=1
+packages/coding-agent/test/task/executor-irc-wake-recovery.test.ts  literal-temp=2
 packages/coding-agent/test/task/executor-irc-wake-yield-reset.test.ts  literal-temp=2
 packages/coding-agent/test/task/executor-pass-through.test.ts  literal-temp=1
 packages/coding-agent/test/task/executor-prewalk.test.ts  literal-temp=2
@@ -457,19 +472,21 @@ packages/coding-agent/test/task/executor-structured-sidecar.test.ts  literal-tem
 packages/coding-agent/test/task/executor-subagent-reminders.test.ts  literal-temp=9
 packages/coding-agent/test/task/executor-wall-clock.test.ts  literal-temp=1
 packages/coding-agent/test/task/executor-yield-loop.test.ts  literal-temp=1
-packages/coding-agent/test/task/isolation-release.test.ts  literal-temp=1
+packages/coding-agent/test/task/isolation-baseline-file.test.ts  literal-temp=1
+packages/coding-agent/test/task/isolation-release.test.ts  literal-temp=2
 packages/coding-agent/test/task/ovnfs.test.ts  literal-temp=1
 packages/coding-agent/test/task/persisted-revive.test.ts  literal-temp=2
 packages/coding-agent/test/task/result-summary.test.ts  literal-temp=1
 packages/coding-agent/test/task/seance.test.ts  literal-home=1 bare-home=1
 packages/coding-agent/test/task/session-agent-description.test.ts  literal-temp=1
 packages/coding-agent/test/task/spawn-advisory.test.ts  literal-temp=2
+packages/coding-agent/test/task/spawn-reclaim-wait.test.ts  bare-temp=7
 packages/coding-agent/test/task/speculative-launch.test.ts  literal-temp=2
 packages/coding-agent/test/task/structured-subagent-refused-store.test.ts  bare-temp=1
 packages/coding-agent/test/task/structured-subagent-temp-lease-storage.test.ts  literal-temp=1
 packages/coding-agent/test/task/structured-subagent.test.ts  literal-temp=5
 packages/coding-agent/test/task/subagent-fallback-context-window.test.ts  literal-temp=1
-packages/coding-agent/test/task/subagent-lsp.test.ts  literal-temp=5
+packages/coding-agent/test/task/subagent-lsp.test.ts  literal-temp=1
 packages/coding-agent/test/task/subagent-unavailable-model.test.ts  literal-temp=2
 packages/coding-agent/test/task/task-batch.test.ts  literal-temp=3
 packages/coding-agent/test/task/task-blocking-split.test.ts  literal-temp=1
@@ -590,6 +607,7 @@ packages/metaharness/test/runner.test.ts  literal-temp=11 bare-home=1
 packages/mnemopi/test/corrupt-model-quarantine.test.ts  dynamic-temp=1
 packages/mnemopi/test/issue-1832-embedding-population.test.ts  dynamic-temp=3
 packages/natives/bench/grep.ts  fixed-home=1
+packages/natives/test/fixtures/pty-inherited-fds.ts  fixed-home=1
 packages/natives/test/ipc.test.ts  literal-temp=2
 packages/natives/test/natives-dir-override.test.ts  literal-home=1
 packages/natives/test/windows-staging.test.ts  literal-temp=4
