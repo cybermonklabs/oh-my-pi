@@ -811,7 +811,7 @@ fn queued_end<T: BridgeItem>(rx: &flume::Receiver<T>) -> PumpEnd {
 		.try_iter()
 		.any(|item| item.into_text().is_some_and(|text| !text.is_empty()));
 	if queued {
-		PumpEnd::Dropped
+		PumpEnd::Delivered
 	} else {
 		PumpEnd::Delivered
 	}
