@@ -279,6 +279,32 @@ describe("agent bridging across subagent workers", () => {
 		expect((await probe.peerSeen()).runStates).toEqual(["running", "idle"]);
 	});
 
+	it("lets an extension in a worker wake and prompt a main-homed child of its session, and no one else", async () => {
+		const { probe } = await startWorker();
+		await probe.open("W1", { parentId: "Main" });
+		const child = await mainSession("Child");
+		for (const [id, parentId] of [
+			["Child", "W1"],
+			["Sibling", "Main"],
+		] as const) {
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				session: null,
+				status: "parked",
+			});
+		}
+		AgentLifecycleManager.global().adopt("Child", { idleTtlMs: 0, revive: async () => child });
+
+		expect(await probe.extensionPrompt("W1", "Child", "go on")).toEqual(["W1", "Child"]);
+		expect(liveRef("Child")).toMatchObject({ status: "idle", session: child });
+		expect(child.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		await expect(probe.extensionPrompt("W1", "Sibling", "go on")).rejects.toThrow(/not visible to this session/);
+		expect(liveRef("Sibling").status).toBe("parked");
+	});
+
 	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {
 		const [{ probe }, parent] = await Promise.all([
 			startWorker(),
