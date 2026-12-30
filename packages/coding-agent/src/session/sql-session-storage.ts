@@ -41,6 +41,7 @@ import {
 	tryAcquireSessionLock,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
+import { inSessionStorePhase, timeSessionStoreWait } from "./session-store-wait";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
 
@@ -3736,22 +3737,53 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * `path`: each write of `path` landed the blobs its content names before
 	 * it committed, and another session's queued image or release, which more
 	 * sessions writing images or closing can keep in flight, is not waited for.
+	 * Each step is a named phase of one wait ({@link timeSessionStoreWait}), so
+	 * a held drain's line says which SQL step holds it: a whole-store drain
+	 * waits here behind every other session's claim release. The timer returns
+	 * the steps' own promise, so the drain settles at the same turn as without it.
 	 */
-	override async drain(path?: string): Promise<void> {
+	override drain(path?: string): Promise<void> {
+		return timeSessionStoreWait(
+			{ wait: path === undefined ? "the drain of the SQL store" : "the drain of a SQL store path", path },
+			() => this.#drainSteps(path),
+		);
+	}
+
+	async #drainSteps(path: string | undefined): Promise<void> {
 		try {
 			await super.drain(path);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
+			if (path === undefined)
+				await inSessionStorePhase({ wait: "the blob land of the SQL store" }, () =>
+					this.#backend.blobs.land(),
+				).catch(() => undefined);
 		} finally {
-			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
+			await inSessionStorePhase(
+				{
+					wait:
+						path === undefined ? "the claim releases of the SQL store" : "the claim releases of a SQL store path",
+					path,
+				},
+				() => (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path)),
+			);
 		}
 	}
 
-	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
+	/**
+	 * Also the claim releases of `files` in flight, so that a closed session's lease is gone. Each is a named phase of
+	 * the caller's wait (a close's drain of its sessions), with the file whose claim it releases.
+	 */
 	protected override _openWork(files: readonly string[]): Promise<void>[] {
-		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
+		const releases = files
+			.map(file => {
+				const release = this.#backend.releaseInFlight(file);
+				return (
+					release && inSessionStorePhase({ wait: "the claim release of a session", path: file }, () => release)
+				);
+			})
+			.filter(release => release !== undefined);
 		return [...super._openWork(files), ...releases];
 	}
 }
