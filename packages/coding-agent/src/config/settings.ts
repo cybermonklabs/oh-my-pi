@@ -31,6 +31,7 @@ import {
 	MAIN_CONFIG_FILENAMES,
 	pathIsWithinLexical,
 	procmgr,
+	stringProperty,
 } from "@oh-my-pi/pi-utils";
 import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
@@ -217,33 +218,51 @@ export interface SettingsOptions {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Get a nested value from an object by path segments.
+ * Get a nested value from an object by path segments. Only own keys are read: a `__proto__` segment (a
+ * model role of that name, say) names that entry, never the prototype.
  */
-function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
+export function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
 	let current: unknown = obj;
 	for (const segment of segments) {
-		if (current === null || current === undefined || typeof current !== "object") {
-			return undefined;
-		}
+		if (current === null || typeof current !== "object" || !Object.hasOwn(current, segment)) return undefined;
 		current = (current as Record<string, unknown>)[segment];
 	}
 	return current;
 }
 
 /**
- * Set a nested value in an object by path segments.
+ * Whether `obj` sets the value at `segments`: a value, or a `null` on it or on a group above it, which unsets it.
+ * Only own keys are read, as in {@link getByPath}.
+ */
+function holdsPath(obj: RawSettings, segments: readonly string[]): boolean {
+	let current: unknown = obj;
+	for (const segment of segments) {
+		if (current === null) return true;
+		if (typeof current !== "object" || !Object.hasOwn(current, segment)) return false;
+		current = (current as Record<string, unknown>)[segment];
+	}
+	return current !== undefined;
+}
+
+/**
+ * Set a nested value in an object by path segments, each as an own key ({@link setOwn}).
  * Creates intermediate objects as needed, replacing whatever non-record (a malformed `[]` included) is in the way.
  */
-function setByPath(obj: RawSettings, segments: readonly string[], value: unknown, { copyParents = false } = {}): void {
+export function setByPath(
+	obj: RawSettings,
+	segments: readonly string[],
+	value: unknown,
+	{ copyParents = false } = {},
+): void {
 	let current = obj;
 	for (let i = 0; i < segments.length - 1; i++) {
 		const segment = segments[i];
-		const previous = current[segment];
-		const child = isRecord(previous) ? (copyParents ? { ...previous } : previous) : {};
-		if (child !== previous) current[segment] = child;
+		const previous = Object.hasOwn(current, segment) ? current[segment] : undefined;
+		const child: RawSettings = isRecord(previous) ? (copyParents ? { ...previous } : previous) : {};
+		if (child !== previous) setOwn(current, segment, child);
 		current = child;
 	}
-	current[segments[segments.length - 1]] = value;
+	setOwn(current, segments[segments.length - 1], value);
 }
 
 /**
@@ -251,7 +270,7 @@ function setByPath(obj: RawSettings, segments: readonly string[], value: unknown
  * `__proto__` key (an agent name, say) would replace the prototype instead,
  * silently dropping that entry.
  */
-function setOwn(obj: RawSettings, key: string, value: unknown): void {
+export function setOwn(obj: RawSettings, key: string, value: unknown): void {
 	if (key === "__proto__") {
 		Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 	} else {
@@ -263,10 +282,10 @@ function setOwn(obj: RawSettings, key: string, value: unknown): void {
  * Removes the value at `segments`, pruning the parent objects the removal leaves empty. Every record on the
  * path below `obj` is replaced by a copy rather than edited: a merged view or a cached read may share it.
  */
-function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
+export function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
 	const containers: RawSettings[] = [obj];
 	for (let i = 0; i < segments.length - 1; i++) {
-		const next = containers[i][segments[i]];
+		const next = Object.hasOwn(containers[i], segments[i]) ? containers[i][segments[i]] : undefined;
 		if (!isRecord(next)) return;
 		containers.push(next);
 	}
@@ -352,6 +371,14 @@ interface OwnLayers {
 /** The layers an {@link Settings.overlay} child writes locally; see {@link Settings.overlayLayers}. */
 export type OverlayLayers = Readonly<Pick<OwnLayers, "global" | "overrides"> & { derived: boolean }>;
 
+/** What {@link Settings.keptOverlayLayers} keeps of stored overlay layers. */
+export interface KeptOverlayLayers {
+	/** The layers, checked, holding only the values of the settings asked for. */
+	readonly layers: OverlayLayers;
+	/** A layer held a value of any other setting, which `layers` leaves out. */
+	readonly dropped: boolean;
+}
+
 /**
  * Copy of one instance's own layers and scope, from which a worker-thread {@link Settings.mirror}
  * is built and kept current ({@link Settings.mirrorState}, {@link Settings.applyMirrorState}).
@@ -419,8 +446,8 @@ interface LayerRefresh {
 
 /**
  * Dotted-path prefixes that name settings groups (e.g. "tui" for "tui.*").
- * A prefix may simultaneously be a schema leaf; those accept their declared
- * value shape and are excluded from shadow detection.
+ * A schema leaf or a path owned by a raw validator accepts its declared value
+ * shape and is excluded from shadow detection.
  */
 let groupOnlyPrefixes: Readonly<Record<string, true>> | undefined;
 
@@ -432,7 +459,12 @@ function settingsGroupOnlyPrefixes(): Readonly<Record<string, true>> {
 			prefixes[id.slice(0, dot)] = true;
 		}
 	}
-	for (const { id } of allSettings()) delete prefixes[id];
+	for (const setting of allSettings()) {
+		delete prefixes[setting.id];
+		if (setting.definition.validateRaw && setting.definition.validateRawPath) {
+			delete prefixes[setting.definition.validateRawPath];
+		}
+	}
 	groupOnlyPrefixes = prefixes;
 	return prefixes;
 }
@@ -640,11 +672,11 @@ function copyPresetModelRoles(roles: unknown, target: Record<string, string | nu
 		if (!Object.hasOwn(roles, role)) continue;
 		const value = roles[role];
 		if (value === null) {
-			target[role] = null;
+			setOwn(target, role, null);
 			continue;
 		}
 		const modelId = modelRoleValueFromUnknown(value);
-		if (modelId !== undefined) target[role] = modelId;
+		if (modelId !== undefined) setOwn(target, role, modelId);
 	}
 }
 
@@ -841,6 +873,19 @@ async function assertSymlinkWalkDirectory(acc: string, filePath: string): Promis
 // Settings Class
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * Drops an {@link Settings.overlay} child's forwarder from its parent's `#anyChangeListeners` once the
+ * child is collected. Without it the forwarder stays until the parent's next change, so a parent
+ * that seldom changes keeps one per child it ever made (one per subagent). The held value names the
+ * parent's set and the forwarder, never the child; it holds the parent, which the child holds anyway.
+ */
+const childForwarderCleanup = new FinalizationRegistry<{
+	forwarders: Set<SettingChangeListener>;
+	forward: SettingChangeListener;
+}>(({ forwarders, forward }) => {
+	forwarders.delete(forward);
+});
+
 export class Settings {
 	#configPath: string | null;
 	/** A writable root's loaded global layer, or a read-only root's original disk snapshot. */
@@ -887,7 +932,7 @@ export class Settings {
 	/** Change listeners bucketed by the `slot` of the setting they observe ({@link onEffectiveChange}). */
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
 	/** Listeners of every setting's changes, registered or not yet ({@link onAnyEffectiveChange}, {@link overlay} forwarders). */
-	#anyChangeListeners = new Set<SettingChangeListener>();
+	readonly #anyChangeListeners = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
@@ -964,7 +1009,11 @@ export class Settings {
 		this.#configPath = options.inMemory ? null : path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
 		this.#configFiles = configOverlayPaths(this.#cwd, options.configFiles);
 		this.#persist = !options.inMemory && options.readOnly !== true;
-		if (!projection) liveSettingsInstances.add(new WeakRef(this));
+		if (!projection) {
+			const ref = new WeakRef(this);
+			liveSettingsInstances.add(ref);
+			liveSettingsInstanceCleanup.register(this, ref);
+		}
 		if (options.overrides) this.#overrides = this.#overrideLayer(options.overrides);
 	}
 
@@ -981,7 +1030,18 @@ export class Settings {
 			const value = overrides[key];
 			if (value !== undefined) setByPath(raw, key.split("."), value);
 		}
-		const layer = this.#migrateRawSettings(raw);
+		return this.#checkedLayer(raw);
+	}
+
+	/**
+	 * `raw` (changed in place) as a checked layer: legacy ids migrate first, then every path must belong
+	 * to a registered setting and every value is normalized and checked like a handle `override`. `null`
+	 * stays as an unset tombstone.
+	 *
+	 * @throws Error on an unknown setting or a value its definition rejects.
+	 */
+	#checkedLayer(raw: RawSettings, captureLegacyChangelogVersion = true): RawSettings {
+		const layer = this.#migrateRawSettings(raw, captureLegacyChangelogVersion);
 		assertKnownSettingPaths(layer);
 		for (const setting of allSettings()) {
 			const value = getByPath(layer, setting.segments);
@@ -1000,7 +1060,9 @@ export class Settings {
 	/**
 	 * Initialize the global singleton.
 	 * Call once at startup before accessing `settings`. Rejects (never throws) on an invalid
-	 * override or configuration.
+	 * override or configuration. A load that stopped being the global one while it ran (a test
+	 * reset, or a later global install) settles for its own callers only: it neither publishes
+	 * its instance nor clears the global state that replaced it.
 	 */
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) return globalInstancePromise;
@@ -1010,6 +1072,7 @@ export class Settings {
 
 		return promise.then(
 			instance => {
+				if (globalInstancePromise !== promise) return instance;
 				globalInstance = instance;
 				clearBoundSettingsMethods();
 				globalInstancePromise = Promise.resolve(instance);
@@ -1017,9 +1080,11 @@ export class Settings {
 				return instance;
 			},
 			error => {
-				globalInstance = null;
-				globalInstancePromise = null;
-				clearBoundSettingsMethods();
+				if (globalInstancePromise === promise) {
+					globalInstance = null;
+					globalInstancePromise = null;
+					clearBoundSettingsMethods();
+				}
 				throw error;
 			},
 		);
@@ -1101,7 +1166,8 @@ export class Settings {
 		inheritWarnings(child, this);
 		child.#rebuildMerged();
 		// The parent holds only a weak reference, so a discarded child is collected without an
-		// explicit dispose; its listener unsubscribes on the next parent change.
+		// explicit dispose; `childForwarderCleanup` then drops its listener. Finalizers may run late,
+		// so the listener also unsubscribes itself on the next parent change after the collection.
 		const ref = new WeakRef(child);
 		const forward: SettingChangeListener = setting => {
 			const target = ref.deref();
@@ -1112,6 +1178,7 @@ export class Settings {
 			target.#applyParentChange(setting);
 		};
 		this.#anyChangeListeners.add(forward);
+		childForwarderCleanup.register(child, { forwarders: this.#anyChangeListeners, forward });
 		return child;
 	}
 
@@ -1124,13 +1191,50 @@ export class Settings {
 		return structuredClone({ global: this.#global, overrides: this.#overrides, derived: this.#derived });
 	}
 
-	/** {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}). */
+	/**
+	 * {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}). Each layer
+	 * is checked as `overlay()` checks its overrides: layers another process kept (a transcript) hold
+	 * neither a setting this build does not know nor a value its definition rejects.
+	 *
+	 * @throws Error when a layer names an unknown setting or holds a value its definition rejects.
+	 */
 	restoreOverlay(layers: OverlayLayers): Settings {
 		const child = this.overlay({}, { derived: layers.derived });
-		child.#global = structuredClone(layers.global);
-		child.#overrides = structuredClone(layers.overrides);
+		child.#global = child.#checkedLayer(structuredClone(layers.global), false);
+		child.#overrides = child.#checkedLayer(structuredClone(layers.overrides), false);
 		child.#rebuildMerged();
 		return child;
+	}
+
+	/**
+	 * Of `layers` (from {@link overlayLayers}, kept by another process), the values of the settings `ids` name, each
+	 * layer checked as {@link restoreOverlay} checks it, and whether a layer held a value of any other setting. No
+	 * child is made and nothing of this instance changes.
+	 *
+	 * @throws Error where {@link restoreOverlay} throws: a layer names an unknown setting or holds a value its
+	 * definition rejects, whether or not `ids` name it.
+	 */
+	keptOverlayLayers(layers: OverlayLayers, ids: readonly string[]): KeptOverlayLayers {
+		const global = this.#keptLayer(layers.global, ids);
+		const overrides = this.#keptLayer(layers.overrides, ids);
+		return {
+			layers: { global: global.kept, overrides: overrides.kept, derived: layers.derived },
+			dropped: global.dropped || overrides.dropped,
+		};
+	}
+
+	/** Of `layer`, checked, the values of the settings `ids` name, each at its path; `dropped`: it held any other. */
+	#keptLayer(layer: RawSettings, ids: readonly string[]): { kept: RawSettings; dropped: boolean } {
+		const rest = this.#checkedLayer(structuredClone(layer), false);
+		const kept: RawSettings = {};
+		for (const id of ids) {
+			const segments = id.split(".");
+			const value = getByPath(rest, segments);
+			if (value === undefined) continue;
+			setByPath(kept, segments, value);
+			deleteByPath(rest, segments);
+		}
+		return { kept, dropped: Object.keys(rest).length > 0 };
 	}
 
 	/** Re-merges after a parent change and forwards it unless the child's own layers pin the value. */
@@ -1325,16 +1429,14 @@ export class Settings {
 
 	/**
 	 * Layer supplying the effective value of `setting`, in merge precedence order:
-	 * runtime override → config overlay → project → global → (overlay parent) → schema default.
+	 * runtime override → config overlay → project ({@link globalShadowedBy}) → global → (overlay parent) → schema default.
 	 * A value that merges to `null` is unset and reports `"default"`.
 	 */
 	getProvenance(setting: AnySetting): SettingProvenance {
 		if (!this.isConfigured(setting)) return "default";
-		const segments = setting.segments;
-		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
-		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
-		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
-		if (getByPath(this.#global, segments) !== undefined) return "global";
+		const above = this.globalShadowedBy(setting);
+		if (above) return above;
+		if (getByPath(this.#global, setting.segments) !== undefined) return "global";
 		return this.#parent?.getProvenance(setting) ?? "default";
 	}
 
@@ -1354,6 +1456,19 @@ export class Settings {
 			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
 		}
 		return this.#parent?.listReplacedBy(setting);
+	}
+
+	/**
+	 * Highest layer above the global config that holds `setting` (a value, or a `null` on it or on a
+	 * group above it, which unsets it), so a global write does not take effect here; `undefined` when
+	 * none does. Unlike {@link getProvenance}, a `null` names its layer instead of reading as the default.
+	 */
+	globalShadowedBy(setting: AnySetting): "runtime" | "overlay" | "project" | undefined {
+		const segments = setting.segments;
+		if (holdsPath(this.#overrides, segments)) return "runtime";
+		if (holdsPath(this.#configOverlay, segments)) return "overlay";
+		if (holdsPath(projectLayerForMerge(this.#project), segments)) return "project";
+		return undefined;
 	}
 
 	/**
@@ -2208,7 +2323,7 @@ export class Settings {
 			if (!Object.hasOwn(value, role)) continue;
 			const modelId = modelRoleValueFromUnknown(value[role]);
 			if (modelId !== undefined) {
-				roles[role] = modelId;
+				setOwn(roles, role, modelId);
 			}
 		}
 		return roles;
@@ -2242,11 +2357,11 @@ export class Settings {
 		for (const role in value) {
 			if (!Object.hasOwn(value, role)) continue;
 			if (value[role] === null) {
-				roles[role] = null;
+				setOwn(roles, role, null);
 				continue;
 			}
 			const modelId = modelRoleValueFromUnknown(value[role]);
-			if (modelId !== undefined) roles[role] = modelId;
+			if (modelId !== undefined) setOwn(roles, role, modelId);
 		}
 		return roles;
 	}
@@ -2259,7 +2374,7 @@ export class Settings {
 		if (modelId === undefined) {
 			delete nextRuntimeOverride[role];
 		} else {
-			nextRuntimeOverride[role] = modelId;
+			setOwn(nextRuntimeOverride, role, modelId);
 		}
 		this.#setRuntimeModelRoleOverrides(nextRuntimeOverride);
 	}
@@ -2297,7 +2412,7 @@ export class Settings {
 			if (originalValue === undefined) {
 				delete runtimeRoles[role];
 			} else {
-				runtimeRoles[role] = originalValue;
+				setOwn(runtimeRoles, role, originalValue);
 			}
 		}
 		return overrides;
@@ -2307,7 +2422,7 @@ export class Settings {
 		const prev = cfgModelRoles.get(this);
 		const projectRoles = getByPath(this.#project, ["modelRoles"]);
 		const current: Record<string, unknown> = isRecord(projectRoles) ? { ...projectRoles } : {};
-		current[role] = modelId;
+		setOwn(current, role, modelId);
 		setByPath(this.#project, ["modelRoles"], current);
 		this.#modifiedProjectModelRoles.add(role);
 		this.#persistedMutationGeneration++;
@@ -2342,11 +2457,11 @@ export class Settings {
 		// the runtime-override sync below still applies.
 		if (!this.#globalWriteIsNoop(["modelRoles", role], modelId)) {
 			const current = this.#modelRolesFromLayer(this.#global);
-			this.#captureGlobalMutation(role, this.#modifiedGlobalModelRoleMutations, current[role]);
+			this.#captureGlobalMutation(role, this.#modifiedGlobalModelRoleMutations, getByPath(current, [role]));
 			if (modelId === undefined) {
 				delete current[role];
 			} else {
-				current[role] = modelId;
+				setOwn(current, role, modelId);
 			}
 			// Persist per-role rather than marking the whole `modelRoles` path
 			// modified: #saveNow merges only the changed role into the re-read
@@ -2417,7 +2532,7 @@ export class Settings {
 	 * Get a model role from only the global settings layer (an {@link overlay}'s own, else its parent's).
 	 */
 	getGlobalModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#global)[role];
+		const modelId = stringProperty(this.#modelRolesFromLayer(this.#global), role);
 		return modelId || this.#parent?.getGlobalModelRole(role);
 	}
 
@@ -2425,7 +2540,7 @@ export class Settings {
 	 * Get a model role from only the current project settings layer (an {@link overlay}'s own, else its parent's).
 	 */
 	getProjectModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#project)[role];
+		const modelId = stringProperty(this.#modelRolesFromLayer(this.#project), role);
 		return modelId || this.#parent?.getProjectModelRole(role);
 	}
 
@@ -2516,7 +2631,7 @@ export class Settings {
 			if (!Object.hasOwn(roles, role)) continue;
 			const modelId = modelRoleValueFromUnknown(roles[role]);
 			if (modelId !== undefined) {
-				normalized[role] = modelId;
+				setOwn(normalized, role, modelId);
 			}
 		}
 		return normalized;
@@ -2530,7 +2645,7 @@ export class Settings {
 		const next = this.#runtimeModelRoleOverridesForEdit();
 		for (const [role, modelId] of Object.entries(roles)) {
 			if (modelId) {
-				next[role] = modelId;
+				setOwn(next, role, modelId);
 				this.#savedRuntimeModelRoleOverrides.delete(role);
 			}
 		}
@@ -2622,8 +2737,8 @@ export class Settings {
 				restChanged = true;
 				continue;
 			}
-			edits[role] = next ?? null;
-			if (Object.hasOwn(global, role)) rest[role] = global[role];
+			setOwn(edits, role, next ?? null);
+			if (Object.hasOwn(global, role)) setOwn(rest, role, global[role]);
 			else delete rest[role];
 		}
 		if (Object.keys(edits).length === 0) return undefined;
@@ -2647,7 +2762,7 @@ export class Settings {
 		const roles: Record<string, string | null> = { ...current.roles };
 		for (const [role, value] of Object.entries(edit.roles ?? {})) {
 			if (saved && Object.hasOwn(saved.modelRoles, role) && saved.modelRoles[role] === value) delete roles[role];
-			else roles[role] = value;
+			else setOwn(roles, role, value);
 		}
 		if (Object.keys(roles).length > 0) next.roles = roles;
 		let level = current.defaultThinkingLevel;
@@ -4603,7 +4718,7 @@ export class Settings {
 						mutation !== undefined &&
 						mutation.generation.kind !== "unreadable" &&
 						(yamlGenerationsMatch(mutation.generation, loaded.generation) ||
-							Bun.deepEquals(currentRoleValues[role], mutation.baseValue));
+							Bun.deepEquals(getByPath(currentRoleValues, [role]), mutation.baseValue));
 					if (canApply) return true;
 					logger.warn("Settings: skipped stale change after external config edit", {
 						path: configPath,
@@ -4615,14 +4730,14 @@ export class Settings {
 					const mergedRoles: Record<string, unknown> = { ...currentRoleValues };
 					for (const role of rolesToApply) {
 						if (Object.hasOwn(globalRolesAtStart, role)) {
-							mergedRoles[role] = globalRolesAtStart[role];
+							setOwn(mergedRoles, role, globalRolesAtStart[role]);
 						} else {
 							delete mergedRoles[role];
 						}
 					}
 					for (const role of rolesToPreserve) {
 						if (Object.hasOwn(latestGlobalRoles, role)) {
-							mergedRoles[role] = latestGlobalRoles[role];
+							setOwn(mergedRoles, role, latestGlobalRoles[role]);
 						} else {
 							delete mergedRoles[role];
 						}
@@ -4743,7 +4858,7 @@ export class Settings {
 			const targetRoles = getByPath(target, ["modelRoles"]);
 			const roles: Record<string, unknown> = isRecord(targetRoles) ? targetRoles : {};
 			for (const role of this.#modifiedGlobalModelRoles) {
-				if (isRecord(liveRoles) && Object.hasOwn(liveRoles, role)) roles[role] = liveRoles[role];
+				if (isRecord(liveRoles) && Object.hasOwn(liveRoles, role)) setOwn(roles, role, liveRoles[role]);
 				else delete roles[role];
 			}
 			setByPath(target, ["modelRoles"], roles);
@@ -4759,7 +4874,7 @@ export class Settings {
 	#applyPendingProjectWrites(target: RawSettings): void {
 		const liveRoles = getByPath(this.#project, ["modelRoles"]);
 		for (const role of this.#modifiedProjectModelRoles) {
-			setByPath(target, ["modelRoles", role], isRecord(liveRoles) ? liveRoles[role] : undefined);
+			setByPath(target, ["modelRoles", role], isRecord(liveRoles) ? getByPath(liveRoles, [role]) : undefined);
 		}
 	}
 
@@ -4800,7 +4915,7 @@ export class Settings {
 
 				const projectRoles = getByPath(this.#project, ["modelRoles"]);
 				for (const role of modifiedModelRoles) {
-					const value = isRecord(projectRoles) ? projectRoles[role] : undefined;
+					const value = isRecord(projectRoles) ? getByPath(projectRoles, [role]) : undefined;
 					setByPath(projectSettings, ["modelRoles", role], value);
 				}
 
@@ -4900,7 +5015,7 @@ export class Settings {
 	 */
 	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
 		for (const setting of allSettings()) {
-			const raw = getByPath(merged, setting.segments);
+			const raw = getByPath(merged, setting.rawValidationSegments);
 			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
 			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
 		}
@@ -4987,6 +5102,14 @@ export class Settings {
  * WeakRefs never retain instances; the set is cleared on every test reset.
  */
 const liveSettingsInstances = new Set<WeakRef<Settings>>();
+/**
+ * Deletes a collected instance's WeakRef from {@link liveSettingsInstances}: outside tests nothing
+ * clears the set, so a process that builds settings per subagent would keep one dead WeakRef each.
+ * The held value is the WeakRef itself, which never retains its instance.
+ */
+const liveSettingsInstanceCleanup = new FinalizationRegistry<WeakRef<Settings>>(ref => {
+	liveSettingsInstances.delete(ref);
+});
 
 const activeSettingsScope = new AsyncLocalStorage<Settings>();
 
@@ -5049,7 +5172,8 @@ export function findScopedSettings(cwd?: string, agentDir?: string): Settings | 
 }
 
 /**
- * Reset the global singleton for testing.
+ * Reset the global singleton for testing. A {@link Settings.init} load still running settles for its own
+ * callers only and never publishes over, or clears, a later global.
  * @internal
  */
 export function resetSettingsForTest(): void {

@@ -38,10 +38,24 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
 
+export const cfgCaptureProviderRequests = register({
+	id: "session.captureProviderRequests",
+	type: "boolean",
+	default: false,
+});
+
+export const cfgProviderCaptureDestination = register({
+	id: "session.providerCaptureDestination",
+	type: "string",
+	default: undefined,
+});
+
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
+/** Mirrors the catalog's `server-side-fallback-models` chain for Fable/Mythos on first-party Anthropic. */
+const DEFAULT_ANTHROPIC_SERVER_SIDE_FALLBACK_MODELS: string[] = ["claude-opus-5"];
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -960,7 +974,33 @@ export const cfgRetryRateLimitWalksChain = register({
 		group: "Retry & Fallback",
 		label: "Rate Limit Walks Chain",
 		description:
-			"On a rate limit, do not hold the retry.fallbackChains walk for a turn whose thinking is signed by the failing model. Off (the default), such a turn keeps retrying the rate-limited model until retry.maxRetries is spent before the chain is reached.",
+			"On a rate limit, walk retry.fallbackChains at once. Off (the default), a rate limit retries the rate-limited model after the wait the provider states, and reaches the chain only once retry.maxRetries is spent or the stated wait is past retry.maxDelayMs. retry.rateLimitFallbackMaxContextTokens applies either way. A rate limit after visible text still waits, then continues on the same model, also when this is on.",
+	},
+});
+
+export const cfgRetryRateLimitFallbackMaxContextTokens = register({
+	id: "retry.rateLimitFallbackMaxContextTokens",
+	type: "number",
+	default: 100_000,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Rate Limit Fallback Context Cap",
+		description:
+			"A rate limit never moves a session whose context is larger than this many tokens down retry.fallbackChains: the turn keeps retrying the rate-limited model and, once retry.maxRetries is spent or the stated wait is past retry.maxDelayMs, ends with the provider's error. The new model would have to write the whole context to its prompt cache.",
+	},
+});
+
+export const cfgRetryRateLimitMaxTotalDelayMs = register({
+	id: "retry.rateLimitMaxTotalDelayMs",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Rate Limit Total Wait",
+		description:
+			"The most a turn waits after rate limits in all, in ms, across the models retry.fallbackChains moves it to; each answer starts the count again. retry.maxDelayMs limits each wait, this setting their sum: a wait must fit both. A wait for a model that cools after a rate limit counts too, also when another session of the same program (a subagent, a second ACP session) met that rate limit; when it does not fit, the turn ends with model_cooldown also if no provider refused it. A wait that does not fit is not shortened: the turn goes to a fallback model that can serve now, or ends. Not counted, so a turn can take longer: waits that the Codex, Google, Bedrock, Ollama, Cursor and Factory Droid transports make inside one request, and those of side requests, compaction and advisors. 0 (the default) sets no limit on the sum.",
 	},
 });
 
@@ -973,7 +1013,7 @@ export const cfgRetryUsageAwareFallback = register({
 		group: "Retry & Fallback",
 		label: "Usage-Aware Fallback",
 		description:
-			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. Ordinary configured API keys are excluded.",
+			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. After a failed request, the fallback walk skips a model whose usage is spent. Ordinary configured API keys are excluded.",
 	},
 });
 
@@ -1029,6 +1069,27 @@ export const cfgRetryUsageReservePolicy = register({
 	},
 });
 
+export const cfgRetryUsageReserveConfirmTimeout = register({
+	id: "retry.usageReserveConfirmTimeout",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Reserve Confirm Timeout",
+		description:
+			"Seconds the reserve-reached prompt waits before keeping the current model. 0 waits for a person forever.",
+		condition: "usageAwareFallbackEnabled",
+		options: [
+			{ value: "0", label: "Wait forever", description: "Hold the turn until someone answers" },
+			{ value: "60", label: "60 seconds" },
+			{ value: "300", label: "5 minutes" },
+			{ value: "900", label: "15 minutes" },
+			{ value: "3600", label: "1 hour" },
+		],
+	},
+});
+
 export const cfgRetryFallbackChains = register({
 	id: "retry.fallbackChains",
 	type: "record",
@@ -1042,25 +1103,16 @@ export const cfgRetryFallbackChains = register({
 	},
 });
 
-export const cfgRetryFallbackRevertPolicy = register({
-	id: "retry.fallbackRevertPolicy",
-	type: "enum",
-	values: ["cooldown-expiry", "never"] as const,
-	default: "cooldown-expiry",
+export const cfgRetryFallbackNotice = register({
+	id: "retry.fallbackNotice",
+	type: "boolean",
+	default: false,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
-		label: "Fallback Revert Policy",
-		description: "When to return to the primary model after a fallback",
-		options: [
-			{
-				value: "cooldown-expiry",
-				label: "Cooldown expiry",
-				description:
-					"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback",
-			},
-			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
-		],
+		label: "Fallback Notice",
+		description:
+			"Tell the session which model serves it when a retry fallback moves it to another model and again when it returns to its primary: one hidden notice per change, in the style of the startup `Fallback:` line, with the refusal or error behind the move. Sent only once a turn on the new model has been served: a run that goes on gets it with its next model request, otherwise it rides with the next prompt, steer or follow-up; it never starts a turn by itself. Off (the default), the session's context never names the serving model.",
 	},
 });
 
@@ -1074,9 +1126,12 @@ export const cfgRetry = combine({
 	modelFallback: cfgRetryModelFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
+	rateLimitFallbackMaxContextTokens: cfgRetryRateLimitFallbackMaxContextTokens,
+	rateLimitMaxTotalDelayMs: cfgRetryRateLimitMaxTotalDelayMs,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
 	usageReservePolicy: cfgRetryUsageReservePolicy,
+	usageReserveConfirmTimeout: cfgRetryUsageReserveConfirmTimeout,
 });
 
 /** Retry/backoff policy ({@link cfgRetry}). */
@@ -1105,6 +1160,19 @@ export const cfgProvidersAnthropicDumpRefusals = register({
 		label: "Save Refused Requests",
 		description:
 			"When Claude refuses a request, save the request and the reply streamed before the refusal to ~/.omp/logs/http-400-requests/ (kept 7 days, 64 MB total); the error names the file",
+	},
+});
+
+export const cfgProvidersAnthropicServerSideFallbackModels = register({
+	id: "providers.anthropic.serverSideFallbackModels",
+	type: "array",
+	default: DEFAULT_ANTHROPIC_SERVER_SIDE_FALLBACK_MODELS,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Server-Side Fallback Chain",
+		description:
+			'Ordered bare Anthropic model ids forwarded as the server-side `fallbacks` chain when Anthropic Server-Side Fallback is enabled, e.g. ["claude-opus-5", "claude-opus-4-8"]. These are API model ids, not provider/model selectors, and each must be in the requested model\'s allowed fallback models. Unset follows the catalog chain for the model (Claude Opus 5 for Fable/Mythos). An empty list sends no fallbacks even when the toggle is on; the API accepts at most three entries, so longer chains use the first three.',
 	},
 });
 
