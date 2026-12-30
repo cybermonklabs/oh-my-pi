@@ -9,26 +9,30 @@ import { piNativeTunnelUrl } from "../providers/pi-native-client";
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
 let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
-const lazyCoworkFetch: FetchImpl = async (input, init) => {
+function loadCoworkFetch(): Promise<typeof CoworkFetchModule.coworkFetch> {
 	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
-	const fn = await coworkFetchPromise;
+	return coworkFetchPromise;
+}
+const lazyCoworkFetch: FetchImpl = async (input, init) => {
+	const fn = await loadCoworkFetch();
 	return fn(input, init);
 };
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
-import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import { createFetchRequestDebugSession, isRequestDebugEnabled, type RequestDebugSession } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
 
 // Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
 // opted-in request needs.
 let tunnelFetchPromise: Promise<typeof TunnelFetchModule.tunnelFetch> | undefined;
+function loadTunnelFetch(): Promise<typeof TunnelFetchModule.tunnelFetch> {
+	tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
+	return tunnelFetchPromise;
+}
 function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetchTarget): FetchImpl {
 	let tunneled: FetchImpl | undefined;
 	const fetch: FetchImpl = async (input, init) => {
-		if (!tunneled) {
-			tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
-			tunneled = (await tunnelFetchPromise)(direct, target);
-		}
+		if (!tunneled) tunneled = (await loadTunnelFetch())(direct, target);
 		return tunneled(input, init);
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
@@ -74,10 +78,13 @@ async function fetchNamingLostConnection(
 	}
 }
 
-/** Stamped on a fetch already built by {@link transportFetch}. */
+/**
+ * Stamped on a fetch already built by {@link transportFetch}: builds the same
+ * transport with one more `beforeDispatch`, run after the build's own.
+ */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
-type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
+type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: (beforeDispatch: () => void) => TransportFetch };
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -90,16 +97,23 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * A request whose signal already aborted is refused with the signal's reason,
  * as `fetch` refuses it, before `beforeDispatch` and without calling
  * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
- * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * retries, after the `PI_REQ_DEBUG` request dump and after the first-use load
+ * of the send path's lazy modules (the Anthropic transport, the delta tunnel),
+ * and before dispatch bookkeeping, as the last step before the send: the dump
+ * awaits the body and the filesystem, and a load awaits an import. A thrown
+ * refusal prevents that attempt.
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
  * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
  *
- * Idempotent: the built fetch is stamped and returned as-is on later passes.
- * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
- * on auth retries, so without the stamp each entry point would add another
- * layer (three PI_REQ_DEBUG dumps for one request).
+ * Idempotent: the built fetch is stamped and returned as-is on later passes
+ * that add no `beforeDispatch`. `streamSimple` re-enters `stream`, and
+ * `streamSimpleRequest` re-enters itself on auth retries, so without the stamp
+ * each entry point would add another layer (three PI_REQ_DEBUG dumps for one
+ * request). A later pass that adds a `beforeDispatch` gets the same transport
+ * (one dump, the same tunnel) with it run after the build's own, right before
+ * the send.
  */
 export function transportFetch(
 	model: Model<Api>,
@@ -108,7 +122,8 @@ export function transportFetch(
 	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
-	if (given?.[TRANSPORT_FETCH]) return given;
+	const extend = given?.[TRANSPORT_FETCH];
+	if (given && extend) return beforeDispatch ? extend(beforeDispatch) : given;
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
@@ -126,27 +141,42 @@ export function transportFetch(
 					lane: model.transport === "pi-native" ? model.provider : undefined,
 				})
 			: http;
+	// Modules the send path imports on first use. A request with checks loads them first, so no
+	// import runs between the checks and the send.
+	const loads: (() => Promise<unknown>)[] = [];
+	if (direct === lazyCoworkFetch) loads.push(loadCoworkFetch);
+	if (base !== http) loads.push(loadTunnelFetch);
 
-	const fetch: TransportFetch = async (input, init) => {
-		// A wrapper above the transport (body compression) can still be preparing
-		// when the caller aborts; a fetch that ignores the signal would send anyway.
-		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
-		signal?.throwIfAborted();
-		beforeDispatch?.();
-		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
-			recordDispatchOrigin(model, input);
-		}
-		init = withInferenceUserAgent(input, init);
-		const extraCa = resolveExtraCa();
-		if (extraCa) init = withExtraCaInit(init, extraCa);
-		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (!isRequestDebugEnabled()) return base(input, init);
-		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await base(input, init));
+	const build = (checks: readonly (() => void)[]): TransportFetch => {
+		const fetch: TransportFetch = async (input, init) => {
+			// A wrapper above the transport (body compression) can still be preparing
+			// when the caller aborts; a fetch that ignores the signal would send anyway.
+			const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+			signal?.throwIfAborted();
+			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
+			init = withInferenceUserAgent(input, init);
+			const extraCa = resolveExtraCa();
+			if (extraCa) init = withExtraCaInit(init, extraCa);
+			if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
+			let session: RequestDebugSession | undefined;
+			if (isRequestDebugEnabled()) {
+				session = await createFetchRequestDebugSession(input, init);
+				signal?.throwIfAborted();
+			}
+			if (checks.length > 0 && loads.length > 0) {
+				for (const load of loads) await load();
+				signal?.throwIfAborted();
+			}
+			for (const check of checks) check();
+			if (post) recordDispatchOrigin(model, input);
+			if (!session) return base(input, init);
+			return session.wrapResponse(await base(input, init));
+		};
+		if (direct.preconnect) fetch.preconnect = direct.preconnect;
+		fetch[TRANSPORT_FETCH] = check => build([...checks, check]);
+		return fetch;
 	};
-	if (direct.preconnect) fetch.preconnect = direct.preconnect;
-	fetch[TRANSPORT_FETCH] = true;
-	return fetch;
+	return build(beforeDispatch ? [beforeDispatch] : []);
 }
 
 const dispatchOrigins = new Map<string, string>();
