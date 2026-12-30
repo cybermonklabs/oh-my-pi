@@ -260,4 +260,55 @@ describe("plan approval after the session loads another branch", () => {
 
 		expect(copiesIn(await nextRequest(live), PLAN_MARKER)).toBe(1);
 	});
+
+	const toolTurn = (toolName: string, text: string) => ({
+		call: assistantMessage([{ type: "toolCall", id: "call", name: toolName, arguments: {} }]),
+		result: {
+			role: "toolResult" as const,
+			toolCallId: "call",
+			toolName,
+			content: [{ type: "text" as const, text }],
+			details: {},
+			isError: false,
+			timestamp: Date.now(),
+		},
+	});
+	const reading = toolTurn("read", "file content");
+	const proposing = toolTurn("propose", PLAN_MARKER);
+	const planPrompt = {
+		role: "developer" as const,
+		content: PLAN_MARKER,
+		attribution: "agent" as const,
+		synthetic: true,
+		timestamp: Date.now(),
+	};
+
+	// The record announces the message that brings the plan. That message can fail to come, and others can follow.
+	it.each([
+		{ name: "nothing", before: [], after: [] },
+		{ name: "only a note", before: [], after: [], note: true },
+		{
+			name: "the rest of the turn before it",
+			before: [reading.call],
+			after: [reading.result, assistantMessage("read")],
+		},
+		{ name: "the plan-approved prompt", before: [], after: [planPrompt] },
+		{ name: "the answer to propose", before: [proposing.call], after: [proposing.result] },
+	])(
+		"sends the plan once after a reload when $name follows the record that a prompt brings it",
+		async ({ before, after, note }) => {
+			const manager = createManager();
+			seedApproval(manager);
+			for (const message of before) manager.appendMessage(message);
+			manager.appendCustomEntry("plan-reference-prompt");
+			for (const message of after) manager.appendMessage(message);
+			if (note) manager.appendCustomMessageEntry("note", "a note", false, undefined, "agent");
+			await manager.ensureOnDisk();
+			const live = start(manager);
+
+			await live.session.reload();
+
+			expect(copiesIn(await nextRequest(live), PLAN_MARKER)).toBe(1);
+		},
+	);
 });

@@ -925,11 +925,18 @@ const PLAN_MODE_REMINDER_MAX = 3;
 /** Custom message type of the approved-plan reference. */
 const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
 /**
- * Custom session entry written when the prompt sent next carries the approved plan in its own text (the
- * plan-approved prompt, {@link AgentSession.markPlanReferenceSent}): a branch that holds it and grows past it carries
- * the plan as a reference message would.
+ * Custom session entry written when the next prompt, or the answer to `propose`, carries the approved plan in its own
+ * text ({@link AgentSession.markPlanReferenceSent}): a branch that holds it and that message ({@link bringsPlan})
+ * carries the plan as a reference message would.
  */
 const PLAN_REFERENCE_PROMPT_ENTRY_TYPE = "plan-reference-prompt";
+/** Whether `entry` is the message a {@link PLAN_REFERENCE_PROMPT_ENTRY_TYPE} record before it announces. */
+function bringsPlan(entry: SessionEntry): boolean {
+	if (entry.type !== "message") return false;
+	const { message } = entry;
+	if (message.role === "toolResult") return proposeDispatchDetails(message.toolName, message) !== undefined;
+	return message.role === "developer";
+}
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -2032,10 +2039,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * or a rewind), and set when this process sends it.
 	 */
 	#planReferenceSent = false;
-	/** The prompt that marked the reference sent, until its run starts or another mark replaces its own. */
-	#planReferenceOwner?: symbol;
 	#planReferencePath = "local://PLAN.md";
-	#planReferenceApproved = false;
+	/** The approval in force: each approval is a symbol of its own, also one of the same file. */
+	#planReferenceApproval: symbol | undefined;
+	/** The approval each reference was built for, until the transcript records it. */
+	readonly #unrecordedPlanReferences = new WeakMap<AgentMessage, symbol>();
 	#clientBridge: ClientBridge | undefined;
 	/** Session file created by this session's `/move`; removed on dispose if it stayed empty. */
 	#movedFromEmptySessionFile?: string;
@@ -12620,7 +12628,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
 			this.#planReferencePath = state.planFilePath;
-			this.#planReferenceApproved = false;
+			this.#planReferenceApproval = undefined;
 		} else {
 			this.#planModeReminderCount = 0;
 			this.#planModeReminderAwaitingProgress = false;
@@ -12731,7 +12739,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	markPlanReferenceSent(): void {
 		this.sessionManager.appendCustomEntry(PLAN_REFERENCE_PROMPT_ENTRY_TYPE);
 		this.#planReferenceSent = true;
-		this.#planReferenceOwner = undefined;
 	}
 
 	/** The prompt that {@link markPlanReferenceSent} announced was dropped: the next prompt carries the reference. */
@@ -12742,7 +12749,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
-		this.#planReferenceApproved = true;
+		this.#planReferenceApproval = Symbol("plan approval");
+		this.#planReferenceSent = false;
 	}
 
 	getPlanReferencePath(): string {
@@ -12917,28 +12925,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Prompting
 	// =========================================================================
 
+	/** The approval whose plan the next request still has to carry. */
+	#pendingPlanApproval(): symbol | undefined {
+		return this.#planModeState?.enabled || this.#planReferenceSent ? undefined : this.#planReferenceApproval;
+	}
+
+	/** Whether `message` is the reference to the plan that the next request still has to carry. */
+	#carriesPendingPlan(message: AgentMessage): boolean {
+		const approval = this.#unrecordedPlanReferences.get(message);
+		return approval !== undefined && approval === this.#pendingPlanApproval();
+	}
+
 	/**
 	 * Build the approved-plan reference message re-injected after a history
 	 * rewrite (new session, compaction, edit). Inlines the plan body so the
 	 * executor need not re-read it; the durable `local://` path stays in the
 	 * prompt as the recovery route when a compressor expires the inline copy.
-	 * Returns null during plan mode, once already sent, or when no plan exists.
+	 * Returns null during plan mode, once already sent, when no plan exists, or
+	 * when `approval` stopped being the pending one during the read.
 	 */
-	async #buildPlanReferenceMessage(): Promise<CustomMessage | null> {
-		if (this.#planModeState?.enabled) return null;
-		if (this.#planReferenceSent) return null;
+	async #buildPlanReferenceMessage(approval: symbol | undefined): Promise<CustomMessage | null> {
 		// A draft exists before approval; its file path alone is not execution consent.
-		if (!this.#planReferenceApproved) return null;
+		if (approval === undefined) return null;
 
 		const plan = await loadOverallPlanReference(this.#planReferencePath, this.#localProtocolOptions());
-		if (!plan) return null;
+		if (!plan || this.#pendingPlanApproval() !== approval) return null;
 
 		const content = prompt.render(planModeReferencePrompt, {
 			planFilePath: plan.path,
 			planContent: plan.content,
 		});
 
-		return {
+		const reference: CustomMessage = {
 			role: "custom",
 			customType: PLAN_MODE_REFERENCE_MESSAGE_TYPE,
 			content,
@@ -12946,6 +12964,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+		this.#unrecordedPlanReferences.set(reference, approval);
+		return reference;
+	}
+
+	/** The pending plan's reference for a queued batch, whose request may be the first since the approval. */
+	async #buildQueuedPlanReference(): Promise<CustomMessage | null> {
+		for (;;) {
+			const approval = this.#pendingPlanApproval();
+			const reference = await this.#buildPlanReferenceMessage(approval);
+			if (this.#pendingPlanApproval() === approval) return reference;
+		}
 	}
 
 	/**
@@ -12963,7 +12992,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (entry.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE) return true;
 					break;
 				case "custom":
-					if (entry.customType === PLAN_REFERENCE_PROMPT_ENTRY_TYPE) return index < branch.length - 1;
+					if (entry.customType === PLAN_REFERENCE_PROMPT_ENTRY_TYPE)
+						return branch.slice(index + 1).some(bringsPlan);
 					break;
 				case "mode_change":
 					// From the record's mark while it is cold, so no older record is read back (approvedPlanFileOf).
@@ -12977,8 +13007,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return false;
 	}
 
+	/** After a synthetic prompt that did not get through: if it was to bring the plan, the next request has to. */
+	#recheckPlanReference(): void {
+		this.#planReferenceSent &&= this.#branchCarriesPlanReference();
+	}
+
 	#adoptPlanApprovalFromBranch(): void {
-		this.#planReferenceApproved = false;
+		this.#planReferenceApproval = undefined;
 		const approvedPlanFile = readApprovedPlan(this.sessionManager.getBranchView());
 		if (approvedPlanFile !== undefined) this.setPlanReferencePath(approvedPlanFile);
 	}
@@ -12991,7 +13026,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#syncPlanReferenceToBranch(): void {
 		this.#adoptPlanApprovalFromBranch();
 		this.#planReferenceSent = this.#branchCarriesPlanReference();
-		this.#planReferenceOwner = undefined;
 	}
 
 	#isScoutAvailable(): boolean {
@@ -14037,6 +14071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		} catch (error) {
 			turnError = error;
+			if (options?.synthetic) this.#recheckPlanReference();
 			if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
 			}
@@ -14329,7 +14364,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return outcome.sessionClaimed;
 	}
 
-	/** Queue ownership belongs to Agent; only actual user deliveries refresh submission policy. */
+	/**
+	 * Queue ownership belongs to Agent; only actual user deliveries refresh submission policy. Any batch brings the
+	 * approved plan along that no request carried yet.
+	 */
 	#prepareQueuedUserMessages = (
 		messages: readonly AgentMessage[],
 		signal: AbortSignal,
@@ -14337,7 +14375,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation> | undefined => {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
-		if (!first) return this.#tools.promptChangeNoticeMayBeDue ? this.#withPromptChangeNotice(messages) : undefined;
+		if (!first) {
+			const due = this.#pendingPlanApproval() !== undefined || this.#tools.promptChangeNoticeMayBeDue;
+			return due ? this.#withDeliveryNotices(messages) : undefined;
+		}
 		const text: string[] = [];
 		const images: ImageContent[] = [];
 		for (const message of userMessages) {
@@ -14360,23 +14401,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#withPromptChangeNotice(messages, this.#commitOnDelivery(preparation, messages, promptText));
+		return this.#withDeliveryNotices(messages, this.#commitOnDelivery(preparation, messages, promptText));
 	};
 
 	/**
-	 * Tells a held prompt change after a delivered queued batch (`batch`), whoever queued it: a person's batch prepared
-	 * the notice with its turn's preparation (`pending`); a batch an agent or an extension queued prepares it here.
+	 * Brings the approved plan that no request carried yet with a delivered queued batch (`batch`), and tells a held prompt change
+	 * after it, whoever queued the batch: a person's batch prepared the notice with its turn's preparation (`pending`);
+	 * a batch an agent or an extension queued prepares it here.
 	 */
-	async #withPromptChangeNotice(
+	async #withDeliveryNotices(
 		batch: readonly AgentMessage[],
 		pending?: Promise<QueuedMessagePreparation>,
 	): Promise<QueuedMessagePreparation> {
 		const preparation = pending ? await pending : undefined;
 		if (!pending) await this.#tools.preparePromptChangeNotice();
+		const plan = this.#pendingPlanApproval() && (await this.#buildQueuedPlanReference());
 		return {
 			commit: () => {
-				const additional = preparation ? preparation.commit() : [];
-				if (additional === undefined) return undefined;
+				const prepared = preparation ? preparation.commit() : [];
+				if (prepared === undefined) return undefined;
+				const additional = plan && this.#carriesPendingPlan(plan) ? [plan, ...prepared] : prepared;
 				// A run that stops before the batch's request puts the batch back and drops the notice: it counts as
 				// told only while the batch is on its way into a request or went out with one.
 				const notice = this.#tools.takePromptChangeNotice(() => {
@@ -14645,8 +14689,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The place where a prompt that never claimed its run gives back what its preparation took: the approved plan, the
-	 * tool notices, the auto-prewalk arm, the assignment wait. A step of {@link #promptWithMessage} that takes something
+	 * The place where a prompt that never claimed its run gives back what its preparation took: the tool
+	 * notices, the auto-prewalk arm, the assignment wait. A step of {@link #promptWithMessage} that takes something
 	 * for the request pushes its return to `taken`; it learns whether an open window refused the prompt in a session
 	 * that goes on. An open window gives everything back at its close, the newest prompt's first. Next-turn messages
 	 * return through {@link #endNextTurnTake}. The steers and follow-ups that `/new` or a switch took from the run
@@ -14843,7 +14887,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Build messages array (session context, eager todo prelude, then active prompt message)
 			const messages: AgentMessage[] = [];
-			const planReferenceMessage = await this.#buildPlanReferenceMessage?.();
+			let planApproval = this.#pendingPlanApproval();
+			let planReferenceMessage = await this.#buildPlanReferenceMessage(planApproval);
 			if (planReferenceMessage) {
 				messages.push(planReferenceMessage);
 			}
@@ -15089,55 +15134,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				cutoffCount: this.messages.length + messages.length,
 				anchor: breakdown?.anchor,
 			});
-			// Commit the plan-reference delivery flag only now that the message is
-			// actually handed to agent.prompt. Every pre-send setup step above can
-			// return (generation-bail) or throw (@-mention reads, before_agent_start
-			// hooks, pre-prompt compaction) before this point; setting the flag at
-			// construction time (#buildPlanReferenceMessage) stranded it `true` with
-			// nothing delivered, so the retry skipped re-injection and the executor
-			// lost the approved plan (issue #4094). The compaction-success resets
-			// (issue #1246) still clear it for re-injection on the next turn.
-			if (planReferenceMessage) {
-				const owner = Symbol("plan reference");
-				this.#planReferenceSent = true;
-				this.#planReferenceOwner = owner;
-				taken.push(() => {
-					if (this.#planReferenceOwner === owner) this.#planReferenceSent = false;
-				});
-			}
 			if (options?.prependMessages && (isUserTurn || isUserQueuedMessage(message))) {
 				for (const prelude of options.prependMessages) {
 					this.#promptPreludes.set(prelude, true);
 				}
 			}
+			// A busy-retry waiting behind a run the dispose ended starts no run on the closing session.
+			const refused = (): boolean =>
+				setupAbort.signal.aborted || this.#resetWindowDepth > 0 || this.#sessionGeneration !== sessionGeneration;
 			try {
-				const started = await this.#recovery.promptAgentWithIdleRetry(
-					messages,
-					agentPromptOptions,
-					() => {
-						// `agent.prompt` claims streaming synchronously before its
-						// first await: this callback fires exactly when this run
-						// goes live (never on a busy-retry that waits behind an
-						// autonomous run). A client prompt's claim wakes steers
-						// parked on the dispatch so they admit into the run they
-						// targeted.
-						claimed = true;
-						this.#assignmentWaitOwner = undefined;
-						if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
-						if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
-						if (options?.clientOwned) {
-							this.#clientRunClaimed = true;
-							this.#wakeDispatchLiveWaiters();
-						}
-						options?.followUpBatch?.release();
-					},
-					// A busy-retry waiting behind a run the dispose ended starts no run on the closing session.
-					() =>
-						setupAbort.signal.aborted ||
-						this.#resetWindowDepth > 0 ||
-						this.#sessionGeneration !== sessionGeneration,
-				);
-				if (!started) return false;
+				for (;;) {
+					const started = await this.#recovery.promptAgentWithIdleRetry(
+						messages,
+						agentPromptOptions,
+						() => {
+							// `agent.prompt` claims streaming synchronously before its
+							// first await: this callback fires exactly when this run
+							// goes live (never on a busy-retry that waits behind an
+							// autonomous run). A client prompt's claim wakes steers
+							// parked on the dispatch so they admit into the run they
+							// targeted.
+							claimed = true;
+							// Before the run polls the queue, whose batch would bring the plan a second time.
+							if (planReferenceMessage && this.#carriesPendingPlan(planReferenceMessage)) {
+								this.#planReferenceSent = true;
+							}
+							this.#assignmentWaitOwner = undefined;
+							if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
+							if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
+							if (options?.clientOwned) {
+								this.#clientRunClaimed = true;
+								this.#wakeDispatchLiveWaiters();
+							}
+							options?.followUpBatch?.release();
+						},
+						() => refused() || this.#pendingPlanApproval() !== planApproval,
+					);
+					if (started) break;
+					if (refused()) return false;
+					// Another plan was approved since this one was read, or the run this prompt waited for brought it.
+					const readGeneration = this.#promptGeneration;
+					planApproval = this.#pendingPlanApproval();
+					const current = await this.#buildPlanReferenceMessage(planApproval);
+					if (this.#promptGeneration !== readGeneration) return false;
+					const at = planReferenceMessage ? messages.indexOf(planReferenceMessage) : 0;
+					messages.splice(at, planReferenceMessage ? 1 : 0, ...(current ? [current] : []));
+					planReferenceMessage = current;
+				}
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 			}
@@ -15992,6 +16035,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
+		if (options?.synthetic) this.#recheckPlanReference();
 		if (options?.synthetic || options?.inputAdmission?.withdrawn) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
@@ -17289,6 +17333,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of messages) {
 			this.#runOpeners.delete(message);
 			asides?.delete(message);
+			if (this.#carriesPendingPlan(message)) this.#planReferenceSent = true;
+			this.#unrecordedPlanReferences.delete(message);
 		}
 		this.#applyTaggedInputEffectsFor(messages);
 	};
@@ -18769,7 +18815,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#idleRecordsHeld = true;
 				this.agent.reset();
 				this.#planReferenceSent = false;
-				this.#planReferenceOwner = undefined;
 				this.#prunedTerminalFailure = undefined;
 				this.#settleDiscardedIrcRecords(this.#irc.clearPending());
 				this.#clearPendingNextTurnMessages();
@@ -18795,7 +18840,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// The manager can open the new session before its write fails.
 					if (this.sessionManager.getHeader() !== header) {
 						this.#planReferencePath = "local://PLAN.md";
-						this.#planReferenceApproved = false;
+						this.#planReferenceApproval = undefined;
 					}
 				}
 				await this.#secrets.load([]);

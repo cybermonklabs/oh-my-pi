@@ -20,6 +20,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "./helpers/agent-session-setup";
+import { writeLocalUrl } from "./helpers/agent-session-8";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
 	account,
@@ -507,6 +508,29 @@ describe("the requested model and the route that serves", () => {
 		await turn(session);
 		expect(requested).toEqual([SONNET, GPT4O]);
 		expect([selected(session), sel(session.model!)]).toEqual([GPT4O, GPT4O]);
+	});
+
+	it("a queued message whose turn goes to the model picked meanwhile brings the approved plan once", async () => {
+		const box: { session?: AgentSession } = {};
+		const { call, ...tools } = stepTool(async () => {
+			const session = box.session!;
+			await session.setModelTemporary(bundled(GPT4O));
+			writeLocalUrl(session.sessionManager, "local://plan.md", "APPROVED-PLAN");
+			session.setPlanReferencePath("local://plan.md");
+			await session.steer("queued steer");
+		});
+		const { session, requested, contexts } = h.fallback({
+			...tools,
+			agent: { ...tools.agent, convertToLlm },
+			respond: { [SONNET]: [{ content: [call("one")] }] },
+		});
+		box.session = session;
+		await turn(session);
+		await turn(session, "Go on");
+		expect(requested).toEqual([SONNET, GPT4O, GPT4O]);
+		expect(contexts.map(context => JSON.stringify(context.messages).split("APPROVED-PLAN").length - 1)).toEqual([
+			0, 1, 1,
+		]);
 	});
 
 	it("picking a model that cools serves its chain, and no pick ends a cooldown", async () => {

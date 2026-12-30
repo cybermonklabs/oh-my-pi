@@ -729,6 +729,30 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(0);
 	});
 
+	it.each([
+		{ name: "at once", reloads: false },
+		{ name: "after a note and a reload", reloads: true },
+	])(
+		"sends the plan with the next request when a /new that failed refused the plan-approved prompt: $name",
+		async ({ reloads }) => {
+			const { session, sessionManager, mock } = await createSession({ persisted: true });
+			await session.prompt("plan the task");
+			approvePlan(session, sessionManager);
+			sessionManager.appendModeChange("none", { approvedPlanFilePath: PLAN_URL });
+			const { starting, held } = newSessionHeldBeforeReset(session, true);
+			await held.reached;
+			session.markPlanReferenceSent();
+			await session.prompt(`Plan approved: ${PLAN_URL}\n\n${PLAN_MARKER}`, { synthetic: true });
+			held.open();
+			await expect(starting).rejects.toThrow("recorder drain failed");
+			if (reloads) {
+				await session.sendCustomMessage({ customType: "note", content: "a note", display: false });
+				await session.reload();
+			}
+			expect(await planInjectedByNextPrompt(session, mock)).toBe(1);
+		},
+	);
+
 	it("refuses a prompt that enters while /clear waits after its reset, before its boundary", async () => {
 		const { session, mock, dropped } = await createSession();
 		const { clearing, held } = clearHeldAfterReset(session);
