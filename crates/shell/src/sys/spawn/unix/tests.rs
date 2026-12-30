@@ -689,12 +689,15 @@ fn check_tool_nice(
 		let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
 		// The helper reports once the exec closed its pipe, which the kernel
 		// does after the process has the new program: no lag is allowed here.
+		// A helper that died before its report (a zombie here) ends the wait
+		// for it early too.
 		assert!(
 			!measured || image == sh,
-			"the helper reported the exec of {program} while that ran {image:?}, not {sh:?}; now it \
-			 runs {:?}: {:?}",
-			runs(),
-			proc::info(program)
+			"when the exec of {program} was reported it ran {image:?}, not {sh:?}; now {:?}, {:?}; \
+			 its helper: {:?}",
+			std::fs::read_link(format!("/proc/{program}/exe")),
+			proc::info(program),
+			proc::info(p.pid() as i32)
 		);
 		// A vfork returns within the exec, before `/proc/<pid>/exe` names the
 		// program: until then the child still names omp's own image.
