@@ -49,6 +49,7 @@ import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -1199,32 +1200,26 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#trackEvent(event);
 		// Snapshot the subscribers so callbacks can add or remove listeners during dispatch.
-		for (const listener of Array.from(this.#listeners)) {
-			try {
-				listener(event);
-			} catch (error) {
-				logger.warn("RemoteAgentSession listener threw", {
-					key: this.instanceKey,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		notifyObservers(
+			Array.from(this.#listeners),
+			listener => listener(event),
+			error => {
+				logger.warn("RemoteAgentSession listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
 		// Match event delivery: mutations during a callback affect the next dispatch.
-		for (const listener of Array.from(this.#runStateListeners)) {
-			try {
-				listener(state);
-			} catch (error) {
-				logger.warn("RemoteAgentSession run-state listener threw", {
-					key: this.instanceKey,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		notifyObservers(
+			Array.from(this.#runStateListeners),
+			listener => listener(state),
+			error => {
+				logger.warn("RemoteAgentSession run-state listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	/**

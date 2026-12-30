@@ -27,6 +27,7 @@
  */
 import { MessageChannel } from "node:worker_threads";
 import { getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
@@ -321,17 +322,17 @@ export class SubagentWorker implements WorkerPeer {
 		this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
 		this.link.close(reason);
 		this.#replyPort.close();
-		for (const service of this.#services) {
-			try {
-				service.onWorkerExit?.(this, reason);
-			} catch (error) {
+		notifyObservers(
+			this.#services,
+			service => service.onWorkerExit?.(this, reason),
+			(error, service) => {
 				logger.error("Thread service onWorkerExit failed", {
 					service: service.name,
 					threadId: this.threadId,
 					err: error,
 				});
-			}
-		}
+			},
+		);
 		try {
 			this.#options.onExit?.(this, reason);
 		} catch (error) {
@@ -571,13 +572,13 @@ export class SubagentWorkerPool {
 			clearTimeout(timer);
 			this.#idleTimers.delete(worker.threadId);
 		}
-		for (const listener of this.#exitListeners) {
-			try {
-				listener(worker, reason);
-			} catch (error) {
+		notifyObservers(
+			this.#exitListeners,
+			listener => listener(worker, reason),
+			error => {
 				logger.error("Subagent worker pool exit listener failed", { threadId: worker.threadId, err: error });
-			}
-		}
+			},
+		);
 	}
 }
 

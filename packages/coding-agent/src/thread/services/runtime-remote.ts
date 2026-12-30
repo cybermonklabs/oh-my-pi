@@ -6,6 +6,7 @@
  */
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../../session/cost-gate";
@@ -178,7 +179,11 @@ export class RemoteEventBus extends EventBus {
 		if (known !== undefined) return known;
 		const present = this.#remote.callSync("watch", channel, next => {
 			this.#presence.set(channel, next);
-			for (const watcher of this.#watchers.get(channel) ?? []) watcher(next);
+			notifyObservers(
+				this.#watchers.get(channel) ?? [],
+				watcher => watcher(next),
+				"Remote event bus presence observer failed",
+			);
 		});
 		this.#presence.set(channel, present);
 		return present;
