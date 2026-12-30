@@ -167,6 +167,9 @@
 ### Fixed
 
 - A subagent without a `yield` tool that goes idle with no final message is now asked for it up to two times, with its tools, and returns the answer it then gives, instead of ending with "Subagent ended without a final message". A rate-limited turn that the session's retry removed left exactly this end, and the parent re-dispatched work one message would have resumed. A run whose last turn failed or was stopped is not asked again. (INFRA-9191)
+### Fixed
+
+- A task whose subagent session is closed while the task still runs now ends, instead of prompting the closed session again and waiting on it forever.
 
 ## [19.9.0] - 2026-12-29
 
