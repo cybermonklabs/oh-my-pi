@@ -1,8 +1,17 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+<<<<<<< HEAD
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { flattenLine, sanitizeText } from "@oh-my-pi/pi-utils";
 import { LIVE_MODEL } from "../../live/protocol";
+||||||| 571236a1085b
+import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+=======
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+>>>>>>> 899836acd5f0
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
@@ -73,6 +82,8 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 		content,
 		stopReason: "stop",
 		errorMessage: undefined,
+		errorDisplayMessage: undefined,
+		errorRetryAfterMs: undefined,
 		retryRecovery: undefined,
 	});
 
@@ -143,9 +154,8 @@ export function resolveAssistantErrorPresentation(
 		const outcome = model
 			? flattenLine(sanitizeText(`recovered on ${model.provider}/${model.model}`))
 			: savedNote || "retried";
-		const error = message.errorMessage
-			? replaceTabs(shortenHomeIn(sanitizeText(normalizeLineEndings(message.errorMessage)))).trim()
-			: "";
+		const shown = errorDisplayText(message);
+		const error = shown ? replaceTabs(shortenHomeIn(sanitizeText(normalizeLineEndings(shown)))).trim() : "";
 		const detail = error || (model ? savedNote : "");
 		const separator = " — ";
 		const remaining = TRUNCATE_LENGTHS.CONTENT - Bun.stringWidth(outcome) - Bun.stringWidth(separator);
@@ -165,7 +175,7 @@ export function resolveAssistantErrorPresentation(
 		return { kind: "full", text: resolveAbortLabel(message, retryAttempt), isError: true };
 	}
 	if (message.stopReason === "error") {
-		return { kind: "full", text: message.errorMessage || "Error", isError: true };
+		return { kind: "full", text: errorDisplayText(message) || "Error", isError: true };
 	}
 	if (message.errorMessage && shouldRenderAbortReason(message)) {
 		return { kind: "full", text: message.errorMessage, isError: true };

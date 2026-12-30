@@ -43,6 +43,7 @@ import type {
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
+import { REPOSITORY_PATHSPEC } from "../utils/git-pathspec";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -654,6 +655,7 @@ async function resolveDiff(
 	let heading: string;
 	let immutable = false;
 	switch (mode) {
+<<<<<<< HEAD
 		case "uncommitted": {
 			// An unborn HEAD has no tree; everything tracked is new relative to the empty tree.
 			const headCommit = (await repo.head(signal)).commit;
@@ -661,10 +663,19 @@ async function resolveDiff(
 			heading = headCommit
 				? "Uncommitted changes (HEAD → working tree)"
 				: "Uncommitted changes (unborn HEAD → working tree)";
+||||||| 571236a1085b
+		case "uncommitted":
+			options = { base: "HEAD" };
+			heading = "Uncommitted changes (HEAD → working tree)";
+=======
+		case "uncommitted":
+			options = { base: "HEAD", files: REPOSITORY_PATHSPEC };
+			heading = "Uncommitted changes (HEAD → working tree)";
+>>>>>>> 899836acd5f0
 			break;
 		}
 		case "staged":
-			options = { cached: true };
+			options = { cached: true, files: REPOSITORY_PATHSPEC };
 			heading = "Staged changes (HEAD → index)";
 			break;
 		case "unstaged":

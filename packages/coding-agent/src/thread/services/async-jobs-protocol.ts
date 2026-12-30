@@ -20,6 +20,7 @@ import type { JobWidgetView } from "../../tools/details/job-widget";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
+	type AsyncJobBackgroundOptions,
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
@@ -80,6 +81,8 @@ export interface AsyncJobWire {
 	};
 	/** Whether the job offers widget inputs on the root's thread. */
 	readonly hasWidgetInputs: boolean;
+	/** Identity of this worker registration on main; no later row carries the same identity. */
+	readonly registrationId?: number;
 }
 
 /** New text of one widget source since the previous delta. */
@@ -97,6 +100,8 @@ export interface JobFeedDelta {
 	readonly pids?: readonly number[];
 	readonly brief?: JobWidgetBrief;
 	readonly sources?: readonly JobFeedSource[];
+	/** Sources the worker's job no longer offers (a child job the root evicted): drop the text kept for them. */
+	readonly gone?: readonly string[];
 }
 
 /** Data stand-in for `process` / `widgetInputs` of a job registered from a worker. */
@@ -127,6 +132,7 @@ export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly slug?: string;
 	readonly ownerId?: string;
+	readonly messageFailureOwners?: readonly string[];
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
@@ -135,6 +141,8 @@ export interface WireRegisterOptions {
 	readonly intent?: string;
 	readonly toolCallId?: string;
 	readonly feed?: WireJobFeed;
+	/** Main discarded this released foreground row; never called after promotion. */
+	readonly onDiscard?: WireCallback<[jobId: string, registrationId: number]>;
 }
 
 /** The run context main hands a worker job body. */
@@ -175,9 +183,16 @@ export type AsyncJobManagerProtocol = {
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
+	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
+<<<<<<< HEAD
 		Pick<AsyncJob, "id" | "generation">
+||||||| 571236a1085b
+		string
+=======
+		{ id: string; registrationId: number }
+>>>>>>> 899836acd5f0
 	>;
 	publishCompleted: RpcMethod<
 		[
@@ -197,14 +212,20 @@ export type AsyncJobManagerProtocol = {
 		],
 		string
 	>;
-	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], boolean>;
+	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, reason: unknown], boolean>;
 	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getAllJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
+<<<<<<< HEAD
 	/** `computeOwnerWake` on main; `registry` arrives as main's own registry. */
 	ownerWake: RpcMethod<[registry: AgentRegistryApi | undefined, agentId: string | undefined], OwnerWake>;
 	backgroundJob: RpcMethod<[jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">], boolean>;
+||||||| 571236a1085b
+	backgroundJob: RpcMethod<[jobId: string], boolean>;
+=======
+	backgroundJob: RpcMethod<[jobId: string, options?: AsyncJobBackgroundOptions], boolean>;
+>>>>>>> 899836acd5f0
 	releaseForegroundJob: RpcMethod<[jobId: string], void>;
 	setForegroundWindowSpent: RpcMethod<[jobId: string, generation: number, spent: boolean | undefined], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined, holdingOnly?: boolean], AsyncJobDeliveryState>;
@@ -228,7 +249,7 @@ export type AsyncJobManagerProtocol = {
 		[ownerId: string, options: { timeoutMs?: number; excludeSuppressed?: boolean } | undefined],
 		boolean
 	>;
-	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number], AsyncJobReapResult>;
+	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number, reason: unknown], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
 	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;

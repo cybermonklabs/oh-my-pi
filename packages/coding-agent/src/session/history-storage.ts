@@ -4,7 +4,9 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	AsyncDrain,
+	type BackgroundSqliteSteps,
 	checkpointWal,
+	createIndexesIfUnlocked,
 	getHistoryDbPath,
 	isSqliteCorruptionError,
 	logger,
@@ -13,6 +15,8 @@ import {
 	readSalvageableRows,
 	type SqliteFileIdentity,
 	sqliteFileIdentity,
+	startBackgroundSqliteSteps,
+	writeIfUnlocked,
 } from "@oh-my-pi/pi-utils";
 import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
@@ -74,30 +78,6 @@ const HISTORY_FLUSH_DELAY_MS = 100;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /**
- * SQL predicate for a {@link HistoryFilter}, bound as numbered parameters
- * `?first` (cwd) and `?first+1` (session id); binding NULL disables that half.
- * `table` qualifies the columns (`"h."`) when the statement joins.
- */
-function historyFilterClause(table: string, first: number): string {
-	const [session, since, until] = [first + 1, first + 2, first + 3];
-	return `(?${first} IS NULL OR ${table}cwd = ?${first}) AND (?${session} IS NULL OR ${table}session_id = ?${session}) AND (?${since} IS NULL OR ${table}created_at >= ?${since}) AND (?${until} IS NULL OR ${table}created_at < ?${until})`;
-}
-
-/** Bindings for the parameters {@link historyFilterClause} reads, in order; window bounds become Unix seconds. */
-function historyFilterParams(filter: HistoryFilter): SQLQueryBindings[] {
-	const { since, until } = filter.window ?? {};
-	return [
-		filter.cwd ?? null,
-		filter.sessionId ?? null,
-		since === undefined ? null : since / 1000,
-		until === undefined ? null : until / 1000,
-	];
-}
-
-/** Parameters {@link historyFilterClause} reads. */
-const HISTORY_FILTER_PARAMS = 4;
-
-/**
  * Rows a reader may hand to callers. A damaged page cross-linked into
  * `history` decodes foreign bytes as rows (BLOB prompts and counters), which
  * would reach the editor as `Uint8Array`s.
@@ -122,26 +102,44 @@ function escapeLikePattern(text: string): string {
 	return text.replace(/[\\%_]/g, "\\$&");
 }
 
-/**
- * Ids of the first `limit` matches `stmt` (a {@link HistoryStorage} search
- * scan) returns, yielding at every beat. Stopping early, by `limit` or by the
- * caller's `return()`, resets the statement, which releases its read snapshot.
- */
-function* scanIds(
-	stmt: Statement<ScanRow, SQLQueryBindings[]>,
-	params: SQLQueryBindings[],
-	limit: number,
-): Generator<void, number[], void> {
-	const ids: number[] = [];
-	for (const row of stmt.iterate(...params)) {
-		if (!row.hit) {
-			yield;
-			continue;
-		}
-		ids.push(row.id);
-		if (ids.length === limit) break;
-	}
-	return ids;
+/** An FTS5 phrase matching `token` literally. */
+function ftsPhrase(token: string): string {
+	return `"${token.replace(/"/g, '""')}"`;
+}
+
+/** The conditions `filter` puts on `history h`, and their parameters in order; an omitted field puts none. */
+function filterConditions(filter: HistoryFilter): { where: string[]; params: SQLQueryBindings[] } {
+	const where: string[] = [];
+	const params: SQLQueryBindings[] = [];
+	const add = (condition: string, value: SQLQueryBindings | undefined): void => {
+		if (value === undefined) return;
+		where.push(condition);
+		params.push(value);
+	};
+	add("h.cwd = ?", filter.cwd);
+	add("h.session_id = ?", filter.sessionId);
+	// Window bounds are Unix milliseconds; `created_at` holds seconds.
+	const { since, until } = filter.window ?? {};
+	add("h.created_at >= ?", since === undefined ? undefined : since / 1000);
+	add("h.created_at < ?", until === undefined ? undefined : until / 1000);
+	return { where, params };
+}
+
+/** Whether an index of `filter`'s own gives its rows newest first ({@link HISTORY_FILTER_INDEXES}). */
+function filterHasIndex(filter: HistoryFilter): boolean {
+	return filter.cwd !== undefined || filter.sessionId !== undefined;
+}
+
+/** The FROM of a read that walks the rows of `filter` newest first, by an index. */
+function orderedHistory(filter: HistoryFilter): string {
+	return filterHasIndex(filter) ? "history h" : "history h INDEXED BY idx_history_created_at";
+}
+
+/** The order of history reads. Ids are 64-bit integers in decimal text, which a JS number rounds past 2^53. */
+function newestFirst(a: ScanMatch, b: ScanMatch): number {
+	if (a.created_at !== b.created_at) return b.created_at - a.created_at;
+	const [first, second] = [BigInt(a.row_id), BigInt(b.row_id)];
+	return first === second ? 0 : first < second ? 1 : -1;
 }
 
 /**
@@ -176,6 +174,129 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
 `;
 
+/**
+ * Indexes of the reads filtered by project or by session, walked newest first. Made after the rebuild pass, which
+ * gives a store older than `session_id` that column, and without waiting for the write lock: while another process
+ * holds it the open goes on without them, the filtered reads walk `idx_history_created_at` as they did before them,
+ * and a later open makes them.
+ */
+const HISTORY_FILTER_INDEXES = [
+	["idx_history_cwd_created_at", "CREATE INDEX IF NOT EXISTS idx_history_cwd_created_at ON history(cwd, created_at)"],
+	[
+		"idx_history_session_created_at",
+		"CREATE INDEX IF NOT EXISTS idx_history_session_created_at ON history(session_id, created_at)",
+	],
+] as const;
+
+/**
+ * Removes a deleted prompt from the trigram index, only when the index holds it: FTS5 keeps one
+ * `history_trigram_docsize` row per indexed row, and a row the background build has not reached yet has none. A
+ * `delete` of a row the index does not hold would corrupt it. The trigger does not read the build's range, since
+ * whichever process ends the build drops that table, and this trigger has to outlive it.
+ */
+const HISTORY_TRIGRAM_DELETE_DDL = `
+CREATE TRIGGER history_trigram_ad AFTER DELETE ON history
+WHEN EXISTS (SELECT 1 FROM history_trigram_docsize WHERE id = old.id)
+BEGIN
+	INSERT INTO history_trigram(history_trigram, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+END;
+`;
+
+/**
+ * Trigram full-text index of `history`, which finds the prompts that contain a substring search token. A store made
+ * before it gets it empty, with `history_trigram_build` holding the id range a background build still has to index,
+ * `(next_id, end_id]`; the insert trigger indexes every other new row, so each row is indexed exactly once. The build
+ * fills the range in short write transactions, from whatever process holds the store, and resumes on a later open.
+ * Positions are left out (`detail=none`): a token is searched as its trigrams, and `LIKE` re-checks each row found.
+ */
+const HISTORY_TRIGRAM_BUILD_DDL = `
+CREATE VIRTUAL TABLE history_trigram USING fts5(prompt, content='history', content_rowid='id', tokenize='trigram', detail='none');
+CREATE TABLE history_trigram_build (id INTEGER PRIMARY KEY CHECK (id = 1), next_id INTEGER NOT NULL, end_id INTEGER NOT NULL);
+INSERT INTO history_trigram_build (id, next_id, end_id) SELECT 1, coalesce(min(id), 1) - 1, coalesce(max(id), 0) FROM history;
+CREATE TRIGGER history_trigram_ai AFTER INSERT ON history
+WHEN new.id > (SELECT end_id FROM history_trigram_build) OR new.id <= (SELECT next_id FROM history_trigram_build)
+BEGIN
+	INSERT INTO history_trigram(rowid, prompt) VALUES (new.id, new.prompt);
+END;
+${HISTORY_TRIGRAM_DELETE_DDL}
+`;
+
+/** Run in the transaction that indexes the last row of the build's range. */
+const HISTORY_TRIGRAM_BUILT_DDL = `
+DROP TRIGGER history_trigram_ai;
+CREATE TRIGGER history_trigram_ai AFTER INSERT ON history BEGIN
+	INSERT INTO history_trigram(rowid, prompt) VALUES (new.id, new.prompt);
+END;
+DROP TABLE history_trigram_build;
+`;
+
+/**
+ * Makes the trigram index, empty, with its build pending over every stored row, in place of whatever trigram objects
+ * the store holds. An index without `history_trigram_ad` is replaced, not repaired: a delete fires only the triggers
+ * the store has, so deletes made while it had no delete trigger left their prompts in it.
+ */
+const HISTORY_TRIGRAM_REMAKE_DDL = `
+DROP TRIGGER IF EXISTS history_trigram_ai;
+DROP TRIGGER IF EXISTS history_trigram_ad;
+DROP TABLE IF EXISTS history_trigram_build;
+DROP TABLE IF EXISTS history_trigram;
+${HISTORY_TRIGRAM_BUILD_DDL}
+`;
+
+/**
+ * Whether `db` holds a trigram index this store may read: one with `history_trigram_ad`, which every index this store
+ * makes gets in the transaction that makes it. Another writer can make the index without that trigger, and deletes may
+ * then have left prompts in it.
+ */
+function trigramIndexTrusted(db: Database): boolean {
+	return (
+		db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_trigram'").get() !== null &&
+		db.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='history_trigram_ad'").get() !== null
+	);
+}
+
+/** Bytes of prompt text one build step indexes at most (and at least one row), which keeps its write lock short. */
+const TRIGRAM_BUILD_STEP_BYTES = 64 * 1024;
+
+/** Rows one build step reads the sizes of. */
+const TRIGRAM_BUILD_STEP_ROWS = 256;
+
+/** Shortest token the trigram index can find: a shorter one holds no trigram. */
+const TRIGRAM_MIN_TOKEN_CHARS = 3;
+
+/** The distinct trigrams of `token`, as the `detail=none` index's MATCH query of single-trigram terms. */
+function trigramQuery(token: string): string {
+	const chars = [...token];
+	const trigrams = new Set<string>();
+	for (let i = 0; i + TRIGRAM_MIN_TOKEN_CHARS <= chars.length; i++) {
+		trigrams.add(chars.slice(i, i + TRIGRAM_MIN_TOKEN_CHARS).join(""));
+	}
+	return [...trigrams].map(ftsPhrase).join(" ");
+}
+
+/** One read of `history`, newest first; see `HistoryStorage.#readRows`. */
+interface HistoryRead {
+	/** The words each returned prompt must hold, looked up in the full-text index. */
+	words?: WordQuery;
+	filter: HistoryFilter;
+	limit: number;
+}
+
+/** One search scan of `history`, newest first; see `HistoryStorage.#scan`. */
+interface HistoryScan {
+	/** A full-text index and the query each match must match in it. */
+	match?: { index: "history_fts" | "history_trigram"; query: string };
+	/** `LIKE` patterns each match must match (ASCII case folded). */
+	likePatterns?: string[];
+	filter: HistoryFilter;
+	/** Only rows whose `created_at` is at least this. */
+	since?: number;
+	limit: number;
+}
+
+/** A stored prompt a search scan found: its id as decimal text, and its time. */
+type ScanMatch = { row_id: string; created_at: number };
+
 /** Rows {@link HistoryStorage.getRecent} reads first; checked on open for decoded foreign rows. */
 const RECENT_WINDOW = 100;
 
@@ -187,7 +308,7 @@ const RECENT_WINDOW = 100;
 const SCAN_BEAT = 256;
 
 /** A row of a {@link HistoryStorage.searchSteps} scan: a match (`hit` 1) or a beat. */
-type ScanRow = { id: number; hit: number };
+type ScanRow = ScanMatch & { hit: number };
 
 let cancelExitCleanup: (() => void) | undefined;
 
@@ -310,10 +431,8 @@ function reindexHistory(db: Database): void {
 /** Statements prepared on one connection; replaced together when the store is repaired. */
 interface HistoryStatements {
 	upsertRow: Statement;
-	recent: Statement;
-	search: Statement;
 	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
-	row: Statement<HistoryRow, [number]>;
+	row: Statement<HistoryRow, [string]>;
 }
 
 /** Stores searchable prompts with only their latest project and session metadata. */
@@ -339,8 +458,16 @@ export class HistoryStorage {
 
 	// Prepared statements, made by #attach for each connection
 	#stmts: HistoryStatements;
-	// Search scans by whether they query the full-text index and by term count ({@link #scanStmt}).
-	#scanStmts = new Map<string, Statement<ScanRow, SQLQueryBindings[]>>();
+	// Ordered reads and search scans, prepared on first use and keyed by their SQL; closed with the connection.
+	#readStmts = new Map<string, Statement>();
+	// Until a trigram index this store may read is built, every substring term is matched by LIKE alone, as before the
+	// index; #attach sets it per connection.
+	#hasTrigram = false;
+	// The background build of the trigram index on the current connection; stopped with the connection.
+	#trigramBuild?: BackgroundSqliteSteps;
+	// Set while another process's write lock kept this connection from making or replacing the trigram index; each
+	// write of this store tries again.
+	#trigramRetry = false;
 
 	private constructor(db: Database, dbPath: string) {
 		this.#dbPath = dbPath;
@@ -354,7 +481,7 @@ export class HistoryStorage {
 		this.#identity = sqliteFileIdentity(this.#dbPath);
 		// One-shot statements go through the query cache, which close() finalizes; a
 		// stray prepare() would turn close() into a zombie that keeps the files open.
-		const hadFts = this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get();
+		const hadFts = this.#hasTable("history_fts");
 		this.#db.run(`
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -365,6 +492,7 @@ ${HISTORY_TABLE_DDL}
 		// the rebuild so the dump below always sees it.
 		this.#ensureColumn("use_count", "INTEGER NOT NULL DEFAULT 1");
 		const rebuilt = this.#rebuildHistory();
+		createIndexesIfUnlocked(this.#db, HISTORY_FILTER_INDEXES);
 
 		this.#db.run(`
 CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(prompt, content='history', content_rowid='id');
@@ -385,12 +513,6 @@ END;
 			}
 		}
 		this.#assertRecentWindowReadable();
-		const recent = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 1}`,
-		);
-		const search = this.#db.prepare(
-			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
-		);
 		const sessionMatches = this.#db.prepare<{ id: number; session_id: string; created_at: number }, [string]>(`
 			SELECT h.id, h.session_id, h.created_at
 			FROM history_fts JOIN history h ON h.id = history_fts.rowid
@@ -407,10 +529,12 @@ ON CONFLICT(prompt) DO UPDATE SET
 	session_id = excluded.session_id,
 	use_count = history.use_count + 1
 		`);
-		const row = this.#db.prepare<HistoryRow, [number]>(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
+		const row = this.#db.prepare<HistoryRow, [string]>(
+			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = CAST(?1 AS INTEGER) AND ${readableRowClause("")}`,
 		);
-		return { upsertRow, recent, search, sessionMatches, row };
+		// Last, so an open that throws on a corrupt store leaves no build timer behind on its handle.
+		this.#startTrigramIndex();
+		return { upsertRow, sessionMatches, row };
 	}
 
 	/**
@@ -478,11 +602,11 @@ ON CONFLICT(prompt) DO UPDATE SET
 	#closeConnection(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
-		for (const stmt of this.#scanStmts.values()) stmt.finalize();
-		this.#scanStmts.clear();
+		this.#trigramBuild?.stop();
+		this.#trigramBuild = undefined;
+		for (const stmt of this.#readStmts.values()) stmt.finalize();
+		this.#readStmts.clear();
 		this.#stmts.upsertRow.finalize();
-		this.#stmts.recent.finalize();
-		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
 		this.#stmts.row.finalize();
 		this.#db.close();
@@ -521,6 +645,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			return;
 		}
 		this.#writeFailureReported = false;
+		if (this.#trigramRetry) this.#startTrigramIndex();
 		this.#addListener?.();
 	}
 
@@ -555,9 +680,20 @@ ON CONFLICT(prompt) DO UPDATE SET
 				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").get()) reindexHistory(db);
 				// quick_check passes some full-text index damage (a lost averages record) that fails every
-				// insert; the index is derived from `history`, so rebuild it.
-				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
-					db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+				// insert; the indexes are derived from `history`, so rebuild them. The rebuilt trigram index
+				// holds every row, so a background build still pending on it is over. One this store may not
+				// read is replaced instead, as an open replaces it.
+				db.transaction(() => {
+					if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
+						db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+					if (trigramIndexTrusted(db)) {
+						db.run("INSERT INTO history_trigram(history_trigram) VALUES('rebuild')");
+						if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_trigram_build'").get())
+							db.run(HISTORY_TRIGRAM_BUILT_DDL);
+					} else if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_trigram'").get()) {
+						db.run(HISTORY_TRIGRAM_REMAKE_DDL);
+					}
+				}).immediate();
 				this.#db = db;
 				this.#stmts = this.#attach();
 				this.#connected = true;
@@ -648,13 +784,14 @@ ON CONFLICT(prompt) DO UPDATE SET
 		}
 		if (id >= 0) {
 			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
-			return;
+		} else {
+			for (const [prompt, provisional] of this.#provisionalIds) {
+				if (provisional !== id) continue;
+				this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+				break;
+			}
 		}
-		for (const [prompt, provisional] of this.#provisionalIds) {
-			if (provisional !== id) continue;
-			this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
-			return;
-		}
+		if (this.#trigramRetry) this.#startTrigramIndex();
 	}
 
 	/** Returns unique prompts ordered by their most recent submission. */
@@ -665,7 +802,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		try {
 			const queued = this.#queuedEntries();
 			// Each queued prompt can displace its own stored row, so read that many more.
-			const rows = this.#stmts.recent.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
+			const rows = this.#readRows({ filter, limit: safeLimit + queued.length });
 			return this.#withQueued(queued, rows, filter, safeLimit);
 		} catch (error) {
 			logger.error("HistoryStorage getRecent failed", { error: String(error) });
@@ -703,13 +840,27 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (terms.length === 0 || !words) return [];
 		const queued = this.#queuedEntries().filter(entry => promptMatchesTerms(entry.prompt, terms, words));
 		// Each matching queued prompt can displace its own stored row, so read that many more.
-		const ids = yield* this.#scanMatches(terms, words, safeLimit + queued.length, filter);
-		// The scan read only ids: whole prompts (some megabytes) are fetched for the winners alone.
+		const read = { filter, limit: safeLimit + queued.length };
+
+		// 1. FTS5 prefix match (term AND); a malformed expression leaves only the substring path.
+		const wordMatches = yield* this.#wordMatches(words, read);
+
+		// 2. Substring match (term-AND, each term literal, ASCII case-insensitive).
+		//    Catches infix matches FTS5's prefix-only wildcard cannot reach (e.g.
+		//    "mit" -> "commit"). When step 1 filled the limit, a match older than
+		//    its oldest row cannot reach the result, so only rows at least as new
+		//    are read; the merge below orders the ties.
+		const since = wordMatches.length === read.limit ? wordMatches[read.limit - 1].created_at : undefined;
+		const substringMatches = yield* this.#substringMatches(terms, { ...read, since });
+
+		const matches = new Map([...wordMatches, ...substringMatches].map(match => [match.row_id, match]));
+		const newest = [...matches.values()].sort(newestFirst).slice(0, read.limit);
+		// The scans read only ids: whole prompts (some megabytes) are fetched for the winners alone.
 		const rows: HistoryRow[] = [];
 		try {
-			for (const id of ids) {
+			for (const match of newest) {
 				yield;
-				const row = this.#stmts.row.get(id);
+				const row = this.#stmts.row.get(match.row_id);
 				if (row) rows.push(row);
 			}
 		} catch (error) {
@@ -718,30 +869,83 @@ ON CONFLICT(prompt) DO UPDATE SET
 		return this.#withQueued(queued, rows, filter, safeLimit);
 	}
 
-	/**
-	 * Ids of the newest `limit` stored prompts matching every term as a substring
-	 * or `words` in the full-text index, newest first. A failed full-text query
-	 * (a damaged index) leaves the substring scan alone.
-	 */
-	*#scanMatches(
-		terms: string[],
-		words: WordQuery,
-		limit: number,
-		filter: HistoryFilter,
-	): Generator<void, number[], void> {
-		const likes = terms.map(term => `%${escapeLikePattern(term)}%`);
-		const filterParams = historyFilterParams(filter);
+	/** Stored prompts matching `words` in the full-text index; a failed query (a damaged index) finds none. */
+	*#wordMatches(words: WordQuery, read: HistoryRead): Generator<void, ScanMatch[], void> {
 		try {
-			return yield* scanIds(this.#scanStmt(terms.length, true), [words.match, ...likes, ...filterParams], limit);
+			return yield* this.#scan({ match: { index: "history_fts", query: words.match }, ...read });
 		} catch (error) {
 			logger.debug("HistoryStorage full-text scan failed", { error: String(error) });
+			return [];
 		}
+	}
+
+	/**
+	 * Stored prompts holding every term as a substring, ASCII case folded as
+	 * `LIKE` folds. Once the trigram index is built, it finds the rows holding
+	 * every trigram of each term of 3 or more characters; it folds case by
+	 * Unicode rules and keeps no positions, so `LIKE` still tests every term on
+	 * the rows it finds. With no such term, or while the index is being built,
+	 * `LIKE` alone decides. Another process may have finished the build, or
+	 * replaced an index this store may not read, since this one looked, so an
+	 * index not in use is looked at again.
+	 */
+	*#substringMatches(
+		terms: string[],
+		read: Pick<HistoryScan, "filter" | "since" | "limit">,
+	): Generator<void, ScanMatch[], void> {
 		try {
-			return yield* scanIds(this.#scanStmt(terms.length, false), [...likes, ...filterParams], limit);
+			if (!this.#hasTrigram) this.#hasTrigram = this.#trigramBuilt();
+			const indexed = this.#hasTrigram ? terms.filter(term => [...term].length >= TRIGRAM_MIN_TOKEN_CHARS) : [];
+			return yield* this.#scan({
+				match:
+					indexed.length > 0
+						? { index: "history_trigram", query: indexed.map(trigramQuery).join(" ") }
+						: undefined,
+				likePatterns: terms.map(term => `%${escapeLikePattern(term)}%`),
+				...read,
+			});
 		} catch (error) {
 			logger.error("HistoryStorage substring scan failed", { error: String(error) });
 			return [];
 		}
+	}
+
+	/**
+	 * The newest `limit` stored prompts that match, newest first, yielding at
+	 * every {@link SCAN_BEAT} beat. The scan walks the rows in that order by an
+	 * index and looks each id up in the full-text matches, read once at the first
+	 * row, so `LIKE` reads only the prompts among them. Stopping early, by
+	 * `limit` or by the caller's `return()`, resets the statement, which releases
+	 * its read snapshot.
+	 */
+	*#scan({ match, likePatterns = [], filter, since, limit }: HistoryScan): Generator<void, ScanMatch[], void> {
+		const hit = [
+			...(match ? ["h.id IN found"] : []),
+			...likePatterns.map(() => "h.prompt LIKE ? ESCAPE '\\' COLLATE NOCASE"),
+		].join(" AND ");
+		const conditions = filterConditions(filter);
+		const where = [`(hit OR h.id % ? = 0)`, readableRowClause("h."), ...conditions.where];
+		const params = [...(match ? [match.query] : []), ...likePatterns, SCAN_BEAT, ...conditions.params];
+		if (since !== undefined) {
+			where.push("h.created_at >= ?");
+			params.push(since);
+		}
+		const found = match
+			? `WITH found(id) AS MATERIALIZED (SELECT rowid FROM ${match.index} WHERE ${match.index} MATCH ?) `
+			: "";
+		const stmt = this.#readStmt(
+			`${found}SELECT CAST(h.id AS TEXT) AS row_id, h.created_at, (${hit}) AS hit FROM ${orderedHistory(filter)} WHERE ${where.join(" AND ")} ORDER BY h.created_at DESC, h.id DESC`,
+		);
+		const matches: ScanMatch[] = [];
+		for (const row of stmt.iterate(...params) as IterableIterator<ScanRow>) {
+			if (!row.hit) {
+				yield;
+				continue;
+			}
+			matches.push(row);
+			if (matches.length === limit) break;
+		}
+		return matches;
 	}
 
 	/**
@@ -762,7 +966,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** Stored rows matching `words` in the full-text index, newest first; a failed query yields none. */
 	#ftsRows(words: WordQuery, limit: number, filter: HistoryFilter): HistoryRow[] {
 		try {
-			return this.#stmts.search.all(words.match, ...historyFilterParams(filter), limit) as HistoryRow[];
+			return this.#readRows({ words, filter, limit });
 		} catch (error) {
 			logger.debug("HistoryStorage FTS query failed", { error: String(error) });
 			return [];
@@ -831,7 +1035,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		const entries: HistoryEntry[] = [];
 		for (const entry of queued) {
 			queuedPrompts.add(entry.prompt);
-			// The JS form of historyFilterClause: an omitted field matches every prompt.
+			// The JS form of the #readRows filter: an omitted field matches every prompt.
 			if (
 				(filter.cwd === undefined || entry.cwd === filter.cwd) &&
 				(filter.sessionId === undefined || entry.sessionId === filter.sessionId) &&
@@ -926,10 +1130,100 @@ ON CONFLICT(prompt) DO UPDATE SET
 		return columns.some(col => col.name === column);
 	}
 
+	#hasTable(name: string): boolean {
+		return this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== null;
+	}
+
 	/** Adds `column` to `history` when absent; `definition` must carry a default so existing rows stay valid. */
 	#ensureColumn(column: string, definition: string): void {
 		if (this.#historySchemaHasColumn(column)) return;
 		this.#db.run(`ALTER TABLE history ADD COLUMN ${column} ${definition}`);
+	}
+
+	/**
+	 * Makes the trigram index of a store that lacks one, or replaces one this store may not read
+	 * ({@link trigramIndexTrusted}), empty, with the build range of the rows already stored, and starts or resumes the
+	 * build in the background. It does so without waiting for the write lock: while another process holds it the open
+	 * goes on with the LIKE reads, and each later write of this store tries again. The transaction checks again, so a
+	 * store another process set up first is not set up twice. A SQLite without the trigram tokenizer keeps the LIKE
+	 * reads.
+	 */
+	#startTrigramIndex(): void {
+		this.#hasTrigram = false;
+		this.#trigramRetry = false;
+		try {
+			if (
+				!trigramIndexTrusted(this.#db) &&
+				!writeIfUnlocked(this.#db, () => {
+					if (!trigramIndexTrusted(this.#db)) this.#db.run(HISTORY_TRIGRAM_REMAKE_DDL);
+				})
+			) {
+				this.#trigramRetry = true;
+				return;
+			}
+		} catch (error) {
+			logger.warn("HistoryStorage trigram index could not be made", { error: String(error) });
+			return;
+		}
+		if (this.#trigramBuilt()) {
+			this.#hasTrigram = true;
+			return;
+		}
+		this.#trigramBuild = startBackgroundSqliteSteps({
+			db: this.#db,
+			label: "HistoryStorage trigram index build",
+			hasWork: () => this.#hasTable("history_trigram_build"),
+			step: () => this.#trigramBuildStep(),
+			onDone: () => {
+				this.#hasTrigram = this.#trigramBuilt();
+			},
+		});
+	}
+
+	#trigramBuilt(): boolean {
+		return trigramIndexTrusted(this.#db) && !this.#hasTable("history_trigram_build");
+	}
+
+	/**
+	 * Indexes the next rows of the build range, up to {@link TRIGRAM_BUILD_STEP_BYTES} of prompt text, inside the write
+	 * transaction of one background step, and returns whether rows remain. The step that empties the range swaps in
+	 * the trigger that indexes every row and drops the range; one that finds the range gone (another process finished
+	 * the build) is done. Ids travel as decimal text: a row id is a signed 64-bit integer, which a JS number rounds past
+	 * 2^53. The text column is not named `id`, since `ORDER BY id` would then sort by the text.
+	 */
+	#trigramBuildStep(): boolean {
+		if (!this.#hasTable("history_trigram_build")) return false;
+		const range = this.#db
+			.query("SELECT CAST(next_id AS TEXT) AS next_id, CAST(end_id AS TEXT) AS end_id FROM history_trigram_build")
+			.get() as { next_id: string; end_id: string } | null;
+		if (!range) return false;
+		const rows = this.#db
+			.query(
+				"SELECT CAST(id AS TEXT) AS row_id, length(CAST(prompt AS BLOB)) AS bytes FROM history WHERE id > CAST(?1 AS INTEGER) AND id <= CAST(?2 AS INTEGER) ORDER BY id LIMIT ?3",
+			)
+			.all(range.next_id, range.end_id, TRIGRAM_BUILD_STEP_ROWS) as Array<{ row_id: string; bytes: number }>;
+		if (rows.length === 0) {
+			this.#db.run(HISTORY_TRIGRAM_BUILT_DDL);
+			return false;
+		}
+		let last = rows[0].row_id;
+		let bytes = rows[0].bytes;
+		for (const row of rows.slice(1)) {
+			if (bytes + row.bytes > TRIGRAM_BUILD_STEP_BYTES) break;
+			bytes += row.bytes;
+			last = row.row_id;
+		}
+		this.#db.run(
+			"INSERT INTO history_trigram(rowid, prompt) SELECT id, prompt FROM history WHERE id > CAST(?1 AS INTEGER) AND id <= CAST(?2 AS INTEGER)",
+			[range.next_id, last],
+		);
+		this.#db.run("UPDATE history_trigram_build SET next_id = CAST(? AS INTEGER)", [last]);
+		return true;
+	}
+
+	/** @internal Runs the trigram index build to its end now, for tests and measurements. */
+	finishTrigramBuild(): void {
+		this.#trigramBuild?.runToEnd();
 	}
 
 	/**
@@ -940,8 +1234,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * the use counts of every collapsed row summed, and recreates the table from
 	 * {@link HISTORY_TABLE_DDL}. Subsumes every legacy shape at once — unixepoch
 	 * defaults, missing session_id, non-unique prompt, per-line trailing
-	 * padding — without per-shape SQL migrations. Returns whether it ran so the
-	 * caller can rebuild the FTS index.
+	 * padding — without per-shape SQL migrations. It drops both full-text
+	 * indexes; returns whether it ran so the caller can rebuild the FTS index
+	 * (the trigram index is built again because it is missing).
 	 */
 	#rebuildHistory(): boolean {
 		const versionRow = this.#db.query("PRAGMA user_version").get() as { user_version: number };
@@ -978,6 +1273,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 			this.#db.run("DROP INDEX IF EXISTS idx_history_created_at");
 			this.#db.run("DROP TRIGGER IF EXISTS history_ai");
 			this.#db.run("DROP TABLE IF EXISTS history_fts");
+			this.#db.run("DROP TRIGGER IF EXISTS history_trigram_ai");
+			this.#db.run("DROP TABLE IF EXISTS history_trigram");
+			this.#db.run("DROP TABLE IF EXISTS history_trigram_build");
 			this.#db.run("DROP TABLE history");
 			this.#db.run(HISTORY_TABLE_DDL);
 			const insert = this.#db.query(
@@ -1093,29 +1391,40 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * The newest-first scan of {@link #scanMatches}: `termCount` substring terms
-	 * from `?1` (`?2` with `fts`, whose `?1` is the full-text query), then the
-	 * {@link historyFilterClause} parameters. It returns the matches and the
-	 * {@link SCAN_BEAT} beats, never whole prompts; the full-text matches are
-	 * materialized once, on the first prompt no substring term finds.
+	 * One ordered read of readable rows, newest first. A project or session
+	 * filter is a plain equality, served by the `(cwd, created_at)` or
+	 * `(session_id, created_at)` index, which also gives the order and bounds
+	 * a time window; a full-text match is then a set its rows must belong to
+	 * (`+` keeps the planner on that index). With neither filter the full-text
+	 * index drives the read and the matches are sorted; with no match either,
+	 * the read walks the `created_at` index, which SQLite would trade for a
+	 * scan and a sort at a small limit.
 	 */
-	#scanStmt(termCount: number, fts: boolean): Statement<ScanRow, SQLQueryBindings[]> {
-		const key = `${fts ? "fts" : "like"}:${termCount}`;
-		let stmt = this.#scanStmts.get(key);
-		if (stmt) return stmt;
-		const first = fts ? 2 : 1;
-		const likes = Array.from(
-			{ length: termCount },
-			(_, index) => `prompt LIKE ?${first + index} ESCAPE '\\' COLLATE NOCASE`,
-		).join(" AND ");
-		const hit = fts ? `((${likes}) OR id IN fts)` : `(${likes})`;
-		const matches = fts
-			? "WITH fts(id) AS MATERIALIZED (SELECT rowid FROM history_fts WHERE history_fts MATCH ?1) "
-			: "";
-		stmt = this.#db.prepare<ScanRow, SQLQueryBindings[]>(
-			`${matches}SELECT id, ${hit} AS hit FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", first + termCount)} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`,
-		);
-		this.#scanStmts.set(key, stmt);
+	#readRows({ words, filter, limit }: HistoryRead): HistoryRow[] {
+		const conditions = filterConditions(filter);
+		const where = [readableRowClause("h."), ...conditions.where];
+		const params = [...conditions.params];
+		let from = orderedHistory(filter);
+		if (words) {
+			if (filterHasIndex(filter)) {
+				where.push("+h.id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?)");
+			} else {
+				from = "history_fts JOIN history h ON h.id = history_fts.rowid";
+				where.push("history_fts MATCH ?");
+			}
+			params.push(words.match);
+		}
+		const sql = `SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM ${from} WHERE ${where.join(" AND ")} ORDER BY h.created_at DESC, h.id DESC LIMIT ?`;
+		return this.#readStmt(sql).all(...params, limit) as HistoryRow[];
+	}
+
+	/** The statement of `sql`, prepared on first use. */
+	#readStmt(sql: string): Statement {
+		let stmt = this.#readStmts.get(sql);
+		if (!stmt) {
+			stmt = this.#db.prepare(sql);
+			this.#readStmts.set(sql, stmt);
+		}
 		return stmt;
 	}
 

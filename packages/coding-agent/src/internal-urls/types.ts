@@ -181,8 +181,14 @@ export interface SchemeHost {
 	subagent: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
+<<<<<<< HEAD
 	/** The session may read MCP resources; false (an agent with `mcp: none`) hides `mcp://`. Default: true. */
 	mcpUriAccess?: boolean;
+||||||| 571236a1085b
+=======
+	/** Tool names the system prompt counts as present (its `tools`, mounted tool commands included); omitted means none. */
+	tools?: readonly string[];
+>>>>>>> 899836acd5f0
 }
 
 /**
@@ -316,6 +322,13 @@ export interface ResolveContext {
 	/** Backend of the caller's session transcript and its task transcripts. */
 	sessionStorage?: SessionStorage;
 	/**
+	 * Storage holding the calling session's transcript tree (its own and its
+	 * subagents' transcripts; `sessionTreeStorage`). Transcript readers
+	 * (`history://`, `agent://` progress, their persisted-roster refresh and
+	 * on-disk scans) read it; absent, they read the default session storage.
+	 */
+	storage?: SessionStorage;
+	/**
 	 * Calling session's stable session-manager id. Sessions that have no
 	 * session file yet (SDK, embedded, `-p`) are only addressable by this id,
 	 * so handlers that must bind a URL to its caller (`memory://`) accept it
@@ -393,6 +406,12 @@ export interface WriteContext {
 	cwd?: string;
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
+	/**
+	 * Called by a handler right before it changes a local file, after its last check of
+	 * `signal`. From then the caller (the `write` tool) waits for the handler and reports
+	 * what it wrote, as for a file write that has begun, instead of returning at the abort.
+	 */
+	onWriteBegin?: () => void;
 	/** Calling session's `local://` root mapping — see {@link ResolveContext.localProtocolOptions}. */
 	localProtocolOptions?: LocalProtocolOptions;
 	/**

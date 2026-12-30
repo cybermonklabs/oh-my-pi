@@ -24,9 +24,17 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
+<<<<<<< HEAD
 import { type AnySetting, all, type Setting } from "../config/registry";
 import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
 import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
+||||||| 571236a1085b
+import { type AnySetting, all } from "../config/registry";
+import type { SettingProvenance, Settings } from "../config/settings";
+=======
+import { type AnySetting, all } from "../config/registry";
+import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
+>>>>>>> 899836acd5f0
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
 import cfgApprovalTimeoutTemplate from "../prompts/tools/cfg-approval-timeout.md" with { type: "text" };
@@ -290,7 +298,8 @@ function shadowingLayer(
 	value: unknown,
 	above: readonly SettingProvenance[],
 ): SettingProvenance | undefined {
-	const owner = setting.provenance(settings);
+	const provenance = setting.provenance(settings);
+	const owner = provenance === "default" ? (settings.globalShadowedBy(setting) ?? provenance) : provenance;
 	if (!above.includes(owner)) return undefined;
 	const effective = setting.get(settings);
 	if (keepsGlobalListEntries(setting, owner, effective, value)) return undefined;

@@ -30,6 +30,10 @@
  *   to the home worker, whose next patch reconciles; asynchronous commands
  *   are RPC to the publisher.
  *
+ * Message and entry deltas share deeply equal messages one to one by persistence key. Each list indexes only
+ * unpaired messages, so an append never scans its earlier history. An entry whose content differs from the
+ * message under its key (a persisted display variant) keeps its own copy.
+ *
  * `subscribe` turns the worker's event stream (and view state) on while any
  * listener is attached; run-state listeners are fed by every transition the
  * publisher reports. A closed mirror keeps its last state, rejects commands
@@ -40,20 +44,29 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
+import { callsSettledUnseen, isSettledJobFrame } from "../session/transcript/tool-execution";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
-import { Settings } from "../config/settings";
+import type { Settings } from "../config/settings";
+import type { EvalToolDescriptor } from "../eval/types";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
+<<<<<<< HEAD
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+||||||| 571236a1085b
+import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+=======
+import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { settingsStoreMask } from "../secrets/session-store-mask";
+>>>>>>> 899836acd5f0
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
@@ -81,6 +94,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueuedMessageTarget,
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
@@ -108,15 +122,27 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
-import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import type { CustomEntry, ModelFallbackOf, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+<<<<<<< HEAD
 import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
+||||||| 571236a1085b
+=======
+import type { SubagentParentInputs } from "../task/persisted-revive";
+import { sessionMessagePersistenceKey } from "../session/turn-persistence";
+>>>>>>> 899836acd5f0
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+<<<<<<< HEAD
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import { RawSseMirror } from "../debug/raw-sse-buffer";
 import { RequestMonitor, type RequestTraceState } from "../session/request-trace";
+||||||| 571236a1085b
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+=======
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
+>>>>>>> 899836acd5f0
 import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -133,7 +159,13 @@ import {
 	type SessionViewState,
 	applyWirePatch,
 	meteredDelta,
+<<<<<<< HEAD
 	rebuildToolUpdate,
+||||||| 571236a1085b
+=======
+	settingsFromSource,
+	settingsSourceBase,
+>>>>>>> 899836acd5f0
 	type TokenRateUpdate,
 	toWireData,
 	type WireSessionEvent,
@@ -156,6 +188,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		streamMessage: null,
 		pendingToolCalls: [],
 		model: undefined,
+		requestedModel: undefined,
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		sessionFile: undefined,
@@ -220,6 +253,7 @@ function emptyViewState(): SessionViewState {
 		builtInTools: [],
 		pendingToolResults: [],
 		runToolCallIds: [],
+		toolCallsSettledUnseen: 0,
 		systemPrompt: [],
 		skills: [],
 		rules: null,
@@ -265,9 +299,14 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+<<<<<<< HEAD
 	/** Main agent registry the worker session uses for wake decisions. */
 	readonly agentRegistry?: AgentRegistryApi | null;
 	/** Hold the home worker alive for one awaited command; returns an idempotent release. */
+||||||| 571236a1085b
+=======
+	/** Retain the home worker for a pending command, even after the mirror closes. */
+>>>>>>> 899836acd5f0
 	readonly retainHome?: () => () => void;
 }
 
@@ -281,6 +320,98 @@ function blobs(): BlobStore {
 /** `list` without the item at `index` (unchanged when out of range). */
 function withoutIndex<T>(list: readonly T[], index: number): T[] {
 	return index < 0 || index >= list.length ? [...list] : [...list.slice(0, index), ...list.slice(index + 1)];
+}
+
+/** Messages one mirrored list holds that the other list has no equal object for yet. */
+type UnpairedMessages = Map<string, AgentMessage[]>;
+
+function addUnpaired(
+	unpaired: UnpairedMessages,
+	message: AgentMessage,
+	key = sessionMessagePersistenceKey(message),
+): void {
+	if (key === undefined) return;
+	const list = unpaired.get(key);
+	if (list) list.push(message);
+	else unpaired.set(key, [message]);
+}
+
+function isWalkedContainer(value: object): boolean {
+	if (Array.isArray(value)) return Object.getPrototypeOf(value) === Array.prototype;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function ownEnumerableSymbols(value: object): symbol[] {
+	const symbols = Object.getOwnPropertySymbols(value);
+	if (symbols.length === 0) return symbols;
+	return symbols.filter(sym => Object.prototype.propertyIsEnumerable.call(value, sym));
+}
+
+/** Strict equality without recursive stack growth for deeply nested tool results; cycles may unfold to equal trees. */
+function strictDeepEquals(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+	const stack: Array<[unknown, unknown]> = [[a, b]];
+	let seen: WeakMap<object, WeakSet<object>> | undefined;
+	let steps = 0;
+	while (stack.length > 0) {
+		const [x, y] = stack.pop()!;
+		if (Object.is(x, y)) continue;
+		if (typeof x !== "object" || x === null || typeof y !== "object" || y === null) return false;
+		if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;
+		const xArray = Array.isArray(x);
+		if (xArray !== Array.isArray(y)) return false;
+		if (!isWalkedContainer(x)) {
+			if (!Bun.deepEquals(x, y, true)) return false;
+			continue;
+		}
+		steps++;
+		if (steps > 16) {
+			if (!seen) seen = new WeakMap();
+			let mates = seen.get(x);
+			if (mates?.has(y)) continue;
+			if (!mates) {
+				mates = new WeakSet();
+				seen.set(x, mates);
+			}
+			mates.add(y);
+		}
+		if (xArray && (x as unknown[]).length !== (y as unknown[]).length) return false;
+		const xKeys = Object.keys(x);
+		const yKeys = Object.keys(y);
+		if (xKeys.length !== yKeys.length) return false;
+		const xSyms = ownEnumerableSymbols(x);
+		const ySyms = ownEnumerableSymbols(y);
+		if (xSyms.length !== ySyms.length) return false;
+		const xRec = x as Record<PropertyKey, unknown>;
+		const yRec = y as Record<PropertyKey, unknown>;
+		for (const key of xKeys) {
+			if (!Object.hasOwn(y, key) || !Object.prototype.propertyIsEnumerable.call(y, key)) return false;
+			stack.push([xRec[key], yRec[key]]);
+		}
+		for (const sym of xSyms) {
+			if (!Object.hasOwn(y, sym) || !Object.prototype.propertyIsEnumerable.call(y, sym)) return false;
+			stack.push([xRec[sym], yRec[sym]]);
+		}
+	}
+	return true;
+}
+
+/** Pair equal messages one to one by persistence key, never replacing a message with an entry's restored secrets. */
+function share(message: AgentMessage, others: UnpairedMessages, own: UnpairedMessages): AgentMessage {
+	const key = sessionMessagePersistenceKey(message);
+	if (key === undefined) return message;
+	const candidates = others.get(key);
+	const at = candidates ? candidates.findIndex(candidate => strictDeepEquals(candidate, message)) : -1;
+	const shared = at < 0 ? undefined : candidates?.[at];
+	if (shared && candidates) {
+		if (candidates.length === 1) others.delete(key);
+		else candidates.splice(at, 1);
+		return shared;
+	}
+	addUnpaired(own, message, key);
+	return message;
 }
 
 /** {@link AgentViewSession} for a session homed on a subagent worker; see the module doc. */
@@ -301,10 +432,16 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
 	readonly #retainHome: (() => () => void) | undefined;
+<<<<<<< HEAD
 	/** Releases of the home-worker holds of commands in flight. */
 	readonly #holds = new Set<() => void>();
 	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
 	readonly #abandonOn = new Set<AbortSignal>();
+||||||| 571236a1085b
+=======
+	readonly #holds = new Set<() => void>();
+	#abandonOn: AbortSignal | undefined;
+>>>>>>> 899836acd5f0
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	readonly #agentRegistry: AgentRegistryApi | undefined;
@@ -326,10 +463,21 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
+<<<<<<< HEAD
 	/** Streaming assistant message the last forwarded event carried; the next delta patches it. */
+||||||| 571236a1085b
+	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+=======
+	/** The calls of {@link #activeUpdates} whose newest update is no background job's last frame. */
+	readonly #unsettledUpdates = new Set<string>();
+	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+>>>>>>> 899836acd5f0
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
+	/** Only unmatched messages are indexed; appends never scan the mirrored history. */
+	readonly #unpairedMessages: UnpairedMessages = new Map();
+	readonly #unpairedEntries: UnpairedMessages = new Map();
 	/** Custom entries appended here and not yet echoed back by the home worker. */
 	readonly #provisional = new Set<SessionEntry>();
 	#provisionalSeq = 0;
@@ -354,6 +502,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
+		else for (const message of init.messages) addUnpaired(this.#unpairedMessages, message);
 		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
 		const mirror = this;
@@ -418,6 +567,8 @@ export class RemoteAgentSession implements AgentViewSession {
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
+			// Built here from the main-side settings: a mask is compiled regexes and never crosses threads.
+			storeMask: () => settingsStoreMask(this.settings, this.#state.cwd),
 		};
 	}
 
@@ -471,6 +622,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.model;
 	}
 
+	/** The model the session asked for; {@link model} is the route serving its runs. */
+	get requestedModel(): Model | undefined {
+		return this.#state.requestedModel;
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#state.thinkingLevel;
 	}
@@ -488,12 +644,24 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.hindsightActive;
 	}
 
-	/** Main-side equivalent of the child's settings: the mirrored main instance under the child's own overlay layers. */
+	/**
+	 * Main-side equivalent of the child's settings: the mirrored main instance under the child's own overlay layers.
+	 * Where a layer fails the check `restoreOverlay` makes, the mirrored main instance alone, with a warning: a reader
+	 * of a session's settings does not expect a throw.
+	 */
 	get settings(): Settings {
 		if (this.#settings) return this.#settings;
 		const source = this.#view.settings;
-		let settings = source.base ?? Settings.isolated();
-		for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+		let settings: Settings;
+		try {
+			settings = settingsFromSource(source);
+		} catch (error) {
+			logger.warn("Worker-homed session's settings do not restore on main; reading the main settings below them", {
+				agent: this.agentId ?? this.instanceKey,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			settings = settingsSourceBase(source);
+		}
 		this.#settings = settings;
 		return settings;
 	}
@@ -615,6 +783,21 @@ export class RemoteAgentSession implements AgentViewSession {
 		return [...this.#activeUpdates.values()];
 	}
 
+	unsettledToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
+		return [...this.#unsettledUpdates].flatMap(id => this.#activeUpdates.get(id) ?? []);
+	}
+
+	toolExecutionUpdate(toolCallId: string): ToolExecutionUpdateEvent | undefined {
+		return this.#activeUpdates.get(toolCallId);
+	}
+
+	/** Keeps `update` as its call's newest, and whether the call is still unsettled. */
+	#keepUpdate(update: ToolExecutionUpdateEvent): void {
+		this.#activeUpdates.set(update.toolCallId, update);
+		if (isSettledJobFrame(update.partialResult?.details)) this.#unsettledUpdates.delete(update.toolCallId);
+		else this.#unsettledUpdates.add(update.toolCallId);
+	}
+
 	settleInFlightMessagePersistence(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("settleInFlightMessagePersistence");
@@ -626,7 +809,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+<<<<<<< HEAD
 			includeLiveTranscript: options?.includeLiveTranscript,
+||||||| 571236a1085b
+=======
+			transcriptFromEntryId: options?.transcriptFromEntryId,
+>>>>>>> 899836acd5f0
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -687,7 +875,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
+<<<<<<< HEAD
 		options?: TemporaryModelOptions,
+||||||| 571236a1085b
+		options?: { ephemeral?: boolean },
+=======
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
+>>>>>>> 899836acd5f0
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -915,6 +1109,15 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#notify("refreshIdleMaintenance");
 	}
 
+	/**
+	 * What a cold revive of subagent `id`, a child of this session, takes from it, read on its home: its
+	 * live inputs, settings and the tools of `descriptors` its kernels define now; null when it holds no
+	 * tool session.
+	 */
+	subagentParentInputs(id: string, descriptors: readonly EvalToolDescriptor[]): Promise<SubagentParentInputs | null> {
+		return this.#command("subagentParentInputs", id, descriptors);
+	}
+
 	subscribe(listener: AgentSessionEventListener): () => void {
 		const first = this.#listeners.size === 0;
 		this.#listeners.add(listener);
@@ -956,6 +1159,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("steer", text, images, options);
 	}
 
+	/** Take back a queued message on the home worker; a session that is already gone holds none. */
+	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): Promise<boolean> {
+		if (this.#closed !== undefined) return Promise.resolve(false);
+		return this.#command("removeQueuedMessage", target, queue);
+	}
+
 	abort(options?: SessionAbortOptions): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("abort", options);
@@ -969,6 +1178,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
+<<<<<<< HEAD
 	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
 	}
@@ -981,6 +1191,15 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
 	 * aborts, every command in flight here (this dispose included, also once the home closed the
 	 * session) stops holding the home worker: their answer may never come.
+||||||| 571236a1085b
+	/** Dispose on the home worker; a session that is already gone counts as disposed. */
+	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
+		if (this.#closed !== undefined) return;
+=======
+	/**
+	 * Dispose on the home worker. When the lifecycle stops waiting, release the holds for this
+	 * dispose and any other pending commands, even if the mirror has already closed.
+>>>>>>> 899836acd5f0
 	 */
 	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
 		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
@@ -998,6 +1217,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#dropHolds();
 			return;
 		}
+<<<<<<< HEAD
 		if (this.#holds.size === 0 || this.#abandonOn.has(wait)) return;
 		this.#abandonOn.add(wait);
 		wait.addEventListener("abort", this.#dropHolds, { once: true });
@@ -1013,6 +1233,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		for (const wait of this.#abandonOn) wait.removeEventListener("abort", this.#dropHolds);
 		this.#abandonOn.clear();
 	}
+||||||| 571236a1085b
+=======
+		if (this.#holds.size === 0 || this.#abandonOn) return;
+		this.#abandonOn = wait;
+		wait.addEventListener("abort", this.#dropHolds, { once: true });
+	}
+
+	readonly #dropHolds = (): void => {
+		for (const release of this.#holds) release();
+		this.#holds.clear();
+		this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+		this.#abandonOn = undefined;
+	};
+>>>>>>> 899836acd5f0
 
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<PublishedSessionState>): void {
@@ -1038,8 +1272,18 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
-		if (delta.kind === "replace") this.#messages.length = 0;
-		for (const message of delta.messages) this.#messages.push(message);
+		if (delta.kind === "replace") {
+			// The replaced messages go, so every message entry's object is unpaired again.
+			this.#messages.length = 0;
+			this.#unpairedMessages.clear();
+			this.#unpairedEntries.clear();
+			for (const entry of this.#entries) {
+				if (entry.type === "message") addUnpaired(this.#unpairedEntries, entry.message);
+			}
+		}
+		for (const message of delta.messages) {
+			this.#messages.push(share(message, this.#unpairedEntries, this.#unpairedMessages));
+		}
 	}
 
 	/**
@@ -1052,7 +1296,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
-		for (const update of state.activeToolExecutionUpdates) this.#activeUpdates.set(update.toolCallId, update);
+		this.#unsettledUpdates.clear();
+		for (const update of state.activeToolExecutionUpdates) this.#keepUpdate(update);
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
@@ -1069,15 +1314,45 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
+		if (patch.toolCallsSettledUnseen !== undefined) this.#settleUnseenUpdates();
 		this.#syncViewDerived(patch);
 		if (this.#view.compactionSpeculation !== prevSpeculation) {
 			this.#emitSpeculationChange();
 		}
 	}
 
+	/**
+	 * Drops the frames the worker session dropped as it came back to its agent: the forwarded stream carried none of
+	 * the events it missed, so this mirror holds the same stale frames, which the same rule finds from the worker's
+	 * executing calls (sent in the state patch before this view patch) and the job manager both sides read.
+	 */
+	#settleUnseenUpdates(): void {
+		const settled = callsSettledUnseen(
+			this.#unsettledUpdates,
+			id => this.#activeUpdates.get(id),
+			this.#pendingToolCalls,
+			this.getAsyncJobSnapshot()?.running ?? [],
+		);
+		for (const id of settled) {
+			this.#unsettledUpdates.delete(id);
+			this.#activeUpdates.delete(id);
+		}
+	}
+
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
+		if (delta.kind === "replace") {
+			// The replaced entries go, so every message's object is unpaired again.
+			this.#unpairedEntries.clear();
+			this.#unpairedMessages.clear();
+			for (const message of this.#messages) addUnpaired(this.#unpairedMessages, message);
+		}
+		for (const entry of delta.entries) {
+			if (entry.type === "message") {
+				entry.message = share(entry.message, this.#unpairedMessages, this.#unpairedEntries);
+			}
+		}
 		if (delta.kind === "append" && this.#provisional.size === 0) {
 			for (const entry of delta.entries) {
 				this.#entries.push(entry);
@@ -1085,6 +1360,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			}
 			return;
 		}
+		// Provisional entries are custom entries: dropping them leaves no message unpaired.
 		const kept = delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry));
 		this.#provisional.clear();
 		this.#entries = [...kept, ...delta.entries];
@@ -1147,7 +1423,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/**
 	 * Bridge only: the home closed the session or died. The mirror keeps its
 	 * last data, reports idle to run-state subscribers that saw it running,
-	 * and drops every listener.
+	 * and drops every listener and what it kept to pair the deltas it no longer applies.
 	 */
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;
@@ -1165,6 +1441,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.rawSseDebugBuffer.close();
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
+		this.#unpairedMessages.clear();
+		this.#unpairedEntries.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
@@ -1214,10 +1492,11 @@ export class RemoteAgentSession implements AgentViewSession {
 				this.#state = { ...this.#state, streamMessage: null };
 				return;
 			case "tool_execution_update":
-				this.#activeUpdates.set(event.toolCallId, event);
+				this.#keepUpdate(event);
 				return;
 			case "tool_execution_end":
 				this.#activeUpdates.delete(event.toolCallId);
+				this.#unsettledUpdates.delete(event.toolCallId);
 				return;
 		}
 	}
@@ -1269,17 +1548,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#entryIndex.insert(entry);
 	}
 
-	/** Nearest main-thread session up the registry's parent chain, else the main agent's. */
+	/** Nearest main-thread session among the agent's recorded ancestors, else the main agent's. */
 	#mainAncestor(): AgentSession | undefined {
 		const registry = AgentRegistry.global();
-		const seen = new Set<string>();
-		let id = this.agentId === undefined ? undefined : registry.get(this.agentId)?.parentId;
-		while (id !== undefined && !seen.has(id)) {
-			seen.add(id);
-			const ref = registry.get(id);
-			const session = ref?.session;
+		const ref = this.agentId === undefined ? undefined : registry.get(this.agentId);
+		for (const id of agentAncestors(registry, ref)) {
+			const session = registry.get(id)?.session;
 			if (session && isLocalAgentSession(session)) return session;
-			id = ref?.parentId;
 		}
 		const main = registry.get(MAIN_AGENT_ID)?.session;
 		return main && isLocalAgentSession(main) ? main : undefined;
@@ -1357,9 +1632,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
+<<<<<<< HEAD
 		// The bridge's hold on the home worker ends when the session's dispose begins, so a `dispose`
 		// reply always comes after it: without a hold of its own, the last session's dispose leaves
 		// the worker unref'd and the process exits with the call pending.
+||||||| 571236a1085b
+=======
+		// The home sends `closed` before its dispose reply, so the open-session hold can end while this awaits.
+>>>>>>> 899836acd5f0
 		const release = this.#retainHome?.();
 		if (release) this.#holds.add(release);
 		try {
@@ -1371,7 +1651,15 @@ export class RemoteAgentSession implements AgentViewSession {
 			if (release) {
 				this.#holds.delete(release);
 				release();
+<<<<<<< HEAD
 				if (this.#holds.size === 0) this.#unwatchAbandon();
+||||||| 571236a1085b
+=======
+				if (this.#holds.size === 0) {
+					this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+					this.#abandonOn = undefined;
+				}
+>>>>>>> 899836acd5f0
 			}
 		}
 	}

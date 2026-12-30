@@ -21,7 +21,9 @@
  * ({@link prewarmSubagentWorker}), and terminates after `idleMs` with neither
  * runs nor resident sessions. {@link subagentWorkerPool} returns the
  * process-wide pool, or `undefined` when worker mode is off (subagents then run
- * in-process); `task.workerThreads` is read live on every placement.
+ * in-process); `task.workerThreads` is read live on every placement. Each
+ * placement and each worker exit the pool observes writes one debug record
+ * with the runs in flight and the live workers.
  */
 import type * as WorkerThreads from "node:worker_threads";
 
@@ -36,6 +38,7 @@ import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
 import type { MainThreadLink, SubagentWorkerInit } from "./protocol";
@@ -143,6 +146,7 @@ export class SubagentWorker implements WorkerPeer {
 	readonly #options: SubagentWorkerOptions;
 	readonly #replyPort: MessagePort;
 	readonly #handshake = Promise.withResolvers<void>();
+	readonly #ended = Promise.withResolvers<void>();
 	#runs = 0;
 	#holds = 0;
 	#booted = false;
@@ -188,7 +192,10 @@ export class SubagentWorker implements WorkerPeer {
 			this.#die(`worker crashed: ${message}`);
 		});
 		worker.addEventListener("messageerror", () => this.#die("worker sent an undeliverable message"));
-		worker.addEventListener("close", event => this.#die(`worker exited with code ${event.code}`));
+		worker.addEventListener("close", event => {
+			this.#die(`worker exited with code ${event.code}`);
+			this.#ended.resolve();
+		});
 		this.#handshake.promise.catch(() => {});
 		this.ready = this.#start(channel.port2, counter);
 		// Callers that never await `ready` must not turn a failed start into an unhandled rejection.
@@ -200,7 +207,13 @@ export class SubagentWorker implements WorkerPeer {
 		return this.#runs;
 	}
 
+<<<<<<< HEAD
 	/** Runs plus holds ({@link retain}); a worker at 0 is idle. */
+||||||| 571236a1085b
+	/** Runs plus resident holds ({@link retain}); a worker at 0 is idle. */
+=======
+	/** Runs plus holds for open sessions or awaited calls ({@link retain}). A worker at 0 is idle. */
+>>>>>>> 899836acd5f0
 	get load(): number {
 		return this.#runs + this.#holds;
 	}
@@ -221,9 +234,27 @@ export class SubagentWorker implements WorkerPeer {
 	}
 
 	/**
+<<<<<<< HEAD
 	 * Hold the worker for a resident (an open session, a revive) or for a call main awaits here (a
 	 * command to a session homed here, an agent's release hook): keeps it and the process alive and
 	 * its idle shutdown off, without counting for placement. The release fn is idempotent.
+||||||| 571236a1085b
+	 * Hold the worker for a resident (an open session, a revive): keeps it and the process
+	 * alive and its idle shutdown off, without counting for placement. The release fn is idempotent.
+=======
+	 * Settles once the worker's thread has stopped, after {@link terminate} or its own exit: Bun
+	 * stops the thread after `terminate()` returns, and the descriptors it opened (its session
+	 * leases among them) close only then. See {@link WorkerPeer.ended}.
+	 */
+	get ended(): Promise<void> {
+		return this.#ended.promise;
+	}
+
+	/**
+	 * Keep the worker and process alive and defer idle shutdown for an open session or an awaited call,
+	 * such as a session command, release hook, or revive. The hold does not count toward placement.
+	 * The returned release is idempotent.
+>>>>>>> 899836acd5f0
 	 */
 	retain(): () => void {
 		this.#holds++;
@@ -406,8 +437,11 @@ export class SubagentWorkerPool {
 	place(): SubagentPlacement {
 		if (this.#disposed) throw new Error("Subagent worker pool is disposed");
 		const worker = this.#select();
-		if (!worker) return { worker: undefined, release: this.beginMainRun() };
-		return { worker, release: worker.beginRun() };
+		const placement: SubagentPlacement = worker
+			? { worker, release: worker.beginRun() }
+			: { worker: undefined, release: this.beginMainRun() };
+		this.#logPlacement(worker?.threadId ?? "main");
+		return placement;
 	}
 
 	/** Wait until `placement`'s worker is ready; a failed start releases the placement and rejects. */
@@ -520,6 +554,18 @@ export class SubagentWorkerPool {
 		return onMain ? undefined : least;
 	}
 
+	/** One debug record per placement: where the run went, then the runs in flight on main and on each live worker. */
+	#logPlacement(where: ThreadId): void {
+		const workerRuns: Record<string, number> = {};
+		for (const [id, worker] of this.#workers) workerRuns[id] = worker.runs;
+		logger.debug("Subagent run placed", {
+			where,
+			mainRuns: this.#mainRuns,
+			workerRuns,
+			liveWorkers: this.#workers.size,
+		});
+	}
+
 	/** Start a worker; `warm` ones run the configured warm-up before they report ready. */
 	#spawn(warm: boolean): SubagentWorker {
 		const worker = new SubagentWorker({
@@ -549,6 +595,7 @@ export class SubagentWorkerPool {
 
 	#onExit(worker: SubagentWorker, reason: string): void {
 		this.#workers.delete(worker.threadId);
+		logger.debug("Subagent worker exited", { threadId: worker.threadId, reason, liveWorkers: this.#workers.size });
 		const timer = this.#idleTimers.get(worker.threadId);
 		if (timer) {
 			clearTimeout(timer);
@@ -574,7 +621,14 @@ let testPool: SubagentWorkerPool | undefined;
  * The process-wide pool when worker mode is on: main thread, `task.workerThreads > 0`,
  * and a CLI worker host (or a pool injected by tests). `undefined` means run subagents in-process.
  */
-export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | undefined {
+export function subagentWorkerPool(
+	settings: Settings,
+	storage: SessionStorage = defaultSessionStorage(),
+): SubagentWorkerPool | undefined {
+	if (!storage.crossesWorkerBoundary) {
+		logger.debug("Session storage cannot cross the worker boundary; subagent runs inline");
+		return undefined;
+	}
 	if (testPool) return testPool;
 	if (!isMainThread() || workerHostEntry() === null || cfgTaskWorkerThreads.get(settings) <= 0) return undefined;
 	processPoolSettings = settings;

@@ -23,6 +23,7 @@ import {
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
+	type AsyncJobRunContext,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
@@ -107,6 +108,7 @@ class JobFeedMirror implements JobWidgetInputs {
 	apply(delta: JobFeedDelta, final = false): void {
 		if (delta.pids) this.pids = delta.pids;
 		if (delta.brief) this.#brief = delta.brief;
+		for (const id of delta.gone ?? []) this.#sources.delete(id);
 		for (const source of delta.sources ?? []) {
 			let mirror = this.#sources.get(source.id);
 			if (!mirror || source.reset) {
@@ -134,6 +136,10 @@ class JobFeedMirror implements JobWidgetInputs {
 		return this.#brief;
 	}
 }
+
+/** Each worker registration's row identity, independent of its display id. */
+const registrationIds = new WeakMap<AsyncJob, number>();
+let nextRegistrationId = 1;
 
 /** Cloneable projection of a main job row. */
 export function toJobWire(job: AsyncJob): AsyncJobWire {
@@ -183,6 +189,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 				}
 			: undefined,
 		hasWidgetInputs: job.widgetInputs !== undefined,
+		registrationId: registrationIds.get(job),
 	};
 }
 
@@ -205,6 +212,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		id: options?.id,
 		slug: options?.slug,
 		ownerId: options?.ownerId,
+		messageFailureOwners: options?.messageFailureOwners,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
 		queued: options?.queued,
@@ -216,6 +224,29 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		widgetInputs: feed?.widgetInputs,
 	};
 	return result;
+}
+
+/**
+ * Exported callbacks reach the row and feed only until the worker's run settles.
+ * A worker may retain its context afterwards; revoked callbacks keep no row and do nothing.
+ */
+function workerRunContext(ctx: AsyncJobRunContext, feed: JobFeedMirror | undefined) {
+	let live: { readonly ctx: AsyncJobRunContext; readonly feed: JobFeedMirror | undefined } | undefined = { ctx, feed };
+	const wire: WireRunContext = {
+		jobId: ctx.jobId,
+		signal: toWireSignal(ctx.signal),
+		reportProgress: async (text, details) => {
+			await live?.ctx.reportProgress(text, details);
+		},
+		markRunning: () => live?.ctx.markRunning(),
+		pushFeed: feed ? delta => live?.feed?.apply(delta, true) : undefined,
+	};
+	return {
+		wire,
+		revoke: () => {
+			live = undefined;
+		},
+	};
 }
 
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
@@ -269,8 +300,14 @@ function serveManager(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
+		onDeliverySettled: (manager, listener) =>
+			subscriptions.track(
+				threadId,
+				manager.onDeliverySettled(() => ignoreSettle(listener())),
+			),
 		register: (manager, type, label, run, options) => {
 			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
+<<<<<<< HEAD
 			const opts = mainRegisterOptions(options, feed);
 			const release = options?.outputs && peer.retain?.();
 			const stop = release && subscriptions.track(threadId, release);
@@ -304,12 +341,51 @@ function serveManager(
 				stop?.();
 				throw error;
 			}
+||||||| 571236a1085b
+			return manager.register(
+				type,
+				label,
+				ctx => {
+					const wire: WireRunContext = {
+						jobId: ctx.jobId,
+						signal: toWireSignal(ctx.signal),
+						reportProgress: ctx.reportProgress,
+						markRunning: ctx.markRunning,
+						pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
+					};
+					return run(wire);
+				},
+				mainRegisterOptions(options, feed),
+			);
+=======
+			const id = manager.register(
+				type,
+				label,
+				async ctx => {
+					const context = workerRunContext(ctx, feed);
+					try {
+						return await run(context.wire);
+					} finally {
+						context.revoke();
+					}
+				},
+				mainRegisterOptions(options, feed),
+			);
+			const registrationId = nextRegistrationId++;
+			const job = manager.getJob(id);
+			if (job) {
+				registrationIds.set(job, registrationId);
+				const onDiscard = options?.onDiscard;
+				if (onDiscard) manager.onForegroundDiscard(job, () => ignoreSettle(onDiscard(id, registrationId)));
+			}
+			return { id, registrationId };
+>>>>>>> 899836acd5f0
 		},
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
 		publishFailed: (manager, type, label, errorText, options) =>
 			manager.publishFailed(type, label, errorText, options),
-		cancel: (manager, id, filter) => manager.cancel(id, filter),
+		cancel: (manager, id, filter, reason) => manager.cancel(id, filter, fromWireReason(reason)),
 		getJob: (manager, id) => {
 			const job = manager.getJob(id);
 			return job ? toJobWire(job) : undefined;
@@ -346,7 +422,8 @@ function serveManager(
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
-		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt) => manager.cancelAndReapOwnerJobs(ownerId, deadlineAt),
+		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt, reason) =>
+			manager.cancelAndReapOwnerJobs(ownerId, deadlineAt, fromWireReason(reason)),
 		drainDeliveries: (manager, options) => manager.drainDeliveries(options),
 		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),

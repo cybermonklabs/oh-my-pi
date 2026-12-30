@@ -32,7 +32,8 @@ import type { PendingWake } from "../session/owner-wake";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
-import type { OverlayLayers, Settings } from "../config/settings";
+import { type OverlayLayers, Settings } from "../config/settings";
+import type { EvalToolDescriptor } from "../eval/types";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
@@ -53,7 +54,12 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+<<<<<<< HEAD
 	HeadReload,
+||||||| 571236a1085b
+=======
+	QueuedMessageTarget,
+>>>>>>> 899836acd5f0
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
@@ -65,13 +71,26 @@ import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
+<<<<<<< HEAD
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { TranscriptViewOptions } from "../session/transcript-view";
+||||||| 571236a1085b
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+=======
+import type {
+	ModelFallbackOf,
+	ModelUsageRecord,
+	SessionSpend,
+	UsageStatistics,
+	WritableEntry,
+} from "../session/session-entries";
+import type { SubagentParentInputs } from "../task/persisted-revive";
+>>>>>>> 899836acd5f0
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { TokenRateSnapshot } from "../utils/token-rate";
-import type { RemoteObject, RpcMethod } from "./rpc";
+import { isRpcProxy, type RemoteObject, type RpcMethod } from "./rpc";
 
 /**
  * What main's `TokenRateMirror` of a watched session lacks after a forwarded
@@ -254,7 +273,10 @@ export interface SessionMirrorState {
 	isPaused: boolean;
 	streamMessage: AgentMessage | null;
 	pendingToolCalls: string[];
+	/** The route serving the session's runs (`AgentSession.model`). */
 	model: Model | undefined;
+	/** The model the session asked for (`AgentSession.requestedModel`). */
+	requestedModel: Model | undefined;
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
@@ -307,10 +329,13 @@ export type SessionMessagesDelta =
 /** Run-state transition reported by `subscribeRunState`. */
 export type SessionRunState = "running" | "idle";
 
-/** Change to a mirrored session entry list. */
+/**
+ * Change to a mirrored session entry list. Each entry is a structured clone the receiver owns (`postMessage`): it
+ * keeps no cold mark, a symbol-keyed slot no clone copies, so a write to it is no write to a session manager's entry.
+ */
 export type SessionEntriesDelta =
-	| { readonly kind: "append"; readonly entries: SessionEntry[] }
-	| { readonly kind: "replace"; readonly entries: SessionEntry[] };
+	| { readonly kind: "append"; readonly entries: WritableEntry[] }
+	| { readonly kind: "replace"; readonly entries: WritableEntry[] };
 
 /**
  * Where a worker session's settings come from: the main instance its worker
@@ -323,6 +348,33 @@ export interface SessionSettingsSource {
 	readonly layers: OverlayLayers[];
 }
 
+/** Worker side: the main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
+export function sessionSettingsSource(settings: Settings): SessionSettingsSource {
+	const layers: OverlayLayers[] = [];
+	let current: Settings | undefined = settings;
+	while (current && !isRpcProxy(current)) {
+		layers.push(current.overlayLayers());
+		current = current.overlayParent();
+	}
+	layers.reverse();
+	return { base: current ?? null, layers };
+}
+
+/** Main side: the main instance the worker-local layers of `source` apply over; an isolated one where it names none. */
+export function settingsSourceBase(source: SessionSettingsSource): Settings {
+	return source.base ?? Settings.isolated();
+}
+
+/**
+ * Main side: the settings `source` describes, each worker-local layer restored over its main base.
+ *
+ * @throws Error where a layer fails the check `restoreOverlay` makes.
+ */
+export function settingsFromSource(source: SessionSettingsSource): Settings {
+	let settings = settingsSourceBase(source);
+	for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+	return settings;
+}
 /** User-authored queued messages in queue order, as `popLastQueuedMessage` restores them. */
 export interface SessionRestorableQueue {
 	readonly steering: SessionQueuedEntry[];
@@ -394,6 +446,11 @@ export interface SessionViewState {
 	 * starts a watch; main keeps it current from the forwarded event stream.
 	 */
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
+	/**
+	 * `AgentSession.toolCallsSettledUnseen`: the worker session dropped the frames of calls that ended while it was
+	 * away from its agent, whose events main saw none of either; main drops its own such frames when it moves.
+	 */
+	toolCallsSettledUnseen: number;
 }
 
 /** Payload of {@link SessionBridgeProtocol.opened}. */
@@ -417,6 +474,8 @@ export interface SessionOpened {
 export interface SessionAbortOptions {
 	goalReason?: "interrupted" | "internal";
 	reason?: string;
+	/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+	cutOff?: boolean;
 	preserveCompaction?: boolean;
 	deliverQueuedMessages?: boolean;
 	detachTools?: boolean;
@@ -430,6 +489,7 @@ export interface SessionAbortOptions {
 export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
+	removeQueuedMessage: RpcMethod<[target: QueuedMessageTarget, queue: "steering" | "followUp"], boolean>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
@@ -461,7 +521,17 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
+<<<<<<< HEAD
 		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: TemporaryModelOptions],
+||||||| 571236a1085b
+		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+=======
+		[
+			model: Model,
+			thinkingLevel?: ConfiguredThinkingLevel,
+			options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
+		],
+>>>>>>> 899836acd5f0
 		void
 	>;
 	cycleRoleModels: RpcMethod<
@@ -474,6 +544,7 @@ export type SessionHostProtocol = {
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;
 	refreshIdleMaintenance: RpcMethod<[], void>;
+<<<<<<< HEAD
 	/** Fail the session's live request as a stream stall (the mirror's F5 / Abort & retry). */
 	restartRequest: RpcMethod<[], void>;
 	/** Forward the session's raw SSE capture to `sink` until the returned callable stops it. */
@@ -482,6 +553,18 @@ export type SessionHostProtocol = {
 	rawSseText: RpcMethod<[], string>;
 	/** Render the session's full branch transcript on its home thread. */
 	renderTranscript: RpcMethod<[options: TranscriptViewOptions], string>;
+||||||| 571236a1085b
+=======
+	/**
+	 * A cold revive of subagent `id`, a child of this live session: the inputs it takes from this
+	 * session, with the tools of `descriptors` this session's kernels define now; null when the session
+	 * holds no tool session.
+	 */
+	subagentParentInputs: RpcMethod<
+		[id: string, descriptors: readonly EvalToolDescriptor[]],
+		SubagentParentInputs | null
+	>;
+>>>>>>> 899836acd5f0
 };
 
 /** One event and the meter update to apply before exposing it to main's subscribers. */
@@ -522,6 +605,8 @@ export type SessionBridgeProtocol = {
 	claimQueued: RpcMethod<[key: string, ids: string[]], string[]>;
 	entries: RpcMethod<[key: string, delta: SessionEntriesDelta], void>;
 	closed: RpcMethod<[key: string], void>;
+	/** Whether main still has an open local session or worker mirror for this handle. */
+	isOpen: RpcMethod<[session: AgentSessionHandle], boolean>;
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	renderTranscript: RpcMethod<[session: AgentSessionHandle, options: TranscriptViewOptions], string | null>;
@@ -530,6 +615,10 @@ export type SessionBridgeProtocol = {
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
+	removeQueuedMessage: RpcMethod<
+		[session: AgentSessionHandle, target: QueuedMessageTarget, queue: "steering" | "followUp"],
+		boolean
+	>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
@@ -558,6 +647,7 @@ export const SESSION_STATE_READERS: {
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],
 	model: session => toWireData(session.model),
+	requestedModel: session => toWireData(session.requestedModel),
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,
