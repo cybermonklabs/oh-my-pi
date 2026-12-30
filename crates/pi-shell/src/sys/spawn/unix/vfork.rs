@@ -686,8 +686,10 @@ static REAPER: Mutex<u32> = Mutex::new(0);
 /// the process's first launcher had (its syscall filter), so it can wait
 /// where a launcher started later, under a filter that refuses its waits,
 /// cannot; and from its start it blocks the host's signals as an idle
-/// launcher does ([`spawn_blocked`]).
-fn start_reaper() -> io::Result<()> {
+/// launcher does ([`spawn_blocked`]). Fails where the calling thread could
+/// not get its own mask back after the start: the reaper runs, and is the
+/// process's.
+pub(super) fn start_reaper() -> io::Result<()> {
 	let mut started = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
 	let process = std::process::id();
 	if *started != process {

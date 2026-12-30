@@ -4474,6 +4474,65 @@ mod refused_calls {
 		);
 	}
 
+	/// The process's reapers (its threads named `omp-reap`) once one runs: a
+	/// std thread names itself after it starts, so the count waits for the
+	/// name, [`SETTLE`] at most.
+	fn reapers() -> usize {
+		let deadline = Instant::now() + SETTLE;
+		while threads_named("omp-reap") == 0 && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(5));
+		}
+		threads_named("omp-reap")
+	}
+
+	/// Failure mode: the reaper's start (`vfork::start_reaper`) cannot give
+	/// the spawning thread its mask back ([`refuse_restore`]), and passes. A
+	/// row through `vfork::prepare` cannot tell: the launcher's start after
+	/// it fails on its own refused return. The reaper's start fails with
+	/// the error itself; the reaper runs, and is the process's only one.
+	#[test]
+	fn the_reapers_own_refused_return_of_the_mask_fails_its_start() {
+		if !alone("the_reapers_own_refused_return_of_the_mask_fails_its_start") {
+			return;
+		}
+		let syscall = libc_syscall();
+		let started = under(false, |stack| refuse_restore(stack, syscall), vfork::start_reaper);
+		assert_ne!(
+			started.mask & (1 << (libc::SIGTRAP - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask after the reaper's start"
+		);
+		assert_eq!(
+			(
+				started
+					.result
+					.as_ref()
+					.err()
+					.and_then(io::Error::raw_os_error),
+				reapers()
+			),
+			(Some(REFUSED), 1),
+			"the reaper's start ({:?}), then the process's reapers",
+			started.result
+		);
+	}
+
+	/// Control for the row above: the same filter with calls only from the
+	/// first page refuses nothing, so the reaper starts, it is the process's
+	/// only one, and the starting thread gets its mask back.
+	#[test]
+	fn the_reapers_start_under_a_filter_that_refuses_nothing_passes() {
+		if !alone("the_reapers_start_under_a_filter_that_refuses_nothing_passes") {
+			return;
+		}
+		let started = under(false, |stack| refuse_restore(stack, 0..4096), vfork::start_reaper);
+		assert_eq!(
+			(started.result.as_ref().map_err(io::Error::raw_os_error), reapers(), started.mask),
+			(Ok(&()), 1, THREAD_MASK),
+			"the reaper's start, the process's reapers, and the starting thread's mask"
+		);
+	}
+
 	/// Failure mode: the program starts without a limit its child could not
 	/// set, or the child sets it through musl's `setrlimit`, which answers
 	/// `prlimit64`'s `ENOSYS` with `__synccall`: the threads' lock, taken in
