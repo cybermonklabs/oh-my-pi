@@ -1142,6 +1142,76 @@ describe("MarketplaceManager", () => {
 		expect(fs.existsSync(projectEntry.installPath)).toBe(false);
 	});
 
+	const helloCopies = () =>
+		fs
+			.readdirSync(path.join(root, "cache", "plugins"))
+			.filter(name => name.startsWith("test-marketplace___hello-plugin___"))
+			.sort();
+
+	it.each<[string, () => Promise<unknown>]>([
+		["of a plugin installed in both scopes", async () => {}],
+		[
+			"after three forced reinstalls",
+			async () => {
+				for (let i = 0; i < 3; i++) await installHello({ scope: "user", force: true });
+			},
+		],
+		[
+			"after an upgrade across both scopes",
+			async () => {
+				await setPluginJsonVersion("2.0.0");
+				await manager.upgradePluginAcrossScopes(HELLO);
+			},
+		],
+	])("uninstall from every scope removes every cached copy %s", async (_label, change) => {
+		await installHelloIn("user", "project");
+		await change();
+		expect(helloCopies().length).toBeGreaterThan(0);
+
+		await manager.uninstallPlugin(HELLO, "user");
+		const kept = (await registered("project"))?.[0].installPath;
+		expect(kept !== undefined && fs.existsSync(kept)).toBe(true);
+		expect(fs.realpathSync(path.join(root, "project", "node_modules", "hello-plugin"))).toBe(
+			fs.realpathSync(kept as string),
+		);
+
+		await manager.uninstallPlugin(HELLO, "project");
+		expect(helloCopies()).toEqual([]);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"uninstall keeps another plugin's cache copy and a link spelled like a copy",
+		async () => {
+			await installHelloIn("user");
+			const cacheDir = path.join(root, "cache", "plugins");
+			fs.mkdirSync(path.join(cacheDir, "test-marketplace___hello-plugin-extra___1.0.0"));
+			const outside = fs.mkdtempSync(path.join(root, "outside-"));
+			fs.symlinkSync(outside, path.join(cacheDir, "test-marketplace___hello-plugin___1.0.0@abcdef"), "dir");
+
+			await manager.uninstallPlugin(HELLO, "user");
+			expect(fs.readdirSync(cacheDir).sort()).toEqual([
+				"test-marketplace___hello-plugin-extra___1.0.0",
+				"test-marketplace___hello-plugin___1.0.0@abcdef",
+			]);
+			expect(fs.existsSync(outside)).toBe(true);
+		},
+	);
+
+	it("uninstall keeps another version's copy that a project missing from the index still uses", async () => {
+		const [projectEntry] = await installHelloIn("project");
+		// Model a project install predating the user-level index.
+		fs.unlinkSync(path.join(root, "project_registries.json"));
+		await setPluginJsonVersion("2.0.0");
+		const outside = createManager(root);
+		await outside.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+
+		await outside.uninstallPlugin(HELLO, "user");
+		expect(helloCopies()).toEqual([path.basename(projectEntry.installPath)]);
+		expect(fs.realpathSync(path.join(root, "project", "node_modules", "hello-plugin"))).toBe(
+			fs.realpathSync(projectEntry.installPath),
+		);
+	});
+
 	it("keeps a previous same-version copy for a project missing from the index", async () => {
 		const source = namedMarketplace(path.join(root, "unindexed"), "unindexed-market", "widget");
 		const contents = path.join(source, "plugins", "widget", "contents.txt");

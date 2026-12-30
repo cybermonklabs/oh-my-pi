@@ -72,6 +72,27 @@ export function getPublishedCacheVersion(prefix: string, cachePath: string): str
 	return isValidVersionForCache(version) ? version : undefined;
 }
 
+/** Every published copy (legacy path or generation) of every version of this exact marketplace plugin. */
+export async function listPublishedCachePaths(
+	cacheDir: string,
+	marketplace: string,
+	pluginName: string,
+): Promise<string[]> {
+	const prefix = path.resolve(getCachedPluginPrefix(cacheDir, marketplace, pluginName));
+	const root = path.dirname(prefix);
+	let entries: nodeFs.Dirent[];
+	try {
+		entries = await fs.readdir(root, { withFileTypes: true });
+	} catch (err) {
+		if (isEnoent(err)) return [];
+		throw err;
+	}
+	return entries
+		.filter(entry => entry.isDirectory())
+		.map(entry => path.join(root, entry.name))
+		.filter(copy => getPublishedCacheVersion(prefix, copy) !== undefined);
+}
+
 /** Use the requested spelling so the filesystem decides whether case aliases. */
 function generationPath(entry: nodeFs.Dirent, canonicalPath: string, basename: string): string | undefined {
 	if (!entry.isDirectory()) return undefined;
