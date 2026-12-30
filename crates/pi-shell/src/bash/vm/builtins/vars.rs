@@ -690,6 +690,28 @@ fn assign_random(
 	Ok(true)
 }
 
+/// bash's `sv_path` (`phash_flush`): an assignment to `PATH` empties the
+/// command hash table, since it changes which file a bare name runs. On
+/// Windows `PATHEXT` changes the same answer, so it empties the table too.
+/// Both assignment paths call this: the edit in place of an existing plain
+/// variable ([`assign_in_place`]) and the general one.
+fn flush_search_hash(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<(), Diag> {
+	let windows = k.engine.config().platform == crate::bash::ids::Platform::Windows;
+	if name != b"PATH" && !(windows && name == b"PATHEXT") {
+		return Ok(());
+	}
+	if let Err(e) = super::names::flush_hash(&mut k.root, cx.store, vp) {
+		k.fail(e);
+		return Err(Diag::StoreFailed);
+	}
+	Ok(())
+}
+
 /// [`set_value`] once name references are resolved.
 fn set_value_plain(
 	k: &mut Kernel,
@@ -821,6 +843,8 @@ fn set_value_plain(
 		}
 	}
 	let Some(value) = assign_in_place(k, cx, vp, lhs, value, level)? else {
+		// The in-place edit is an assignment too: it runs the same hook.
+		flush_search_hash(k, cx, vp, name)?;
 		return Ok(());
 	};
 	let cur = current(k, cx, vp, name, level)?;
@@ -1073,12 +1097,7 @@ fn set_value_plain(
 	}
 	state::store_var(&mut k.root, cx.store, vp, name, Some(var), level);
 	emit_assignment(k, cx, vp, name, level);
-	if name == b"PATH"
-		&& let Err(e) = super::names::flush_hash(&mut k.root, cx.store, vp)
-	{
-		k.fail(e);
-		return Err(Diag::StoreFailed);
-	}
+	flush_search_hash(k, cx, vp, name)?;
 	if let Some(v) = dollar0 {
 		let rec = Some(Record::Misc(v));
 		state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::Dollar0), rec);
@@ -3605,6 +3624,31 @@ fn subscript_end(s: &[u8], mut i: usize, flat: bool) -> Option<usize> {
 	None
 }
 
+/// bash's `stupidly_hack_special_variables` runs for a name that held no
+/// value either, so `unset PATH` empties the command hash table whether
+/// or not `PATH` was set: bash 5.2.37 answers 127 for a `hash -p` entry
+/// after `unset PATH; hash -p … ; unset PATH`. zsh 5.9 keeps that entry,
+/// and zsh's own unset path leaves it, so only the bash dialect empties
+/// it here. `unset -f` names a function and chooses no file.
+///
+/// # Errors
+/// [`Need`] when the store fails.
+fn flush_absent_search_var(
+	ctx: &mut Ctx<'_, '_>,
+	name: &[u8],
+	function_only: bool,
+) -> Result<(), Need> {
+	let windows = ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows;
+	if ctx.vp.mode.dialect() != crate::bash::ids::Dialect::Bash
+		|| function_only
+		|| (name != b"PATH" && !(windows && name == b"PATHEXT"))
+	{
+		return Ok(());
+	}
+	super::names::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
+	Ok(())
+}
+
 /// `unset [-fvn] name …`.
 pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let o = match opts(ctx, args, b"fvn", b"", false) {
@@ -3750,10 +3794,14 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			continue;
 		}
 		if var.is_none() && !o.has(b'v') && !o.has(b'n') && index.is_none() {
+			flush_absent_search_var(ctx, name, o.has(b'f'))?;
 			status |= unset_function(ctx, name)?;
 			continue;
 		}
 		let Some((attrs, assoc, scalar, next)) = var else {
+			if index.is_none() {
+				flush_absent_search_var(ctx, name, o.has(b'f'))?;
+			}
 			continue;
 		};
 		// `unset -n` acts on a name reference only (bash
@@ -3779,7 +3827,10 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					state::UnsetKeeps::OwnLocals
 				};
 				state::unset_var(&mut ctx.k.root, ctx.cx.store, ctx.vp, name, keeps);
-				if name == b"PATH" {
+				if name == b"PATH"
+					|| (ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows
+						&& name == b"PATHEXT")
+				{
 					super::names::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
 				}
 				if is_posix_var(name) {

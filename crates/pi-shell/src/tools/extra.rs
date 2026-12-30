@@ -70,8 +70,8 @@ use tokio_util::sync::CancellationToken;
 use super::{Child, ToolConfig, Turn};
 use crate::{
 	bash::{
-		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, RunId, RunStdio, Script, ShellApi,
-		ToolCall, VprocSel,
+		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script,
+		ShellApi, ToolCall, VprocSel, names_a_path,
 	},
 	extras::Done,
 	sys::StdFile,
@@ -179,9 +179,10 @@ impl Extra {
 			let too_long = call.too_long_to_caller.then(|| Arc::new(AtomicI32::new(0)));
 			invocation.too_long_to_caller.clone_from(&too_long);
 			let lookup = Lookup {
-				path:   invocation.env.get("PATH").cloned(),
-				cwd:    invocation.cwd.clone(),
-				config: turn.config.clone(),
+				path:    invocation.env.get("PATH").cloned(),
+				pathext: invocation.env.get("PATHEXT").cloned(),
+				cwd:     invocation.cwd.clone(),
+				config:  turn.config.clone(),
 			};
 			invocation.commands =
 				Some(Box::new(Runner { requests, waker: turn.waker.clone(), lookup }));
@@ -481,23 +482,30 @@ fn cancelled() -> io::Error {
 /// What a command name runs, as of the utility's start.
 pub(super) struct Lookup {
 	/// The utility's `PATH`.
-	path:   Option<String>,
+	path:    Option<String>,
+	/// The utility's `PATHEXT`: the session's, the value the shell's own
+	/// search reads, not the host process's.
+	pathext: Option<String>,
 	/// The utility's working directory.
-	cwd:    PathBuf,
-	config: ToolConfig,
+	cwd:     PathBuf,
+	config:  ToolConfig,
 }
 
 impl Lookup {
-	/// The lookup a tool's own command gets: `call`'s `PATH` and working
-	/// directory.
+	/// The lookup a tool's own command gets: `call`'s `PATH`, `PATHEXT` and
+	/// working directory.
 	pub(super) fn for_call(call: &ToolCall, config: &ToolConfig) -> Self {
 		Self {
-			path:   call
+			path:    call
 				.env
 				.get(b"PATH")
 				.map(|path| path.to_str_lossy().into_owned()),
-			cwd:    call.cwd.to_path_lossy().into_owned(),
-			config: config.clone(),
+			pathext: call
+				.env
+				.get(b"PATHEXT")
+				.map(|pathext| pathext.to_str_lossy().into_owned()),
+			cwd:     call.cwd.to_path_lossy().into_owned(),
+			config:  config.clone(),
 		}
 	}
 
@@ -517,30 +525,24 @@ impl Lookup {
 	}
 
 	/// The program `name` names, with the environment changes `changes`
-	/// applied to the utility's `PATH`.
+	/// applied to the utility's `PATH` and `PATHEXT`: the file that runs,
+	/// which on Windows may be `name` with a `PATHEXT` extension
+	/// ([`executable`]).
 	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
+		let pathext = changed(changes, self.pathext.as_deref(), "PATHEXT");
 		if has_separator(name) {
-			return match executable(&cwd.join(name)) {
-				Some(true) => Ok(cwd.join(name)),
-				Some(false) => Err(io::ErrorKind::PermissionDenied.into()),
+			return match executable(at_cwd(cwd, name), pathext) {
+				Some((file, true)) => Ok(file),
+				Some((_, false)) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		let path = changes
-			.iter()
-			.fold(self.path.as_deref(), |path, change| match change {
-				EnvChange::Clear => None,
-				EnvChange::Remove(var) if var == "PATH" => None,
-				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_str()),
-				_ => path,
-			})
-			.unwrap_or(DEFAULT_PATH);
+		let path = changed(changes, self.path.as_deref(), "PATH").unwrap_or(DEFAULT_PATH);
 		let mut denied = false;
 		for dir in std::env::split_paths(OsStr::new(path)) {
-			let candidate = cwd.join(dir).join(name);
-			match executable(&candidate) {
-				Some(true) => return Ok(candidate),
-				Some(false) => denied = true,
+			match executable(cwd.join(dir).join(name), pathext) {
+				Some((file, true)) => return Ok(file),
+				Some((_, false)) => denied = true,
 				None => {},
 			}
 		}
@@ -593,25 +595,74 @@ impl Lookup {
 	}
 }
 
-fn has_separator(name: &OsStr) -> bool {
-	let bytes = name.as_encoded_bytes();
-	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
+/// The value of `var` once `changes` (`env -i`, `-u`, `NAME=VALUE`) apply
+/// to `value`.
+fn changed<'a>(changes: &'a [EnvChange], value: Option<&'a str>, var: &str) -> Option<&'a str> {
+	changes.iter().fold(value, |value, change| match change {
+		EnvChange::Clear => None,
+		EnvChange::Remove(name) if name == var => None,
+		EnvChange::Set(name, new) if name == var => Some(new.as_str()),
+		_ => value,
+	})
 }
 
-/// `Some(true)` for an executable file at `path`, `Some(false)` for a file
-/// that is not executable, `None` for nothing (or a directory).
+/// Whether `name` names a path, so no `PATH` search finds it: as for any
+/// command name ([`names_a_path`]).
+fn has_separator(name: &OsStr) -> bool {
+	let platform = if cfg!(windows) {
+		Platform::Windows
+	} else {
+		Platform::Linux
+	};
+	names_a_path(name.as_encoded_bytes(), platform)
+}
+
+/// `name` at `cwd`, the shell's working directory: on Windows a
+/// drive-relative name (`C:file`) is that drive's current directory, as the
+/// shell reads it ([`absolute_on`]), where [`Path::join`] would leave it to
+/// the process's own.
+fn at_cwd(cwd: &Path, name: &OsStr) -> PathBuf {
+	#[cfg(windows)]
+	use crate::bash::{absolute_on, drive_relative};
+	#[cfg(windows)]
+	if drive_relative(name.as_encoded_bytes()).is_some() {
+		let resolved = absolute_on(
+			cwd.as_os_str().as_encoded_bytes(),
+			name.as_encoded_bytes(),
+			Platform::Windows,
+		);
+		// SAFETY: both parts came from `OsStr`s, and the join only put a
+		// `/` between them.
+		return PathBuf::from(unsafe { OsStr::from_encoded_bytes_unchecked(&resolved) });
+	}
+	cwd.join(name)
+}
+
+/// The file at `path` and whether it can be executed; `None` for nothing
+/// (or a directory). `PATHEXT` plays no part off Windows.
 #[cfg(unix)]
-fn executable(path: &Path) -> Option<bool> {
+pub(super) fn executable(path: PathBuf, _pathext: Option<&str>) -> Option<(PathBuf, bool)> {
 	use std::os::unix::fs::PermissionsExt as _;
-	let meta = std::fs::metadata(path)
+	let meta = std::fs::metadata(&path)
 		.ok()
 		.filter(std::fs::Metadata::is_file)?;
-	Some(meta.permissions().mode() & 0o111 != 0)
+	let runs = meta.permissions().mode() & 0o111 != 0;
+	Some((path, runs))
 }
 
+/// The file at `path`, else `path` with the first extension of `pathext`
+/// (the command's `PATHEXT`: `.exe` & co.; unset, the default list) that
+/// names a file, as the shell's own search spells a name with the shell's
+/// `PATHEXT`. The file found is the one that runs: `exec` starts a program
+/// by the path it is given, and `CreateProcessW` adds no extension to it.
 #[cfg(not(unix))]
-fn executable(path: &Path) -> Option<bool> {
-	(path.is_file() || path.with_extension("exe").is_file()).then_some(true)
+pub(super) fn executable(path: PathBuf, pathext: Option<&str>) -> Option<(PathBuf, bool)> {
+	if path.is_file() {
+		return Some((path, true));
+	}
+	crate::sys::pathext::Pathext::parse(pathext.map(OsStr::new))
+		.resolve(path)
+		.map(|file| (file, true))
 }
 
 #[cfg(test)]

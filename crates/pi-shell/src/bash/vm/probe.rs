@@ -872,8 +872,27 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	if name.is_empty() || name.first() == Some(&b'/') || url_root_len(name).is_some() {
 		return name.into();
 	}
-	if platform == Platform::Windows && is_windows_absolute(name) {
-		return name.into();
+	if platform == Platform::Windows {
+		if is_windows_absolute(name) {
+			return name.into();
+		}
+		if let Some((drive, rest)) = drive_relative(name) {
+			// `C:file` is that drive's current directory, which this shell
+			// keeps only for the drive it is on; on any other drive it is
+			// the root, as it is for a process that never went there.
+			let mut p = if cwd.first().is_some_and(|c| c.eq_ignore_ascii_case(&drive))
+				&& cwd.get(1) == Some(&b':')
+			{
+				BString::from(cwd)
+			} else {
+				BString::from(vec![drive, b':'])
+			};
+			if !p.ends_with(b"/") && !p.ends_with(b"\\") {
+				p.push(b'/');
+			}
+			p.extend_from_slice(rest);
+			return p;
+		}
 	}
 	let mut p = BString::from(cwd);
 	if !p.ends_with(b"/") {
@@ -881,6 +900,28 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	}
 	p.extend_from_slice(name);
 	p
+}
+
+/// A Windows drive-relative path (`C:file`): the drive and the rest of the
+/// name. `C:` alone is that drive's current directory, and `C:\x` and `C:/x`
+/// are absolute ([`is_windows_absolute`]), so neither is one.
+pub const fn drive_relative(name: &[u8]) -> Option<(u8, &[u8])> {
+	match name {
+		[drive, b':', rest @ ..] if drive.is_ascii_alphabetic() && !rest.is_empty() => match rest {
+			[b'\\' | b'/', ..] => None,
+			_ => Some((*drive, rest)),
+		},
+		_ => None,
+	}
+}
+
+/// Whether `name` names a path on `platform`, so no `$PATH` search finds
+/// it: a name with a `/`, and on Windows one with a `\` or a drive
+/// ([`drive_relative`], [`is_windows_absolute`]).
+pub fn names_a_path(name: &[u8], platform: Platform) -> bool {
+	name.contains(&b'/')
+		|| (platform == Platform::Windows
+			&& (name.contains(&b'\\') || drive_relative(name).is_some()))
 }
 
 /// A Windows drive (`C:\x`, `C:/x`) or UNC (`\\srv\share`) path.
@@ -991,6 +1032,47 @@ mod tests {
 			BString::from("/home/u/ls"),
 			BString::from("/home/u/rel/ls")
 		]);
+	}
+
+	#[test]
+	fn a_windows_drive_relative_name_is_a_path_at_that_drive() {
+		// `C:file` names a path, so no `$PATH` search finds it, and it is
+		// that drive's current directory: the working directory on the
+		// drive the shell is on, else the drive's root.
+		assert!(names_a_path(b"C:tool.exe", Platform::Windows));
+		assert!(!names_a_path(b"C:tool.exe", Platform::Linux));
+		assert!(!names_a_path(b"tool.exe", Platform::Windows));
+		assert!(!names_a_path(b"C:", Platform::Windows), "the drive alone is no name of a file");
+		assert_eq!(
+			absolute_on(br"C:\project", b"C:tool.exe", Platform::Windows),
+			BString::from(r"C:\project/tool.exe")
+		);
+		assert_eq!(
+			absolute_on(br"c:\project", b"C:tool.exe", Platform::Windows),
+			BString::from(r"c:\project/tool.exe")
+		);
+		assert_eq!(
+			absolute_on(br"C:\project", b"D:tool.exe", Platform::Windows),
+			BString::from("D:/tool.exe")
+		);
+		// An absolute spelling and a plain relative name are unchanged.
+		assert_eq!(
+			absolute_on(br"C:\project", br"C:\tool.exe", Platform::Windows),
+			BString::from(r"C:\tool.exe")
+		);
+		assert_eq!(
+			absolute_on(br"C:\project", b"C:/tool.exe", Platform::Windows),
+			BString::from("C:/tool.exe")
+		);
+		assert_eq!(
+			absolute_on(br"C:\project", b"sub/tool.exe", Platform::Windows),
+			BString::from(r"C:\project/sub/tool.exe")
+		);
+		// Off Windows the name is relative, drive letter and all.
+		assert_eq!(
+			absolute_on(b"/home/u", b"C:tool.exe", Platform::Linux),
+			BString::from("/home/u/C:tool.exe")
+		);
 	}
 
 	#[test]

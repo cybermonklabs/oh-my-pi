@@ -2490,8 +2490,12 @@ impl Destination {
 		}
 		#[cfg(not(unix))]
 		{
+			// A Windows pipe's metadata reads as a regular file's (`is_file`):
+			// the handle's type decides first, or output to a pipe is held
+			// back in blocks.
 			Self {
-				regular_file: matches!(file, OpenFile::File(f) if f.metadata().is_ok_and(|m| m.is_file())),
+				regular_file: !is_pipe_file(file)
+					&& matches!(file, OpenFile::File(f) if f.metadata().is_ok_and(|m| m.is_file())),
 			}
 		}
 	}
@@ -2995,26 +2999,74 @@ impl ChildEnv {
 /// Standard input for a utility builtin: the command's fd 0 plus the
 /// cancellation flag.
 ///
-/// On unix, when fd 0 is a descriptor whose reads can block (a pipe, FIFO,
-/// terminal, socket or device), reads wait for readiness in short
-/// slices so an abort or `timeout` is observed even when input never arrives on
-/// a blocked pipe. A cancelled read fails with [`pi_vfs::cancelled`], not EOF,
-/// so a utility never reports a result for input it did not finish reading
+/// When fd 0 is a descriptor whose reads can block (on unix, a pipe, FIFO,
+/// terminal, socket or device; on Windows, a pipe or a console), reads wait
+/// for readiness in short slices so an abort or `timeout` is observed even
+/// when input never arrives. A cancelled read fails with
+/// [`pi_vfs::cancelled`], not EOF, so a utility never reports a result for
+/// input it did not finish reading
 /// (`timeout 1 md5sum - < big` printed a checksum of a prefix); it unwinds
 /// rather than leaving a detached thread writing to descriptors the host has
 /// moved on from, and what it says about the error is dropped.
 pub(crate) struct Stdin {
-	file:   OpenFile,
+	file:    OpenFile,
 	#[cfg_attr(not(unix), allow(dead_code, reason = "readiness polling is unix-only"))]
-	fd:     Option<i32>,
+	fd:      Option<i32>,
+	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
+	/// `GetFileType` before every read.
+	#[cfg_attr(
+		not(windows),
+		allow(dead_code, reason = "Windows pipes have no pollable descriptor")
+	)]
+	pipe:    bool,
+	/// Whether fd 0 is a Windows console's input, whose reads start only once
+	/// a key is down ([`pi_vfs::wait_console_input`]).
+	#[cfg_attr(
+		not(windows),
+		allow(dead_code, reason = "only a Windows console read waits for a key")
+	)]
+	console: bool,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
 	/// outer command's, not this command's (a `timeout` operand), so its reads
 	/// are raced against this command's token directly.
-	cancel: CommandCancel,
+	cancel:  CommandCancel,
+}
+
+/// Whether fd 0 needs the Windows pipe readiness probe; `false` off Windows
+/// and for a provider-backed or in-process fd 0.
+#[cfg(windows)]
+fn is_pipe_file(file: &OpenFile) -> bool {
+	matches!(file, OpenFile::File(file) if crate::openfile::is_pipe(file))
+}
+
+#[cfg(not(windows))]
+const fn is_pipe_file(_file: &OpenFile) -> bool {
+	false
+}
+
+/// Whether fd 0 is a Windows console's input buffer; `false` off Windows.
+#[cfg(windows)]
+fn is_console_file(file: &OpenFile) -> bool {
+	matches!(file, OpenFile::File(file)
+		if !crate::openfile::is_pipe(file) && std::io::IsTerminal::is_terminal(&**file))
+}
+
+#[cfg(not(windows))]
+const fn is_console_file(_file: &OpenFile) -> bool {
+	false
 }
 
 impl Stdin {
+	/// fd 0 over `file`, classified once: whether its reads wait for
+	/// readiness and how.
+	fn new(file: OpenFile, cancel: CommandCancel) -> Self {
+		let fd = pollable_fd(&file);
+		let pipe = is_pipe_file(&file);
+		let console = is_console_file(&file);
+		Self { file, fd, pipe, console, cancel }
+	}
+
 	/// Mirror of `std::io::Stdin::lock`; the handle is already the lockable
 	/// target, so this is the identity.
 	pub const fn lock(&mut self) -> &mut Self {
@@ -3030,9 +3082,7 @@ impl Stdin {
 	/// Duplicates fd 0 for a helper thread (`ifne` pumping its input into the
 	/// command); the duplicate observes the same cancellation.
 	pub fn try_clone(&self) -> io::Result<Self> {
-		let file = self.file.try_clone()?;
-		let fd = pollable_fd(&file);
-		Ok(Self { file, fd, cancel: self.cancel.clone() })
+		Ok(Self::new(self.file.try_clone()?, self.cancel.clone()))
 	}
 
 	/// Whether the command was cancelled, for utilities that read fd 0's
@@ -3067,11 +3117,26 @@ impl Read for Stdin {
 		if self.cancel.fired() {
 			return Err(pi_vfs::cancelled());
 		}
+		// A zero-byte read returns 0 at once, as read(2) does on a pipe,
+		// terminal or file: no readiness wait (one would last until input
+		// came), and no zero-byte `ReadFile`, which on an empty Windows pipe
+		// waits for data too.
+		if buf.is_empty() {
+			return Ok(0);
+		}
 		#[cfg(unix)]
 		if let Some(fd) = self.fd {
 			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
 			let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
 			pi_vfs::wait_readable(fd, || self.cancel.fired())?;
+		}
+		#[cfg(windows)]
+		if let OpenFile::File(file) = &self.file {
+			if self.pipe {
+				pi_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
+			} else if self.console {
+				pi_vfs::wait_console_input(file, || self.cancel.fired())?;
+			}
 		}
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
@@ -3735,8 +3800,6 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 			});
 		},
 	};
-	// The `OpenFile` is kept alive by the `Stdin` below, so the fd stays valid.
-	let stdin_fd = pollable_fd(&stdin);
 	let stdin_is_search_input = openfile::is_piped_input(&stdin);
 
 	// One flag, shared: the adapter flips it on cancellation, and a blocked
@@ -3804,11 +3867,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 	let stdout = SigpipeGuard::wrap(stdout, GuardedStream::Stdout, &sigpipe, &command_cancel);
 
 	Ok(Host {
-		stdin: Stdin {
-			file:   stdin,
-			fd:     stdin_fd,
-			cancel: command_cancel,
-		},
+		stdin: Stdin::new(stdin, command_cancel),
 		stdout,
 		stderr,
 		stdout_is_file: stdout_destination.regular_file,
@@ -4215,6 +4274,58 @@ mod testing {
 		file
 	}
 
+	/// The read end of `pipe` as a file.
+	#[cfg(any(unix, windows))]
+	fn pipe_file(pipe: std::io::PipeReader) -> std::fs::File {
+		#[cfg(unix)]
+		return std::os::fd::OwnedFd::from(pipe).into();
+		#[cfg(windows)]
+		return std::os::windows::io::OwnedHandle::from(pipe).into();
+	}
+
+	/// A zero-byte read of fd 0 returns 0 at once, as read(2) does: on a pipe
+	/// with no data whose writer is open, a closed pipe, a file and the
+	/// terminal (the console on Windows). Each read runs on a thread of its
+	/// own, so one that waits fails the row instead of hanging it.
+	#[cfg(any(unix, windows))]
+	#[test]
+	fn a_zero_byte_read_of_stdin_returns_at_once() {
+		fn zero_read(what: &str, file: std::fs::File) {
+			let cancel = CommandCancel {
+				flag:     Arc::new(AtomicBool::new(false)),
+				token:    None,
+				silences: true,
+			};
+			let mut stdin = Stdin::new(OpenFile::from(file), cancel);
+			let (done, result) = std::sync::mpsc::sync_channel(1);
+			std::thread::spawn(move || {
+				let _ = done.send(stdin.read(&mut []).map_err(|error| error.to_string()));
+			});
+			let read = result.recv_timeout(std::time::Duration::from_secs(3));
+			assert_eq!(read, Ok(Ok(0)), "a zero-byte read of {what}");
+		}
+		let (open, _writer) = std::io::pipe().expect("open pipe");
+		zero_read("a pipe with no data whose writer is open", pipe_file(open));
+		let (closed, writer) = std::io::pipe().expect("closed pipe");
+		drop(writer);
+		zero_read("a closed pipe", pipe_file(closed));
+		let dir = tempfile::tempdir().expect("file fixture");
+		std::fs::write(dir.path().join("input"), b"xyz").expect("write the file");
+		zero_read("a file", std::fs::File::open(dir.path().join("input")).expect("open the file"));
+		#[cfg(unix)]
+		let (terminal, _master) = {
+			let pty = nix::pty::openpty(None, None).expect("a terminal");
+			(std::fs::File::from(pty.slave), pty.master)
+		};
+		#[cfg(windows)]
+		let terminal = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("UNKNOWN: no console input to read on this runner");
+		zero_read("the terminal", terminal);
+	}
+
 	/// Failure mode: a program a builtin starts, its child included, keeps
 	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
 	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
@@ -4598,9 +4709,11 @@ mod testing {
 			};
 			let host = Self {
 				stdin:                 Stdin {
-					file:   OpenFile::stream(stdin),
-					fd:     None,
-					cancel: command_cancel.clone(),
+					pipe:    false,
+					console: false,
+					file:    OpenFile::stream(stdin),
+					fd:      None,
+					cancel:  command_cancel.clone(),
 				},
 				stdout:                SigpipeGuard::wrap(
 					stdout,
@@ -5516,12 +5629,8 @@ mod testing {
 				for change in command.env_changes() {
 					match change {
 						EnvChange::Clear => runner.env.clear(),
-						EnvChange::Remove(name) => {
-							runner.env.remove(name);
-						},
-						EnvChange::Set(name, value) => {
-							runner.env.insert(name.clone(), value.clone());
-						},
+						EnvChange::Remove(name) => remove_var(&mut runner.env, name),
+						EnvChange::Set(name, value) => set_var(&mut runner.env, name, value),
 					}
 				}
 				// Like the shell's `cd`, the working directory is logical:
@@ -5622,7 +5731,9 @@ mod testing {
 	}
 
 	/// The program `name` names: a path when it has a separator, else the
-	/// first executable of that name on the command's `PATH`.
+	/// first executable of that name on the command's `PATH`. Windows has no
+	/// execute bit: as its own search does, a name without an extension names
+	/// `name` with one of the `PATHEXT` extensions (`sh` runs `sh.exe`).
 	fn locate(runner: &TestRunner, name: &str) -> io::Result<PathBuf> {
 		let not_found = || io::Error::new(io::ErrorKind::NotFound, format!("{name}: command not found"));
 		if name.is_empty() {
@@ -5637,11 +5748,157 @@ mod testing {
 			};
 		}
 		let default = if cfg!(windows) { "" } else { "/usr/bin:/bin" };
-		let path = runner.env.get("PATH").map_or(default, String::as_str);
+		let path = var(&runner.env, "PATH").unwrap_or(default);
+		let files = file_names(runner, name);
 		std::env::split_paths(path)
-			.map(|dir| runner.cwd.join(dir).join(name))
+			.flat_map(|dir| {
+				files
+					.iter()
+					.map(move |file| runner.cwd.join(&dir).join(file))
+			})
 			.find(|candidate| candidate.is_file())
 			.ok_or_else(not_found)
+	}
+
+	/// The file names a search tries for the program `name`: `name` itself,
+	/// or on Windows, for a name without an extension, `name` with each
+	/// `PATHEXT` extension in turn.
+	fn file_names(runner: &TestRunner, name: &str) -> Vec<String> {
+		if cfg!(windows) && std::path::Path::new(name).extension().is_none() {
+			let extensions = var(&runner.env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
+			return extensions
+				.split(';')
+				.filter(|ext| !ext.is_empty())
+				.map(|ext| format!("{name}{ext}"))
+				.collect();
+		}
+		vec![name.to_owned()]
+	}
+
+	/// Whether `a` and `b` name one variable. Windows matches variable names
+	/// without case, as its environment block does (each character compared
+	/// as its simple uppercase), and its `PATH` is often spelled `Path`; unix
+	/// matches them exactly.
+	fn same_name(a: &str, b: &str) -> bool {
+		if !cfg!(windows) {
+			return a == b;
+		}
+		let simple_upper = |c: char| {
+			let mut mapped = c.to_uppercase();
+			match (mapped.next(), mapped.next()) {
+				(Some(u), None) => u,
+				_ => c,
+			}
+		};
+		a.chars().map(simple_upper).eq(b.chars().map(simple_upper))
+	}
+
+	/// The variable `name` of the environment `env`.
+	fn var<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+		env.iter()
+			.find(|(key, _)| same_name(key, name))
+			.map(|(_, value)| value.as_str())
+	}
+
+	/// Sets `name` to `value` in `env`. A variable that is the same name
+	/// spelled otherwise is replaced and keeps its spelling, so the child
+	/// gets one entry and the new value (two spellings of one Windows name
+	/// leave which one the child sees to the map's order).
+	fn set_var(env: &mut HashMap<String, String>, name: &str, value: &str) {
+		let spelling = env
+			.keys()
+			.find(|key| same_name(key, name))
+			.cloned()
+			.unwrap_or_else(|| name.to_owned());
+		env.retain(|key, _| !same_name(key, name));
+		env.insert(spelling, value.to_owned());
+	}
+
+	/// Removes the variable `name` from `env`, in whatever spelling it has.
+	fn remove_var(env: &mut HashMap<String, String>, name: &str) {
+		env.retain(|key, _| !same_name(key, name));
+	}
+
+	/// A command's changes to `PATH` reach the inherited variable however
+	/// Windows spells it (`Path`): after removing or replacing it the fixture
+	/// on the old directory is not found. Each round builds a new map, whose
+	/// order is random, so a replacement that left both spellings would find
+	/// the fixture in about half the rounds.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn windows_runner_path_changes_match_the_name_without_case() {
+		use super::{CommandRunner as _, CommandStatus, ShellCommand};
+		let temp = tempfile::tempdir().expect("runner fixture");
+		let (bin, empty) = (temp.path().join("bin"), temp.path().join("empty"));
+		std::fs::create_dir(&bin).expect("fixture PATH directory");
+		std::fs::create_dir(&empty).expect("empty PATH directory");
+		let root = std::env::var("SystemRoot").expect("the runner's Windows system root");
+		let cmd = PathBuf::from(&root).join("System32").join("cmd.exe");
+		std::fs::copy(cmd, bin.join("path-fixture.exe")).expect("an executable on the fixture PATH");
+		let command = || {
+			ShellCommand::new(
+				["path-fixture", "/d", "/c", "exit", "0"]
+					.map(OsString::from)
+					.to_vec(),
+			)
+		};
+		for round in 0..32 {
+			let mut runner = TestRunner::new(
+				HashMap::from([
+					("Path".to_owned(), bin.to_str().unwrap().to_owned()),
+					("pAtHeXt".to_owned(), ".EXE".to_owned()),
+					("SystemRoot".to_owned(), root.clone()),
+				]),
+				temp.path().to_owned(),
+				tempfile::tempfile().unwrap(),
+				tempfile::tempfile().unwrap(),
+			);
+			let control = runner.start(command()).await;
+			assert!(
+				matches!(control, Ok(CommandStatus::Exited(0))),
+				"round {round}: control {control:?}"
+			);
+			for (what, changed) in [
+				("removing PATH", command().env_remove("PATH")),
+				("removing path", command().env_remove("path")),
+				("setting PATH", command().env("PATH", empty.to_str().unwrap())),
+			] {
+				let found = runner.start(changed).await;
+				assert!(
+					found
+						.as_ref()
+						.is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+					"round {round}: after {what} the inherited `Path` still led to the fixture: \
+					 {found:?}"
+				);
+			}
+		}
+	}
+
+	/// On Windows a set or a removal of a name spelled otherwise changes the
+	/// one existing entry, which keeps its spelling; on unix the spellings are
+	/// different names.
+	#[test]
+	fn env_changes_keep_one_entry_per_name() {
+		let mut env =
+			HashMap::from([("Path".to_owned(), "a".to_owned()), ("TEMP".to_owned(), "t".to_owned())]);
+		set_var(&mut env, "PATH", "b");
+		set_var(&mut env, "Temp", "u");
+		if cfg!(windows) {
+			assert_eq!(
+				env,
+				HashMap::from([
+					("Path".to_owned(), "b".to_owned()),
+					("TEMP".to_owned(), "u".to_owned())
+				])
+			);
+		} else {
+			assert_eq!(env.len(), 4, "{env:?}");
+			assert_eq!((env["Path"].as_str(), env["PATH"].as_str()), ("a", "b"));
+		}
+		remove_var(&mut env, "path");
+		assert_eq!(env.contains_key("Path"), !cfg!(windows), "{env:?}");
+		assert_eq!(var(&env, "temp"), cfg!(windows).then_some("u"));
 	}
 
 	/// An in-memory [`openfile::Stream`]: a cursor over fixed input, or an
