@@ -182,6 +182,15 @@ unit() {
 		pass "$tmp" 'package(pi-builtins)' "$out"
 		return
 	fi
+	# The two passes' merged report is the attempt's report too: it is removed, and must then be absent,
+	# before either pass runs (pass()'s rule). One still there would be read as this attempt's.
+	rm -f "$out"
+	if [ -e "$out" ] || [ -L "$out" ]; then
+		echo "::error::gvisor-run.sh: $out is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
+		echo "sami-checks: not cleared: $out" >> "$log"
+		nothing=not-cleared
+		return 1
+	fi
 	pass "$tmp" "package(pi-builtins) - ($SC_FOLDED)" "${out%.xml}.pass1.xml"
 	rc1=$?
 	pass "$fold" "package(pi-builtins) & ($SC_FOLDED)" "${out%.xml}.pass2.xml"

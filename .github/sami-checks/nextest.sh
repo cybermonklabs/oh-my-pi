@@ -90,6 +90,15 @@ unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED;
 		pass "$tmp" "$filter" "$out" "$lg"
 		return
 	fi
+	# The two passes' merged report is the attempt's report too: it is removed, and must then be absent,
+	# before either pass runs (pass()'s rule). One still there would be read as this attempt's.
+	sudo rm -f "$out"
+	if sudo test -e "$out" || sudo test -L "$out"; then
+		echo "::error::nextest.sh: $out is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
+		echo "sami-checks: not cleared: $out" >> "$lg"
+		nothing=not-cleared
+		return 1
+	fi
 	pass "$tmp" "($filter) - ($folded)" "${out%.xml}.pass1.xml" "$lg"
 	rc1=$?
 	pass "$fold" "($filter) & ($folded)" "${out%.xml}.pass2.xml" "$lg"
