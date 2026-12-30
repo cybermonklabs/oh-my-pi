@@ -115,6 +115,17 @@ describe("AgentSession advisor toggle", () => {
 		}
 	});
 
+	/**
+	 * An agent and a session manager of its own for another session in a row: a session claims its agent's and its
+	 * manager's selection writers once, at construction (INFRA-3570 design section 5), so two sessions share neither.
+	 */
+	function ownSessionParts(): { agent: Agent; sessionManager: SessionManager } {
+		return {
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+		};
+	}
+
 	function advisorMessage(cost: number, timestamp: number): AssistantMessage {
 		return {
 			role: "assistant",
@@ -330,8 +341,7 @@ describe("AgentSession advisor toggle", () => {
 		session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		cfgAdvisorEnabled.override(session.settings, false);
 		const customSession = new AgentSession({
-			agent: session.agent,
-			sessionManager,
+			...ownSessionParts(),
 			settings: session.settings,
 			modelRegistry,
 			advisorTools: [],
@@ -396,8 +406,7 @@ describe("AgentSession advisor toggle", () => {
 		vi.spyOn(registry, "refresh").mockImplementation(() => refreshSettled);
 
 		const raceSession = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager,
+			...ownSessionParts(),
 			settings,
 			modelRegistry: registry,
 			advisorTools: [],
@@ -430,15 +439,13 @@ describe("AgentSession advisor toggle", () => {
 		expect(cfgAdvisorEnabled.get(sharedSettings)).toBe(false);
 
 		const sessionA = new AgentSession({
-			agent: session.agent,
-			sessionManager,
+			...ownSessionParts(),
 			settings: sharedSettings,
 			modelRegistry,
 			advisorTools: [],
 		});
 		const sessionB = new AgentSession({
-			agent: session.agent,
-			sessionManager,
+			...ownSessionParts(),
 			settings: sharedSettings,
 			modelRegistry,
 			advisorTools: [],
