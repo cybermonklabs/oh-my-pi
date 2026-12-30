@@ -121,12 +121,6 @@ export interface AdoptOptions {
 	 */
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	/**
-	 * Called once, inside {@link AgentLifecycleApi.adopt}, when the lifecycle takes this adoption (and with it
-	 * `onRelease`) for the exact ref; never when it refuses one. Sent from a worker, it runs on main in the same step
-	 * that installs the hook, so the worker's loss cannot fall between the two.
-	 */
-	onAdopted?: () => void;
-	/**
 	 * Called once when this adoption stops holding `revive` — released, replaced by
 	 * a re-adopt, removed from the registry, or its reviver forgotten — so whoever
 	 * tracks the reviver can let go of it.
@@ -373,21 +367,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
-		try {
-			// A hook of another thread's run comes back as a call into that thread, which can fail with it.
-			const acknowledged: unknown = opts.onAdopted?.();
-			if (acknowledged instanceof Promise) {
-				acknowledged.catch(error =>
-					logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: String(error) }),
-				);
-			}
-		} catch (error) {
-			logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: String(error) });
-		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
-		// The callback may have changed the agent (its run's thread replaced or removed it): an adoption it replaced
-		// arms nothing, or its timer would park the agent that holds the id now.
-		if (this.#adopted.get(id) !== adopted) return;
 		this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
 	}
@@ -758,13 +738,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#registry.get(id) !== ref) {
 				throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 			}
-			// A release (or kill) that began during the factory await took the adoption and runs its hook; an
-			// adoption made meanwhile carries its own. Restoring the prior hook would run it again when that ref goes.
-			if (this.#releasing.has(ref) || ref.status !== "parked" || this.#adopted.get(id) !== adoption) {
-				throw new Error(
-					`Agent "${id}" was released, killed or adopted again while its persisted session was being prepared.`,
-				);
-			}
 			if (built !== undefined && typeof built !== "function") {
 				this.#refusedRevivals.set(ref, built.refused);
 				throw new Error(
@@ -1038,19 +1011,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			clearTimeout(adopted.timer);
 			this.#adopted.delete(event.ref.id);
 			dropReviver(adopted);
-			// The registry removed the agent without a release (its session's own dispose unregisters it): no
-			// release will run the hook now, so what it holds (a temporary transcript, a retained worktree) goes
-			// with the agent instead of outliving it for the life of the process. A release drops the adoption
-			// before it disposes the session, so the removal that dispose causes never reaches here.
-			const onRelease = adopted.onRelease;
-			if (onRelease) {
-				// A park of this ref may still be disposing its session, which writes what the hook frees: the hook
-				// runs once that park has finished.
-				const park = this.#parks.get(event.ref.id);
-				const runHook = (): Promise<void> => onRelease(this.#teardown.signal);
-				const release = park?.ref === event.ref ? park.promise.then(runHook, runHook) : runHook();
-				trackLateCleanup(release, { id: event.ref.id, resource: "adopted-agent" });
-			}
 			return;
 		}
 		if (event.type !== "status_changed") return;

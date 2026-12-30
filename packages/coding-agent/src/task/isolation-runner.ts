@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "../registry/agent-lifecycle";
@@ -508,13 +508,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
-	/**
-	 * Set when the run-end capture is done (the `finally` below). Before that, a release of the agent (the lifecycle's
-	 * hook when its session's own dispose removes it, or the executor's when it keeps no agent) only queues: capturing
-	 * and removing the worktree under the run-end capture lost the result's patch. The `finally` runs it.
-	 */
-	let runEnded = false;
-	let releaseQueued = false;
 	const refusal = (): SingleResult => ({
 		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
 		isolated: true,
@@ -531,11 +524,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return cleanupPromise;
 	};
 	const releaseIsolation = (): Promise<void> => {
-		if (!runEnded) {
-			// Resolve at once: the executor awaits this inside the run whose end performs it.
-			releaseQueued = true;
-			return Promise.resolve();
-		}
 		if (releasePromise) return releasePromise;
 		releasePromise = (async () => {
 			if (!workspace || !changes || retainWorkspace) {
@@ -593,17 +581,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		});
 		void releasePromise.then(unregister, unregister);
 		return releasePromise;
-	};
-	/**
-	 * Run `step` once the run's deferred cleanup has settled. One that failed has stopped writing as well (its
-	 * worker's link closed with it, say), so `step` runs then too, and only the failure is logged.
-	 */
-	const afterDeferredCleanup = (step: () => Promise<void>): Promise<void> => {
-		if (!deferredCleanup) return step();
-		return deferredCleanup.then(step, error => {
-			logger.warn("Isolated subagent's deferred cleanup failed", { agentId: opts.agentId, error: String(error) });
-			return step();
-		});
 	};
 	try {
 		// The workspace slot is keyed by the id, and an agent holding the id owns the
@@ -759,22 +736,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
 		let lateCleanup: Promise<void> | undefined;
 		try {
-			runEnded = true;
-			if (releaseQueued) {
-				// The agent was let go during the run or its run-end capture: its release runs now, on the captured
-				// worktree (a delta the caller already has commits nothing), after the run's deferred cleanup.
-				const queued = afterDeferredCleanup(releaseIsolation);
-				trackLateCleanup(queued, { agentId: opts.agentId, resource: "isolation" });
-				if (deferredCleanup) lateCleanup = queued;
-				else await queued.catch(() => {});
-			} else if (
+			if (
 				workspace &&
 				!retainWorkspace &&
 				!releasePromise &&
 				!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
 			) {
 				if (deferredCleanup) {
-					lateCleanup = afterDeferredCleanup(cleanupHandle);
+					lateCleanup = deferredCleanup.then(cleanupHandle);
 					trackLateCleanup(lateCleanup, {
 						agentId: opts.agentId,
 						resource: "isolation",

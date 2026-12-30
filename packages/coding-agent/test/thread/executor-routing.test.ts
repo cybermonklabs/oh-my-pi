@@ -15,7 +15,6 @@ import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details"
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { artifactsDirsFromRegistry } from "../../src/internal-urls/registry-helpers";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
@@ -26,13 +25,10 @@ import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
-import * as discoveryModule from "../../src/task/discovery";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
-import { runStructuredSubagent } from "../../src/task/structured-subagent";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
-import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
@@ -486,84 +482,6 @@ describe("subagent runs routed into pooled workers", () => {
 			"started",
 			"failed",
 		]);
-	});
-
-	it("keeps a detached run's transcript through eviction when its worker dies right after main adopted the agent", async () => {
-		// Main's lifecycle takes the agent and the run's release hook in the adoption the worker sends, and the worker
-		// dies before anything else crosses. The run must leave the agent's hold to the lifecycle, or evicting the
-		// result deletes the transcript the parked agent revives from.
-		const id = "LostAfterAdopt";
-		const lifecycle = AgentLifecycleManager.global();
-		const registry = AgentRegistry.global();
-		const parent = rootSession();
-		const discovery = vi
-			.spyOn(discoveryModule, "discoverAgents")
-			.mockResolvedValue({ agents: [{ ...AGENT, model: [MODEL] }], projectAgentsDir: null });
-		cleanups.push(() => discovery.mockRestore());
-		const adopt = lifecycle.adopt.bind(lifecycle);
-		const adoption = vi.spyOn(lifecycle, "adopt").mockImplementation((target, options, expected) => {
-			adopt(target, options, expected);
-			if (target === id) pool.workers()[0]?.terminate("worker crashed after the adoption");
-		});
-		cleanups.push(() => adoption.mockRestore());
-		const toolSession = {
-			cwd,
-			settings,
-			authStorage,
-			modelRegistry,
-			eventBus,
-			costGate,
-			asyncJobManager: jobs,
-			enableMCP: false,
-			enableLsp: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			getSessionAgents: () => [],
-			getAgentId: () => MAIN_AGENT_ID,
-		} as unknown as ToolSession;
-		let evict: (() => Promise<void>) | undefined;
-
-		const done = await runStructuredSubagent({
-			session: toolSession,
-			invocationKind: "task",
-			assignment: "ping",
-			structured: false,
-			agent: AGENT.name,
-			keepAlive: true,
-			detached: true,
-			identity: { id },
-			onArtifactsRetained: cleanup => {
-				evict = cleanup;
-			},
-			enableLsp: false,
-		});
-		cleanups.push(() => fs.rm(done.artifactsDir, { recursive: true, force: true }));
-
-		expect(done.result.error).toContain("exited mid-run");
-		const ref = registry.get(id);
-		if (!ref?.sessionFile || !evict) throw new Error("Expected a parked agent and a retained result");
-		expect(ref.status).toBe("parked");
-		expect(lifecycle.has(id, ref)).toBe(true);
-		await evict();
-		expect(await Bun.file(ref.sessionFile).exists()).toBe(true);
-		expect(artifactsDirsFromRegistry()).toContain(done.artifactsDir);
-
-		lifecycle.setPersistedSubagentReviverFactory(
-			createPersistedSubagentReviverFactory({
-				session: parent,
-				authStorage,
-				modelRegistry,
-				settings,
-				enableLsp: false,
-				eventBus,
-			}),
-			() => 0,
-		);
-		const revived = await lifecycle.ensureLive(id);
-		expect(registry.get(id)?.session).toBe(revived);
-		expect(await lifecycle.release(id)).toBe(true);
-		expect(await Bun.file(ref.sessionFile).exists()).toBe(false);
-		expect(artifactsDirsFromRegistry()).not.toContain(done.artifactsDir);
 	});
 
 	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
