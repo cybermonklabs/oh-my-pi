@@ -42,6 +42,7 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { reportsSend } from "@oh-my-pi/pi-ai/stream";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -5927,7 +5928,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
-				const onPayload = merged.onPayload;
+				const { onPayload, onSend } = merged;
+				// The request carries the run's input from here: the session no longer owes it to the model.
+				const noteSent = () => {
+					if (!merged.signal?.aborted) session.noteRequestSent();
+				};
+				session.noteRequestOpening(reportsSend(streamModel));
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
@@ -5936,9 +5942,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						...merged,
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-						onPayload: (payload, payloadModel, signal) => {
+						onPayload: async (payload, payloadModel, signal) => {
 							session.markPromptCacheDispatched(requestContext);
-							return onPayload?.(payload, payloadModel, signal);
+							const replacement = await onPayload?.(payload, payloadModel, signal);
+							// A provider that reports its send can still await a handshake here.
+							if (!reportsSend(payloadModel ?? streamModel)) noteSent();
+							return replacement;
+						},
+						onSend: sendModel => {
+							onSend?.(sendModel);
+							noteSent();
 						},
 					});
 				const member = promptCacheMember;

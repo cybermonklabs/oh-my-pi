@@ -5,6 +5,7 @@ import {
 	type BranchSummaryEntry,
 	type CustomMessageEntry,
 	DEFAULT_COMPACTION_SETTINGS,
+	findAnthropicCompactionCut,
 	findCutPoint,
 	isTurnStartEntry,
 	prepareCompaction,
@@ -171,5 +172,42 @@ describe("findCutPoint backward scan boundaries", () => {
 			const cut = findCutPoint(entries, new Tokenizer(opus), 0, entries.length, 20_000);
 			expect(cut.firstKeptEntryIndex).toBe(4);
 		});
+	});
+});
+
+describe("prepareCompaction with an entry to keep", () => {
+	test("starts the tail where a native Anthropic cut leaves the entry verbatim", () => {
+		const call = message(
+			createAssistantMessage([{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "a.txt" } }]),
+		);
+		const result = message({
+			role: "toolResult",
+			toolCallId: "call_read",
+			toolName: "read",
+			content: [{ type: "text", text: "contents" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const steer = userEntry("SECOND");
+		const entries = [
+			userEntry("EARLIER ".repeat(400)),
+			assistantEntry("ok"),
+			userEntry("PREVIOUS"),
+			call,
+			result,
+			steer,
+		];
+		const settings = { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 };
+		const preparation = prepareCompaction(entries, settings, undefined, tokenizer, steer.id)!;
+		const messages = [
+			...preparation.messagesToSummarize,
+			...preparation.turnPrefixMessages,
+			...preparation.recentMessages,
+		];
+		const cut = messages.length - preparation.recentMessages.length;
+		// The native request moves its cut forward from here; the entry stays in the tail it replays.
+		const nativeCut = findAnthropicCompactionCut(messages, cut);
+		expect(preparation.recentEntryIds?.slice(nativeCut - cut)).toContain(steer.id);
+		expect(preparation.firstKeptEntryId).toBe(call.id);
 	});
 });

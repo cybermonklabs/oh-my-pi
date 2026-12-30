@@ -548,6 +548,30 @@ interface ReadyCompaction {
 	fail(error: unknown): void;
 }
 
+/**
+ * The first input after the latest reply in `branch`'s context: what a cut run left for the model to answer. The
+ * entries the latest compaction kept stay in that context, ahead of its record.
+ */
+function firstUnansweredInput(branch: readonly SessionEntry[]): string | undefined {
+	let first: string | undefined;
+	let keptFrom = -1;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type === "compaction") {
+			if (keptFrom >= 0) break;
+			keptFrom = branch.findIndex((kept, index) => index < i && kept.id === entry.firstKeptEntryId);
+			if (keptFrom < 0) break;
+			continue;
+		}
+		if (entry.type === "message" && entry.message.role === "assistant") break;
+		if (entry.type === "custom_message") first = entry.id;
+		else if (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "developer"))
+			first = entry.id;
+		if (i === keptFrom) break;
+	}
+	return first;
+}
+
 /** Locate a snapshot that can still be extended by the live branch's tail. */
 function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string): number {
 	const index = branch.findIndex(entry => entry.id === leafId);
@@ -623,6 +647,8 @@ export interface SessionMaintenanceHost {
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
+	/** The agent streams a run that `abort()` already stopped: it ends for good. */
+	activeRunStopped(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
 	promptGeneration(): number;
@@ -663,6 +689,8 @@ export interface SessionMaintenanceHost {
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	disconnectFromAgent(): void;
+	/** Whether the transcript holds input that no request carried to the model yet, as a cut run leaves it. */
+	interruptedUnsentPrompt(): boolean;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;
 	/**
@@ -872,6 +900,8 @@ export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
+	/** {@link #manualCompactionCleanup} while that pass owes the turn it cut a resume. */
+	#cutTurnCleanup: Promise<void> | undefined;
 	#readyCompaction: ReadyCompaction | undefined;
 	#watchingForIdleCompaction = false;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
@@ -880,6 +910,8 @@ export class SessionMaintenance {
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
 	#deferredResumeGeneration: number | undefined;
+	/** Interrupted-turn resume scheduled and not yet started as a turn; the next manual pass takes it over. */
+	#scheduledResumeGeneration: number | undefined;
 	#autoCompactionAbortController: AbortController | undefined;
 	/**
 	 * {@link #compactionKey} of the last threshold pass that could not get context under the ceiling. While it still
@@ -1804,6 +1836,9 @@ export class SessionMaintenance {
 		// follows, e.g. plan-mode approve-and-compact); its outcome gates only the
 		// turn it interrupted itself — see the `finally`.
 		let resumeInterruptedTurn = false;
+		// The interrupted turn had not sent the prompt that opened it. That prompt was accepted, so it runs whatever
+		// becomes of this pass, as one that arrives during the pass does.
+		let unsentPrompt = false;
 		let interruptedTurnGeneration = 0;
 		let inheritedResume = false;
 		// The owning pass reports progress as one `manual_compaction_start`/`_end`
@@ -1830,8 +1865,13 @@ export class SessionMaintenance {
 			// A resume still withheld from an earlier pass belongs to this pass now:
 			// the earlier pass's abort already bumped the generation it captured, so
 			// re-decide with this pass's generation instead of stranding the turn.
-			inheritedResume = this.#deferredResumeGeneration !== undefined;
+			// A later move (an explicit abort, a session change) cancelled it for good. A resume an earlier pass
+			// scheduled that has not started its turn yet is cancelled by this pass's abort, so it belongs here too.
+			const generation = this.#host.promptGeneration();
+			inheritedResume =
+				this.#deferredResumeGeneration === generation || this.#scheduledResumeGeneration === generation;
 			this.#deferredResumeGeneration = undefined;
+			this.#scheduledResumeGeneration = undefined;
 		}
 		// A manual pass supersedes any background speculation; running both would
 		// double-bill the summarizer and race the commit.
@@ -1846,14 +1886,24 @@ export class SessionMaintenance {
 				// is also true while a prompt is still in async setup (before its message
 				// reaches the agent). The abort bump drops that prompt, so resuming on
 				// its behalf would nudge the model on the previous transcript instead.
-				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
+				// A run that `abort()` already stopped ends for good: an explicit stop wins over this pass. The session
+				// records which run it stopped. Its abort flag can stay up or drop for another run, and the agent also
+				// aborts a run's signal to cancel a queued delivery whose turn goes on.
+				const interruptedActiveTurn = this.#host.agent.state.isStreaming && !this.#host.activeRunStopped();
+				// The abort below moves the generation by one. Another move while it waits (an explicit abort, a
+				// session change) ends the turn for good, so the resume keeps the generation this abort made.
+				const generationBeforeAbort = this.#host.promptGeneration();
+				// The turn this pass cuts goes on after it: whoever waits for the session to idle waits for this pass.
+				if (interruptedActiveTurn || inheritedResume) this.#cutTurnCleanup = manualCompactionCleanup.promise;
 				this.#host.disconnectFromAgent();
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
+				unsentPrompt = this.#host.interruptedUnsentPrompt();
 				resumeInterruptedTurn =
 					(interruptedActiveTurn || inheritedResume) &&
 					options?.suppressContinuation !== true &&
-					cfgCompactionAutoContinue.get(this.#host.settings) !== false;
-				interruptedTurnGeneration = this.#host.promptGeneration();
+					(unsentPrompt || cfgCompactionAutoContinue.get(this.#host.settings) !== false);
+				if (!resumeInterruptedTurn) this.#cutTurnCleanup = undefined;
+				interruptedTurnGeneration = generationBeforeAbort + 1;
 			}
 			if (ownsCompactionController) {
 				manualCompactionStarted = true;
@@ -2077,7 +2127,14 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			// Input no model has had yet goes on verbatim: the turn that resumes answers it.
+			const preparation = prepareCompaction(
+				pathEntries,
+				effectiveSettings,
+				activeModel,
+				this.#tokenizer,
+				this.#host.interruptedUnsentPrompt() ? firstUnansweredInput(pathEntries) : undefined,
+			);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2408,6 +2465,7 @@ export class SessionMaintenance {
 				// `isCompacting` reads this barrier; drop it before the drain below or the
 				// scheduled continue sees a compaction still in progress and skips.
 				this.#manualCompactionCleanup = undefined;
+				this.#cutTurnCleanup = undefined;
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, a
 				// tool-command mount notice, an SDK/RPC steer) was suppressed while disconnected
@@ -2419,7 +2477,7 @@ export class SessionMaintenance {
 				// An inherited resume was earned by the pass that committed it; this
 				// pass's own outcome (hook cancel, summarizer failure) only decides the
 				// turn it interrupted itself, so the inherited one stays owed.
-				if ((compactionCommitted || rejectedAsNoOp || inheritedResume) && resumeInterruptedTurn) {
+				if ((compactionCommitted || rejectedAsNoOp || inheritedResume || unsentPrompt) && resumeInterruptedTurn) {
 					if (this.#promptsAwaitingCleanup > 0) {
 						// A prompt parked on the barrier just resolved is the user's next
 						// intent and takes the session instead (its continuation is a
@@ -2862,12 +2920,18 @@ export class SessionMaintenance {
 	 * the turn was cut mid-run, so there is no finished answer to preserve.
 	 */
 	#scheduleInterruptedTurnResume(generation: number): void {
-		this.#host.scheduleCompactionContinuation({
-			generation,
-			autoContinue: true,
-			terminalTextAnswer: false,
-			suppressContinuation: false,
-		});
+		// A session that has ended sends nothing more: its secrets are no longer masked.
+		if (this.#host.isDisposed()) return;
+		if (
+			this.#host.scheduleCompactionContinuation({
+				generation,
+				autoContinue: true,
+				terminalTextAnswer: false,
+				suppressContinuation: false,
+			})
+		) {
+			this.#scheduledResumeGeneration = generation;
+		}
 	}
 
 	/**
@@ -2899,6 +2963,14 @@ export class SessionMaintenance {
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
 		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup;
+	}
+
+	/**
+	 * Resolves as the manual pass that cut a turn ends, once it has scheduled the turn's resume; `undefined` when no
+	 * running pass cut one. Until then the turn is not over.
+	 */
+	waitForCutTurn(): Promise<void> | undefined {
+		return this.#cutTurnCleanup;
 	}
 
 	/**
@@ -2941,6 +3013,7 @@ export class SessionMaintenance {
 	 */
 	noteTurnStarted(): void {
 		this.#deferredResumeGeneration = undefined;
+		this.#scheduledResumeGeneration = undefined;
 	}
 
 	/** Cancel only automatic maintenance while preserving a manual compaction. */

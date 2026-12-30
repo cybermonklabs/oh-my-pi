@@ -176,6 +176,10 @@
 - A tool that an extension registers from a `tool_call` or `context` handler is no longer lost for the rest of the session when the call or turn is aborted while the tool is being activated. Only the handler's timeout can cancel the activation.
 - A prompt, a custom prompt, or a send with `triggerTurn` or `deliverAs: "aside"` made while the session's dispose is under way is dropped with no turn, and a session used again after its dispose ended takes new work as before.
 - Print mode no longer prints an earlier answer as the result of an input the session dropped: the run fails with the drop's error, unless a signal's teardown owns its exit.
+- A message whose turn `/compact` (or RPC `compact`, or an extension's `ctx.compact()`), `/new` or a session switch cuts stays in the session, once; for `/new` and a switch, in the session you leave. Before, it could be lost while the prompt reported success. After a manual compaction, the message is answered when its request had not gone to the provider yet, also when the compaction fails or is cancelled, and a soft or native Anthropic compaction that succeeds keeps it verbatim. An explicit abort, or a caller that suppresses the continuation, still stops the turn; the next prompt carries the message.
+- A steer or follow-up that the run had already taken for its next request stays in the session that `/new` or a session switch leaves.
+- If the disk refuses to save the session that `/new` or a switch leaves, a warning says so, and you still leave.
+- `AgentSession.waitForIdle()` also waits for a manual compaction that cut the turn, until the compaction resumes it.
 
 ## [19.9.0] - 2026-12-29
 

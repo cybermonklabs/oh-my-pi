@@ -12,6 +12,7 @@ import type {
 	SimpleStreamOptions,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
+import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	endpoint as createEndpoint,
@@ -759,6 +760,78 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(results).toMatchObject(["HTTP", "WS", "HTTP", "WS"].map(textResult));
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 4, http: 2 });
 	}, 3_000);
+
+	it("reports a send once the handshake is done, and none for a handshake the caller cuts", async () => {
+		const stalled = stalledUpgrade();
+		const handshaking = Promise.withResolvers<void>();
+		const f = endpoint(undefined, {
+			rejectUpgrade: () => {
+				if (f.upgrades.length === 1) {
+					handshaking.resolve();
+					return stalled;
+				}
+				return f.upgrades.length === 3 ? new Response("SSE only", { status: 404 }) : undefined;
+			},
+		});
+		const heard: string[] = [];
+		const hooks = (signal?: AbortSignal): OpenAIResponsesOptions => ({
+			signal,
+			onPayload: () => void heard.push("payload"),
+			onSend: () => void heard.push("send"),
+		});
+		const controller = new AbortController();
+		const cutting = f.run(hooks(controller.signal));
+		await handshaking.promise;
+		controller.abort();
+		expect((await cutting).stopReason).toBe("aborted");
+		expect(heard).toEqual(["payload"]);
+
+		heard.length = 0;
+		expectText(await f.run({ ...hooks(), cacheRetention: "none" }), "WS");
+		expect(heard).toEqual(["payload", "send"]);
+
+		// An endpoint without WebSockets: the HTTP candidate gets its own payload call, then goes out.
+		heard.length = 0;
+		expectText(await f.run({ ...hooks(), cacheRetention: "none", sessionId: "other" }), "HTTP");
+		expect(heard).toEqual(["payload", "payload", "send"]);
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 3, http: 1 });
+	});
+
+	it.each([false, true])(
+		"reports a send only once the frame goes out, after a request-debug write it awaits (cut there: %p)",
+		async cut => {
+			const f = endpoint();
+			const writing = Promise.withResolvers<void>();
+			const written = Promise.withResolvers<void>();
+			const enabled = spyOn(requestDebug, "isRequestDebugEnabled").mockReturnValue(true);
+			const debug = spyOn(requestDebug, "createRequestDebugSession").mockImplementation(async () => {
+				writing.resolve();
+				await written.promise;
+				return {
+					id: 0,
+					requestPath: "",
+					responsePath: "",
+					openResponseLog: async () => ({ write: () => {}, close: async () => {} }),
+					wrapResponse: async response => response,
+				};
+			});
+			try {
+				let sends = 0;
+				const controller = new AbortController();
+				const running = f.run({ signal: controller.signal, onSend: () => void sends++ });
+				await writing.promise;
+				expect({ sends, ...f.counts() }).toEqual({ sends: 0, ws: 0, upgrades: 1, http: 0 });
+				if (cut) controller.abort();
+				written.resolve();
+				expect((await running).stopReason).toBe(cut ? "aborted" : "stop");
+				expect({ sends, ...f.counts() }).toEqual({ sends: cut ? 0 : 1, ws: cut ? 0 : 1, upgrades: 1, http: 0 });
+			} finally {
+				written.resolve();
+				debug.mockRestore();
+				enabled.mockRestore();
+			}
+		},
+	);
 
 	it("does not turn pre-exchange queue overflow into session-wide SSE downgrade", async () => {
 		const f = endpoint();

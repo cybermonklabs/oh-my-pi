@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import {
 	resetRequestCompressionForTesting,
 	wrapFetchForRequestCompression,
 } from "@oh-my-pi/pi-ai/utils/request-compression";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Api } from "@oh-my-pi/pi-catalog/types";
+import { sse, textEvents } from "./fixtures/openai-responses-server";
 import { testModel } from "./helpers/uai7";
 
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages?beta=true";
@@ -191,5 +194,57 @@ describe("wrapFetchForRequestCompression", () => {
 
 		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["zstd"]);
 		expect(await response.text()).toBe(error);
+	});
+});
+
+describe("an OpenAI Responses request over HTTP that waits on its compression", () => {
+	it.each([false, true])("reports its send only as it goes out (cut while it compresses: %p)", async cut => {
+		const responsesModel = {
+			...getBundledModel("github-copilot", "gpt-5.6-luna-1m"),
+			baseUrl: "https://api.individual.githubcopilot.com",
+		};
+		const context: Context = { messages: [{ role: "user", content: "WIRE_MARKER ".repeat(200), timestamp: 1 }] };
+		const compressing = Promise.withResolvers<void>();
+		const compressed = Promise.withResolvers<void>();
+		const compress = Bun.zstdCompress.bind(Bun);
+		const held = spyOn(Bun, "zstdCompress").mockImplementation(async (...args) => {
+			compressing.resolve();
+			await compressed.promise;
+			return await compress(...args);
+		});
+		const controller = new AbortController();
+		let sends = 0;
+		let fetches = 0;
+		const fetch: FetchImpl = async (_input, init) => {
+			init?.signal?.throwIfAborted();
+			fetches++;
+			expect(new Headers(init?.headers).get("Content-Encoding")).toBe("zstd");
+			expect(decode(init?.body, Bun.zstdDecompressSync)).toContain("WIRE_MARKER");
+			return sse(textEvents("ok", "resp_compressed"));
+		};
+		try {
+			const running = streamSimple(responsesModel, context, {
+				apiKey: "test-key",
+				preferWebsockets: false,
+				cacheRetention: "none",
+				signal: controller.signal,
+				fetch,
+				onSend: () => void sends++,
+			}).result();
+			await Promise.race([
+				compressing.promise,
+				running.then(result => {
+					throw new Error(`the request never compressed: ${result.errorMessage ?? result.stopReason}`);
+				}),
+			]);
+			expect({ sends, fetches }).toEqual({ sends: 0, fetches: 0 });
+			if (cut) controller.abort();
+			compressed.resolve();
+			expect((await running).stopReason).toBe(cut ? "aborted" : "stop");
+			expect({ sends, fetches }).toEqual(cut ? { sends: 0, fetches: 0 } : { sends: 1, fetches: 1 });
+		} finally {
+			compressed.resolve();
+			held.mockRestore();
+		}
 	});
 });

@@ -71,6 +71,8 @@ export class StandardResponsesWebSocketSession {
 			onChainResult?: (accepted: boolean) => void;
 			/** Receives the input each frame actually sends: a chained frame sends only its delta. */
 			onSend?: (input: ResponseCreateParamsBase["input"]) => void;
+			/** Called once each frame went to the socket. */
+			onSent?: () => void;
 		},
 	): AsyncGenerator<ResponseStreamEvent> {
 		this.#completed = false;
@@ -103,6 +105,8 @@ export class StandardResponsesWebSocketSession {
 					{},
 					options.signal,
 					options.onSseEvent,
+					undefined,
+					options.onSent,
 				)) {
 					const event = raw as unknown as ResponseStreamEvent;
 					const anchorError = event.type === "response.failed" ? event.response.error : raw;

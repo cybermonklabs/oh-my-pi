@@ -216,6 +216,7 @@ export function streamGitLabDuo(
 									statefulResponses: options.statefulResponses,
 									providerSessionState: options.providerSessionState,
 									onPayload: options.onPayload,
+									onSend: options.onSend,
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
 									onProviderRetry: options.onProviderRetry,

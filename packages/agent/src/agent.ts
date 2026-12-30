@@ -2235,13 +2235,18 @@ export class Agent {
 	}
 
 	/**
-	 * Abort the current run. `detachTools` first raises the running tool batch's
-	 * cooperative `steeringSignal` (see {@link AgentLoopConfig.detachSignal}), so
-	 * tools that can move their work into a background job do so instead of being
-	 * killed; they observe it before the abort.
+	 * Raise the running tool batch's cooperative `detachSignal` (see {@link AgentLoopConfig.detachSignal}) without
+	 * aborting the run, so tools that can move their work into a background job do so instead of being killed.
+	 */
+	detachTools(): void {
+		this.#detachController?.abort();
+	}
+
+	/**
+	 * Abort the current run. `detachTools` first calls {@link detachTools}; the tools observe it before the abort.
 	 */
 	abort(reason?: unknown, options?: { detachTools?: boolean }) {
-		if (options?.detachTools) this.#detachController?.abort();
+		if (options?.detachTools) this.detachTools();
 		this.#abortController?.abort(reason);
 	}
 
