@@ -1784,6 +1784,52 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
+	it.each(["/new that fails", "reload"] as const)(
+		"hands the IRC assignment wait back when the prompt that a %s refused ends after it",
+		async action => {
+			AgentRegistry.global().register({
+				id: "Sub",
+				displayName: "Sub",
+				kind: "sub",
+				parentId: "Main",
+				session: null,
+			});
+			try {
+				const { session, sessionManager, mock } = await createSession({
+					persisted: true,
+					config: { awaitingAssignment: true },
+				});
+				await sessionManager.ensureOnDisk();
+				const deliver = (body: string) =>
+					session.deliverIrcMessage({ id: `irc-${body}`, from: "Main", to: "Sub", body, ts: Date.now() });
+				const lookup = hold();
+				parkNextKeyLookup(lookup);
+				const refused = session.prompt("assignment task");
+				await lookup.reached;
+				if (action === "reload") await session.reload();
+				else {
+					const { starting, held } = newSessionHeldBeforeReset(session, true);
+					held.open();
+					await expect(starting).rejects.toThrow("recorder drain failed");
+				}
+				await deliver("SENT_BEFORE_IT_ENDS");
+				lookup.open();
+				await refused;
+				await deliver("SENT_AFTER_IT_ENDED");
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(0);
+
+				await session.prompt("assignment task");
+				expect(mock.calls).toHaveLength(1);
+				const request = JSON.stringify(mock.calls[0].context.messages);
+				expect(occurrences(request, "SENT_BEFORE_IT_ENDS")).toBe(1);
+				expect(occurrences(request, "SENT_AFTER_IT_ENDED")).toBe(1);
+			} finally {
+				AgentRegistry.resetGlobalForTests();
+			}
+		},
+	);
+
 	it("keeps an idle message sent after /clear's reset point in the live context and the session file alike", async () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");

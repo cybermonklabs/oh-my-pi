@@ -2488,6 +2488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#resetIdleRecords: HeldIdleRecord[] = [];
 	#resetIrcRecords: Array<ResetWindowEntry & { records: AgentMessage[] }> = [];
 	#resetHeldSends: HeldSend[] = [];
+	/** The prompts in preparation, and what each gives back if no run of its own starts. */
 	#resetPromptReturns: Array<ResetWindowEntry & { giveBack: (sameTranscript: boolean) => void }> = [];
 	/** What each reload inside the open window raised its session's generation to; see {@link #generationNow}. */
 	readonly #reloadedGenerations = new Map<number, number>();
@@ -7035,7 +7036,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				suppressContinuation: false,
 			});
 		};
-		this.#returnPromptPreparation([giveBack], this.#sessionGeneration);
+		// The window is open here, and its close takes every entry.
+		this.#resetPromptReturns.push({ generation: this.#sessionGeneration, giveBack });
 	}
 
 	/**
@@ -14689,20 +14691,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The place where a prompt that never claimed its run gives back what its preparation took: the tool
-	 * notices, the auto-prewalk arm, the assignment wait. A step of {@link #promptWithMessage} that takes something
+	 * The place where a prompt that never claimed its run gives back what its preparation took: the tool notices, the
+	 * auto-prewalk arm, the assignment wait. A step of {@link #promptWithMessage} that takes something
 	 * for the request pushes its return to `taken`; it learns whether an open window refused the prompt in a session
-	 * that goes on. An open window gives everything back at its close, the newest prompt's first. Next-turn messages
-	 * return through {@link #endNextTurnTake}. The steers and follow-ups that `/new` or a switch took from the run
-	 * return here too ({@link #returnTakenInput}).
+	 * that goes on. A window refuses every prompt in preparation when it opens, and takes everything back at its close,
+	 * the newest prompt's first, also from a prompt that has not ended by then. Next-turn messages return through
+	 * {@link #endNextTurnTake}. The steers and follow-ups that `/new` or a switch took from the run return at the close
+	 * too ({@link #returnTakenInput}).
 	 */
-	#returnPromptPreparation(taken: Array<(refusedInPlace: boolean) => void>, sessionGeneration: number): void {
-		if (taken.length === 0) return;
-		const giveBack = (refusedInPlace: boolean): void => {
-			for (const undo of taken.reverse()) undo(refusedInPlace);
-		};
-		if (this.#resetWindowDepth > 0) this.#resetPromptReturns.push({ generation: sessionGeneration, giveBack });
-		else giveBack(false);
+	#returnPromptPreparation(preparation: ResetWindowEntry & { giveBack: (refusedInPlace: boolean) => void }): void {
+		if (this.#resetWindowDepth > 0) return;
+		const index = this.#resetPromptReturns.indexOf(preparation);
+		if (index >= 0) this.#resetPromptReturns.splice(index, 1);
+		preparation.giveBack(false);
 	}
 
 	/**
@@ -14781,6 +14782,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = this.#beginTurnSetup();
 		const taken: Array<(refusedInPlace: boolean) => void> = [];
+		const preparation = {
+			generation: sessionGeneration,
+			giveBack: (refusedInPlace: boolean): void => {
+				for (const undo of taken.splice(0).reverse()) undo(refusedInPlace);
+			},
+		};
+		this.#resetPromptReturns.push(preparation);
 		let nextTurnTake: NextTurnTake | undefined;
 		let claimed = false;
 		try {
@@ -15155,6 +15163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							// parked on the dispatch so they admit into the run they
 							// targeted.
 							claimed = true;
+							taken.length = 0;
 							// Before the run polls the queue, whose batch would bring the plan a second time.
 							if (planReferenceMessage && this.#carriesPendingPlan(planReferenceMessage)) {
 								this.#planReferenceSent = true;
@@ -15189,10 +15198,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
-			if (!claimed) {
-				if (options?.queuedTake && this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
-				this.#returnPromptPreparation(taken, sessionGeneration);
-			}
+			if (!claimed && options?.queuedTake && this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
+			this.#returnPromptPreparation(preparation);
 			if (nextTurnTake) this.#endNextTurnTake(nextTurnTake);
 			this.#runOpeners.delete(message);
 			// The per-turn before_agent_start override lives only for this turn.
