@@ -8653,13 +8653,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// the read transaction, which every writer of the file waits for, for at most SQL_READ_RETRY_HOLD_MS.
 		await this.#sqliteTransaction("BEGIN", async () => {
 			const hold = { path, until: performance.now() + SQL_READ_RETRY_HOLD_MS, expired: false };
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const expired = new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(() => {
-					hold.expired = true;
-					reject(new SessionReadConflictError(path));
-				}, SQL_READ_RETRY_HOLD_MS);
-			});
+			const { promise: expired, reject } = Promise.withResolvers<never>();
+			const timer = setTimeout(() => {
+				hold.expired = true;
+				reject(new SessionReadConflictError(path));
+			}, SQL_READ_RETRY_HOLD_MS);
 			const checking = (async () => {
 				const opened = await this.#sqliteMark(path);
 				await check(this.#client, hold);
