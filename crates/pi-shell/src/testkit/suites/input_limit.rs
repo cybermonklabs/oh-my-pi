@@ -118,6 +118,53 @@ fn continuation_lines_of_one_read_share_the_input_limit() {
 	}
 }
 
+/// zsh `read` keeps at most the bound over all its parts.
+///
+/// - A slow pipe whose every piece ends with a `\` does not split the read: it
+///   waits after each `\` inside one part. Sixteen pieces of 512 bytes pass a
+///   bound of 4 KiB and are refused; under 16 KiB they are read whole.
+/// - `read -t` takes its first byte in a part of its own (the poll), and the
+///   rest of the line is a second part that shares the bound with it. So a line
+///   of 4,096 bytes and its newline passes a bound of 4 KiB with `-t` as
+///   without it, and one byte less fits both ways. With a bound for each part,
+///   the `-t` read kept the longer line.
+#[test]
+fn zsh_read_parts_share_the_input_limit() {
+	const PIECE: usize = 512;
+	let first = [vec![b'a'; PIECE - 1], b"\\".to_vec()].concat();
+	let next = [b"\n".to_vec(), vec![b'a'; PIECE - 2], b"\\".to_vec()].concat();
+	let pieces = [first, next.repeat(15), b"\nend\n".to_vec()].concat();
+	let line = |n: usize| [vec![b'a'; n], b"\n".to_vec()].concat();
+	let read = "read x; print -r -- \"st=$? len=${#x}\"";
+	let read_t = "read -t 5 x; print -r -- \"st=$? len=${#x}\"";
+	for (input, pause, limit, src, out) in [
+		(pieces.clone(), Some(PIECE), 4096, read, "st=1 len=0\n"),
+		(pieces, Some(PIECE), 16 << 10, read, "st=0 len=8164\n"),
+		(line(4096), None, 4096, read, "st=1 len=0\n"),
+		(line(4096), None, 4096, read_t, "st=1 len=0\n"),
+		(line(4095), None, 4096, read, "st=0 len=4095\n"),
+		(line(4095), None, 4096, read_t, "st=0 len=4095\n"),
+	] {
+		let zsh = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+		let cfg = EngineConfig { input_limit: limit, ..EngineConfig::default() };
+		let mut host = FakeHost::new().with_stdin(&input);
+		if let Some(every) = pause {
+			host = host.with_stdin_pauses(every);
+		}
+		let mut rig = Rig::with_config(host, zsh, cfg);
+		let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+		let stdout = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+		let stderr = String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned();
+		let shape = format!("{src} on {} bytes, bound {limit}", input.len());
+		assert_eq!((stdout.as_str(), status), (out, 0), "{shape}: {stderr}");
+		assert_eq!(
+			stderr.contains(&format!("input exceeds {limit} bytes, the most a read keeps")),
+			out.starts_with("st=1"),
+			"{shape}: {stderr}"
+		);
+	}
+}
+
 /// A run of `\` newlines with nothing between them keeps one: they vanish,
 /// so 4,096 of them (8 KiB) and a word read under a bound of 4 KiB, in
 /// bash and in zsh. The read takes them in one part; keeping each would

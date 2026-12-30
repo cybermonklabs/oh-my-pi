@@ -657,6 +657,60 @@ fn a_nul_ends_an_open_multibyte_character_of_read_n() {
 	assert_eq!(String::from_utf8_lossy(&outcome.stdout), "x=\u{fffd} y=X\n");
 }
 
+/// A NUL, or a run of NULs, inside a multibyte sequence ends the open
+/// character, as in bash 5.2.21 in C.UTF-8 (each expected value is bash's).
+/// From a pipe, `read -N 1` and `read -n 1` take the lead bytes and the
+/// first NUL, and leave the byte after the run for the next read. From a
+/// regular file, `read -N 2` takes the lead byte and its NUL in one part,
+/// where a NUL run is kept as one NUL: that NUL ends `\302`, so `\240` is the
+/// second character and `B` is left for the next read. Dropping every NUL of
+/// the run would join `\302` and `\240` into U+00A0 and take the `B` too.
+/// Only `y` and the length of `x` are compared on a file: obash keeps the
+/// bytes after the NUL in `x`, where bash cuts `x` there (as before this
+/// change).
+#[test]
+fn a_nul_run_inside_a_multibyte_sequence_ends_the_character_as_in_bash() {
+	use crate::testkit::{FakeHost, Fault, run_script};
+	for (input, rest) in [
+		(&b"\xc2\0\xa0\n"[..], &b"\xc2 y=\xa0\n"[..]),
+		(b"\xc2\0\0\0\xa0\n", b"\xc2 y=\xa0\n"),
+		(b"\xe2\x82\0\xac\n", b"\xe2\x82 y=\xac\n"),
+		(b"\xe2\x82\0\0\xac\n", b"\xe2\x82 y=\xac\n"),
+	] {
+		for n in ["-N 1", "-n 1"] {
+			let src = format!(
+				"export LC_ALL=C.UTF-8; read -r {n} x; read -r y; printf 'x=%s y=%s\\n' \"$x\" \"$y\""
+			);
+			let outcome =
+				run_script(FakeHost::new().with_stdin(input), src.as_bytes(), &[], Fault::None);
+			assert_eq!(
+				outcome.stdout,
+				[&b"x="[..], rest].concat(),
+				"read {n} on {input:x?}: {}",
+				String::from_utf8_lossy(&outcome.stderr)
+			);
+		}
+	}
+	let fs = crate::testkit::MemFs::new();
+	for file in [&b"\xc2\0\xa0B\n"[..], b"\xc2\0\0\0\xa0B\n"] {
+		for n in ["-N 2", "-n 2"] {
+			fs.add_file("/tmp/f", file, 0o644);
+			let src = format!(
+				"export LC_ALL=C.UTF-8; {{ read -r {n} x; read -r y; }} < /tmp/f; printf 'y=%s \
+				 n=%s\\n' \"$y\" \"${{#x}}\""
+			);
+			let outcome =
+				run_script(FakeHost::new().with_fs(fs.clone()), src.as_bytes(), &[], Fault::None);
+			assert_eq!(
+				String::from_utf8_lossy(&outcome.stdout),
+				"y=B n=1\n",
+				"read {n} on the file {file:x?}: {}",
+				String::from_utf8_lossy(&outcome.stderr)
+			);
+		}
+	}
+}
+
 /// `select` keeps no answer of an empty reply: it shows the menu and asks
 /// again with its scratch started over, so endless empty replies
 /// (`yes '' | select x in a b`) neither grow nor replay one another.
