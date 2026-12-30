@@ -39,6 +39,7 @@ import {
 	type ResultClaimHolder,
 	type ResultInspection,
 	type ResultRefusal,
+	type RetireRegistrationsOptions,
 } from "../../async/job-manager";
 import type { KeptMessageFate } from "../../irc/bus";
 import type { JobWidgetBrief } from "../../job-widgets/types";
@@ -244,7 +245,15 @@ export type AsyncJobManagerProtocol = {
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number, reason: unknown], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
 	getOwnedRegistrations: RpcMethod<[ownerId: string], AsyncJobRegistrationRef[]>;
-	retireRegistrations: RpcMethod<[refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason: unknown], void>;
+	retireRegistrations: RpcMethod<
+		[
+			refs: readonly AsyncJobRegistrationRef[],
+			ownerId: string,
+			reason: unknown,
+			options: RetireRegistrationsOptions | undefined,
+		],
+		void
+	>;
 	isRegistrationRetired: RpcMethod<[registration: string | undefined], boolean>;
 	isDeliverySuppressed: RpcMethod<[jobId: string, registration?: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;

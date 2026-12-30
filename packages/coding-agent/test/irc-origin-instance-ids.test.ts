@@ -3663,9 +3663,10 @@ function formattedNotices(session: AgentSession): number {
  * message from `Sender` fails, and `Sender`'s sink holds the failure notice while it formats it (the notice spills to
  * an artifact) until `finishFormatting`. `settled` resolves once a delivery attempt settled. With `holdReturn`, the
  * attempt is held again once `Sender`'s sink returned, until `releaseReturn`; `returned` resolves with what it returned.
+ * With zero `retentionMs`, the row is gone once the message fails, and the delivery alone carries the notice.
  */
-async function failureDuringFormatting(options: { holdReturn?: boolean } = {}) {
-	const manager = new AsyncJobManager({});
+async function failureDuringFormatting(options: { holdReturn?: boolean; retentionMs?: number } = {}) {
+	const manager = new AsyncJobManager(options.retentionMs !== undefined ? { retentionMs: options.retentionMs } : {});
 	cleanups.push(() => manager.dispose());
 	const tmp = TempDir.createSync("@omp-irc-notice-formatting-");
 	cleanups.push(() => tmp.removeSync());
@@ -3720,7 +3721,7 @@ async function failureDuringFormatting(options: { holdReturn?: boolean } = {}) {
 		{ ownerId: "Sender", ownerInstanceId: owner.instanceId, messageFailureOwners: owner.lineage, queued: true },
 	);
 	await formatting.promise;
-	expect(manager.getJob(id)?.status).toBe("failed");
+	expect(manager.getJob(id)?.status).toBe(options.retentionMs === 0 ? undefined : "failed");
 	expect(manager.isDeliveryPending(id)).toBe(true);
 	expect([formattedNotices(owner), formattedNotices(root)]).toEqual([0, 0]);
 	return { manager, tmp, root, owner, id, finishFormatting, settled, returned, releaseReturn };
@@ -3784,4 +3785,107 @@ describe("a watch's suppression is no delivery", () => {
 			});
 		}, 20_000);
 	}
+});
+
+describe("a switch hands on a notice its owner did not take", () => {
+	// If this regresses, a switch to another saved session retires the work it captured with the notice the sender's
+	// sink still holds: the sink returns as if the notice were taken, and neither the sender nor its ancestor gets it.
+	// A `/new` hands the notice on; a direct retirement drops it.
+	const rows = [
+		{ step: "new session", want: "Root" },
+		{ step: "switch session", want: "Root" },
+		{ step: "switch session", retentionMs: 0, want: "Root" },
+		{ step: "direct retirement", want: "none" },
+	] as const;
+	for (const row of rows) {
+		const retention = "retentionMs" in row ? ", zero retention" : "";
+		it(`the sender's sink holds the notice as its owner leaves: ${row.step}${retention}`, async () => {
+			const { manager, tmp, root, owner, id, finishFormatting, settled } = await failureDuringFormatting(
+				"retentionMs" in row ? { retentionMs: row.retentionMs } : {},
+			);
+			const before = owner.instanceId;
+			if (row.step === "switch session") {
+				const target = SessionManager.createEmptySessionFile(tmp.path());
+				expect(await owner.switchSession(target)).toBe(true);
+				expect(owner.sessionManager.getSessionFile()).toBe(target);
+			}
+			if (row.step === "new session") expect(await owner.newSession()).toBe(true);
+			if (row.step === "direct retirement") {
+				manager.retireRegistrations(manager.getOwnedRegistrations("Sender"), "Sender");
+			}
+			expect(owner.instanceId === before).toBe(row.step === "direct retirement");
+			finishFormatting.resolve();
+			// The sender's attempt settles first: a drain does not wait for one of a retired registration.
+			await settled.promise;
+			await settleNotices(manager, owner, root);
+			expect({
+				sender: formattedNotices(owner),
+				ancestor: formattedNotices(root),
+				pending: manager.isDeliveryPending(id),
+				owner: manager.getJob(id)?.ownerId,
+			}).toEqual({
+				sender: 0,
+				ancestor: row.want === "Root" ? 1 : 0,
+				pending: false,
+				owner: row.want === "Root" && !("retentionMs" in row) ? "Root" : undefined,
+			});
+		}, 20_000);
+	}
+
+	it("the switch's own transition refuses the notice before its commit: the root takes it once", async () => {
+		// The sender's sink refuses the notice while the switch is still under way, and the root's attempt holds it as
+		// the switch commits. The commit's retirement leaves the notice to the root, which holds it already. Without the
+		// refusal, the sender queues the notice in its own conversation, where it waits for the switch to end.
+		const { manager, tmp, root, owner, id, finishFormatting } = await failureDuringFormatting();
+		const asked: string[] = [];
+		const owned = manager.getOwnedRegistrations.bind(manager);
+		vi.spyOn(manager, "getOwnedRegistrations").mockImplementation(ownerId => {
+			asked.push(ownerId);
+			return owned(ownerId);
+		});
+		const switching = Promise.withResolvers<void>();
+		const commit = Promise.withResolvers<void>();
+		cleanups.push(() => commit.resolve());
+		const refresh = owner.refreshBaseSystemPrompt.bind(owner);
+		vi.spyOn(owner, "refreshBaseSystemPrompt").mockImplementation(async (...args) => {
+			switching.resolve();
+			await commit.promise;
+			return await refresh(...args);
+		});
+		const rootFormatting = Promise.withResolvers<void>();
+		const rootFinish = Promise.withResolvers<void>();
+		cleanups.push(() => rootFinish.resolve());
+		const queuedAtSender = Promise.withResolvers<void>();
+		const enqueue = owner.yieldQueue.enqueueWithReceipt.bind(owner.yieldQueue);
+		vi.spyOn(owner.yieldQueue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
+			if (kind === "async-result") queuedAtSender.resolve();
+			return await enqueue(kind, entry);
+		});
+		const allocate = root.sessionManager.allocateArtifactPath.bind(root.sessionManager);
+		vi.spyOn(root.sessionManager, "allocateArtifactPath").mockImplementationOnce(async (...args) => {
+			rootFormatting.resolve();
+			await rootFinish.promise;
+			return await allocate(...args);
+		});
+		const switched = owner.switchSession(SessionManager.createEmptySessionFile(tmp.path()));
+		await switching.promise;
+		// The switch took the sender's work before this hold, to retire it at its commit.
+		expect(asked).toContain("Sender");
+		finishFormatting.resolve();
+		const first = await Promise.race([
+			rootFormatting.promise.then(() => "root"),
+			queuedAtSender.promise.then(() => "sender"),
+		]);
+		commit.resolve();
+		expect(await switched).toBe(true);
+		rootFinish.resolve();
+		await settleNotices(manager, owner, root);
+		expect({
+			first,
+			sender: formattedNotices(owner),
+			ancestor: formattedNotices(root),
+			pending: manager.isDeliveryPending(id),
+			owner: manager.getJob(id)?.ownerId,
+		}).toEqual({ first: "root", sender: 0, ancestor: 1, pending: false, owner: "Root" });
+	}, 20_000);
 });

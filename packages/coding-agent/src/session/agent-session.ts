@@ -159,6 +159,8 @@ import {
 	type AsyncJobView,
 	DELIVERY_REFUSED,
 	DELIVERY_WITHHELD,
+	type DeliverySinkOptions,
+	sinkTakesJob,
 } from "../async";
 import { holdsAnAsk } from "../irc/owner-report";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
@@ -2494,6 +2496,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/**
+	 * The conversation this session's async delivery sink names: the current one. The manager checks a result's binding
+	 * against it before it calls the sink, and the sink checks a message's notice again after it formatted it.
+	 */
+	readonly #asyncDeliveryConversation: DeliverySinkOptions = {
+		instanceId: () => this.#instanceId,
+		holdsEntry: entryId => this.holdsEntry(entryId),
+	};
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver: IrcWakeTurnObserver | undefined;
@@ -5269,7 +5279,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
 				this.#agentId,
 				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
-				{ instanceId: () => this.#instanceId, holdsEntry: entryId => this.holdsEntry(entryId) },
+				this.#asyncDeliveryConversation,
 			);
 			if (this.#agentKind === "main") {
 				const checkDeferredEnd = () => this.#inLogContext(() => this.#maybeFinishDeferredAgentEnd());
@@ -6435,12 +6445,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Retire `work` ({@link #captureOwnAsyncWork}) at a commit: its registrations are marked retired before their rows
 	 * are cancelled, so a result delivered, formatting or queued meanwhile never lands; its handles, batches and pools
-	 * are released by id. Nothing owner-wide: work the session took on since is not touched.
+	 * are released by id. Nothing owner-wide: work the session took on since is not touched. A message's failure notice
+	 * among them is not retired: it goes on to the next owner captured with it, as the cancel of a `/new` hands it on
+	 * ({@link #cancelOwnAsyncJobs}), and an attempt still in this session's sink refuses it there.
 	 */
 	#retireOwnAsyncWork(work: OwnAsyncWork, reason: unknown): void {
 		const ownerId = this.#agentId;
 		if (!ownerId) return;
-		if (work.registrations.length > 0) this.#jobEnder?.retireRegistrations(work.registrations, ownerId, reason);
+		if (work.registrations.length > 0) {
+			this.#jobEnder?.retireRegistrations(work.registrations, ownerId, reason, { handOnNotices: true });
+		}
 		releaseCompletionHandlesById(work.completionHandles);
 		releaseJudgmentBatchesById(work.judgmentBatches);
 		WorkPoolRegistry.global().releasePools(work.workPools);
@@ -7280,6 +7294,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return refused;
 		if (epoch !== this.#asyncDeliveryEpoch) return refused;
+		// A notice that left this conversation while it was formatted: a switch began another one, or handed the notice
+		// on at its commit ({@link #retireOwnAsyncWork}).
+		if (refused !== undefined && !sinkTakesJob(job, this.#asyncDeliveryConversation)) return refused;
 		if (manager.isDeliverySuppressed(jobId, job?.registration)) return DELIVERY_WITHHELD;
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
@@ -7293,8 +7310,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		} catch (error) {
 			// The queue discarded the entry before it reached the transcript, as the session closed or left this
-			// conversation: a message's notice goes on.
-			if (refused !== undefined && (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch)) return refused;
+			// conversation, or the notice left it: a message's notice goes on.
+			const left =
+				this.#isDisposed ||
+				epoch !== this.#asyncDeliveryEpoch ||
+				!sinkTakesJob(job, this.#asyncDeliveryConversation);
+			if (refused !== undefined && left) return refused;
 			throw error;
 		}
 	}

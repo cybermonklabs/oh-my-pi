@@ -345,8 +345,8 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),
-		retireRegistrations: (manager, refs, ownerId, reason) =>
-			manager.retireRegistrations(refs, ownerId, fromWireReason(reason)),
+		retireRegistrations: (manager, refs, ownerId, reason, options) =>
+			manager.retireRegistrations(refs, ownerId, fromWireReason(reason), options),
 		isRegistrationRetired: (manager, registration) => manager.isRegistrationRetired(registration),
 		waitForAll: manager => manager.waitForAll(),
 		registerDeliverySink: (manager, ownerId, sink, instanceCheckedBySink) =>

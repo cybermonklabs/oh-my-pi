@@ -50,6 +50,7 @@ import type {
 	ResultClaimHolder,
 	ResultInspection,
 	ResultViewer,
+	RetireRegistrationsOptions,
 } from "../../async/job-manager";
 import { DELIVERY_REFUSED, reportUndeliveredOwnerResult, sinkTakesJob } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -519,8 +520,13 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.callSync("getOwnedRegistrations", ownerId);
 	}
 
-	retireRegistrations(refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason?: unknown): void {
-		this.#remote.callSync("retireRegistrations", refs, ownerId, toWireReason(reason));
+	retireRegistrations(
+		refs: readonly AsyncJobRegistrationRef[],
+		ownerId: string,
+		reason?: unknown,
+		options?: RetireRegistrationsOptions,
+	): void {
+		this.#remote.callSync("retireRegistrations", refs, ownerId, toWireReason(reason), options);
 	}
 
 	/** Asked on main, which holds every retirement; a worker session asks it while a delivery is on its way in. */

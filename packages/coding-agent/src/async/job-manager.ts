@@ -858,6 +858,17 @@ export interface AsyncJobRegistrationRef {
 	registration: string;
 }
 
+/** Options of {@link AsyncJobManagerApi.retireRegistrations}. */
+export interface RetireRegistrationsOptions {
+	/**
+	 * Hand each message's failure notice among the refs that the owner still holds to the next owner captured with it,
+	 * as a cancel for the owner does ({@link AsyncJobManagerApi.cancelAll}), and retire only the rest. A transition that
+	 * leaves the owner's conversation with no such cancel passes it (a switch, which retires exactly the work it
+	 * captured): a notice nobody took goes on, never with the conversation left.
+	 */
+	handOnNotices?: boolean;
+}
+
 /** A settled result's row: its id, and the registration that made it when the caller knows it. */
 export interface AsyncJobResultRef {
 	id: string;
@@ -1023,9 +1034,15 @@ export interface AsyncJobManagerApi {
 	 * deliveries of the retired registrations. No sink is called for a retired registration's result
 	 * after this; a call already in progress (its receipt parked with the owner, which checks
 	 * {@link isRegistrationRetired}) is never retried. A row or delivery of another registration under
-	 * the same id is not touched.
+	 * the same id is not touched. With `options.handOnNotices`, the message notices among `refs` go on
+	 * first and are not retired ({@link RetireRegistrationsOptions}).
 	 */
-	retireRegistrations(refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason?: unknown): void;
+	retireRegistrations(
+		refs: readonly AsyncJobRegistrationRef[],
+		ownerId: string,
+		reason?: unknown,
+		options?: RetireRegistrationsOptions,
+	): void;
 	/**
 	 * Whether {@link retireRegistrations} retired `registration`, for as long as a row or a queued or in-flight
 	 * delivery still carries it (a parked receipt checks it then). Once none does, nothing can bring the
@@ -2371,17 +2388,26 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * goes on as the object itself, never a copy: its result is held beside it ({@link rowResults}), keyed by the row,
 	 * and the next owner's sink and claim read it there. A consumed notice stays. A notice whose push was acknowledged,
 	 * or whose registration was retired, goes on too, and the delivery drops it there as it would have dropped it at
-	 * the owner ({@link #isDeliveryDropped}).
+	 * the owner ({@link #isDeliveryDropped}). With `registrations`, only the notices of those registrations go on (a
+	 * switch's retirement of the work it captured, {@link RetireRegistrationsOptions.handOnNotices}). Returns the
+	 * registrations of the notices that went on: handed on here, or, among `registrations`, held by another owner
+	 * already, as a sink of this owner refused it meanwhile.
 	 */
-	#handoffMessageJobs(ownerId: string): void {
+	#handoffMessageJobs(ownerId: string, registrations?: ReadonlySet<string>): Set<string> {
+		const handed = new Set<string>();
 		const rows = new Set(this.#jobs.values());
 		for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
 			if (delivery.evicted) rows.add(delivery.evicted.row);
 		}
 		for (const job of rows) {
-			if (job.ownerId !== ownerId || (job.status !== "running" && job.status !== "failed")) continue;
+			if (job.status !== "running" && job.status !== "failed") continue;
+			if (registrations && (job.registration === undefined || !registrations.has(job.registration))) continue;
 			const owners = this.#messageOwners.get(job);
 			if (!owners) continue;
+			if (job.ownerId !== ownerId) {
+				if (registrations && job.registration !== undefined) handed.add(job.registration);
+				continue;
+			}
 			const remaining = owners.slice(owners.findIndex(owner => owner.ownerId === ownerId) + 1);
 			const fallback = this.#liveMessageOwner(remaining);
 			if (!fallback || this.#isResultConsumed(job)) continue;
@@ -2391,6 +2417,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (this.#heldLostResults.has(job)) this.#tellNewOwnerOfHeldResult(job);
 			const route = remaining.slice(remaining.indexOf(fallback));
 			this.#messageOwners.set(job, route);
+			if (job.registration !== undefined) handed.add(job.registration);
 			// A notice whose attempt already started stays with that attempt's sink, which can still take it; it is
 			// the fallback's now, so the retirement that follows the owner's cancel (a dispose, `/new`, a branch) does
 			// not take it, and a sink that refuses it sends it on along the new route (`#refuseDelivery`).
@@ -2400,6 +2427,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				delivery.messageOwners = route;
 			}
 		}
+		return handed;
 	}
 
 	/**
@@ -2447,11 +2475,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return [...refs.values()];
 	}
 
-	retireRegistrations(refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason?: unknown): void {
+	retireRegistrations(
+		refs: readonly AsyncJobRegistrationRef[],
+		ownerId: string,
+		reason?: unknown,
+		options?: RetireRegistrationsOptions,
+	): void {
+		// The notices a transition hands on are the next owner's now: their registrations are not retired.
+		const handed = options?.handOnNotices
+			? this.#handoffMessageJobs(ownerId, new Set(refs.map(ref => ref.registration)))
+			: undefined;
+		const retired = handed ? refs.filter(ref => !handed.has(ref.registration)) : refs;
 		// Marked before anything below runs: an abort listener, a delivery that settles or retries, or a
 		// result that lands while the rows are cancelled finds its registration already retired.
-		for (const ref of refs) this.#retiredRegistrations.add(ref.registration);
-		for (const ref of refs) {
+		for (const ref of retired) this.#retiredRegistrations.add(ref.registration);
+		for (const ref of retired) {
 			const job = this.#jobs.get(ref.id);
 			if (!job || job.registration !== ref.registration || job.ownerId !== ownerId) continue;
 			if (job.status === "running") {
@@ -2478,7 +2516,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// Right after the removals above: a settled row evicted here, or a queued retry that outlived its row and was
 		// dropped here, may have been a registration's last carrier, and no later eviction or settlement prunes it.
 		// A ref with no row and no delivery at all is not kept either.
-		for (const ref of refs) this.#pruneRetired(ref.registration);
+		for (const ref of retired) this.#pruneRetired(ref.registration);
 	}
 
 	/**
