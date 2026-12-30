@@ -182,6 +182,9 @@
 ### Fixed
 
 - The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. An `agent://` message or model control discovers the sender's parked agents first (once per session tree) unless it names `all`, a registered agent that scan cannot replace (a live one, the main session or an advisor), or a spawn that has not started yet. So it reaches the agent the startup scan would have found: a parked agent with that exact id (also one named `parent`) before a live agent whose id matches only ignoring case or the parent alias, the tree's own parked agent rather than one another session tree registered under that id, and, for a subagent without its own transcript, the parked agents of the main session's tree.
+### Fixed
+
+- An asynchronous call across a worker thread link no longer waits forever when the handler on the other side throws or returns a value that cannot be read (for example, an error whose `message` getter throws), or when its first reply cannot be sent: the caller gets an error. Only when no fallback reply can be sent either does the caller still wait until the link closes.
 
 ## [19.9.0] - 2026-12-29
 

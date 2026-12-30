@@ -391,6 +391,11 @@ type ErrorTag = {
 	hidden?: Record<string, unknown>;
 };
 
+/** An error reply built from the text of a thrown value alone, for when the value cannot be read or sent whole. */
+function textErrorTag(error: unknown): ErrorTag {
+	return { [TAG]: "err", name: "Error", message: errorText(error), stack: undefined };
+}
+
 type Tagged =
 	| { [TAG]: "fn"; id: number; sync: boolean; lossy: boolean }
 	| { [TAG]: "sig"; id: number; aborted: boolean; reason: unknown }
@@ -744,9 +749,28 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#serveAsync(id: number, method: string, wireArgs: unknown[], raw: boolean): void {
+		// An async caller has no deadline: it waits for this one reply. Like the sync reply, a reply that cannot be
+		// sent is replaced by the send failure, then by that failure's text alone.
+		const reply = (frame: RpcFrame): void => {
+			try {
+				this.#endpoint.send(frame);
+			} catch (error) {
+				try {
+					this.#endpoint.send({ t: "err", id, e: this.#encodeErrorOrText(error) });
+				} catch (error) {
+					try {
+						this.#endpoint.send({ t: "err", id, e: textErrorTag(error) });
+					} catch (e) {
+						try {
+							logger.error("RPC reply could not be sent", { link: this.name, method, error: errorText(e) });
+						} catch {}
+					}
+				}
+			}
+		};
 		const fail = (error: unknown): void => {
 			if (this.#closed !== undefined) return;
-			this.#endpoint.send({ t: "err", id, e: this.#encodeError(error) });
+			reply({ t: "err", id, e: this.#encodeErrorOrText(error) });
 		};
 		let result: unknown;
 		try {
@@ -755,23 +779,35 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 			fail(error);
 			return;
 		}
-		Promise.resolve(result).then(value => {
+		void (async () => {
+			let value: unknown;
+			try {
+				// One `await` settles once: a returned promise whose `constructor` or `then` throws becomes a rejection
+				// here, and a `then` that calls both callbacks cannot make a second reply.
+				value = await result;
+			} catch (error) {
+				fail(error);
+				return;
+			}
 			if (this.#closed !== undefined) return;
+			let frame: RpcFrame;
 			try {
 				const encoded = this.#encode(value);
-				this.#endpoint.send({ t: "ok", id, v: encoded, raw: encoded === value });
+				frame = { t: "ok", id, v: encoded, raw: encoded === value };
 			} catch (error) {
-				// The result could not be encoded or cloned: report that instead of leaving the caller hanging.
+				// The result could not be encoded: report that instead of leaving the caller hanging.
 				fail(error);
+				return;
 			}
-		}, fail);
+			reply(frame);
+		})();
 	}
 
 	#encodeErrorOrText(error: unknown): unknown {
 		try {
 			return this.#encodeError(error);
 		} catch {
-			return { [TAG]: "err", name: "Error", message: errorText(error), stack: undefined } satisfies ErrorTag;
+			return textErrorTag(error);
 		}
 	}
 
@@ -801,11 +837,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 					channel.port.postMessage({ id, ok: false, e: this.#encodeErrorOrText(error) } satisfies SyncReply);
 				} catch (error) {
 					try {
-						channel.port.postMessage({
-							id,
-							ok: false,
-							e: { [TAG]: "err", name: "Error", message: errorText(error), stack: undefined } satisfies ErrorTag,
-						} satisfies SyncReply);
+						channel.port.postMessage({ id, ok: false, e: textErrorTag(error) } satisfies SyncReply);
 					} catch (e) {
 						try {
 							logger.error("Sync RPC reply could not be sent", { link: this.name, method, error: errorText(e) });
