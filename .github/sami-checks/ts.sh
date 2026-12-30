@@ -13,6 +13,9 @@
 set -uo pipefail
 mode=$1
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
+# known-failures.txt is the tested commit's (the tree's), the list the summary reads: a `flaky: `
+# entry of that commit retries its unit here, and an entry only the dispatch branch has does not.
+known=$SC_TREE/.github/sami-checks/known-failures.txt
 bun=$(command -v bun)
 mkdir -p "$SC/res/logs"
 # The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
@@ -28,7 +31,7 @@ omp_timeout=${omp_timeout:-30}
 echo "TIMEOUT bun test --timeout=$((omp_timeout * 1000)) (OMP_TEST_TIMEOUT=$omp_timeout, the tree's ci.yml or its runner's default)"
 
 one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
-	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc secs try rj t got
+	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc secs try rj rrc t got
 	shift 4
 	safe=$(printf '%s' "$row-$unit" | tr -c 'A-Za-z0-9_.-' '_')
 	log=$SC/res/logs/$safe.log
@@ -40,16 +43,19 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	python3 "$tool/sc.py" bun "$junit" "$log" "$rc" "$secs" "$row" "$unit" > "$SC/res/$safe.json"
 	echo "BUN $row $unit exit=$rc ${secs}s $(grep -E '^Ran [0-9]+ tests? across' "$log" | tail -n 1)"
 	grep -E '^\(fail\)' "$log" | head -n 40 || true
-	local flaky left
-	mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$tool/known-failures.txt")
+	local flaky left flaky_read
+	flaky_read=$(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of $unit to retry is not known"; exit 1; }
+	mapfile -t flaky < <(printf '%s' "$flaky_read")
 	for try in 1 2; do
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
 		bunrun "$dir" "$bound" "$rj" "$SC/res/logs/$safe.retry$try.log" "$@"
+		rrc=$?
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments")
-			echo "RETRY $row $unit $t: try $try of 2 (the whole unit): $got"
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments" "$rrc" bun \
+				"$SC/res/logs/$safe.retry$try.log")
+			echo "RETRY $row $unit $t: try $try of 2 (the whole unit), exit $rrc: $got"
 			[ "$got" = pass ] || left+=("$t")
 		done
 		flaky=(${left[@]+"${left[@]}"})

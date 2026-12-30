@@ -7,7 +7,9 @@
 # in others. When it fails, its job runs its whole unit again (set.sh, nextest.sh, ts.sh: the same
 # binary or filter, the same threads, the same user), at most twice; its failure reads KNOWN only
 # when it passed in such a retry, and NEW when it failed every retry or passed only in a smaller run
-# (a race at 4 threads can pass alone). Where a runner gives each test a process of its own
+# (a race at 4 threads can pass alone). A retry that cannot be read whole (its exit says the run did
+# not finish or disagrees with its failures, or its record or report is not whole) makes the failure
+# UNKNOWN, whatever another retry did. Where a runner gives each test a process of its own
 # (nextest), the test's own retry is that process again and counts: sc.py reads nextest's own
 # retries from its JUnit report (a test with <flakyFailure> attempts that passed in the end is a
 # flaky failure, never a pass; one whose <rerunFailure> retries all failed stays failed). A flaky
