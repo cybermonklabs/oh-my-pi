@@ -37,11 +37,12 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
 import { vacateIsolationSlot } from "./isolation-runner";
 import {
-	holdIsolationSlot,
+	captureSlot,
+	confirmSlotUnchanged,
 	ISOLATION_OWNER_FILE,
 	readIsolationOwner,
-	refuseLiveSlotHolder,
-	releaseIsolationSlotHold,
+	type SlotHold,
+	takeIsolationSlot,
 	writeIsolationOwner,
 } from "./isolation-ownership";
 import { captureIsolationBaseline, taskIsolationBaseDir, type WorktreeBaseline } from "./worktree";
@@ -57,9 +58,9 @@ interface CheckoutRecord {
 	/** The checkout on the same capture a branch commit reads its baseline from, while it exists. */
 	start?: string;
 	/**
-	 * The `new` request this record was written for, one value per attempt. The slot belongs to that request, not
-	 * to the agent id it is named after: while the request is still in flight ({@link liveAttempts}), the name
-	 * here may yet turn out to be an older run's checkout, which nobody else may remove.
+	 * The `new` request this record was written for, one value per attempt. A run of this process that waited for
+	 * the attempt holding the slot ({@link SlotHold.waited}) moves a record with that attempt's token aside rather
+	 * than remove its name: the request may have ended with no answer, and its name may be an older run's checkout.
 	 */
 	token?: string;
 	/**
@@ -69,19 +70,6 @@ interface CheckoutRecord {
 	 */
 	unjudged?: boolean;
 }
-
-/**
- * The `new` requests this process still has in flight, by the token their record carries; each entry ends once the
- * daemon has ended that request and the attempt's own cleanup has run, so a slot's state is then final.
- */
-const liveAttempts = new Map<string, Promise<void>>();
-
-/**
- * How long a run waits for the request holding its slot to end. A cancelled `new` ends as soon as the daemon reads
- * the cancel, which is a local socket round trip; this bound covers a daemon that never answers at all, where the
- * slot stays with that attempt and this run says so instead of taking it.
- */
-const SLOT_OWNER_WAIT_MS = 30_000;
 
 /** The parts of ovnfs's `new` reply used here. */
 interface NewReply {
@@ -164,15 +152,6 @@ async function releaseCheckoutRecord(dir: string, command: string, checkout: str
 	await fs.rm(dir, { recursive: true, force: true });
 }
 
-/** How long a slot that records a checkout but names no owner is given to publish its marker. */
-const SLOT_MARKER_WAIT_MS = 2_000;
-
-/** How often {@link refuseUnmarkedSlot} looks for the marker while it waits. */
-const SLOT_MARKER_POLL_MS = 25;
-
-/** How many times a run lets the slot pass from one checkout request to the next before it gives up. */
-const SLOT_WAIT_ROUNDS = 8;
-
 /** The checkout record in `dir`, or `undefined` when there is none to read. */
 async function readSlotRecord(dir: string): Promise<CheckoutRecord | undefined> {
 	try {
@@ -197,49 +176,6 @@ async function markRecordUnjudged(dir: string, token: string): Promise<void> {
 			error: err instanceof Error ? err.message : String(err),
 		});
 	}
-}
-
-/**
- * Refuse a slot that records a checkout and names no owner. The marker is written as the slot is claimed, so a
- * record without one is a claim another run is in the middle of making, and this run cannot say whose checkout the
- * record names. It waits {@link SLOT_MARKER_WAIT_MS} for the marker, then refuses rather than remove the name.
- */
-async function refuseUnmarkedSlot(baseDir: string): Promise<void> {
-	if ((await readSlotRecord(baseDir)) === undefined) return;
-	const deadline = Date.now() + SLOT_MARKER_WAIT_MS;
-	for (;;) {
-		if (await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()) return;
-		if ((await readSlotRecord(baseDir)) === undefined) return;
-		if (Date.now() >= deadline) break;
-		await Bun.sleep(SLOT_MARKER_POLL_MS);
-	}
-	throw new Error(
-		`ovnfs isolation failed: the slot ${baseDir} records a checkout and names no owner, so this run cannot say whose it is; \`omp worktree clear\` removes what it names (set isolation.backend to a native backend to bypass ovnfs)`,
-	);
-}
-
-/**
- * Refuse a slot whose record stands for a name no daemon judged ({@link CheckoutRecord.unjudged}): removing it by
- * name could take an older run's checkout, which is the loss the record was kept to prevent.
- */
-async function refuseUnjudgedRecord(baseDir: string): Promise<void> {
-	const record = await readSlotRecord(baseDir);
-	if (record?.unjudged !== true) return;
-	throw new Error(
-		`ovnfs isolation failed: the slot ${baseDir} holds the name ${record.checkout} of a checkout request that ended with no answer and could not be moved aside, so no run may remove it by name; \`omp worktree clear\` removes what it names (set isolation.backend to a native backend to bypass ovnfs)`,
-	);
-}
-
-/** Report the checkout a slot this run reclaims still records: a removal of another run's work is never silent. */
-async function reportSlotReclaim(baseDir: string): Promise<void> {
-	const record = await readSlotRecord(baseDir);
-	if (record === undefined) return;
-	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
-	logger.warn("reclaiming an isolation slot a run left behind; its checkout is removed", {
-		dir: baseDir,
-		checkout: record.checkout,
-		...(owner === undefined ? {} : { ownerId: owner.id, ownerPid: owner.pid }),
-	});
 }
 
 /**
@@ -303,20 +239,28 @@ async function recordsToken(dir: string, token: string): Promise<boolean> {
 	}
 }
 
-/**
- * Remove the ovnfs checkouts a task-isolation dir records and report whether it
- * recorded one. Throws when a checkout cannot be removed (the record then stays
- * for a later retry); `omp worktree clear` calls this before deleting the dir.
- */
-export async function releaseOvnfsCheckout(dir: string): Promise<boolean> {
-	let record: CheckoutRecord;
-	try {
-		record = (await Bun.file(path.join(dir, OVNFS_CHECKOUT_FILE)).json()) as CheckoutRecord;
-	} catch {
-		return false;
-	}
+/** Remove the checkouts `record` names: the start checkout a branch baseline opened, then the checkout itself. */
+async function removeRecordedCheckouts(record: CheckoutRecord): Promise<void> {
 	if (record.start) await removeCheckout(record.command, record.start);
 	await removeCheckout(record.command, record.checkout);
+}
+
+/**
+ * Remove the ovnfs checkouts a task-isolation dir records and report whether it
+ * recorded one. Throws, naming the checkout, when one cannot be removed (the
+ * record then stays for a later retry); `omp worktree clear` calls this before
+ * deleting the dir, and keeps the dir when it throws.
+ */
+export async function releaseOvnfsCheckout(dir: string): Promise<boolean> {
+	const record = await readSlotRecord(dir);
+	if (record === undefined) return false;
+	try {
+		await removeRecordedCheckouts(record);
+	} catch (err) {
+		throw new Error(
+			`could not remove the ovnfs checkout ${record.checkout}${record.start ? ` or its start checkout ${record.start}` : ""} that ${dir} records: ${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
 	return true;
 }
 
@@ -334,12 +278,15 @@ class OvnfsWorkspace implements IsolationWorkspace {
 		readonly dir: string,
 		/** The task-isolation dir recording the checkout; {@link retain} moves it. */
 		public baseDir: string,
+		private readonly agentId: string,
 		private readonly command: string,
 		private readonly checkout: string,
 		/** The `new` request this checkout came from; it stays in the record the slot keeps ({@link CheckoutRecord}). */
 		private readonly token: string,
 		/** The checkout's capture when it is the run's starting state; then no baseline is taken at start. */
 		capture: { base: string; repoRoot: string } | undefined,
+		/** The slot's lease, held while the workspace is open. */
+		private readonly hold: SlotHold,
 	) {
 		if (capture) {
 			this.start = {
@@ -394,19 +341,42 @@ class OvnfsWorkspace implements IsolationWorkspace {
 
 	/** The checkout stays where it is; its record leaves the deterministic slot so a later run with this id keeps it. */
 	async retain(): Promise<RetainedWorkspace> {
-		const held = this.baseDir;
-		this.baseDir = (await vacateIsolationSlot(this.baseDir)) ?? this.baseDir;
-		// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
-		releaseIsolationSlotHold(held);
+		const slot = this.baseDir;
+		try {
+			const preserved = await vacateIsolationSlot(slot);
+			if (preserved === undefined) {
+				logger.warn(
+					"a retained ovnfs workspace's record could not be moved out of its slot; the next run of its agent id removes its checkout",
+					{ dir: slot, agentId: this.agentId, checkout: this.checkout },
+				);
+			}
+			this.baseDir = preserved ?? slot;
+		} finally {
+			// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
+			this.hold.release();
+		}
 		return { dir: this.dir, sidecarOk: true };
 	}
 
-	/** Remove the checkouts, then their record; a checkout that cannot be removed keeps the record for `omp worktree clear`. */
+	/**
+	 * Remove the checkouts, then their record; a checkout that cannot be removed keeps the record for `omp worktree
+	 * clear`. A record that is no longer this run's (a process that does not take the slot's lease wrote it) names
+	 * another run's checkout: this run then removes its own checkout by name and leaves the slot as it is.
+	 */
 	async cleanup(): Promise<void> {
 		try {
-			await releaseCheckoutRecord(this.baseDir, this.command, this.checkout);
+			if (await recordsToken(this.baseDir, this.token)) {
+				await releaseCheckoutRecord(this.baseDir, this.command, this.checkout);
+				return;
+			}
+			logger.warn("an ovnfs workspace's slot records another run's checkout; this run removes only its own", {
+				dir: this.baseDir,
+				agentId: this.agentId,
+				checkout: this.checkout,
+			});
+			await removeCheckout(this.command, this.checkout);
 		} finally {
-			releaseIsolationSlotHold(this.baseDir);
+			this.hold.release();
 		}
 	}
 }
@@ -440,110 +410,92 @@ async function claimFreeSlot(baseDir: string): Promise<boolean> {
 		await fs.mkdir(baseDir);
 		return true;
 	} catch (err) {
-		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "EEXIST") return false;
-		if (code !== "ENOENT") throw err;
+		if (err instanceof Error && "code" in err && err.code === "EEXIST") return false;
+		throw err;
 	}
-	// The isolation root itself is missing.
-	await fs.mkdir(path.dirname(baseDir), { recursive: true });
-	return claimFreeSlot(baseDir);
 }
 
 /**
- * Make `baseDir` this run's own empty slot.
- *
- * A slot whose record stands for a `new` request this process still has in flight belongs to that request: until
- * the daemon ends it, the name recorded there may yet be an older run's checkout, so nothing of it is removed by
- * name here. This run waits for that attempt's own cleanup, which follows the daemon's answer, and moves aside
- * what the attempt kept (a request cut off with no answer keeps its record for `omp worktree clear`). A slot
- * another run still works in is refused ({@link refuseLiveSlotHolder}). A slot a run that is gone left
- * behind is released as before: no attempt of this process can say whose its checkout is.
+ * Make the slot `baseDir` again after this run moved or removed what it held. A slot that is back already was made
+ * by a process that does not take the slot's lease: this run takes none of it.
  */
-async function takeSlot(baseDir: string): Promise<void> {
-	for (let round = 0; ; round++) {
-		if (await claimFreeSlot(baseDir)) return;
-		const waited = await waitForSlotOwner(baseDir);
-		if (waited === undefined) break;
-		if (await claimFreeSlot(baseDir)) return;
-		if (!(await recordsToken(baseDir, waited))) {
-			// Another attempt holds the slot now, and its record is that attempt's to move, not this run's.
-			if (round >= SLOT_WAIT_ROUNDS) {
-				throw new Error(
-					`ovnfs isolation failed: the isolation slot passed from one checkout request to the next ${SLOT_WAIT_ROUNDS} times and never came free; its record was left as it is (set isolation.backend to a native backend to bypass ovnfs)`,
-				);
-			}
-			continue;
-		}
-		// The attempt ended, but its run may have the workspace it made: that slot is not this run's to move.
-		await refuseLiveSlotHolder(baseDir);
+async function remakeSlot(baseDir: string, agentId: string): Promise<void> {
+	if (await claimFreeSlot(baseDir)) return;
+	throw new Error(
+		`ovnfs isolation failed: the slot ${baseDir} came back after the run of agent id ${JSON.stringify(agentId)} cleared it under the slot's lease, so a process that does not take the lease made it; this run takes none of it (set isolation.backend to a native backend to bypass ovnfs)`,
+	);
+}
+
+/**
+ * Make `baseDir` this run's own empty slot, once the run of agent `agentId` holds the slot's lease
+ * ({@link takeIsolationSlot}). What another run left in it is read once, and each move or removal acts only on that
+ * and checks first that it is still there ({@link confirmSlotUnchanged}).
+ *
+ * A record of the request of the run this one waited for (`waited`) moves aside: that request may have ended with no
+ * answer, and the name it holds may be an older run's checkout. A record of a name no daemon judged
+ * ({@link CheckoutRecord.unjudged}) is refused by name. Any other record is a run's that no longer holds the slot:
+ * its checkout is removed by name, and reported, or its record moves aside when that removal fails.
+ */
+async function takeSlot(baseDir: string, agentId: string, waited: string | undefined): Promise<void> {
+	if (await claimFreeSlot(baseDir)) return;
+	const captured = await captureSlot(baseDir, [ISOLATION_OWNER_FILE, OVNFS_CHECKOUT_FILE]);
+	const recordText = captured[OVNFS_CHECKOUT_FILE];
+	let record: CheckoutRecord | undefined;
+	try {
+		record = recordText === undefined ? undefined : (JSON.parse(recordText) as CheckoutRecord);
+	} catch {
+		record = undefined;
+	}
+	const moveAside = async (why: string, error?: string): Promise<void> => {
+		await confirmSlotUnchanged(baseDir, agentId, captured, "move");
 		const preserved = await vacateIsolationSlot(baseDir);
-		if (!preserved) {
+		if (preserved === undefined) {
 			throw new Error(
-				`ovnfs isolation failed: the slot holds the record of a checkout request that ended with no answer, and that record could not be moved aside; \`omp worktree clear\` removes what it names (set isolation.backend to a native backend to bypass ovnfs)`,
+				`ovnfs isolation failed: the slot ${baseDir} of agent id ${JSON.stringify(agentId)} holds the record of the previous checkout ${record?.checkout}, which ${why}${error === undefined ? "" : ` (${error})`}, and that record could not be moved aside; \`omp worktree clear\` removes what it names (set isolation.backend to a native backend to bypass ovnfs)`,
 			);
 		}
-		logger.warn("moved aside the record of a checkout request that ended with no answer", {
+		logger.warn("moved an ovnfs checkout record out of the slot this run takes", {
 			dir: baseDir,
+			agentId,
+			checkout: record?.checkout,
 			preserved,
+			reason: why,
+			...(error === undefined ? {} : { error }),
 		});
-		await fs.mkdir(baseDir, { recursive: true });
+		await remakeSlot(baseDir, agentId);
+	};
+	if (record !== undefined && waited !== undefined && record.token === waited) {
+		await moveAside("the run this one waited for left there after its request ended");
 		return;
 	}
-	await refuseLiveSlotHolder(baseDir);
-	await refuseUnmarkedSlot(baseDir);
-	await refuseUnjudgedRecord(baseDir);
-	await reportSlotReclaim(baseDir);
-	// A dead run with this id may still record a checkout. Reusing the slot
-	// deletes that record, so a removal that fails has to move the record
-	// and its owner marker aside first — or leave them and refuse the slot.
-	try {
-		await releaseOvnfsCheckout(baseDir);
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		const preserved = await vacateIsolationSlot(baseDir);
-		if (!preserved) {
-			logger.warn("releasing a stale ovnfs checkout failed", {
-				dir: baseDir,
-				error: message,
-			});
-			throw new Error(
-				`ovnfs isolation failed: could not release the previous checkout (${message}); its record was kept for \`omp worktree clear\` (set isolation.backend to a native backend to bypass ovnfs)`,
-			);
-		}
-		logger.warn("moved a stale ovnfs checkout record aside after removal failed", {
+	if (record?.unjudged === true) {
+		throw new Error(
+			`ovnfs isolation failed: the slot ${baseDir} of agent id ${JSON.stringify(agentId)} holds the name ${record.checkout} of a checkout request that ended with no answer and could not be moved aside, so no run may remove it by name; \`omp worktree clear\` removes what it names (set isolation.backend to a native backend to bypass ovnfs)`,
+		);
+	}
+	if (record !== undefined) {
+		const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+		logger.warn("reclaiming an isolation slot a run left behind; its checkout is removed", {
 			dir: baseDir,
-			preserved,
-			error: message,
+			agentId,
+			checkout: record.checkout,
+			...(owner === undefined ? {} : { ownerId: owner.id, ownerPid: owner.pid }),
 		});
-	}
-	await fs.rm(baseDir, { recursive: true, force: true });
-	await fs.mkdir(baseDir, { recursive: true });
-}
-
-/**
- * Wait for the `new` request `baseDir`'s record stands for, when this process still has that request in flight,
- * and report the token of the request waited for, or `undefined` when there was none. It throws once
- * {@link SLOT_OWNER_WAIT_MS} passes with the request still at the daemon: the slot stays that attempt's, and this
- * run says so rather than taking what the daemon has not judged.
- */
-async function waitForSlotOwner(baseDir: string): Promise<string | undefined> {
-	const record = await readSlotRecord(baseDir);
-	if (record === undefined) return undefined;
-	const token = record.token;
-	const owner = token === undefined ? undefined : liveAttempts.get(token);
-	if (!owner) return undefined;
-	const expiry = Promise.withResolvers<"expired">();
-	const timer = setTimeout(() => expiry.resolve("expired"), SLOT_OWNER_WAIT_MS);
-	try {
-		if ((await Promise.race([owner.then(() => "ended" as const), expiry.promise])) === "expired") {
-			throw new Error(
-				`ovnfs isolation failed: the checkout request holding this run's isolation slot has not ended after ${SLOT_OWNER_WAIT_MS} ms; its record was kept for \`omp worktree clear\` (set isolation.backend to a native backend to bypass ovnfs)`,
-			);
+		await confirmSlotUnchanged(baseDir, agentId, captured, "remove-checkout");
+		let failure: string | undefined;
+		try {
+			await removeRecordedCheckouts(record);
+		} catch (err) {
+			failure = err instanceof Error ? err.message : String(err);
 		}
-	} finally {
-		clearTimeout(timer);
+		if (failure !== undefined) {
+			await moveAside("a run that no longer holds the slot left there and whose removal failed", failure);
+			return;
+		}
 	}
-	return token;
+	await confirmSlotUnchanged(baseDir, agentId, captured, "remove");
+	await fs.rm(baseDir, { recursive: true, force: true });
+	await remakeSlot(baseDir, agentId);
 }
 
 /**
@@ -552,90 +504,91 @@ async function waitForSlotOwner(baseDir: string): Promise<string | undefined> {
  * silent fallback to native isolation. The launch's signal cancels the checkout
  * request: the daemon is told to stop it, and the open rejects at once. The
  * daemon may still finish that checkout before it reads the cancel, so its
- * removal waits for the daemon's answer to the request, after the open. The
- * slot each attempt takes stays that attempt's until its request has ended
- * ({@link takeSlot}), so no run removes a checkout another request may own.
+ * removal waits for the daemon's answer to the request, after the open. Each
+ * attempt holds the slot's lease ({@link takeIsolationSlot}) from before it
+ * looks at the slot until its workspace is torn down or retained, or until
+ * that late removal has run, so no run removes a checkout another request may own.
  */
 export function ovnfsWorkspace(command: string): OpenWorkspace {
 	return async (repoRoot, agentId, signal) => {
 		const baseDir = taskIsolationBaseDir(repoRoot, agentId);
-		await takeSlot(baseDir);
-		await writeIsolationOwner(baseDir, agentId);
-		const checkout = checkoutName(agentId);
-		/** This attempt's own name for the slot, which outlives the open in the record and in {@link liveAttempts}. */
-		const token = crypto.randomUUID();
-		const attempt = Promise.withResolvers<void>();
-		liveAttempts.set(token, attempt.promise);
-		/** What this attempt still has to do after the open; a run that wants the slot waits for it. */
-		let pending: Promise<void> = Promise.resolve();
-		// The record is written once the daemon is reachable and before `new`
-		// returns, so a crash or a lost reply still names the checkout. It is
-		// deleted only after removal is confirmed.
-		let recorded = false;
-		/** The `new` request's life at the daemon ({@link RequestTrack}). */
-		const request = { sent: false, ended: Promise.withResolvers<void>() };
-		/** How the daemon ended the `new` request, once it did. */
-		let outcome: RequestOutcome | undefined;
-		const track: RequestTrack = {
-			sent: () => {
-				request.sent = true;
-			},
-			ended: ended => {
-				outcome = ended;
-				request.ended.resolve();
-			},
-		};
+		const hold = await takeIsolationSlot(baseDir, agentId);
+		/** Who gives the slot back once this open returns: the workspace, or the late cleanup of a cancelled request. */
+		let handedOff = false;
 		try {
-			await startDaemon(command);
-			const record: CheckoutRecord = { command, checkout, token };
-			await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify(record));
-			recorded = true;
-			const reply = await call<NewReply>(command, "new", { dir: repoRoot, name: checkout }, signal, track);
-			const capture = await startingCapture(command, repoRoot, reply);
-			// The slot is this run's while its workspace is open: a sibling session with this id is refused it.
-			holdIsolationSlot(baseDir, agentId);
-			return new OvnfsWorkspace(reply.checkout.path, baseDir, command, checkout, token, capture);
-		} catch (err) {
-			// `exists` refused the name: that checkout predates this attempt, so
-			// only the new local record goes — removing the checkout would
-			// delete the older run's work. The slot goes with it while it is
-			// still this attempt's; a retry that took it keeps its own.
-			const refusedExisting = err instanceof OvnfsError && err.code === "exists";
-			if (!recorded) {
-				await fs.rm(baseDir, { recursive: true, force: true });
-			} else if (refusedExisting) {
-				if (await recordsToken(baseDir, token)) await fs.rm(baseDir, { recursive: true, force: true });
-			} else if (request.sent && signal?.aborted) {
-				// A removal sent now could find nothing and the daemon then finish the
-				// checkout: the record stays until the daemon answered `new`, and what
-				// the removal may touch follows that answer ({@link releaseCancelledCheckout}).
-				pending = request.ended.promise.then(() =>
-					releaseCancelledCheckout(baseDir, command, checkout, token, outcome),
+			await takeSlot(baseDir, agentId, hold.waited);
+			await writeIsolationOwner(baseDir, agentId);
+			const checkout = checkoutName(agentId);
+			/** This attempt's own name for the slot, which outlives the open in the record. */
+			const token = crypto.randomUUID();
+			hold.recordRequest(token);
+			// The record is written once the daemon is reachable and before `new`
+			// returns, so a crash or a lost reply still names the checkout. It is
+			// deleted only after removal is confirmed.
+			let recorded = false;
+			/** The `new` request's life at the daemon ({@link RequestTrack}). */
+			const request = { sent: false, ended: Promise.withResolvers<void>() };
+			/** How the daemon ended the `new` request, once it did. */
+			let outcome: RequestOutcome | undefined;
+			const track: RequestTrack = {
+				sent: () => {
+					request.sent = true;
+				},
+				ended: ended => {
+					outcome = ended;
+					request.ended.resolve();
+				},
+			};
+			try {
+				await startDaemon(command);
+				const record: CheckoutRecord = { command, checkout, token };
+				await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify(record));
+				recorded = true;
+				const reply = await call<NewReply>(command, "new", { dir: repoRoot, name: checkout }, signal, track);
+				const capture = await startingCapture(command, repoRoot, reply);
+				// The slot is this run's while its workspace is open: a sibling session with this id is refused it.
+				hold.markOpen();
+				handedOff = true;
+				return new OvnfsWorkspace(reply.checkout.path, baseDir, agentId, command, checkout, token, capture, hold);
+			} catch (err) {
+				// `exists` refused the name: that checkout predates this attempt, so
+				// only the new local record goes — removing the checkout would
+				// delete the older run's work. The slot goes with it while it is
+				// still this attempt's.
+				const refusedExisting = err instanceof OvnfsError && err.code === "exists";
+				if (!recorded) {
+					await fs.rm(baseDir, { recursive: true, force: true });
+				} else if (refusedExisting) {
+					if (await recordsToken(baseDir, token)) await fs.rm(baseDir, { recursive: true, force: true });
+				} else if (request.sent && signal?.aborted) {
+					// A removal sent now could find nothing and the daemon then finish the
+					// checkout: the record stays until the daemon answered `new`, and what
+					// the removal may touch follows that answer ({@link releaseCancelledCheckout}).
+					// The slot's lease stays with this attempt until then.
+					handedOff = true;
+					const late = request.ended.promise
+						.then(() => releaseCancelledCheckout(baseDir, command, checkout, token, outcome))
+						.finally(() => hold.release());
+					trackLateCleanup(late, { dir: baseDir, checkout });
+				} else if (!(err instanceof OvnfsError)) {
+					// The daemon read the request and no answer judged it: a removal by name could take an older run's
+					// checkout under the same name, so the record leaves the slot for `omp worktree clear` instead.
+					const preserved = (await recordsToken(baseDir, token)) ? await vacateIsolationSlot(baseDir) : undefined;
+					if (preserved === undefined) await markRecordUnjudged(baseDir, token);
+					logger.warn("ovnfs checkout request lost its reply; `omp worktree clear` removes what it left", {
+						dir: baseDir,
+						checkout,
+						...(preserved === undefined ? { unjudged: true } : { preserved }),
+					});
+				} else {
+					await releaseCheckoutRecord(baseDir, command, checkout);
+				}
+				throw new Error(
+					`ovnfs isolation failed: ${err instanceof Error ? err.message : String(err)} (set isolation.backend to a native backend to bypass ovnfs)`,
 				);
-				trackLateCleanup(pending, { dir: baseDir, checkout });
-			} else if (!(err instanceof OvnfsError)) {
-				// The daemon read the request and no answer judged it: a removal by name could take an older run's
-				// checkout under the same name, so the record leaves the slot for `omp worktree clear` instead.
-				const preserved = (await recordsToken(baseDir, token)) ? await vacateIsolationSlot(baseDir) : undefined;
-				if (preserved === undefined) await markRecordUnjudged(baseDir, token);
-				logger.warn("ovnfs checkout request lost its reply; `omp worktree clear` removes what it left", {
-					dir: baseDir,
-					checkout,
-					...(preserved === undefined ? { unjudged: true } : { preserved }),
-				});
-			} else {
-				await releaseCheckoutRecord(baseDir, command, checkout);
 			}
-			throw new Error(
-				`ovnfs isolation failed: ${err instanceof Error ? err.message : String(err)} (set isolation.backend to a native backend to bypass ovnfs)`,
-			);
 		} finally {
-			void pending
-				.catch(() => {})
-				.then(() => {
-					liveAttempts.delete(token);
-					attempt.resolve();
-				});
+			if (!handedOff) hold.release();
 		}
 	};
 }

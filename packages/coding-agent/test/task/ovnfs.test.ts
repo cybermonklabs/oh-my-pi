@@ -13,6 +13,7 @@ import * as client from "../../src/ovnfs/client";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as daemon from "../../src/ovnfs/daemon";
 import { ISOLATION_OWNER_FILE } from "../../src/task/isolation-ownership";
+import * as ownership from "../../src/task/isolation-ownership";
 import * as isolationRunner from "../../src/task/isolation-runner";
 import type { IsolationWorkspace } from "../../src/task/isolation-runner";
 import { OVNFS_CHECKOUT_FILE, ovnfsWorkspace, releaseOvnfsCheckout } from "../../src/task/ovnfs";
@@ -21,6 +22,7 @@ import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
 import { whenLateCleanupSettled } from "../../src/utils/late-cleanup";
+import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 const COMMAND = "/opt/ovnfs/ovnfs";
 const STALE = "omp-authrefactor-stale1";
@@ -166,7 +168,47 @@ describe("ovnfs checkout recovery", () => {
 		expect(workspace.dir).toBe(`/mnt/ovnfs/${record.checkout}`);
 	});
 
-	it("refuses a slot another omp process owns and removes nothing of it", async () => {
+	// If this regresses, a run takes as its own a slot dir that a process that does not take the lease made after
+	// this run removed the leftover, with what that process put there.
+	it("refuses a slot that comes back after its removal, naming the slot and the agent id", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(op.op);
+			if (op.op === "rm") return {};
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const repo = path.join(root, "comeback");
+		await fs.mkdir(repo);
+		const baseDir = await plant(repo, "Comeback", STALE, await deadPid());
+		const remove = fs.rm;
+		vi.spyOn(fs, "rm").mockImplementation(async (dir, options) => {
+			await remove(dir, options);
+			if (dir !== baseDir) return;
+			await fs.mkdir(baseDir);
+			await Bun.write(path.join(baseDir, "theirs.txt"), "another writer's file\n");
+		});
+
+		const refusal = await ovnfsWorkspace(COMMAND)(repo, "Comeback").then(
+			() => "opened",
+			(err: unknown) => String(err),
+		);
+
+		expect({
+			refusal,
+			theirs: await Bun.file(path.join(baseDir, "theirs.txt")).exists(),
+			created: ops.filter(op => op === "new").length,
+		}).toEqual({
+			refusal: expect.stringContaining(
+				`the slot ${baseDir} came back after the run of agent id "Comeback" cleared it under the slot's lease`,
+			),
+			theirs: true,
+			created: 0,
+		});
+	});
+
+	it("refuses a slot another omp process holds the lease of and removes nothing of it", async () => {
 		const ops: string[] = [];
 		mockDaemon(op => {
 			ops.push(op.op);
@@ -176,21 +218,27 @@ describe("ovnfs checkout recovery", () => {
 		});
 		const repo = path.join(root, "foreign");
 		await fs.mkdir(repo);
-		// A process of its own: the marker then names an owner that runs and is not this one.
-		const other = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+		const baseDir = taskIsolationBaseDir(repo, "Foreign");
+		// A process of its own holds the slot's lease, as another omp process's run does while its workspace is open.
+		const other = await holdSlotLeaseElsewhere(baseDir);
 		try {
-			const baseDir = await plant(repo, "Foreign", STALE, other.pid);
+			await plant(repo, "Foreign", STALE, other.pid);
 			const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text();
 
-			await expect(ovnfsWorkspace(COMMAND)(repo, "Foreign")).rejects.toThrow(/another omp process \(pid \d+\)/);
+			const refusal = await ovnfsWorkspace(COMMAND)(repo, "Foreign").then(
+				() => "opened",
+				(err: unknown) => String(err),
+			);
 
+			expect(refusal).toContain(`the slot ${baseDir} is held by another omp process`);
+			expect(refusal).toContain(`agent id "Foreign", pid ${other.pid}`);
+			expect(refusal).toContain(`this run (agent id "Foreign")`);
 			expect(ops).toEqual([]);
 			expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout: STALE });
 			expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text()).toBe(owner);
 			expect(await retainedDirs(baseDir)).toEqual([]);
 		} finally {
-			other.kill();
-			await other.exited;
+			await other.release();
 		}
 	});
 
@@ -292,7 +340,7 @@ describe("ovnfs checkout recovery", () => {
 		expect(await readRecord(baseDir)).toEqual(left);
 	});
 
-	it("refuses a slot whose record names no owner yet", async () => {
+	it("refuses a slot whose record names no owner while another process holds its lease", async () => {
 		const ops: string[] = [];
 		mockDaemon(op => {
 			ops.push(op.op);
@@ -302,16 +350,56 @@ describe("ovnfs checkout recovery", () => {
 		});
 		const repo = path.join(root, "unmarked");
 		await fs.mkdir(repo);
-		// A claim another process is in the middle of: its dir and record are there, its marker is not yet.
+		// A claim another process is in the middle of: it holds the lease, its dir and record are there, its marker
+		// is not yet.
 		const baseDir = taskIsolationBaseDir(repo, "Unmarked");
 		await fs.mkdir(baseDir, { recursive: true });
 		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout: STALE }));
+		const other = await holdSlotLeaseElsewhere(baseDir);
+		try {
+			const refusal = await ovnfsWorkspace(COMMAND)(repo, "Unmarked").then(
+				() => "opened",
+				(err: unknown) => String(err),
+			);
 
-		await expect(ovnfsWorkspace(COMMAND)(repo, "Unmarked")).rejects.toThrow(/records a checkout and names no owner/);
+			expect(refusal).toContain(`the slot ${baseDir} is held by another omp process`);
+			expect(refusal).toContain("the slot names no run yet");
+			expect(refusal).toContain(`this run (agent id "Unmarked")`);
+			expect(ops).toEqual([]);
+			expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout: STALE });
+			expect(await retainedDirs(baseDir)).toEqual([]);
+		} finally {
+			await other.release();
+		}
+	});
 
-		expect(ops).toEqual([]);
-		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout: STALE });
-		expect(await retainedDirs(baseDir)).toEqual([]);
+	it("reclaims a slot whose record names no owner once no process holds its lease", async () => {
+		const removed: string[] = [];
+		mockDaemon(op => {
+			if (op.op === "rm") {
+				removed.push(op.checkout ?? "");
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const reported: unknown[] = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+			if (message.startsWith("reclaiming an isolation slot")) reported.push(fields);
+		});
+		const repo = path.join(root, "unmarked-free");
+		await fs.mkdir(repo);
+		// The run that wrote the record died before its marker: the kernel dropped its lease with it.
+		const baseDir = taskIsolationBaseDir(repo, "UnmarkedFree");
+		await fs.mkdir(baseDir, { recursive: true });
+		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout: STALE }));
+
+		const workspace = await ovnfsWorkspace(COMMAND)(repo, "UnmarkedFree");
+
+		expect(removed).toEqual([STALE]);
+		expect(reported).toEqual([{ dir: baseDir, agentId: "UnmarkedFree", checkout: STALE }]);
+		expect(workspace.dir).toBe(`/mnt/ovnfs/${(await readRecord(baseDir)).checkout}`);
+		await workspace.cleanup();
 	});
 
 	it("reports the checkout of a slot it reclaims from a run that is gone", async () => {
@@ -335,8 +423,461 @@ describe("ovnfs checkout recovery", () => {
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, "Reclaim");
 
 		expect(removed).toEqual([STALE]);
-		expect(reported).toEqual([{ dir: baseDir, checkout: STALE, ownerId: "Reclaim", ownerPid: expect.any(Number) }]);
+		expect(reported).toEqual([
+			{ dir: baseDir, agentId: "Reclaim", checkout: STALE, ownerId: "Reclaim", ownerPid: expect.any(Number) },
+		]);
 		expect(workspace.dir).toBe(`/mnt/ovnfs/${(await readRecord(baseDir)).checkout}`);
+	});
+
+	interface Opened {
+		workspace: IsolationWorkspace | undefined;
+		error: string | undefined;
+	}
+
+	/** The workspace an open gave, or its error as text. */
+	function settle(attempt: Promise<IsolationWorkspace>): Promise<Opened> {
+		return attempt.then(
+			workspace => ({ workspace, error: undefined }),
+			(err: unknown) => ({ workspace: undefined, error: String(err) }),
+		);
+	}
+
+	/**
+	 * Calls `heard` each time a run starts its bounded wait for the run of this process that holds its slot (a timer of
+	 * 30 000 ms); with `expireAtOnce`, that timer fires on the next turn instead. An open that takes the slot without
+	 * waiting never calls it.
+	 */
+	function onSlotWait(heard: (count: number) => void, expireAtOnce = false): void {
+		const timer = globalThis.setTimeout;
+		let count = 0;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: Parameters<typeof setTimeout>[0],
+			delay?: number,
+			...rest: unknown[]
+		) => {
+			if (delay !== 30_000) return timer(handler, delay, ...rest);
+			heard(++count);
+			return timer(handler, expireAtOnce ? 0 : delay, ...rest);
+		}) as unknown as typeof setTimeout);
+	}
+
+	// If this regresses, two runs of one agent id reclaim the same slot: the first removes the second's record as it
+	// finishes, and the second's cleanup then removes the first's checkout.
+	it("keeps the checkout of the run reclaiming a slot when a second run of the id asks meanwhile", async () => {
+		const repo = path.join(root, "concurrent-reclaim");
+		await fs.mkdir(repo);
+		const id = "ConcurrentReclaim";
+		const slot = await plant(repo, id, STALE, await deadPid());
+		const staleRemovalHeld = Promise.withResolvers<void>();
+		const releaseStaleRemoval = Promise.withResolvers<void>();
+		let holdStale = true;
+		const removed: string[] = [];
+		mockDaemon(async op => {
+			if (op.op === "rm" && op.checkout) {
+				if (op.checkout === STALE && holdStale) {
+					holdStale = false;
+					staleRemovalHeld.resolve();
+					await releaseStaleRemoval.promise;
+				}
+				removed.push(op.checkout);
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const secondWaits = Promise.withResolvers<void>();
+		onSlotWait(() => secondWaits.resolve());
+		const open = ovnfsWorkspace(COMMAND);
+		const first = settle(open(repo, id));
+		await staleRemovalHeld.promise;
+		const second = settle(open(repo, id));
+		// The second run either opens on its own or waits for the first; either lets the first go on.
+		await Promise.race([second, secondWaits.promise]);
+		releaseStaleRemoval.resolve();
+		const [a, b] = await Promise.all([first, second]);
+		try {
+			const record = await readRecord(slot);
+			expect({
+				firstOpened: a.workspace !== undefined,
+				secondOpened: b.workspace !== undefined,
+				secondRefusal: b.error,
+				recordIsFirst: a.workspace !== undefined && record.checkout === path.basename(a.workspace.dir),
+				removed,
+				reclaimed: warnings.mock.calls
+					.filter(([message]) => message.startsWith("reclaiming an isolation slot"))
+					.map(([, fields]) =>
+						fields && typeof fields === "object" && "checkout" in fields ? fields.checkout : undefined,
+					),
+			}).toEqual({
+				firstOpened: true,
+				secondOpened: false,
+				secondRefusal: expect.stringContaining(
+					`the slot ${slot} belongs to the run of agent id "${id}" in this process, whose workspace is open`,
+				),
+				recordIsFirst: true,
+				removed: [STALE],
+				reclaimed: [STALE],
+			});
+		} finally {
+			await a.workspace?.cleanup();
+			await b.workspace?.cleanup();
+		}
+	});
+
+	// If this regresses, the second of two runs that waited for one lost request moves the first's live record out
+	// of the slot, and the first's cleanup then removes the second's checkout.
+	for (const waiters of [1, 2] as const) {
+		it(`moves only the record of the request it waited for, with ${waiters} waiting run(s)`, async () => {
+			const repo = path.join(root, "waiters");
+			await fs.mkdir(repo);
+			const id = "Waiters";
+			const slot = taskIsolationBaseDir(repo, id);
+			const enteredDaemon = Promise.withResolvers<void>();
+			const disconnect = Promise.withResolvers<void>();
+			let lostName: string | undefined;
+			const removed: string[] = [];
+			mockDaemon(async op => {
+				if (op.op === "new" && op.name) {
+					if (lostName === undefined) {
+						lostName = op.name;
+						enteredDaemon.resolve();
+						await disconnect.promise;
+						throw new Error("ovnfs closed the connection");
+					}
+					return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+				}
+				if (op.op === "rm" && op.checkout) {
+					removed.push(op.checkout);
+					return {};
+				}
+				throw new Error(op.op);
+			});
+			const allWaiting = Promise.withResolvers<void>();
+			/** Under the lease, the second waiter then waits for the first, which has the slot and is opening. */
+			const waitsForFirstWaiter = Promise.withResolvers<void>();
+			onSlotWait(count => {
+				if (count === waiters) allWaiting.resolve();
+				if (count === waiters + 1) waitsForFirstWaiter.resolve();
+			});
+			const secondAtMove = Promise.withResolvers<void>();
+			const letSecondMove = Promise.withResolvers<void>();
+			const move = isolationRunner.vacateIsolationSlot;
+			let moves = 0;
+			vi.spyOn(isolationRunner, "vacateIsolationSlot").mockImplementation(async dir => {
+				if (dir !== slot) return move(dir);
+				const order = ++moves;
+				// The lost request's own move fails, as when every rename fails: its record stays in the slot.
+				if (order === 1) return undefined;
+				if (waiters === 2 && order === 2) await Promise.race([secondAtMove.promise, waitsForFirstWaiter.promise]);
+				if (waiters === 2 && order === 3) {
+					secondAtMove.resolve();
+					await letSecondMove.promise;
+				}
+				return move(dir);
+			});
+			const open = ovnfsWorkspace(COMMAND);
+			const lost = settle(open(repo, id));
+			await enteredDaemon.promise;
+			const pending = Array.from({ length: waiters }, () => settle(open(repo, id)));
+			await allWaiting.promise;
+			disconnect.resolve();
+			expect((await lost).error).toContain("closed the connection");
+			// The waiting run that opens first; a refused one never settles this race.
+			const winner = await Promise.race(
+				pending.map(attempt => attempt.then(result => result.workspace ?? new Promise<never>(() => {}))),
+			);
+			const winnerRecord = await readRecord(slot);
+			letSecondMove.resolve();
+			const results = await Promise.all(pending);
+			if (waiters === 1) results.push(await settle(open(repo, id)));
+			const others = results.filter(result => result.workspace !== winner);
+			try {
+				const moved = await Promise.all((await retainedDirs(slot)).map(readRecord));
+				expect({
+					moved: moved.map(record => record.checkout),
+					slotRecordIsWinners: (await readRecord(slot)).token === winnerRecord.token,
+					othersOpened: others.filter(result => result.workspace !== undefined).length,
+					refusals: others.map(result => result.error),
+					removed,
+				}).toEqual({
+					moved: [lostName ?? "the lost request's name"],
+					slotRecordIsWinners: true,
+					othersOpened: 0,
+					refusals: [
+						expect.stringContaining(
+							`the slot ${slot} belongs to the run of agent id "${id}" in this process, whose workspace is open`,
+						),
+					],
+					removed: [],
+				});
+			} finally {
+				await winner.cleanup();
+				for (const result of others) await result.workspace?.cleanup();
+			}
+		});
+	}
+
+	// If this regresses, a marker another process publishes while this run looks at the slot lets this run remove
+	// the checkout the record names, though that process is alive and holds the slot.
+	for (const marker of ["marked", "marked while this run looks", "unmarked"] as const) {
+		it(`refuses a slot another process holds the lease of, whose record is ${marker}, by name`, async () => {
+			const repo = path.join(root, "leased-record");
+			await fs.mkdir(repo);
+			const id = "LeasedRecord";
+			const slot = taskIsolationBaseDir(repo, id);
+			await fs.mkdir(slot, { recursive: true });
+			await Bun.write(path.join(slot, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout: STALE }));
+			const other = await holdSlotLeaseElsewhere(slot);
+			const publish = () => Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
+			const ops: string[] = [];
+			mockDaemon(op => {
+				ops.push(op.op);
+				if (op.op === "rm") return {};
+				if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+				throw new Error(op.op);
+			});
+			const sleep = Bun.sleep;
+			let published = false;
+			// A run that polls the slot for its marker sleeps between looks; the marker lands at the first of them.
+			vi.spyOn(Bun, "sleep").mockImplementation(async (duration: number | Date) => {
+				if (marker === "marked while this run looks" && !published) {
+					published = true;
+					await publish();
+				}
+				await sleep(duration);
+			});
+			if (marker === "marked") await publish();
+			let opened: IsolationWorkspace | undefined;
+			try {
+				const result = await settle(ovnfsWorkspace(COMMAND)(repo, id));
+				opened = result.workspace;
+				expect({
+					opened: opened !== undefined,
+					namesSlot: result.error?.includes(slot) ?? false,
+					namesId: result.error?.includes(`"${id}"`) ?? false,
+					ops,
+					record: await readRecord(slot),
+				}).toEqual({
+					opened: false,
+					namesSlot: true,
+					namesId: true,
+					ops: [],
+					record: { command: COMMAND, checkout: STALE },
+				});
+			} finally {
+				await opened?.cleanup().catch(() => {});
+				await other.release();
+			}
+		});
+	}
+
+	it("names the slot and the agent id when the run holding the slot neither opens nor gives it back", async () => {
+		const repo = path.join(root, "bound");
+		await fs.mkdir(repo);
+		const id = "BoundNamed";
+		const slot = taskIsolationBaseDir(repo, id);
+		const entered = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		mockDaemon(async op => {
+			if (op.op === "new" && op.name) {
+				entered.resolve();
+				await answer.promise;
+				throw new client.OvnfsError("canceled", "the fixture ends the request");
+			}
+			if (op.op === "rm") return {};
+			throw new Error(op.op);
+		});
+		onSlotWait(() => {}, true);
+		const open = ovnfsWorkspace(COMMAND);
+		const holder = settle(open(repo, id));
+		await entered.promise;
+		const waiter = await settle(open(repo, id));
+		answer.resolve();
+		await holder;
+		expect({
+			opened: waiter.workspace !== undefined,
+			namesSlot: waiter.error?.includes(slot) ?? false,
+			namesId: waiter.error?.includes(`agent id "${id}"`) ?? false,
+			saysBound: waiter.error?.includes("30000 ms") ?? false,
+		}).toEqual({ opened: false, namesSlot: true, namesId: true, saysBound: true });
+	});
+
+	// If this regresses, a run that waited for a lost request moves whatever record the slot holds by then, though a
+	// process that does not take the lease wrote it: that record names another run's checkout.
+	it("moves nothing when the record of the request it waited for changed before the move", async () => {
+		const repo = path.join(root, "waiter-swap");
+		await fs.mkdir(repo);
+		const id = "WaiterSwap";
+		const slot = taskIsolationBaseDir(repo, id);
+		const enteredDaemon = Promise.withResolvers<void>();
+		const disconnect = Promise.withResolvers<void>();
+		let lostName: string | undefined;
+		const ops: string[] = [];
+		mockDaemon(async op => {
+			ops.push(op.op);
+			if (op.op === "new" && op.name) {
+				if (lostName === undefined) {
+					lostName = op.name;
+					enteredDaemon.resolve();
+					await disconnect.promise;
+					throw new Error("ovnfs closed the connection");
+				}
+				return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			}
+			if (op.op === "rm") return {};
+			throw new Error(op.op);
+		});
+		const waiting = Promise.withResolvers<void>();
+		onSlotWait(() => waiting.resolve());
+		const move = isolationRunner.vacateIsolationSlot;
+		let slotMoves = 0;
+		vi.spyOn(isolationRunner, "vacateIsolationSlot").mockImplementation(async dir => {
+			if (dir !== slot) return move(dir);
+			// The lost request's own move fails, so its record stays in the slot for the run that waited for it.
+			if (++slotMoves === 1) return undefined;
+			return move(dir);
+		});
+		const foreign = JSON.stringify({ command: COMMAND, checkout: "omp-waiterswap-foreign", token: "foreign" });
+		vi.spyOn(ownership.slotTestHooks, "beforeSlotAction").mockImplementation(async (dir, action) => {
+			// A process that does not take the lease writes its own record as the waiting run is about to move one.
+			if (dir === slot && action === "move") await Bun.write(path.join(slot, OVNFS_CHECKOUT_FILE), foreign);
+		});
+		const open = ovnfsWorkspace(COMMAND);
+		const lost = settle(open(repo, id));
+		await enteredDaemon.promise;
+		const waiter = settle(open(repo, id));
+		await waiting.promise;
+		disconnect.resolve();
+		expect((await lost).error).toContain("closed the connection");
+		const result = await waiter;
+		await result.workspace?.cleanup();
+		expect({
+			opened: result.workspace !== undefined,
+			namesSlot: result.error?.includes(slot) ?? false,
+			namesId: result.error?.includes(`"${id}"`) ?? false,
+			slotMoves,
+			retained: await retainedDirs(slot),
+			record: await Bun.file(path.join(slot, OVNFS_CHECKOUT_FILE)).text(),
+			removals: ops.filter(op => op === "rm"),
+		}).toEqual({
+			opened: false,
+			namesSlot: true,
+			namesId: true,
+			slotMoves: 1,
+			retained: [],
+			record: foreign,
+			removals: [],
+		});
+	});
+
+	// If this regresses, a run reclaiming a leftover removes what a process that does not take the lease put in the
+	// slot after this run read it.
+	for (const action of ["remove-checkout", "remove"] as const) {
+		it(`acts on nothing of a leftover slot that changed before its ${action}`, async () => {
+			const ops: string[] = [];
+			mockDaemon(op => {
+				ops.push(`${op.op} ${op.checkout ?? op.name ?? ""}`);
+				if (op.op === "rm") return {};
+				if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+				throw new Error(op.op);
+			});
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const repo = path.join(root, `changed-${action}`);
+			await fs.mkdir(repo);
+			const id = "ChangedLeftover";
+			// A leftover with a checkout to remove, or one with nothing but a dead run's marker.
+			const slot =
+				action === "remove-checkout"
+					? await plant(repo, id, STALE, await deadPid())
+					: taskIsolationBaseDir(repo, id);
+			if (action === "remove") {
+				await fs.mkdir(slot, { recursive: true });
+				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id }));
+			}
+			const foreign = JSON.stringify({
+				command: COMMAND,
+				checkout: "omp-changedleftover-foreign",
+				token: "foreign",
+			});
+			vi.spyOn(ownership.slotTestHooks, "beforeSlotAction").mockImplementation(async (dir, at) => {
+				if (dir === slot && at === action) await Bun.write(path.join(slot, OVNFS_CHECKOUT_FILE), foreign);
+			});
+
+			const result = await settle(ovnfsWorkspace(COMMAND)(repo, id));
+
+			await result.workspace?.cleanup();
+			expect({
+				opened: result.workspace !== undefined,
+				namesSlot: result.error?.includes(slot) ?? false,
+				namesId: result.error?.includes(`"${id}"`) ?? false,
+				ops,
+				record: await Bun.file(path.join(slot, OVNFS_CHECKOUT_FILE)).text(),
+			}).toEqual({ opened: false, namesSlot: true, namesId: true, ops: [], record: foreign });
+		});
+	}
+
+	// If this regresses, a run whose slot record was replaced by a process that does not take the lease removes that
+	// process's checkout as it ends.
+	it("removes only its own checkout when its slot's record names another run's", async () => {
+		const removed: string[] = [];
+		mockDaemon(op => {
+			if (op.op === "rm") {
+				removed.push(op.checkout ?? "");
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const reported: unknown[] = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+			if (message.startsWith("an ovnfs workspace's slot records another run's checkout")) reported.push(fields);
+		});
+		const repo = path.join(root, "replaced-record");
+		await fs.mkdir(repo);
+		const id = "ReplacedRecord";
+		const workspace = await ovnfsWorkspace(COMMAND)(repo, id);
+		const slot = taskIsolationBaseDir(repo, id);
+		const own = path.basename(workspace.dir);
+		const foreign = JSON.stringify({ command: COMMAND, checkout: "omp-replacedrecord-foreign", token: "foreign" });
+		await Bun.write(path.join(slot, OVNFS_CHECKOUT_FILE), foreign);
+
+		await workspace.cleanup();
+
+		expect({
+			removed,
+			record: await Bun.file(path.join(slot, OVNFS_CHECKOUT_FILE)).text(),
+			reported,
+		}).toEqual({
+			removed: [own],
+			record: foreign,
+			reported: [{ dir: slot, agentId: id, checkout: own }],
+		});
+	});
+
+	it("reports a retained workspace whose record cannot leave the slot, by slot and agent id", async () => {
+		mockDaemon(op => {
+			if (op.op === "rm") return {};
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const reported: unknown[] = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+			if (message.startsWith("a retained ovnfs workspace's record could not be moved")) reported.push(fields);
+		});
+		const repo = path.join(root, "retained-in-slot");
+		await fs.mkdir(repo);
+		const id = "RetainedInSlot";
+		const workspace = await ovnfsWorkspace(COMMAND)(repo, id);
+		const slot = taskIsolationBaseDir(repo, id);
+		vi.spyOn(isolationRunner, "vacateIsolationSlot").mockResolvedValue(undefined);
+
+		const retained = await workspace.retain();
+
+		expect({ retained: retained.dir, reported }).toEqual({
+			retained: workspace.dir,
+			reported: [{ dir: slot, agentId: id, checkout: path.basename(workspace.dir) }],
+		});
 	});
 
 	it("keeps the checkout record when it cannot be moved out of the slot", async () => {

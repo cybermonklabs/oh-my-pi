@@ -11,10 +11,15 @@ import type { SettingValueOf } from "../config/registry";
 
 import { withRepoLock } from "../utils/repo-lock";
 import {
-	holdIsolationSlot,
+	captureSlot,
+	confirmSlotUnchanged,
+	ISOLATION_OWNER_FILE,
 	needsNativeTeardown,
-	refuseLiveSlotHolder,
+	RETAINED_BACKEND_FILE,
+	readIsolationOwner,
+	readRetainedMountBackend,
 	releaseIsolationSlotHold,
+	takeIsolationSlot,
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "./isolation-ownership";
@@ -619,6 +624,16 @@ export function taskIsolationBaseDir(repoRoot: string, id: string): string {
 	return getWorktreeDir(`${TASK_ISOLATION_DIR_PREFIX}${digest}`);
 }
 
+/** The names {@link taskIsolationBaseDir} gives; only a dir with such a name is a slot a run takes the lease of. */
+const TASK_ISOLATION_SLOT_NAME = new RegExp(
+	`^${TASK_ISOLATION_DIR_PREFIX}[0-9a-f]{${TASK_ISOLATION_DIR_DIGEST_CHARS}}$`,
+);
+
+/** Whether `dir` is named as a run's slot ({@link taskIsolationBaseDir}), whose lease a run takes as it opens. */
+export function isTaskIsolationSlot(dir: string): boolean {
+	return TASK_ISOLATION_SLOT_NAME.test(path.basename(dir));
+}
+
 /**
  * Submodule pointers in copied checkouts may target the source admin directory
  * or one under the root `.git` that detach removes. Materialize missing trees
@@ -689,66 +704,110 @@ export async function ensureIsolation(
 		logger.warn("isolation: worktree registration lock", { id, repoRoot, notice });
 	};
 
-	// A slot another run still works in holds that run's mount and its files; this run takes none of it.
-	await refuseLiveSlotHolder(baseDir);
-
-	for (const candidate of candidates) {
-		await fs.rm(baseDir, { recursive: true, force: true });
-		// Claim ownership before the backend materialises `m`. Backends only
-		// create/replace `mergedDir` (and overlay upper/work), never the base
-		// dir, so the marker survives `isoStart` — and a concurrent
-		// `omp worktree clear` never sees this sandbox without a live owner,
-		// even while a large clone is still in progress.
-		await fs.mkdir(baseDir, { recursive: true });
-		await writeIsolationOwner(baseDir, id);
-		try {
-			await natives.isoStart(candidate, repoRoot, mergedDir, signal, onNotice);
-			// Sever the isolation's git metadata from the source checkout. Copy
-			// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
-			// pointer file (or the rcopy `git worktree add` registration) leaves
-			// the isolation sharing the source's HEAD/index/ref namespace, so a
-			// task's git operations would mutate the parent checkout and stack
-			// parallel task branches. Detaching gives each isolation a private,
-			// frozen repo that still borrows the source object DB via alternates.
-			await detachSubmodules(repoRoot, mergedDir, signal, onNotice);
-			await vcs.detachGitDir(mergedDir, sourceCommonDir, signal, onNotice);
-			// The slot is this run's while its workspace stands: a sibling session with this id is refused it.
-			holdIsolationSlot(baseDir, id);
-			return {
-				mergedDir,
-				backend: candidate,
-				fellBack: candidate !== resolution.kind || resolution.fellBack,
-				fallbackReason,
-			};
-		} catch (err) {
-			const message = errorMessage(err);
-			const unavailable = natives.isoIsUnavailableError(message);
-			// The backend may have made something before it failed, or before the
-			// detach did: rcopy's registration in the source repository, a mount.
-			// Its stop removes that. A mount it cannot unmount keeps the dir, for
-			// `omp worktree clear`; a backend that is unavailable mounted nothing.
+	// The slot's lease is this run's from before it looks at the slot until its workspace is torn down or retained:
+	// a slot another run still works in holds that run's mount and its files, and this run takes none of it.
+	const hold = await takeIsolationSlot(baseDir, id);
+	let opened = false;
+	try {
+		await reclaimNativeSlot(baseDir, mergedDir, id);
+		for (const candidate of candidates) {
+			// Claim ownership before the backend materialises `m`. Backends only
+			// create/replace `mergedDir` (and overlay upper/work), never the base
+			// dir, so the marker survives `isoStart` — and a concurrent
+			// `omp worktree clear` never sees this sandbox without a live owner,
+			// even while a large clone is still in progress.
+			await fs.mkdir(baseDir, { recursive: true });
+			await writeIsolationOwner(baseDir, id);
 			try {
-				await natives.isoStop(candidate, mergedDir);
-			} catch (stopErr) {
-				logger.warn("isolation backend stop failed after a failed start", {
-					backend: candidate,
+				await natives.isoStart(candidate, repoRoot, mergedDir, signal, onNotice);
+				// Sever the isolation's git metadata from the source checkout. Copy
+				// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
+				// pointer file (or the rcopy `git worktree add` registration) leaves
+				// the isolation sharing the source's HEAD/index/ref namespace, so a
+				// task's git operations would mutate the parent checkout and stack
+				// parallel task branches. Detaching gives each isolation a private,
+				// frozen repo that still borrows the source object DB via alternates.
+				await detachSubmodules(repoRoot, mergedDir, signal, onNotice);
+				await vcs.detachGitDir(mergedDir, sourceCommonDir, signal, onNotice);
+				// The slot is this run's while its workspace stands: a sibling session with this id is refused it.
+				hold.markOpen();
+				opened = true;
+				return {
 					mergedDir,
-					error: errorMessage(stopErr),
-				});
-				if (!unavailable && needsNativeTeardown(candidate)) {
-					await writeRetainedBackend(baseDir, candidate);
+					backend: candidate,
+					fellBack: candidate !== resolution.kind || resolution.fellBack,
+					fallbackReason,
+				};
+			} catch (err) {
+				const message = errorMessage(err);
+				const unavailable = natives.isoIsUnavailableError(message);
+				// The backend may have made something before it failed, or before the
+				// detach did: rcopy's registration in the source repository, a mount.
+				// Its stop removes that. A mount it cannot unmount keeps the dir, for
+				// `omp worktree clear`; a backend that is unavailable mounted nothing.
+				try {
+					await natives.isoStop(candidate, mergedDir);
+				} catch (stopErr) {
+					logger.warn("isolation backend stop failed after a failed start", {
+						backend: candidate,
+						mergedDir,
+						error: errorMessage(stopErr),
+					});
+					if (!unavailable && needsNativeTeardown(candidate)) {
+						await writeRetainedBackend(baseDir, candidate);
+						throw err;
+					}
+				}
+				// The dir this run made itself, under the slot's lease.
+				await fs.rm(baseDir, { recursive: true, force: true });
+				if (!unavailable) {
 					throw err;
 				}
+				fallbackReason ??= message;
 			}
-			await fs.rm(baseDir, { recursive: true, force: true });
-			if (!unavailable) {
-				throw err;
-			}
-			fallbackReason ??= message;
 		}
+	} finally {
+		if (!opened) hold.release();
 	}
 
 	throw new Error(fallbackReason ?? "No isolation backend is available.");
+}
+
+/**
+ * Empty the slot `baseDir` that the run of agent `id` holds the lease of, of what a run that no longer holds it left:
+ * a run that died, or one whose workspace could not be torn down or moved out (retained work). Its removal is
+ * reported with the slot and the agent id that left it. A mount a retained-backend sidecar names is stopped first,
+ * since a recursive removal through a live mount destroys its upper layer and then fails on the mountpoint; a mount
+ * that cannot stop keeps the slot, and this run is refused. The slot is read once, and the removal acts only on that
+ * ({@link confirmSlotUnchanged}).
+ */
+async function reclaimNativeSlot(baseDir: string, mergedDir: string, id: string): Promise<void> {
+	const present = await fs.stat(baseDir).then(
+		() => true,
+		(err: unknown) => {
+			if (isEnoent(err)) return false;
+			throw err;
+		},
+	);
+	if (!present) return;
+	const captured = await captureSlot(baseDir, [ISOLATION_OWNER_FILE, RETAINED_BACKEND_FILE]);
+	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+	logger.warn("reclaiming an isolation slot a run left behind; its workspace is removed", {
+		dir: baseDir,
+		agentId: id,
+		...(owner === undefined ? {} : { ownerId: owner.id, ownerPid: owner.pid }),
+		...(captured[RETAINED_BACKEND_FILE] === undefined ? {} : { retained: true }),
+	});
+	await confirmSlotUnchanged(baseDir, id, captured, "remove");
+	try {
+		const retainedBackend = await readRetainedMountBackend(baseDir);
+		if (retainedBackend !== undefined) await natives.isoStop(retainedBackend, mergedDir);
+	} catch (err) {
+		throw new Error(
+			`isolation failed: the slot ${baseDir} of agent id ${JSON.stringify(id)} holds a retained workspace whose mount could not be stopped (${errorMessage(err)}); it stays for \`omp worktree clear\`, and this run takes none of it`,
+		);
+	}
+	await fs.rm(baseDir, { recursive: true, force: true });
 }
 
 /**

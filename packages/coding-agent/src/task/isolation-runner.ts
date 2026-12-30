@@ -36,9 +36,12 @@ import {
 	hasLiveBaselineOwner,
 	holdsOnlyBaselineFiles,
 	ISOLATION_BASELINE_FILE,
+	ISOLATION_OWNER_FILE,
 	isolationBaselineSlot,
+	isolationSlotHolder,
 	makeBaselineDir,
 	needsNativeTeardown,
+	readIsolationOwner,
 	releaseIsolationSlotHold,
 	withdrawBaselineOwner,
 	writeRetainedBackend,
@@ -410,6 +413,14 @@ export async function retainIsolationWorkspace(
 		}
 	}
 	const retainedBase = await vacateIsolationSlot(baseDir);
+	if (retainedBase === undefined) {
+		// The work stays in the slot, which this run gives back below: the next run of its agent id reclaims it.
+		logger.warn("a retained workspace could not be moved out of its slot; the next run of its agent id removes it", {
+			dir: isolationDir,
+			agentId:
+				isolationSlotHolder(baseDir) ?? (await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE)))?.id,
+		});
+	}
 	// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
 	releaseIsolationSlotHold(baseDir);
 	return { dir: retainedBase ? path.join(retainedBase, path.basename(isolationDir)) : isolationDir, sidecarOk };

@@ -28,7 +28,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getWorktreesDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getWorktreesDir, isEnoent, isFileLockHeld, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import {
@@ -39,8 +39,8 @@ import {
 	isolationBaselineSlot,
 	readRetainedMountBackend,
 } from "../task/isolation-ownership";
-import { releaseOvnfsCheckout } from "../task/ovnfs";
-import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
+import { OVNFS_CHECKOUT_FILE, releaseOvnfsCheckout } from "../task/ovnfs";
+import { formatIsolationBackend, isTaskIsolationSlot, parseIsolationBackend } from "../task/worktree";
 
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
 
@@ -269,11 +269,9 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 					await fs.rm(target.path, { recursive: true, force: true });
 					parentsToPrune.add(target.parentRepo);
 				}
+			} else if (target.kind === "task-isolation") {
+				await removeTaskIsolationDir(target.path, options.all === true);
 			} else {
-				if (target.kind === "task-isolation") {
-					await stopRetainedMount(target.path);
-					await releaseOvnfsCheckout(target.path);
-				}
 				await fs.rm(target.path, { recursive: true, force: true });
 				if (target.parentRepo) parentsToPrune.add(target.parentRepo);
 			}
@@ -374,11 +372,15 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 		return classifyPrCheckout(dir, gitEntry);
 	}
 	// A task-isolation sandbox is identified by its ownership marker — written
-	// before the backend materialises the mount — or by the `m`/`merged` mount
-	// dir itself (legacy dirs and crashed pre-marker runs). Recognizing the
-	// marker alone keeps an in-progress sandbox from being mistaken for a stray
-	// during the window between marker creation and mount materialisation.
-	let isIsolation = await Bun.file(path.join(dir, ISOLATION_OWNER_FILE)).exists();
+	// before the backend materialises the mount — by the record of the ovnfs
+	// checkout it stands for, or by the `m`/`merged` mount dir itself (legacy
+	// dirs and crashed pre-marker runs). Recognizing the marker or the record
+	// alone keeps an in-progress sandbox from being mistaken for a stray during
+	// the window before the mount materialises, and keeps a record's checkout
+	// from being dropped with its dir.
+	let isIsolation =
+		(await Bun.file(path.join(dir, ISOLATION_OWNER_FILE)).exists()) ||
+		(await Bun.file(path.join(dir, OVNFS_CHECKOUT_FILE)).exists());
 	if (!isIsolation) {
 		for (const mountDir of TASK_ISOLATION_MOUNT_DIRS) {
 			const mountStat = await fs.stat(path.join(dir, mountDir)).catch(() => null);
@@ -389,7 +391,7 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 		}
 	}
 	if (!isIsolation) return null;
-	const live = await hasLiveIsolationOwner(dir);
+	const live = slotLeaseHeld(dir) || (await hasLiveIsolationOwner(dir));
 	return {
 		path: dir,
 		kind: "task-isolation",
@@ -397,6 +399,39 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 		// A running subagent's sandbox stays live so `clear` won't delete it.
 		orphanReason: live ? undefined : "task-isolation leftover (no live task owns it)",
 	};
+}
+
+/**
+ * Whether a run holds the lease of the slot `dir` (`takeIsolationSlot`), seen without taking it. Only a dir named as a
+ * slot has a lease; a probe that cannot tell reads as not held, and the removal then takes the lease itself.
+ */
+function slotLeaseHeld(dir: string): boolean {
+	if (!isTaskIsolationSlot(dir)) return false;
+	try {
+		return isFileLockHeld(dir);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Remove the task-isolation dir `dir`: stop a retained mount, remove the ovnfs checkouts its record names, then the
+ * dir. A dir named as a slot is removed only while this command holds the slot's lease, so no run opens in it
+ * meanwhile; one a run holds is refused by name, except with `--all` (`all`), which removes live sandboxes too. A
+ * checkout that cannot be removed keeps the dir, and the error names it.
+ */
+async function removeTaskIsolationDir(dir: string, all: boolean): Promise<void> {
+	const lease = isTaskIsolationSlot(dir) ? tryAcquireFileLock(dir) : undefined;
+	if (lease === null && !all) {
+		throw new Error(`a run holds the lease of the slot ${dir}; its workspace stays as it is`);
+	}
+	try {
+		await stopRetainedMount(dir);
+		await releaseOvnfsCheckout(dir);
+		await fs.rm(dir, { recursive: true, force: true });
+	} finally {
+		lease?.release();
+	}
 }
 
 /**

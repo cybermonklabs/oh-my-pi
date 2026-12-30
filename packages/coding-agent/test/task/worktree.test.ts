@@ -13,15 +13,23 @@ import {
 	ensureIsolation,
 	getRepoRoot,
 	ISOLATION_BASELINE_MAX_CONTENT_BYTES,
+	type IsolationHandle,
 	IsolationBaselineTooLargeError,
 	mergeTaskBranches,
 	parseIsolationBackend,
 	taskIsolationBaseDir,
 } from "@oh-my-pi/pi-coding-agent/task/worktree";
-import { ISOLATION_OWNER_FILE, readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import {
+	ISOLATION_OWNER_FILE,
+	readRetainedMountBackend,
+	writeRetainedBackend,
+} from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import * as ownership from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { retainIsolationWorkspace } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { logger, removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 const tempDirs: string[] = [];
 
@@ -310,41 +318,287 @@ describe("worktree isolation helpers", () => {
 			}
 		});
 
-		it("refuses a slot another omp process owns and leaves its sandbox whole", async () => {
+		/**
+		 * Point the worktrees dir at a fresh dir and stand in for a copy backend: its start makes the merged dir, its
+		 * stop does nothing. Call `restore` when the row ends.
+		 */
+		async function useCopyBackend(prefix: string) {
 			const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
-			const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-foreign-"));
-			tempDirs.push(worktreeBase);
+			const worktrees = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+			tempDirs.push(worktrees);
 			delete process.env.OMP_WORKTREE_DIR;
-			setWorktreesDir(worktreeBase);
+			setWorktreesDir(worktrees);
 			vi.spyOn(natives, "isoResolve").mockResolvedValue({
 				kind: natives.IsoBackendKind.Rcopy,
 				candidates: [natives.IsoBackendKind.Rcopy],
 				fellBack: false,
 				reason: undefined,
 			});
-			const isoStart = vi.spyOn(natives, "isoStart").mockResolvedValue(undefined);
-			// A process of its own: the marker then names an owner that runs and is not this one.
-			const other = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+			const starts = vi.spyOn(natives, "isoStart").mockImplementation(async (_kind, _repo, mergedDir) => {
+				await fs.mkdir(mergedDir, { recursive: true });
+			});
+			const stops = vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
+			return {
+				worktrees,
+				starts,
+				stops,
+				restore: () => {
+					if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
+					else process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
+					setWorktreesDir(undefined);
+				},
+			};
+		}
+
+		/** A pid that has been spawned and reaped, as a run that is gone left in its marker. */
+		async function deadPid(): Promise<number> {
+			const proc = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
+			await proc.exited;
+			return proc.pid;
+		}
+
+		/** A slot a run that is gone left behind: its marker, and work in its merged dir. */
+		async function plantLeftover(id: string): Promise<{ slot: string; lesson: string; pid: number }> {
+			const slot = taskIsolationBaseDir(repo, id);
+			const lesson = path.join(slot, "m", "lesson.txt");
+			await fs.mkdir(path.dirname(lesson), { recursive: true });
+			await Bun.write(lesson, "the earlier run's work\n");
+			const pid = await deadPid();
+			await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid, id }));
+			return { slot, lesson, pid };
+		}
+
+		it("refuses a slot another omp process holds the lease of and leaves its sandbox whole", async () => {
+			const backend = await useCopyBackend("omp-worktree-foreign-");
+			const id = "foreign-owner";
+			const baseDir = taskIsolationBaseDir(repo, id);
+			// A process of its own holds the slot's lease, as another omp process's run does while its workspace stands.
+			const other = await holdSlotLeaseElsewhere(baseDir);
 			try {
-				const id = "foreign-owner";
-				const baseDir = taskIsolationBaseDir(repo, id);
 				const work = path.join(baseDir, "m", "lesson.txt");
 				await fs.mkdir(path.dirname(work), { recursive: true });
 				await Bun.write(work, "the other run's work\n");
 				await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
 
-				await expect(ensureIsolation(repo, id)).rejects.toThrow(/another omp process \(pid \d+\)/);
+				const refusal = await ensureIsolation(repo, id).then(
+					() => "opened",
+					(err: unknown) => String(err),
+				);
 
-				expect(isoStart).not.toHaveBeenCalled();
+				expect(refusal).toContain(`the slot ${baseDir} is held by another omp process`);
+				expect(refusal).toContain(`agent id "${id}", pid ${other.pid}`);
+				expect(backend.starts).not.toHaveBeenCalled();
 				expect(await Bun.file(work).text()).toBe("the other run's work\n");
 			} finally {
-				other.kill();
-				await other.exited;
-				if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
-				else process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
-				setWorktreesDir(undefined);
+				await other.release();
+				backend.restore();
 			}
 		});
+
+		// If this regresses, a run that is about to remove a leftover slot removes the workspace a second run of the id
+		// opened there meanwhile, with the work in it.
+		it("keeps the workspace of the run reclaiming a slot when a second run of the id asks meanwhile", async () => {
+			const backend = await useCopyBackend("omp-worktree-concurrent-");
+			const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				const id = "native-concurrent";
+				const { slot } = await plantLeftover(id);
+				const removalHeld = Promise.withResolvers<void>();
+				const releaseRemoval = Promise.withResolvers<void>();
+				const remove = fs.rm;
+				let held = false;
+				vi.spyOn(fs, "rm").mockImplementation(async (dir, options) => {
+					if (dir === slot && !held) {
+						held = true;
+						removalHeld.resolve();
+						await releaseRemoval.promise;
+					}
+					await remove(dir, options);
+				});
+				const secondWaits = Promise.withResolvers<void>();
+				const timer = globalThis.setTimeout;
+				vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+					handler: Parameters<typeof setTimeout>[0],
+					delay?: number,
+					...rest: unknown[]
+				) => {
+					if (delay === 30_000) secondWaits.resolve();
+					return timer(handler, delay, ...rest);
+				}) as unknown as typeof setTimeout);
+				const settle = (attempt: Promise<IsolationHandle>) =>
+					attempt.then(
+						handle => ({ handle, error: undefined }),
+						(err: unknown) => ({ handle: undefined, error: String(err) }),
+					);
+				const first = settle(ensureIsolation(repo, id));
+				await removalHeld.promise;
+				const second = settle(ensureIsolation(repo, id));
+				// The second run either opens on its own or waits for the first; the work goes to whichever opened.
+				const early = await Promise.race([second, secondWaits.promise.then(() => undefined)]);
+				const earlyLesson = early?.handle ? path.join(early.handle.mergedDir, "lesson.txt") : undefined;
+				if (earlyLesson) await Bun.write(earlyLesson, "the second run's work\n");
+				releaseRemoval.resolve();
+				const [a, b] = await Promise.all([first, second]);
+				const lesson = earlyLesson ?? path.join(slot, "m", "lesson.txt");
+				if (!earlyLesson && a.handle) await Bun.write(lesson, "the first run's work\n");
+				const observed = {
+					opened: [a, b].filter(result => result.handle !== undefined).length,
+					starts: backend.starts.mock.calls.length,
+					lessonKept: await Bun.file(lesson).exists(),
+					secondRefusal: b.error,
+					reclaims: warnings.mock.calls.filter(([message]) => message.startsWith("reclaiming an isolation slot"))
+						.length,
+				};
+				for (const result of [a, b]) if (result.handle) await cleanupIsolation(result.handle);
+				expect(observed).toEqual({
+					opened: 1,
+					starts: 1,
+					lessonKept: true,
+					secondRefusal: expect.stringContaining(
+						`the slot ${slot} belongs to the run of agent id "${id}" in this process, whose workspace is open`,
+					),
+					reclaims: 1,
+				});
+			} finally {
+				backend.restore();
+			}
+		});
+
+		it("reports the slot and the agent ids when it reclaims a slot a run that is gone left", async () => {
+			const backend = await useCopyBackend("omp-worktree-dead-owner-");
+			const reported: unknown[] = [];
+			vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+				if (message.startsWith("reclaiming an isolation slot")) reported.push(fields);
+			});
+			try {
+				const id = "native-dead-owner";
+				const { slot, lesson, pid } = await plantLeftover(id);
+
+				const handle = await ensureIsolation(repo, id);
+
+				expect({ lessonKept: await Bun.file(lesson).exists(), reported }).toEqual({
+					lessonKept: false,
+					reported: [{ dir: slot, agentId: id, ownerId: id, ownerPid: pid }],
+				});
+				await cleanupIsolation(handle);
+			} finally {
+				backend.restore();
+			}
+		});
+
+		it("reports retained work that could not leave its slot, and its removal by the next run of the id", async () => {
+			const backend = await useCopyBackend("omp-worktree-retained-in-slot-");
+			const reported: Array<{ message: string; fields: unknown }> = [];
+			vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+				reported.push({ message, fields });
+			});
+			try {
+				const id = "native-retained-in-slot";
+				const slot = taskIsolationBaseDir(repo, id);
+				const first = await ensureIsolation(repo, id);
+				await Bun.write(path.join(first.mergedDir, "uncaptured.txt"), "work the run could not capture\n");
+				// Every rename out of the slot fails while the worktrees dir cannot be written.
+				await fs.chmod(backend.worktrees, 0o555);
+				let retained: { dir: string };
+				try {
+					retained = await retainIsolationWorkspace(first.mergedDir, natives.IsoBackendKind.Rcopy);
+				} finally {
+					await fs.chmod(backend.worktrees, 0o755);
+				}
+				if (retained.dir !== first.mergedDir)
+					throw new Error("UNKNOWN: the slot moved aside, so the case did not arise");
+				const second = await ensureIsolation(repo, id);
+				await cleanupIsolation(second);
+				expect(
+					reported.filter(
+						({ message }) =>
+							message.startsWith("a retained workspace could not be moved") ||
+							message.startsWith("reclaiming an isolation slot"),
+					),
+				).toEqual([
+					{
+						message:
+							"a retained workspace could not be moved out of its slot; the next run of its agent id removes it",
+						fields: { dir: first.mergedDir, agentId: id },
+					},
+					{
+						message: "reclaiming an isolation slot a run left behind; its workspace is removed",
+						fields: { dir: slot, agentId: id, ownerId: id, ownerPid: process.pid },
+					},
+				]);
+			} finally {
+				await fs.chmod(backend.worktrees, 0o755).catch(() => {});
+				backend.restore();
+			}
+		});
+
+		// If this regresses, a run reclaiming a leftover slot removes what a process that does not take the lease put
+		// there after this run read it.
+		it("removes nothing of a leftover slot that changed before its removal", async () => {
+			const backend = await useCopyBackend("omp-worktree-changed-");
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				const id = "native-changed";
+				const { slot, lesson } = await plantLeftover(id);
+				const foreign = JSON.stringify({ pid: process.pid, id: "native-foreign" });
+				vi.spyOn(ownership.slotTestHooks, "beforeSlotAction").mockImplementation(async (dir, action) => {
+					if (dir === slot && action === "remove") await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), foreign);
+				});
+
+				const refusal = await ensureIsolation(repo, id).then(
+					() => "opened",
+					(err: unknown) => String(err),
+				);
+
+				expect({
+					namesSlot: refusal.includes(slot),
+					namesId: refusal.includes(`"${id}"`),
+					lessonKept: await Bun.file(lesson).exists(),
+					marker: await Bun.file(path.join(slot, ISOLATION_OWNER_FILE)).text(),
+					starts: backend.starts.mock.calls.length,
+				}).toEqual({ namesSlot: true, namesId: true, lessonKept: true, marker: foreign, starts: 0 });
+			} finally {
+				backend.restore();
+			}
+		});
+
+		// If this regresses, a run removes a retained mount's slot through the live mount: the removal destroys the
+		// mount's upper layer and then fails on the mountpoint.
+		for (const stop of ["stops", "cannot stop"] as const) {
+			it(`reclaims a slot with a retained mount only once the mount ${stop === "stops" ? "stops" : "has stopped"}`, async () => {
+				const backend = await useCopyBackend("omp-worktree-retained-mount-");
+				vi.spyOn(logger, "warn").mockImplementation(() => {});
+				if (stop === "cannot stop") backend.stops.mockRejectedValueOnce(new Error("umount: target is busy"));
+				try {
+					const id = `native-retained-mount-${stop.replace(" ", "-")}`;
+					const { slot, lesson } = await plantLeftover(id);
+					await writeRetainedBackend(slot, natives.IsoBackendKind.Overlayfs);
+
+					const result = await ensureIsolation(repo, id).then(
+						handle => ({ handle, error: "" }),
+						(err: unknown) => ({ handle: undefined, error: String(err) }),
+					);
+
+					const observed = {
+						opened: result.handle !== undefined,
+						firstStop: backend.stops.mock.calls[0]?.slice(0, 2),
+						lessonKept: await Bun.file(lesson).exists(),
+						namesSlot: result.error.includes(slot),
+						namesId: result.error.includes(`"${id}"`),
+					};
+					if (result.handle) await cleanupIsolation(result.handle);
+					expect(observed).toEqual({
+						opened: stop === "stops",
+						firstStop: [natives.IsoBackendKind.Overlayfs, path.join(slot, "m")],
+						lessonKept: stop === "cannot stop",
+						namesSlot: stop === "cannot stop",
+						namesId: stop === "cannot stop",
+					});
+				} finally {
+					backend.restore();
+				}
+			});
+		}
 
 		it("refuses a slot a run of this process still works in, and takes it once that run is done", async () => {
 			const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;

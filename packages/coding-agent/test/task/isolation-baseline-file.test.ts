@@ -189,10 +189,12 @@ interface Retained {
  * A workspace that is the checkout `repo` itself, with task-isolation dir `baseDir`, which it marks as this process's
  * when it opens. Its cleanup removes nothing, so what `baseDir` and the dirs beside it hold after a run is what the run
  * itself left. Its retain moves `baseDir` aside as a native workspace's does; `retained` gets the files holding
- * {@link MARKER} the move carried, and where it went.
+ * {@link MARKER} the move carried, and where it went. Like a production opener, which makes the slot afresh, each open
+ * replaces the marker an earlier launch of the id left with its own launch's.
  */
 function checkoutWorkspace(repo: string, baseDir: string, retained: Retained): OpenWorkspace {
 	return async (_repoRoot, agentId) => {
+		await fs.rm(path.join(baseDir, ISOLATION_OWNER_FILE), { force: true });
 		await writeIsolationOwner(baseDir, agentId);
 		return {
 			dir: repo,
@@ -291,6 +293,14 @@ interface Cleared {
 /** `omp worktree clear` without `--all`, in the worktrees dir `OMP_WORKTREE_DIR` names. */
 function clearOrphans(): Promise<Cleared> {
 	return clearWorktrees({ all: false, dryRun: false, json: true });
+}
+
+/**
+ * What the worktrees dir `dir` holds, apart from the slots' lease files (`<slot>.lock`, `takeIsolationSlot`): a lease
+ * file stays once its slot is gone, since a process that opened it could still lock it after it was removed.
+ */
+async function leftBesideLeaseFiles(dir: string): Promise<string[]> {
+	return (await fs.readdir(dir)).filter(name => !name.endsWith(".lock"));
 }
 
 /** Whether `file` is there; `false` for none. */
@@ -420,7 +430,7 @@ it.skipIf(CHILD_ROOT !== undefined).each(["similar", "same"] as const)(
 					baselines: await baselinesBeside(slot),
 				};
 				await replacement.kill();
-				const afterBoth = { cleared: await clearOrphans(), left: await fs.readdir(worktrees) };
+				const afterBoth = { cleared: await clearOrphans(), left: await leftBesideLeaseFiles(worktrees) };
 				// The row: the first agent's baseline is kept while it lives. Once it is killed, the old baseline goes,
 				// and the new agent's stays: a new agent with the same id removes the old one as it starts, beside the
 				// task-isolation dir it takes over, and `clear` removes it with its old dir beside another id's. Once
@@ -503,7 +513,7 @@ it.skipIf(CHILD_ROOT !== undefined).each([
 					duringRun,
 					afterRun: await baselinesBeside(slot),
 					cleared: await clearOrphans(),
-					left: await fs.readdir(worktrees),
+					left: await leftBesideLeaseFiles(worktrees),
 				}).toEqual({
 					whileChildLives: { cleared: { removed: 0, failed: 0 }, baselines: ONE_LIVE_BASELINE },
 					error: undefined,

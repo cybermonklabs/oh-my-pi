@@ -1,16 +1,19 @@
 /**
- * Ownership marker for task-isolation sandboxes under `~/.omp/wt/`.
+ * Ownership of task-isolation sandboxes under `~/.omp/wt/`.
  *
  * Each isolation base dir (`ensureIsolation` in {@link ./worktree}) holds a
- * compact `m` mount plus this marker file naming the omp process that created
- * it. `omp worktree clear` consults the marker so it can distinguish a live
- * subagent's sandbox from a crashed run's leftover instead of deleting both.
+ * compact `m` mount plus a marker file naming the omp process that created
+ * it. A run holds its slot through a kernel lease on a lock file beside the
+ * slot ({@link takeIsolationSlot}), which the kernel drops when the process
+ * dies: only a run that takes that lease may reclaim what the slot holds. The
+ * marker names the run for messages and for `omp worktree clear`.
  * The baseline dir an isolated run keeps beside its sandbox holds a record of
  * its own, naming the run that made it ({@link writeBaselineOwner}).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
+import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 
 const { IsoBackendKind } = natives;
 
@@ -109,14 +112,14 @@ function sameProcess(a: Pick<IsolationOwner, "pid" | "startToken">, b: Pick<Isol
  * Record the current process as owner of the sandbox rooted at `baseDir`, with a new {@link IsolationOwner.launch}.
  *
  * Written before the isolation backend materialises `m` so a concurrent
- * `omp worktree clear` never sees an owner-less sandbox mid-creation.
+ * `omp worktree clear` never sees an owner-less sandbox mid-creation. The run
+ * writes it while it holds the slot's lease ({@link takeIsolationSlot}), in a
+ * dir it made itself; the lease, not this file, says whose the slot is.
  */
 export async function writeIsolationOwner(baseDir: string, id: string): Promise<void> {
 	const { pid, startToken } = await ownProcess();
 	const owner: IsolationOwner = { pid, id, ...(startToken ? { startToken } : {}), launch: crypto.randomUUID() };
-	// The marker is the claim: a slot already marked belongs to the run that marked it, and this write says so
-	// rather than taking it over. Every caller makes the dir itself, so a marker here is another run's.
-	await fs.writeFile(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner), { flag: "wx" });
+	await fs.writeFile(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner));
 }
 
 /**
@@ -182,42 +185,184 @@ export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
 }
 
 /**
- * The slots the runs of this process hold open, by resolved dir: the agent id of the run working in each. A run takes
- * its slot as its workspace opens and gives it back when that workspace is torn down or retained, so a second session
- * of this process with the same agent id and repository root is told whose slot it is instead of reclaiming it. The
- * marker cannot say this: it names this very process, and what a run of this process left behind is reclaimable.
+ * How long a run waits for the run of this process that holds its slot and has not opened its workspace yet: a
+ * launch still opening, or a cancelled launch whose late cleanup still runs under the slot's lease. A cancelled
+ * checkout request ends as soon as the daemon reads the cancel; this bound covers a holder that never ends, which
+ * keeps the slot while this run says so.
  */
-const slotsHeldHere = new Map<string, string>();
+const SLOT_HOLDER_WAIT_MS = 30_000;
 
-/** Record that the run of agent `id` works in `baseDir`, until {@link releaseIsolationSlotHold}. */
-export function holdIsolationSlot(baseDir: string, id: string): void {
-	slotsHeldHere.set(path.resolve(baseDir), id);
+/** A run of this process that holds a slot's lease. */
+interface SlotHolder {
+	/** The agent id of the run. */
+	id: string;
+	/** The kernel lease on the slot's lock file; kept here, so it lives exactly as long as the hold. */
+	lease: FileLockHandle;
+	/** Set once the run's workspace is open in the slot: a run that then wants the slot is refused at once. */
+	open: boolean;
+	/** The checkout request this run's record in the slot stands for, once it wrote one (ovnfs). */
+	request?: string;
+	/** Settles when the run opens its workspace or gives the slot back. */
+	changed: PromiseWithResolvers<void>;
 }
 
-/** Give back a hold {@link holdIsolationSlot} took; a dir no run of this process holds stays as it is. */
-export function releaseIsolationSlotHold(baseDir: string): void {
-	slotsHeldHere.delete(path.resolve(baseDir));
+/** The runs of this process that hold a slot's lease, by resolved slot dir. */
+const slotHolders = new Map<string, SlotHolder>();
+
+/** A slot whose lease this run holds ({@link takeIsolationSlot}). */
+export interface SlotHold {
+	/** The checkout request of the last run of this process that this run waited for, when that run wrote one. */
+	readonly waited: string | undefined;
+	/** Name the checkout request this run's record stands for, so that a run waiting for this one knows it. */
+	recordRequest(token: string): void;
+	/** The run's workspace is open: a run that wants the slot from now on is refused at once. */
+	markOpen(): void;
+	/** Give the slot back: its lease ends, and a run waiting for it may take it. Calling it again does nothing. */
+	release(): void;
+}
+
+function releaseHolder(key: string, holder: SlotHolder): void {
+	if (slotHolders.get(key) === holder) slotHolders.delete(key);
+	holder.lease.release();
+	holder.changed.resolve();
 }
 
 /**
- * Refuse the slot at `baseDir` while a run still works in it: a run of this process holding it open
- * ({@link holdIsolationSlot}), or a marker naming another process that still runs ({@link hasLiveIsolationOwner}).
- * That run works in this dir, and what it keeps there — a native mount, an ovnfs checkout record, a baseline — is its
- * own. No other run may remove any of it, so the one that wants the slot says whose it is and stops instead. A marker
- * of a run that is gone is reclaimed as before, and so is a slot this process left behind with no run holding it.
+ * Take the slot at `baseDir` for the run of agent `id`: the kernel lease on `<baseDir>.lock`, a lock file beside the
+ * slot in the worktrees dir (never inside an overlay). The lease lasts until {@link SlotHold.release} or
+ * {@link releaseIsolationSlotHold}, or until this process dies, when the kernel drops it. Only the run holding the
+ * lease may remove or move what the slot holds, so two runs never reclaim one slot. Lock files are never deleted:
+ * a process that opened one could still lock the old file while another locks a new one at the same path.
+ *
+ * A slot a run of this process holds is refused at once when that run's workspace is open, and waited for (up to
+ * {@link SLOT_HOLDER_WAIT_MS}) while it is not, since that run is still opening or a cancelled launch's late cleanup
+ * still runs. A slot whose lease another process holds is refused at once. Each refusal names the slot and the
+ * agent ids.
  */
-export async function refuseLiveSlotHolder(baseDir: string): Promise<void> {
-	const heldBy = slotsHeldHere.get(path.resolve(baseDir));
-	if (heldBy !== undefined) {
-		throw new Error(
-			`isolation failed: the slot ${baseDir} belongs to the run of agent id ${JSON.stringify(heldBy)} in this process, whose workspace is open; its workspace stays as it is. Wait for that run to end, or start this run with a different agent id.`,
-		);
+export async function takeIsolationSlot(baseDir: string, id: string): Promise<SlotHold> {
+	const key = path.resolve(baseDir);
+	await fs.mkdir(path.dirname(key), { recursive: true });
+	let waited: string | undefined;
+	for (;;) {
+		const holder = slotHolders.get(key);
+		if (holder?.open) {
+			throw new Error(
+				`isolation failed: the slot ${baseDir} belongs to the run of agent id ${JSON.stringify(holder.id)} in this process, whose workspace is open; this run (agent id ${JSON.stringify(id)}) takes none of it. Wait for that run to end, or start this run with a different agent id.`,
+			);
+		}
+		if (holder !== undefined) {
+			await waitForSlotHolder(baseDir, key, holder, id);
+			waited = holder.request;
+			continue;
+		}
+		let lease: FileLockHandle | null;
+		try {
+			lease = tryAcquireFileLock(key);
+		} catch (err) {
+			throw new Error(
+				`isolation failed: could not take the lease on the lock file of the slot ${baseDir} for the run of agent id ${JSON.stringify(id)}: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+		if (lease === null) {
+			// The lease says only that another process holds the slot. The marker may still be an earlier run's, until
+			// the holder writes its own, so it is quoted as what the slot says, not as the holder.
+			const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+			const marker =
+				owner === undefined
+					? "the slot names no run yet"
+					: `the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}`;
+			throw new Error(
+				`isolation failed: the slot ${baseDir} is held by another omp process, which holds the slot's lease (${marker}); this run (agent id ${JSON.stringify(id)}) takes none of it. Wait for that run to end, or start this run with a different agent id.`,
+			);
+		}
+		const taken: SlotHolder = { id, lease, open: false, changed: Promise.withResolvers<void>() };
+		slotHolders.set(key, taken);
+		return {
+			waited,
+			recordRequest: token => {
+				taken.request = token;
+			},
+			markOpen: () => {
+				taken.open = true;
+				taken.changed.resolve();
+			},
+			release: () => releaseHolder(key, taken),
+		};
 	}
-	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
-	if (owner === undefined || owner.pid === process.pid) return;
-	if (!(await isOwnerProcessLive(owner))) return;
+}
+
+/**
+ * Wait until `holder`, the run of this process holding the slot at `baseDir`, opens its workspace or gives the slot
+ * back. Once {@link SLOT_HOLDER_WAIT_MS} has passed with that run still holding the slot unopened, the run of agent
+ * `id` is refused; a holder that ended by then is not, and the caller looks at the slot again.
+ */
+async function waitForSlotHolder(baseDir: string, key: string, holder: SlotHolder, id: string): Promise<void> {
+	const expiry = Promise.withResolvers<"expired">();
+	const timer = setTimeout(() => expiry.resolve("expired"), SLOT_HOLDER_WAIT_MS);
+	try {
+		const outcome = await Promise.race([holder.changed.promise.then(() => "changed" as const), expiry.promise]);
+		if (outcome === "expired" && slotHolders.get(key) === holder && !holder.open) {
+			throw new Error(
+				`isolation failed: the slot ${baseDir} is held by the run of agent id ${JSON.stringify(holder.id)} in this process, which has neither opened its workspace nor given the slot back after ${SLOT_HOLDER_WAIT_MS} ms; this run (agent id ${JSON.stringify(id)}) takes none of it. Wait for that run to end, or start this run with a different agent id.`,
+			);
+		}
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Give back the slot at `baseDir` that a run of this process holds ({@link takeIsolationSlot}); none held, nothing done. */
+export function releaseIsolationSlotHold(baseDir: string): void {
+	const key = path.resolve(baseDir);
+	const holder = slotHolders.get(key);
+	if (holder !== undefined) releaseHolder(key, holder);
+}
+
+/** The agent id of the run of this process that holds the slot at `baseDir`, if one does. */
+export function isolationSlotHolder(baseDir: string): string | undefined {
+	return slotHolders.get(path.resolve(baseDir))?.id;
+}
+
+/** What a run does to a slot whose lease it holds, after {@link confirmSlotUnchanged}. */
+export type SlotAction = "remove" | "remove-checkout" | "move";
+
+/** Points a test can hold a run at. They do nothing in production. */
+export const slotTestHooks = {
+	/** Runs as a run holding a slot's lease is about to check the slot again and then act on it. */
+	beforeSlotAction: async (_baseDir: string, _action: SlotAction): Promise<void> => {},
+};
+
+/** What a run read of a slot whose lease it holds: the text of each named file in it, `undefined` for none. */
+export type SlotSnapshot = Record<string, string | undefined>;
+
+/** The text of each file `names` in the slot `baseDir`, as {@link confirmSlotUnchanged} compares it. */
+export async function captureSlot(baseDir: string, names: readonly string[]): Promise<SlotSnapshot> {
+	const snapshot: SlotSnapshot = {};
+	for (const name of names) {
+		snapshot[name] = await Bun.file(path.join(baseDir, name))
+			.text()
+			.catch(() => undefined);
+	}
+	return snapshot;
+}
+
+/**
+ * Check, right before the run of agent `id` acts on the slot `baseDir` whose lease it holds, that each file it read
+ * there still reads as `captured`. A run removes or moves only what it read under the lease; a file that changed
+ * since was written by a process that does not take the lease, so the run acts on nothing and says so.
+ */
+export async function confirmSlotUnchanged(
+	baseDir: string,
+	id: string,
+	captured: SlotSnapshot,
+	action: SlotAction,
+): Promise<void> {
+	await slotTestHooks.beforeSlotAction(baseDir, action);
+	const now = await captureSlot(baseDir, Object.keys(captured));
+	const changed = Object.keys(captured).filter(name => now[name] !== captured[name]);
+	if (changed.length === 0) return;
 	throw new Error(
-		`isolation failed: the slot ${baseDir} belongs to the run of agent id ${JSON.stringify(owner.id)} in another omp process (pid ${owner.pid}), which still runs; its workspace stays as it is. Wait for that run to end, or start this run with a different agent id.`,
+		`isolation failed: ${changed.join(" and ")} in the slot ${baseDir} changed after the run of agent id ${JSON.stringify(id)} took the slot's lease and read it, so a process that does not take the lease writes there; this run removes and moves nothing of it. Stop that process, or start this run with a different agent id.`,
 	);
 }
 

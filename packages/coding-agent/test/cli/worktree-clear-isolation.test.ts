@@ -4,6 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
+import * as client from "@oh-my-pi/pi-coding-agent/ovnfs/client";
+import * as daemon from "@oh-my-pi/pi-coding-agent/ovnfs/daemon";
+import * as ownership from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import {
 	ISOLATION_BASELINE_OWNER_FILE,
 	ISOLATION_OWNER_FILE,
@@ -12,7 +15,10 @@ import {
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { OVNFS_CHECKOUT_FILE } from "@oh-my-pi/pi-coding-agent/task/ovnfs";
+import { taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { type ForeignSlotLease, holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 /**
  * Regression for #6761: `omp worktree clear` (no `--all`) must delete only
@@ -22,13 +28,18 @@ import { setWorktreesDir } from "@oh-my-pi/pi-utils";
 describe("worktree clear task-isolation ownership", () => {
 	let base: string;
 	let savedEnv: string | undefined;
+	/** What `clear` printed; with `json: true`, one JSON document per call. */
+	const printed: string[] = [];
 
 	beforeEach(async () => {
 		base = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-clear-"));
 		savedEnv = process.env.OMP_WORKTREE_DIR;
 		delete process.env.OMP_WORKTREE_DIR;
 		setWorktreesDir(base);
-		vi.spyOn(console, "log").mockImplementation(() => {});
+		printed.length = 0;
+		vi.spyOn(console, "log").mockImplementation((line?: unknown) => {
+			printed.push(String(line));
+		});
 	});
 
 	afterEach(async () => {
@@ -204,5 +215,100 @@ describe("worktree clear task-isolation ownership", () => {
 			moved: false,
 			liveSandbox: true,
 		});
+	});
+
+	/** The ovnfs daemon `clear` asks, answering each removal with `remove`; the checkouts it was asked to remove. */
+	function mockOvnfs(remove: (checkout: string) => unknown): string[] {
+		const removals: string[] = [];
+		vi.spyOn(daemon, "startDaemon").mockResolvedValue({ socket: "/tmp/ovnfs-clear.sock", mount: "/mnt/ovnfs" });
+		vi.spyOn(client, "callSocket").mockImplementation(async <T>(_socket: string, op: string, args: object) => {
+			const checkout = "checkout" in args && typeof args.checkout === "string" ? args.checkout : "";
+			if (op !== "rm") throw new Error(`unexpected ovnfs op ${op}`);
+			removals.push(checkout);
+			return remove(checkout) as T;
+		});
+		return removals;
+	}
+
+	// If this regresses, `clear` drops the record of an ovnfs checkout a run left with no marker, and the checkout
+	// stays at the daemon with nothing left that names it.
+	for (const removal of ["succeeds", "fails"] as const) {
+		it(`${removal === "succeeds" ? "removes" : "keeps"} a slot that records a checkout and holds no marker once its checkout ${removal === "succeeds" ? "is removed" : "cannot be removed, and names it"}`, async () => {
+			const slot = taskIsolationBaseDir(path.join(base, "repo"), "record-only");
+			await fs.mkdir(slot, { recursive: true });
+			const record = JSON.stringify({ command: "/opt/ovnfs/ovnfs", checkout: "omp-record-only-a1b2c3" });
+			await Bun.write(path.join(slot, OVNFS_CHECKOUT_FILE), record);
+			const removals = mockOvnfs(() => {
+				if (removal === "fails") throw new client.OvnfsError("busy", "checkout is busy");
+				return {};
+			});
+
+			const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+
+			// A removal reports the slot; a failed one also names the checkout it could not remove.
+			const report = printed.at(-1) ?? "";
+			expect({
+				cleared,
+				removals,
+				kept: await Bun.file(path.join(slot, OVNFS_CHECKOUT_FILE)).exists(),
+				reported: report.includes(slot) && (removal === "succeeds" || report.includes("omp-record-only-a1b2c3")),
+			}).toEqual({
+				cleared: removal === "succeeds" ? { removed: 1, failed: 0 } : { removed: 0, failed: 1 },
+				removals: ["omp-record-only-a1b2c3"],
+				kept: removal === "fails",
+				reported: true,
+			});
+		});
+	}
+
+	// If this regresses, `clear` removes the workspace of a run that holds its slot's lease whenever that run's marker
+	// is missing or names a process that is gone, as a marker another process overwrote does.
+	it("keeps a slot whose lease a run holds, though its marker names a process that is gone", async () => {
+		const slot = taskIsolationBaseDir(path.join(base, "repo"), "leased");
+		await fs.mkdir(path.join(slot, "m"), { recursive: true });
+		await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
+		await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id: "leased" }));
+		const holder = await holdSlotLeaseElsewhere(slot);
+		try {
+			const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+
+			expect({ cleared, work: await Bun.file(path.join(slot, "m", "work.txt")).exists() }).toEqual({
+				cleared: { removed: 0, failed: 0 },
+				work: true,
+			});
+		} finally {
+			await holder.release();
+		}
+	});
+
+	// If this regresses, `clear` removes a slot a run took between the scan and the removal.
+	it("refuses a slot whose lease a run took after the scan, by name", async () => {
+		const slot = taskIsolationBaseDir(path.join(base, "repo"), "late-lease");
+		await fs.mkdir(path.join(slot, "m"), { recursive: true });
+		await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
+		await Bun.write(
+			path.join(slot, ISOLATION_OWNER_FILE),
+			JSON.stringify({ pid: await deadPid(), id: "late-lease" }),
+		);
+		// A run takes the slot's lease while the scan reads the marker, after the scan looked at the lease.
+		let holder: ForeignSlotLease | undefined;
+		const live = ownership.hasLiveIsolationOwner;
+		vi.spyOn(ownership, "hasLiveIsolationOwner").mockImplementation(async dir => {
+			const owned = await live(dir);
+			if (dir === slot && holder === undefined) holder = await holdSlotLeaseElsewhere(slot);
+			return owned;
+		});
+		try {
+			const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+
+			if (holder === undefined) throw new Error("UNKNOWN: the scan never read the slot's marker");
+			expect({
+				cleared,
+				work: await Bun.file(path.join(slot, "m", "work.txt")).exists(),
+				namesSlot: (printed.at(-1) ?? "").includes(`a run holds the lease of the slot ${slot}`),
+			}).toEqual({ cleared: { removed: 0, failed: 1 }, work: true, namesSlot: true });
+		} finally {
+			await holder?.release();
+		}
 	});
 });
