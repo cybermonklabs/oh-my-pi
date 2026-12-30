@@ -399,8 +399,7 @@ function textBytes(text: string): Decoded {
 /**
  * `text` decoded once, as a server reads it: each percent escape (`%` and any two hexadecimal digits, in either
  * letter case: `%2F`, `%2f`, `%20`, `%41`) is the byte it stands for, and each other byte, a `+` too, is itself. Each
- * byte comes from the place in the logged text of the bytes it was decoded from. A value is found in it by its own
- * bytes (`asBytes`).
+ * byte comes from the place in the logged text of the bytes it was decoded from.
  */
 function percentDecoded(text: Decoded): Decoded {
 	let bytes = "";
@@ -417,25 +416,72 @@ function percentDecoded(text: Decoded): Decoded {
 	return { bytes, start, end };
 }
 
+/** One way to read a byte of a value at a place of a text: the byte, and the place its writing ends. */
+type Reading = { byte: number; end: number };
+
+/** The value of the hexadecimal digit `byte` is, in either letter case, or -1. */
+function hexValue(byte: number): number {
+	if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
+	const lower = byte | 0x20;
+	return lower >= 0x61 && lower <= 0x66 ? lower - 0x61 + 10 : -1;
+}
+
 /**
- * Each place `needle`, a value's bytes, occurs in `bytes`, a text or a decode of it, where a `+` of `bytes` stands for
- * a `+` or a space of `needle`: a form encoder writes a space as `+`, and a server can mix form and percent encoding,
- * layer on layer, so each `+` can be either. A space of `bytes` stands for a space only.
+ * Every way to read one byte at each place of `bytes`, the bytes of a text: the byte itself, a space for a `+` (a form
+ * encoder writes a space as `+`), and each percent escape that starts there: a `%` and two hexadecimal digits, in
+ * either letter case, each of the three itself read at any depth (`%25` for the `%`, `%32` for a `2`), written again
+ * by the escape; a `+` an escape writes reads as a space too. So each byte of a value is read however many times it
+ * was encoded, whatever depth the bytes beside it have, and a `%` the value holds itself is read as it came. Built
+ * from the end of the text: a place's readings use only those of the places after it, and those of its own `%`.
  */
-function placesOf(bytes: string, needle: string): number[] {
-	const places: number[] = [];
-	if (!needle) return places;
-	if (!needle.includes(" ")) {
-		for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1)) places.push(at);
-		return places;
+function readingsOf(bytes: string): Reading[][] {
+	const readings: Reading[][] = [];
+	readings[bytes.length] = [];
+	for (let at = bytes.length - 1; at >= 0; at--) {
+		const byte = bytes.charCodeAt(at);
+		const here: Reading[] = [{ byte, end: at + 1 }];
+		if (byte === 0x2b) here.push({ byte: 0x20, end: at + 1 });
+		// Each place a `%` read from here ends: an escape after one that writes `%` again ends one more.
+		const percents = byte === 0x25 ? [at + 1] : [];
+		for (let index = 0; index < percents.length; index++) {
+			for (const high of readings[percents[index]]) {
+				if (hexValue(high.byte) < 0) continue;
+				for (const low of readings[high.end]) {
+					if (hexValue(low.byte) < 0) continue;
+					const written = hexValue(high.byte) * 16 + hexValue(low.byte);
+					here.push({ byte: written, end: low.end });
+					if (written === 0x2b) here.push({ byte: 0x20, end: low.end });
+					if (written === 0x25) percents.push(low.end);
+				}
+			}
+		}
+		readings[at] = here;
 	}
-	const spaced = needle.replaceAll(" ", "+");
-	const plain = bytes.replaceAll(" ", "+");
-	for (let at = plain.indexOf(spaced); at >= 0; at = plain.indexOf(spaced, at + 1)) {
-		// Each `+` of the needle is a `+` of `bytes` too, not a space.
-		if ([...needle].every((byte, index) => byte !== "+" || bytes[at + index] === "+")) places.push(at);
+	return readings;
+}
+
+/**
+ * Each run of the text `readings` reads (`readingsOf`) that writes `needle`, a value's bytes, each byte of it at a
+ * depth of its own: its first byte, and the end of the longest such run from there.
+ */
+function runsWriting(readings: readonly Reading[][], needle: string): [number, number][] {
+	const runs: [number, number][] = [];
+	if (!needle) return runs;
+	const first = needle.charCodeAt(0);
+	for (let start = 0; start < readings.length - 1; start++) {
+		if (!readings[start].some(reading => reading.byte === first)) continue;
+		let ends = [start];
+		for (let index = 0; index < needle.length && ends.length > 0; index++) {
+			const byte = needle.charCodeAt(index);
+			const next = new Set<number>();
+			for (const at of ends) {
+				for (const reading of readings[at]) if (reading.byte === byte) next.add(reading.end);
+			}
+			ends = [...next];
+		}
+		if (ends.length > 0) runs.push([start, Math.max(...ends)]);
 	}
-	return places;
+	return runs;
 }
 
 /**
@@ -443,13 +489,14 @@ function placesOf(bytes: string, needle: string): number[] {
  * a longer word too, and each key-shaped token (`SENSITIVE_TOKEN_RE`, the shapes credential redaction scrubs from
  * outbound traffic) as well: a rejection log repeats no credential the request's headers sent, a value of a public
  * header included, in a logged header, the logged host or a logged segment of the path (`logTarget`), and no key the
- * server names. Each value and each key shape is found in the text as it came and in each decode of it: the text
- * with its percent escapes decoded (`percentDecoded`: every escape, in either letter case), then that decoded again,
- * until no escape is left; in each, a `+` stands for itself or for a space, each `+` on its own (`placesOf`). So a
- * value a server writes with some or all of its characters percent-encoded, or form-encoded, in any mix of the two and
- * any number of times over, is found too. Each decode is shorter than the one before it, so the decodes end. Each run
- * of characters any of them covers becomes one `[redacted]`, so a value that begins inside another, or overlaps a key,
- * is hidden whole.
+ * server names. Each value is found as a server may write it: as it came, or with any of its characters
+ * percent-encoded or form-encoded, in any mix of the two and any number of times over, each character at a depth of
+ * its own (`readingsOf`, `runsWriting`), so a value that holds a `%` escape of its own, repeated with only some of its
+ * other characters encoded (as a URL parser writes it), is found too. Each key shape, which holds no `%`, `+` or
+ * space, is found in the text as it came and in each decode of it: the text with its percent escapes decoded
+ * (`percentDecoded`: every escape, in either letter case), then that decoded again, until no escape is left. Each
+ * decode is shorter than the one before it, so the decodes end. Each run of characters any of them covers becomes
+ * one `[redacted]`, so a value that begins inside another, or overlaps a key, is hidden whole.
  *
  * Two limits:
  * - a short sent value redacts the ordinary words of the log that hold it: with `x-api-key: en`, a `server: envoy`
@@ -460,17 +507,18 @@ function placesOf(bytes: string, needle: string): number[] {
  */
 function withoutSentCredentials(text: string, credentials: string[]): string {
 	const hidden = new Uint8Array(text.length);
-	const needles = credentials.map(asBytes);
-	for (let decoded = textBytes(text); ; decoded = percentDecoded(decoded)) {
-		const { bytes, start, end } = decoded;
-		/** Hide the characters of `text` the decoded bytes `first` to `last` came from. */
-		const cover = (first: number, last: number): void => {
-			hidden.fill(1, start[first], end[last]);
-		};
-		for (const needle of needles) {
-			for (const at of placesOf(bytes, needle)) cover(at, at + needle.length - 1);
+	const asSent = textBytes(text);
+	const readings = readingsOf(asSent.bytes);
+	for (const credential of credentials) {
+		for (const [first, last] of runsWriting(readings, asBytes(credential))) {
+			hidden.fill(1, asSent.start[first], asSent.end[last - 1]);
 		}
-		for (const match of bytes.matchAll(SENSITIVE_TOKEN_RE)) cover(match.index, match.index + match[0].length - 1);
+	}
+	for (let decoded = asSent; ; decoded = percentDecoded(decoded)) {
+		const { bytes, start, end } = decoded;
+		for (const match of bytes.matchAll(SENSITIVE_TOKEN_RE)) {
+			hidden.fill(1, start[match.index], end[match.index + match[0].length - 1]);
+		}
 		if (!PERCENT_ESCAPE.test(bytes)) break;
 	}
 	let shown = "";
