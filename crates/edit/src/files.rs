@@ -13,7 +13,9 @@
 //! must-exist path that is missing on disk is recorded the same way (see
 //! [`FileCache::take_recovery_misses`]) and resolves as not recovered until
 //! the host searches the working tree and [`FileCache::provide_recovery`]s
-//! the answer: the engine itself never walks.
+//! the answer: the engine itself never walks. A search that failed (it
+//! panicked, or could not read the working tree) fails the path with the
+//! host's reason rather than reading as "no match".
 
 use std::{
 	collections::HashMap,
@@ -30,6 +32,19 @@ use crate::{
 	path_policy::{PathPolicy, RecoveryGlob, UrlAnswer},
 	text::{LineEnding, detect_line_ending, normalize_to_lf, restore_line_endings, strip_bom},
 };
+
+/// Host answer for one missing must-exist path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryAnswer {
+	/// The one file below the working tree whose path ends with the authored
+	/// one.
+	Found(Resolved),
+	/// No match, more than one, or the search ran out of time: the path stays
+	/// as authored.
+	Unmatched,
+	/// The search itself failed; resolving the path fails with this reason.
+	Failed(String),
+}
 
 /// One target file as read from disk plus its normalized editable form.
 #[derive(Debug)]
@@ -151,9 +166,8 @@ pub struct FileCache {
 	urls:            HashMap<String, UrlAnswer>,
 	/// URLs that missed `urls`, deduped in first-seen order.
 	unresolved:      Vec<String>,
-	/// Host recovery answers keyed by authored path; `None` is "no unique
-	/// match".
-	recovered:       HashMap<String, Option<Resolved>>,
+	/// Host recovery answers keyed by authored path.
+	recovered:       HashMap<String, RecoveryAnswer>,
 	/// Authored paths that missed `recovered`, deduped in first-seen order.
 	recovery_misses: Vec<String>,
 }
@@ -193,10 +207,9 @@ impl FileCache {
 		std::mem::take(&mut self.unresolved)
 	}
 
-	/// Record the host's recovery answer for the missing `authored` path
-	/// (`None`: no unique match), dropping the cached resolution made without
-	/// it.
-	pub fn provide_recovery(&mut self, authored: String, answer: Option<Resolved>) {
+	/// Record the host's recovery answer for the missing `authored` path,
+	/// dropping the cached resolution made without it.
+	pub fn provide_recovery(&mut self, authored: String, answer: RecoveryAnswer) {
 		self
 			.resolutions
 			.retain(|(cached, _), _| *cached != authored);
@@ -313,8 +326,13 @@ impl FileSource for FileCache {
 			&& matches!(&resolved.location, Location::Disk(path) if stamp(path).is_none())
 		{
 			match self.recovered.get(authored) {
-				Some(Some(recovered)) => resolved = recovered.clone(),
-				Some(None) => {},
+				Some(RecoveryAnswer::Found(recovered)) => resolved = recovered.clone(),
+				Some(RecoveryAnswer::Unmatched) => {},
+				Some(RecoveryAnswer::Failed(reason)) => {
+					return Err(EditError::apply(format!(
+						"Could not search the working tree for {authored}: {reason}"
+					)));
+				},
 				None => {
 					// Unanswered: not cached, so the answer takes effect on the
 					// rerun.
@@ -405,7 +423,7 @@ mod tests {
 			location: tmp.path().join("deep/src/a.ts").into(),
 			display:  "deep/src/a.ts".to_owned(),
 		};
-		files.provide_recovery("src/a.ts".to_owned(), Some(recovered.clone()));
+		files.provide_recovery("src/a.ts".to_owned(), RecoveryAnswer::Found(recovered.clone()));
 		assert_eq!(files.resolve("src/a.ts", true).unwrap(), recovered);
 		assert!(files.take_recovery_misses().is_empty());
 		files.clear();
@@ -417,17 +435,41 @@ mod tests {
 		let tmp = tempfile::tempdir().unwrap();
 		let mut files = cache(tmp.path());
 		files.resolve("src/a.ts", true).unwrap();
-		files.provide_recovery("src/a.ts".to_owned(), None);
+		files.provide_recovery("src/a.ts".to_owned(), RecoveryAnswer::Unmatched);
 		let resolved = files.resolve("src/a.ts", true).unwrap();
 		assert_eq!(resolved.display, "src/a.ts");
 		assert!(files.take_recovery_misses().is_empty());
+	}
+
+	/// A failed search is not "no match": the path fails with the host's
+	/// reason, on every pass, and is not asked again until the answers are
+	/// forgotten.
+	#[test]
+	fn failed_recovery_fails_the_path_with_its_reason() {
+		let tmp = tempfile::tempdir().unwrap();
+		let mut files = cache(tmp.path());
+		files.resolve("src/a.ts", true).unwrap();
+		files.provide_recovery(
+			"src/a.ts".to_owned(),
+			RecoveryAnswer::Failed("native task `edit.recover` panicked: planted".to_owned()),
+		);
+		for _ in 0..2 {
+			let err = files.resolve("src/a.ts", true).unwrap_err();
+			assert_eq!(
+				err.to_string(),
+				"Could not search the working tree for src/a.ts: native task `edit.recover` panicked: \
+				 planted"
+			);
+		}
+		assert!(files.take_recovery_misses().is_empty());
+		assert!(files.resolve("new.ts", false).is_ok(), "a path that need not exist is not searched");
 	}
 
 	#[test]
 	fn forgetting_answers_asks_the_host_again() {
 		let tmp = tempfile::tempdir().unwrap();
 		let mut files = cache(tmp.path());
-		files.provide_recovery("src/a.ts".to_owned(), None);
+		files.provide_recovery("src/a.ts".to_owned(), RecoveryAnswer::Unmatched);
 		files.forget_answers();
 		files.resolve("src/a.ts", true).unwrap();
 		assert_eq!(files.take_recovery_misses(), ["src/a.ts"]);

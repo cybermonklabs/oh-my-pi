@@ -17,7 +17,7 @@ use crate::{
 		StagedFile,
 	},
 	error::{EditError, EditResult},
-	files::{FileCache, FileSource},
+	files::{FileCache, FileSource, RecoveryAnswer},
 	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
 	path_policy::{PathPolicy, UrlAnswer},
@@ -243,10 +243,10 @@ impl Session {
 		self.files.take_recovery_misses()
 	}
 
-	/// Record the host's recovery answer for the missing `authored` path
-	/// (`None`: no unique match) and make [`Self::preview_pending`] true.
-	/// Answers provided before the apply phase serve previews only.
-	pub fn provide_recovery(&mut self, authored: String, answer: Option<Resolved>) {
+	/// Record the host's recovery answer for the missing `authored` path and
+	/// make [`Self::preview_pending`] true. Answers provided before the apply
+	/// phase serve previews only.
+	pub fn provide_recovery(&mut self, authored: String, answer: RecoveryAnswer) {
 		self.files.provide_recovery(authored, answer);
 		self.generation += 1;
 	}
@@ -697,7 +697,7 @@ mod tests {
 
 		session.provide_recovery(
 			"src/a.ts".to_owned(),
-			Some(Resolved {
+			RecoveryAnswer::Found(Resolved {
 				location: tmp.path().join("deep/src/a.ts").into(),
 				display:  "deep/src/a.ts".to_owned(),
 			}),
@@ -706,6 +706,34 @@ mod tests {
 		let recovered = session.preview();
 		assert_eq!(recovered.files[0].display, "deep/src/a.ts");
 		assert!(recovered.files[0].error.is_none(), "{recovered:?}");
+		assert!(session.take_recovery_misses().is_empty());
+	}
+
+	/// A recovery search that failed shows in the preview as its reason, not
+	/// as the missing file the search could not rule out.
+	#[test]
+	fn failed_recovery_reaches_the_preview_as_its_reason() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(tmp.path().join("deep/src")).unwrap();
+		std::fs::write(tmp.path().join("deep/src/a.ts"), "old\n").unwrap();
+		let mut session = patch_session(
+			tmp.path(),
+			"*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch\n",
+		);
+		session.preview();
+		assert_eq!(session.take_recovery_misses(), ["src/a.ts"]);
+
+		session.provide_recovery(
+			"src/a.ts".to_owned(),
+			RecoveryAnswer::Failed("native task `edit.recover` panicked: planted".to_owned()),
+		);
+		let failed = session.preview();
+		let error = failed.files[0].error.as_deref().unwrap_or_default();
+		assert!(
+			error.contains("Could not search the working tree for src/a.ts")
+				&& error.contains("native task `edit.recover` panicked: planted"),
+			"{failed:?}"
+		);
 		assert!(session.take_recovery_misses().is_empty());
 	}
 
@@ -722,10 +750,35 @@ mod tests {
 			location: tmp.path().join("deep/src/a.ts").into(),
 			display:  "deep/src/a.ts".to_owned(),
 		};
-		session.provide_recovery("src/a.ts".to_owned(), Some(answer.clone()));
+		session.provide_recovery("src/a.ts".to_owned(), RecoveryAnswer::Found(answer.clone()));
 
 		assert_eq!(session.apply_recovery_misses(), ["src/a.ts"]);
-		session.provide_recovery("src/a.ts".to_owned(), Some(answer));
+		session.provide_recovery("src/a.ts".to_owned(), RecoveryAnswer::Found(answer));
+		assert!(session.apply_recovery_misses().is_empty());
+	}
+
+	/// A search that failed at preview time does not decide the apply: the
+	/// apply phase asks for the path again, and its own answer counts.
+	#[test]
+	fn a_failed_preview_search_is_asked_again_at_apply() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(tmp.path().join("deep/src")).unwrap();
+		std::fs::write(tmp.path().join("deep/src/a.ts"), "old\n").unwrap();
+		let mut session = patch_session(
+			tmp.path(),
+			"*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch\n",
+		);
+		session.provide_recovery(
+			"src/a.ts".to_owned(),
+			RecoveryAnswer::Failed("native task `edit.recover` panicked: planted".to_owned()),
+		);
+
+		assert_eq!(session.apply_recovery_misses(), ["src/a.ts"]);
+		let answer = Resolved {
+			location: tmp.path().join("deep/src/a.ts").into(),
+			display:  "deep/src/a.ts".to_owned(),
+		};
+		session.provide_recovery("src/a.ts".to_owned(), RecoveryAnswer::Found(answer));
 		assert!(session.apply_recovery_misses().is_empty());
 	}
 

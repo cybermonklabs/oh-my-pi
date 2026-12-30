@@ -38,6 +38,7 @@ pub use engine::{
 	Resolved, StagedFile,
 };
 pub use error::{EditError, EditResult, Rejection};
+pub use files::RecoveryAnswer;
 pub use path_policy::{PathPolicy, UrlAnswer};
 pub use session::{
 	ApplyOutcome, ApplyRequest, EditWriter, FileOutcome, PreviewBatch, Session, WriteRequest,
