@@ -2,7 +2,6 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { buildLiteralDetector, compileLiteralTest } from "@oh-my-pi/pi-utils/regex/literal-test";
 import { SECRET_ID_RE } from "./id";
 import { isReservedWireReferenceBase } from "../atoms/wire-reference";
-import { isAscii, LiteralIndex } from "./literal-index";
 import {
 	buildHashBase,
 	buildKeyedReplacementRun,
@@ -74,7 +73,7 @@ interface CompiledRegexEntry {
 	replacement?: string;
 	friendlyName?: string;
 	/** Gate from `literalPrefixes`, checked before every scan of this entry; null = always scan. */
-	probe: LiteralIndex | null;
+	probe: RegExp | null;
 	/**
 	 * Literals one of which every match contains: `literalPrefixes`, else the
 	 * one {@link requiredLiteral} reads from the pattern; null = none known.
@@ -86,7 +85,7 @@ interface CompiledRegexEntry {
 	 * placeholder-expanded view, where an expanded secret can supply the
 	 * literal, so it is gated by `probe` alone.
 	 */
-	scanProbe: LiteralIndex | null;
+	scanProbe: RegExp | null;
 	ignoreCase: boolean;
 	/** A match, or what its lookahead reads, can include whitespace, so it can cross a token boundary. */
 	spansWhitespace: boolean;
@@ -204,16 +203,9 @@ function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpa
 }
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
-<<<<<<< HEAD
 /** Aggregate input code units held outside explicit batches. */
 const STANDALONE_SCAN_BUDGET = 4 * 1024 * 1024;
 const NON_ASCII_RE = /[^\x00-\x7F]/;
-||||||| 571236a1085b
-const NO_VALUES: readonly string[] = [];
-const NON_ASCII_RE = /[^\x00-\x7F]/;
-=======
-const NO_VALUES: readonly string[] = [];
->>>>>>> 899836acd5f0
 
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
@@ -280,75 +272,9 @@ interface RegexScanMemo {
 	scan: ReplaceRegexScan;
 }
 
-<<<<<<< HEAD
 /** Avoid hashing tiny stream deltas or inputs too large to retain. */
 function cacheStandaloneScan(text: string): boolean {
 	return text.length >= 1024 && text.length <= STANDALONE_SCAN_BUDGET;
-||||||| 571236a1085b
-/**
- * One non-global regex matching any of `literals` anywhere: `test()` is true
- * exactly when some literal occurs, in a single scan instead of one
- * `includes` per literal. Undefined when there is nothing to detect.
- */
-function buildLiteralDetector(literals: readonly string[], flags?: string): RegExp | undefined {
-	if (literals.length === 0) return undefined;
-	return new RegExp(literalTrie(literals.map(literal => [...literal])), flags);
-}
-
-/**
- * Alternation of code-point sequences with shared prefixes factored out, so
- * the engine compares a common prefix (`SECRET_1`, `SECRET_2`, …) once per
- * position instead of once per literal. A sequence that ends where others
- * continue makes them redundant for an existence test, so they are dropped.
- */
-function literalTrie(words: readonly string[][]): string {
-	const branches = new Map<string, string[][]>();
-	for (const word of words) {
-		if (word.length === 0) return "";
-		const rest = branches.get(word[0]!);
-		if (rest === undefined) branches.set(word[0]!, [word.slice(1)]);
-		else rest.push(word.slice(1));
-	}
-	const alternatives: string[] = [];
-	for (const [head, rests] of branches) {
-		const tail = rests.length === 1 ? RegExp.escape(rests[0]!.join("")) : literalTrie(rests);
-		alternatives.push(RegExp.escape(head) + (tail === "" || rests.length === 1 ? tail : `(?:${tail})`));
-	}
-	return alternatives.join("|");
-=======
-/** Detect any literal without compiling a pattern proportional to the held values. */
-function buildLiteralDetector(literals: readonly string[]): LiteralIndex | undefined {
-	if (literals.length === 0) return undefined;
-	return new LiteralIndex(literals);
-}
-
-/** Regex probes retain the source regex's Unicode case folding and streaming match positions. */
-function buildProbeRegex(literals: readonly string[], flags?: string): RegExp | undefined {
-	if (literals.length === 0) return undefined;
-	return new RegExp(literalTrie(literals.map(literal => [...literal])), flags);
-}
-
-/**
- * Alternation of code-point sequences with shared prefixes factored out, so
- * the engine compares a common prefix (`SECRET_1`, `SECRET_2`, …) once per
- * position instead of once per literal. A sequence that ends where others
- * continue makes them redundant for an existence test, so they are dropped.
- */
-function literalTrie(words: readonly string[][]): string {
-	const branches = new Map<string, string[][]>();
-	for (const word of words) {
-		if (word.length === 0) return "";
-		const rest = branches.get(word[0]!);
-		if (rest === undefined) branches.set(word[0]!, [word.slice(1)]);
-		else rest.push(word.slice(1));
-	}
-	const alternatives: string[] = [];
-	for (const [head, rests] of branches) {
-		const tail = rests.length === 1 ? RegExp.escape(rests[0]!.join("")) : literalTrie(rests);
-		alternatives.push(RegExp.escape(head) + (tail === "" || rests.length === 1 ? tail : `(?:${tail})`));
-	}
-	return alternatives.join("|");
->>>>>>> 899836acd5f0
 }
 
 function isUnicode(regex: RegExp): boolean {
@@ -362,12 +288,12 @@ function isUnicode(regex: RegExp): boolean {
  * can match. Null means the entry is always scanned.
  */
 function gateableProbes(regex: RegExp, probes: readonly string[]): readonly string[] | null {
-	return regex.ignoreCase && probes.some(probe => !isAscii(probe)) ? null : probes;
+	return regex.ignoreCase && probes.some(probe => NON_ASCII_RE.test(probe)) ? null : probes;
 }
 
 /** One search for any of `probes`, in `regex`'s case mode. */
-function probeDetector(regex: RegExp, probes: readonly string[]): LiteralIndex {
-	return new LiteralIndex(probes, { ignoreCase: regex.ignoreCase, unicode: isUnicode(regex) });
+function probeDetector(regex: RegExp, probes: readonly string[]): RegExp {
+	return buildLiteralDetector(probes, regex.ignoreCase ? (isUnicode(regex) ? "iu" : "i") : undefined)!;
 }
 
 /**
@@ -465,31 +391,16 @@ export class SecretObfuscator {
 	/** Literal-derived data (sorted mappings and detectors), valid for the recorded mapping versions. */
 	#sortedReplaceEntries: [string, string][] | undefined;
 	#sortedPlainEntries: [string, string][] | undefined;
-<<<<<<< HEAD
 	/** Only whitespace-bearing literals can cross a streamed token boundary. */
 	#streamLiterals: readonly string[] | undefined;
 	#cleanDetector: ((text: string) => boolean) | undefined;
 	/** Configured literals only, excluding the placeholder sentinel. */
 	#configuredLiteralTest: ((text: string) => boolean) | undefined;
-||||||| 571236a1085b
-	#literalDetector: RegExp | undefined;
-	/** Literals, `$$` and case-sensitive probes in one regex; see {@link #mayNeedRedaction}. */
-	#cleanDetector: RegExp | undefined;
-	/** Configured literals only (no `$$`); `null` when there are none. See {@link #isRedactionIdentity}. */
-	#configuredLiteralDetector: RegExp | null | undefined;
-=======
-	#literalDetector: LiteralIndex | undefined;
-	/** Literals, `$$` and case-sensitive probes in one detector; see {@link #mayNeedRedaction}. */
-	#cleanDetector: LiteralIndex | undefined;
-	/** Configured literals only (no `$$`); `null` when there are none. See {@link #isRedactionIdentity}. */
-	#configuredLiteralDetector: LiteralIndex | null | undefined;
->>>>>>> 899836acd5f0
 	#literalCachePlainVersion = -1;
 	#literalCacheReplaceVersion = -1;
 
 	/** Probes of case-sensitive probed regex entries. */
 	readonly #rawProbes: readonly string[];
-<<<<<<< HEAD
 	readonly #caselessProbes: readonly string[];
 	readonly #caselessMode: "i" | "iu";
 	readonly #unprobedRegexEntries: readonly CompiledRegexEntry[];
@@ -499,15 +410,6 @@ export class SecretObfuscator {
 	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
 	readonly #rawProbeDetector: RegExp | undefined;
 	readonly #caselessProbeDetector: RegExp | undefined;
-||||||| 571236a1085b
-	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
-	readonly #rawProbeDetector: RegExp | undefined;
-	readonly #caselessProbeDetector: RegExp | undefined;
-=======
-	/** Detects case-sensitive probes; case-insensitive probes retain Unicode regex folding. */
-	readonly #rawProbeDetector: LiteralIndex | undefined;
-	readonly #caselessProbeDetector: LiteralIndex | undefined;
->>>>>>> 899836acd5f0
 
 	readonly #historyScans: BatchScans = { entries: new Map(), generation: 0 };
 	readonly #transientScans: BatchScans = { entries: new Map(), generation: 0 };
@@ -618,7 +520,7 @@ export class SecretObfuscator {
 					spansWhitespace,
 					streamProbe:
 						spansWhitespace && scanProbes
-							? buildProbeRegex(scanProbes, regex.ignoreCase ? (isUnicode(regex) ? "giu" : "gi") : "g")!
+							? buildLiteralDetector(scanProbes, regex.ignoreCase ? (isUnicode(regex) ? "giu" : "gi") : "g")!
 							: null,
 				});
 			} catch {
@@ -630,28 +532,12 @@ export class SecretObfuscator {
 		this.#rawProbeDetector = buildLiteralDetector(this.#rawProbes);
 		const caseless = regexEntries.filter(entry => entry.ignoreCase && entry.scanProbes !== null);
 		// `iu` folding matches a superset of what `i` does on ASCII probes, so one detector covers both kinds.
-<<<<<<< HEAD
 		this.#caselessProbes = caseless.flatMap(entry => entry.scanProbes!);
 		this.#caselessMode = caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i";
 		this.#caselessProbeDetector = buildLiteralDetector(this.#caselessProbes, this.#caselessMode);
 		this.#unprobedRegexEntries = regexEntries.filter(entry => entry.scanProbe === null);
 		this.#unprobedRedactionEntries = regexEntries.filter(entry => entry.probe === null);
 		this.#hasReplaceRegex = regexEntries.some(entry => entry.mode === "replace");
-||||||| 571236a1085b
-		this.#caselessProbeDetector = buildLiteralDetector(
-			caseless.flatMap(entry => entry.scanProbes!),
-			caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i",
-		);
-=======
-		const caselessProbes = caseless.flatMap(entry => entry.scanProbes!);
-		this.#caselessProbeDetector =
-			caselessProbes.length === 0
-				? undefined
-				: new LiteralIndex(caselessProbes, {
-						ignoreCase: true,
-						unicode: caseless.some(entry => isUnicode(entry.regex)),
-					});
->>>>>>> 899836acd5f0
 		let hasConfiguredSecrets = regexEntries.length > 0;
 		for (const entry of entries) {
 			if (entry.type !== "plain") continue;
@@ -963,7 +849,7 @@ export class SecretObfuscator {
 	 * Mints no placeholders other than those a credential-file refresh registers.
 	 */
 	redactionPrefixEnd(text: string, limit: number, sharedRegexSecretValues?: ReadonlySet<string>): number {
-		if (!this.#inBatch) this.#refreshPlainSecret();
+		if (!this.#batchScans) this.#refreshPlainSecret();
 		if (!this.obfuscates() || text.length <= limit) return text.length;
 		const fullMatches = this.#regexMatches(text);
 		const spans = fullMatches.map((match): [number, number] => [match.start, match.end]);
@@ -1104,14 +990,8 @@ export class SecretObfuscator {
 	 * Reuse batch and large standalone results while the registry and shared values are unchanged.
 	 */
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
-<<<<<<< HEAD
+		if (!this.#batchScans) this.#refreshPlainSecret();
 		if (text.length === 0 || !this.obfuscates()) return text;
-||||||| 571236a1085b
-		if (!this.obfuscates()) return text;
-=======
-		if (!this.#inBatch) this.#refreshPlainSecret();
-		if (!this.obfuscates()) return text;
->>>>>>> 899836acd5f0
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
 		const scan = this.#scanText(text);
 		const revision = this.#revision.value;
@@ -1239,24 +1119,12 @@ export class SecretObfuscator {
 	 * batches between provider requests cannot evict the history. Nested calls
 	 * join the outer batch (including a single settled assistant stream turn).
 	 */
-<<<<<<< HEAD
 	batch<T>(run: () => T, kind: "history" | "transient" = "transient"): T {
 		if (this.#batchScans) return run();
+		this.#refreshPlainSecret();
 		const batch = kind === "history" ? this.#historyScans : this.#transientScans;
 		this.#batchScans = batch;
 		batch.generation++;
-||||||| 571236a1085b
-	batch<T>(run: () => T): T {
-		if (this.#inBatch) return run();
-		this.#inBatch = true;
-		this.#batchCount++;
-=======
-	batch<T>(run: () => T): T {
-		if (this.#inBatch) return run();
-		this.#refreshPlainSecret();
-		this.#inBatch = true;
-		this.#batchCount++;
->>>>>>> 899836acd5f0
 		try {
 			return run();
 		} finally {

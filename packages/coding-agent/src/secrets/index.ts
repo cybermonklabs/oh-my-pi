@@ -1,17 +1,9 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-<<<<<<< HEAD
 import { getSecretPlaceholderKeyPath, isEnoent, isProjectTrusted, logger } from "@oh-my-pi/pi-utils";
-import { YAML } from "bun";
-||||||| 571236a1085b
-import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { YAML } from "bun";
-=======
-import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { readAuthBrokerFileBearers } from "./auth-broker-file-secret";
 import { collectEnvSecretValues } from "./env-secrets";
->>>>>>> 899836acd5f0
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CREDENTIAL_PATTERNS } from "./patterns";
 import { secretEntriesNeedPlaceholderKey } from "./placeholder";
@@ -176,21 +168,6 @@ export * from "./store";
  * of `extraProjectDirs` (each directory read once). Project-local entries override global entries with
  * matching content, and the entries of `cwd`'s project those of the other projects.
  */
-<<<<<<< HEAD
-export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
-	const projectPath = path.join(cwd, ".omp", "secrets.yml");
-	const globalPath = path.join(agentDir, "secrets.yml");
-
-	const globalEntries = await loadSecretsFile(globalPath);
-	const projectEntries = isProjectTrusted() ? await loadSecretsFile(projectPath) : [];
-||||||| 571236a1085b
-export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
-	const projectPath = path.join(cwd, ".omp", "secrets.yml");
-	const globalPath = path.join(agentDir, "secrets.yml");
-
-	const globalEntries = await loadSecretsFile(globalPath);
-	const projectEntries = await loadSecretsFile(projectPath);
-=======
 export async function loadSecrets(
 	cwd: string,
 	agentDir: string,
@@ -198,10 +175,11 @@ export async function loadSecrets(
 ): Promise<SecretEntry[]> {
 	const globalEntries = await loadSecretsFile(globalSecretsFilePath(agentDir));
 	// `cwd`'s project first, whole; each other project adds only the contents no project before it holds.
+	// An untrusted project's files are not read; the global file always is.
 	const projectEntries: SecretEntry[] = [];
 	const projectContents = new Set<string>();
 	const read = new Set<string>();
-	for (const dir of [cwd, ...extraProjectDirs]) {
+	for (const dir of isProjectTrusted() ? [cwd, ...extraProjectDirs] : []) {
 		const resolved = path.resolve(dir);
 		if (read.has(resolved)) continue;
 		read.add(resolved);
@@ -211,7 +189,6 @@ export async function loadSecrets(
 		}
 		for (const entry of entries) projectContents.add(entry.content);
 	}
->>>>>>> 899836acd5f0
 
 	if (globalEntries.length === 0) return projectEntries;
 	if (projectEntries.length === 0) return globalEntries;
