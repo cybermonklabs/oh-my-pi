@@ -287,6 +287,30 @@ test("resolves the plugin paths", () => {
 		30_000,
 	);
 
+	// A temp home's plugins directory may also link to another directory in the developer's config
+	// root, not their plugins directory: writes through it would land in the developer's root.
+	it("resolves a temp home whose plugins directory links to another directory in the developer's config root to the isolated paths", async () => {
+		const home = path.join(scratch, "developer-home");
+		const developerAgentDir = path.join(home, ".omp", "agent");
+		const tempHome = path.join(scratch, "temp-home");
+		fs.mkdirSync(developerAgentDir, { recursive: true });
+		fs.mkdirSync(path.join(tempHome, ".omp"), { recursive: true });
+		fs.symlinkSync(developerAgentDir, path.join(tempHome, ".omp", "plugins"), "junction");
+		const result = await runChildTest<{ linked: string; isolated: string }>(
+			scratch,
+			home,
+			`import { test } from "bun:test";
+import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const linked = getPluginsLockfile(${JSON.stringify(tempHome)});
+	console.log("RESULT " + JSON.stringify({ linked, isolated: getPluginsLockfile() }));
+});
+`,
+		);
+		expect(result.linked).toBe(result.isolated);
+	}, 30_000);
+
 	// A profile's plugins directory is the developer's too, whether the profile is active when
 	// pi-utils loads or is chosen later (or never), and also where it links into a dotfiles
 	// checkout, so a temp home whose plugins directory links to one names the developer's files.
@@ -428,6 +452,58 @@ test("resolves the plugin paths", () => {
 			expect({ stopped: fs.existsSync(stoppedDir), lost: kept.filter(entry => !fs.existsSync(entry)) }).toEqual({
 				stopped: false,
 				lost: [],
+			});
+		},
+		30_000,
+	);
+
+	// The OS temp dir can be shared between users. A stopped process's directory that another user
+	// owns stays: it is not this user's to remove. The child reports another owner for one
+	// directory, because a test cannot make a directory another user owns without privileges.
+	it.skipIf(OWN_PID_NAMESPACE === undefined || process.getuid === undefined)(
+		"keeps a stopped test process's plugin state directory that another user owns",
+		async () => {
+			const home = path.join(scratch, "developer-home");
+			const tmp = path.join(scratch, "tmp");
+			fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+			const stopped = Bun.spawn([process.execPath, "-e", ""]);
+			await stopped.exited;
+			const named = () =>
+				path.join(tmp, `omp-test-plugins-${stopped.pid}-${OWN_PID_NAMESPACE ?? "0"}-${crypto.randomUUID()}`);
+			const ownDir = named();
+			const otherUserDir = named();
+			for (const dir of [ownDir, otherUserDir]) fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+			await runChildTest(
+				scratch,
+				home,
+				`import { mock, test } from "bun:test";
+import * as realFs from "node:fs";
+
+test("resolves the plugin paths", async () => {
+	const lstatSync = realFs.lstatSync as (...args: unknown[]) => realFs.Stats;
+	mock.module("node:fs", () => ({
+		...realFs,
+		lstatSync: (target: string, ...rest: unknown[]) => {
+			const stat = lstatSync(target, ...rest);
+			if (target !== ${JSON.stringify(otherUserDir)}) return stat;
+			return new Proxy(stat, {
+				get: (real, key) => {
+					const value = Reflect.get(real, key, real);
+					if (key === "uid") return value + 1;
+					return typeof value === "function" ? value.bind(real) : value;
+				},
+			});
+		},
+	}));
+	const { getPluginsLockfile } = await import(${JSON.stringify(utilsUrl)});
+	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
+});
+`,
+				{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+			);
+			expect({ own: fs.existsSync(ownDir), otherUser: fs.existsSync(otherUserDir) }).toEqual({
+				own: false,
+				otherUser: true,
 			});
 		},
 		30_000,
