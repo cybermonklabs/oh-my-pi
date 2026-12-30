@@ -1370,7 +1370,7 @@ function endAgentStream(
 	stream.push(buildAgentEndEvent(newMessages, telemetry, stepCount));
 	stream.end(newMessages);
 }
-function emitInputMessages(stream: EventStream<AgentEvent, AgentMessage[]>, messages: readonly AgentMessage[]): void {
+function pushInputMessages(stream: EventStream<AgentEvent, AgentMessage[]>, messages: readonly AgentMessage[]): void {
 	for (const message of messages) {
 		stream.push({ type: "message_start", message });
 		stream.push({ type: "message_end", message });
@@ -1393,7 +1393,7 @@ function injectExecutionAdditionalContext(
 	const contextMessage = createAdditionalContextMessage(additionalContext);
 	currentContext.messages.push(contextMessage);
 	newMessages.push(contextMessage);
-	emitInputMessages(stream, [contextMessage]);
+	pushInputMessages(stream, [contextMessage]);
 	return contextMessage;
 }
 
@@ -1494,7 +1494,7 @@ async function runLoopBody(
 	/** Tells the host the input is committed, then emits it. */
 	const emitInputs = (messages: readonly AgentMessage[]): void => {
 		if (messages.length > 0) config.onInputMessagesEmitted?.(messages);
-		emitInputMessages(stream, messages);
+		pushInputMessages(stream, messages);
 	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
@@ -1743,7 +1743,7 @@ async function runLoopBody(
 					) {
 						prep.end("stopped", turnMessages.length);
 						logger.debug("Agent loop leaves its route at a turn boundary");
-						emitInputMessages(stream, turnMessages);
+						emitInputs(turnMessages);
 						preserveSoftRequirementState = true;
 						endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 						return;

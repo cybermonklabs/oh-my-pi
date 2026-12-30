@@ -176,11 +176,14 @@ describe("the route hook", () => {
 				return { blocked: COOLING };
 			},
 		});
+		const committed: AgentMessage[] = [];
+		agent.onInputMessagesEmitted = input => void committed.push(...input);
 
 		await agent.prompt("start");
 
 		expect(mock.calls).toHaveLength(0);
 		expect(texts(agent.state.messages)).toEqual(["start", "queued steer", "queued follow-up", ""]);
+		expect(texts(committed)).toEqual(["start", "queued steer", "queued follow-up"]);
 		expect(agent.state.messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "error",
@@ -260,9 +263,15 @@ describe("leaving a route at a turn boundary", () => {
 		const mock = createMockModel({ responses: [echoCall("1", "a"), { content: ["never"] }] });
 		const steer = createUserMessage("queued steer");
 		const queue = [[], [steer]];
-		const { events, asked, messages } = await run({ getSteeringMessages: async () => queue.shift() ?? [] }, mock, [
-			echoTool(executed),
-		]);
+		const committed: AgentMessage[] = [];
+		const { events, asked, messages } = await run(
+			{
+				getSteeringMessages: async () => queue.shift() ?? [],
+				onInputMessagesEmitted: input => void committed.push(...input),
+			},
+			mock,
+			[echoTool(executed)],
+		);
 
 		expect(asked).toBe(1);
 		expect(mock.calls).toHaveLength(1);
@@ -271,6 +280,7 @@ describe("leaving a route at a turn boundary", () => {
 			events.filter(event => event.type === "turn_start").length,
 		);
 		expect(messages.at(-1)).toBe(steer);
+		expect(texts(committed)).toEqual(["start", "queued steer"]);
 	});
 
 	it("a Harmony re-sample inside the open turn is no boundary", async () => {
