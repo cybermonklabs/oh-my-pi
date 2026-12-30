@@ -32,6 +32,14 @@
  * Anthropic's cache keepalive renews the entry's request (`cache_touch`), the
  * entry lives at least until the renewal lapses and the warmer holds its own
  * refreshes off.
+ *
+ * A request whose `tool_choice` on the wire is another than the default (a
+ * forced tool its provider sends as given, or `none`) is neither tracked nor
+ * warmed ({@link sendsNonDefaultToolChoice}): Anthropic keys the cached messages
+ * on `tool_choice`, so it writes messages the next request, back on the default
+ * choice, does not read, and refreshes none of the entry the request before it
+ * left, which stays the one tracked and kept warm. `/force`, and a soft tool
+ * requirement the model skips, force a tool for one turn.
  */
 import { wireModelKey } from "@oh-my-pi/pi-agent-core";
 import {
@@ -39,12 +47,15 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
+	mapAnthropicToolChoice,
 	type Model,
 	resolveCacheRetention,
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
+import { bedrockSendsForcedToolChoice } from "@oh-my-pi/pi-ai/providers/bedrock-tool-choice";
+import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
@@ -237,6 +248,26 @@ export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | u
 		return model.thinking?.mode === "anthropic-adaptive";
 	}
 	return true;
+}
+
+/**
+ * Whether `request` sends another `tool_choice` than the default (`auto`) on its model: `none`, or a forced choice the
+ * provider sends as given. Anthropic Messages and Bedrock Converse, the routes whose cache the catalog refreshes, take
+ * the choice as {@link mapAnthropicToolChoice} maps it, and Bedrock sends a forced one only where
+ * {@link bedrockSendsForcedToolChoice} says so. Elsewhere, and on Anthropic, a forced choice goes out as `auto` where the
+ * model's compat takes no forced (or no) tool choice ({@link allowsForcedToolChoice}).
+ */
+export function sendsNonDefaultToolChoice({ model, options }: Pick<CacheWarmRequest, "model" | "options">): boolean {
+	const anthropicWire = model.api === "anthropic-messages" || model.api === "bedrock-converse-stream";
+	const sent = anthropicWire ? mapAnthropicToolChoice(options.toolChoice) : options.toolChoice;
+	if (sent === undefined || sent === "auto") return false;
+	if (sent === "none") return true;
+	if (model.api === "bedrock-converse-stream") {
+		// The reasoning the stream hands the provider: none once the request turns it off.
+		const reasoning = options.disableReasoning || options.forceReasoningOff ? undefined : options.reasoning;
+		return bedrockSendsForcedToolChoice(model as Model<"bedrock-converse-stream">, reasoning);
+	}
+	return allowsForcedToolChoice(model);
 }
 
 function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
@@ -643,9 +674,12 @@ export class CacheWarmer {
 	/**
 	 * Keep the prompt cache entry written by `request` warm until `change` reports a difference in the next request.
 	 * Returns the request's dispatch hook: call it each time the provider sends the request (its `onPayload`),
-	 * so the entry's lifetime counts from when it left rather than from a wait for a provider slot.
+	 * so the entry's lifetime counts from when it left rather than from a wait for a provider slot. A request with
+	 * another tool choice than the default ({@link sendsNonDefaultToolChoice}) is not tracked: the entry and run of the
+	 * request before it stay, and its dispatch hook does nothing.
 	 */
 	start(request: CacheWarmRequest, change: () => PromptCacheChange | undefined): () => void {
+		if (sendsNonDefaultToolChoice(request)) return () => {};
 		this.#clearRun();
 		// A string key is classified up front. Resolver keys (rotating
 		// credentials) cannot be inspected without consuming them; they start on

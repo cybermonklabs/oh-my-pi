@@ -411,6 +411,32 @@ describe("cache warmer lifecycle", () => {
 		expect(h.replays).toHaveLength(0);
 	});
 
+	test.each([
+		["an Anthropic pre-warm", makeModel, "prewarm"],
+		["a Converse replay", converseModel, "replay"],
+	] as const)(
+		"keeps %s on the entry of the request before /force's forced and tool-free turns",
+		async (_label, build, method) => {
+			const h = harness();
+			const model: Model = build();
+			const written = () => replyFrom(model, makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS })));
+			start(h, {}, model);
+			h.warmer.onResponse(written());
+			// What `/force` sends: one turn forced to the tool, then one with tools off. Each writes messages keyed on
+			// its own `tool_choice`, which the next request, back on the default, does not read. A refresh due while
+			// either turn's tool runs keeps the entry the next request reads.
+			const turns: SimpleStreamOptions["toolChoice"][] = [{ type: "tool", name: "read" }, "none"];
+			for (const [turn, toolChoice] of turns.entries()) {
+				start(h, { toolChoice }, model);
+				h.warmer.onResponse(written());
+				expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method } });
+				await advance(SHORT_DELAY_MS);
+				expect(h.replays).toHaveLength(turn + 1);
+				expect(h.replays[turn]?.options?.toolChoice).toBeUndefined();
+			}
+		},
+	);
+
 	test("holds refreshes off while the cache keepalive renews the entry and pre-warms once it stops", async () => {
 		const sessionId = "session-keepalive";
 		const requestId = "req-keepalive";
@@ -831,13 +857,6 @@ describe("cache warmer rent and buy-out", () => {
 		await advance(SHORT_DELAY_MS);
 		expect(h.replays[0]?.options).toMatchObject({ prewarm: true, maxTokens: 4_096 });
 		expect(h.warmer.status.state).toBe("scheduled");
-
-		// The endpoint refuses a pre-warm with a forced tool choice, and nothing else refreshes it.
-		const forced = harness();
-		start(forced, { toolChoice: "any" });
-		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
-		await advance(SHORT_DELAY_MS);
-		expect(forced.replays).toHaveLength(0);
 
 		const sent: string[] = [];
 		const refused = harness({

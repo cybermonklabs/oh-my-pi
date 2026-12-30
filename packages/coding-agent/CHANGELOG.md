@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cache warming no longer lets go of the prompt cache the next request reads after `/force`: a turn that forces a tool or turns tools off is neither tracked nor refreshed, so the cache of the turn before it stays warm and the next prompt reads it instead of writing it again.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
