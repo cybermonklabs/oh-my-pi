@@ -5920,7 +5920,8 @@ def selftest():
                                      ("probe P's control C2, the base's run formatted in place", wrap_at(13),
                                       ["@@ -5 +5,2 @@", "@@ -10,0 +12,3 @@"], 13)):
         r, rc, out = probe(runs, hunks, wrap_at(5))
-        name = wrapped.replace("a.rs:477:", f"a.rs:{line}:")
+        # Written out: `wrapped`, bound far above, may be bound again by code in between.
+        name = f"sdk/w/src/a.rs:{line}: // A comment past eighty columns, which 'rustfmt' wraps."
         check(f"builtins-lint: {label}: the copy on the fork's lines reads NEW, the summary exits 1",
               (r["failures"], r["at_base"], f"FAILED `{name}`: **NEW**" in out, rc), ([name], {}, True, 1))
     for u, f in bl_files.items():
