@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- X11 input-device ownership now keeps treating a process as live when its leader thread exited but other threads remain, so another session no longer takes or releases that process's input pair
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
