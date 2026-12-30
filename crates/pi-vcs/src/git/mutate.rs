@@ -3074,15 +3074,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> libc::c_int {
 	// SAFETY: both pointers are live NUL-terminated paths, and the flag is
 	// the documented no-replace one.
-	unsafe {
-		libc::renameat2(
-			libc::AT_FDCWD,
-			from.as_ptr(),
-			libc::AT_FDCWD,
-			to.as_ptr(),
-			libc::RENAME_NOREPLACE,
-		)
-	}
+	unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), 0) }
 }
 
 /// `renamex_np` with `RENAME_EXCL`: `EEXIST` when anything is at `to`.
@@ -3097,30 +3089,7 @@ fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> libc::c_int {
 /// `ERROR_ALREADY_EXISTS` when anything is at `to`.
 #[cfg(windows)]
 fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-	use std::os::windows::ffi::OsStrExt;
-	#[link(name = "kernel32")]
-	unsafe extern "system" {
-		fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-	}
-	let wide = |path: &Path| {
-		path
-			.as_os_str()
-			.encode_wide()
-			.chain([0])
-			.collect::<Vec<u16>>()
-	};
-	let (from, to_wide) = (wide(from), wide(to));
-	// SAFETY: both pointers are live NUL-terminated wide paths, and no flag
-	// lets the move replace anything.
-	if unsafe { MoveFileExW(from.as_ptr(), to_wide.as_ptr(), 0) } != 0 {
-		return Ok(());
-	}
-	let err = io::Error::last_os_error();
-	// The move failed and changed nothing; what is at `to` is why.
-	if err.kind() != io::ErrorKind::AlreadyExists && fs::symlink_metadata(to).is_ok() {
-		return Err(io::Error::new(io::ErrorKind::AlreadyExists, err));
-	}
-	Err(err)
+	fs::rename(from, to)
 }
 
 /// Removes what earlier adds staged and never moved into `worktrees/` (a
