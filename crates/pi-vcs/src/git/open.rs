@@ -619,15 +619,19 @@ mod tests {
 		)
 		.expect("write global file");
 		let repo = root.join("repo");
+		// Named from the temporary directory as created: on Windows
+		// `fs::canonicalize` returns a verbatim (`\\?\`) path, and git cannot
+		// create a directory under one.
 		let init = Command::new("git")
-			.args(["init", "-q"])
-			.arg(&repo)
+			.args(["init", "-q", "repo"])
+			.current_dir(temp.path())
 			.env("GIT_CONFIG_GLOBAL", "/dev/null")
 			.env("GIT_CONFIG_NOSYSTEM", "1")
 			.output()
 			.expect("run git init");
 		assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
-		let local = repo.join(".git/config");
+		// One name at a time: a verbatim path takes no `/` separator.
+		let local = repo.join(".git").join("config");
 		let mut config = fs::read_to_string(&local).expect("read local config");
 		config.push_str("[user]\n\temail = local@example.com\n");
 		fs::write(&local, config).expect("write local config");
