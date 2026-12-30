@@ -798,10 +798,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const captureNotice = result.artifactError ? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]` : "";
 		if (result.cancelled) {
 			// Local executor output already carries a leading `[Command cancelled]`
-			// notice from the sink; PTY/bridge output does not, so annotate only
-			// the latter.
+			// notice from the sink (`[Command cancelled; …]` when output was also
+			// dropped); PTY/bridge output does not, so annotate only the latter.
 			const out = normalizeResultOutput(result);
-			const annotated = out.startsWith("[Command cancelled]") ? out : out ? `${out}\n\n[Command aborted]` : out;
+			const annotated = out.startsWith("[Command cancelled") ? out : out ? `${out}\n\n[Command aborted]` : out;
 			throw new ToolError(`${annotated || "Command aborted"}${captureNotice}`);
 		}
 		if (result.timedOut === true) {
@@ -1961,9 +1961,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const isTimeout = result.timedOut === true;
 			if (!isTimeout) {
 				const out = normalizeResultOutput(result);
-				// The local executor already prepends `[Command cancelled]`; PTY
-				// output does not, so preserve one cancellation notice in either case.
-				let message = out.startsWith("[Command cancelled]")
+				// The local executor already prepends `[Command cancelled]` (or
+				// `[Command cancelled; …]`); PTY output does not, so preserve one
+				// cancellation notice in either case.
+				let message = out.startsWith("[Command cancelled")
 					? out
 					: out
 						? `${out}\n\n[Command aborted]`

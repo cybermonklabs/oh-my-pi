@@ -140,6 +140,24 @@ describe("BashTool execution results", () => {
 		expect(message).not.toContain("Command aborted");
 	});
 
+	it("keeps one cancellation notice, with the drop, when the shell dropped part of a cancelled command's output", async () => {
+		// Failure mode: the drop is left out of the notice, or the notice that carries it is not taken for the
+		// executor's own and the tool adds `[Command aborted]` after it.
+		spyOn(Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return Promise.resolve({ exitCode: undefined, cancelled: true, timedOut: false, outputDropped: true });
+		});
+		const tool = new BashTool(makeSession());
+
+		const error = await tool.execute("call-cancel-dropped", { command: "sleep 3" }).catch(error => error);
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		expect(
+			message.match(/\[Command cancelled; output delivery stalled and part of the output was dropped\]/gu),
+		).toHaveLength(1);
+		expect(message).not.toContain("Command aborted");
+	});
+
 	it("returns a success result with no exit-code detail for a zero exit", async () => {
 		const tool = new BashTool(makeSession());
 		const result = await tool.execute("call-ok", { command: "printf hi" });

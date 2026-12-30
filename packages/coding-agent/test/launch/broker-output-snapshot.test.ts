@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { setProcessName, TempDir } from "@oh-my-pi/pi-utils";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { createDaemonBrokerClient } from "../../src/launch/client";
@@ -298,5 +299,77 @@ process.stdin.on("data", chunk => process.stdout.write("got: " + chunk));
 			await broker;
 			setProcessName(previousTitle);
 		}
+	}, 20_000);
+
+	/** The log of a PTY daemon whose PTY run is a stub that writes `READY` and ends with `result`. */
+	async function stubbedPtyDaemonLog(result: PtyRunResult): Promise<string> {
+		using tempDir = TempDir.createSync("@omp-launch-pty-dropped-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		// The broker starts a PTY daemon with `start` on POSIX and `startArgv` on Windows.
+		const start = vi.spyOn(PtySession.prototype, "start").mockImplementation((_options, onChunk, onStart) => {
+			onStart?.(null, 0);
+			onChunk?.(null, "READY\n");
+			return Promise.resolve(result);
+		});
+		const startArgv = vi.spyOn(PtySession.prototype, "startArgv").mockImplementation((_options, onChunk, onStart) => {
+			onStart?.(null, 0);
+			onChunk?.(null, "READY\n");
+			return Promise.resolve(result);
+		});
+		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const previousTitle = process.title;
+		const broker = startBroker(projectDir, runtimeDir);
+		try {
+			const started = await client.request({
+				op: "start",
+				spec: {
+					name: "stub",
+					application: process.execPath,
+					args: [],
+					env: {},
+					cwd: projectDir,
+					pty: true,
+					restart: "no",
+					persist: false,
+					detached: false,
+				},
+			});
+			if (started.op !== "start") throw new Error("unexpected start result");
+			const completed = await client.request({ op: "wait", name: "stub", for: "exit", timeoutMs: 5_000 });
+			if (completed.op !== "wait") throw new Error("unexpected wait result");
+			expect(completed.timedOut).toBeFalse();
+			expect(start.mock.calls.length + startArgv.mock.calls.length).toBe(1);
+			const logs = await client.request({
+				op: "logs",
+				name: "stub",
+				lines: 20,
+				head: false,
+				follow: false,
+				timeoutMs: 1_000,
+			});
+			if (logs.op !== "logs") throw new Error("unexpected logs result");
+			return logs.text;
+		} finally {
+			await client.request({ op: "shutdown" }).catch(() => undefined);
+			client.close();
+			await broker;
+			setProcessName(previousTitle);
+			vi.restoreAllMocks();
+		}
+	}
+
+	// Failure mode: the PTY dropped the end of a daemon's output and its log ends as if the daemon wrote nothing more.
+	it("says in the log that the PTY dropped part of a daemon's output", async () => {
+		const text = await stubbedPtyDaemonLog({ exitCode: 0, cancelled: false, timedOut: false, outputDropped: true });
+		expect(text).toContain("READY\n");
+		expect(text).toContain("[omp: part of the daemon's PTY output was dropped]");
+	}, 20_000);
+
+	it("adds nothing to the log when the PTY dropped nothing", async () => {
+		const text = await stubbedPtyDaemonLog({ exitCode: 0, cancelled: false, timedOut: false });
+		expect(text).toContain("READY\n");
+		expect(text).not.toContain("output was dropped");
 	}, 20_000);
 });

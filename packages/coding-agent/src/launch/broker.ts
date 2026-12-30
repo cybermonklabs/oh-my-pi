@@ -79,6 +79,8 @@ const PID_FILE = "broker.pid";
 const LEASE_HANDOFF_GRACE_MS = 500;
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
+/** Ends a PTY daemon's log when the PTY dropped part of its output (`PtyRunResult.outputDropped`). */
+export const PTY_OUTPUT_DROPPED_LOG_LINE = "\n[omp: part of the daemon's PTY output was dropped]\n";
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
 	platform: process.platform,
 	hostHasInheritableConsole: hostHasInheritableConsole(),
@@ -1640,6 +1642,8 @@ class DaemonBroker {
 	}
 
 	async #onPtyExit(record: ManagedDaemon, generation: number, result: PtyRunResult): Promise<void> {
+		// The log would otherwise end where the PTY stopped delivering, as if the daemon wrote nothing more.
+		if (result.outputDropped && generation === record.generation) record.log?.append(PTY_OUTPUT_DROPPED_LOG_LINE);
 		return this.#settle(record, generation, result.exitCode, result.timedOut ? "timed out" : undefined);
 	}
 

@@ -274,7 +274,7 @@ async function readStderr(stderrPath: string): Promise<string> {
  * Like jq, jaq reports an input that fails and goes on with the rest, exiting
  * 0 unless the last input failed; `stderr` carries those reports.
  *
- * @throws ToolError when jq fails, times out, or the caller aborts.
+ * @throws ToolError when jq fails, times out, its output was dropped, or the caller aborts.
  */
 async function runJq(
 	filePath: string,
@@ -324,6 +324,10 @@ async function runJq(
 		throwIfAborted(signal);
 		if (result.timedOut && !stopped) {
 			throw new ToolError(`JSON query timed out after ${JSON_QUERY_TIMEOUT_MS / 1000} seconds`);
+		}
+		// A capture this query stopped on purpose may drop output; any other drop leaves the results incomplete.
+		if (result.outputDropped && !stopped) {
+			throw new ToolError("JSON query output was incomplete: delivery stalled and part of the output was dropped");
 		}
 		const stderr = boundJqStderr(sanitizeText(await readStderr(stderrPath)));
 		if (!stopped && (result.exitCode !== 0 || callbackError)) {

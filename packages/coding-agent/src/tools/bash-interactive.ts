@@ -6,6 +6,7 @@ import { isCmdShell, isPowerShell } from "@oh-my-pi/pi-utils/procmgr";
 import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { loadXtermTerminal } from "@oh-my-pi/pi-tui/tools/terminal-output";
 import { Settings } from "../config/settings";
+import { withDroppedNote } from "../exec/bash-executor";
 import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
@@ -70,7 +71,10 @@ export async function runInteractiveBashPty(
 						await component.flushOutput();
 						const tail = graphics.finish();
 						if (tail) sink.push(tail);
-						const [summary, images] = await Promise.all([sink.dump(), graphics.images()]);
+						const [summary, images] = await Promise.all([
+							sink.dump(withDroppedNote(undefined, run.outputDropped)),
+							graphics.images(),
+						]);
 						done({
 							exitCode: run.exitCode,
 							cancelled: run.cancelled,
