@@ -13,7 +13,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
-import { SessionEntryRefusedError, type SessionManager } from "./session-manager";
+import { LeftTranscriptWriteError, SessionEntryRefusedError, type SessionManager } from "./session-manager";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
 
@@ -29,6 +29,10 @@ export interface BashSessionTarget {
 	refs: number;
 	destination?: BashAppendDestination;
 	pending?: Promise<BashAppendDestination>;
+	/** The results appended to a detached destination: its close checks each against its storage. */
+	detachedEntries?: WrittenBashResult[];
+	/** Stops handing the detached destination's own write failures to the live session. */
+	stopReports?: () => void;
 }
 
 interface PendingBashMessage {
@@ -38,14 +42,14 @@ interface PendingBashMessage {
 	refused?: true;
 }
 
-/** A queued Bash result a flush did not record: its append failed and may have written it, so it is not retried. */
+/** A Bash result the session did not save: its append failed, or the close of its journal could not store it. */
 export interface LostBashResult {
 	command: string;
-	/** The append's error message. */
+	/** The error of the append, or of the journal's close. */
 	error: string;
 }
 
-/** A queued Bash result a flush appended to a session's journal: the manager and the entry that hold it. */
+/** A Bash result appended to a session's journal: the manager and the entry that hold it. */
 export interface WrittenBashResult {
 	command: string;
 	manager: SessionManager;
@@ -65,6 +69,24 @@ function errorText(error: unknown): string {
 /** What a person reads about a {@link LostBashResult}: the command, and why its result is not in the session. */
 export function describeLostBashResult(lost: LostBashResult): string {
 	return `The Bash result of \`${lost.command}\` was not saved to the session: ${lost.error}`;
+}
+
+/**
+ * Names each of `results` that its journal's storage does not hold, after that journal's close rejected with
+ * `closeError`: logged at error level and handed to `onLost` with the close's error. Call it only once the close has
+ * settled, and only when it rejected: a close that stores the results names none of them.
+ */
+export function nameUnstoredBashResults(
+	results: readonly WrittenBashResult[],
+	closeError: unknown,
+	onLost: (lost: LostBashResult) => void,
+): void {
+	for (const result of results) {
+		if (result.manager.isEntryStored(result.entryId)) continue;
+		const lost = { command: result.command, error: errorText(closeError) };
+		logger.error("Bash result lost: its journal could not store it", lost);
+		onLost(lost);
+	}
 }
 
 export interface BashExecuteOptions {
@@ -94,6 +116,11 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
+	/**
+	 * Tells the live session's user of a Bash result that a detached journal (the transcript a session switch left)
+	 * could not store. Its command may have answered success already, so this is the one report that reaches them.
+	 */
+	reportLostBashResult(lost: LostBashResult): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
@@ -196,9 +223,10 @@ export class BashRunner {
 		}
 		if (target.destination) {
 			try {
-				this.#appendMessage(target.destination, message);
+				this.#appendForTarget(target, target.destination, message);
 			} finally {
-				void this.#releaseSessionTarget(target);
+				// A detached journal's close names what it could not store (see #closeDetached).
+				void this.#releaseSessionTarget(target).catch(() => undefined);
 			}
 			return;
 		}
@@ -287,44 +315,27 @@ export class BashRunner {
 	 * level and handed to `onLost`, so a close drops none unnamed. A result fails at most twice (a refusal, then any
 	 * failure), so the flushes end; a queue that outgrows that bound is named rather than left behind.
 	 *
-	 * A journal can take an append that its storage then fails to hold (a full disk under the file writer): its
-	 * manager keeps that failure and reports it only from a later flush or from its close, which comes after the
-	 * session's listeners are gone. So the close then flushes each journal it wrote a result to, and each result that
-	 * journal's storage still does not hold is logged at error level and handed to `onLost` with that flush's error.
+	 * Answers each result it appended to a journal that stays open. That journal's storage can still fail to hold one
+	 * (a full disk under the file writer); only the journal's own close settles that, so the caller passes these to
+	 * {@link nameUnstoredBashResults} once the close has rejected, and names none when it stores them.
 	 */
-	async flushPendingForClose(onLost: (lost: LostBashResult) => void): Promise<void> {
-		const written = new Map<SessionManager, WrittenBashResult[]>();
-		const onWritten = (result: WrittenBashResult) => {
-			const results = written.get(result.manager);
-			if (results) results.push(result);
-			else written.set(result.manager, [result]);
-		};
+	async flushPendingForClose(onLost: (lost: LostBashResult) => void): Promise<WrittenBashResult[]> {
+		const written: WrittenBashResult[] = [];
 		for (let flushes = 2 * this.#pendingMessages.length + 1; this.#pendingMessages.length > 0; flushes--) {
 			if (flushes === 0) {
 				for (const queued of this.#pendingMessages.splice(0)) {
 					const lost = { command: queued.message.command, error: "the session closed before it was written" };
 					logger.error("Bash result lost: the session closed before it was written", lost);
 					onLost(lost);
-					await this.#releaseSessionTarget(queued.target);
+					// A detached journal's close names what it could not store (see #closeDetached).
+					await this.#releaseSessionTarget(queued.target).catch(() => undefined);
 				}
 				break;
 			}
 			// A failed flush has already queued its refused result again, or logged and handed over its lost one.
-			await this.flushPending(undefined, onLost, onWritten).catch(() => {});
+			await this.flushPending(undefined, onLost, result => written.push(result)).catch(() => {});
 		}
-		for (const [manager, results] of written) {
-			const failure = await manager.flush().then(
-				() => undefined,
-				(error: unknown) => ({ error }),
-			);
-			if (!failure) continue;
-			for (const result of results) {
-				if (manager.isEntryStored(result.entryId)) continue;
-				const lost = { command: result.command, error: errorText(failure.error) };
-				logger.error("Bash result lost: its journal could not store it", lost);
-				onLost(lost);
-			}
-		}
+		return written;
 	}
 
 	/** Runs a leaf rewrite while retaining in-flight bash on its originating branch. */
@@ -401,6 +412,9 @@ export class BashRunner {
 		if (transition.resolveOld) {
 			transition.oldTarget.pending = undefined;
 			transition.oldTarget.destination = oldDestination;
+			if (oldDestination.kind === "detached" && transition.oldTarget.refs > 0) {
+				this.#reportDetachedFailures(transition.oldTarget, oldDestination.manager);
+			}
 			transition.resolveOld(oldDestination);
 		}
 		transition.newTarget.pending = undefined;
@@ -456,15 +470,56 @@ export class BashRunner {
 	async #releaseSessionTarget(target: BashSessionTarget): Promise<void> {
 		if (target.refs <= 0) throw new Error("Bash session target released more than once");
 		target.refs--;
-		if (target.refs === 0 && target.destination?.kind === "detached") await target.destination.manager.close();
+		if (target.refs === 0 && target.destination?.kind === "detached") {
+			await this.#closeDetached(target, target.destination.manager);
+		}
 	}
 
 	/**
-	 * Appends `message` to `destination`, and answers the entry that holds it in a journal that stays open. A
-	 * detached journal answers nothing: it reports a write it could not store from its own close, when the last result
-	 * it owns releases it.
+	 * While commands that started before a session switch still run, their results go to a detached journal (the
+	 * transcript the switch left). A write its storage fails is the live session's to report: the detached journal
+	 * logs none itself, and the live journal's persistence observers (the terminal, an RPC or ACP client) hear it as
+	 * events a session transition left unwritten. Ends when the detached journal's close settles.
 	 */
-	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): AppendedEntry | undefined {
+	#reportDetachedFailures(target: BashSessionTarget, detached: SessionManager): void {
+		const sessionFile = detached.getSessionFile();
+		if (!sessionFile) return;
+		const live = this.#host.sessionManager;
+		detached.leaveFailureReportsToOwner();
+		target.stopReports = detached.onPersistenceError(error => {
+			// A write can fail inside the append, before the entry it holds is in `detachedEntries`.
+			queueMicrotask(() => {
+				const unstored = (target.detachedEntries ?? []).filter(entry => !detached.isEntryStored(entry.entryId));
+				live.reportPersistenceError(
+					new LeftTranscriptWriteError(sessionFile, Math.max(1, unstored.length), error, "deferred"),
+				);
+			});
+		});
+	}
+
+	/**
+	 * Closes a detached journal once no running command owns a result in it any longer. A close that rejects left a
+	 * write its storage could not hold: each result appended to it that its storage still lacks is named to the live
+	 * session ({@link BashRunnerHost.reportLostBashResult}), which is the one report a command that answered success
+	 * before gets, and the close's error goes to the caller that released it last. A close that stores every result
+	 * names none.
+	 */
+	async #closeDetached(target: BashSessionTarget, detached: SessionManager): Promise<void> {
+		const entries = target.detachedEntries ?? [];
+		target.detachedEntries = undefined;
+		try {
+			await detached.close();
+		} catch (error) {
+			nameUnstoredBashResults(entries, error, lost => this.#host.reportLostBashResult(lost));
+			throw error;
+		} finally {
+			target.stopReports?.();
+			target.stopReports = undefined;
+		}
+	}
+
+	/** Appends `message` to `destination` and answers the manager and the entry that hold it. */
+	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): AppendedEntry {
 		switch (destination.kind) {
 			case "current": {
 				// The store first: a refusal it raises before writing leaves the agent's context without the result too.
@@ -473,14 +528,29 @@ export class BashRunner {
 				return { manager: destination.manager, entryId };
 			}
 			case "detached":
-				destination.manager.appendMessage(message);
-				return undefined;
+				return { manager: destination.manager, entryId: destination.manager.appendMessage(message) };
 			case "branch": {
 				const entryId = destination.manager.appendMessageToBranch(message, destination.parentId);
 				destination.parentId = entryId;
 				return { manager: destination.manager, entryId };
 			}
 		}
+	}
+
+	/**
+	 * Appends `message` for `target` to `destination`, and answers the entry that holds it in a journal that stays
+	 * open. A result appended to a detached journal is kept on the target instead: that journal's close checks it
+	 * against its storage (see {@link #closeDetached}).
+	 */
+	#appendForTarget(
+		target: BashSessionTarget,
+		destination: BashAppendDestination,
+		message: BashExecutionMessage,
+	): AppendedEntry | undefined {
+		const appended = this.#appendMessage(destination, message);
+		if (destination.kind !== "detached") return appended;
+		(target.detachedEntries ??= []).push({ command: message.command, ...appended });
+		return undefined;
 	}
 
 	/**
@@ -498,7 +568,7 @@ export class BashRunner {
 		try {
 			const destination = target.destination ?? (await target.pending);
 			if (!destination) throw new Error("Bash session target has no append destination");
-			appended = this.#appendMessage(destination, message);
+			appended = this.#appendForTarget(target, destination, message);
 		} catch (error) {
 			if (!keepIfRefused || !(error instanceof SessionEntryRefusedError)) throw error;
 			refusal = error;

@@ -434,6 +434,8 @@ import {
 	type BashRunnerHost,
 	describeLostBashResult,
 	type LostBashResult,
+	nameUnstoredBashResults,
+	type WrittenBashResult,
 } from "./bash-runner";
 import { semanticToolResult } from "./checkpoint-entries";
 import {
@@ -4290,6 +4292,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
+			reportLostBashResult: lost => this.emitNotice("error", describeLostBashResult(lost), "bash"),
 		};
 		this.#bash = new BashRunner(bashHost);
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
@@ -7148,9 +7151,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		this.#emitTo(this.#eventListeners, event);
+	}
+
+	/** Hands `event` to each of `listeners`, as {@link #emit} hands it to the current ones. */
+	#emitTo(listeners: readonly AgentSessionEventListener[], event: AgentSessionEvent): void {
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
-		for (const l of this.#eventListeners) {
+		for (const l of listeners) {
 			try {
 				const result = l(event) as unknown;
 				// Listener may be an async function whose returned Promise we don't await;
@@ -12579,14 +12587,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
 		// Bash results still queued (one the store refused once, and the ones after it) go to the journal before it
-		// closes, in order, as an explicit flush writes them. A result the close cannot write, or that the journal's
-		// storage then does not hold, is named before close returns, while the listeners are still attached: an error
-		// notice, which the terminal and an RPC client show.
-		await this.#bash
-			.flushPendingForClose(lost => this.emitNotice("error", describeLostBashResult(lost), "bash"))
-			.catch(error =>
-				logger.error("Session dispose: flushing queued Bash results failed", { error: String(error) }),
-			);
+		// closes, in order, as an explicit flush writes them. A result the flush cannot write is named at once; one the
+		// journal took is named only when the journal's close below rejects and its storage still lacks it. Both are
+		// error notices to the listeners attached now, which the terminal, an RPC client and an ACP client show.
+		const lostBashNotice = (lost: LostBashResult): AgentSessionEvent => ({
+			type: "notice",
+			level: "error",
+			message: describeLostBashResult(lost),
+			source: "bash",
+		});
+		const writtenBashResults = await this.#bash
+			.flushPendingForClose(lost => this.#emit(lostBashNotice(lost)))
+			.catch((error): WrittenBashResult[] => {
+				logger.error("Session dispose: flushing queued Bash results failed", { error: String(error) });
+				return [];
+			});
 		// Past the bounded drain no run's exit can settle an attempt any longer: the cancellation closes whatever is open.
 		this.#recovery.abortRetry({ cutOff: !stop, final: true });
 		// The agent has stopped, or is past the drain deadline, and forwarding detaches below: no
@@ -12630,6 +12645,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
+		// The close below settles what the journal stored of the Bash results flushed above; these hear what it lost.
+		const listenersAtClose = this.#eventListeners;
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#ircWakeHoldListeners.clear();
@@ -12669,6 +12686,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.close();
 		} catch (error) {
 			closeError = { error };
+		}
+		if (closeError) {
+			nameUnstoredBashResults(writtenBashResults, closeError.error, lost =>
+				this.#emitTo(listenersAtClose, lostBashNotice(lost)),
+			);
 		}
 
 		// Release retained conversation memory. dispose() is terminal, and every

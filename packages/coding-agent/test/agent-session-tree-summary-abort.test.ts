@@ -1588,6 +1588,7 @@ describe("a queued Bash result after a branch change", () => {
 			settings: session.settings,
 			extensionRunner: () => undefined,
 			isStreaming: () => true,
+			reportLostBashResult: () => {},
 		});
 		for (const command of ["first", "second"]) {
 			runner.recordBashResult(command, {
@@ -1689,6 +1690,7 @@ describe("a queued Bash result the store refuses before writing it", () => {
 			settings: session.settings,
 			extensionRunner: () => undefined,
 			isStreaming: () => true,
+			reportLostBashResult: () => {},
 		});
 		for (const command of ["first", "second"]) {
 			runner.recordBashResult(command, {

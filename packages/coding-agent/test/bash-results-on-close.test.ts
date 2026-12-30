@@ -1,8 +1,9 @@
 /**
  * A session that closes with Bash results still queued (one the store refused once, and the ones after it) writes
  * them to its journal in order, as an explicit flush does, and names each one it cannot write in an error notice
- * before the close returns: also one the journal took but its storage could not hold. The session, its Bash queue
- * and its file-backed journal are real; only the store's refusal, or the storage's failed write, is injected.
+ * before the close returns. One the journal took but its storage could not hold is named once the journal's own
+ * close has failed, and not when that close stored it. The session, its Bash queue and its file-backed journal are
+ * real; only the store's refusal, or the storage's failed write, is injected.
  */
 import { expect, it, vi } from "bun:test";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
@@ -167,12 +168,20 @@ it("a close names the Bash results still queued when its flushes run out", async
 /**
  * Seeds a session whose journal is a real file under a real file storage, queues the two Bash results, has the
  * storage fail each write that holds a result `fails` picks (an append or a whole-file rewrite, each time it is
- * tried), closes the session, and reads what the journal holds and what the session's error notices named.
+ * tried), closes the session, and reads what the journal holds and what the session's error notices named. With
+ * `recoverAtClose`, that runs as the journal's close starts.
  */
-async function closeWithAJournalThatCannotStore(fails: (command: string) => boolean) {
+async function closeWithAJournalThatCannotStore(fails: (command: string) => boolean, recoverAtClose?: () => void) {
 	const dir = TempDir.createSync("@pi-bash-close-journal-");
 	const storage = new FileSessionStorage();
 	const sessionManager = SessionManager.create(dir.path(), dir.path(), storage);
+	if (recoverAtClose) {
+		const close = sessionManager.close.bind(sessionManager);
+		vi.spyOn(sessionManager, "close").mockImplementation(async () => {
+			recoverAtClose();
+			await close();
+		});
+	}
 	const fixture = await createTestSession({ sessionManager });
 	const { session } = fixture;
 	const tried = new Set<string>();
@@ -261,4 +270,20 @@ it("a close names only the queued Bash result its journal's storage could not ho
 	expect(row.saved).toEqual([FIRST]);
 	expect(row.named).toEqual([expect.stringContaining(SECOND)]);
 	expect(row.named[0]).toContain(WRITE_ERROR);
+});
+
+it("a journal whose storage recovers before its close stores both queued Bash results and names none", async () => {
+	let fail = true;
+	let refused = 0;
+	const row = await closeWithAJournalThatCannotStore(
+		() => {
+			if (fail) refused++;
+			return fail;
+		},
+		() => {
+			fail = false;
+		},
+	);
+	expect(refused, "UNKNOWN: the storage failed no write before the close").toBeGreaterThan(0);
+	expect(row).toMatchObject({ close: "closed", saved: [FIRST, SECOND], named: [] });
 });
