@@ -10,6 +10,7 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
+import { type JournalWriteEvidence, JournalWriteRefusedError, refusedAfter } from "./journal-publication";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
 	isSessionLeaseHeld,
@@ -63,6 +64,15 @@ export interface SessionStorageStat {
 	mtime: Date;
 }
 
+/** Options of one append ({@link SessionStorageWriter.append}, {@link SessionStorageWriter.appendSync}). */
+export interface SessionAppendOptions {
+	/**
+	 * The write's evidence: the store marks what it established about this append (see
+	 * {@link JournalWriteEvidence}). A store that does not report leaves the write unresolved.
+	 */
+	readonly receipt?: JournalWriteEvidence;
+}
+
 export interface SessionStorageWriter {
 	/**
 	 * Append one newline-terminated line.
@@ -75,7 +85,7 @@ export interface SessionStorageWriter {
 	 *
 	 * `line` MUST include the trailing newline.
 	 */
-	append(line: string): Promise<void>;
+	append(line: string, options?: SessionAppendOptions): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
@@ -83,7 +93,7 @@ export interface SessionStorageWriter {
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
-	appendSync?(line: string): void;
+	appendSync?(line: string, options?: SessionAppendOptions): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -98,6 +108,11 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * The write's evidence: the store marks what it established about this whole write (see
+	 * {@link JournalWriteEvidence}). A store that does not report leaves the write unresolved.
+	 */
+	receipt?: JournalWriteEvidence;
 }
 
 /**
@@ -343,6 +358,99 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+/** The device and inode a path names: which file it is, across renames. */
+interface FileIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
+/** The identity of the file `filePath` names, or undefined when nothing is there. */
+function fileIdentity(filePath: string): FileIdentity | undefined {
+	try {
+		const stat = fs.statSync(filePath, { bigint: true });
+		return { dev: stat.dev, ino: stat.ino };
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+}
+
+/**
+ * The identity of a just-staged body, read only for a receipt: a read that fails leaves it unknown (so a later
+ * failure of the publish proves nothing from it) rather than failing a write that staged.
+ */
+function stagedIdentity(tempPath: string): FileIdentity | undefined {
+	try {
+		return fileIdentity(tempPath);
+	} catch {
+		return undefined;
+	}
+}
+
+function sameFile(a: FileIdentity | undefined, b: FileIdentity | undefined): boolean {
+	return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Whether `target` names the staged file `staged`; false when either cannot be read. */
+function stagedIsLive(target: string, staged: FileIdentity | undefined): boolean {
+	try {
+		return sameFile(fileIdentity(target), staged);
+	} catch {
+		return false;
+	}
+}
+
+/** How far an EPERM replacement of a session file got (see `FileSessionStorage`'s replacement fallback). */
+interface ReplaceProgress {
+	/** The live file was renamed aside to its backup. */
+	movedAside: boolean;
+	/** The backup was renamed back over the path. */
+	restored: boolean;
+	/** The commit guard abandoned the write: the staged body was discarded, and nothing published. */
+	abandoned: boolean;
+}
+
+/**
+ * The commit guard abandoned an asynchronous rewrite of `fpath`: a newer rewrite took the session over first, and
+ * this one published nothing.
+ */
+export function rewriteAbandoned(fpath: string): JournalWriteRefusedError {
+	return new JournalWriteRefusedError(`A newer rewrite of ${fpath} took over before this one published`);
+}
+
+/**
+ * Report to `receipt` what a whole rewrite of `fpath` that failed with `error` before it was marked published did
+ * to the live journal at `target`. Before the rename (`renaming` false: the publish lease, the size check) nothing
+ * changed. After it started, the staged file decides: renamed over the target the path still resolves to, the body
+ * is published; still at `tempPath`, with the live file never moved aside by the EPERM replacement or moved back
+ * (`replacing`), the rename changed nothing; anything else (a live file left moved aside, a file that cannot be
+ * read, a symlink that resolves elsewhere now, a staged identity never read) is unknown.
+ */
+function reportFailedPublish(
+	receipt: JournalWriteEvidence,
+	error: unknown,
+	renaming: boolean,
+	replacing: ReplaceProgress,
+	staged: FileIdentity | undefined,
+	tempPath: string,
+	fpath: string,
+	target: string,
+): void {
+	if (!renaming) {
+		receipt.refused(error);
+		return;
+	}
+	try {
+		if (sameFile(fileIdentity(target), staged)) {
+			if (sessionPublishTarget(fpath) === target) receipt.committed(error);
+		} else if ((!replacing.movedAside || replacing.restored) && sameFile(fileIdentity(tempPath), staged)) {
+			receipt.refused(error);
+		}
+	} catch {
+		// Where the body went cannot be read: the write stays unresolved.
+	}
+}
+
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
@@ -410,7 +518,9 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * the path's by-name identity; later checks compare by name to that record,
 	 * since re-opening a just-written file costs milliseconds on Windows
 	 * (on-access scanning). The by-name read precedes the descriptor check, so a
-	 * replacement between the two is never recorded as ours.
+	 * replacement between the two is not recorded as ours; one swapped in and
+	 * back between them can be, so a receipt's outcome never rests on the record
+	 * ({@link #pathNames}).
 	 */
 	#pathNamesHeld(): boolean | undefined {
 		let named: fs.BigIntStats;
@@ -428,6 +538,18 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (live.ino !== held.ino || live.dev !== held.dev) return false;
 		this.#pathIdentity = { ino: named.ino, dev: named.dev };
 		return true;
+	}
+
+	/**
+	 * What the session path names now: the held file, another file, or none. One comparison of two descriptors'
+	 * identities (the held one's, and one opened on the path now), reading nothing {@link #pathNamesHeld} recorded,
+	 * so a receipt's outcome rests on it.
+	 */
+	#pathNames(): "held" | "other" | "none" {
+		const live = statPathByHandle(this.#fpath);
+		if (!live) return "none";
+		const held = this.#heldFile();
+		return live.ino === held.ino && live.dev === held.dev ? "held" : "other";
 	}
 
 	/**
@@ -449,7 +571,14 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		let nextFd: number;
+		try {
+			// No O_CREAT: a path that vanished since the identity read must not come back as an empty file.
+			nextFd = fs.openSync(this.#fpath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+		} catch (err) {
+			if (isEnoent(err) && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
+			throw err;
+		}
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
@@ -485,8 +614,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
-	#writeNow(line: string, originalSize: number): void {
+	/**
+	 * Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. `rolledBack`
+	 * hears a failure whose partial bytes were truncated away, before the failure is thrown.
+	 */
+	#writeNow(line: string, originalSize: number, rolledBack?: () => void): void {
 		const buf = Buffer.from(line, "utf-8");
 		let offset = 0;
 		try {
@@ -524,37 +656,88 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 					);
 				}
 			}
+			rolledBack?.();
 			throw writeError;
 		}
 	}
 
-	appendSync(line: string): void {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+	appendSync(line: string, options?: SessionAppendOptions): void {
+		const receipt = options?.receipt;
+		if (this.#closed) {
+			const closed = new Error("Writer closed");
+			receipt?.refused(closed);
+			throw closed;
+		}
+		if (this.#error) {
+			receipt?.refused(refusedAfter(this.#error));
+			throw this.#error;
+		}
 		// Write in-body so software crash after the call still sees the entry.
 		// Microtask batching used to leave completed transcript lines only in
 		// memory until the next event-loop turn; process crash then lost every
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
+		//
+		// What the append did to the live journal, for `receipt`: `current`, its bytes may be in the file the writer
+		// holds (from its first write until its rollback); `elsewhere`, a check after its rollback found another file
+		// in the place of the one the path named, which may have been made as a copy that holds those bytes. A path
+		// that names no file at all holds nothing. A failure refuses the append only when neither is set; any other
+		// leaves it unresolved. A replacement made without the publish lock after the last check is outside what the
+		// writer can see.
+		let current = false;
+		let elsewhere = false;
+		// The rollback truncated the held file: the bytes are out of the live journal only while the path still names
+		// that file.
+		const rolledBack = (): void => {
+			current = false;
+			let named: "held" | "other" | "none";
+			try {
+				named = this.#pathNames();
+			} catch {
+				named = "other";
+			}
+			if (named === "other") elsewhere = true;
+		};
+		const write = (): void => {
+			const size = this.#reopenIfReplaced();
+			current = true;
+			this.#writeNow(line, size, rolledBack);
+			if (receipt) this.#reportWritten(receipt);
+		};
 		try {
 			if (this.#lease) {
 				// The managed writer holds the publish lease with its descriptor: no
 				// per-line IPC, open or release. A lost daemon connection fails closed.
 				this.#lease.assertHeld();
-				this.#writeNow(line, this.#reopenIfReplaced());
+				write();
 			} else {
-				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
+				withPublishLease(this.#profile, this.#publishPath, write);
 			}
 		} catch (err) {
+			if (!current && !elsewhere) receipt?.refused(err);
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
 			if (err instanceof SessionFileMissingError) throw err;
 			throw this.#recordError(err);
 		}
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	/**
+	 * Mark `receipt` committed when, still under the publish lease, the session path names the file the append just
+	 * wrote to ({@link #pathNames}). A writer that takes no lease may have replaced or deleted the path while the line
+	 * went down, leaving it in a file the session no longer names (perhaps one a copy was made of, or a directory
+	 * moved away): the append then stays unresolved, as it does when that identity read fails.
+	 */
+	#reportWritten(receipt: JournalWriteEvidence): void {
+		try {
+			if (this.#pathNames() === "held") receipt.committed();
+		} catch {
+			// The bytes are down and where the path points cannot be read: no outcome is proved.
+		}
+	}
+
+	async append(line: string, options?: SessionAppendOptions): Promise<void> {
+		this.appendSync(line, options);
 	}
 
 	async flush(): Promise<void> {
@@ -759,46 +942,99 @@ export class FileSessionStorage implements SessionStorage {
 		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
 	}
 
-	/** Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in. */
+	/**
+	 * Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in
+	 * ({@link #renameStagedSync}).
+	 *
+	 * Reports to `options.receipt` what it established: refused when the directory, the size check before staging,
+	 * or the staging failed (nothing touched the live journal yet); then what {@link #renameStagedSync} establishes.
+	 */
 	#publishSync(
 		fpath: string,
 		stage: (tempPath: string) => void,
 		options: SessionStorageWriteOptions | undefined,
 	): void {
+		const receipt = options?.receipt;
 		// A symlinked transcript is rewritten through its referent: the rename
 		// below would otherwise replace the link and strand the transcript it
 		// points at.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
-		this.ensureDirSync(dir);
-		// Check freshness before staging: when the file already diverged, the
-		// locked re-check below can only fail, so a staged temp would be written
-		// only to be discarded. Session sizes reach hundreds of MB, so a
-		// contested publish must not pay a full-body write on every attempt.
-		this.#assertExpectedSize(target, options?.expectedSize);
+		try {
+			this.ensureDirSync(dir);
+			// Check freshness before staging: when the file already diverged, the
+			// locked re-check below can only fail, so a staged temp would be written
+			// only to be discarded. Session sizes reach hundreds of MB, so a
+			// contested publish must not pay a full-body write on every attempt.
+			this.#assertExpectedSize(target, options?.expectedSize);
+		} catch (err) {
+			receipt?.refused(err);
+			throw err;
+		}
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
+			receipt?.refused(err);
 			throw toError(err);
 		}
+		const staged = receipt ? stagedIdentity(tempPath) : undefined;
 		// The freshness check through the final rename runs under the
 		// cross-process publish lock: no cooperating writer can slip an
 		// append between the size check and the rename.
+		this.#renameStagedSync(fpath, target, tempPath, staged, options);
+	}
+
+	/**
+	 * Under the cross-process publish lock, check freshness and rename the body staged at `tempPath` (identity
+	 * `staged`) over `target`, the file `fpath` named when the staging began. `commitGuard`, for an asynchronous
+	 * rewrite, can abandon the write at the EPERM fallback; it then returns without publishing.
+	 *
+	 * Reports to `options.receipt` what it established: committed once the body is renamed over the file the path
+	 * still resolves to and the target is still the staged file, whatever fails after; refused when it failed before
+	 * the rename could change anything (the publish lease, the size check), when a failed rename left the staged file
+	 * where it was and the live file in place (never moved aside, or moved back), or when the commit guard abandoned
+	 * it with the live file in place; unresolved otherwise, including a rename into a file a symlinked path stopped
+	 * resolving to while it ran, and a target another file took after the rename.
+	 */
+	#renameStagedSync(
+		fpath: string,
+		target: string,
+		tempPath: string,
+		staged: FileIdentity | undefined,
+		options: WriteTextAtomicOptions | undefined,
+		commitGuard?: () => boolean,
+	): void {
+		const receipt = options?.receipt;
+		const replacing: ReplaceProgress = { movedAside: false, restored: false, abandoned: false };
+		let renaming = false;
+		let published = false;
 		try {
 			this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
+				renaming = true;
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, commitGuard, replacing);
+					if (replacing.abandoned) return;
 				}
+				published = true;
+				// A symlink re-pointed while the rename ran leaves the body in a file the path no longer names; another file
+				// renamed over the target since (without the publish lock) holds other bytes. Either stays unresolved.
+				if (receipt && sessionPublishTarget(fpath) === target && stagedIsLive(target, staged)) receipt.committed();
 			});
 		} catch (err) {
+			if (receipt && !published) {
+				reportFailedPublish(receipt, err, renaming, replacing, staged, tempPath, fpath, target);
+			}
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
+		}
+		if (replacing.abandoned && (!replacing.movedAside || replacing.restored)) {
+			receipt?.refused(rewriteAbandoned(fpath));
 		}
 	}
 
@@ -898,55 +1134,62 @@ export class FileSessionStorage implements SessionStorage {
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
 	}
 
-	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
+	/**
+	 * Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. Reports to
+	 * `options.receipt` as {@link #publishSync} does, and refused when the commit guard abandons the write before
+	 * the rename.
+	 */
 	async #publishAtomic(
 		fpath: string,
 		stage: (tempPath: string) => Promise<void>,
 		options: WriteTextAtomicOptions | undefined,
 	): Promise<void> {
+		const receipt = options?.receipt;
 		// As {@link #publishSync}: a symlinked transcript is rewritten through
 		// its referent, so the rename does not replace the link.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
-		await fs.promises.mkdir(dir, { recursive: true });
+		try {
+			await fs.promises.mkdir(dir, { recursive: true });
+		} catch (err) {
+			receipt?.refused(err);
+			throw err;
+		}
 		// As {@link #publishSync}: check freshness before staging so a publish
 		// that is already doomed does not write a full-body temp only to
 		// discard it. A superseded rewrite skips staging for the same reason.
-		if (options?.commitGuard && !options.commitGuard()) return;
-		this.#assertExpectedSize(target, options?.expectedSize);
+		if (options?.commitGuard && !options.commitGuard()) {
+			receipt?.refused(rewriteAbandoned(fpath));
+			return;
+		}
+		try {
+			this.#assertExpectedSize(target, options?.expectedSize);
+		} catch (err) {
+			receipt?.refused(err);
+			throw err;
+		}
 		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
+			receipt?.refused(err);
 			throw toError(err);
 		}
+		const staged = receipt ? stagedIdentity(tempPath) : undefined;
 		// Guard-check + rename MUST NOT be separated by an await. A concurrent
 		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
 		// publish a fresh body between the check and the rename, and this stale
 		// staged body would overwrite it. Sync rename closes that window.
 		if (options?.commitGuard && !options.commitGuard()) {
 			this.#discardTemp(tempPath, target);
+			receipt?.refused(rewriteAbandoned(fpath));
 			return;
 		}
-		try {
-			// The publish lock spans the freshness check through the rename (and
-			// its EPERM fallback): a cooperating appender or rewrite cannot
-			// interleave, and appenders re-open a replaced path before writing.
-			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
-					return;
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-				}
-			});
-		} catch (err) {
-			this.#discardTemp(tempPath, target);
-			throw toError(err);
-		}
+		// The publish lock spans the freshness check through the rename (and
+		// its EPERM fallback): a cooperating appender or rewrite cannot
+		// interleave, and appenders re-open a replaced path before writing.
+		this.#renameStagedSync(fpath, target, tempPath, staged, options, options?.commitGuard);
 	}
 
 	/**
@@ -972,11 +1215,17 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * Replace `targetPath` with the staged `tempPath` after a plain rename failed with EPERM: move the live file
+	 * aside, rename the staged one in, and move the live file back when that fails. `progress` records how far it
+	 * got, for a receipt.
+	 */
 	#replaceSessionFileAfterEpermSync(
 		tempPath: string,
 		targetPath: string,
 		renameError: unknown,
 		commitGuard?: () => boolean,
+		progress?: ReplaceProgress,
 	): void {
 		const dir = path.resolve(targetPath, "..");
 		const backupPath = path.join(dir, `${path.basename(targetPath)}.${Snowflake.next()}.bak`);
@@ -986,13 +1235,36 @@ export class FileSessionStorage implements SessionStorage {
 			if (isEnoent(moveAsideError)) {
 				if (commitGuard && !commitGuard()) {
 					this.#discardTemp(tempPath, targetPath);
+					if (progress) progress.abandoned = true;
 					return;
 				}
 				this.renameSync(tempPath, targetPath);
 				return;
 			}
+			// The move can land before its error: a file at the fresh backup name is the live file, moved aside.
+			// Move it back; if that fails too, the live file is left aside and the write unknown.
+			let moved: boolean;
+			try {
+				moved = fileIdentity(backupPath) !== undefined;
+			} catch {
+				moved = true;
+			}
+			if (moved) {
+				if (progress) progress.movedAside = true;
+				try {
+					this.renameSync(backupPath, targetPath);
+					if (progress) progress.restored = true;
+				} catch (restoreErr) {
+					logger.warn("Failed to move a session file back after a failed move aside", {
+						sessionFile: targetPath,
+						backupPath,
+						error: toError(restoreErr).message,
+					});
+				}
+			}
 			throw toError(renameError);
 		}
+		if (progress) progress.movedAside = true;
 		if (commitGuard && !commitGuard()) {
 			// A concurrent synchronous rewrite published a fresh body between the
 			// move-aside and this point. Restore the moved-aside file so we do
@@ -1000,6 +1272,7 @@ export class FileSessionStorage implements SessionStorage {
 			// so `writeTextAtomic`'s "discard on abandon" contract holds.
 			try {
 				this.renameSync(backupPath, targetPath);
+				if (progress) progress.restored = true;
 			} catch (restoreErr) {
 				logger.warn("Failed to restore backup after commitGuard rejection", {
 					sessionFile: targetPath,
@@ -1008,6 +1281,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			}
 			this.#discardTemp(tempPath, targetPath);
+			if (progress) progress.abandoned = true;
 			return;
 		}
 		try {
@@ -1015,6 +1289,7 @@ export class FileSessionStorage implements SessionStorage {
 		} catch (replaceError) {
 			try {
 				this.renameSync(backupPath, targetPath);
+				if (progress) progress.restored = true;
 			} catch (rollbackErr) {
 				const rollbackError = toError(rollbackErr);
 				throw new Error(
@@ -1280,19 +1555,29 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	appendSync(line: string): void {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+	appendSync(line: string, options?: SessionAppendOptions): void {
+		const receipt = options?.receipt;
+		if (this.#closed) {
+			const closed = new Error("Writer closed");
+			receipt?.refused(closed);
+			throw closed;
+		}
+		if (this.#error) {
+			receipt?.refused(refusedAfter(this.#error));
+			throw this.#error;
+		}
 		try {
 			// O(1) append — push onto the path's indexed in-memory entry.
 			this.#storage.appendSync(this.#path, line);
 		} catch (err) {
+			// The entry may be part-updated: the append stays unresolved.
 			throw this.#recordError(err);
 		}
+		receipt?.committed();
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, options?: SessionAppendOptions): Promise<void> {
+		this.appendSync(line, options);
 	}
 
 	async flush(): Promise<void> {
@@ -1466,11 +1751,21 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
-		const actualSize = this.#files.get(path)?.size ?? null;
-		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
-			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
+		const receipt = options?.receipt;
+		let entry: MemoryFileEntry;
+		try {
+			const actualSize = this.#files.get(path)?.size ?? null;
+			if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
+				throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
+			}
+			entry = createMemoryFileEntry(content, Date.now());
+		} catch (err) {
+			// Nothing installed yet: the journal is as it was.
+			receipt?.refused(err);
+			throw err;
 		}
-		this.#files.set(path, createMemoryFileEntry(content, Date.now()));
+		this.#files.set(path, entry);
+		receipt?.committed();
 	}
 
 	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
@@ -1553,8 +1848,11 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		if (options?.commitGuard && !options.commitGuard()) return Promise.resolve();
-		this.writeTextSync(path, content, { expectedSize: options?.expectedSize });
+		if (options?.commitGuard && !options.commitGuard()) {
+			options.receipt?.refused(rewriteAbandoned(path));
+			return Promise.resolve();
+		}
+		this.writeTextSync(path, content, { expectedSize: options?.expectedSize, receipt: options?.receipt });
 		return Promise.resolve();
 	}
 

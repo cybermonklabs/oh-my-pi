@@ -3,6 +3,7 @@ import {
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
+import { proveRefusal } from "./journal-publication";
 import { SessionWriteConflictError } from "./session-storage";
 import { enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
@@ -357,6 +358,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		unconfirmed?: () => void,
 	): Promise<void> {
 		const titleValues = [title?.title ?? null, title?.source ?? null, title?.updatedAt ?? null];
 		if (expectedSize === undefined) {
@@ -382,8 +384,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// everywhere else: same-length different content is not detectable here
 		// on any dialect. Actual MySQL driver/flag behavior is unverified in
 		// this environment; this re-check is exact regardless of it.)
-		if (actualSize === expectedSize) return;
-		throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		//
+		// A size that matches now does not show that `content` is stored
+		// (another writer may have made that size since), so the write's receipt
+		// must not read it as committed.
+		//
+		// SQLite and PostgreSQL return every row the statement matched, so no
+		// row returned proves the statement changed nothing, whatever size a
+		// later read finds: that stays a refusal.
+		if (this.#adapter === "mysql" && actualSize === expectedSize) {
+			unconfirmed?.();
+			return;
+		}
+		// The conditional statement changed no row: a conflict proves the write changed nothing.
+		throw proveRefusal(new SessionWriteConflictError(path, expectedSize, actualSize));
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
