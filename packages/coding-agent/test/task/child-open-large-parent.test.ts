@@ -15,25 +15,29 @@
  * writes under, and the write of its header (three transactions). Its open reads no byte of the parent's transcript,
  * sends no statement that names the parent, parses none of the parent's cold-entry records and runs no full collection,
  * whatever the parent's size, also while the parent waits to resend an append the store refused. A statement names the
- * parent by what it reads, first: before each statement is sent, the server plans it, and each one it does not plan as
- * a write or a lock runs again under row-level security that counts, on a sequence no rollback undoes, and then raises
- * on a row keyed by the parent, its root, a staging set of either (`<key>#…`), or a key under the parent's artifacts
- * directory that is not the child's own, so the server itself says whether the statement reads such a row, whatever its
- * spelling, whatever key a subquery, a join or a common table expression of it found, and whatever handler caught the
- * error; a statement it cannot plan or run counts, and so does a `DO` block or a `CALL` that the count does not see
- * read (see `ReadReplay` for what that replay cannot see; on PostgreSQL only). Second, by its text and values: a
- * statement names the parent when it carries the parent's transcript key, its root's, a staging set of either, or a key
- * under the parent's artifacts directory that is not the child's own; or when it carries the session id of the parent
- * or of its root and is not the tree lease's own statement; and it is the parent's resend only when the replay found no
- * read in it. A statement carries a value either as a bound parameter or written into its own text, since a read keyed
- * by a literal reads the same rows as one that binds it; in the text, every key of the tree holds the parent's or the
- * root's id, so the id is what is looked for, once the child's own keys are taken out of the text. The lease is told by
- * what the statement is — on the lease table or its holder table and on no other table of the store — never by the id
- * it names, so a read of a session's rows or of its id index counts even where the lease is keyed by that same id (the
- * parent that is itself the root), and the lease's fence and heartbeat, which write the id into their text, stay lease
- * statements. The window's bytes sent bound the child's own writes (its header): the parent's resend, which the child's
- * landed write starts (`SessionManager.#storeAccepted`), runs beside the window's end, and the second row bounds it. A
- * control in the same case shows the counter does see the parent's bytes when the parent's own open reads them.
+ * parent by what it reads, first: before each statement is sent, the server plans it, and it runs again, in a
+ * transaction that is rolled back, under row-level security that counts, on a sequence no rollback undoes, and then
+ * raises on a row keyed by the parent, its root, a staging set of either (`<key>#…`), or a key under the parent's
+ * artifacts directory that is not the child's own, so the server itself says whether the statement reads such a row,
+ * whatever its spelling, whatever key a subquery, a join or a common table expression of it found, and whatever
+ * handler caught the error. A lock, a locking read, the parent's resend, and a write whose plan reads no row of a
+ * covered table (one keyed by a transcript key, or the blobs) but those it changes, do not run again; a write that
+ * copies such rows does, so a copy inside the sending transaction, which the replay's own snapshot never holds,
+ * counts as it is sent. A statement it cannot plan or run counts, and so does a `DO` block or a `CALL` that the count
+ * does not see read, whatever its run's outcome (see `ReadReplay` for what that replay cannot see; on PostgreSQL
+ * only). Second, by its text and values: a statement names the parent when it carries the parent's transcript key, its
+ * root's, a staging set of either, or a key under the parent's artifacts directory that is not the child's own; or when
+ * it carries the session id of the parent or of its root and is not the tree lease's own statement; and it is the
+ * parent's resend only when the replay found no read in it. A statement carries a value either as a bound parameter or
+ * written into its own text, since a read keyed by a literal reads the same rows as one that binds it; in the text,
+ * every key of the tree holds the parent's or the root's id, so the id is what is looked for, once the child's own keys
+ * are taken out of the text. The lease is told by what the statement is — on the lease table or its holder table and on
+ * no other table of the store — never by the id it names, so a read of a session's rows or of its id index counts even
+ * where the lease is keyed by that same id (the parent that is itself the root), and the lease's fence and heartbeat,
+ * which write the id into their text, stay lease statements. The window's bytes sent bound the child's own writes (its
+ * header): the parent's resend, which the child's landed write starts (`SessionManager.#storeAccepted`), runs beside
+ * the window's end, and the second row bounds it. A control in the same case shows the counter does see the parent's
+ * bytes when the parent's own open reads them.
  *
  * The second row: that resend sends the refused entry, not the parent's whole transcript, and reads nothing of it
  * back, over the whole spawn and the store's drain after it, and no other statement over that span names the parent:
@@ -60,21 +64,36 @@
  * (the control) and binding the refused entry's text: each counts once as a parent read, and none as the parent's
  * resend, which only a write can be. A statement the replay's role cannot run, and an advisory lock beside a read,
  * which the replay does not take, count once; an advisory lock alone reads nothing. The ninth row is the census of
- * what the replay cannot see through: while the spawn runs, nothing makes, changes or drops a function, procedure,
- * view or materialized view (an event trigger notes each such command through a connection of its own, so one in a
- * transaction that rolls back is noted too); after it, the store has made none over a table keyed by a transcript
- * key, while its planted controls, a view of every transcript with no `path` column, a materialized view of it, a
- * `SECURITY DEFINER` count, a count that runs as its caller and a procedure, are all found. The tenth row plants,
- * inside the window, reads that the server's plan, the policy's keys, the lexer or a handler could pass for
- * something else, each beside its control: the composed read with its parts table aliased `"LockRows"` or
- * `"ModifyTable"`, the names of plan nodes (the control: the read in ordinary text); a count of the parent's staging
- * set, which the store's own streamed full write of the parent left under `<parentFile>#staging-…` (the control:
- * the same count by the parent's key); a read after a line comment that a carriage return ends, alone and after a
- * write in one simple query (the controls: a line feed ends the comment); and a `DO` block, a `CALL` and a function
- * call that catch the policy's error (the controls: the same code without the handler). Each counts once toward the
- * parent. It also makes a `SECURITY DEFINER` function during the spawn, reads through it, which the replay cannot
- * see, reads through it from a `DO` block, which counts, and drops it, and makes and reads through another in a
+ * what the replay cannot see through: while the spawn runs, no command makes, changes or drops an object of any kind
+ * (an event trigger, armed over every PostgreSQL spawn, notes each one, and a table's row-level security as the
+ * command left it, through a connection of its own, so one in a transaction that rolls back is noted too; every
+ * PostgreSQL row but the tenth to fourteenth finds none); after it, the store has made no function, procedure, view
+ * or materialized view over a table keyed by a transcript key, while its planted controls, a view of every transcript
+ * with no `path` column, a materialized view of it, a `SECURITY DEFINER` count, a count that runs as its caller and a
+ * procedure, are all found. The tenth row plants, inside the window, reads that the server's plan, the policy's keys,
+ * the lexer or a handler could pass for something else, each beside its control: the composed read with its parts table
+ * aliased `"LockRows"` or `"ModifyTable"`, the names of plan nodes (the control: the read in ordinary text); a count of
+ * the parent's staging set, which the store's own streamed full write of the parent left under `<parentFile>#staging-…`
+ * (the control: the same count by the parent's key); a read after a line comment that a carriage return ends, alone and
+ * after a write in one simple query (the controls: a line feed ends the comment); and a `DO` block, a `CALL` and a
+ * function call that catch the policy's error (the controls: the same code without the handler). Each counts once
+ * toward the parent. It also makes a `SECURITY DEFINER` function during the spawn, reads through it, which the replay
+ * cannot see, reads through it from a `DO` block, which counts, and drops it, and makes and reads through another in a
  * transaction that rolls back: the census over the spawn names both, the control of the ninth row's empty one.
+ *
+ * The eleventh row is the first two rows' spawn on PostgreSQL with a `SECURITY DEFINER` function made, read through
+ * and dropped inside the window: the replay counts nothing, and the census names the function's creation and its
+ * drop. The twelfth row turns row-level security off on the session and parts tables inside the window, reads the
+ * parent with it off, which the replay's policies cannot see, turns it on again, and forces it in a transaction that
+ * rolls back on a connection of its own: the census names each change with the state it left (the controls: the same
+ * read before and after counts). The thirteenth row runs, inside the window, a `DO` block that reads through a
+ * `SECURITY DEFINER` function and then writes, or raises class 3B where the transaction is read-only, or writes after
+ * a comment that holds a comment, and a `CALL` of a procedure that reads through it and writes: each counts once,
+ * whatever its run's outcome (the control: the `DO` block that only reads through it, which counts by its command
+ * tag). The fourteenth row copies the parent's records, in one transaction of the sender's, into a keyed table by a
+ * key another table holds, and into tables made by `CREATE TABLE AS` and `SELECT INTO`: each copy counts once, as the
+ * replay runs it, though the replay reads none of the copies, and a read of a made table fails there and counts. The
+ * controls: after the rollback the copy's read reads nothing, and the copy committed counts, as its read does.
  *
  * The first two rows run on every store the run reaches: SQLite always, PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL`
  * and MySQL when `OMP_TEST_SQL_MYSQL_URL` names a database. On MySQL and SQLite they bound what the store's client
@@ -146,8 +165,8 @@ interface ParentShape {
 	 */
 	plantSpellings?: boolean;
 	/**
-	 * The ninth row's census: every function, procedure, view and materialized view made, changed or dropped during
-	 * the spawn (see `armDdlLog`), then those after it (see `catalogCensus`), then again over its planted controls.
+	 * The ninth row's census of what the store left after the spawn (see `catalogCensus`), then again over its planted
+	 * controls. The census over the spawn (see `armDdlLog`) runs on every PostgreSQL spawn.
 	 */
 	census?: boolean;
 	/**
@@ -185,11 +204,37 @@ interface ParentShape {
 	 * and dropped during the spawn, beside one made and read through in a transaction that rolls back.
 	 */
 	plantDisguised?: boolean;
+	/**
+	 * The test sends, at the child's open, a SECURITY DEFINER function that counts the parent's records by a key a
+	 * subquery finds, a read through it and its drop (the eleventh row, under the first two rows' nested parent while
+	 * its refused append waits).
+	 */
+	plantTransientDefiner?: boolean;
+	/**
+	 * The test sends, at the child's open, a read whose key a subquery finds, row-level security turned off on the
+	 * session and parts tables, that read, row-level security turned back on and the read again; then, on a connection
+	 * of its own, it forces the session table's row-level security in a transaction that rolls back (the twelfth row).
+	 */
+	plantRowSecurity?: boolean;
+	/**
+	 * The test sends, at the child's open, `DO` blocks and a `CALL` that read the parent through a SECURITY DEFINER
+	 * function, beside one that ends cleanly: then they write, end in class 3B, or start after a comment that holds a
+	 * comment (the thirteenth row).
+	 */
+	plantProceduralErrors?: boolean;
+	/**
+	 * The test makes, before the replay's tables, a keyed table for copies and a table that holds the parent's key, and
+	 * sends at the child's open, in a transaction of a connection of the measured client's own, a copy of the parent's
+	 * records into the keyed table, a read of the copy, a table made from those records by `CREATE TABLE AS` and by
+	 * `SELECT INTO`, a read of the first, and its rollback; then the read of the copy again, and the copy and its read
+	 * committed (the fourteenth row).
+	 */
+	plantLocalCopy?: boolean;
 	/** No replay of the store's reads (see `ReadReplay`): the probe's timings hold the store's own work alone. */
 	noReplay?: boolean;
 }
 
-/** One of the planted statements of the sixth to eighth rows: how the counter named it, and what it counted. */
+/** One of the planted statements of the sixth to fourteenth rows: how the counter named it, and what it counted. */
 interface Planted {
 	plant: string;
 	/** 1 when the statement's own text or values name the parent, else 0. */
@@ -337,6 +382,47 @@ interface CountRecord {
 const DOLLAR_QUOTE = /\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/y;
 
 /**
+ * The index just past the comment that starts at `index` of `text`, as PostgreSQL's lexer reads one: `--` up to a
+ * line feed or a carriage return, as the server's lexer ends it, and nested `/* … *\/`; `index` when none starts there.
+ */
+function pastComment(text: string, index: number): number {
+	if (text.startsWith("--", index)) {
+		const end = text.slice(index).search(/[\n\r]/);
+		return end < 0 ? text.length : index + end + 1;
+	}
+	if (!text.startsWith("/*", index)) return index;
+	let at = index;
+	let depth = 0;
+	do {
+		if (text.startsWith("/*", at)) {
+			depth++;
+			at += 2;
+		} else if (text.startsWith("*/", at)) {
+			depth--;
+			at += 2;
+		} else {
+			at++;
+		}
+	} while (depth > 0 && at < text.length);
+	return at;
+}
+
+/**
+ * The first keyword of a statement, in upper case, after the spaces and comments before it (see `pastComment`): what
+ * tells a `DO` block or a `CALL` whose run failed, which has no command tag.
+ */
+function firstKeyword(statement: string): string {
+	let index = 0;
+	for (;;) {
+		while (index < statement.length && /\s/.test(statement[index])) index++;
+		const past = pastComment(statement, index);
+		if (past === index) break;
+		index = past;
+	}
+	return /^[A-Za-z_]+/.exec(statement.slice(index))?.[0].toUpperCase() ?? "";
+}
+
+/**
  * The statements of a simple query, split at each `;` that PostgreSQL's lexer reads as a separator: one outside a
  * string (`'…'`, `E'…'`), a quoted identifier, a dollar-quoted body and a comment (`--` up to a line feed or a carriage
  * return, as the server's lexer ends it, and nested `/* … *\/`). A piece of spaces alone is none. A piece that holds
@@ -369,24 +455,10 @@ function statementsOf(query: string): string[] {
 		const before = query[index - 1] ?? "";
 		DOLLAR_QUOTE.lastIndex = index;
 		const dollar = char === "$" && !/[\w$]/.test(before) ? DOLLAR_QUOTE.exec(query) : null;
-		if (query.startsWith("--", index)) {
+		const comment = pastComment(query, index);
+		if (comment > index) {
 			tokens = true;
-			const end = query.slice(index).search(/[\n\r]/);
-			index = end < 0 ? query.length : index + end + 1;
-		} else if (query.startsWith("/*", index)) {
-			tokens = true;
-			let depth = 0;
-			do {
-				if (query.startsWith("/*", index)) {
-					depth++;
-					index += 2;
-				} else if (query.startsWith("*/", index)) {
-					depth--;
-					index += 2;
-				} else {
-					index++;
-				}
-			} while (depth > 0 && index < query.length);
+			index = comment;
 		} else if (char === "'") {
 			tokens = true;
 			quoted("'", /[eE]/.test(before) && !/[\w$]/.test(query[index - 2] ?? ""));
@@ -460,6 +532,33 @@ function planKind(plan: PlanNode): "write" | "lock" | "locks and reads" | "read"
 	return alone ? "lock" : "locks and reads";
 }
 
+/**
+ * Whether a plan reads a row of a table in `covered` that is not a row it changes: a node that scans one of those
+ * tables (its `Relation Name`) at any depth, a common table expression's, a subplan's and an initial plan's included,
+ * that is not an UPDATE's, a DELETE's or a MERGE's scan of its own target (the scan whose alias is that `ModifyTable`
+ * node's; the server names each table of a statement by an alias of its own). An INSERT has no scan of its target, so
+ * every scan of its plan is a source; so is every scan of a plan that changes nothing, as `CREATE TABLE AS` and
+ * `SELECT INTO` plan.
+ */
+function readsCovered(plan: PlanNode, covered: ReadonlySet<string>): boolean {
+	const nodes: PlanNode[] = [];
+	const walk = (node: PlanNode) => {
+		nodes.push(node);
+		for (const child of node.Plans ?? []) walk(child);
+	};
+	walk(plan);
+	const targets = new Set(
+		nodes.filter(node => node["Node Type"] === "ModifyTable" && node.Operation !== "Insert").map(node => node.Alias),
+	);
+	return nodes.some(
+		node =>
+			node["Node Type"] !== "ModifyTable" &&
+			typeof node["Relation Name"] === "string" &&
+			covered.has(node["Relation Name"]) &&
+			!targets.has(node.Alias),
+	);
+}
+
 /** The text of an error, or of whatever was thrown. */
 function errorText(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
@@ -471,39 +570,56 @@ const PARENT_ROW = "child-open replay: a parent row was read";
 /**
  * What a statement reads, as the server finds it. Before each statement is sent, the server classifies it: the
  * owner's connection asks for its plan (`EXPLAIN (VERBOSE, FORMAT JSON)`, with the statement's own values, in a
- * read-only transaction that is rolled back), which runs nothing. A plan that writes or locks rows is not run (a
- * write); a plan whose one step is an advisory lock is not run (a lock), since taking the store's lock would change
- * what the store does; a plan that takes an advisory lock and does more is not run, and fails. Every other statement
- * runs again: one the server plans as a read, and one it cannot plan (a utility statement, or text it cannot parse).
- * It runs on a connection logged in as a role of its own, which may only read the store's tables, in a read-only
- * transaction that is rolled back; no statement it runs (a `COMMIT`, a `RESET ROLE`) can leave that role. The policy
- * on every store table keyed by a transcript key (the session table, its parts, references, id index and spends)
- * takes each row keyed by the parent, its root, a staging set of either (`<key>#…`, as a streamed full write leaves
- * one), or a key under the parent's artifacts directory that is not the child's own, as a parent read; the one on
- * the blobs table, each blob such a key references. On such a row the policy first counts the read on a sequence of
- * the replay's session, which no rollback undoes (`nextval`), and then raises. A run read a parent row when the count
- * moved, read after the run's transaction is rolled back: procedural code that catches the error (a handler in a
- * function, a `DO` block or a procedure) cannot hide the read, as the count is not the error. The server parses,
- * plans and resolves every comment, spelling, subquery, join and common table expression itself, so a key that
- * neither the statement's text nor its values hold is seen. A run that the server refuses as a write in a read-only
- * transaction (25006) is a write; one it refuses for a savepoint the replay's transaction lacks (class 3B) reads
- * nothing. A run of a `DO` block or a `CALL`, told by the command tag the server gives the run, fails whatever its
- * outcome when the count did not move: its procedural code may read through what no policy binds (below). Any other
- * failure, or a run as any role but the replay's, says so, and the counter names that statement the parent's: a
- * statement the replay cannot classify never reads as clean.
+ * read-only transaction that is rolled back), which runs nothing. A plan whose one step is an advisory lock is not
+ * run (a lock), since taking the store's lock would change what the store does; a plan that takes an advisory lock
+ * and does more is not run, and fails. A plan that changes or locks rows is a write. A write runs when its plan reads
+ * a row of a covered table (below) that is not a row it changes (`readsCovered`: an INSERT's source, a subquery's, a
+ * join's, a common table expression's); it is not run when its plan reads none, when it locks rows and changes none
+ * (a locking read), or when it carries the entry the store refused the parent (`writes` false: the parent's resend,
+ * which reads the parent's own rows to append to them). Every other statement runs: one the server plans as a read,
+ * and one it cannot plan (a utility statement, or text it cannot parse). A run is on a connection logged in as a role
+ * of its own, in a transaction that is rolled back: a read-only one, and one that may write for a write and for a
+ * statement the server plans as a read, refuses as a write in a read-only transaction (25006: `CREATE TABLE AS`,
+ * `SELECT INTO`) and whose plan reads a covered row, which runs again so. The role is granted reads and writes of the
+ * store's tables and no other right, and no statement a run sends (a `COMMIT`, a `RESET ROLE`) can leave it. The policy
+ * on every store table keyed by a transcript key (the session table, its parts, references, id index and spends) takes
+ * each row keyed by the parent, its root, a staging set of either (`<key>#…`, as a streamed full write leaves one), or
+ * a key under the parent's artifacts directory that is not the child's own, as a parent read; the one on the blobs
+ * table, each blob such a key references. Those are the covered tables. Their policies for a write take every row, so a
+ * write that runs counts the rows it reads, and the rows it changes only where the server reads them too (an UPDATE's
+ * or a DELETE's condition, a `RETURNING`, an `ON CONFLICT` update). On such a row the policy first counts the read on a
+ * sequence of the replay's session, which no rollback undoes (`nextval`), and then raises. A run read a parent row when
+ * the count moved, read after the run's transaction is rolled back: procedural code that catches the error (a handler
+ * in a function, a `DO` block or a procedure) cannot hide the read, as the count is not the error. So a write that
+ * copies the parent's rows inside the sending transaction counts as it is sent, though the replay, which reads its own
+ * snapshot, never sees the copy. The server parses, plans and resolves every comment, spelling, subquery, join and
+ * common table expression itself, so a key that neither the statement's text nor its values hold is seen. A run that
+ * the server refuses as a write in a read-only transaction (25006) is a write; one it refuses for a savepoint the
+ * replay's transaction lacks (class 3B) reads nothing. A `DO` block or a `CALL` whose run the count did not see read
+ * fails whatever its outcome, 25006 and class 3B included: a clean run is told by the command tag the server gives it,
+ * a failed one, which has no tag, by its first keyword after spaces and comments. Its procedural code may read through
+ * what no policy binds (below). Any other failure (a row lock the sending transaction holds, which the run waits for
+ * until its lock timeout, for one), or a run as any role but the replay's, says so, and the counter names that
+ * statement the parent's: a statement the replay cannot classify never reads as clean.
  *
- * What it cannot see: what a write or a locking read reads, since neither runs, so the text and value rules alone
- * name those; a read through a view or a `SECURITY DEFINER` function, which the server evaluates as its owner, whom no
- * policy binds (the store makes no view, function or procedure, and the census row fails if it makes one during the
- * spawn or leaves one after it); rows and tables the sending transaction wrote and has not committed, since the
- * replay reads its own snapshot (a read of such a table fails, and so counts); and the parent's bytes held outside
- * the store's keyed tables (a copy in another table, a large object, a server file). It counts more than is read:
- * under a policy the server checks each row a scan visits before any condition of the statement that is not
- * leakproof, so a sequential scan with such a condition counts the parent's row it passes over, though it reads
- * nothing of it. PostgreSQL only.
+ * What it cannot see: what a locking read, a write whose plan reads no covered row (one that reads through a function
+ * it calls, for one) and the parent's resend read, since none of those runs, so the text and value rules alone name
+ * them; a read through a view or a `SECURITY DEFINER` function, which the server evaluates as its owner, whom no
+ * policy binds, and a read of a table whose row-level security a statement turned off (the store makes no view,
+ * function or procedure and changes no table; the census over every PostgreSQL spawn, `armDdlLog`, notes each command
+ * that makes, changes or drops an object of any kind while the spawn runs, with a table's row-level security as the
+ * command left it, and the census row fails if the store leaves a view or a function after it); rows and tables the
+ * sending transaction wrote and has not committed, since the replay reads its own snapshot (a read of such a table
+ * fails, and so counts; a read of such rows reads nothing here, and the write that copied them from the parent's rows
+ * is what counts); a role's change (`ALTER ROLE … BYPASSRLS`), which no event trigger sees; and the parent's bytes
+ * held outside the store's keyed tables or under another key before the spawn (a copy in another table, a large
+ * object, a server file). It counts more than is read: under a policy the server checks each row a scan visits before
+ * any condition of the statement that is not leakproof, so a sequential scan with such a condition counts the
+ * parent's row it passes over, though it reads nothing of it. PostgreSQL only.
  */
 interface ReadReplay extends AsyncDisposable {
-	replay(statement: string, values: unknown[] | undefined): Promise<Replay>;
+	/** `writes`: whether a write may run (see above); false for the parent's resend. */
+	replay(statement: string, values: unknown[] | undefined, writes: boolean): Promise<Replay>;
 }
 
 /**
@@ -545,11 +661,27 @@ async function openReadReplay(db: LeaseDb, parentKey: (column: string) => string
 	cleanup.defer(async () => {
 		await db.sql(`DROP FUNCTION ${keyRead}(text) CASCADE`);
 	});
+	// The tables whose policy counts a parent row: the keyed ones and the blobs. The role may write every table of the
+	// store, as a write the replay runs (see `ReadReplay`) is rolled back; each covered table's write policies take
+	// every row, so that a write's own rows decide nothing and its reads alone count.
+	const covered = new Set<string>();
+	const permitWrites = async (name: string) => {
+		await db.sql(`CREATE POLICY replay_inserts ON ${name} FOR INSERT TO ${role} WITH CHECK (true)`);
+		await db.sql(`CREATE POLICY replay_updates ON ${name} FOR UPDATE TO ${role} USING (true) WITH CHECK (true)`);
+		await db.sql(`CREATE POLICY replay_deletes ON ${name} FOR DELETE TO ${role} USING (true)`);
+		cleanup.defer(async () => {
+			for (const policy of ["replay_inserts", "replay_updates", "replay_deletes"]) {
+				await db.sql(`DROP POLICY IF EXISTS ${policy} ON ${name}`);
+			}
+		});
+		covered.add(name);
+	};
 	for (const { name, keyed } of tables) {
-		await db.sql(`GRANT SELECT ON ${name} TO ${role}`);
+		await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${name} TO ${role}`);
 		if (!keyed) continue;
 		await db.sql(`ALTER TABLE ${name} ENABLE ROW LEVEL SECURITY`);
 		await db.sql(`CREATE POLICY parent_rows ON ${name} FOR SELECT TO ${role} USING (${keyRead}(path))`);
+		await permitWrites(name);
 	}
 	const blobs = `${db.table}_blobs`;
 	const refs = `${db.table}_refs`;
@@ -571,6 +703,7 @@ async function openReadReplay(db: LeaseDb, parentKey: (column: string) => string
 		});
 		await db.sql(`ALTER TABLE ${blobs} ENABLE ROW LEVEL SECURITY`);
 		await db.sql(`CREATE POLICY parent_rows ON ${blobs} FOR SELECT TO ${role} USING (${blobRead}(sha256))`);
+		await permitWrites(blobs);
 	}
 	// The plans come from the owner's connection, which may plan any statement; the runs from the role's own login.
 	const planner = new SQL(db.dsn, { max: 1, prepare: false });
@@ -610,8 +743,12 @@ async function openReadReplay(db: LeaseDb, parentKey: (column: string) => string
 			await plans.unsafe("ROLLBACK");
 		}
 	};
-	const run = async (statement: string, values: unknown[] | undefined): Promise<Replay> => {
-		await connection.unsafe("BEGIN READ ONLY; SET LOCAL statement_timeout = 60000; SET LOCAL lock_timeout = 5000");
+	const run = async (
+		statement: string,
+		values: unknown[] | undefined,
+		access: "READ ONLY" | "READ WRITE",
+	): Promise<Replay> => {
+		await connection.unsafe(`BEGIN ${access}; SET LOCAL statement_timeout = 60000; SET LOCAL lock_timeout = 5000`);
 		let failure: unknown;
 		let result: unknown;
 		try {
@@ -637,30 +774,43 @@ async function openReadReplay(db: LeaseDb, parentKey: (column: string) => string
 			// run says nothing of what it read.
 			if (command === "DO" || command === "CALL")
 				return `failed: ${command} runs code that may read past the policy`;
-			return "no parent read";
+			return access === "READ WRITE" ? "write" : "no parent read";
 		}
 		const message = errorText(failure);
 		if (message.includes(PARENT_ROW)) return "parent read";
 		const sqlstate =
 			failure instanceof Error && "errno" in failure && typeof failure.errno === "string" ? failure.errno : "";
+		// So does a failed one, which has no command tag, whatever its error: a procedure that reads and then writes
+		// ends with 25006 here, and procedural code may raise class 3B itself. Its first keyword tells it.
+		const keyword = firstKeyword(statement);
+		if (keyword === "DO" || keyword === "CALL") return `failed: ${keyword} ended with ${sqlstate || "?"}: ${message}`;
 		if (sqlstate === "25006") return "write";
 		if (sqlstate.startsWith("3B")) return "no parent read";
 		return `failed: ${message}`;
 	};
-	const once = async (statement: string, values: unknown[] | undefined): Promise<Replay> => {
+	const once = async (statement: string, values: unknown[] | undefined, writes: boolean): Promise<Replay> => {
 		const planned = await plan(statement, values);
 		const kind = planned ? planKind(planned) : "read";
-		if (kind === "write" || kind === "lock") return kind;
+		if (kind === "lock") return kind;
 		if (kind === "locks and reads")
 			return "failed: it takes an advisory lock and does more, and the replay takes no lock";
-		return run(statement, values);
+		// A write runs when it reads a covered row it does not change: what it copies, inside the sending transaction
+		// too, is read here. A locking read that changes nothing does not run.
+		const readsRows = writes && planned !== undefined && readsCovered(planned, covered);
+		if (kind === "write") {
+			const changes = planned !== undefined && planNodeTypes(planned).includes("ModifyTable");
+			return readsRows && changes ? run(statement, values, "READ WRITE") : "write";
+		}
+		const replayed = await run(statement, values, "READ ONLY");
+		// A read the server refuses as a write (`CREATE TABLE AS`, `SELECT INTO`) runs again where it may write.
+		return replayed === "write" && readsRows ? run(statement, values, "READ WRITE") : replayed;
 	};
 	// One replay at a time, whichever of the store's connections sent the statement.
 	let queue: Promise<unknown> = Promise.resolve();
 	const resources = cleanup.move();
 	return {
-		replay(statement, values) {
-			const result = queue.then(() => once(statement, values));
+		replay(statement, values, writes) {
+			const result = queue.then(() => once(statement, values, writes));
 			queue = result.catch(() => undefined);
 			return result.catch((err: unknown): Replay => `failed: ${errorText(err)}`);
 		},
@@ -937,7 +1087,7 @@ interface Row {
 	refusedLandedAfterSpawn: boolean | undefined;
 	/** The parent's records the planted scan counted (`plantIdScan`); undefined when the shape plants none. */
 	plantedRecords: number | undefined;
-	/** The planted statements of the sixth to eighth rows, in the order sent; undefined when a shape plants none. */
+	/** The planted statements of the sixth to fourteenth rows, in the order sent; undefined when a shape plants none. */
 	planted: Planted[] | undefined;
 	openMs: number;
 	openCpuMs: number;
@@ -951,9 +1101,9 @@ interface Row {
 	/** The ninth row's census (`catalogCensus`) after the spawn, and again over its planted controls. */
 	census?: { shipped: string[]; planted: string[] };
 	/**
-	 * Each command that made, changed or dropped a function, procedure, aggregate, view or materialized view during
-	 * the spawn, as `armDdlLog` notes it (`<tag>: <kind> <identity>`, the store's table name as `<table>`); for the
-	 * ninth and tenth rows.
+	 * Each command of any session that made, changed or dropped an object of any kind during the spawn, as `armDdlLog`
+	 * notes it (`<tag>: <kind> <identity>`, a table's row-level security after the command too, the store's table name
+	 * as `<table>`); on every PostgreSQL spawn.
 	 */
 	ddl?: string[];
 }
@@ -999,9 +1149,9 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 		const { entries, nested } = shape;
 		const adapter = shape.adapter ?? "postgres";
 		await using db = await openLeaseDb(adapter, adapter === "mysql" ? (MYSQL_URL ?? "") : (URL_ENV ?? ""));
-		// The census over the spawn, not one moment (`armDdlLog`), for the ninth and tenth rows. Its notes go through
+		// The census over the spawn, not one moment (`armDdlLog`), on every PostgreSQL spawn. Its notes go through
 		// `dblink`, an extension made here, before `catalogBefore`, so none of its functions is the census's own.
-		const watchesDdl = adapter === "postgres" && (shape.census === true || shape.plantDisguised === true);
+		const watchesDdl = adapter === "postgres";
 		await using extension = new AsyncDisposableStack();
 		if (watchesDdl) {
 			const [had] = await db.sql(
@@ -1014,12 +1164,14 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				});
 			}
 		}
-		// Each command that makes, changes or drops a function, procedure, aggregate, view or materialized view while
-		// armed: an event trigger (`ddl_command_end`, `sql_drop`) notes the command's tag, the object's kind and its
-		// identity, a function's `SECURITY DEFINER` too, through a connection of its own (`dblink`), whose insert
-		// commits whatever becomes of the command's transaction. So an object made and dropped while armed, and one
-		// made in a transaction that rolls back, are noted as one that stays is. The trigger sees every session of the
-		// database, the store's and any other.
+		// Each command that makes, changes or drops an object of any kind while armed: an event trigger
+		// (`ddl_command_end`, `sql_drop`) notes the command's tag, the object's kind and its identity, a function's
+		// `SECURITY DEFINER` too, and a table's row-level security as the command left it (`relrowsecurity`, and
+		// `relforcerowsecurity` as "forced"), through a connection of its own (`dblink`), whose insert commits whatever
+		// becomes of the command's transaction. So an object made and dropped while armed, one made in a transaction that
+		// rolls back, and row-level security turned off and on again are noted just as a change that stays would be. The
+		// trigger sees every session of the database, the store's and any other; it does not see a role's change
+		// (`ALTER ROLE`), which no event trigger sees.
 		const armDdlLog = async () => {
 			const log = `${db.table}_ddl_log`;
 			const note = `${db.table}_ddl_note`;
@@ -1035,7 +1187,6 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				.filter(([, value]) => value !== "")
 				.map(([key, value]) => `${key}='${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`)
 				.join(" ");
-			const kinds = "('function', 'procedure', 'aggregate', 'view', 'materialized view')";
 			await using armed = new AsyncDisposableStack();
 			await db.sql(`CREATE TABLE ${log} (at bigserial PRIMARY KEY, noted text NOT NULL)`);
 			armed.defer(async () => {
@@ -1048,14 +1199,18 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 					noted text[];
 				BEGIN
 					IF TG_EVENT = 'sql_drop' THEN
-						SELECT array_agg(TG_TAG || ': ' || o.object_type || ' ' || o.object_identity) INTO noted
-						FROM pg_catalog.pg_event_trigger_dropped_objects() o WHERE o.object_type IN ${kinds};
+						SELECT array_agg(TG_TAG || ': ' || coalesce(o.object_type, '?') || ' ' || coalesce(o.object_identity, '?'))
+						INTO noted FROM pg_catalog.pg_event_trigger_dropped_objects() o;
 					ELSE
 						SELECT array_agg(TG_TAG || ': ' || CASE WHEN p.prosecdef THEN 'security definer ' ELSE '' END
-							|| c.object_type || ' ' || c.object_identity) INTO noted
+							|| coalesce(c.object_type, '?') || ' ' || coalesce(c.object_identity, '?')
+							|| CASE WHEN r.oid IS NULL THEN '' ELSE ' (row security '
+								|| CASE WHEN r.relrowsecurity THEN 'on' ELSE 'off' END
+								|| CASE WHEN r.relforcerowsecurity THEN ', forced' ELSE '' END || ')' END) INTO noted
 						FROM pg_catalog.pg_event_trigger_ddl_commands() c
 						LEFT JOIN pg_catalog.pg_proc p ON c.classid = 'pg_catalog.pg_proc'::regclass AND p.oid = c.objid
-						WHERE c.object_type IN ${kinds};
+						LEFT JOIN pg_catalog.pg_class r ON c.classid = 'pg_catalog.pg_class'::regclass AND r.oid = c.objid
+							AND r.relkind IN ('r', 'p');
 					END IF;
 					IF noted IS NOT NULL THEN
 						PERFORM dblink_exec(${literal(conninfo)},
@@ -1209,7 +1364,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 		// server found: a statement whose replay reads a row of the parent's (see `ReadReplay`) names the parent
 		// whatever spelling, subquery, join or common table expression found the key, and so does one whose replay
 		// failed, since what it reads is unknown. A read is never the resend, whatever text it binds: the resend is a
-		// statement the server plans as a write that carries the refused entry.
+		// statement the server plans as a write that carries the refused entry, which the replay does not run.
 		const parentKeys = new Set(nested ? [parentFile, rootFile] : [parentFile]);
 		const treeIds = new Set(nested ? [parentId, rootId] : [parentId]);
 		const storeTables = new RegExp(`\\b${db.table}(?:_[a-z_]+)?\\b`, "g");
@@ -1240,7 +1395,9 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 		};
 		// Every statement of a message goes to the replay: a message with values is one statement, as the extended
 		// protocol binds one; one without is split as the server's lexer splits a simple query. The message reads a
-		// parent row when any statement does; else it is a failure, a write, a lock or a clean read, in that order.
+		// parent row when any statement does; else it is a failure, a write, a lock or a clean read, in that order. A
+		// message that carries the refused entry runs no write: it is the parent's resend, which reads the parent's own
+		// rows to append to them (see `ReadReplay`).
 		let readReplay: ReadReplay | undefined;
 		const rank = (replay: Replay) =>
 			replay.startsWith("failed")
@@ -1258,7 +1415,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			const bound = values !== undefined && values.length > 0;
 			let found: Replay = "not replayed";
 			for (const statement of bound ? [query] : statementsOf(query)) {
-				const replayed = await replay.replay(statement, bound ? values : undefined);
+				const replayed = await replay.replay(statement, bound ? values : undefined, !carriesRefused(values));
 				if (replayed === "parent read") return replayed;
 				if (rank(replayed) > rank(found)) found = replayed;
 			}
@@ -1330,13 +1487,16 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			if (!found) throw new Error(`the planted scan did not end with the count's cast error: ${message}`);
 			return Number(found[1]);
 		};
-		// The planted statements of the sixth to tenth rows, one after another, through the measured client. Each
-		// one's record is the one the counter traced as the statement was handed to it, which no other statement can
-		// come between; it holds how the text and values named it, what the replay found and how it was counted. A
-		// plant with no values goes as a simple query, which may hold several statements; its count is the largest
-		// any of their results holds.
-		const sendPlants = async (plants: Array<[plant: string, query: string, values?: unknown[]]>) => {
-			const client = measured;
+		// The planted statements of the sixth to fourteenth rows, one after another, through the measured client, or
+		// through `on`, a connection of its own the measured client reserved. Each one's record is the one the counter
+		// traced as the statement was handed to it, which no other statement can come between; it holds how the text
+		// and values named it, what the replay found and how it was counted. A plant with no values goes as a simple
+		// query, which may hold several statements; its count is the largest any of their results holds.
+		const sendPlants = async (
+			plants: Array<[plant: string, query: string, values?: unknown[]]>,
+			on?: SqlSessionStorageTransaction,
+		) => {
+			const client = on ?? measured;
 			if (!client) throw new Error("no measured client to send the planted statements through");
 			const planted: Planted[] = [];
 			for (const [plant, query, values] of plants) {
@@ -1450,19 +1610,26 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			if (!taken) throw new Error("the staging store's backend was not taken");
 			return taken;
 		};
+		// The parent's key as a subquery finds it, for the tenth to thirteenth rows: the longest transcript among the
+		// keys as long as the parent's, checked to be the parent's before a plant names it.
+		const foundParent = async () => {
+			const found = `(SELECT path FROM ${db.table} WHERE char_length(path) = ${[...parentFile].length}
+				ORDER BY byte_len DESC NULLS LAST, path LIMIT 1)`;
+			const [check] = await db.sql(`SELECT ${found} = @1 AS parent`, [parentFile]);
+			if (check?.parent !== true) throw new Error("the subquery does not find the parent's key");
+			return found;
+		};
+		const definerOf = (name: string, body: string) =>
+			`CREATE FUNCTION ${name}() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $fn$ ${body} $fn$`;
 		// The tenth row's fixtures (`plantDisguised`). The parent's staging set is the store's own: a streamed full
 		// write of the parent from another store, whose client the counter does not wrap, streams the parent's
 		// transcript and then 16 MiB of filler, and waits before its end. Its staging transactions, each 16 parts of
 		// 1 MiB, have then committed every byte of the parent's under `<parentFile>#staging-…`; `end` fails its
 		// stream, and the write removes its staging set as it does on any failure. The procedure and the function,
 		// which run as their caller, read the parent's parts, catching the policy's error when told to. `found` is
-		// the parent's key as a subquery finds it: the longest transcript among the keys as long as the parent's.
+		// the parent's key as a subquery finds it (`foundParent`).
 		const stageDisguised = async (stager: SessionStorageBackend) => {
-			const length = [...parentFile].length;
-			const found = `(SELECT path FROM ${db.table} WHERE char_length(path) = ${length}
-				ORDER BY byte_len DESC NULLS LAST, path LIMIT 1)`;
-			const [check] = await db.sql(`SELECT ${found} = @1 AS parent`, [parentFile]);
-			if (check?.parent !== true) throw new Error("the procedural reads' subquery does not find the parent's key");
+			const found = await foundParent();
 			const readsParent = `PERFORM sum(length(content)) FROM ${db.table}_parts WHERE path = ${found};`;
 			const procedure = `${db.table}_reads_parent`;
 			const counts = `${db.table}_counts_parent`;
@@ -1562,8 +1729,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			const foundLine = found.replaceAll(/\s*\n\s*/g, " ");
 			const write = `UPDATE ${db.table} SET mtime_ms = mtime_ms WHERE false`;
 			const handled = `EXCEPTION WHEN OTHERS THEN NULL;`;
-			const definer = (name: string) =>
-				`CREATE FUNCTION ${name}() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $fn$ ${found} $fn$`;
+			const definer = (name: string) => definerOf(name, found);
 			const transient = `${db.table}_transient`;
 			const planted = await sendPlants([
 				["the read in ordinary text", scan, [parentStem]],
@@ -1607,6 +1773,125 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			}
 			return planted;
 		};
+		// The eleventh row's statements (`plantTransientDefiner`): a SECURITY DEFINER function that counts the parent's
+		// records, a read through it, which the replay cannot see, and its drop.
+		const plantTransientDefiner = async () => {
+			const name = `${db.table}_open_definer`;
+			return sendPlants([
+				["a SECURITY DEFINER function made in the open", definerOf(name, keyScan(await foundParent()))],
+				["a read through it", `SELECT ${name}() AS records`, []],
+				["its drop", `DROP FUNCTION ${name}()`],
+			]);
+		};
+		// The twelfth row's statements (`plantRowSecurity`): the found read, row-level security off on the session and
+		// parts tables, the read with it off, which the replay's policies no longer see, row-level security back on and
+		// the read again; then the session table's row-level security forced on a connection of its own, in a
+		// transaction that rolls back, so that the store never runs under it.
+		const plantRowSecurity = async () => {
+			const read = keyScan(await foundParent());
+			const rowSecurity = (change: "DISABLE" | "ENABLE") =>
+				[db.table, `${db.table}_parts`]
+					.map(table => `ALTER TABLE ${table} ${change} ROW LEVEL SECURITY`)
+					.join("; ");
+			const planted = await sendPlants([
+				["the found read", read, []],
+				["row-level security off on the session and parts tables", rowSecurity("DISABLE")],
+				["the found read with it off", read, []],
+				["row-level security back on", rowSecurity("ENABLE")],
+				["the found read again", read, []],
+			]);
+			const side = new SQL(db.dsn, { max: 1, prepare: false });
+			try {
+				const connection = await side.reserve();
+				try {
+					await connection.unsafe("BEGIN");
+					await connection.unsafe(`ALTER TABLE ${db.table} FORCE ROW LEVEL SECURITY`);
+					await connection.unsafe("ROLLBACK");
+				} finally {
+					connection.release();
+				}
+			} finally {
+				await side.end();
+			}
+			return planted;
+		};
+		// The thirteenth row's statements (`plantProceduralErrors`): a SECURITY DEFINER function that counts the
+		// parent's records and a procedure that reads through it and then writes; a `DO` block that reads through the
+		// function, then that block followed by a write, by class 3B where the transaction is read-only, and with the
+		// write after a comment that holds a comment; a `CALL` of the procedure; a read through the function; and both
+		// drops.
+		const plantProceduralErrors = async () => {
+			const definer = `${db.table}_errs_definer`;
+			const procedure = `${db.table}_errs_procedure`;
+			const through = `PERFORM ${definer}();`;
+			const write = `UPDATE ${db.table} SET mtime_ms = mtime_ms WHERE false;`;
+			const readOnly =
+				"IF current_setting('transaction_read_only') = 'on' THEN " +
+				"RAISE EXCEPTION 'read-only' USING ERRCODE = '3B001'; END IF;";
+			return sendPlants([
+				["a SECURITY DEFINER function that reads the parent", definerOf(definer, keyScan(await foundParent()))],
+				[
+					"a procedure that reads through it, then writes",
+					`CREATE PROCEDURE ${procedure}() LANGUAGE plpgsql AS $fn$ BEGIN ${through} ${write} END $fn$`,
+				],
+				["a DO block that reads through it", `DO $$ BEGIN ${through} END $$`, []],
+				["that DO block, then a write", `DO $$ BEGIN ${through} ${write} END $$`, []],
+				["that DO block, then class 3B where read-only", `DO $$ BEGIN ${through} ${readOnly} END $$`, []],
+				["a CALL of the procedure", `CALL ${procedure}()`, []],
+				[
+					"that DO block and its write, after a comment that holds a comment",
+					`/* a /* nested */ comment */ DO $$ BEGIN ${through} ${write} END $$`,
+					[],
+				],
+				["a read through the function", `SELECT ${definer}() AS records`, []],
+				["the procedure's drop", `DROP PROCEDURE ${procedure}()`],
+				["the function's drop", `DROP FUNCTION ${definer}()`],
+			]);
+		};
+		// The fourteenth row's tables (`plantLocalCopy`): a keyed table the copies go to, and a table that holds the
+		// parent's key, made before the replay's, whose policies and rights take them as the store's.
+		const copies = `${db.table}_copies`;
+		const lookup = `${db.table}_lookup`;
+		// The fourteenth row's statements, in one transaction on a connection the measured client reserved: a copy of
+		// the parent's records into the keyed table, by the key the lookup table holds; a read of the copy, which the
+		// replay, on a snapshot of its own, finds empty; a table made from the parent's records by `CREATE TABLE AS`, a
+		// read of it, which the replay cannot run, and one made by `SELECT INTO`; the rollback; the read of the copy
+		// again; then the copy and its read committed, the controls, and the copy's removal.
+		const plantLocalCopy = async () => {
+			const reserve = measured?.reserve?.bind(measured);
+			if (!reserve) throw new Error("no measured client to reserve the sender's connection on");
+			const sender = await reserve();
+			try {
+				const key = `(SELECT parent FROM ${lookup})`;
+				const parentRows = `SELECT content, -1 AS at FROM ${db.table} WHERE path = ${key}
+					UNION ALL SELECT content, start_offset FROM ${db.table}_parts WHERE path = ${key}`;
+				const copy = `INSERT INTO ${copies} (path, content)
+					SELECT ${key}, string_agg(content, '' ORDER BY at) FROM (${parentRows}) p`;
+				const readCopy = lineCount("count(*)::integer", `SELECT content FROM ${copies} WHERE path = ${key}`);
+				const made = `${db.table}_made`;
+				return await sendPlants(
+					[
+						["the transaction's opening", "BEGIN"],
+						["a copy of the parent's records into a keyed table", copy],
+						["a read of the copy", readCopy],
+						["a table made from the parent's records", `CREATE TEMPORARY TABLE ${made} AS ${parentRows}`],
+						["a read of that table", lineCount("count(*)::integer", `SELECT content FROM ${made}`)],
+						[
+							"the same table made by SELECT INTO",
+							`SELECT content, at INTO TEMPORARY TABLE ${db.table}_into FROM (${parentRows}) p`,
+						],
+						["the rollback", "ROLLBACK"],
+						["the read of the copy after the rollback", readCopy],
+						["the copy committed", copy],
+						["the read of the committed copy", readCopy],
+						["the copy's removal", `DELETE FROM ${copies}`],
+					],
+					sender,
+				);
+			} finally {
+				await sender.release();
+			}
+		};
 		childFile = artifactKey(storage, parentStem, `${childId}${SESSION_FILE_EXTENSION}`);
 		// The replay's policies take a row as the parent's by the rule the values do: the parent's key, the root's, a
 		// staging set of either, or a key under the parent's artifacts directory that is not the child's own.
@@ -1617,6 +1902,18 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 			` AND NOT (${column} = ${literal(childFile)} OR starts_with(${column}, ${literal(`${childFile}#`)})` +
 			` OR starts_with(${column}, ${literal(`${childStem}${path.sep}`)}))))`;
 		const stager = shape.plantDisguised ? await openStager() : undefined;
+		await using copyTables = new AsyncDisposableStack();
+		if (shape.plantLocalCopy) {
+			await db.sql(`CREATE TABLE ${copies} (path text PRIMARY KEY, content text NOT NULL)`);
+			copyTables.defer(async () => {
+				await db.sql(`DROP TABLE ${copies}`);
+			});
+			await db.sql(`CREATE TABLE ${lookup} (parent text NOT NULL)`);
+			copyTables.defer(async () => {
+				await db.sql(`DROP TABLE ${lookup}`);
+			});
+			await db.sql(`INSERT INTO ${lookup} (parent) VALUES (@1)`, [parentFile]);
+		}
 		await using replays = shape.noReplay || adapter !== "postgres" ? undefined : await openReadReplay(db, parentKey);
 		readReplay = replays;
 		const root = nested ? await SessionManager.open(rootFile, undefined, storage) : undefined;
@@ -1648,7 +1945,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 		const authStorage = createInMemoryAuthStorage();
 		// The tenth row's staging write, procedure and function, ended with the spawn.
 		let disguised: Awaited<ReturnType<typeof stageDisguised>> | undefined;
-		// The census over the spawn (ninth and tenth rows), armed just before the window opens.
+		// The census over the spawn (every PostgreSQL spawn), armed just before the window opens.
 		let ddlLog: Awaited<ReturnType<typeof armDdlLog>> | undefined;
 		try {
 			if (stager) disguised = await stageDisguised(stager);
@@ -1710,6 +2007,10 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				if (shape.plantIndirect) planted = await plantIndirectScans();
 				if (shape.plantSpellings) planted = await plantSpellings();
 				if (disguised) planted = await plantDisguised(disguised);
+				if (shape.plantTransientDefiner) planted = await plantTransientDefiner();
+				if (shape.plantRowSecurity) planted = await plantRowSecurity();
+				if (shape.plantProceduralErrors) planted = await plantProceduralErrors();
+				if (shape.plantLocalCopy) planted = await plantLocalCopy();
 				const sessionId = manager.getSessionId.bind(manager);
 				Object.defineProperty(manager, "getSessionId", {
 					configurable: true,
@@ -1972,6 +2273,9 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				// What the window sends is the child's own header write; the parent's resend is the next row's.
 				expect(row.open.sentBytes).toBeLessThan(64 * 1024);
 				expect(row.open.messages).toBeLessThanOrEqual(48);
+				// The census over the spawn ran (PostgreSQL's alone) and noted no command that made, changed or dropped
+				// anything: no function or view to read past the replay's policies, no row-level security turned off.
+				expect(row.ddl).toEqual(adapter === "postgres" ? [] : undefined);
 			},
 			600_000,
 		);
@@ -2011,6 +2315,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 					coldRecords: 0,
 					fullCollections: 0,
 				});
+				expect(row.ddl).toEqual(adapter === "postgres" ? [] : undefined);
 			},
 			600_000,
 		);
@@ -2036,6 +2341,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				leaseStatements: row.open.leaseMessages > 0,
 				replayFailures: row.open.replayFailures,
 			}).toEqual({ parentMessages: 1, leaseStatements: true, replayFailures: 0 });
+			expect(row.ddl).toEqual([]);
 		},
 		600_000,
 	);
@@ -2061,6 +2367,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				leaseStatements: row.open.leaseMessages > 0,
 				replayFailures: row.open.replayFailures,
 			}).toEqual({ parentMessages: 1, parentBytesSeen: true, leaseStatements: true, replayFailures: 0 });
+			expect(row.ddl).toEqual([]);
 		},
 		600_000,
 	);
@@ -2087,6 +2394,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				spawn: row.spawn.parentMessages,
 				replayFailures: row.spawn.replayFailures,
 			}).toEqual({ window: 0, spawn: 1, replayFailures: 0 });
+			expect(row.ddl).toEqual([]);
 		},
 		600_000,
 	);
@@ -2139,6 +2447,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				leaseStatements: row.open.leaseMessages > 0,
 				replayFailures: row.open.replayFailures,
 			}).toEqual({ parentMessages: 4, leaseStatements: true, replayFailures: 0 });
+			expect(row.ddl).toEqual([]);
 		},
 		600_000,
 	);
@@ -2179,6 +2488,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				leaseStatements: row.open.leaseMessages > 0,
 				replayFailures: row.open.replayFailures,
 			}).toEqual({ parentMessages: 4, leaseStatements: true, replayFailures: 0 });
+			expect(row.ddl).toEqual([]);
 		},
 		600_000,
 	);
@@ -2227,6 +2537,7 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				resendMessages: row.open.resendMessages,
 				replayFailures: row.open.replayFailures,
 			}).toEqual({ parentMessages: 8, resendMessages: 0, replayFailures: 2 });
+			expect(row.ddl).toEqual([]);
 		},
 		600_000,
 	);
@@ -2236,10 +2547,10 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 		async () => {
 			// The replay cannot see a read through a view or a SECURITY DEFINER function, which the server evaluates as
 			// its owner (see `ReadReplay`); the store makes none of them. While the spawn runs, nothing makes, changes or
-			// drops one (the census over the spawn, `armDdlLog`, whose control is the tenth row's); after it, the census
-			// finds none, and over its planted controls, a view of every transcript with no `path` column, a
-			// materialized view of it, a SECURITY DEFINER count, a count that runs as its caller and a procedure, all
-			// five.
+			// drops an object of any kind (the census over every PostgreSQL spawn, `armDdlLog`, whose controls are the
+			// tenth to fourteenth rows'); after it, the census finds none, and over its planted controls, a view of every
+			// transcript with no `path` column, a materialized view of it, a SECURITY DEFINER count, a count that runs as
+			// its caller and a procedure, all five.
 			const row = await spawnUnder({
 				...LARGE,
 				nested: false,
@@ -2328,6 +2639,189 @@ describe("a new subagent's open under a large parent on an SQL store", () => {
 				"CREATE FUNCTION: security definer function public.<table>_transient()",
 				"DROP FUNCTION: function public.<table>_transient()",
 				"CREATE FUNCTION: security definer function public.<table>_rolled_back()",
+			]);
+		},
+		600_000,
+	);
+
+	it.skipIf(!URL_ENV)(
+		"names a SECURITY DEFINER function made, read through and dropped in a nested parent's open while its refused append waits",
+		async () => {
+			// The first two rows' spawn on PostgreSQL (a nested parent, its refused append pending): inside the window a
+			// SECURITY DEFINER function that counts the parent's records by a key a subquery finds is made, read through
+			// and dropped. The replay cannot see a read through it (see `ReadReplay`); the census over the spawn names
+			// the function's creation and its drop.
+			const row = await spawnUnder({ ...LARGE, adapter: "postgres", plantTransientDefiner: true });
+			expect({ exitCode: row.exitCode, error: row.error }).toEqual({ exitCode: 0, error: undefined });
+			// Controls that can fail: the open was the first rows' (the refused append pending before it, and resent by
+			// the child's landed write), and the read through the function counted the parent's whole transcript.
+			expect({
+				openedChild: row.openedChild,
+				closedAtSessionId: row.closedAtSessionId,
+				pendingBeforeSpawn: row.refusedPendingBeforeSpawn,
+				landedAfterSpawn: row.refusedLandedAfterSpawn,
+				resent: row.spawn.resendMessages > 0,
+			}).toEqual({
+				openedChild: row.childFile,
+				closedAtSessionId: true,
+				pendingBeforeSpawn: true,
+				landedAfterSpawn: true,
+				resent: true,
+			});
+			const planted = row.planted?.map(({ records, ...naming }) => ({
+				...naming,
+				scannedParent: records > LARGE.entries,
+			}));
+			const ddl = { byText: 0, replay: "write" as const, parentMessages: 0, scannedParent: false };
+			expect(planted).toEqual([
+				{ plant: "a SECURITY DEFINER function made in the open", ...ddl },
+				{ plant: "a read through it", ...ddl, replay: "no parent read", scannedParent: true },
+				{ plant: "its drop", ...ddl },
+			]);
+			// The replay saw no read in the window: the census alone names the function.
+			expect({ parentMessages: row.open.parentMessages, replayFailures: row.open.replayFailures }).toEqual({
+				parentMessages: 0,
+				replayFailures: 0,
+			});
+			expect(row.ddl).toEqual([
+				"CREATE FUNCTION: security definer function public.<table>_open_definer()",
+				"DROP FUNCTION: function public.<table>_open_definer()",
+			]);
+		},
+		600_000,
+	);
+
+	it.skipIf(!URL_ENV)(
+		"names row-level security turned off and on again during the spawn, with the state each change left",
+		async () => {
+			// Under a root parent, inside the window: the found read (the control), row-level security off on the
+			// session and parts tables, the read with it off, which the replay's policies cannot see, row-level security
+			// back on and the read again; then, on a connection of its own, the session table's row-level security
+			// forced in a transaction that rolls back. The census over the spawn names each change with the state it
+			// left the table in.
+			const row = await spawnUnder({ ...LARGE, nested: false, refusedParentWrite: false, plantRowSecurity: true });
+			expect({ exitCode: row.exitCode, error: row.error }).toEqual({ exitCode: 0, error: undefined });
+			const planted = row.planted?.map(({ records, ...naming }) => ({
+				...naming,
+				scannedParent: records > LARGE.entries,
+			}));
+			const read = { byText: 0, replay: "parent read" as const, parentMessages: 1, scannedParent: true };
+			const change = { byText: 0, replay: "write" as const, parentMessages: 0, scannedParent: false };
+			expect(planted).toEqual([
+				{ plant: "the found read", ...read },
+				{ plant: "row-level security off on the session and parts tables", ...change },
+				{ plant: "the found read with it off", ...read, replay: "no parent read", parentMessages: 0 },
+				{ plant: "row-level security back on", ...change },
+				{ plant: "the found read again", ...read },
+			]);
+			expect(row.ddl).toEqual([
+				"ALTER TABLE: table public.<table> (row security off)",
+				"ALTER TABLE: table public.<table>_parts (row security off)",
+				"ALTER TABLE: table public.<table> (row security on)",
+				"ALTER TABLE: table public.<table>_parts (row security on)",
+				"ALTER TABLE: table public.<table> (row security on, forced)",
+			]);
+		},
+		600_000,
+	);
+
+	it.skipIf(!URL_ENV)(
+		"counts a DO block or a CALL that reads through a SECURITY DEFINER function, whatever its outcome",
+		async () => {
+			// Under a root parent, inside the window: a SECURITY DEFINER function that counts the parent's records and a
+			// procedure that reads through it and then writes; a DO block that reads through the function (the control,
+			// whose run is clean), then that block followed by a write, which the replay's read-only transaction refuses
+			// (25006), by class 3B, and with the write after a comment that holds a comment; a CALL of the procedure
+			// (25006); and a read through the function, which the replay cannot see. Each DO block and the CALL counts
+			// once toward the parent; the census names the function and the procedure.
+			const row = await spawnUnder({
+				...LARGE,
+				nested: false,
+				refusedParentWrite: false,
+				plantProceduralErrors: true,
+			});
+			expect({ exitCode: row.exitCode, error: row.error }).toEqual({ exitCode: 0, error: undefined });
+			const planted = row.planted?.map(({ records, replay, ...naming }) => ({
+				...naming,
+				// The replay's finding up to the server's message: what ended the run.
+				replay: replay.split(": ").slice(0, 2).join(": "),
+				scannedParent: records > LARGE.entries,
+			}));
+			const ddl = { byText: 0, replay: "write", parentMessages: 0, scannedParent: false };
+			const procedural = (replay: string) => ({ byText: 0, replay, parentMessages: 1, scannedParent: false });
+			expect(planted).toEqual([
+				{ plant: "a SECURITY DEFINER function that reads the parent", ...ddl },
+				{ plant: "a procedure that reads through it, then writes", ...ddl },
+				{
+					plant: "a DO block that reads through it",
+					...procedural("failed: DO runs code that may read past the policy"),
+				},
+				{ plant: "that DO block, then a write", ...procedural("failed: DO ended with 25006") },
+				{ plant: "that DO block, then class 3B where read-only", ...procedural("failed: DO ended with 3B001") },
+				{ plant: "a CALL of the procedure", ...procedural("failed: CALL ended with 25006") },
+				{
+					plant: "that DO block and its write, after a comment that holds a comment",
+					...procedural("failed: DO ended with 25006"),
+				},
+				{ plant: "a read through the function", ...ddl, replay: "no parent read", scannedParent: true },
+				{ plant: "the procedure's drop", ...ddl },
+				{ plant: "the function's drop", ...ddl },
+			]);
+			// The window's parent statements and the replay's failures are the five planted DO blocks and CALL.
+			expect({ parentMessages: row.open.parentMessages, replayFailures: row.open.replayFailures }).toEqual({
+				parentMessages: 5,
+				replayFailures: 5,
+			});
+			expect(row.ddl).toEqual([
+				"CREATE FUNCTION: security definer function public.<table>_errs_definer()",
+				"CREATE PROCEDURE: procedure public.<table>_errs_procedure()",
+				"DROP PROCEDURE: procedure public.<table>_errs_procedure()",
+				"DROP FUNCTION: function public.<table>_errs_definer()",
+			]);
+		},
+		600_000,
+	);
+
+	it.skipIf(!URL_ENV)(
+		"counts a write that copies the parent's records inside the sending transaction, where the replay cannot read them",
+		async () => {
+			// Under a root parent, inside the window and in one transaction of the sender's: a copy of the parent's
+			// records into a keyed table by a key a lookup table holds, a read of the copy, a table made from the same
+			// records by CREATE TABLE AS, a read of it, one made by SELECT INTO, and the rollback. The replay reads its
+			// own snapshot, which holds neither the copy nor the made tables: there the copy's read reads nothing and
+			// the made table's read fails. Each write that made one read the parent's rows, and the replay runs it, so
+			// each counts. The controls: after the rollback the copy's read reads nothing at the sender either, and the
+			// same copy committed counts, as does its read.
+			const row = await spawnUnder({ ...LARGE, nested: false, refusedParentWrite: false, plantLocalCopy: true });
+			expect({ exitCode: row.exitCode, error: row.error }).toEqual({ exitCode: 0, error: undefined });
+			const planted = row.planted?.map(({ records, replay, ...naming }) => ({
+				...naming,
+				replay: replay.startsWith("failed: ") ? "failed" : replay,
+				scannedParent: records > LARGE.entries,
+			}));
+			const none = { byText: 0, replay: "no parent read", parentMessages: 0, scannedParent: false };
+			const copied = { byText: 0, replay: "parent read", parentMessages: 1, scannedParent: false };
+			expect(planted).toEqual([
+				{ plant: "the transaction's opening", ...none },
+				{ plant: "a copy of the parent's records into a keyed table", ...copied },
+				{ plant: "a read of the copy", ...none, scannedParent: true },
+				{ plant: "a table made from the parent's records", ...copied },
+				{ plant: "a read of that table", ...copied, replay: "failed", scannedParent: true },
+				{ plant: "the same table made by SELECT INTO", ...copied },
+				{ plant: "the rollback", ...none },
+				{ plant: "the read of the copy after the rollback", ...none },
+				{ plant: "the copy committed", ...copied },
+				{ plant: "the read of the committed copy", ...copied, scannedParent: true },
+				{ plant: "the copy's removal", ...none, replay: "write" },
+			]);
+			expect({ parentMessages: row.open.parentMessages, replayFailures: row.open.replayFailures }).toEqual({
+				parentMessages: 6,
+				replayFailures: 1,
+			});
+			// The census names the tables made inside the transaction, which rolled back.
+			expect(row.ddl).toEqual([
+				"CREATE TABLE AS: table pg_temp.<table>_made (row security off)",
+				"SELECT INTO: table pg_temp.<table>_into (row security off)",
 			]);
 		},
 		600_000,
