@@ -1181,7 +1181,8 @@ describe("the gate's late-note baseline and what it reads", () => {
 					lateNote,
 				);
 
-				for (const extra of [{}, { GIT_NO_REPLACE_OBJECTS: "1" }]) {
+				const environments: Record<string, string>[] = [{}, { GIT_NO_REPLACE_OBJECTS: "1" }];
+				for (const extra of environments) {
 					const checked = await runFormatter(repoRoot, ["--check"], extra);
 
 					expect(checked.exitCode).toBe(1);
@@ -1195,9 +1196,9 @@ describe("the gate's late-note baseline and what it reads", () => {
 		// UTF-16LE writes this ASCII text with a NUL in every other byte, which is valid UTF-8;
 		// ISO-8859-1 writes the é of this note as one byte, which is not.
 		const accented = withLateNote.replace(lateNote, "- A note added after the release went out, for the café.");
-		for (const [encoding, committedText] of [
-			["UTF-16LE", withLateNote],
-			["ISO-8859-1", accented],
+		for (const [encoding, bytesOf, committedText] of [
+			["UTF-16LE", "utf16le", withLateNote],
+			["ISO-8859-1", "latin1", accented],
 		] as const) {
 			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
 				await Bun.write(file, committedText);
@@ -1210,8 +1211,8 @@ describe("the gate's late-note baseline and what it reads", () => {
 				await git("checkout", "HEAD", "--", changelogPath);
 				const before = await Bun.file(file).bytes();
 				// The instrument: the file on disk is the committed text in that encoding, and git sees it as HEAD's.
-				expect(new TextDecoder(encoding, { fatal: true }).decode(before)).toBe(committedText);
-				expect(before).not.toEqual(new TextEncoder().encode(committedText));
+				expect(Buffer.from(before).equals(Buffer.from(committedText, bytesOf))).toBe(true);
+				expect(Buffer.from(before).equals(Buffer.from(committedText, "utf8"))).toBe(false);
 				expect((await git("hash-object", `--path=${changelogPath}`, changelogPath)).text().trim()).toBe(
 					(await git("rev-parse", `HEAD:${changelogPath}`)).text().trim(),
 				);
