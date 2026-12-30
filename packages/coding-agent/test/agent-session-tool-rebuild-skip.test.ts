@@ -861,7 +861,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
 		// An unmount whose rebuild renders the catalog without the command needs no notice either.
 		await session.refreshMCPTools([SEARCH]);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("fourth");
 		expect(session.systemPrompt.join("\n")).not.toContain(FETCH.name);
 		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);

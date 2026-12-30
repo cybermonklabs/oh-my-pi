@@ -1919,7 +1919,7 @@ describe("AgentSession retry fallback", () => {
 			current.subscribe(event => {
 				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
 			});
-			await current.refreshBaseSystemPrompt();
+			await current.proposeHeadRefresh();
 			if (scenario === "later dequeue hook" || heldSettings) {
 				agent.addBeforeQueuedMessageDequeueHook(async () => {
 					laterHookStarted.resolve();
@@ -2629,7 +2629,7 @@ describe("AgentSession retry fallback", () => {
 				},
 			});
 			session = current;
-			await current.refreshBaseSystemPrompt();
+			await current.proposeHeadRefresh();
 			vi.spyOn(current, "getContextUsage").mockReturnValue({ tokens: 1_000, contextWindow: 200_000, percent: 0.5 });
 			if (source === "frame-rescue-queued-message")
 				vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);

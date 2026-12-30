@@ -684,7 +684,7 @@ describe("queued user delivery policy", () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<string>();
 		const task = "keep the existing owner";
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		manager.appendSessionInit({ systemPrompt: [base], task: "seed task", tools: [] });
 		const gate = vi.fn();
 		const remove = agent.addBeforeModelCall(gate);
@@ -697,7 +697,7 @@ describe("queued user delivery policy", () => {
 		try {
 			await entered.promise;
 			base = "new base draft";
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			expect(requests).toEqual([]);
 		} finally {
 			release.resolve("test-key");
@@ -760,7 +760,7 @@ describe("queued user delivery policy", () => {
 	it("stamps the updated native base even when untagged credentials throw", async () => {
 		const { agent, manager, requests } = setup(undefined, async () => ({ systemPrompt: ["current base"] }));
 		manager.appendSessionInit({ systemPrompt: BASE, task: "seed task", tools: [] });
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		agent.getApiKey = () => () => {
 			throw new Error("credential lookup failed");
 		};
@@ -780,7 +780,7 @@ describe("queued user delivery policy", () => {
 	it("records accepted companions once when the staged session stamp throws", async () => {
 		const { agent, manager, requests } = setup(undefined, async () => ({ systemPrompt: ["staged base"] }));
 		manager.appendSessionInit({ systemPrompt: BASE, task: "seed task", tools: [] });
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		const stamp = vi.spyOn(manager, "appendSessionInit").mockImplementation(() => {
 			throw new Error("session stamp failed");
 		});
@@ -918,7 +918,7 @@ describe("queued user delivery policy", () => {
 				.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE),
 		).toHaveLength(1);
 
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("keep using the recovered context");
 		expect(fx.recalls()).toBe(2);
 		expect(fx.requests[2]?.systemPrompt).toEqual(originalPrompt);
