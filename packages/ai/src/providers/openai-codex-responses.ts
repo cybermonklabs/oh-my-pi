@@ -4867,8 +4867,9 @@ export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>):
 	if (readerCode !== undefined && AIError.isCyberPolicyRefusal({ code: readerCode })) {
 		return false;
 	}
-	// A frame the reader could not read to its end may hold a refusal, so it is not replayed.
-	if (failure?.unread) {
+	// A frame the reader could not read to its end may hold a refusal, so it is not replayed: the transports hold
+	// the same body (`bodyNamesCyberPolicyRefusal`), with or without an error object in the frame.
+	if (AIError.bodyRefusalVerdict(rawEvent) === "unknown") {
 		return false;
 	}
 	// The reader's server-error code is retryable wherever the frame carries it: `response.status_details.error`

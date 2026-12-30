@@ -1084,3 +1084,107 @@ describe("a refusal code anywhere in the body, and the same answer on every path
 		});
 	});
 });
+
+// A reply that reports completion and carries no error is no failure, whatever its own content says. A relayed
+// body is read as JSON (an object or an array) or, when it is no JSON, as the provider's words; the refusal code
+// in a code position counts in any string. A Codex frame the reader holds is not replayed.
+describe("a completed reply's own content, a relayed array or text, and a frame the reader holds", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+
+	/** A completed search reply, as OpenAI's Responses API returns one, with `extra` beside its fields. */
+	const completedSearch = (extra: Record<string, unknown>) => ({
+		id: "resp_search",
+		status: "completed",
+		error: null,
+		output: [
+			{ type: "web_search_call", status: "completed", action: { type: "search", query: "release notes" } },
+			{ type: "message", content: [{ type: "output_text", text: "The notes are available." }] },
+		],
+		...extra,
+	});
+
+	it.each([
+		["a metadata code that names a server error", completedSearch({ metadata: { code: "server_error" } })],
+		["a metadata code that names the refusal", completedSearch({ metadata: { code: "cyber_policy" } })],
+		[
+			"an output item whose own code is internal_error",
+			completedSearch({ output: [{ type: "mcp_call", id: "mcp_1", name: "lookup", code: "internal_error" }] }),
+		],
+		[
+			"an MCP call item whose error says the refusal",
+			completedSearch({ output: [{ type: "mcp_call", id: "mcp_1", name: "lookup", output: null, error: REFUSAL }] }),
+		],
+	])("reads a completed reply with %s as no failure", (_case, body) => {
+		expect(responseFailure(body)).toBeUndefined();
+		expect(AIError.bodyRefusalVerdict(JSON.stringify(body))).toBe("none");
+	});
+
+	// Controls: a completed reply with an error, and a failed reply, are failures with their codes.
+	it("reads a completed reply with an error, and a failed reply, as failures (control)", () => {
+		expect(responseFailure(completedSearch({ error: { code: "server_error", message: "x" } }))).toEqual({
+			code: "server_error",
+		});
+		expect(responseFailure(completedSearch({ status: "failed", error: { code: "cyber_policy" } }))).toEqual({
+			code: "cyber_policy",
+		});
+	});
+
+	/** An OpenRouter envelope with the gateway's own `code` that relays `raw` in its metadata. */
+	const relayed = (raw: string, code: unknown = "server_error") => ({
+		error: { code, message: "Provider returned error", metadata: { raw, provider_name: "OpenAI" } },
+	});
+
+	it.each([
+		["a relayed JSON array that names the refusal", relayed(JSON.stringify([{ code: "cyber_policy" }]))],
+		["a relayed JSON array that says the refusal", relayed(JSON.stringify([{ message: REFUSAL }]), 502)],
+		["a relayed text that names the refusal code", relayed("upstream answered: code=cyber_policy", 502)],
+		["a relayed text that says the refusal", relayed(REFUSAL, 502)],
+		[
+			"a string outside the message keys that names the refusal code",
+			{ error: { code: "upstream_error", message: "Upstream rejected.", reason: "Rejected (code=cyber_policy)." } },
+		],
+	])("names the refusal in %s", (_case, body) => {
+		expect(responseErrorCode(body)).toBe("cyber_policy");
+		expect(AIError.bodyRefusalVerdict(JSON.stringify(body))).toBe("refusal");
+	});
+
+	// Controls: the same shapes with no refusal keep their codes and refuse nothing.
+	it.each([
+		["a relayed JSON array of server errors", relayed(JSON.stringify([{ code: "server_error" }])), "server_error"],
+		["a relayed text with no refusal", relayed("upstream timed out", 502), undefined],
+		[
+			"a string outside the message keys with no refusal",
+			{ error: { code: "upstream_error", message: "Upstream failed.", reason: "Upstream timed out." } },
+			"upstream_error",
+		],
+	])("keeps %s (control)", (_case, body, code) => {
+		expect(responseErrorCode(body)).toBe(code);
+		expect(AIError.bodyRefusalVerdict(body)).toBe("none");
+	});
+
+	/** A failed Codex frame whose `response.error` is `error`, with a diagnostic under `wrappers` relays. */
+	function codexFrame(wrappers: number, error: unknown) {
+		let diagnostic: object = { diagnostic: "Additional provider information." };
+		for (let level = 0; level < wrappers; level++) diagnostic = { relay: diagnostic };
+		return {
+			type: "response.failed",
+			message: "Temporary failure while processing your request.",
+			response: { status: "failed", error, diagnostic },
+		};
+	}
+
+	// The transports hold a frame the reader could not read to its end, so Codex does not replay it either, with
+	// or without an error object; the same frame one level shallower is read in full and replays.
+	it.each([
+		["read in full (control)", 30, null, false, true],
+		["past the bound, with an error object (control)", 31, {}, true, false],
+		["past the bound, with no error object", 31, null, true, false],
+	])("agrees with the body reader on a codeless failed frame %s", (_case, wrappers, error, held, retryable) => {
+		const frame = codexFrame(wrappers, error);
+		expect({
+			held: AIError.bodyNamesCyberPolicyRefusal(frame),
+			retryable: isRetryableCodexFailureEvent(frame),
+			streamErrorRetryable: createCodexProviderStreamError(frame).retryable,
+		}).toStrictEqual({ held, retryable, streamErrorRetryable: retryable });
+	});
+});

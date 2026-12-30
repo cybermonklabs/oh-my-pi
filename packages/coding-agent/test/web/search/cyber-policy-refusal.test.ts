@@ -271,6 +271,55 @@ describe("the failure an OpenAI grounded search raises", () => {
 		expect((failure as SearchProviderError).code).toBeUndefined();
 	});
 
+	// A reply that completed with no error is a result, whatever codes its own metadata names.
+	it.each([
+		["a metadata code that names nothing (control)", "search_result"],
+		["a metadata code that names a server error", "server_error"],
+		["a metadata code that names the refusal", "cyber_policy"],
+	])("returns the answer and sources of a completed reply with %s", async (_case, code) => {
+		const result = await searchOpenAIResponses(
+			params(() =>
+				Response.json(
+					{
+						id: "resp_search",
+						status: "completed",
+						error: null,
+						metadata: { code },
+						output: [
+							{
+								type: "web_search_call",
+								status: "completed",
+								action: { type: "search", query: "q", sources: [{ url: "https://source.example.test/notes" }] },
+							},
+							{ type: "message", content: [{ type: "output_text", text: "The notes are available." }] },
+						],
+					},
+					{ status: 200 },
+				),
+			),
+		);
+
+		expect(result).toMatchObject({
+			answer: "The notes are available.",
+			sources: [{ url: "https://source.example.test/notes" }],
+		});
+	});
+
+	// Control: the same code in the reply's error is the failure.
+	it("rejects a reply whose error names a server error (control)", async () => {
+		const failure = await searchOpenAIResponses(
+			params(() =>
+				Response.json(
+					{ id: "resp_failed", status: "failed", output: [], error: { code: "server_error", message: "x" } },
+					{ status: 200 },
+				),
+			),
+		).catch((error: unknown) => error);
+
+		expect(failure).toBeInstanceOf(SearchProviderError);
+		expect((failure as SearchProviderError).code).toBe("server_error");
+	});
+
 	// An HTTP error's message names its body's `type`, `code` and `param` only when each is a value this provider
 	// knows; any other value (a credential or a private id can look like a machine token) stays out of it, and the
 	// code stays on the error's `code` field.

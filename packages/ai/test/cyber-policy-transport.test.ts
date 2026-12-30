@@ -782,6 +782,11 @@ describe("the wire and a refusal anywhere in the body", () => {
 		return sent;
 	}
 
+	/** An OpenRouter envelope with the gateway's own `code` that relays `raw` in its metadata. */
+	const relayed = (raw: string, code: unknown = "server_error") => ({
+		error: { code, message: "Provider returned error", metadata: { raw, provider_name: "OpenAI" } },
+	});
+
 	it.each([
 		["an errors array", { errors: [{ code: "cyber_policy", message: "Request rejected." }] }, 1],
 		["an error array", { success: false, error: [{ code: "cyber_policy", message: "Request rejected." }] }, 1],
@@ -832,6 +837,22 @@ describe("the wire and a refusal anywhere in the body", () => {
 			3,
 		],
 		["an ordinary server error (control)", { error: { code: "server_error", message: "Upstream unavailable." } }, 3],
+		["a refusal relayed as a JSON array", relayed(JSON.stringify([{ code: "cyber_policy" }])), 1],
+		["a relayed JSON array that says the refusal", relayed(JSON.stringify([{ message: SENTENCE }]), 502), 1],
+		["a server error relayed as a JSON array (control)", relayed(JSON.stringify([{ code: "server_error" }])), 3],
+		["a relayed text that names the refusal code", relayed("upstream answered: code=cyber_policy", 502), 1],
+		["a relayed text that says the refusal", relayed(SENTENCE, 502), 1],
+		["a relayed text with no refusal (control)", relayed("upstream timed out", 502), 3],
+		[
+			"a reason that names the refusal code",
+			{ error: { code: "upstream_error", message: "Upstream rejected.", reason: "Rejected (code=cyber_policy)." } },
+			1,
+		],
+		[
+			"a reason with no refusal (control)",
+			{ error: { code: "upstream_error", message: "Upstream failed.", reason: "Upstream timed out." } },
+			3,
+		],
 	])("sends a 500 that carries %s %i time(s)", async (_label, body, expected) => {
 		expect(await sends(body)).toBe(expected);
 	});
