@@ -10,13 +10,17 @@ const gate = gateCommit(leaseTable, mode === "detached");
 const owner = await SqlSessionStorage.create({ client: gate.wrap(client), table, leaseTable, claims: true });
 const giveUp = owner.claimSession?.(ID, FILE);
 if (!giveUp) throw new Error("UNKNOWN: no optimistic claim was registered");
-const write = owner.writeText(FILE, HEADER).then(() => "written", (err: Error) => err.message);
+const write = owner.writeText(FILE, HEADER).then(
+	() => "written",
+	(err: Error) => err.message,
+);
 await mustObserve(gate.committed.promise, "child's server COMMIT");
 const outcome = await write;
 const rows = await client.unsafe(`SELECT holder FROM ${leaseTable}`);
 if (rows.length !== 1) throw new Error("UNKNOWN: before exit the child could not see its committed lease");
 if (mode === "detached") {
-	if (!outcome.includes("did not answer within its bound")) throw new Error(`UNKNOWN: unexpected write outcome: ${outcome}`);
+	if (!outcome.includes("did not answer within its bound"))
+		throw new Error(`UNKNOWN: unexpected write outcome: ${outcome}`);
 	giveUp();
 	// Let the ordinary release settle while the transaction's reply remains withheld. The delayed reply
 	// then arrives inside the exit cleanup budget, but after a process with no hook would already exit.

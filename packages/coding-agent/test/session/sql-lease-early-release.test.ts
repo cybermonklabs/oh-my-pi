@@ -71,7 +71,7 @@ for (const leg of ["early", "late"] as const) {
 					const unsafe: SqlSessionStorageTransaction["unsafe"] = async (sql, values) => {
 						behind(sql);
 						claimTx ||= isClaim(sql);
-						const mine = claimTx && sql === "COMMIT" && !trapped;
+						const mine = claimTx && /^COMMIT\b/.test(sql) && !trapped;
 						if (mine) {
 							trapped = true;
 							holding = true;

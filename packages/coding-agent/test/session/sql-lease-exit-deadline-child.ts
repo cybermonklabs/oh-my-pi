@@ -7,6 +7,11 @@
  * which nothing asynchronous runs. `keepalive-exit` and `keepalive-late-exit` run that never-settling callback in
  * a keep-alive `postmortem.cleanup()`, which leaves the exit-only release to an exit pass after it, and exit by a
  * bare `process.exit` while it runs; the second takes its lease inside the callback, while that pass runs.
+ * `keepalive-afterothers-exit` does the same where the callback that never settles is an `afterOthers` one that
+ * is not exit-only, so the pass's other callbacks have settled and its `afterOthers` callbacks have started.
+ * `keepalive-sigterm` (with `-<ms>`, that long after the keep-alive pass started) and `keepalive-quit` install the
+ * process handlers, which arm the kernel's alarm, and exit by SIGTERM or `postmortem.exitAfterCleanup` while that
+ * pass runs: the exit pass they reserve keeps the keep-alive pass's deadline.
  */
 import { SQL } from "bun";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -30,10 +35,22 @@ async function holdLease(): Promise<void> {
 }
 
 const late = mode === "late-stalled" || mode === "keepalive-late-exit";
-const keepAlive = mode === "keepalive-exit" || mode === "keepalive-late-exit";
+const keepAlive = mode.startsWith("keepalive-");
+const signalAt = /^keepalive-sigterm(?:-(\d+))?$/.exec(mode);
 const started = Promise.withResolvers<void>();
 if (!late) await holdLease();
-if (mode !== "process-exit") {
+if (mode === "keepalive-afterothers-exit") {
+	postmortem.register("sql-lease-exit-deadline-plain", () => undefined);
+	postmortem.register(
+		"sql-lease-exit-deadline-after-others",
+		async () => {
+			console.log("SQL-LEASE-EXIT-DEADLINE earlier dispose started");
+			started.resolve();
+			await Promise.withResolvers<void>().promise;
+		},
+		{ afterOthers: true },
+	);
+} else if (mode !== "process-exit") {
 	postmortem.register("sql-lease-exit-deadline-dispose", async () => {
 		if (late) await holdLease();
 		console.log("SQL-LEASE-EXIT-DEADLINE earlier dispose started");
@@ -41,11 +58,18 @@ if (mode !== "process-exit") {
 		if (mode !== "returns") await Promise.withResolvers<void>().promise;
 	});
 }
+if (signalAt || mode === "keepalive-quit") postmortem.installProcessHandlers();
 if (keepAlive) {
 	void postmortem.cleanup();
 	await started.promise;
 }
 console.log(`SQL-LEASE-EXIT-DEADLINE exiting ${mode}`);
 if (mode === "fatal") await postmortem.fatal(new Error("SQL-LEASE-EXIT-DEADLINE fatal"));
+else if (signalAt) {
+	const delay = Number(signalAt[1] ?? 0);
+	if (delay > 0) await Bun.sleep(delay);
+	process.kill(process.pid, "SIGTERM");
+	await Bun.sleep(60_000);
+} else if (mode === "keepalive-quit") await postmortem.exitAfterCleanup(0);
 else if (mode === "process-exit" || keepAlive) process.exit(0);
 else await postmortem.exitAfterCleanup(0);

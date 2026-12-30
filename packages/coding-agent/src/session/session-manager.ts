@@ -294,6 +294,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
+import { failedWritePaths } from "./session-storage-errors";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
 	copyTranscriptTree,
@@ -3609,6 +3610,8 @@ export class SessionManager {
 			if (!this.#ownerReportsFailures) {
 				logger.error("Session persistence error.", {
 					sessionFile: this.#sessionFile,
+					// The write that failed may be of another path than the session's file now (a drain names none).
+					failedWritePaths: failedWritePaths(error),
 					error: error.message,
 					stack: error.stack,
 				});
@@ -5415,6 +5418,7 @@ export class SessionManager {
 			if (!this.#ownerReportsFailures) {
 				logger.error("Session persistence became indeterminate.", {
 					sessionFile: this.#sessionFile,
+					failedWritePaths: failedWritePaths(error),
 					error: error.message,
 				});
 			}

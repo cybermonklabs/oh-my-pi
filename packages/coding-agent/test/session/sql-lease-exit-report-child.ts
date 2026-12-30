@@ -50,7 +50,7 @@ const owner = await SqlSessionStorage.create({
 						await neverDelete;
 					}
 					const result = await connection.unsafe(sql, values);
-					if (claim && (sql === "COMMIT" || sql === "ROLLBACK")) delivered.resolve();
+					if (claim && /^(COMMIT|ROLLBACK)\b/.test(sql)) delivered.resolve();
 					return result;
 				},
 				release: () => connection.release(),

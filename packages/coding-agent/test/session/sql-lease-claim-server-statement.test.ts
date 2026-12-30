@@ -8,6 +8,14 @@
  * (`CONNECTION_ID()` answers one no connection holds) and another live connection's id. Where the attempt's end
  * cannot be confirmed, the store logs it with the session's id, and the caller's rejection says the lock may
  * still be held.
+ *
+ * Every statement of the attempt carries its comment, the COMMIT too: `commit held` holds the claim's real COMMIT
+ * on the server (another connection's `FLUSH TABLES WITH READ LOCK`, taken after the INSERT, makes it wait for
+ * the commit lock) past the bound, which must end it as it ends any statement of the attempt; `commit released`
+ * is its control, which unlocks while the COMMIT waits, so the claim commits. `late statement` sends the claim's
+ * statement to the server only after the store's first two process-list reads of the attempt answered, and lets
+ * the bound's close go only once the server runs it (a statement sent before the close that starts on the server
+ * after those reads): the end is read only after a kill, never from a read that came before the statement started.
  */
 import { expect, it, spyOn } from "bun:test";
 import type {
@@ -26,7 +34,16 @@ const STILL_HELD = `the lease row lock of session ${ID} may still be held`;
 /** A thread id no connection holds: MySQL's thread ids count up from 1. */
 const WRONG_ID = 2147483647;
 
-for (const mode of ["control", "running", "kill refused", "wrong thread", "other thread"] as const) {
+for (const mode of [
+	"control",
+	"running",
+	"kill refused",
+	"wrong thread",
+	"other thread",
+	"commit held",
+	"commit released",
+	"late statement",
+] as const) {
 	const name = {
 		control: "control: a reserved claim commits, hands back its connection, and releases normally",
 		running: "the bound ends a claim statement the server is still running, and the row's lock with it",
@@ -34,13 +51,27 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 		"wrong thread": "a claim that read a thread id no connection holds kills nothing, and says the lock may be held",
 		"other thread":
 			"a claim that read another connection's thread id leaves that connection, and says the lock may be held",
+		"commit held": "the bound ends a claim's COMMIT the server still holds, which carries the claim's comment",
+		"commit released": "control: a claim's COMMIT the server held and then let go commits the lease",
+		"late statement": "a claim statement that starts on the server after the store's first reads is still ended",
 	}[mode];
 	it.skipIf(!mysql?.url)(
 		`mysql: ${name}`,
 		async () => {
 			await using db = await openLeaseDb("mysql", mysql?.url ?? "");
-			const slow = mode !== "control";
+			const slow = mode !== "control" && mode !== "commit released";
+			const commitHeld = mode === "commit held" || mode === "commit released";
+			const late = mode === "late statement";
 			const inserted = Promise.withResolvers<void>();
+			// `commit held` and `commit released`: the connection that holds the global read lock.
+			let lockHolder: SqlSessionStorageReservedConnection | undefined;
+			let locked = false;
+			// `late statement`: the store's process-list reads, the claim's held statement, and whether it was sent.
+			let processListReads = 0;
+			const sendLate = Promise.withResolvers<void>();
+			const lateSent = Promise.withResolvers<void>();
+			let forwarded = false;
+			let lateStarted = false;
 			let claimId: number | undefined;
 			let closeCalled = false;
 			let returnedToPool = false;
@@ -54,14 +85,17 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 				raw = client;
 				return {
 					options: client.options,
-					unsafe: (sql, values) => {
+					unsafe: async (sql, values) => {
 						if (/^\s*KILL\b/i.test(sql)) {
 							kills.push(sql);
 							if (mode === "kill refused") {
-								return Promise.reject(Object.assign(new Error("Access denied: KILL refused"), { errno: 1095 }));
+								throw Object.assign(new Error("Access denied: KILL refused"), { errno: 1095 });
 							}
 						}
-						return client.unsafe(sql, values);
+						const result = await client.unsafe(sql, values);
+						// The held statement goes once the store's first two reads of the attempt have answered.
+						if (/\binformation_schema\.PROCESSLIST\b/i.test(sql) && ++processListReads >= 2) sendLate.resolve();
+						return result;
 					},
 					transaction: work => client.transaction(work),
 					async reserve() {
@@ -82,22 +116,50 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 								}>;
 								claimId = Number(row?.id);
 								const result = await connection.unsafe(sql, values);
+								if (commitHeld) {
+									// The claim's COMMIT, sent next, waits for the commit lock with the row's lock held.
+									await lockHolder?.unsafe("FLUSH TABLES WITH READ LOCK");
+									locked = true;
+									inserted.resolve();
+									return result;
+								}
 								// The server runs this with the INSERT's row lock held; the claim waits for it. It carries
 								// the claim's own comment, as a statement of the attempt does.
 								const comment = /\/\* omp-claim-[0-9a-f]+ \*\//.exec(sql)?.[0];
-								const query = connection.unsafe(
-									`SELECT SLEEP(${slow ? 13 : 0})${comment === undefined ? "" : ` ${comment}`}`,
-								);
+								const statement = `SELECT SLEEP(${slow ? 13 : 0})${comment === undefined ? "" : ` ${comment}`}`;
 								inserted.resolve();
-								await query;
+								if (late) {
+									await sendLate.promise;
+									forwarded = true;
+									// A query goes to the server once something waits for it: `then` sends it now.
+									const query = connection.unsafe(statement).then(() => undefined);
+									// The close waits until the server runs the statement (or the store killed it): a
+									// statement still in the driver when its connection closes is never sent.
+									const until = performance.now() + 1_200;
+									while (kills.length === 0 && performance.now() < until) {
+										const [listed] = await db.sql(
+											"SELECT INFO AS info FROM information_schema.PROCESSLIST WHERE ID = @1",
+											[claimId],
+										);
+										if (/SLEEP\(13\)/.test(String(listed?.info))) break;
+										await Bun.sleep(10);
+									}
+									lateStarted = kills.length > 0 || performance.now() < until;
+									lateSent.resolve();
+									await query;
+									return result;
+								}
+								await connection.unsafe(statement);
 								return result;
 							}
 							return connection.unsafe(sql, values);
 						};
 						return {
 							unsafe,
-							close() {
+							async close() {
 								if (isClaim) closeCalled = true;
+								// The held statement left before the close did: the close waits until it is on the wire.
+								if (isClaim && late) await lateSent.promise;
 								return connection.close();
 							},
 							release() {
@@ -109,6 +171,10 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 				};
 			};
 			const storage = await db.open({ wrap });
+			if (commitHeld) {
+				lockHolder = await raw?.reserve?.();
+				if (!lockHolder) throw new Error("UNKNOWN: no connection to hold the global read lock");
+			}
 			if (mode === "wrong thread") claimReads = WRONG_ID;
 			if (mode === "other thread") {
 				peer = await raw?.reserve?.();
@@ -132,33 +198,70 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 				const serverQuery = async () =>
 					(await db.sql("SELECT INFO AS info FROM information_schema.PROCESSLIST WHERE ID = @1", [claimId]))[0]
 						?.info;
+				// What the claim's thread runs that holds the row's lock: its COMMIT, or the claim-commented SLEEP.
+				const holding = commitHeld ? /^COMMIT\b/i : /SLEEP\(13\)/;
+				if (commitHeld) {
+					const until = performance.now() + 1_200;
+					while (!holding.test(String(await serverQuery()))) {
+						if (performance.now() >= until)
+							throw new Error("UNKNOWN: the claim's COMMIT never waited on the server");
+						await Bun.sleep(20);
+					}
+					console.log("SERVER-STATEMENT commit waiting", JSON.stringify({ info: String(await serverQuery()) }));
+				}
+				if (mode === "commit released") {
+					await lockHolder?.unsafe("UNLOCK TABLES");
+					locked = false;
+				}
 				if (!slow) {
 					expect(await write).toBe("written");
 					expect(await db.leases(ID)).toHaveLength(1);
-					expect({ closeCalled, returnedToPool }).toEqual({ closeCalled: false, returnedToPool: true });
+					expect({ closeCalled, returnedToPool, killed: kills }).toEqual({
+						closeCalled: false,
+						returnedToPool: true,
+						killed: [],
+					});
 					return;
 				}
-				const until = performance.now() + 1_200;
-				while (!String(await serverQuery()).includes("SLEEP(13)")) {
-					if (performance.now() >= until)
-						throw new Error("UNKNOWN: no server-side query held the reserved transaction");
-					await Bun.sleep(20);
+				if (!commitHeld && !late) {
+					const until = performance.now() + 1_200;
+					while (!String(await serverQuery()).includes("SLEEP(13)")) {
+						if (performance.now() >= until)
+							throw new Error("UNKNOWN: no server-side query held the reserved transaction");
+						await Bun.sleep(20);
+					}
 				}
-				let lockBlocked = false;
-				try {
-					await db.sql(`SELECT holder FROM ${db.leaseTable} WHERE session_id = @1 FOR UPDATE NOWAIT`, [ID]);
-				} catch (error) {
-					if (!/lock|3572|1205/i.test(String(error))) throw error;
-					lockBlocked = true;
+				// A locking read waits for the global read lock as well: under it, the row's lock is read after the unlock.
+				if (!commitHeld) {
+					let lockBlocked = false;
+					try {
+						await db.sql(`SELECT holder FROM ${db.leaseTable} WHERE session_id = @1 FOR UPDATE NOWAIT`, [ID]);
+					} catch (error) {
+						if (!/lock|3572|1205/i.test(String(error))) throw error;
+						lockBlocked = true;
+					}
+					expect(lockBlocked, "UNKNOWN: the independent connection never saw the uncommitted row lock").toBe(true);
 				}
-				expect(lockBlocked, "UNKNOWN: the independent connection never saw the uncommitted row lock").toBe(true);
 				const rejection = await write;
 				expect(rejection).toContain("did not answer within its bound");
-				const untilClosed = performance.now() + 1_200;
-				let serverStillRunning = String(await serverQuery()).includes("SLEEP(13)");
-				while (serverStillRunning && performance.now() < untilClosed) {
-					await Bun.sleep(30);
-					serverStillRunning = String(await serverQuery()).includes("SLEEP(13)");
+				let serverStillRunning: boolean;
+				if (late) {
+					if (!forwarded) throw new Error("UNKNOWN: the held claim statement was never sent");
+					if (!lateStarted) throw new Error("UNKNOWN: the held claim statement never ran on the server");
+					// Read once the statement has had time to start: one that runs is listed for its 13 s.
+					await Bun.sleep(1_000);
+					serverStillRunning = holding.test(String(await serverQuery()));
+				} else {
+					const untilClosed = performance.now() + 1_200;
+					serverStillRunning = holding.test(String(await serverQuery()));
+					while (serverStillRunning && performance.now() < untilClosed) {
+						await Bun.sleep(30);
+						serverStillRunning = holding.test(String(await serverQuery()));
+					}
+				}
+				if (locked) {
+					await lockHolder?.unsafe("UNLOCK TABLES");
+					locked = false;
 				}
 				let peerCanLock = false;
 				try {
@@ -193,7 +296,7 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 					peerAlive,
 				};
 				console.log("SERVER-STATEMENT", JSON.stringify({ mode, ...report }));
-				if (mode === "running") {
+				if (mode === "running" || mode === "commit held" || mode === "late statement") {
 					expect(report).toEqual({
 						closeCalled: true,
 						returnedToPool: false,
@@ -233,10 +336,13 @@ for (const mode of ["control", "running", "kill refused", "wrong thread", "other
 					});
 				}
 			} finally {
+				if (locked) await lockHolder?.unsafe("UNLOCK TABLES").catch(() => undefined);
+				sendLate.resolve();
 				closeLease();
 				await write;
 				if (claimId) await db.sql(`KILL ${claimId}`).catch(() => undefined);
 				await peer?.release();
+				await lockHolder?.release();
 				await storage.drain();
 				warnings.mockRestore();
 			}

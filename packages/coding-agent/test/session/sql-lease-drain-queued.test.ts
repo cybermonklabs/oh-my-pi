@@ -4,6 +4,12 @@
  * is still running when that release ends; and, on MySQL and MariaDB, a drain named by another spelling of
  * the same row (`utf8mb4_bin` is PAD SPACE, so a trailing space names the row the path names). A spelling that
  * names another row (a dot segment) is the control: its drain does not wait for the path's write.
+ *
+ * A drain also reports a synchronous write queued on its path while it waits for the lease release, which has
+ * failed by the time that release ends: it is no longer queued, and only a drain reports its failure, so the
+ * drain must not return success past it. It rejects with that write's own error, which names the write's path,
+ * and the persistence failure notice a person reads names that path too. The control is the same write landing,
+ * which the drain waits for.
  */
 import { expect, it } from "bun:test";
 import {
@@ -12,12 +18,16 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { formatPersistenceFailure } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
+import { failedWritePaths } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
+import type { SqlSessionStorageTransaction } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { FILE, HEADER, ID, mustObserve } from "./sql-lease-commit-gate";
 import {
 	type GatedClient,
 	gatedClient,
 	openLeaseDb,
 	ROW_LEASE_BACKENDS,
+	reserveWrapped,
 	transcript,
 } from "./sql-session-lease-fixture";
 
@@ -80,6 +90,107 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		},
 		25_000,
 	);
+}
+
+const FAILED_WRITE = "SQL-LEASE-DRAIN injected transcript write failure";
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	for (const outcome of ["failed", "landed"] as const) {
+		it.skipIf(!url)(
+			outcome === "failed"
+				? `${adapter}: a drain reports a synchronous write queued on its path that failed while the path's lease release ran`
+				: `${adapter}: control: a drain waits for a synchronous write queued on its path while the path's lease release ran`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let armed = false;
+				let release: GatedClient | undefined;
+				// While armed, a write of the session table fails in the client, before the server sees it.
+				const failing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+					unsafe(query, values) {
+						if (armed && /\b(?:INSERT|UPDATE)\b/i.test(query) && sessionTable(db.table).test(query)) {
+							return Promise.reject(new Error(FAILED_WRITE));
+						}
+						return executor.unsafe(query, values);
+					},
+				});
+				const storage = await db.open({
+					wrap(client) {
+						release = gatedClient(client, new RegExp(`DELETE FROM\\s+\\S*${db.leaseTable}`, "i"), "before");
+						const gated = release.client;
+						return {
+							...gated,
+							...failing(gated),
+							...reserveWrapped(gated, failing),
+							transaction: work => gated.transaction(transaction => work(failing(transaction))),
+						};
+					},
+				});
+				if (!release) throw new Error("UNKNOWN: no statement gate");
+				const gate = release;
+				const closeLease = await storage.acquireSessionClaim?.(ID, FILE, { waitMs: 2_000 });
+				if (!closeLease) throw new Error("UNKNOWN: no confirmed lease");
+				const old = transcript(ID, "drain failure original");
+				const late = transcript(ID, "drain failure queued while the release ran");
+				await storage.writeText(FILE, old);
+				gate.close();
+				closeLease();
+				let drain: Promise<{ text: string; error?: Error }> | undefined;
+				try {
+					await mustObserve(gate.paused(), "the lease release's DELETE");
+					drain = storage.drain(FILE).then(
+						() => ({ text: "drained" }),
+						(error: Error) => ({ text: error.message, error }),
+					);
+					const early = await Promise.race([drain.then(({ text }) => text), Bun.sleep(50).then(() => "pending")]);
+					expect(early, "UNKNOWN: the drain did not wait for the lease release").toBe("pending");
+					armed = outcome === "failed";
+					storage.writeTextSync(FILE, late);
+					const write = await storage.confirmWrites(FILE).then(
+						() => "landed",
+						(error: Error) => error.message,
+					);
+					armed = false;
+					expect(write.includes(FAILED_WRITE) ? "failed" : write, "UNKNOWN: the queued write's outcome").toBe(
+						outcome,
+					);
+					expect((await db.leases(ID)).length, "UNKNOWN: the lease release ended before the write settled").toBe(
+						1,
+					);
+					gate.open();
+					const { text: first, error } = await drain;
+					const second = await storage.drain(FILE).then(
+						() => "drained",
+						(failure: Error) => failure.message,
+					);
+					// The drain's rejection is the write's own error; it and the notice a person reads name the write's path.
+					const notice = error ? formatPersistenceFailure(error) : undefined;
+					const report = {
+						adapter,
+						server: db.server,
+						outcome,
+						first: first.includes(FAILED_WRITE) ? "failed" : first,
+						second: second.includes(FAILED_WRITE) ? "failed" : second,
+						path: error
+							? { marked: failedWritePaths(error), shown: notice?.includes(`${ID}.jsonl`) ?? false }
+							: undefined,
+						notice,
+					};
+					console.log("DRAIN-FAILED-WRITE", JSON.stringify(report));
+					expect({ first: report.first, second: report.second, path: report.path }).toEqual({
+						first: outcome === "failed" ? "failed" : "drained",
+						second: "drained",
+						path: outcome === "failed" ? { marked: [FILE], shown: true } : undefined,
+					});
+				} finally {
+					armed = false;
+					gate.open();
+					await drain;
+				}
+				expect((await db.row(FILE))?.content).toBe(outcome === "failed" ? old : late);
+				expect(await db.leases(ID)).toEqual([]);
+			},
+			25_000,
+		);
+	}
 }
 
 const mysql = ROW_LEASE_BACKENDS.find(backend => backend.adapter === "mysql");

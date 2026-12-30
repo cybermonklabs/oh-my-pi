@@ -190,6 +190,11 @@ const HARD_EXIT_DEADLINE_MS = HARD_EXIT_DEADLINE_SECONDS * 1000;
 const SHUTDOWN_WATCHDOG_MAX_MS = 180_000;
 
 interface CleanupWatchdog {
+	/**
+	 * When the first pass that made this watchdog reaches its JavaScript deadline: {@link CLEANUP_DEADLINE_MS} after
+	 * it started. An exit pass that joins a running keep-alive pass inherits this deadline with the watchdog.
+	 */
+	readonly passDeadlineAt: number;
 	readonly baseDeadlineAt: number;
 	readonly capAt: number;
 	/** The selected absolute deadline before rounding or applying the floor. */
@@ -301,9 +306,10 @@ function setWatchdogSeconds(seconds: number, mode: "set" | "tighten" = "set", ca
 
 function createCleanupWatchdog(): CleanupWatchdog {
 	const startedAt = performance.now();
-	const baseDeadlineAt = startedAt + CLEANUP_DEADLINE_MS + HARD_EXIT_DEADLINE_MS;
+	const passDeadlineAt = startedAt + CLEANUP_DEADLINE_MS;
+	const baseDeadlineAt = passDeadlineAt + HARD_EXIT_DEADLINE_MS;
 	const capAt = startedAt + SHUTDOWN_WATCHDOG_MAX_MS + HARD_EXIT_DEADLINE_MS;
-	return { baseDeadlineAt, capAt, deadlineAt: baseDeadlineAt };
+	return { passDeadlineAt, baseDeadlineAt, capAt, deadlineAt: baseDeadlineAt };
 }
 
 /** Apply a deadline already selected by the pass. A spent deadline may only tighten the alarm. */
@@ -490,8 +496,9 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		case "running": {
 			const running = cleanupPromise ?? Promise.resolve();
 			if (keepAlive) return running;
-			// Reserve the exit pass before the manual pass can return to idle. The reserved
-			// pass inherits the manual deadline and runs the exit-only callbacks it skipped.
+			// Reserve the exit pass before the manual pass can return to idle. The reserved pass inherits the manual
+			// pass's deadlines, its JavaScript deadline as well as the kernel's, and runs the exit-only callbacks it
+			// skipped. So what it reports at that deadline (a lease left, named) comes inside the kernel's bound.
 			const active = activePass;
 			shutdownCleanup = running.then(() => startCleanup(reason, false, active));
 			active?.arm();
@@ -606,8 +613,10 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 		if (!keepAlive) armExitWindow(watchdog.deadlineAt);
 	};
 
-	// The pass ends once every callback settles, or at the deadline: CLEANUP_DEADLINE_MS,
-	// held open while a callback with a longer `deadlineMs` is still pending.
+	// The pass ends once every callback settles, or at the deadline: CLEANUP_DEADLINE_MS after it starts, or,
+	// for an exit pass reserved while a keep-alive pass ran, that pass's own deadline, which it inherits with the
+	// watchdog (that pass may have used all of it). It is held open while a callback with a longer `deadlineMs`
+	// is still pending.
 	const deadline = Promise.withResolvers<void>();
 	const deadlineTimers: NodeJS.Timeout[] = [];
 	let baseDeadlineElapsed = false;
@@ -713,7 +722,9 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 	const lastPromises = lastOnes.map(registration =>
 		nonLast.promise.then(() => {
 			if (passDone) return undefined;
-			lastStarted.add(registration);
+			// A callback this pass skips (an `exitOnly` one, in a keep-alive pass) has not started: an exit that comes
+			// while the pass still runs names it (see ActiveCleanupPass.reportNotStarted).
+			if (willInvoke(registration, keepAlive, pass)) lastStarted.add(registration);
 			return invoke(registration);
 		}),
 	);
@@ -734,6 +745,9 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 			reportDiagnostics();
 		}
 	});
+	// An inherited deadline that has passed already ends the pass on the next macrotask: the callbacks above have
+	// started, and the exit goes on to its report within the kernel's bound.
+	const passDeadlineMs = inherited ? Math.max(0, watchdog.passDeadlineAt - performance.now()) : CLEANUP_DEADLINE_MS;
 	deadlineTimers.push(
 		setTimeout(() => {
 			baseDeadlineElapsed = true;
@@ -742,7 +756,7 @@ function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveClea
 			othersSettled = true;
 			announce();
 			expireIfDue();
-		}, CLEANUP_DEADLINE_MS),
+		}, passDeadlineMs),
 	);
 	const passPromise = Promise.race([cleanupSettled, deadline.promise]).finally(() => {
 		passDone = true;
@@ -1363,7 +1377,11 @@ export interface CleanupRegistrationOptions {
 	 * deadline, at a fatal error's forced exit, or in the `exit` event of a bare `process.exit`. What it would
 	 * have given back is then still held, and this is where its owner says so (a lease row it leaves, named).
 	 * With `exitOnly` it is called too when a bare `process.exit` comes while a keep-alive {@link cleanup} runs,
-	 * which leaves the callback to an exit pass after it that then never runs; the reason is then `EXIT`.
+	 * which leaves the callback to an exit pass after it that then never runs; the reason is then `EXIT`. A
+	 * keep-alive pass skips such a callback and never counts it as started, also once its other callbacks have
+	 * settled and its `afterOthers` callbacks have started. An exit pass that joins a keep-alive pass (a signal, an
+	 * {@link exitAfterCleanup}) keeps that pass's deadline: a callback it has not started by then is told at that
+	 * deadline, inside the kernel's bound.
 	 * At the deadline it runs before the pass reports its deadline; an error it throws is dropped.
 	 */
 	onNotStarted?: (reason: Reason) => void;

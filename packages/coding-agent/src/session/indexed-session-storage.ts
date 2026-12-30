@@ -23,7 +23,7 @@ import {
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
 import type { SessionSpend } from "./session-spend";
-import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
+import { eexist, enoent, markFailedWrite, SessionIndexScopeError } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
 	overlayTitleSlotPrefix,
@@ -952,12 +952,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
 	/**
-	 * The append batch of each path that is still gathering lines: the last
-	 * operation queued on the path, not started yet. A line queued for the
-	 * path joins it; any other operation queued on the path, and the batch's
-	 * own start, closes it, so later lines start the next batch.
+	 * The append batch still gathering lines on each path's queue, keyed by {@link queueKey} as the queues
+	 * are, with the spelling it appends under: the last operation queued there, not started yet. A line
+	 * queued for that spelling joins it; any other operation queued on the key (a write or a line under
+	 * another spelling of the row), and the batch's own start, closes it, so later lines start the next
+	 * batch, behind that operation.
 	 */
-	readonly #gathering = new Map<string, QueuedLine[]>();
+	readonly #gathering = new Map<string, { path: string; lines: QueuedLine[] }>();
 	/** This store's queued appends, which its turns wait on ({@link waitForAppendAdmission}). */
 	readonly #appendAdmission = new AppendAdmission();
 	/**
@@ -1196,7 +1197,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const key = this.queueKey(file);
 		return (
 			this.#pendingFrames.has(file) ||
-			this.#gathering.has(file) ||
+			this.#gathering.has(key) ||
 			this.#pathTails.has(key) ||
 			this.#pathPending.has(key) ||
 			this.#asyncWriteTail.has(key)
@@ -1222,6 +1223,20 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		const key = this.queueKey(path);
 		return this.#pathPending.has(key) || this.#asyncWriteTail.has(key);
+	}
+
+	/**
+	 * Whether a {@link drain} of `path` (of any path, where it names none) would reject now: a drain-tracked
+	 * operation queued on it failed since it was last drained, or, with `path`, a failure on another path while
+	 * no write has landed since is not reported to `path`'s drain yet. A drain that waits past its queue (see
+	 * `SqlSessionStorage.drain`) reads this as well as {@link hasQueued}: a write queued while it waited that has
+	 * failed already is no longer queued, and its failure must not go unreported.
+	 */
+	protected hasUnreportedFailure(path?: string): boolean {
+		if (path === undefined) return this.#drainErrors.size > 0;
+		const key = this.queueKey(path);
+		const unconfirmed = this.#unconfirmedFailure;
+		return this.#drainErrors.has(key) || (unconfirmed !== undefined && !unconfirmed.reportedTo.has(key));
 	}
 
 	/**
@@ -1431,7 +1446,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * of a drain-tracked op not reported before. With `path`: the first failure on `path`, else a failure on
 	 * another path while no write has landed on the store since it (it may be the store refusing every
 	 * write), once per path. Without `path`: the first failure on any path. A failure on another path after a
-	 * write landed is never reported to `path`'s drain.
+	 * write landed is never reported to `path`'s drain. A failure is reported as the operation's own error, of its
+	 * own type, which names the operation's path ({@link markFailedWrite}): a drain may be its only report.
 	 *
 	 * A drain of one path waits for that path's work alone. An operation on several paths (a rename) is
 	 * queued on each of them, so it is that path's work too. Another session's write is not: it may be
@@ -2497,8 +2513,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
 		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers(), spend };
-		const gathering = this.#gathering.get(path);
-		if (gathering) gathering.push(queued);
+		// A batch joins only lines of its own spelling: a line under another spelling of the row starts the next
+		// batch, behind it on the row's queue, and closes it.
+		const gathering = this.#gathering.get(this.queueKey(path));
+		if (gathering?.path === path) gathering.lines.push(queued);
 		else this.#queueBatch(path, [queued]);
 		this.#appendAdmission.queue(bytes);
 		const settled = queued.settled.promise;
@@ -2523,15 +2541,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * batch's error, also when a failed predecessor skips the batch.
 	 */
 	#queueBatch(path: string, lines: QueuedLine[]): void {
+		const key = this.queueKey(path);
+		const batch = { path, lines };
 		const fail = (err: unknown): void => {
-			if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
+			if (this.#gathering.get(key) === batch) this.#gathering.delete(key);
 			const error = toError(err);
 			for (const queued of lines) queued.settled.reject(error);
 		};
 		this.#enqueuePath(
 			path,
 			async () => {
-				if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
+				if (this.#gathering.get(key) === batch) this.#gathering.delete(key);
 				try {
 					await this.#appendLines(path, lines);
 				} catch (err) {
@@ -2541,7 +2561,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			},
 			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail },
 		);
-		this.#gathering.set(path, lines);
+		this.#gathering.set(key, batch);
 	}
 
 	/**
@@ -2707,8 +2727,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
 		const keys = uniquePaths(unique.map(path => this.queueKey(path)));
-		// A line queued after this operation must not join a batch ahead of it.
-		for (const path of unique) this.#gathering.delete(path);
+		// A line queued after this operation must not join a batch ahead of it, under any spelling of its row.
+		for (const key of keys) this.#gathering.delete(key);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
 		// token (backend.append) chains on the uncaught pending op so it
 		// fail-fasts behind a failed op instead of landing on a body the
@@ -2741,6 +2761,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
+				// A drain may be the only report of this failure, and names no path: the error names the write's own.
+				markFailedWrite(error, unique);
 				for (const key of keys) if (!this.#drainErrors.has(key)) this.#drainErrors.set(key, error);
 				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
 			}
@@ -2774,9 +2796,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#awaitPath(path: string): Promise<void> {
+		const key = this.queueKey(path);
 		// The caller waits for what is queued now: a line queued after this goes in a batch of its own.
-		this.#gathering.delete(path);
-		return this.#pathPending.get(this.queueKey(path)) ?? RESOLVED;
+		this.#gathering.delete(key);
+		return this.#pathPending.get(key) ?? RESOLVED;
 	}
 
 	/**

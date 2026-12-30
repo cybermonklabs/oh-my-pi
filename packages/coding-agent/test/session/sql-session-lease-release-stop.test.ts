@@ -315,13 +315,19 @@ postgresTest(
 		release.state.pauseAt = "commit";
 		release.state.closeLater = true;
 		const { manager } = await seededManager(db, release.wrap);
-		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		const closing = manager.close();
 		try {
 			await within(release.reached, 4000, "the lease release's COMMIT");
 			expect(await Promise.race([closing.then(() => "closed"), Bun.sleep(4000).then(() => "still waiting")])).toBe(
 				"closed",
 			);
+			// The close's drain stops waiting at the release bound (see `drainSettled`), and the release's own bound,
+			// which starts once its DELETE is on the connection, is what stops it: the COMMIT's answer is let through
+			// only once that stop is said.
+			await until(async () => warn.mock.calls.some(([message]) => message === STOPPED), 3000, {
+				what: "the lease release's stop",
+			});
 			// The COMMIT's answer reaches the store after its stop started the connection's close.
 			release.proceed();
 			await within(release.answered, 3000, "the COMMIT's answer");

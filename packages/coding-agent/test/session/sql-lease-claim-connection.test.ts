@@ -34,7 +34,7 @@ it.skipIf(!mysql?.url)(
 				let claim = false;
 				const unsafe: SqlSessionStorageTransaction["unsafe"] = async (sql, values) => {
 					claim ||= isClaim(sql);
-					const mine = claim && sql === "COMMIT" && !holding;
+					const mine = claim && /^COMMIT\b/.test(sql) && !holding;
 					const result = await connection.unsafe(sql, values);
 					if (mine) {
 						// The row is committed; the store's attempt waits here for a reply that never comes.

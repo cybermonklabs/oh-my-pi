@@ -1,4 +1,7 @@
-import type { SqlSessionStorageClient, SqlSessionStorageTransaction } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 
 export const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e42";
 export const FILE = `/sessions/probe/${ID}.jsonl`;
@@ -6,7 +9,7 @@ export const HEADER = `${JSON.stringify({ type: "session", id: ID })}\n`;
 
 export async function mustObserve(signal: Promise<void>, what: string): Promise<void> {
 	// The deadline only reports a missing fixture event from a real database.
-	if (!await Promise.race([signal.then(() => true), Bun.sleep(4_000).then(() => false)])) {
+	if (!(await Promise.race([signal.then(() => true), Bun.sleep(4_000).then(() => false)]))) {
 		throw new Error(`UNKNOWN: did not observe ${what}`);
 	}
 }
@@ -32,11 +35,13 @@ export function gateCommit(leaseTable: string, holdReply = true) {
 		async transaction(work) {
 			let claim = false;
 			const result = await client.transaction(transaction =>
-				work({ unsafe(sql, values) {
-					claim ||= isClaim(sql);
-					observeDelete(sql);
-					return transaction.unsafe(sql, values);
-				} }),
+				work({
+					unsafe(sql, values) {
+						claim ||= isClaim(sql);
+						observeDelete(sql);
+						return transaction.unsafe(sql, values);
+					},
+				}),
 			);
 			if (claim) await reply();
 			return result;
@@ -49,7 +54,7 @@ export function gateCommit(leaseTable: string, holdReply = true) {
 				claim ||= isClaim(sql);
 				observeDelete(sql);
 				const result = await connection.unsafe(sql, values);
-				if (claim && sql === "COMMIT") await reply();
+				if (claim && /^COMMIT\b/.test(sql)) await reply();
 				return result;
 			};
 			return { unsafe, release: () => connection.release(), close: () => connection.close() };

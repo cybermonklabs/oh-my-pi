@@ -79,7 +79,7 @@ for (const leg of ["reclaim-same", "reclaim-new"] as const) {
 						await heldDelete(sql);
 						behind(sql);
 						claimTx ||= isClaim(sql);
-						const mine = claimTx && sql === "COMMIT" && !trapped;
+						const mine = claimTx && /^COMMIT\b/.test(sql) && !trapped;
 						if (mine) {
 							trapped = true;
 							holding = true;

@@ -192,6 +192,7 @@ import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
 import { LeftTranscriptWriteError, type SessionManager } from "../session/session-manager";
 import { journalIdentity } from "../session/session-storage";
+import { namingFailedWrites } from "../session/session-storage-errors";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
 import {
@@ -2969,9 +2970,14 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.showWarning(unkept);
 					return;
 				}
-				const detail = truncateToWidth(
-					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
-					TRUNCATE_LENGTHS.LINE,
+				// The session path of a failed write the error holds follows its message, where it does not name it.
+				const detail = namingFailedWrites(
+					truncateToWidth(
+						replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
+						TRUNCATE_LENGTHS.LINE,
+					),
+					error,
+					shortenPath,
 				);
 				this.showWarning(
 					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,

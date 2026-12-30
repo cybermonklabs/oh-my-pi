@@ -33,7 +33,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 									async unsafe(sql, values) {
 										claim ||= /INSERT INTO/i.test(sql) && sql.includes(db.leaseTable);
 										const result = await reservation.unsafe(sql, values);
-										if (claim && sql === "COMMIT") delivered.resolve();
+										if (claim && /^COMMIT\b/.test(sql)) delivered.resolve();
 										return result;
 									},
 								};

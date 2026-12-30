@@ -50,7 +50,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						const unsafe: SqlSessionStorageTransaction["unsafe"] = async (sql, values) => {
 							claim ||= isClaim(sql);
 							const result = await connection.unsafe(sql, values);
-							if (claim && sql === "COMMIT") await reply();
+							if (claim && /^COMMIT\b/.test(sql)) await reply();
 							return result;
 						};
 						return { unsafe, release: () => connection.release(), close: () => connection.close() };

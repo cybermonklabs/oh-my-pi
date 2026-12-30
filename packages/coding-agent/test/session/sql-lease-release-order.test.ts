@@ -107,7 +107,7 @@ it.skipIf(!mysql?.url)(
 				let claim = false;
 				const unsafe: SqlSessionStorageTransaction["unsafe"] = async (sql, values) => {
 					claim ||= isClaim(sql);
-					if (!(claim && sql === "COMMIT")) return connection.unsafe(sql, values);
+					if (!(claim && /^COMMIT\b/.test(sql))) return connection.unsafe(sql, values);
 					staged.resolve();
 					await commit.promise;
 					try {

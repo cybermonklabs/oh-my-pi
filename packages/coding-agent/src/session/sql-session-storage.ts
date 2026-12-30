@@ -4479,8 +4479,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * path's lease where `path` names one, and bounded, since a drain runs
 	 * inside a session's own queue (see `drainSettled`). A write queued on
 	 * `path` while those ran is drained too, until none is queued or running
-	 * once the releases settled; the first failure is the one reported. A drain
-	 * of one path waits for no other session's write or lease.
+	 * once the releases settled, and one that already failed by then (a
+	 * synchronous write, whose failure only a drain reports) is reported, by
+	 * that write's own error, which names its path: the drain never returns
+	 * success past it. The first failure is the one reported. A drain of one
+	 * path waits for no other session's write or lease.
 	 */
 	override async drain(path?: string): Promise<void> {
 		let failure: { error: unknown } | undefined;
@@ -4495,7 +4498,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				failure ??= { error: err };
 			}
 			await this.#backend.drainSettled(path);
-		} while (this.hasQueued(path));
+		} while (this.hasQueued(path) || (failure === undefined && this.hasUnreportedFailure(path)));
 		if (failure) throw failure.error;
 	}
 }
@@ -6207,13 +6210,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * One MySQL claim attempt of {@link #claimRow}. Where the client reserves connections, the attempt runs on
-	 * one of its own, whose server thread it reads first, and its lease statements carry a comment of their own
-	 * (the attempt's token): the bound holds that connection, so an attempt the bound gives up on has it closed,
-	 * and a lease statement the server still runs on that thread is ended there ({@link endAbandonedClaim}). A
+	 * one of its own, whose server thread it reads first, and every statement of its transaction carries a comment
+	 * of its own (the attempt's token), its `START TRANSACTION`, its lease statements, its `COMMIT` and its
+	 * `ROLLBACK`: the bound holds that connection, so an attempt the bound gives up on has it closed, and whichever
+	 * of those statements the server still runs on that thread is ended there ({@link endAbandonedClaim}). A
 	 * close alone ends a transaction only while the server is idle in it: a statement the server is still
-	 * running (an `INSERT` waiting for a lock, which has no statement bound of its own) runs on with the row's
-	 * lock held until it ends. A client without `reserve()` keeps the driver's transaction, where the bound can
-	 * only stop sending (a stated limit, as for the header reads).
+	 * running (an `INSERT` waiting for a lock, which has no statement bound of its own, or a `COMMIT` waiting for
+	 * the commit lock) runs on with the row's lock held until it ends. A client without `reserve()` keeps the
+	 * driver's transaction, where the bound can only stop sending (a stated limit, as for the header reads).
 	 */
 	async #mysqlClaimRow(
 		lease: LeaseQueries,
@@ -6238,9 +6242,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let thread: number | undefined;
 			let begun = false;
 			const token = `omp-claim-${randomBytes(12).toString("hex")}`;
+			// Every statement sent once the transaction may begin carries the token, so the process list ties
+			// whichever one the server still runs to this attempt.
+			const tagged: SqlSessionStorageTransaction = {
+				unsafe: (query, params) => connection.unsafe(`${query} /* ${token} */`, params),
+			};
 			// Checked once the pool gave the connection, before anything is sent on it. A transaction the bound
 			// gives up on once it has begun is also ended on the server, where its thread runs one of its statements.
-			ended = bound.start(connection, () => (begun ? this.endAbandonedClaim(values.sid, thread, token) : undefined));
+			ended = bound.start(connection, () =>
+				begun ? this.endAbandonedClaim(values.sid, thread, token, values.holder) : undefined,
+			);
 			try {
 				const [row] = (await connection.unsafe("SELECT CONNECTION_ID() AS id")) as Array<{ id: unknown }>;
 				const id =
@@ -6248,18 +6259,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				thread = Number.isSafeInteger(id) && id > 0 ? id : undefined;
 				bound.check();
 				begun = true;
-				await connection.unsafe("START TRANSACTION");
+				await tagged.unsafe("START TRANSACTION");
 			} catch (err) {
 				broken = true;
 				throw err;
 			}
 			try {
-				held = await this.#mysqlClaimWork(connection, lease, values, deadline, bound, token);
+				held = await this.#mysqlClaimWork(tagged, lease, values, deadline, bound);
 				// The bound runs on to the COMMIT's answer: an attempt it gave up on has this connection closed.
-				await connection.unsafe("COMMIT");
+				await tagged.unsafe("COMMIT");
 			} catch (err) {
 				try {
-					await connection.unsafe("ROLLBACK");
+					await tagged.unsafe("ROLLBACK");
 				} catch {
 					broken = true;
 				}
@@ -6280,19 +6291,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * End on the server a MySQL claim attempt the reply bound gave up on, and read that it ended. Each lease
-	 * statement of the attempt carries `token` in a comment that no other statement carries, so the process list
-	 * ties a statement to the attempt. `KILL CONNECTION` goes to `thread`, the attempt's own server thread as its
-	 * connection read it, only while that thread runs a statement carrying `token`: it rolls the attempt's
-	 * transaction back and frees the lease row's lock even while the server still runs that statement, and a
-	 * thread id alone, which another connection may hold, is never killed. The attempt has ended once no
-	 * statement carrying `token` is listed, read within {@link LEASE_RELEASE_BOUND_MS}. Where that cannot be read
-	 * (the kill or a read refused or unanswered, a statement carrying `token` still listed at the bound, on the
-	 * thread or on any other), the row's lock may still be held: the store logs that with the session, and answers
-	 * the words the caller's rejection adds (see {@link LeaseReplyBound.run}). An attempt with no statement listed
-	 * is idle in its transaction or gone, which the close ends.
+	 * End on the server a MySQL claim attempt the reply bound gave up on, and read that it ended. Every statement
+	 * of the attempt's transaction, its `COMMIT` included, carries `token` in a comment that no other statement
+	 * carries, so the process list ties a statement to the attempt. `KILL CONNECTION` goes to `thread`, the
+	 * attempt's own server thread as its connection read it, only while that thread runs a statement carrying
+	 * `token`: it rolls the attempt's transaction back and frees the lease row's lock even while the server still
+	 * runs that statement, and a thread id alone, which another connection may hold, is never killed. The attempt
+	 * has ended once a read made after the KILL returned (it ended the thread, or found it gone) lists no statement
+	 * carrying `token`, within {@link LEASE_RELEASE_BOUND_MS}. A read before that confirms nothing: a statement
+	 * sent before the close can still start on the server after it. So where no KILL returned (no statement of the
+	 * attempt was seen running on its thread: idle in its transaction, which the close ends, or a statement not
+	 * started yet), or the kill or a read was refused or unanswered, or a statement carrying `token` is still
+	 * listed at the bound, on the thread or on any other, the row's lock may still be held: the store logs that
+	 * with the session, its lease table and the attempt's holder token, and answers the words the caller's
+	 * rejection adds (see {@link LeaseReplyBound.run}).
 	 */
-	async endAbandonedClaim(sessionId: string, thread: number | undefined, token: string): Promise<string | undefined> {
+	async endAbandonedClaim(
+		sessionId: string,
+		thread: number | undefined,
+		token: string,
+		holder: string,
+	): Promise<string | undefined> {
 		// The reads name the token reversed, so that no read's own text carries it.
 		const carrying = `LOCATE(REVERSE('${[...token].reverse().join("")}'), INFO) > 0`;
 		const count = async (where: string): Promise<number | undefined> => {
@@ -6302,21 +6321,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const listed = rows[0]?.n;
 			return listed === undefined || listed === null ? undefined : rowNumber(listed as number | string | bigint);
 		};
+		// Whether a KILL of the attempt's thread returned: it ended that thread, or the thread had ended already.
 		let killed = false;
 		const ended = async (): Promise<boolean> => {
 			const until = performance.now() + LEASE_RELEASE_BOUND_MS;
 			for (;;) {
-				// Read each time: a statement sent before the close can start on the server after the first read.
+				// Read each time: a statement sent before the close can start on the server after any read.
 				if (thread !== undefined && !killed && ((await count(`ID = ${thread} AND ${carrying}`)) ?? 0) > 0) {
 					try {
 						await this.#client.unsafe(`KILL CONNECTION ${thread}`);
-						killed = true;
 					} catch (err) {
 						// 1094 (unknown thread): the connection ended before the kill reached it.
 						if (!(err instanceof Error && "errno" in err && err.errno === 1094)) throw err;
 					}
+					killed = true;
 				}
-				if ((await count(`ID <> CONNECTION_ID() AND ${carrying}`)) === 0) return true;
+				// Only once the KILL returned: nothing can start on the thread after that, so a read that lists no
+				// statement of the attempt then means it ended.
+				if (killed && (await count(`ID <> CONNECTION_ID() AND ${carrying}`)) === 0) return true;
 				if (performance.now() >= until) return false;
 				await Bun.sleep(KILL_CONFIRM_POLL_MS);
 			}
@@ -6342,14 +6364,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		logger.warn(
 			"SqlSessionStorage could not confirm that the server ended a claim attempt its bound gave up on; the session's lease row lock may still be held",
-			{ sessionId, thread, killed, ...(error === undefined ? {} : storeErrorFields(error)) },
+			{
+				sessionId,
+				leaseTable: this.#leaseTable,
+				holder,
+				thread,
+				killed,
+				...(error === undefined ? {} : storeErrorFields(error)),
+			},
 		);
 		return `the lease row lock of session ${sessionId} may still be held: the server's end of the attempt could not be confirmed`;
 	}
 
 	/**
-	 * The statements of one MySQL claim attempt, on `executor`: whether this store now holds the lease row. Its
-	 * lease statements carry `token`, where given, in a trailing comment (see {@link endAbandonedClaim}).
+	 * The statements of one MySQL claim attempt, on `executor`: whether this store now holds the lease row. Where
+	 * the client reserves connections, `executor` adds the attempt's token to each (see {@link #mysqlClaimRow}).
 	 */
 	async #mysqlClaimWork(
 		executor: SqlSessionStorageTransaction,
@@ -6357,12 +6386,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		values: { sid: string; holder: string; store: string; host: string; pid: number },
 		deadline: number,
 		bound: LeaseReplyBound,
-		token?: string,
 	): Promise<boolean> {
-		const tagged: SqlSessionStorageTransaction = token
-			? { unsafe: (query, params) => executor.unsafe(`${query} /* ${token} */`, params) }
-			: executor;
-		const [row] = (await this.#lockingRead(tagged, "lock", values)) as LeaseLockRow[];
+		const [row] = (await this.#lockingRead(executor, "lock", values)) as LeaseLockRow[];
 		// A read that answered past the bound sends nothing more: its transaction rolls back.
 		bound.check();
 		if (row && !row.holder.startsWith(this.#store) && rowNumber(row.stale) !== 1) return false;
@@ -6371,7 +6396,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#mysqlLocks === "mariadb" && lease.insertWithin
 				? lease.insertWithin(Math.max(0, deadline - performance.now()) / 1000)
 				: lease.insert;
-		await run(tagged, row ? lease.take : insert, values);
+		await run(executor, row ? lease.take : insert, values);
 		bound.check();
 		return true;
 	}

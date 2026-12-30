@@ -49,3 +49,59 @@ export class SessionIndexScopeError extends Error {
 		this.path = path;
 	}
 }
+
+/**
+ * The property a drain-tracked write's own error carries once that write failed: the session path it wrote (the
+ * paths, joined, of one that wrote several). The error keeps its own type and message, so a caller that tells
+ * failures apart by type still can; whatever reports such a failure to a person or the log names that path, with
+ * {@link failedWritePaths} or {@link namingFailedWrites}. A drain is often the only place such a failure surfaces
+ * (a synchronous write has no caller of its own to reject), and it names no path of its own.
+ */
+const FAILED_WRITE_PATH = "sessionWritePath";
+
+/** Mark `error` as the failure of a write of `paths`. A mark already there, of the write that failed first, stays. */
+export function markFailedWrite(error: Error, paths: readonly string[]): void {
+	if (paths.length === 0 || Object.hasOwn(error, FAILED_WRITE_PATH)) return;
+	try {
+		Object.defineProperty(error, FAILED_WRITE_PATH, {
+			value: paths.join(", "),
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	} catch {
+		// An error that takes no property (a frozen one) keeps no mark, and its reports name no path.
+	}
+}
+
+/**
+ * The session paths of the failed writes `error` holds: its own mark, then those of the errors it aggregates (a
+ * `SessionPersistenceIndeterminateError` holds the repair's failures) or wraps as its cause.
+ */
+export function failedWritePaths(error: unknown): string[] {
+	const seen = new Set<unknown>();
+	const paths = new Set<string>();
+	const visit = (candidate: unknown): void => {
+		if (!(candidate instanceof Error) || seen.has(candidate)) return;
+		seen.add(candidate);
+		const own = (candidate as { [FAILED_WRITE_PATH]?: unknown })[FAILED_WRITE_PATH];
+		if (typeof own === "string") paths.add(own);
+		if (candidate instanceof AggregateError) for (const inner of candidate.errors as unknown[]) visit(inner);
+		visit(candidate.cause);
+	};
+	visit(error);
+	return [...paths];
+}
+
+/**
+ * `text`, a report of `error`, with the session path of each failed write `error` holds that `text` does not name
+ * already; `show` is how the report writes a path (shortened, for one).
+ */
+export function namingFailedWrites(
+	text: string,
+	error: unknown,
+	show: (path: string) => string = path => path,
+): string {
+	const missing = failedWritePaths(error).filter(path => !text.includes(path) && !text.includes(show(path)));
+	return missing.length === 0 ? text : `${text} (session file ${missing.map(show).join(", ")})`;
+}

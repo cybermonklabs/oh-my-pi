@@ -30,6 +30,14 @@ import {
 /** By when a batch whose claim or lease check stalls settles: the claim's bound, its reply's grace, and slack. */
 const SETTLE_BY_MS = 7_500;
 
+/**
+ * By when a MySQL or MariaDB claim settles whose answer is kept after the server ran its statement. The bound gives up
+ * on an attempt whose connection is idle then: no statement of it runs for the store to kill, and a read before a kill
+ * confirms nothing (a statement sent before the close can still start), so the store says it once its kill check's
+ * bound (`LEASE_RELEASE_BOUND_MS`, 2 s) has passed, and the caller is told the lock may still be held.
+ */
+const UNCONFIRMED_SETTLE_BY_MS = SETTLE_BY_MS + 2_500;
+
 /** A statement a case keeps the answer of: its text, its values, and what its connection sent before it. */
 type Target = (query: string, values: readonly unknown[] | undefined, before: readonly string[]) => boolean;
 
@@ -207,7 +215,7 @@ function phaseHold(db: LeaseDb, phase: Phase, blocked: boolean, file: () => stri
 			return new Hold(
 				db,
 				blocked,
-				(query, _values, before) => query === "COMMIT" && before.some(insert),
+				(query, _values, before) => /^COMMIT\b/.test(query) && before.some(insert),
 				sent => db.adapter === "mysql" && sent.some(insert),
 			);
 		case "fence":
@@ -244,6 +252,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					);
 					const { db, manager, hold, notices } = session;
 					file = session.file;
+					const settleBy =
+						dialect === "mysql" && (phase === "claim" || phase === "claim COMMIT")
+							? UNCONFIRMED_SETTLE_BY_MS
+							: SETTLE_BY_MS;
 					hold.armed = true;
 					const started = performance.now();
 					const batch = manager
@@ -263,7 +275,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							}),
 						]);
 						if (blocked) {
-							await Promise.race([batch, Bun.sleep(SETTLE_BY_MS + 1_000)]);
+							await Promise.race([batch, Bun.sleep(settleBy + 1_000)]);
 							settledMs = performance.now() - started;
 							backendAfter = await hold.backendGone();
 							const noticed = notices[0]?.at ?? Number.POSITIVE_INFINITY;
@@ -287,7 +299,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						);
 					}
 					expect({
-						settled: settledMs <= SETTLE_BY_MS ? "within the bound" : `${Math.round(settledMs)} ms`,
+						settled: settledMs <= settleBy ? "within the bound" : `${Math.round(settledMs)} ms`,
 						rejected: result.startsWith("rejected"),
 						reported: notices.length > 0,
 						stored,
@@ -481,7 +493,7 @@ it.skipIf(!mysqlUrl)(
 				Bun.sleep(4_000).then(() => false),
 			]);
 			if (!observed) throw new Error("UNKNOWN: no locking read of the lease row was kept");
-			const failed = await Promise.race([first, Bun.sleep(SETTLE_BY_MS).then(() => "pending")]);
+			const failed = await Promise.race([first, Bun.sleep(UNCONFIRMED_SETTLE_BY_MS).then(() => "pending")]);
 			const again = await atOnce("second write");
 			// A claim made anew for the session: the first released, the session claimed again.
 			release();
@@ -501,6 +513,8 @@ it.skipIf(!mysqlUrl)(
 				outcome.includes("the session claim did not answer within its bound") ? "a store outage" : outcome;
 			expect({
 				first: bounded(failed),
+				// The attempt was idle in its transaction at the bound: its end cannot be confirmed, and the caller hears so.
+				told: failed.includes(`the lease row lock of session ${sessionId} may still be held`),
 				again: bounded(again),
 				anew: bounded(anew),
 				fromGivenUp,
@@ -511,6 +525,7 @@ it.skipIf(!mysqlUrl)(
 				stored,
 			}).toEqual({
 				first: "a store outage",
+				told: true,
 				again: "a store outage",
 				anew: "a store outage",
 				fromGivenUp: 0,
