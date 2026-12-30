@@ -9462,9 +9462,47 @@ export class SessionManager {
 			ignoreEpoch: true,
 		}).catch(() => undefined);
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
+			await this.#drainOwnWrites();
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
+	}
+
+	/**
+	 * The paths this manager's own writes for its current session may still be queued on: its session file, and,
+	 * while {@link moveTo} is part-way through, the path its writes go to ({@link #liveRelocationWritePath}: the
+	 * destination once the rename landed, while `#sessionFile` still names the source). A publish to a file this
+	 * manager has since left holds none of the current session's entries, so a flush does not wait for it.
+	 */
+	#ownWritePaths(): string[] {
+		const paths = new Set<string>();
+		if (this.#sessionFile) paths.add(this.#sessionFile);
+		const live = this.#liveRelocationWritePath();
+		if (live) paths.add(live);
+		return [...paths];
+	}
+
+	/**
+	 * Drain every path of {@link #ownWritePaths}, and any path that becomes one while they drain, each once; then
+	 * reject with the first failure a drain reported. A drain of one path never waits for another path's writes (see
+	 * {@link SessionStorage.drain}), so the session file's drain alone would let a flush during a move return while
+	 * the entries written at the destination are still queued, and miss their failure.
+	 */
+	async #drainOwnWrites(): Promise<void> {
+		const drained = new Set<string>();
+		let failure: { error: unknown } | undefined;
+		let next = this.#ownWritePaths();
+		while (next.length > 0) {
+			for (const path of next) {
+				drained.add(path);
+				try {
+					await this.#storage.drain(path);
+				} catch (error) {
+					failure ??= { error };
+				}
+			}
+			next = this.#ownWritePaths().filter(path => !drained.has(path));
+		}
+		if (failure) throw failure.error;
 	}
 
 	/**
@@ -9508,9 +9546,10 @@ export class SessionManager {
 			}).catch(() => undefined);
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
-			// flush() see the write durably visible to readers.
+			// flush() see the write durably visible to readers: this manager's own
+			// writes only, never another session's (see #drainOwnWrites).
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#drainOwnWrites();
 			}).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
@@ -9644,11 +9683,10 @@ export class SessionManager {
 	 * publish is unconfirmed fails the store's size check. That publish's
 	 * confirmation rewrites the transcript, the refused entries included, so
 	 * the wait covers it before {@link flush} reports what is left. When the
-	 * drain of this session's file fails and the flush still fails after it,
-	 * the wait rejects with the drain's error (a failed write to this file, or
-	 * to another while the store has landed none since; see
-	 * {@link SessionStorage.drain}) instead of the size-check conflict the
-	 * flush still holds.
+	 * drain of this manager's own writes fails and the flush still fails after
+	 * it, the wait rejects with the drain's error (a failed write to this file,
+	 * or to the path a move writes to; see {@link #drainOwnWrites}) instead of
+	 * the size-check conflict the flush still holds.
 	 *
 	 * A completed fence that confirms ownership loss follows the sibling-or-stop
 	 * path: the loss moves the session to a sibling, whose publish carries the
@@ -9673,10 +9711,10 @@ export class SessionManager {
 			flushed = this.flush();
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
-			// The drain hands back (and clears) this file's first failure, and the
-			// conflict latched first keeps that failure out of the persistence log:
-			// report it in place of the conflict when the flush fails too.
-			flushed = this.#storage.drain(this.#sessionFile).then(
+			// The drain hands back (and clears) the first failure of this manager's
+			// own writes, and the conflict latched first keeps that failure out of the
+			// persistence log: report it in place of the conflict when the flush fails too.
+			flushed = this.#drainOwnWrites().then(
 				() => this.flush(),
 				drainError =>
 					this.flush().catch(() => {
@@ -12948,7 +12986,10 @@ export class SessionManager {
 				if (!storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
 					await manager.close();
 					await storage.deleteSessionWithArtifacts(file);
-					await storage.drain();
+					// Durable before the refusal, so the launch that goes on never sees this one again. The delete is
+					// one op over the session's paths, so the drain of its file waits for all of them, and for no other
+					// session's writes.
+					await storage.drain(file);
 					return { status: "owned-elsewhere" };
 				}
 			}

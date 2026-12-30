@@ -1,12 +1,11 @@
 /**
  * Which failed queued writes a drain of an indexed session store (the base of the Redis and SQL stores)
- * reports. A failure on one path is reported to the drain of every path while no write has landed on the
- * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
- * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
- * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
- * path and a session manager's close wait for. Last, what `SessionManager.flushSyncThenConfirm()` promises a host that
- * must know its entries are stored before it goes on.
+ * reports. A failure is reported only to its own path's drain, also while no write has landed on the store
+ * since it: a subagent's failed append on a store its parent shares does not fail the parent's flush or
+ * close, and a session whose own writes all landed has lost nothing. A drain with no path reports the first
+ * failure of any path. Also which queued writes a drain of one path and a session manager's close wait for.
+ * Last, what `SessionManager.flushSyncThenConfirm()` promises a host that must know its entries are stored
+ * before it goes on.
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -166,10 +165,11 @@ async function storeWithRefusedAppend(): Promise<{
 }
 
 describe("IndexedSessionStorage.drain", () => {
-	it("while no write has landed since a failure, reports it to the drain of every path, once each", async () => {
+	it("while no write has landed since a failure, still reports it only to its own path's drain", async () => {
+		// If this regresses, the drain of every path reports another path's refused write while no write has landed
+		// since it, so a session whose own writes all landed fails its flush or close with another session's failure.
 		const { storage, a, b } = await storeWithRefusedAppend();
 
-		await expect(storage.drain(b)).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain(b)).resolves.toBeUndefined();
 		await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain(a)).resolves.toBeUndefined();
