@@ -791,6 +791,11 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	/**
+	 * An extension deliberately replaced the leading prompt of a model that binds reasoning to it: a payload hook may
+	 * not move the request off the `previous_response_id` its build chose.
+	 */
+	keepsBuiltChain?: boolean;
 }
 
 interface CodexRequestSetup {
@@ -1441,6 +1446,7 @@ function createCodexRequestContext(
 		responsesLite: boolean;
 		startNewTurn?: boolean;
 		turnStartedAtUnixMs?: number;
+		keepsBuiltChain?: boolean;
 	},
 ): CodexRequestContext {
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
@@ -1549,6 +1555,7 @@ function createCodexRequestContext(
 		codexClientVersion,
 		transformedBody,
 		rawRequestDump,
+		keepsBuiltChain: contextOptions.keepsBuiltChain,
 	};
 }
 
@@ -1568,6 +1575,7 @@ async function buildCodexRequestContext(
 		responsesLite,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
+		keepsBuiltChain: model.thinking?.prefixBinding === true && context.systemPromptReplacedAt !== undefined,
 	});
 }
 
@@ -2057,10 +2065,12 @@ async function openCodexWebSocketTransport(
 			...chainedBody,
 			client_metadata: websocketClientMetadata,
 		};
+		const builtPreviousResponseId = websocketRequest.previous_response_id;
 		const replacementWebsocketRequest = await options?.onPayload?.(websocketRequest, model);
 		if (replacementWebsocketRequest !== undefined) {
 			websocketRequest = replacementWebsocketRequest as RequestBody;
 		}
+		assertPayloadKeepsBuiltChain(requestContext, builtPreviousResponseId, websocketRequest);
 		requestContext.recordSentLivePrefix?.(websocketRequest);
 		// The hook dropped the chain: the server no longer holds the chained
 		// prefix, so the frame must carry it. An untouched delta becomes the full
@@ -2153,6 +2163,21 @@ function codexRawEventObserver(
 	return options?.onSseEvent ? event => options.onSseEvent?.(event, model) : undefined;
 }
 
+/**
+ * After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on the
+ * chain its build chose: a hook that attaches another response would send that response's reasoning and policy
+ * again under the new prompt.
+ */
+function assertPayloadKeepsBuiltChain(
+	requestContext: CodexRequestContext,
+	builtPreviousResponseId: unknown,
+	payload: RequestBody,
+): void {
+	if (requestContext.keepsBuiltChain && payload.previous_response_id !== builtPreviousResponseId) {
+		throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
+	}
+}
+
 async function openCodexSseTransport(
 	model: Model<"openai-codex-responses">,
 	requestContext: CodexRequestContext,
@@ -2195,10 +2220,12 @@ async function openCodexSseTransport(
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
+	const builtPreviousResponseId = wireBody.previous_response_id;
 	const replacementWireBody = await options?.onPayload?.(wireBody, model);
 	if (replacementWireBody !== undefined) {
 		wireBody = replacementWireBody as RequestBody;
 	}
+	assertPayloadKeepsBuiltChain(requestContext, builtPreviousResponseId, wireBody);
 	requestContext.recordSentLivePrefix?.(wireBody);
 	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
@@ -4706,6 +4733,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	// gpt-5.x reject raw Harmony control-token spellings anywhere in replayed
 	// input, including the model's own tool-call arguments (#6913).
 	const escapeControlTokens = isHarmonyDialectModel(model);
+	// Reasoning bound to a prompt prefix that an extension deliberately replaced is not replayed: turns at or before
+	// the replacement carry no reasoning, and later turns' reasoning was issued under the new prefix.
+	const reasoningCutoff = model.thinking?.prefixBinding ? context.systemPromptReplacedAt : undefined;
+	const withoutReasoning = <T extends { type?: unknown }>(items: T[]): T[] =>
+		items.filter(item => item?.type !== "reasoning");
 	let msgIndex = 0;
 	// Track call_ids that originated as custom tool calls so paired tool-result
 	// messages can be replayed as `custom_tool_call_output` rather than
@@ -4742,13 +4774,15 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 	for (const msg of transformedMessages) {
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
+		const beforePromptReplacement = reasoningCutoff !== undefined && msg.timestamp <= reasoningCutoff;
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider) as
 				| Array<ResponseInput[number]>
 				| undefined;
 			if (historyItems) {
-				const redactedHistoryItems = redactSensitiveInObject(historyItems).result as Array<ResponseInput[number]>;
+				const replayedItems = beforePromptReplacement ? withoutReasoning(historyItems) : historyItems;
+				const redactedHistoryItems = redactSensitiveInObject(replayedItems).result as Array<ResponseInput[number]>;
 				const sanitizedHistoryItems = dropMalformedOpenAIResponsesToolCalls(redactedHistoryItems);
 				const clampedHistoryItems = clampOpenAIResponsesImageDetailForReplay(
 					sanitizedHistoryItems,
@@ -4783,9 +4817,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 			const historyItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
+				const replayedItems = beforePromptReplacement ? withoutReasoning(historyItems) : historyItems;
 				// Calls and messages keep their output `status`, as codex-rs replays them: GPT-6.2 drops every
 				// reasoning item after a call replayed without it (`prefix_mismatch`).
-				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
+				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(replayedItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 					keepItemStatus: true,
 				});
@@ -4833,7 +4868,8 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				model,
 				msgIndex,
 				knownCallIds,
-				!suppressHiddenEmptyFallback,
+				// A thinking signature embeds the turn's reasoning item, blob included.
+				!suppressHiddenEmptyFallback && !beforePromptReplacement,
 				customCallIds,
 				false,
 				true,
