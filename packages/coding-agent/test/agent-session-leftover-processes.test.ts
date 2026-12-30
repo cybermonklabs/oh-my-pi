@@ -390,6 +390,33 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		SLOW_ROW_TIMEOUT_MS,
 	);
 
+	it.each([
+		[false, "keeps"],
+		[undefined, "kills"],
+		[true, "kills"],
+	] as const)(
+		"with bash.reapBackground %p, session end %s a bash tool `nohup` child",
+		async (reapBackground, fate) => {
+			const { session, tool } = createBashSession(
+				reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground },
+			);
+			await tool.execute("nohup", { command: "nohup /bin/sleep 309 >/dev/null 2>&1 &" });
+			const child = await pidOf("/bin/sleep 309");
+
+			await session.dispose();
+			if (fate === "kills") {
+				await waitFor(() => !alive(child), "the `nohup` child to die");
+			} else {
+				// Survival is real OS process state with no event to await: sample it for 1 s.
+				for (let i = 0; i < 10; i++) {
+					expect(alive(child)).toBe(true);
+					await Bun.sleep(100);
+				}
+			}
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
 	it(
 		"does not suggest adopting leftovers as services when service launch is disabled",
 		async () => {
