@@ -945,6 +945,13 @@ function bringsPlan(entry: SessionEntry): boolean {
 	if (message.role === "toolResult") return proposeDispatchDetails(message.toolName, message) !== undefined;
 	return message.role === "developer";
 }
+/**
+ * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
+ * system prompt, with `systemPrompt`, the override. `at` is the timestamp of the newest assistant reply before the
+ * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
+ * earlier ones, also after a resume.
+ */
+const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -2260,6 +2267,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
+	/** False until a run of this transcript commits in this process: {@link #lastTurnSystemPromptOverride} is not known. */
+	#lastTurnSystemPromptOverrideKnown = false;
+	#systemPromptReplacedMemo:
+		| {
+				branch: WeakRef<object>;
+				length: number;
+				replacement: { at: number | undefined; systemPrompt: string[] } | undefined;
+		  }
+		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -4499,6 +4515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+		this.agent.setSystemPromptReplacedAt(() => this.#systemPromptReplacement()?.at);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
@@ -9602,6 +9619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
+		this.#lastTurnSystemPromptOverrideKnown = false;
 		// A compaction of the transcript left behind folds nothing in this one.
 		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
@@ -9721,15 +9739,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		logger.debug("Extension rewrote the request prefix", { event, extensions });
 	}
 
-	/** Compares a turn's `before_agent_start` override with the previous turn's. */
-	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
+	/**
+	 * Compares a turn's `before_agent_start` override with the previous turn's: true when it changed, undefined when the
+	 * previous turn's is not known (the transcript's first run in this process).
+	 */
+	#noteTurnSystemPromptOverride(override: string[] | undefined): boolean | undefined {
 		const previous = this.#lastTurnSystemPromptOverride;
+		const known = this.#lastTurnSystemPromptOverrideKnown;
 		this.#lastTurnSystemPromptOverride = override;
+		this.#lastTurnSystemPromptOverrideKnown = true;
 		const same =
 			override === undefined
 				? previous === undefined
 				: previous !== undefined && samePromptBlocks(previous, override);
 		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+		return known ? !same : undefined;
+	}
+
+	/**
+	 * A run committed an opted-in `before_agent_start` override (`replaceSystemPromptPrefix`). When it replaced the
+	 * leading system prompt, the replies so far were reasoned under the old prompt: a prefix-bound Responses model
+	 * replays none of their reasoning. The replacement is recorded on the branch with the override, so a resume, a switch
+	 * back and a `/tree` move read it. `changed` is undefined when the previous run's override is not known (after a
+	 * resume or a transcript change): the newest record's override stands for it.
+	 */
+	#noteOptedInSystemPrompt(override: string[], changed: boolean | undefined): void {
+		const recorded = this.#systemPromptReplacement();
+		if (!(changed ?? !(recorded && samePromptBlocks(recorded.systemPrompt, override)))) return;
+		let at = recorded?.at;
+		for (const message of this.agent.state.messages) {
+			if (message.role === "assistant" && (at === undefined || message.timestamp > at)) at = message.timestamp;
+		}
+		if (recorded && recorded.at === at && samePromptBlocks(recorded.systemPrompt, override)) return;
+		this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+			...(at === undefined ? {} : { at }),
+			systemPrompt: override,
+		});
+	}
+
+	/** The newest replacement {@link #noteOptedInSystemPrompt} recorded on this branch since its last reset. */
+	#systemPromptReplacement(): { at: number | undefined; systemPrompt: string[] } | undefined {
+		const branch = this.sessionManager.getBranchView();
+		const memo = this.#systemPromptReplacedMemo;
+		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
+		let replacement: { at: number | undefined; systemPrompt: string[] } | undefined;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
+			const data = entry.data as { at?: unknown; systemPrompt?: unknown } | undefined;
+			const systemPrompt = data?.systemPrompt;
+			if (!Array.isArray(systemPrompt) || !systemPrompt.every(block => typeof block === "string")) continue;
+			replacement = { at: typeof data?.at === "number" ? data.at : undefined, systemPrompt };
+			break;
+		}
+		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };
+		return replacement;
 	}
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
@@ -14927,7 +14992,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
-					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					const overrideChanged = this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					if (result?.systemPrompt !== undefined && result.replaceSystemPromptPrefix) {
+						this.#noteOptedInSystemPrompt(result.systemPrompt, overrideChanged);
+					}
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
