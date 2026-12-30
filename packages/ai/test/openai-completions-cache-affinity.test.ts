@@ -18,10 +18,11 @@ async function send(
 	context: Context,
 	options: OpenAICompletionsOptions & SimpleStreamOptions,
 	simple = false,
+	requestModel = model,
 ): Promise<Record<string, unknown> & { messages: unknown[] }> {
 	const fetchImpl = recordingFetch(deltaStream([{ content: "ok" }]));
 	const run = simple ? streamSimple : streamOpenAICompletions;
-	await run(model, context, { apiKey: "test-key", ...options, fetch: fetchImpl }).result();
+	await run(requestModel, context, { apiKey: "test-key", ...options, fetch: fetchImpl }).result();
 	const body = fetchImpl.bodies[0];
 	if (!body) throw new Error("Expected a serialized Chat Completions request");
 	return body;
@@ -132,5 +133,39 @@ describe("OpenAI Chat Completions explicit prompt cache policy", () => {
 		expect(fetchImpl.urls).toHaveLength(0);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("12h prompt caching is only available on the Responses API");
+	});
+
+	it("sends breakpoints for configured extraBody messages without writing them into the model config", async () => {
+		const configuredMessages = () => [
+			{ role: "user", content: [{ type: "text", text: "first" }] },
+			{ role: "user", content: [{ type: "text", text: "second" }] },
+		];
+		const messages = configuredMessages();
+		const configured: Model<"openai-completions"> = {
+			...model,
+			compat: { ...model.compat, extraBody: { messages } },
+		};
+
+		const cached = await send(history, { promptCache: { mode: "explicit" } }, false, configured);
+		expect(JSON.stringify(cached.messages)).toContain("prompt_cache_breakpoint");
+		expect(messages).toStrictEqual(configuredMessages());
+
+		const uncached = await send(history, { cacheRetention: "none" }, false, configured);
+		expect(uncached.messages).toEqual(configuredMessages());
+	});
+
+	it("sends configured extraBody messages that have their own toJSON as that toJSON returns them", async () => {
+		const sent = [{ role: "user", content: [{ type: "text", text: "sent" }] }];
+		const messages = Object.assign([{ role: "user", content: [{ type: "text", text: "first" }] }], {
+			toJSON: () => sent,
+		});
+		const configured: Model<"openai-completions"> = {
+			...model,
+			compat: { ...model.compat, extraBody: { messages } },
+		};
+
+		const body = await send(history, { promptCache: { mode: "explicit" } }, false, configured);
+
+		expect(body.messages).toEqual(sent);
 	});
 });

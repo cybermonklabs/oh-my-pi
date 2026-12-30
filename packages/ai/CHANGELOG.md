@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI requests that reuse an `input` or `messages` array from `extraBody` no longer send prompt-cache breakpoints left there by an earlier request.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
