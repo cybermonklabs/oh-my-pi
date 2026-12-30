@@ -1833,8 +1833,12 @@ export interface ResponsesToolControls {
 	messageIndex: number;
 	/** Top-level `tools` in wire order. */
 	declared: string[];
-	/** Tools this request added in an `additional_tools` item placed right before its response. */
-	added: string[];
+	/**
+	 * Tools this request added in an `additional_tools` item placed right before its response, each as sent, so
+	 * later requests replay that item unchanged, a resumed one included, also where its tools went from the context
+	 * or changed since. A name alone is a record from a release that kept no definition: the context supplies it.
+	 */
+	added: (Tool | string)[];
 	/** Tools that item defined again, as sent, so later requests replay them. */
 	redefined?: Tool[];
 	/**
