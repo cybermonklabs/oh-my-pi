@@ -4559,8 +4559,11 @@ def selftest():
     # fake tree's nextest config holds only the default bound, which is all the runner reads from it.
     open(os.path.join(gv_tree, ".config", "nextest.toml"), "w").write(
         '[profile.default]\nslow-timeout = { period = "60s", terminate-after = 10 }\n')
-    shutil.copy(os.path.join(os.path.dirname(sc_self), "known-failures.txt"),
-                os.path.join(gv_tree, ".github", "sami-checks"))
+    # The runner reads the tested commit's lists from the tree under test (known-failures.txt, and
+    # partial-skips.txt and the others where the tool has them), so the fake tree holds a copy of
+    # each list beside this script; a tree without one is stopped by name before any unit is read.
+    for gv_list in sorted(n for n in os.listdir(os.path.dirname(sc_self)) if n.endswith(".txt")):
+        shutil.copy(os.path.join(os.path.dirname(sc_self), gv_list), os.path.join(gv_tree, ".github", "sami-checks"))
     for stub_name, stub_body in (("dmesg", 'echo "[    0.000000] Starting gVisor..."\n'),
                                  ("unshare", 'while [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n'),
                                  ("chmod", "exit 0\n"), ("chown", "exit 0\n"),
