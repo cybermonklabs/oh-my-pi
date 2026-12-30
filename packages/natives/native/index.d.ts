@@ -2539,6 +2539,17 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
  */
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
+/** What the idle trimmer has done in this process so far. */
+export interface HeapTrimCount {
+  /** `malloc_trim(0)` calls that returned. */
+  trims: number
+  /**
+   * Those of them that released memory: glibc returned 1, having given
+   * pages of some arena back to the OS.
+   */
+  releasing: number
+}
+
 /**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
@@ -2747,6 +2758,16 @@ export interface IsoFileChange {
 }
 
 /**
+ * What a `post-checkout` hook did: its exit status (0 when there was no
+ * hook to run) and its output.
+ */
+export interface IsoHookOutput {
+  exitCode: number
+  stdout: Buffer
+  stderr: Buffer
+}
+
+/**
  * True if `message` is an error message produced by [`IsoError::Unavailable`].
  * Use this to distinguish "this backend isn't installed" from a hard
  * failure when handling caught errors on the JS side.
@@ -2794,10 +2815,24 @@ export interface IsoResolveResult {
 }
 
 /**
- * Materialise `merged` as a writable view of `lower` using the requested
- * backend. `kind` defaults to the native backend.
+ * Run the `post-checkout` hook of the checkout `source` for its new linked
+ * worktree `checkout` with `head` checked out, as `git worktree add` run in
+ * `source` runs it: the hook file itself, in `checkout`, with the null
+ * object id, `head` and `1`, without `GIT_DIR` or `GIT_WORK_TREE`. A
+ * relative `core.hooksPath` is read from `source`.
  */
-export declare function isoStart(kind: IsoBackendKind | undefined | null, lower: string, merged: string): Promise<void>
+export declare function isoRunPostCheckoutHook(source: string, checkout: string, head: string): Promise<IsoHookOutput>
+
+/**
+ * Materialise `merged` as a writable view of `lower` using the requested
+ * backend. `kind` defaults to the native backend. An abort of `signal` ends
+ * a wait for the repository's worktree registration lock (the start then
+ * rejects with `WorktreeRegistrationLockCancelled:`), and rejects a start
+ * that finished meanwhile: the caller stops the backend either way.
+ * `onNotice` hears what the waits say: which process holds the lock, a lock
+ * that holds within this process only, a dead holder's registration removed.
+ */
+export declare function isoStart(kind: IsoBackendKind | undefined | null, lower: string, merged: string, signal?: unknown | undefined | null, onNotice?: ((error: Error | null, notice: string) => void) | undefined | null): Promise<void>
 
 /** Tear down a previously started backend at `merged`. */
 export declare function isoStop(kind: IsoBackendKind | undefined | null, merged: string): Promise<void>
@@ -3561,6 +3596,12 @@ export interface ReadFileBeneathResult {
   /** The file's bytes; absent when `skip` is set. */
   content?: Uint8Array
 }
+
+/**
+ * The idle trimmer's [`HeapTrimCount`], each `malloc_trim` counted after it
+ * returns. Both stay 0 where nothing trims: off Linux with glibc.
+ */
+export declare function readHeapTrimCount(): HeapTrimCount
 
 /**
  * Read an image from the system clipboard.
@@ -4350,8 +4391,13 @@ export interface VcsCommitOptions {
   files?: Array<string>
 }
 
-/** Detach copied Git metadata. */
-export declare function vcsDetachGitDir(worktreeRoot: string, sourceCommonDir: string, signal?: unknown | undefined | null): Promise<string>
+/**
+ * Detach copied Git metadata. When the copy is a registered worktree of the
+ * source, its registration is deleted under the source's worktree
+ * registration lock: an abort of `signal` ends a wait for it, and
+ * `onNotice` hears what the wait says (see `isoStart`).
+ */
+export declare function vcsDetachGitDir(worktreeRoot: string, sourceCommonDir: string, signal?: unknown | undefined | null, onNotice?: ((error: Error | null, notice: string) => void) | undefined | null): Promise<string>
 
 /** Diff generation options. */
 export interface VcsDiffOptions {
