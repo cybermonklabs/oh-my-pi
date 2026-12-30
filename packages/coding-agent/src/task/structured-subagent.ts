@@ -822,32 +822,10 @@ async function leaseArtifacts(
 	return { sessionFile: null, artifactsDir, storage, temporary: true, registration };
 }
 
-/**
- * How long a process exit waits for a child that is still shutting down before it removes that child's lease. The
- * wait runs with the exit's other cleanup callbacks, so the ones that start after those (a SQL store's lease release)
- * wait for it too: a child that never finishes must not hold them for the exit's whole cleanup deadline.
- */
-export const CHILD_SHUTDOWN_EXIT_WAIT_MS = 2_000;
-
-/**
- * Keep a process exit waiting for `work`, within the exit's cleanup deadline, until it settles; with `boundMs`, for
- * that long at most.
- */
-function holdExitUntil(id: string, work: Promise<void>, boundMs?: number): void {
-	const hold = boundMs === undefined ? () => work : () => settledWithin(work, boundMs);
-	const stop = postmortem.register(id, hold, { exitOnly: true });
+/** Keep a process exit waiting for `work`, within the exit's cleanup deadline, until it settles. */
+function holdExitUntil(id: string, work: Promise<void>): void {
+	const stop = postmortem.register(id, () => work, { exitOnly: true });
 	void work.then(stop, stop);
-}
-
-/** `work`, or nothing once `ms` have passed first. */
-async function settledWithin(work: Promise<void>, ms: number): Promise<void> {
-	const elapsed = Promise.withResolvers<void>();
-	const timer = setTimeout(elapsed.resolve, ms);
-	try {
-		await Promise.race([work, elapsed.promise]);
-	} finally {
-		clearTimeout(timer);
-	}
 }
 
 /**
@@ -885,18 +863,17 @@ async function removeTemporaryLeaseNow(lease: ArtifactLease): Promise<void> {
 
 /**
  * `cleanup`, held back until the run's deferred cleanup settles either way: a child still shutting down may write to
- * the lease until then. A process exit waits for it, for {@link CHILD_SHUTDOWN_EXIT_WAIT_MS} at most: a child that
- * has not finished shutting down by then keeps its lease. Made here, not in {@link runStructuredSubagent}, so a job
- * that keeps the closure keeps nothing of the run. Exported for the exit test of a SQL store's lease release.
+ * the lease until then. A process exit waits for it, within the exit's cleanup deadline. Made here, not in
+ * {@link runStructuredSubagent}, so a job that keeps the closure keeps nothing of the run.
  */
-export function afterDeferredCleanup(
+function afterDeferredCleanup(
 	pending: Promise<void>,
 	cleanup: () => Promise<void>,
 	artifactsDir: string,
 ): () => Promise<void> {
 	return () => {
 		const work = pending.then(cleanup, cleanup);
-		holdExitUntil(`artifacts-release:${artifactsDir}`, work, CHILD_SHUTDOWN_EXIT_WAIT_MS);
+		holdExitUntil(`artifacts-release:${artifactsDir}`, work);
 		return work;
 	};
 }

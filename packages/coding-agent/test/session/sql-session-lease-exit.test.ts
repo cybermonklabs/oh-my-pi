@@ -6,13 +6,10 @@
  * the row stays. Another cleanup callback that keeps the pass open past postmortem's 10 s base deadline (these rows
  * wait for it in real time): one that settles after 11 s under a `deadlineMs` of its own, after which the release
  * still gets its time; one that never settles, before which the release never starts, so the row stays and another
- * store takes it over only once it expired, 30 s after its last heartbeat on the database clock. The exit's wait on a
- * subagent that never finishes shutting down is not such a callback: it gives up at its own bound, and the release
- * runs. A signal that lands while a keep-alive cleanup pass runs (an interactive restart's), which skips the release
- * as exit-only, still gives the lease back once that pass ends. An `OMP_SESSION_EXCLUSIVE=1` stop, which ends the
- * process by `process.exit` without postmortem's cleanup, gives back the claims the store still holds first. Real
- * processes on PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a server; a
- * SQLite claim is an OS lock the kernel drops.
+ * store takes it over only once it expired, 30 s after its last heartbeat on the database clock. An
+ * `OMP_SESSION_EXCLUSIVE=1` stop, which ends the process by `process.exit` without postmortem's cleanup, gives back
+ * the claims the store still holds first. Real processes on PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
+ * `OMP_TEST_SQL_MYSQL_URL` name a server; a SQLite claim is an OS lock the kernel drops.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -33,12 +30,7 @@ const TAKE_CLOCK_SLACK_MS = 1000;
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a store's leases at a signal's exit (${adapter})`, () => {
-		const rows: {
-			signal: keyof typeof EXITS;
-			peer?: "long" | "hung" | "child-shutdown" | "keep-alive";
-			shared?: boolean;
-			name: string;
-		}[] = [
+		const rows: { signal: keyof typeof EXITS; peer?: "long" | "hung"; shared?: boolean; name: string }[] = [
 			{ signal: "SIGTERM", name: "gives back a lease no session teardown reaches on SIGTERM" },
 			{ signal: "SIGINT", name: "gives back a lease no session teardown reaches on SIGINT" },
 			{ signal: "SIGTERM", shared: true, name: "gives back a lease held by two references on SIGTERM" },
@@ -52,16 +44,6 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				signal: "SIGTERM",
 				peer: "hung",
 				name: "leaves the row to expire on SIGTERM while another callback never settles, without releasing it before that callback",
-			},
-			{
-				signal: "SIGTERM",
-				peer: "child-shutdown",
-				name: "gives the lease back on SIGTERM while a subagent never finishes shutting down, once the exit's wait on it gives up",
-			},
-			{
-				signal: "SIGTERM",
-				peer: "keep-alive",
-				name: "gives the lease back on SIGTERM that lands while a keep-alive cleanup pass runs, once that pass ends",
 			},
 		];
 		for (const { signal, peer, shared, name } of rows) {

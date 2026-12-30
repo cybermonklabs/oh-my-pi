@@ -42,7 +42,6 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import {
 	buildStructuredSubagentRecoveryHint,
-	CHILD_SHUTDOWN_EXIT_WAIT_MS,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -1804,29 +1803,6 @@ describe("structured subagent primitive", () => {
 			await Promise.resolve(exitWait?.wait()).catch(() => {});
 			await expect(fs.stat(leases[0]!)).rejects.toThrow();
 			expect(artifactsDirsFromRegistry()).toEqual([]);
-		});
-
-		it("stops holding the exit for a child that has not finished shutting down after its bound, and keeps that child's lease", async () => {
-			// The exit's later callbacks (a SQL store's lease release) wait for this one: a child that never finishes
-			// must not hold them for the exit's whole cleanup deadline.
-			mockDiscovery();
-			const waits = captureExitWaits();
-			const shutdown = Promise.withResolvers<void>();
-			const leases = failedRun(shutdown.promise);
-			await runStructuredSubagent(request());
-			const exitWait = waits.get(`artifacts-release:${leases[0]}`);
-			const started = performance.now();
-			await Promise.resolve(exitWait?.wait());
-			const waitedMs = performance.now() - started;
-			expect(waitedMs).toBeGreaterThanOrEqual(CHILD_SHUTDOWN_EXIT_WAIT_MS - 50);
-			expect(waitedMs).toBeLessThan(CHILD_SHUTDOWN_EXIT_WAIT_MS + 1_000);
-			expect(await fs.stat(leases[0]!)).toBeDefined();
-			expect(exitWait?.cancelled).toBe(false);
-			// The child finishes after all: its lease goes, and the hold is taken back.
-			shutdown.resolve();
-			for (let turn = 0; turn < 200 && !exitWait?.cancelled; turn++) await Bun.sleep(5);
-			expect(exitWait?.cancelled).toBe(true);
-			await expect(fs.stat(leases[0]!)).rejects.toThrow();
 		});
 	});
 

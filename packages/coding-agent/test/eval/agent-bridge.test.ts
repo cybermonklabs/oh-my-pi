@@ -207,12 +207,7 @@ describe("runEvalAgent", () => {
 });
 
 describe("runEvalAgent temporary lease", () => {
-	const agent: AgentDefinition = {
-		name: "task",
-		description: "Task agent",
-		systemPrompt: "Handle task",
-		source: "bundled",
-	};
+	const agent: AgentDefinition = { name: "task", description: "Task agent", systemPrompt: "Handle task", source: "bundled" };
 
 	// Each case owns the artifacts-dir set: an earlier case or test file can leave a lease in it.
 	beforeEach(resetRegisteredArtifactDirsForTests);
@@ -305,10 +300,7 @@ describe("runEvalAgent temporary lease", () => {
 		});
 		const removals = captureRemovals();
 
-		const handle = await runEvalAgent(
-			{ prompt: "do work", agent: "task", isolated: true },
-			{ session: parent.session },
-		);
+		const handle = await runEvalAgent({ prompt: "do work", agent: "task", isolated: true }, { session: parent.session });
 		const [snapshot] = (await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, { session: parent.session }))
 			.items;
 		const patch = `${handle.id}.nested-0-sub.patch`;
