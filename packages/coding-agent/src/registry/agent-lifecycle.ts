@@ -809,6 +809,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					: `Agent "${id}" is being released and cannot be revived.`,
 			);
 		}
+		// Worker retirement can replace the awaited park with a fence that also waits for native close.
+		// This comes after the release check, so a kill that started meanwhile still rejects at once.
+		const currentPark = this.#parks.get(id);
+		if (park && currentPark && currentPark !== park) return this.ensureLiveTarget(id, coldRevive);
 		if (ref.status === "aborted") ref = await this.#reopen(id, ref, coldRevive?.reviverFactory);
 		// A revive attaches its session before it finishes initializing it: join the revive rather
 		// than hand out a session whose extensions have not re-registered their tools yet. This
