@@ -161,3 +161,55 @@ for (const transport of ["Bun loopback", "in-memory relay"] as const) {
 		});
 	}
 }
+
+for (const closeNow of [true, false]) {
+	it(`writes a frame once when its write callback closes the socket ${closeNow ? "at once" : "in a microtask"}`, async () => {
+		const key = await importRoomKey(generateRoomKey());
+		const serverClosed = Promise.withResolvers<void>();
+		const received: Uint8Array[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, listener) {
+				if (listener.upgrade(request)) return;
+				return new Response("expected WebSocket", { status: 400 });
+			},
+			websocket: {
+				message(_socket, data) {
+					if (typeof data !== "string") received.push(new Uint8Array(data));
+				},
+				close() {
+					serverClosed.resolve();
+				},
+			},
+		});
+		const socket = new CollabSocket({ wsUrl: `ws://127.0.0.1:${server.port}/r/close-on-write`, role: "host", key });
+		const opened = Promise.withResolvers<void>();
+		socket.onOpen = opened.resolve;
+		const notice: CollabFrame = { t: "event", event: { type: "notice", level: "info", message: "write then close" } };
+		let callbacks = 0;
+		try {
+			socket.connect();
+			await withTimeout(opened.promise, 4_000, "relay did not connect");
+			socket.send(notice, 7, () => {
+				callbacks++;
+				if (closeNow) socket.close();
+				// A microtask runs before the drain resumes after the write.
+				else queueMicrotask(() => socket.close());
+			});
+			await withTimeout(serverClosed.promise, 4_000, "relay did not see the close");
+			const frames = await Promise.all(
+				received.map(async bytes => {
+					const envelope = unpackEnvelope(bytes);
+					if (!envelope) throw new Error("Expected a complete relay envelope");
+					return { peer: envelope.peerId, frame: await open(key, envelope.payload) };
+				}),
+			);
+			expect(callbacks).toBe(1);
+			expect(frames).toEqual([{ peer: 7, frame: notice }]);
+		} finally {
+			socket.close();
+			await server.stop(true);
+		}
+	});
+}

@@ -427,7 +427,6 @@ export class CollabSocket {
 				// A write callback can remove its item and expose another peer's send.
 				if (this.#pendingSends[0] !== pending) continue;
 				if (outcome === "sent") {
-					pending.preparedEnvelope = undefined;
 					if (pending.eager) {
 						this.#pendingSends.shift();
 						this.#pendingSendBytes -= pending.bytes;
@@ -464,6 +463,9 @@ export class CollabSocket {
 			if (pending.cancelled) return "cancelled";
 			if (ws !== this.#ws || !this.#isWritable(ws) || ws.bufferedAmount >= WS_BACKPRESSURE_THRESHOLD) continue;
 			ws.send(envelope);
+			// The socket holds this frame now, so close() must not send it again
+			// if the write callback closes the socket.
+			pending.preparedEnvelope = undefined;
 			pending.onWritten?.(frame);
 			return "sent";
 		}
