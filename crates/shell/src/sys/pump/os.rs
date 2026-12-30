@@ -67,6 +67,13 @@ impl OsPipe {
 		self.0.hold_writes(hold);
 	}
 
+	/// Linux: whether the end's room thread has a write in hand, whose bytes
+	/// reach the pipe after what it holds.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub fn write_in_hand(&self) -> bool {
+		self.0.write_in_hand()
+	}
+
 	/// Ready once every byte accepted by [`OsPipe::poll_write`] is in the
 	/// pipe (Windows completes writes in the background; Unix writes are
 	/// immediate).
@@ -320,9 +327,18 @@ mod imp {
 			self.room = RoomSlot::None;
 		}
 
-		/// Finish a write of `held` the room's thread may have in hand, reading
-		/// the pipe through `reader` into `back` meanwhile so it can complete.
-		/// How many bytes of `held` it wrote.
+		/// Whether the room's thread has a write of this end in hand
+		/// ([`Room::in_hand`]): its bytes reach the pipe after what it holds.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		pub fn write_in_hand(&self) -> bool {
+			matches!(&self.room, RoomSlot::Made(room) if room.in_hand())
+		}
+
+		/// Finish a write of `held` the room's thread has in hand, or has made
+		/// and not reported, reading the pipe through `reader` into `back`
+		/// meanwhile so it can complete. How many bytes of `held` it wrote. It
+		/// starts no write: bytes it put in the pipe while it reads it could
+		/// go to a child ahead of what it took back.
 		#[cfg(any(target_os = "linux", target_os = "android"))]
 		fn settle(&mut self, held: &[u8], reader: &fs::File, back: &mut Vec<u8>) -> usize {
 			let Self { room, room_key, .. } = self;
@@ -335,7 +351,7 @@ mod imp {
 			let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
 			let cx = Context::from_waker(&waker);
 			loop {
-				match room.poll_write(&cx, held, room_key, |_| Err(io::ErrorKind::WouldBlock.into())) {
+				match room.poll_finish(&cx, held, room_key) {
 					Some(Poll::Ready(r)) => return r.map_or(0, |n| n.min(held.len())),
 					Some(Poll::Pending) => {},
 					None => return 0,
@@ -410,13 +426,18 @@ mod imp {
 	/// elsewhere (`/dev/fd/N` only duplicates the descriptor) the pipe is a
 	/// FIFO.
 	pub struct Channel {
-		read:   fs::File,
+		/// Linux: the wait of a read of `reader` ([`Self::poll_read_head`]).
+		/// Declared first: forgotten by the readiness thread before the
+		/// descriptor closes.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		read_watch: Option<ready::Watch>,
+		read:       fs::File,
 		/// Our own reader, once needed. Linux: from the start, as only it can end
 		/// a write the pipe's end has in hand ([`UnixEnd::settle`]).
-		reader: Option<fs::File>,
-		path:   PathBuf,
+		reader:     Option<fs::File>,
+		path:       PathBuf,
 		/// `path` is a FIFO of ours, to remove.
-		fifo:   bool,
+		fifo:       bool,
 	}
 
 	impl Channel {
@@ -447,7 +468,14 @@ mod imp {
 			}
 			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			let reader = None;
-			(pipe, Self { read, reader, path, fifo })
+			(pipe, Self {
+				#[cfg(any(target_os = "linux", target_os = "android"))]
+				read_watch: None,
+				read,
+				reader,
+				path,
+				fifo,
+			})
 		}
 
 		/// A channel over a new FIFO in `dir`.
@@ -501,6 +529,21 @@ mod imp {
 			_waker: &Waker,
 		) -> Poll<(Vec<u8>, usize)> {
 			Poll::Ready(self.take(pipe, held))
+		}
+
+		/// Read the head of the stream from the pipe, as a child does: at most
+		/// `buf.len()` bytes, through our own reader, in one read the pipe
+		/// orders with the children's. Pending while the pipe is empty; `cx`
+		/// is woken once it holds bytes. `None` without a reader of our own.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		pub fn poll_read_head(
+			&mut self,
+			cx: &Context<'_>,
+			buf: &mut [u8],
+		) -> Option<Poll<io::Result<usize>>> {
+			let Self { read_watch, reader, .. } = self;
+			let reader = reader.as_ref()?;
+			Some(poll_io(cx, reader.as_raw_fd(), ready::READ, read_watch, || (&*reader).read(buf)))
 		}
 
 		#[cfg_attr(
@@ -2009,6 +2052,57 @@ mod write_wait_tests {
 		expected.extend_from_slice(&held);
 		assert_eq!(back.len(), expected.len(), "each byte once");
 		assert!(back == expected, "in order");
+	}
+
+	// Failure mode: a feed given back while the pump holds bytes and the
+	// end's room thread has no write in hand handed those bytes to the
+	// thread, which put them in the pipe while the give-back read it: a
+	// child reading then could take them ahead of the bytes given back,
+	// which the pump writes again first. The give-back must only finish a
+	// write under way, and put no new bytes in the pipe.
+	#[test]
+	fn a_feed_given_back_with_no_write_in_hand_puts_no_held_byte_in_the_pipe() {
+		let (mut ours, mut channel) = Channel::new().expect("a feed's pipe");
+		let mut child = channel.child_end().expect("the children's end");
+		let count = Arc::new(Count::default());
+		let waker = Waker::from(Arc::clone(&count));
+		let cx = Context::from_waker(&waker);
+		// Whole pages until one does not fit and the thread has it in hand.
+		let mut expected = Vec::new();
+		let mut page = None;
+		for i in 0..1024u32 {
+			let next = vec![u8::try_from(i % 250).unwrap() + 1; 4096];
+			match ours.poll_write(&cx, &next) {
+				Poll::Ready(Ok(4096)) => expected.extend_from_slice(&next),
+				Poll::Pending => {
+					page = Some(next);
+					break;
+				},
+				other => panic!("a page write: {other:?}"),
+			}
+		}
+		let page = page.expect("the pipe filled");
+		// A child takes the first page: the thread makes the one in hand.
+		let mut first = vec![0u8; 4096];
+		child.read_exact(&mut first).unwrap();
+		assert!(first == expected[..4096], "the child read the head");
+		expected.drain(..4096);
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while count.0.load(Ordering::SeqCst) == 0 {
+			assert!(Instant::now() < deadline, "the page in hand was not made within 30 s");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(matches!(ours.poll_write(&cx, &page), Poll::Ready(Ok(4096))));
+		expected.extend_from_slice(&page);
+		// Nothing in hand now, and the pump holds bytes it has not written.
+		let Poll::Ready((back, made)) = channel.recall(Some(&mut ours), b"HELD", &waker) else {
+			panic!("a recall is never pending");
+		};
+		assert_eq!(made, 0, "the give-back wrote held bytes");
+		assert_eq!(back.len(), expected.len(), "only the bytes the pipe held");
+		assert!(back == expected, "in order");
+		std::thread::sleep(Duration::from_millis(100));
+		assert_eq!(channel.holds(), 0, "held bytes reached the pipe after the give-back");
 	}
 
 	// Failure mode: the give-back reads the pipe to end of file, which a

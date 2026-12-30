@@ -886,6 +886,28 @@ impl ReadAhead for Bridge {
 			drop(st);
 			return rest(cx, buf);
 		}
+		// Linux: a write the pump's end has in hand (its room's thread) lands
+		// in the pipe behind what the pipe holds, and a child may take its
+		// bytes as they land. A recall now would read the pipe while they land
+		// and put what it took back behind them. So the shell reads the head
+		// of the stream from the pipe, as a child does, and only what it asks
+		// for. An empty `buf` asks whether there is input: the write brings
+		// some.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		if st.pipe.as_ref().is_some_and(OsPipe::write_in_hand) {
+			self.wakers.add(cx.waker());
+			if buf.is_empty() {
+				return Poll::Ready(Ok(0));
+			}
+			// The room's thread wakes the feed's waker once its write is made,
+			// and the pipe's readiness once it holds bytes.
+			if let Some(read) = st
+				.channel
+				.poll_read_head(&Context::from_waker(&self.waker), buf)
+			{
+				return read;
+			}
+		}
 		let recalled = st.poll_recall(&self.waker);
 		self.wakers.add(cx.waker());
 		std::task::ready!(recalled);

@@ -240,6 +240,40 @@ impl Room {
 		Some(Poll::Pending)
 	}
 
+	/// Whether the thread has a write in hand: its bytes reach the pipe as
+	/// the pipe takes them, after what it holds now.
+	pub fn in_hand(&self) -> bool {
+		self.0.state.lock().busy
+	}
+
+	/// The result of the write `buf` under `key` that is made or in hand,
+	/// as [`Self::poll_write`] gives it, but never a write of its own: `None`
+	/// where there is neither, so a caller that only finishes what is under
+	/// way puts no new bytes in the pipe.
+	pub fn poll_finish(
+		&self,
+		cx: &Context<'_>,
+		buf: &[u8],
+		key: &mut WaitKey,
+	) -> Option<Poll<io::Result<usize>>> {
+		let take = &buf[..buf.len().min(MOST)];
+		let mut st = self.0.state.lock();
+		let id = key.id_in(&self.0.tasks)?;
+		if let Some(i) = st
+			.done
+			.iter()
+			.position(|d| d.key == id && d.data.as_slice() == take)
+		{
+			let done = st.done.remove(i).expect("found");
+			return Some(Poll::Ready(done.result));
+		}
+		if st.busy && st.key == Some(id) {
+			self.0.tasks.wait(key, cx.waker());
+			return Some(Poll::Pending);
+		}
+		None
+	}
+
 	/// Whether the thread runs (tests).
 	#[cfg(test)]
 	fn thread_runs(&self) -> bool {
