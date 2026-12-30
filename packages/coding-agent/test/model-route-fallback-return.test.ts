@@ -1188,4 +1188,179 @@ describe("retry.fallbackReturn", () => {
 		await turn(live, "third");
 		expect(routesOf(requests.slice(before))).toEqual([want]);
 	});
+
+	const FABLE_ROUTE = "anthropic/claude-fable-5-2";
+	/** The production shape: only Opus has a chain, no fallback has one of its own. */
+	const PRODUCTION = {
+		chains: { [OPUS_ROUTE]: [FABLE_ROUTE, SOL_ROUTE, SONNET_ROUTE] },
+		settings: {
+			"retry.fallbackReturnMaxTokens": 0,
+			"retry.maxDelayMs": 300,
+			"compaction.asyncEnabled": false,
+			"compaction.methodOrder": ["remote", "handoff", "shake"],
+		},
+	};
+	const failure = (errorMessage: string): MockResponse => ({ stopReason: "error", errorMessage });
+	const anthropicError = (status: number, kind: string, message: string) =>
+		failure(`${status} ${JSON.stringify({ type: "error", error: { type: kind, message } })}`);
+	const BAD_REQUEST = anthropicError(400, "invalid_request_error", "messages.3: unsupported block");
+	const OVERFLOW = anthropicError(
+		400,
+		"invalid_request_error",
+		"prompt is too long: 1200000 tokens > 1000000 maximum",
+	);
+	/** Opus refuses the second prompt and Fable serves it; `state.fable` is then what Fable answers. */
+	function heldOnFable(options: Partial<RowSessionOptions> = {}) {
+		const state: { fable: MockResponse | undefined } = { fable: undefined };
+		const session = detour(RATE_LIMITED, {
+			...PRODUCTION,
+			...options,
+			settings: { ...PRODUCTION.settings, ...options.settings },
+			answer: (model, attempt) => {
+				const route = routeOf(model);
+				if (route === OPUS_ROUTE) return attempt === 2 ? RATE_LIMITED : { content: ["ok"] };
+				return (route === FABLE_ROUTE ? state.fable : undefined) ?? { content: ["ok"] };
+			},
+		});
+		return { ...session, state };
+	}
+	/** How often the branch records that a failed fallback ended the hold. */
+	const endings = (manager: SessionManager) =>
+		manager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "fallback-hold-ended").length;
+
+	it.each([
+		{ label: "a 400", failed: BAD_REQUEST },
+		{ label: "a 401", failed: anthropicError(401, "authentication_error", "invalid x-api-key") },
+		{ label: "a 404", failed: anthropicError(404, "not_found_error", "model: claude-fable-5-2") },
+		{ label: "a context overflow", failed: OVERFLOW },
+	])(
+		"compaction: a held fallback without a chain of its own that ends a turn with $label loses the hold",
+		async ({ failed }) => {
+			const { live, requests, state } = heldOnFable();
+			await fallBack(live);
+			expect(routesOf(requests)).toEqual([OPUS_ROUTE, OPUS_ROUTE, FABLE_ROUTE]);
+			state.fable = failed;
+			await settle(turn(live, "third, failed by Fable"));
+			expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+			const before = requests.length;
+			await turn(live, "fourth");
+			await turn(live, "fifth");
+			// After an overflow, the maintenance before the next turn still tries its compaction on Fable.
+			const turns = requests.slice(before).filter(request => request.by === "agent");
+			expect(routesOf(turns)).toEqual([OPUS_ROUTE, OPUS_ROUTE]);
+		},
+	);
+
+	it("compaction: a prompt that overflows the fallback, and its handoff too, goes to Opus on the next turn", async () => {
+		const { live, requests } = detour(RATE_LIMITED, {
+			...PRODUCTION,
+			settings: PRODUCTION.settings,
+			answer: (model, attempt, context) => {
+				if (routeOf(model) === OPUS_ROUTE) return attempt === 2 ? RATE_LIMITED : { content: ["ok"] };
+				return JSON.stringify(context.messages).includes("HUGE") ? OVERFLOW : { content: ["ok"] };
+			},
+		});
+		await fallBack(live);
+		await settle(turn(live, "HUGE prompt"));
+		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+		const before = requests.length;
+		await turn(live, "next");
+		const turns = requests.slice(before).filter(request => request.by === "agent");
+		expect(new Set(routesOf(turns))).toEqual(new Set([OPUS_ROUTE]));
+	});
+
+	it.each([
+		{ label: "a 429", failed: RATE_LIMITED, maxRetries: 0 },
+		{ label: "a 429 with its retries spent", failed: RATE_LIMITED, maxRetries: 2 },
+		{ label: "a bare 429", failed: failure("429 Too Many Requests"), maxRetries: 0 },
+		{ label: "a 529", failed: anthropicError(529, "overloaded_error", "Overloaded"), maxRetries: 0 },
+		{ label: "a 503 with its retries spent", failed: OVERLOADED, maxRetries: 2 },
+		{ label: "a 500", failed: failure("500 internal server error"), maxRetries: 0 },
+		{ label: "a lost connection", failed: failure("Connection error: socket hang up"), maxRetries: 1 },
+	])("compaction: $label of the held fallback that ends the turn keeps the hold", async ({ failed, maxRetries }) => {
+		const { live, requests, state, sessionManager } = heldOnFable({
+			chains: { [OPUS_ROUTE]: [FABLE_ROUTE] },
+			maxRetries,
+		});
+		await turn(live, "first, on Opus");
+		await turn(live, "second, refused by Opus");
+		// Opus still cools, so nothing can serve the turn Fable fails.
+		expect(rows.isCooling(OPUS_ROUTE)).toBe(true);
+		state.fable = failed;
+		await settle(turn(live, "third, failed by Fable"));
+		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+		expect(endings(sessionManager)).toBe(0);
+		state.fable = undefined;
+		clockAt(Date.now() + HOUR_MS);
+		const before = requests.length;
+		await turn(live, "fourth");
+		expect(routesOf(requests.slice(before))).toEqual([FABLE_ROUTE]);
+	});
+
+	it("compaction: a fallback that serves again while Opus cools is held again", async () => {
+		const { live, requests, state, sessionManager } = heldOnFable();
+		await turn(live, "first, on Opus");
+		await turn(live, "second, refused by Opus");
+		state.fable = BAD_REQUEST;
+		await settle(turn(live, "third, failed by Fable"));
+		expect(endings(sessionManager)).toBe(1);
+		state.fable = undefined;
+		expect(rows.isCooling(OPUS_ROUTE)).toBe(true);
+		await turn(live, "fourth, served by Fable");
+		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+		pastCooldown(OPUS_ROUTE);
+		await turn(live, "fifth");
+		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+	});
+
+	it("compaction: a turn the person aborts on the fallback keeps the hold", async () => {
+		const { live, requests, state, sessionManager } = heldOnFable();
+		await fallBack(live);
+		const sent = Promise.withResolvers<void>();
+		const send = live.agent.streamFn;
+		live.agent.streamFn = async (...request) => {
+			const stream = await send(...request);
+			sent.resolve();
+			return stream;
+		};
+		state.fable = { delayMs: 60_000, content: ["late"] };
+		const aborted = settle(turn(live, "third, aborted"));
+		await sent.promise;
+		await live.abort();
+		await aborted;
+		expect(endings(sessionManager)).toBe(0);
+		state.fable = undefined;
+		await turn(live, "fourth");
+		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+	});
+
+	it.each([
+		{ label: "a 400", failed: BAD_REQUEST },
+		{ label: "a context overflow", failed: OVERFLOW },
+	])("compaction: a session resumed after its fallback ended a turn with $label goes to Opus", async ({ failed }) => {
+		const first = heldOnFable();
+		await fallBack(first.live);
+		first.state.fable = failed;
+		await settle(turn(first.live, "third, failed by Fable"));
+		const second = detour(RATE_LIMITED, {
+			...PRODUCTION,
+			settings: PRODUCTION.settings,
+			sessionManager: first.sessionManager,
+			answer: () => ({ content: ["ok"] }),
+		});
+		await turn(second.live, "after the resume");
+		expect(routesOf(second.requests)).toEqual([OPUS_ROUTE]);
+	});
+
+	it("cooldown: a fallback that ends a turn with a 400 records nothing about a hold", async () => {
+		const { live, state, requests, sessionManager } = heldOnFable({
+			settings: { "retry.fallbackReturn": "cooldown" },
+		});
+		await turn(live, "first, on Opus");
+		await turn(live, "second, refused by Opus");
+		state.fable = BAD_REQUEST;
+		await settle(turn(live, "third, failed by Fable"));
+		expect(requests.at(-1)?.route).toBe(FABLE_ROUTE);
+		expect(endings(sessionManager)).toBe(0);
+	});
 });

@@ -71,7 +71,7 @@ import { cfgCompactionEnabled } from "./context-settings";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
-import { MODEL_COOLDOWN_ENTRY_TYPE, type ModelCooldownEntryData } from "./open-facts";
+import { FALLBACK_HOLD_ENDED_ENTRY_TYPE, MODEL_COOLDOWN_ENTRY_TYPE, type ModelCooldownEntryData } from "./open-facts";
 import {
 	ModelCooldownError,
 	type ModelRouter,
@@ -1266,6 +1266,7 @@ export class TurnRecovery {
 
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
+		if (message.stopReason === "error" && !compaction.continuationScheduled) this.#endHoldOnFailure(message);
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		const retriedTurn = this.#retriedTurn;
@@ -1291,6 +1292,33 @@ export class TurnRecovery {
 		} finally {
 			saga.release();
 		}
+	}
+
+	/**
+	 * Ends the hold of `retry.fallbackReturn: compaction` when the fallback ended a turn with an error nothing retries
+	 * (a 400, 401 or 404 of a model without a chain of its own, a context overflow no compaction cleared): each later
+	 * turn, and the handoff that would end the hold, would fail the same way. A rate limit, an overload, a lost
+	 * connection, a refusal and an abort keep it.
+	 */
+	#endHoldOnFailure(message: AssistantMessage): void {
+		if (cfgRetryFallbackReturn.get(this.#host.settings) !== "compaction") return;
+		const requested = this.#host.requestedModel();
+		const serving = this.#host.model();
+		if (!requested || !serving) return;
+		if (formatModelStringWithRouting(serving) === formatModelStringWithRouting(requested)) return;
+		if (isModelCooldownHold(message) || this.#isUsagePreflightBlocked(message)) return;
+		if (this.isClassifierRefusal(message)) return;
+		const id = this.#classifyRetryMessage(message);
+		if (
+			AIError.retriable(id) ||
+			AIError.is(id, AIError.Flag.Abort) ||
+			AIError.is(id, AIError.Flag.UserInterrupt) ||
+			AIError.is(id, AIError.Flag.AccountPolicy) ||
+			holdsFallback(`error: ${message.errorMessage ?? ""}`)
+		) {
+			return;
+		}
+		this.#host.sessionManager.appendCustomEntry(FALLBACK_HOLD_ENDED_ENTRY_TYPE);
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -3142,6 +3170,11 @@ export class TurnRecovery {
 				}
 				released = true;
 				break;
+			}
+			// The fallback failed for good and nothing served since ({@link #endHoldOnFailure}).
+			if (entry.type === "custom" && entry.customType === FALLBACK_HOLD_ENDED_ENTRY_TYPE) {
+				if (staying === undefined) return undefined;
+				continue;
 			}
 			if (entry.type === "custom" && entry.customType === MODEL_COOLDOWN_ENTRY_TYPE) {
 				const data = entry.data as ModelCooldownEntryData | undefined;
