@@ -71,7 +71,7 @@ use crate::{
 };
 #[cfg(unix)]
 use crate::{
-	fifo::{FifoName, FifoOpen, FifoPin},
+	fifo::{FifoName, FifoOpen, FifoPin, FifoRoute},
 	fs::{
 		by_name_options, creates, fifo_open_waits, reads_only, reopen_options, truncates, wait_fifo,
 		wait_fifo_async,
@@ -666,9 +666,9 @@ fn host_fifo_open(
 	let fifo_name = FifoName::at(handle.as_fd(), name)?;
 	let dir = handle.try_clone()?;
 	let (open_name, open_options, mask) = (name.to_vec(), options.clone(), host_mask(scope));
-	let open = move |path: &std::path::Path, pinned: bool| {
-		if pinned {
-			reopen_options(&open_options)
+	let open = move |path: &std::path::Path, route: FifoRoute| {
+		if route.pinned() {
+			reopen_options(&open_options, route.waits())
 				.to_std()
 				.open(path)
 				.map(File::from)

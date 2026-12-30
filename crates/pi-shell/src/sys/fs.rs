@@ -1456,7 +1456,8 @@ mod fifo {
 		};
 		#[cfg(test)]
 		let name = host.to_path_buf();
-		let open = move |path: &std::path::Path, pinned: bool| {
+		let open = move |path: &std::path::Path, route: pi_vfs::FifoRoute| {
+			let pinned = route.pinned();
 			#[cfg(test)]
 			{
 				ROUTES.lock().push((name.clone(), pinned));
@@ -1471,9 +1472,11 @@ mod fifo {
 			}
 			let opened = if pinned {
 				// A pin is checked not to be a symbolic link already, and its
-				// `/proc/self/fd/N` always is one.
+				// `/proc/self/fd/N` always is one. An open that may not wait
+				// in `open(2)` (a quiet read) does not block.
+				let nonblock = if route.waits() { 0 } else { libc::O_NONBLOCK };
 				let mut opts = options(flags, mode);
-				opts.custom_flags(custom_flags(flags) & !libc::O_NOFOLLOW);
+				opts.custom_flags((custom_flags(flags) & !libc::O_NOFOLLOW) | nonblock);
 				opts.open(path)
 			} else {
 				// The path, opened as the plain open of it opens it but for
@@ -2935,6 +2938,30 @@ mod tests {
 				kernel == "gvisor",
 				"the open ended with no writer, with PI_VFS_TEST_KERNEL={kernel}"
 			);
+		}
+
+		/// Read-only opens say which way they wait for their writer
+		/// (`pi_vfs::fifo_read_path`), so each run's output shows it: quiet
+		/// reads on Linux, the helper and its look under gVisor, the helper
+		/// off Linux. `PI_VFS_TEST_KERNEL` names the kernel (the Jobs set it
+		/// from the pod's runtime); unset, the way is printed and not checked.
+		#[test]
+		fn read_opens_say_which_way_they_wait() {
+			let way = pi_vfs::fifo_read_path();
+			println!("FIFO read opens: {way:?}");
+			let Ok(kernel) = std::env::var("PI_VFS_TEST_KERNEL") else {
+				println!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; the way was not checked");
+				return;
+			};
+			#[cfg(target_os = "linux")]
+			let want = if kernel == "gvisor" {
+				pi_vfs::FifoReadPath::HelperUnderGvisor
+			} else {
+				pi_vfs::FifoReadPath::Quiet
+			};
+			#[cfg(not(target_os = "linux"))]
+			let want = pi_vfs::FifoReadPath::HelperOffLinux;
+			assert_eq!(way, want, "the way read opens wait, with PI_VFS_TEST_KERNEL={kernel}");
 		}
 
 		/// A FIFO opened for writing only goes to the helper thread even when

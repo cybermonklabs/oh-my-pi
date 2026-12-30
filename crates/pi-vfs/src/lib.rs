@@ -77,3 +77,6 @@ pub use path::{
 };
 pub use provider::FileSystem;
 pub use types::{FileId, FileKind, FileTime, FileType, NodeKind, Permissions, StatFs, SymlinkKind};
+
+#[cfg(unix)]
+pub use crate::fifo::{FifoReadPath, FifoRoute, HostEnd, fifo_read_path};

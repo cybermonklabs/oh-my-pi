@@ -942,7 +942,6 @@ impl Backoff {
 #[cfg(unix)]
 #[test]
 fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token() {
-	use std::os::unix::fs::OpenOptionsExt;
 	let dir = TempDir::new("fifo-cancel");
 	let fifo = dir.0.join("fifo");
 	BlockingFs::native()
@@ -977,12 +976,10 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 	canceller.join().unwrap();
 	assert!(is_cancelled(&err), "{err}");
 	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
-	let late_writer = std::fs::OpenOptions::new()
-		.write(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo)
-		.unwrap_err();
-	assert_eq!(late_writer.raw_os_error(), Some(libc::ENXIO), "a reader was left open");
+	// No spawn is under way while it looks (`fifo_has_reader`): a child
+	// another test forked while the open waited holds a copy of its end until
+	// its `exec`.
+	assert!(!fifo_has_reader(&fifo), "a reader was left open");
 }
 
 /// A read-only FIFO open through a cancellable view goes through
@@ -1932,7 +1929,7 @@ fn a_fifo_opens_helper_thread_runs_with_the_callers_signals_blocked() {
 		.unwrap();
 	let meta = std::fs::metadata(&fifo).unwrap();
 	let (tx, rx) = mpsc::channel();
-	let open = FifoOpen::start(&fifo, &meta, false, false, false, move |path, _| {
+	let open = FifoOpen::start(&fifo, &meta, false, false, false, move |path, _route| {
 		// SAFETY: plain data, filled by pthread_sigmask.
 		let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
 		// SAFETY: a null new set only reads this thread's mask into `mask`.

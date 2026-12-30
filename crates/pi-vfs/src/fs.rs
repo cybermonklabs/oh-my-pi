@@ -41,7 +41,7 @@ use crate::{
 };
 #[cfg(unix)]
 use crate::{
-	fifo::{FifoName, FifoOpen, FifoPin},
+	fifo::{FifoName, FifoOpen, FifoPin, FifoRoute},
 	file::POLL_SLICE,
 };
 
@@ -337,13 +337,15 @@ pub(crate) const fn creates(options: &OpenOptions) -> bool {
 
 /// `options`, which have no `O_CREAT` ([`creates`]), for an open of a pinned
 /// FIFO through `/proc/self/fd/N`: without `O_NOFOLLOW`, which would refuse
-/// the magic link itself. `O_TRUNC` stays, so the kernel asks the write
-/// permission it asks of the plain open.
+/// the magic link itself, and with `O_NONBLOCK` for an open that may not wait
+/// in `open(2)` (`waits` false: a quiet read, see [`FifoOpen`]). `O_TRUNC`
+/// stays, so the kernel asks the write permission it asks of the plain open.
 #[cfg(unix)]
-pub(crate) fn reopen_options(options: &OpenOptions) -> OpenOptions {
+pub(crate) fn reopen_options(options: &OpenOptions, waits: bool) -> OpenOptions {
 	debug_assert!(!creates(options), "a creating open goes by name");
 	let mut reopen = options.clone();
-	reopen.custom_flags(options.get_custom_flags() & !libc::O_NOFOLLOW);
+	let nonblock = if waits { 0 } else { libc::O_NONBLOCK };
+	reopen.custom_flags((options.get_custom_flags() & !libc::O_NOFOLLOW) | nonblock);
 	reopen
 }
 
@@ -412,9 +414,9 @@ fn start_fifo(
 	let read_only = reads_only(options);
 	let (o_creat, o_trunc) = (creates(options), truncates(options));
 	let (scope, options) = (scope.clone(), options.clone());
-	let open = move |path: &Path, pinned: bool| {
-		if pinned {
-			native_open(&scope, path, &reopen_options(&options))
+	let open = move |path: &Path, route: FifoRoute| {
+		if route.pinned() {
+			native_open(&scope, path, &reopen_options(&options, route.waits()))
 		} else {
 			native_open(&scope, path, &by_name_options(&options))
 		}
