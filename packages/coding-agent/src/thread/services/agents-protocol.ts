@@ -150,7 +150,7 @@ export type IrcBusProtocol = {
 		IrcMessage | null
 	>;
 	take: RpcMethod<[agentId: string, from?: string, instanceId?: string], IrcMessage | undefined>;
-	retract: RpcMethod<[agentId: string, from: string, bodyIncludes: string], boolean>;
+	retract: RpcMethod<[agentId: string, messageId: string], boolean>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string, toInstance?: string], void>;
 	forgetAgent: RpcMethod<[agentId: string], void>;

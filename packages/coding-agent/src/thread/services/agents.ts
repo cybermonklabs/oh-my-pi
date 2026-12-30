@@ -512,7 +512,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 				options,
 			),
 		take: (bus, agentId, from, instanceId) => bus.take(agentId, from, instanceId),
-		retract: (bus, agentId, from, bodyIncludes) => bus.retract(agentId, from, bodyIncludes),
+		retract: (bus, agentId, messageId) => bus.retract(agentId, messageId),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to, toInstance) => bus.recordReply(from, to, toInstance),
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),

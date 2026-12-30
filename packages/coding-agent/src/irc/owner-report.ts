@@ -229,7 +229,13 @@ export function sendLostOwnerReportNotice(
 	agentId: string,
 	addressee: LostNoticeAddressee,
 	jobId: string,
-	options: { resultGone?: boolean; noticeEnded?: (read: boolean) => void; body?: string } = {},
+	options: {
+		resultGone?: boolean;
+		noticeEnded?: (read: boolean) => void;
+		body?: string;
+		/** The name this notice carries, for a sender that must be able to take it back ({@link IrcBus.retract}). */
+		messageId?: string;
+	} = {},
 ): LostNoticeSend {
 	// The notice stops waiting to be read once, whichever way it stops: a reader took it, no mailbox kept it, or
 	// the copy a mailbox kept went unread. Its sender is told once, and told whether a reader has it.
@@ -262,6 +268,7 @@ export function sendLostOwnerReportNotice(
 			options.resultGone === true,
 			end,
 			options.body,
+			options.messageId,
 		).then(fate => {
 			if (fate !== "kept") end(fate === "read");
 			done.resolve();
@@ -323,6 +330,7 @@ async function deliverLostOwnerReportNotice(
 	resultGone: boolean,
 	onEnded?: (read: boolean) => void,
 	text?: string,
+	messageId?: string,
 ): Promise<"read" | "kept" | "gone"> {
 	const body = text ?? lostOwnerReportBody(agentId, jobId, conversation, resultGone);
 	try {
@@ -333,7 +341,7 @@ async function deliverLostOwnerReportNotice(
 			let kept = false;
 			let settledEarly: "read" | "dropped" | undefined;
 			const receipt = await IrcBus.global().send(
-				{ from: agentId, to: ownerId, body, wakeRelay: true },
+				{ from: agentId, to: ownerId, body, wakeRelay: true, ...(messageId ? { id: messageId } : {}) },
 				undefined,
 				read => {
 					if (kept) onEnded?.(read);
