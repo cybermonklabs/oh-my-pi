@@ -3201,4 +3201,230 @@ mod tests {
 		assert!(returned.is_some(), "the drop had not returned after {LIMIT:?}");
 		assert_eq!(held, (false, false), "the drop left an end of the pinned FIFO open");
 	}
+
+	/// Reads `end`, a read end that does not block, until end of file or
+	/// until `limit` has passed.
+	#[cfg(target_os = "linux")]
+	fn read_within(mut end: &fs::File, limit: Duration) -> Vec<u8> {
+		let deadline = std::time::Instant::now() + limit;
+		let mut got = Vec::new();
+		let mut buf = [0u8; 64];
+		loop {
+			let left = deadline.saturating_duration_since(std::time::Instant::now());
+			if left.is_zero() || !crate::file::readable_within(end.as_fd(), left).unwrap() {
+				return got;
+			}
+			match end.read(&mut buf) {
+				Ok(0) => return got,
+				Ok(n) => got.extend_from_slice(&buf[..n]),
+				Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+				Err(e) => panic!("{e}"),
+			}
+		}
+	}
+
+	/// Whether the thread `tid` of this process sleeps in a system call
+	/// that waits for a FIFO's writer: `open(2)` of the FIFO, or `poll(2)`.
+	/// `None` when `/proc/self/task/<tid>/syscall` cannot be read.
+	#[cfg(target_os = "linux")]
+	fn waits_for_a_writer(tid: libc::c_long) -> Option<bool> {
+		let call = fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).ok()?;
+		let number = call.split_whitespace().next()?.parse::<libc::c_long>().ok();
+		#[cfg(target_arch = "x86_64")]
+		let calls = [libc::SYS_openat, libc::SYS_ppoll, libc::SYS_open, libc::SYS_poll];
+		#[cfg(not(target_arch = "x86_64"))]
+		let calls = [libc::SYS_openat, libc::SYS_ppoll];
+		Some(number.is_some_and(|n| calls.contains(&n)))
+	}
+
+	/// Starts a read-only open of `path` as a caller does
+	/// ([`FifoOpen::start_reading`]) and waits until its thread waits for a
+	/// writer ([`waits_for_a_writer`]), for at most `limit`.
+	#[cfg(target_os = "linux")]
+	fn reading_and_waiting(path: &Path, limit: Duration) -> FifoOpen<fs::File> {
+		let (tid_tx, tid) = std::sync::mpsc::channel();
+		hooks::before_open(path, move || {
+			let _ = tid_tx.send(crate::tests::thread_id());
+		});
+		let meta = fs::metadata(path).unwrap();
+		let opened = FifoOpen::start_reading(path, &meta, false, false, read_end, Ok);
+		let tid = tid.recv_timeout(limit).expect("the open's thread never reached its open");
+		let start = std::time::Instant::now();
+		while waits_for_a_writer(tid) != Some(true) {
+			assert!(start.elapsed() < limit, "the open's thread did not wait for a writer in {limit:?}");
+			thread::sleep(Duration::from_millis(1));
+		}
+		opened
+	}
+
+	/// A read-only open of a FIFO dropped while it waits for a writer, then
+	/// the FIFO's next writer and next reader: the writer's open waits for a
+	/// reader, then it writes `data` and closes. With `unwritable` this
+	/// process may read the FIFO but not write it (its mode is 0400) until the
+	/// drop has returned, so the drop cannot open the FIFO for reading and
+	/// writing. Gives whether the writer found a reader before the next one
+	/// opened, and what the next reader read within 2 s. `None` where nothing
+	/// can be checked: as root (every open succeeds whatever the mode), or
+	/// with no `/proc/self/task` to show the open waiting.
+	#[cfg(target_os = "linux")]
+	fn after_a_dropped_read(unwritable: bool) -> Option<(bool, Vec<u8>)> {
+		use std::os::unix::fs::PermissionsExt as _;
+		const LIMIT: Duration = Duration::from_secs(10);
+		/// A thread seen in `open(2)` twice this far apart waits there.
+		const SETTLED: Duration = Duration::from_millis(50);
+		// SAFETY: `geteuid` has no preconditions.
+		let root = unsafe { libc::geteuid() } == 0;
+		if (unwritable && root) || !Path::new("/proc/self/task").is_dir() {
+			return None;
+		}
+		let (_dir, path) = new_fifo();
+		let mode = |bits| fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+		if unwritable {
+			mode(0o400);
+		}
+		let opened = reading_and_waiting(&path, LIMIT);
+		let shared = Arc::clone(&opened.shared);
+		drop(opened);
+		mode(0o600);
+		let (writer_tx, writer_tid) = std::sync::mpsc::channel();
+		let writer_path = path.clone();
+		let writer = thread::spawn(move || -> io::Result<()> {
+			let _ = writer_tx.send(crate::tests::thread_id());
+			fs::OpenOptions::new()
+				.write(true)
+				.open(writer_path)?
+				.write_all(b"data")
+		});
+		let writer_tid = writer_tid.recv_timeout(LIMIT).unwrap();
+		// The writer has found a reader and ended, or waits in `open(2)` for one.
+		let start = std::time::Instant::now();
+		loop {
+			if writer.is_finished() {
+				break;
+			}
+			if crate::tests::waits_in_open(writer_tid) == Some(true) {
+				thread::sleep(SETTLED);
+				if !writer.is_finished() && crate::tests::waits_in_open(writer_tid) == Some(true) {
+					break;
+				}
+			}
+			assert!(start.elapsed() < LIMIT, "the writer neither ended nor waited in open(2)");
+			thread::sleep(Duration::from_millis(1));
+		}
+		let found = writer.is_finished();
+		assert!(released(&shared), "the open's thread had not ended 10 s after the writer came");
+		let reader = fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		let got = read_within(&reader, Duration::from_secs(2));
+		drop(reader);
+		// A writer that waited had its reader; one that found the left one
+		// wrote to it, or failed once it closed.
+		let _ = writer.join().unwrap();
+		Some((found, got))
+	}
+
+	/// A read-only open dropped while it waits for a writer leaves no reader
+	/// of the FIFO, though this process may read the FIFO but not write it.
+	/// A reader left waiting takes the FIFO's next writer, closes without
+	/// reading, and the bytes are lost: the next real reader then waits for a
+	/// writer that has come and gone, as a builtin `cat fifo` that a timeout
+	/// cancelled left the next one.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_dropped_read_open_leaves_no_reader_on_a_fifo_it_may_not_write() {
+		let Some((found, got)) = after_a_dropped_read(true) else {
+			eprintln!(
+				"UNKNOWN: as root, or with no /proc/self/task, the case cannot be made; nothing was \
+				 checked"
+			);
+			return;
+		};
+		assert!(!found, "the next writer found a reader the drop left, and wrote to it");
+		assert_eq!(got, b"data", "the next reader did not get the next writer's bytes");
+	}
+
+	/// The control of the row above: on a FIFO this process may write, a
+	/// dropped read-only open leaves no reader, so the writer waits for the
+	/// next reader, which reads its bytes.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_dropped_read_open_leaves_no_reader_on_a_fifo_it_may_write() {
+		let Some((found, got)) = after_a_dropped_read(false) else {
+			eprintln!("UNKNOWN: no /proc/self/task shows the open waiting; nothing was checked");
+			return;
+		};
+		assert!(!found, "the next writer found a reader the drop left, and wrote to it");
+		assert_eq!(got, b"data", "the next reader did not get the next writer's bytes");
+	}
+
+	/// A measurement, not a check: how long a read-only open
+	/// ([`FifoOpen::start_reading`]) takes to end once its writer's open has
+	/// returned, for a writer that then writes nothing and stays, one that
+	/// writes a byte, and one that closes; the writer opens as soon as the
+	/// open waits, and again 100 ms later. Prints one `FIFO-OPEN-DELAY` line
+	/// per case, in microseconds.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "a measurement: run with --ignored --nocapture"]
+	fn measure_how_soon_a_read_open_ends_after_its_writer_opens() {
+		const LIMIT: Duration = Duration::from_secs(10);
+		const N: usize = 100;
+		if !Path::new("/proc/self/task").is_dir() {
+			eprintln!("UNKNOWN: no /proc/self/task shows the open waiting; nothing was measured");
+			return;
+		}
+		for late in [Duration::ZERO, Duration::from_millis(100)] {
+			for case in ["stays", "writes", "closes"] {
+				let mut took = Vec::with_capacity(N);
+				for _ in 0..N {
+					let (_dir, path) = new_fifo();
+					let mut opened = reading_and_waiting(&path, LIMIT);
+					thread::sleep(late);
+					let writer = fs::OpenOptions::new()
+						.write(true)
+						.custom_flags(libc::O_NONBLOCK)
+						.open(&path)
+						.expect("the waiting open is no reader");
+					let start = std::time::Instant::now();
+					let writer = match case {
+						"writes" => {
+							(&writer).write_all(b"x").unwrap();
+							Some(writer)
+						},
+						"closes" => {
+							drop(writer);
+							None
+						},
+						_ => Some(writer),
+					};
+					let end = opened.wait_for(LIMIT).expect("the open had not ended in 10 s").unwrap();
+					took.push(start.elapsed());
+					drop((end, writer));
+				}
+				took.sort();
+				let at = |q: f64| {
+					#[allow(
+						clippy::cast_possible_truncation,
+						clippy::cast_sign_loss,
+						clippy::cast_precision_loss,
+						reason = "an index into a short list"
+					)]
+					let i = ((took.len() - 1) as f64 * q).round() as usize;
+					took[i].as_micros()
+				};
+				println!(
+					"FIFO-OPEN-DELAY case={case} late_ms={} n={N} median_us={} p90_us={} p99_us={} \
+					 max_us={}",
+					late.as_millis(),
+					at(0.5),
+					at(0.9),
+					at(0.99),
+					at(1.0)
+				);
+			}
+		}
+	}
 }
