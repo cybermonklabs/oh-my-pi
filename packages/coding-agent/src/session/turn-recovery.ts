@@ -1226,13 +1226,15 @@ export class TurnRecovery {
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. */
+	 *  caller mark the exact moment its own run went live. `beforeClaim` fires synchronously right
+	 *  before each claim attempt, so the first run to start after its last call is the caller's own. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
+		beforeClaim?: () => void,
 	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, beforeClaim);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -4449,6 +4451,7 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
+		beforeClaim?: () => void,
 	): Promise<void> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
@@ -4460,6 +4463,7 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
+				beforeClaim?.();
 				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
 					claimFailed = true;
 					throw error;

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In RPC mode, a `prompt` that starts a turn of its own now reports its own run's status and error on `prompt_result`. Before, when the agent started another run first (an IRC wake, a background result or a continuation, while the prompt waited behind an earlier run or set up its turn), the prompt reported that other run's outcome
+- In RPC mode, a `prompt` or `abort_and_prompt` dropped before it reached the agent now reports `agentInvoked: false` with `status: "aborted"` on its `prompt_result`: one an `abort` drops while it waits behind a run the agent started, prepares its images or sits in an input hook, and a builtin slash command whose frame went stale after it ran locally. Before, it reported `agentInvoked: true` although it ran no turn
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

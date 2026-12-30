@@ -1196,7 +1196,13 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+	| "streamingBehavior"
+	| "toolChoice"
+	| "onPromptAdmitted"
+	| "onPromptQueued"
+	| "onRunClaim"
+	| "followUps"
+	| "throwOnDrop"
 > & {
 	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
 	keywordSource?: string;
@@ -12687,7 +12693,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onRunClaim"
 		> & {
 			prependMessages?: AgentMessage[];
 			/** See {@link CustomPromptOptions}. */
@@ -13035,19 +13041,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			try {
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when this run
-					// goes live (never on a busy-retry that waits behind an
-					// autonomous run). A client prompt's claim wakes steers
-					// parked on the dispatch so they admit into the run they
-					// targeted.
-					if (options?.clientOwned) {
-						this.#clientRunClaimed = true;
-						this.#wakeDispatchLiveWaiters();
-					}
-					options?.followUpBatch?.release();
-				});
+				const run = this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						// `agent.prompt` claims streaming synchronously before its
+						// first await: this callback fires exactly when this run
+						// goes live (never on a busy-retry that waits behind an
+						// autonomous run). A client prompt's claim wakes steers
+						// parked on the dispatch so they admit into the run they
+						// targeted.
+						if (options?.clientOwned) {
+							this.#clientRunClaimed = true;
+							this.#wakeDispatchLiveWaiters();
+						}
+						options?.followUpBatch?.release();
+					},
+					options?.onRunClaim,
+				);
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);

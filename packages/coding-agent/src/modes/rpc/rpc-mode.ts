@@ -330,12 +330,15 @@ export async function runRpcSkillCommand(
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
+	/** Called before each claim of the skill prompt's own run (see `PromptOptions.onRunClaim`). */
+	onRunClaim?: () => void,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
+		onRunClaim,
 		onPromptQueued,
 		throwOnDrop: true,
 	});
@@ -402,7 +405,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	// reports it separately as a prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
-		startPrompt: onPromptAdmitted => {
+		startPrompt: (onPromptAdmitted, onRunClaim) => {
 			// A skill prompt always goes to the model, so it reaches the agent when it is admitted.
 			const start = (onReachedAgent?: () => void, giveBack?: () => void) =>
 				runRpcSkillCommand(
@@ -416,6 +419,7 @@ export async function dispatchRpcSkillPrompt(input: {
 					},
 					input.images,
 					queued => input.results.queued(input.ticket, queued, giveBack),
+					onRunClaim,
 				);
 			return input.loopCapture ? input.loopCapture(input.message, start) : start();
 		},
@@ -2486,13 +2490,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					ticket,
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
 					// a prompt an extension or custom command handles locally is never repeated.
-					startPrompt: onPromptAdmitted =>
+					startPrompt: (onPromptAdmitted, onRunClaim) =>
 						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
 							session.prompt(text, {
 								images,
 								typedText,
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 								onPromptAdmitted,
+								onRunClaim,
 								onPromptReachedAgent,
 								// A queued prompt the host takes back is no longer the loop prompt.
 								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),

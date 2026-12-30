@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -20,7 +20,7 @@ import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { fakeSettleSession } from "./helpers/settle-session";
-import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, holdApiKey, onDispose } from "./helpers/t-agent-session-7";
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -192,13 +192,13 @@ async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup 
 	}
 }
 
-function expectWireResult(frames: WireFrame[], id: string, status: RpcPromptStatus): void {
+function expectWireResult(frames: WireFrame[], id: string, status: RpcPromptStatus, agentInvoked = true): void {
 	const response = frames.findIndex(frame => frame.type === "response" && frame.id === id);
 	const results = frames.filter(frame => frame.type === "prompt_result" && frame.id === id);
 	expect(response).toBeGreaterThanOrEqual(0);
 	expect(results).toHaveLength(1);
 	expect(frames.indexOf(results[0])).toBeGreaterThan(response);
-	expect(results[0]).toMatchObject({ status, agentInvoked: true });
+	expect(results[0]).toMatchObject({ status, agentInvoked });
 }
 
 describe("RPC prompt_result for a dropped prompt", () => {
@@ -274,7 +274,7 @@ describe("RPC prompt_result for a dropped prompt", () => {
 				]),
 			});
 			expectWireResult(rpc.seen, "A", "aborted");
-			expectWireResult(rpc.seen, "P", "aborted");
+			expectWireResult(rpc.seen, "P", "aborted", false);
 		});
 	}, 45_000);
 
@@ -349,6 +349,19 @@ function hold() {
 	};
 }
 
+/** The reply text of each yield the session publishes to its subscribers. */
+function recordYields(session: AgentSession): string[] {
+	const yields: string[] = [];
+	onDispose(
+		session.subscribe(event => {
+			if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
+			const reply = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+			yields.push(reply?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("") ?? "");
+		}),
+	);
+	return yields;
+}
+
 function startWatchedPrompt(session: AgentSession, images?: ImageContent[]) {
 	const frames: object[] = [];
 	const timeline: string[] = [];
@@ -369,7 +382,8 @@ function startWatchedPrompt(session: AgentSession, images?: ImageContent[]) {
 	);
 	const ack = watchAndReportPromptResult({
 		ticket: results.begin("P"),
-		startPrompt: onPromptAdmitted => session.prompt("racing", { images, onPromptAdmitted, throwOnDrop: true }),
+		startPrompt: (onPromptAdmitted, onRunClaim) =>
+			session.prompt("racing", { images, onPromptAdmitted, onRunClaim, throwOnDrop: true }),
 		results,
 		onError: () => {},
 		extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
@@ -438,7 +452,7 @@ describe("reportPromptResult with a real AgentSession", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(watched.frames).toEqual([
 			{ type: "response", id: "P" },
-			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
+			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: false }),
 		]);
 	}, 30_000);
 
@@ -487,9 +501,113 @@ describe("reportPromptResult with a real AgentSession", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(watched.frames).toEqual([
 			{ type: "response", id: "P" },
-			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
+			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: false }),
 		]);
 	}, 45_000);
+
+	test("reports its own run's outcome, not that of a run the agent chained while it waited", async () => {
+		const firstTurn = Promise.withResolvers<void>();
+		const agentTurn = hold();
+		const { session, agent, mock } = createTestSession({
+			responses: [
+				async () => {
+					firstTurn.resolve();
+					await agentTurn.wait();
+					return { content: ["Agent-started"] };
+				},
+				{ content: ["Chained"] },
+				{ stopReason: "error", errorMessage: "own run failed" },
+			],
+		});
+		const yields = recordYields(session);
+		const running = agent.prompt("agent-started turn");
+		await withTimeout(Promise.race([firstTurn.promise, running]), WAIT_MS, "The agent never reached its first call");
+		const waitForIdle = agent.waitForIdle.bind(agent);
+		const parked = Promise.withResolvers<void>();
+		vi.spyOn(agent, "waitForIdle").mockImplementationOnce(async () => {
+			parked.resolve();
+			await waitForIdle();
+			// The agent chains a run of its own before P is admitted, and that run's end is handled first.
+			await agent.prompt("chained turn");
+			await session.waitForIdle();
+		});
+		const watched = startWatchedPrompt(session);
+		await withTimeout(parked.promise, WAIT_MS, "P never waited for the agent-started run");
+		agentTurn.release();
+		await withTimeout(watched.ack, WAIT_MS, "P was not admitted after the chained run");
+		await watched.reported();
+		await flushFrames();
+
+		expect(mock.calls).toHaveLength(3);
+		expect(yields).toContain("Chained");
+		expect(watched.frames).toEqual([
+			{ type: "response", id: "P" },
+			expect.objectContaining({
+				type: "prompt_result",
+				id: "P",
+				status: "error",
+				agentInvoked: true,
+				error: expect.objectContaining({ message: "own run failed" }),
+			}),
+		]);
+	}, 30_000);
+
+	test("reports its own run's outcome, not that of a run that started between its admission and its claim", async () => {
+		const { session, agent, mock, modelRegistry } = createTestSession({
+			responses: [{ content: ["Intruding"] }, { stopReason: "error", errorMessage: "own run failed" }],
+		});
+		const yields = recordYields(session);
+		const getApiKey = modelRegistry.getApiKey;
+		const setup = holdApiKey(modelRegistry);
+		const watched = startWatchedPrompt(session);
+		await withTimeout(setup.reached, WAIT_MS, "P never reached its turn setup");
+		// holdApiKey holds every call; keep P blocked in its turn setup but let the run below look up its key.
+		modelRegistry.getApiKey = getApiKey;
+		await withTimeout(watched.ack, WAIT_MS, "P was not admitted");
+		// A run the agent starts on its own after P's admission and before P claims the agent, as a scheduled
+		// continuation can; its end is handled before P goes on.
+		await withTimeout(agent.prompt("intruding turn"), WAIT_MS, "The intruding run did not finish");
+		await withTimeout(session.waitForIdle(), WAIT_MS, "The intruding run's end was not handled");
+		setup.release();
+		await watched.reported();
+		await flushFrames();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(yields).toContain("Intruding");
+		expect(watched.frames).toEqual([
+			{ type: "response", id: "P" },
+			expect.objectContaining({
+				type: "prompt_result",
+				id: "P",
+				status: "error",
+				agentInvoked: true,
+				error: expect.objectContaining({ message: "own run failed" }),
+			}),
+		]);
+	}, 30_000);
+
+	test("reports agentInvoked: true when an abort ends its own run", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session } = createTestSession({
+			responses: [
+				() => {
+					started.resolve();
+					return { content: ["Held"], delayMs: 600_000 };
+				},
+			],
+		});
+		const watched = startWatchedPrompt(session);
+		await withTimeout(watched.ack, WAIT_MS, "P was not admitted");
+		await withTimeout(started.promise, WAIT_MS, "P's own run never reached its model");
+		await withTimeout(session.abort(interrupt), WAIT_MS, "Abort did not finish");
+		await watched.reported();
+		await flushFrames();
+
+		expect(watched.frames).toEqual([
+			{ type: "response", id: "P" },
+			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
+		]);
+	}, 30_000);
 
 	test("reports completion only at the retried run's yield", async () => {
 		const { session, mock } = createTestSession({
@@ -797,7 +915,11 @@ describe("reportPromptResult", () => {
 		const refusal: CostCapRefusal = { spent: 1.5, cap: 1, message: "Cost cap reached before dispatch" };
 		const prompt = Promise.withResolvers<boolean>();
 		const onError = vi.fn();
-		reportPromptResult({ ticket: results.begin("P"), prompt: prompt.promise, results, onError });
+		const ticket = results.begin("P");
+		// `#promptWithMessage` admits the prompt before it asks the cost gate, so a refusal of the prompt's own
+		// dispatch is always a drop after admission.
+		results.admitted(ticket);
+		reportPromptResult({ ticket, prompt: prompt.promise, results, onError });
 		frames.push({ type: "response", id: "P" });
 		session.isStreaming = true;
 		results.observe(agentStart);
@@ -826,12 +948,28 @@ describe("reportPromptResult", () => {
 		const gate: { refusal?: CostCapRefusal } = {};
 		const { frames, results } = createHarness(() => gate.refusal);
 		const ticket = results.begin("P");
+		// Dropped in turn setup, after admission, where `#promptWithMessage` asks the cost gate: another prompt's
+		// refusal there still leaves this drop aborted.
+		results.admitted(ticket);
 		gate.refusal = { spent: 1.5, cap: 1, message: "Another prompt exceeded the cost cap" };
 		reportPromptResult({ ticket, prompt: Promise.reject(new PromptDroppedError()), results, onError: () => {} });
 		frames.push({ type: "response", id: "P" });
 		await flushFrames();
 
 		expect(frames).toEqual([{ type: "response", id: "P" }, outcome("P", "aborted")]);
+	});
+
+	test.each([
+		{ name: "a prompt dropped before the session admitted it invoked no agent", admitted: false },
+		{ name: "a prompt dropped after the session admitted it invoked the agent", admitted: true },
+	])("$name", async ({ admitted }) => {
+		const { frames, results } = createHarness();
+		const ticket = results.begin("P");
+		if (admitted) results.admitted(ticket);
+		reportPromptResult({ ticket, prompt: Promise.reject(new PromptDroppedError()), results, onError: () => {} });
+		await flushFrames();
+
+		expect(frames).toEqual([outcome("P", "aborted", { agentInvoked: admitted })]);
 	});
 
 	test("waits for the run when an extension command schedules agent work", async () => {
