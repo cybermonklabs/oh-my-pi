@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed request output limits cut by the wrong amount for a model registered again under the same provider, API and id with other counting rules (another tokenizer family or another deployment), and for two models whose provider and id read alike when joined by a null character
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
