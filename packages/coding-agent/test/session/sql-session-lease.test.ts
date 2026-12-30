@@ -1109,10 +1109,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await Bun.sleep(SHORT.expiryMs * 2);
 			const next = await db.open({ lease: SHORT });
 			const taken = await next.acquireSessionClaim?.(ID, file);
-			expect({
-				taken: typeof taken,
-				keptStillFresh: (await db.leases(OTHER_ID)).map(lease => lease.ageMs < SHORT.expiryMs),
-			}).toEqual({ taken: "function", keptStillFresh: [true] });
+			// The store still beats for the session it kept: its lease reads fresh within one expiry. A single read failed
+			// in one run where no beat landed for 3 s; a late beat is not the fault this case looks for.
+			let keptStillFresh: boolean[] = [];
+			await until(async () => {
+				keptStillFresh = (await db.leases(OTHER_ID)).map(lease => lease.ageMs < SHORT.expiryMs);
+				return keptStillFresh.length === 1 && keptStillFresh[0] === true;
+			}, SHORT.expiryMs).catch(() => undefined);
+			expect({ taken: typeof taken, keptStillFresh }).toEqual({ taken: "function", keptStillFresh: [true] });
 			taken?.();
 			kept?.();
 		}, 30_000);
@@ -1208,6 +1212,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				},
 			});
 			if (!gate) throw new Error("the writer's client was not gated");
+			// The claimer's store opens before the write is held, so the 4 s below time the claim alone: a first open
+			// makes the store's tables, and on MariaDB that took up to 3 s by itself.
+			const claimer = await elsewhere.open({ lease: STILL });
 			gate.close();
 			const written = writer.writeText(sessionFile(db), transcript(ID, "a write without a claim"));
 			// The write found no fresh lease of the session in its table and holds its transaction open for 4 s.
@@ -1217,7 +1224,6 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				letGoAt = performance.now();
 				gate?.open();
 			}, 4000);
-			const claimer = await elsewhere.open({ lease: STILL });
 			const release = await claimer.acquireSessionClaim?.(ID, sessionFile(elsewhere), { waitMs: 3000 });
 			const claimedAt = performance.now();
 			await written;
@@ -1471,7 +1477,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
-						`title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL)${options}`,
+						// Unit S: docs/session.md's MySQL session table has `write_id`, the tag every write sets.
+						"title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL, " +
+						`write_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL)${options}`,
 					`CREATE TABLE ${parts} (path VARCHAR(512) NOT NULL, start_offset BIGINT NOT NULL, ` +
 						`content LONGTEXT NOT NULL, PRIMARY KEY (path, start_offset))${options}`,
 					`CREATE TABLE ${blobs} (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
@@ -1534,9 +1542,17 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
  * is recorded in `sent`.
  */
 function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): SqlSessionStorageClient {
-	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
-		column_name => ({ column_name }),
-	);
+	// Unit S: the owner made docs/session.md's tables, whose MySQL session table has `write_id`.
+	const columns = [
+		"path",
+		"content",
+		"mtime_ms",
+		"title",
+		"title_source",
+		"title_updated_at",
+		"byte_len",
+		...(adapter === "mysql" ? ["write_id"] : []),
+	].map(column_name => ({ column_name }));
 	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
 		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
@@ -1630,7 +1646,9 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT holder FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
 	/^SET STATEMENT innodb_lock_wait_timeout = 1 FOR SELECT holder FROM \S+ WHERE false$/,
 	// MySQL and MariaDB: the kept table's own lock-wait bounds, session settings any login may set, on the
-	// connection its optional open reserves and then closes (see #openKeptTable).
+	// connection its optional open reserves: the read of the two waits it sets, its bounds, and the waits set back
+	// before it gives that connection back (see #openKeptTable).
+	/^SELECT @@SESSION\.innodb_lock_wait_timeout AS innodb_lock_wait_timeout, @@SESSION\.lock_wait_timeout AS lock_wait_timeout$/,
 	/^SET SESSION (?:innodb_)?lock_wait_timeout = \d+$/,
 ];
 

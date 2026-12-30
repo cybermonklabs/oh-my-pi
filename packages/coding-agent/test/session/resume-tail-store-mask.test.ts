@@ -165,6 +165,31 @@ function omissions(): number {
 	return Object.values(SessionManager.storeMaskRecordOmissions).reduce((sum, value) => sum + value, 0);
 }
 
+/** Unit S 5.1: the store-mask omission and rebuild counts, by reason (the SQL variants rebuild records). */
+interface MaskCounts {
+	omissions: Record<string, number>;
+	fallbacks: Record<string, number>;
+}
+
+function maskCounts(): MaskCounts {
+	return {
+		omissions: { ...SessionManager.storeMaskRecordOmissions },
+		fallbacks: { ...SessionManager.storeMaskRecordFallbacks },
+	};
+}
+
+/** Unit S 5.1: each count of {@link maskCounts} that moved since `before`, by how much. */
+function maskCountsSince(before: MaskCounts): MaskCounts {
+	const now = maskCounts();
+	const moved = (to: Record<string, number>, from: Record<string, number>) =>
+		Object.fromEntries(
+			Object.entries(to).flatMap(([reason, count]) =>
+				count === from[reason] ? [] : [[reason, count - (from[reason] ?? 0)]],
+			),
+		);
+	return { omissions: moved(now.omissions, before.omissions), fallbacks: moved(now.fallbacks, before.fallbacks) };
+}
+
 function rows(text: string): FileEntry[] {
 	return text.split("\n").flatMap(line => {
 		try {
@@ -345,7 +370,8 @@ async function fullParity(
 	const full = await openFullReference(file, dir.path(), stored);
 	cleanup.push(() => full.close());
 	bind(full, dir, configuration);
-	expect(actual.isHistoryLoaded()).toBe(loaded);
+	// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+	expect(actual.isHistoryLoaded()).toBe(loaded || storage.comparesTags === true);
 	// Both reads at one instant, since a memory answer's document time comes from the clock; compared as data, since a
 	// cold entry of either manager carries its store's bookkeeping under a symbol key.
 	setSystemTime(new Date(Date.now()));
@@ -357,6 +383,8 @@ async function fullParity(
 
 for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 	const available = kind.kind === "file" || kind.kind === "sqlite" || kind.url !== undefined;
+	// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+	const historyAtOpen = kind.kind !== "file";
 	describe.skipIf(!available && !requireAllStores)(`${kind.kind}: masked resume records`, () => {
 		it("keeps SDK admission and the first request partial, preserves live values across compaction, and leaks no seeded value", async () => {
 			const dir = directory();
@@ -394,12 +422,14 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				});
 				try {
 					await opened.manager.admitHistory();
-					expect(opened.manager.isHistoryLoaded()).toBe(reference);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(reference || historyAtOpen);
 					const before = await answers(opened.manager, data.digest);
 					noRaw(before);
 					expect(before.prompt?.blocks).toEqual(["stored prompt [REDACTED:secrets.yml:global#1]"]);
 					await opened.session.prompt("the first request after a masked resume");
-					expect(opened.manager.isHistoryLoaded()).toBe(reference);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(reference || historyAtOpen);
 					const first = await answers(opened.manager, data.digest);
 					opened.manager.appendMessage(user(`live question ${SECRET}`));
 					opened.manager.appendCustomEntry("user_todo_edit", { phases: [{ name: SECRET, tasks: [] }] });
@@ -412,7 +442,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					// This fails if a masked in-process fold jumps to the record just appended.
 					expect(compacted.todo.phases).toEqual(appended.todo.phases);
 					expect(compacted.window).toEqual(appended.window);
-					expect(opened.manager.isHistoryLoaded()).toBe(reference);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(reference || historyAtOpen);
 					await opened.manager.flush();
 					// Plain data: the answers hold cold entries, which read their store only while the session is open. A
 					// reply's wall-clock measures (`duration`, `ttft`) differ in every run and are left out. A partial
@@ -435,14 +466,17 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const actual = await run(false);
 			const expected = await run(true);
 			expect(actual.answers).toEqual(expected.answers);
-			expect(rangeBodies.length).toBeGreaterThan(0);
+			// Unit S 5.1: on SQL storage the open holds the entries before the cut, so nothing reads a range of them.
+			if (historyAtOpen) expect(rangeBodies).toEqual([]);
+			else expect(rangeBodies.length).toBeGreaterThan(0);
 			for (const body of [...rangeBodies, ...chunkBodies]) noRaw(new TextDecoder().decode(body));
 			const stored = (await store.storage.readText(store.target))!;
 			noRaw(stored);
 			noRawRecords(stored);
 			expect(record(stored, actual.id).resume).toBeDefined();
 			const reopened = await fullParity(store.target, store.storage, dir, configuration, false);
-			expect(reopened.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(reopened.isHistoryLoaded()).toBe(historyAtOpen);
 			expect(SessionManager.historyFallbacks).toEqual(fallbacks);
 			for (const log of logged) noRaw(log.mock.calls);
 			noRaw(SessionManager.historyFallbacks);
@@ -551,7 +585,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await joinMask(dir);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			const before = SessionManager.storeMaskRecordOmissions["rewrite-epoch"];
 			await manager.rewriteEntries();
 			const stored = (await store.storage.readText(store.target))!;
@@ -600,7 +635,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					omitted: omissions(),
 				};
 				const partial = await openManager(store.target, store.storage, dir, configuration);
-				expect(partial.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 				await partial.rewriteEntries();
 				await partial.close();
 				const kept = SessionManager.storeMaskRewriteKeptRecords - before.kept;
@@ -671,7 +707,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			};
 			const kept = SessionManager.storeMaskRewriteKeptRecords;
 			const writer = await openManager(store.target, store.storage, dir, configuration);
-			expect(writer.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(writer.isHistoryLoaded()).toBe(historyAtOpen);
 			// The rewrite writes the title into the stored header, so every later line moves: a kept record that kept its
 			// old memory ranges would point the next window read at the wrong bytes.
 			await writer.setSessionName("a title the rewrite writes into the stored header", "user");
@@ -698,7 +735,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const opened = await openAgentSession(store.target, dir.path(), store.storage, { settings: configuration });
 			try {
 				await opened.manager.admitHistory();
-				expect(opened.manager.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(opened.manager.isHistoryLoaded()).toBe(historyAtOpen);
 				// The shared reader fetches only the resealed stored prompt line and verifies its stored-form digest.
 				expect((await readStoredPrompt(opened.manager, data.digest))?.blocks).toEqual([
 					"stored prompt [REDACTED:secrets.yml:global#1]",
@@ -706,14 +744,21 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				await opened.session.prompt("the first request after a masked rewrite");
 				expect(opened.requests.length).toBeGreaterThan(0);
 				noRaw(await readMemoryTranscript(opened.manager, { recallTurns: 3 }));
-				expect(opened.manager.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(opened.manager.isHistoryLoaded()).toBe(historyAtOpen);
 			} finally {
 				await opened.close();
 			}
 			// No digest-disagreement or other fallback, no history load, and every range read starts at a re-sealed line.
 			expect(SessionManager.historyFallbacks).toEqual(fallbacks);
-			expect(SessionManager.transcriptLoads.history).toBe(historyLoads);
-			expect(rangeStarts.length).toBeGreaterThan(0);
+			// Unit S 5.1: SQL storage counts the open's read of the entries before the cut as one history load.
+			expect(SessionManager.transcriptLoads.history).toBe(historyLoads + (historyAtOpen ? 1 : 0));
+			if (historyAtOpen) {
+				// Unit S 5.1: SQL storage holds every entry from the open, so the first request reads no memory range.
+				expect(rangeStarts).toEqual([]);
+			} else {
+				expect(rangeStarts.length).toBeGreaterThan(0);
+			}
 			for (const start of rangeStarts) expect([...resealed, resealedPromptStart]).toContain(start);
 			await fullParity(store.target, store.storage, dir, configuration, false);
 			const omitted = omissions() - before;
@@ -842,14 +887,25 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await joinMask(dir);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			const before = SessionManager.storeMaskRecordOmissions["base-state-literal"];
+			const counted = maskCounts();
 			const kept = manager.appendMessage(user("kept after loading the older record"));
 			const id = manager.appendCompaction("composed summary", undefined, kept, 100);
 			await manager.flush();
 			const stored = (await store.storage.readText(store.target))!;
 			expect(record(stored, id).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["base-state-literal"]).toBe(before + 1);
+			if (historyAtOpen) {
+				// Unit S 5.1: SQL storage holds every entry, so the rejected base is rebuilt (#rejectMaskedBase), and the raw
+				// stored line omits the rebuilt record (#recordSourceMaskChanged).
+				expect(maskCountsSince(counted)).toEqual({
+					omissions: { "stored-entry-changed": 1 },
+					fallbacks: { "base-state-literal": 1 },
+				});
+			} else {
+				expect(SessionManager.storeMaskRecordOmissions["base-state-literal"]).toBe(before + 1);
+			}
 			// The older record and line intentionally held this raw value. No new record may copy it onward.
 			const appended = stored.slice(new TextDecoder().decode(data.bytes).length);
 			noRawRecords(appended, [JOINED]);
@@ -872,13 +928,24 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await joinMask(dir);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			const before = SessionManager.storeMaskRecordOmissions["base-state-literal"];
+			const counted = maskCounts();
 			const kept = manager.appendMessage(user("kept after the cursor"));
 			const id = manager.appendCompaction("cursor summary", undefined, kept, 100);
 			await manager.flush();
 			expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["base-state-literal"]).toBe(before + 1);
+			if (historyAtOpen) {
+				// Unit S 5.1: SQL storage holds every entry, so the rejected base is rebuilt (#rejectMaskedBase), and the raw
+				// stored line omits the rebuilt record (#recordSourceMaskChanged).
+				expect(maskCountsSince(counted)).toEqual({
+					omissions: { "stored-entry-changed": 1 },
+					fallbacks: { "base-state-literal": 1 },
+				});
+			} else {
+				expect(SessionManager.storeMaskRecordOmissions["base-state-literal"]).toBe(before + 1);
+			}
 			await manager.close();
 			await fullParity(store.target, store.storage, dir, configuration, true);
 		}, 120_000);
@@ -923,15 +990,24 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			noRaw(state, [JOINED]);
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			await joinMask(dir);
 			const before = SessionManager.storeMaskRecordOmissions["encoded-state-literal"];
+			const counted = maskCounts();
 			const kept = manager.appendMessage(user("kept after the encoded Hindsight scope"));
 			const id = manager.appendCompaction("UTF-16 scope summary", undefined, kept, 100);
 			await manager.flush();
 			const stored = (await store.storage.readText(store.target))!;
-			expect(record(stored, id).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["encoded-state-literal"]).toBe(before + 1);
+			if (historyAtOpen) {
+				// Unit S 5.1: SQL storage holds every entry, so the rejected base is rebuilt from them (#rejectMaskedBase), as a
+				// file manager rebuilds it after loadHistory (run 20261229T040320Z-2e4b4ff7-99a4).
+				expect(record(stored, id).resume).toBeDefined();
+				expect(maskCountsSince(counted)).toEqual({ omissions: {}, fallbacks: { "encoded-state-literal": 1 } });
+			} else {
+				expect(record(stored, id).resume).toBeUndefined();
+				expect(SessionManager.storeMaskRecordOmissions["encoded-state-literal"]).toBe(before + 1);
+			}
 			const appended = stored.slice(original.length);
 			noRaw(appended, [JOINED]);
 			noRawRecords(appended, [JOINED]);
@@ -958,7 +1034,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await joinMask(dir);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			const logged = logs();
 			const before = SessionManager.storeMaskRecordOmissions["encoded-state-literal"];
 			const kept = manager.appendMessage(user("kept after the body-free prompt"));
@@ -992,13 +1069,24 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await refreshMaskSources(dir, `${plainYml(SECRET)}\n- type: regex\n  content: '${JOINED}'\n`);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			const before = SessionManager.storeMaskRecordOmissions["base-rule-changed"];
+			const counted = maskCounts();
 			const kept = manager.appendMessage(user("kept after adding a regex rule"));
 			const id = manager.appendCompaction("rule-change summary", undefined, kept, 100);
 			await manager.flush();
 			expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["base-rule-changed"]).toBe(before + 1);
+			if (historyAtOpen) {
+				// Unit S 5.1: SQL storage holds every entry, so the rejected base is rebuilt (#rejectMaskedBase), and the raw
+				// stored line omits the rebuilt record (#recordSourceMaskChanged).
+				expect(maskCountsSince(counted)).toEqual({
+					omissions: { "stored-entry-changed": 1 },
+					fallbacks: { "base-rule-changed": 1 },
+				});
+			} else {
+				expect(SessionManager.storeMaskRecordOmissions["base-rule-changed"]).toBe(before + 1);
+			}
 			await manager.close();
 			const reopened = await fullParity(store.target, store.storage, dir, configuration, true);
 			expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(JOINED);
@@ -1067,7 +1155,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					const store = await seededStore(kind.kind, kind.url, data.bytes);
 					await joinMask(dir, ROTATED);
 					const manager = await openManager(store.target, store.storage, dir, configuration);
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 					const kept = manager.appendMessage(user("kept under unchanged regex rules"));
 					const id = manager.appendCompaction("stable regex summary", undefined, kept, 100);
 					await manager.flush();
@@ -1142,7 +1231,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					const store = await seededStore(kind.kind, kind.url, data.bytes);
 					await joinMask(dir, QUOTED);
 					const manager = await openManager(store.target, store.storage, dir, configuration);
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 					const reason = nested ? "encoded-state-literal" : "base-state-literal";
 					const before = nested
 						? SessionManager.storeMaskRecordOmissions[reason]
@@ -1172,11 +1262,19 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await refreshMaskSources(dir, `${plainYml(SECRET)}\n- type: regex\n  content: '[0-9a-f]{64}'\n`);
 			const partial = await openManager(store.target, store.storage, dir, configuration);
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			const kept = partial.appendMessage(user("kept after the changed regex list"));
+			const counted = maskCounts();
 			const omitted = partial.appendCompaction("summary under new regex rules", undefined, kept, 100);
 			await partial.flush();
-			expect(record((await store.storage.readText(store.target))!, omitted).resume).toBeUndefined();
+			if (historyAtOpen) {
+				// Unit S 5.1: SQL storage holds every entry from the open, so the first compaction already rebuilds.
+				expect(record((await store.storage.readText(store.target))!, omitted).resume).toBeDefined();
+				expect(maskCountsSince(counted)).toEqual({ omissions: {}, fallbacks: { "base-rule-changed": 1 } });
+			} else {
+				expect(record((await store.storage.readText(store.target))!, omitted).resume).toBeUndefined();
+			}
 			await partial.close();
 			const whole = await fullParity(store.target, store.storage, dir, configuration, true);
 			const before = SessionManager.storeMaskRecordFallbacks["base-rule-changed"];
@@ -1184,7 +1282,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const recovered = whole.appendCompaction("summary rebuilt from init", undefined, next, 100);
 			await whole.flush();
 			expect(record((await store.storage.readText(store.target))!, recovered).resume).toBeDefined();
-			expect(SessionManager.storeMaskRecordFallbacks["base-rule-changed"]).toBe(before + 1);
+			// Unit S 5.1: on SQL storage the base is the record the first compaction rebuilt, under the same rules.
+			expect(SessionManager.storeMaskRecordFallbacks["base-rule-changed"]).toBe(before + (historyAtOpen ? 0 : 1));
 			await whole.close();
 			await fullParity(store.target, store.storage, dir, configuration, false);
 		}, 120_000);
@@ -1274,7 +1373,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const data = await seed(dir, configuration);
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen);
 			const before = omissions();
 			cfgSecretsMaskSessionStore.override(configuration, false);
 			const kept = manager.appendMessage(user("kept after switching masking off"));
@@ -1509,7 +1609,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				const store = await seededStore(kind.kind, kind.url, data.bytes);
 				if (!masking) cfgSecretsMaskSessionStore.override(configuration, false);
 				const source = await openManager(store.target, store.storage, dir, configuration);
-				expect(source.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(source.isHistoryLoaded()).toBe(historyAtOpen);
 				const before = omissions();
 				const clone = source.cloneCurrentSession();
 				cleanup.push(() => clone.close());
@@ -2105,10 +2206,12 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			expect(beforeText).toContain(EQUAL_LENGTH_SECRET);
 
 			const source = await openManager(file, store.storage, dir, configuration);
-			expect(source.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(source.isHistoryLoaded()).toBe(historyAtOpen);
 			const clone = source.cloneCurrentSession();
 			cleanup.push(() => clone.close());
-			expect(clone.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(clone.isHistoryLoaded()).toBe(historyAtOpen);
 
 			cfgSecretsMaskSessionStore.override(configuration, true);
 			await source.rewriteEntries();
@@ -2636,10 +2739,14 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 						expect(adopted).toBe(!shape.changesPrompt);
 						await opened.session.prompt("the first request under the verified stored form");
 						if (!full) {
-							expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([expectedLine]);
+							// Unit S 5.1: on SQL storage the open holds the prompt's entry, so the prompt is read by no range.
+							expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(
+								kind.kind === "file" ? [expectedLine] : [],
+							);
 							expect(chunks).not.toHaveBeenCalled();
 							expect(whole).not.toHaveBeenCalled();
-							expect(opened.manager.isHistoryLoaded()).toBe(false);
+							// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+							expect(opened.manager.isHistoryLoaded()).toBe(kind.kind !== "file");
 						}
 						expect(SessionManager.historyFallbacks).toEqual(fallbacks);
 						expect(warn.mock.calls.filter(([message]) => String(message).includes("window disagrees"))).toEqual(

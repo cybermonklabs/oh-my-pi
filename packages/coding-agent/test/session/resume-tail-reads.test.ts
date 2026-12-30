@@ -22,11 +22,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionMigrations from "@oh-my-pi/pi-coding-agent/session/session-migrations";
-import {
-	FileSessionStorage,
-	RACED_READ_RETRIES,
-	SessionReadConflictError,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import {
@@ -68,6 +64,11 @@ import {
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 import { raceAfterFirstChunk } from "./chunked-read-race";
+
+/** Unit S 5.1: SQL storage (a storage that compares tags) reads a cut's entries before the cut at the open. */
+function historyAtOpen(manager: SessionManager): boolean {
+	return manager.getStorage().comparesTags === true;
+}
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },
@@ -272,16 +273,52 @@ async function seedReadsVariant(workDir: string, withPrompt: boolean, sameInputs
 	}
 }
 
+/** Columns that carry the session's own bytes in the store's reads. */
+const CONTENT_COLUMNS: Record<string, true> = { content: true, head: true, tail: true, bytes: true, lead_row: true };
+/**
+ * Columns a read may return as a non-empty string that carry no session bytes: offsets, sizes, titles and tags.
+ * PostgreSQL returns a bigint as a decimal string, so its size is the count of its digits.
+ */
+const METADATA_COLUMNS: Record<string, true> = {
+	kind: true,
+	path: true,
+	start_offset: true,
+	range_start: true,
+	lead_at: true,
+	byte_len: true,
+	content_len: true,
+	len: true,
+	first_part: true,
+	first_id: true,
+	tail_part: true,
+	tail_digest: true,
+	next_rowid: true,
+	mtime_ms: true,
+	title: true,
+	title_source: true,
+	title_updated_at: true,
+	tag: true,
+	// readCover: each row's kind letter, its offset and its digest of the bytes it covers.
+	k: true,
+	o: true,
+	d: true,
+};
+
 /** Rows, values' bytes and statements a store's client returned while `counting` is on. */
 class Counter {
 	counting = false;
 	rows = 0;
 	bytes = 0;
 	statements = 0;
+	/** The bytes of {@link CONTENT_COLUMNS} alone. */
+	contentBytes = 0;
+	/** Every column that returned a non-empty value while counting. */
+	readonly columns = new Set<string>();
 
 	reset(): void {
 		this.rows = 0;
 		this.bytes = 0;
+		this.contentBytes = 0;
 		this.statements = 0;
 	}
 
@@ -305,7 +342,13 @@ class Counter {
 			for (const result of results) {
 				for (const row of result as Array<Record<string, unknown>>) {
 					this.rows++;
-					for (const value of Object.values(row)) this.bytes += byteSize(value);
+					for (const [column, value] of Object.entries(row)) {
+						const size = byteSize(value);
+						if (size === 0) continue;
+						this.bytes += size;
+						this.columns.add(column);
+						if (Object.hasOwn(CONTENT_COLUMNS, column)) this.contentBytes += size;
+					}
 				}
 			}
 			return rows;
@@ -514,19 +557,26 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						() => holder.writeTextAtomic(target, changed),
 						cut.offset + 1,
 					);
-					await expect(manager.loadHistory()).rejects.toThrow("do not match its resume record");
-					expect(race.ran).toBe(true);
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: SQL storage read the entries before the cut at the open, its recovery read included, so
+					// loadHistory reads nothing and the replacement never runs.
+					await expect(manager.loadHistory()).resolves.toBeUndefined();
+					// Unit S 5.1: no read after the open, so no race.
+					expect(race.ran).toBe(false);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 					expect(manager.getSessionId()).toBe(identity);
 					expect(manager.getLeafId()).toBe(leaf);
 					expect(JSON.stringify(manager.getHeader())).toBe(header);
 					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBeGreaterThan(0);
-					expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+					// Unit S 5.1: the open spliced the entries it read before the cut: one history load.
+					expect(SessionManager.transcriptLoads.history - before.history).toBe(1);
 					const stored = await db.open();
-					expect(await stored.readText(target)).toBe(changed);
+					// Unit S 5.1: the replacement never ran, so the store holds the session as stored.
+					expect(await stored.readText(target)).toBe(text);
 					await manager.close();
 					manager = undefined;
-					expect(await stored.readText(target)).toBe(changed);
+					// Unit S 5.1: as above.
+					expect(await stored.readText(target)).toBe(text);
 				} finally {
 					await manager?.close();
 					await db.close();
@@ -563,7 +613,8 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 					await store(holder, file, target);
 					const reader = await db.open();
 					manager = await SessionManager.open(target, root.path(), reader, { suppressBreadcrumb: true });
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 					const identity = manager.getSessionId();
 					const leaf = manager.getLeafId();
 					const before = { ...SessionManager.transcriptLoads };
@@ -590,12 +641,17 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						})();
 					});
 					const loading = manager.loadHistory();
-					await expect(loading).rejects.toBeInstanceOf(SessionReadConflictError);
-					await expect(loading).rejects.toBe(nativeError);
-					expect(recoveryReads).toBe(RACED_READ_RETRIES + 1);
-					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(RACED_READ_RETRIES + 1);
+					// Unit S 5.1: SQL storage read the entries before the cut at the open, so loadHistory reads nothing.
+					await expect(loading).resolves.toBeUndefined();
+					// Unit S 5.1: no read, so no native conflict.
+					expect(nativeError).toBeUndefined();
+					// Unit S 5.1: no recovery read after the open.
+					expect(recoveryReads).toBe(0);
+					// Unit S 5.1: as above.
+					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(0);
 					expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 					expect(manager.getSessionId()).toBe(identity);
 					expect(manager.getLeafId()).toBe(leaf);
 					const verification = await db.open();
@@ -662,8 +718,12 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							await opened.session.prompt("one measured turn");
 							expect(opened.requests).toHaveLength(1);
 							capture("first request");
-							expect(manager.isHistoryLoaded()).toBe(false);
-							expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+							// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+							expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
+							// Unit S 5.1: SQL storage counts the open's read of the entries before the cut as the history load.
+							expect(SessionManager.transcriptLoads.history - before.history).toBe(
+								historyAtOpen(manager) ? 1 : 0,
+							);
 							expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(0);
 							expect(SessionManager.historyFenceHits.total - beforeFences).toBe(0);
 						}
@@ -683,24 +743,40 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							const tail = size - cut.offset;
 							const window = windowHolding(size, cut.offset);
 							const fromCut = entries.slice(entries.findIndex(entry => entry.id === item.session.cut));
+							// Unit S 5.1: SQL storage reads the whole session before the cut at the open, so it holds every entry.
+							const eager = historyAtOpen(manager);
 							observed.push({
 								name: item.name,
 								took,
-								// The tail from the cut and one window, the parts the window's start and the cut fall in, and
-								// the header's slice, read twice: a store that names no revision reads them again before it
-								// adopts the session, to tell whether it still holds that read (SessionManager.#snapshotHeld).
-								bytesWithinTailAndWindow: bytes <= 2 * (tail + window + 2 * PART_BYTES + 8 * KiB),
-								rowsWithinTailAndWindow: rows <= 2 * (Math.ceil((tail + window) / PART_BYTES) + 4),
+								...(eager
+									? {
+											// Unit S 5.1: on SQL storage the open reads the session before the cut once, beside the tail
+											// from the cut and one window read twice.
+											bytesWithinSessionAndTail:
+												bytes <= size + 2 * (tail + window + 2 * PART_BYTES + 8 * KiB),
+											rowsWithinSessionAndTail:
+												rows <=
+												Math.ceil(size / PART_BYTES) + 2 * (Math.ceil((tail + window) / PART_BYTES) + 4),
+										}
+									: {
+											// The tail from the cut and one window, the parts the window's start and the cut fall in, and
+											// the header's slice, read twice: a store that names no revision reads them again before it
+											// adopts the session, to tell whether it still holds that read (SessionManager.#snapshotHeld).
+											bytesWithinTailAndWindow: bytes <= 2 * (tail + window + 2 * PART_BYTES + 8 * KiB),
+											rowsWithinTailAndWindow: rows <= 2 * (Math.ceil((tail + window) / PART_BYTES) + 4),
+										}),
 								loaded: manager.isHistoryLoaded(),
 								// Every entry from the cut on is held; the accessors that list entries meet the fence.
 								entriesFromCut: shapeOf(fromCut.flatMap(entry => manager.getEntry(entry.id) ?? [])),
 							});
+							// Unit S 5.1: on SQL storage the open takes the whole session, within the eager bound above.
 							expected.push({
 								name: item.name,
-								took: "partial",
-								bytesWithinTailAndWindow: true,
-								rowsWithinTailAndWindow: true,
-								loaded: false,
+								took: eager ? "full" : "partial",
+								...(eager
+									? { bytesWithinSessionAndTail: true, rowsWithinSessionAndTail: true }
+									: { bytesWithinTailAndWindow: true, rowsWithinTailAndWindow: true }),
+								loaded: eager,
 								entriesFromCut: shapeOf(fromCut),
 							});
 						} else {
@@ -850,6 +926,8 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 				}
 				try {
 					const storage = await db.open();
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open.
+					const eager = storage.comparesTags === true;
 					for (const boundary of ["first request", "get_state"] as const) {
 						const measure = async (
 							variant: "no-prompt" | "stored-prompt",
@@ -862,9 +940,12 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							const byPhase: Record<string, PhaseCounts> = Object.create(null);
 							let prev = { rows: 0, bytes: 0, statements: 0 };
 							const capture = (phase: string) => {
+								// Content columns only: PostgreSQL returns a bigint `start_offset` as a decimal string, and
+								// the two variants' parts start at offsets of different digit counts (run
+								// 20261229T060123Z-2e4b4ff7-8b4e: 183 and 182 bytes of offsets, equal `content`).
 								const current = {
 									rows: db.counter.rows,
-									bytes: db.counter.bytes,
+									bytes: db.counter.contentBytes,
 									statements: db.counter.statements,
 								};
 								const entry: PhaseCounts = {
@@ -990,15 +1071,21 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						const line = promptedResult.line;
 						if (!line) throw new Error("Expected the stored prompt's physical range");
 						expect(line.start + line.bytes).toBeLessThan(VARIANT_PREFIX_END);
-						expect(promptedResult.rangeCalls).toEqual(sameInputs ? [] : [line]);
+						// Unit S 5.1: SQL storage holds the prompt's line from the open, so no range is read.
+						expect(promptedResult.rangeCalls).toEqual(sameInputs || eager ? [] : [line]);
 						expect(promptedResult.chunksCalls).toBe(0);
 						expect(promptedResult.wholeCalls).toBe(0);
 						if (!sameInputs) {
 							const applyPhase = promptedResult.byPhase.hooks!;
-							expect(applyPhase.statements).toBe(1);
-							expect(applyPhase.bytes).toBe(line.bytes);
-							expect(applyPhase.rows).toBeGreaterThanOrEqual(2);
-							expect(applyPhase.rows).toBeLessThanOrEqual(3);
+							if (eager) {
+								// Unit S 5.1: SQL storage holds the prompt's line from the open, so the hooks read nothing.
+								expect(applyPhase).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+							} else {
+								expect(applyPhase.statements).toBe(1);
+								expect(applyPhase.bytes).toBe(line.bytes);
+								expect(applyPhase.rows).toBeGreaterThanOrEqual(2);
+								expect(applyPhase.rows).toBeLessThanOrEqual(3);
+							}
 						}
 						expect(promptedResult.byPhase["first request"]).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
 						expect(hookSystem).toBeDefined();
@@ -1022,15 +1109,22 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								);
 							}
 						}
-						expect(promptedResult.loaded).toBe(false);
-						expect(baselineResult.loaded).toBe(false);
+						// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open.
+						expect(promptedResult.loaded).toBe(eager);
+						expect(baselineResult.loaded).toBe(eager);
 						expect(baselineResult.system).toContain(context);
 						expect(promptedResult.system).toBe(prompted.system);
 						expect(promptedResult.system).toBe(fullSystem);
+						// The count sees the session's bytes, and no column outside the two lists returned any.
+						if (eager) expect(baselineResult.byPhase.open!.bytes).toBeGreaterThan(0);
+						const unlisted = [...db.counter.columns].filter(
+							column => !Object.hasOwn(CONTENT_COLUMNS, column) && !Object.hasOwn(METADATA_COLUMNS, column),
+						);
+						expect(unlisted).toEqual([]);
 					}
 				} finally {
 					console.log(
-						`stored-prompt variant (${adapter} | variant | boundary | phase | rows | bytes | statements):\n${report.join("\n")}`,
+						`stored-prompt variant (${adapter} | variant | boundary | phase | rows | content bytes | statements):\n${report.join("\n")}`,
 					);
 					await db.close();
 				}
@@ -1238,7 +1332,8 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 						}
 						expect(digest(answers[0])).toBe(digest(answers[1]));
 						// A mark before the cut leaves the bounded read bounded; one at the cut is in its window, read whole.
-						expect(partials).toEqual([mode === "bom-before-cut", false]);
+						// Unit S 5.1: on SQL storage the bounded open also reads the entries before the cut, so it holds them.
+						expect(partials).toEqual([false, false]);
 					} finally {
 						await d.close();
 					}

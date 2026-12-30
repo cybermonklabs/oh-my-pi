@@ -269,11 +269,12 @@ async function seed(storage: SessionStorage, cwd: string, sessionDir: string, sh
 		lines[at] = JSON.stringify(compaction);
 		await storage.writeText(file, lines.join("\n"));
 	}
-	// The control: a resume of this session reads it the way `shape` says.
+	// The control: a resume of this session reads it the way `shape` says. Unit S 5.1: on SQL storage (a storage that
+	// compares tags) a resume from the cut also reads the entries before the cut, at the revision it adopts.
 	const opened = await SessionManager.open(file, sessionDir, storage, { suppressBreadcrumb: true });
 	try {
 		expect(opened.isHistoryLoaded(), "a resume of the seeded session reads it from its cut").toBe(
-			shape.read === "whole",
+			shape.read === "whole" || storage.comparesTags === true,
 		);
 	} finally {
 		await opened.close();
@@ -567,11 +568,17 @@ for (const store of STORES) {
 				// The admission refused the record before startup read the worker: its history load is the first, at
 				// admitHistory, for the refused states.
 				const loads = resumed.report?.reads.filter(entry => entry.method === "loadHistory") ?? [];
-				expect(loads[0]?.reason, shown).toBe("resume declarations or states changed");
-				expect(
-					loads[0]?.frames.some(frame => frame.includes("admitHistory")),
-					shown,
-				).toBe(true);
+				if (store.name === "file") {
+					expect(loads[0]?.reason, shown).toBe("resume declarations or states changed");
+					expect(
+						loads[0]?.frames.some(frame => frame.includes("admitHistory")),
+						shown,
+					).toBe(true);
+				} else {
+					// Unit S 5.1: SQL storage read the entries before the cut at the open, so the admission loads none.
+					expect(resumed.report?.transcriptLoads.history, shown).toBe(1);
+					expect(loads, shown).toEqual([]);
+				}
 				expectTasksShown(result);
 				const restored = (resumed.report?.registered ?? [])
 					.filter(agent => agent.id === WORKER)

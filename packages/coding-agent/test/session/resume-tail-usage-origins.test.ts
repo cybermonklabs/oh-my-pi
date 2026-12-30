@@ -530,11 +530,13 @@ for (const kind of STORES) {
 			it(`equal a full open's for ${name}`, async () => {
 				const data = await session();
 				const { opened, full } = await openBoth(data, kind);
-				expect(opened.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads the entries before the cut at the open, at the revision it adopts.
+				const loadedAtOpen = kind.kind !== "file";
+				expect(opened.isHistoryLoaded()).toBe(loadedAtOpen);
 				const totals = full.getUsageStatistics();
 				expect(totals.cost).toBe(data.cost);
 				expect(opened.getUsageStatistics()).toEqual(totals);
-				expect(opened.isHistoryLoaded()).toBe(false);
+				expect(opened.isHistoryLoaded()).toBe(loadedAtOpen);
 				// The record the store gave back decodes to the origin of every usage entry before its cut.
 				const compaction = full.getEntries().findLast(entry => entry.type === "compaction")!;
 				const record = (opened.getEntry(compaction.id) as CompactionEntry | undefined)?.resume;

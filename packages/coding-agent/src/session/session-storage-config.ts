@@ -202,6 +202,11 @@ const OPTIONAL_STORAGE_METHODS = {
 	deleteSessionWithArtifactsIf: true,
 	waitForAppendAdmission: true,
 	readSpend: true,
+	readStoredRevision: true,
+	pinRevision: true,
+	unpinRevision: true,
+	holdsPin: true,
+	dropRecoveredRefusal: true,
 } satisfies Record<OptionalStorageMethod, true>;
 
 function isSessionStorage(value: unknown): value is SessionStorage {
@@ -215,7 +220,7 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 		})
 	)
 		return false;
-	for (const property of ["crossesWorkerBoundary", "defersSyncPublish"]) {
+	for (const property of ["crossesWorkerBoundary", "defersSyncPublish", "comparesTags"]) {
 		const flag = Reflect.get(value, property);
 		if (flag !== undefined && typeof flag !== "boolean") return false;
 	}

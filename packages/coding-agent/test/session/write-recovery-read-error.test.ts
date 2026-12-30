@@ -2349,6 +2349,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				);
 				const observed = observe(ours);
 				await ours.claimOpenedSession();
+				// Unit S (5.1, C3): a load pins the revision it read, and the store refuses the first write after it when
+				// another writer committed in between; the session then leaves the journal as `replaced`, merging nothing.
+				// This row tests E9's recovery, which S keeps for every later refusal, so the session writes once first, as
+				// `prunedSession` does: that write lands and releases the pin. Every assertion below is E9's; `moved.turns`
+				// gains that turn. For a race before the first write, the arm "an append" of the row "leaves the journal as
+				// replaced ..." below asserts S's outcome of each of them: `flushed` in its `flushes` (resolved), `reads`
+				// (0, not 6), `notices` (one `replaced`, not `contested`), `errors` (none), `revokedInRequest` and
+				// `noticeInRequest` in its `request` (nothing is taken in: the request keeps the tool body and holds no
+				// notice), `moved` (the sibling holds the session's own turns and no racing turn) and `untouched` in its
+				// `left` (the journal holds the older build's turns as it wrote them).
+				ours.appendMessage(userTurn("mine before the race"));
+				await ours.flush();
 				const { session, lastRequest } = liveSession(ours);
 				await appendAsOlderBuild(db, file, racingTurn(0));
 				// The first prompt's turn is refused at confirmation. Its recovery reads once, then its publish and that
@@ -2391,6 +2403,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						toolBody: false,
 						turns: [
 							"run the probe",
+							"mine before the race",
 							"racing turn 0",
 							"racing turn 1",
 							"racing turn 2",
@@ -2416,6 +2429,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				);
 				observe(ours);
 				await ours.claimOpenedSession();
+				// Unit S (5.1, C3): a load pins the revision it read, and the store refuses the first write after it when
+				// another writer committed in between; the session then leaves the journal as `replaced`, merging nothing.
+				// This row tests E9's recovery, which S keeps for every later refusal, so the session writes once first, as
+				// `prunedSession` does: that write lands and releases the pin. Every assertion below is E9's, unchanged.
+				// For a race before the first write, the arm "an append after an in-place redaction" of the row "leaves the
+				// journal as replaced ..." below asserts S's outcome of each of them: `movedOff` (a sibling),
+				// `pruneCommitted` (one `replaced` notice, no `contested` one), `raceKept` (no racing turn in the sibling),
+				// `revokedInRequest` and `redactedInRequest` in its `request` (the redaction, not the revoked body), and
+				// `storedRevoked` and `storedRedacted` in its `moved` (the sibling holds the redaction; its `left`: the
+				// journal keeps the revoked body).
+				ours.appendMessage(userTurn("mine before the race"));
+				await ours.flush();
 				// This session redacts the tool result in place and publishes it to no journal yet; the store defers
 				// its publishes, so the fork's body lands in the store's index before the backend holds it.
 				ours.updateEntryBody("r1", entry => {
@@ -2475,6 +2500,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				);
 				const observed = observe(ours);
 				await ours.claimOpenedSession();
+				// Unit S (5.1, C3): a load pins the revision it read, and the store refuses the first write after it when
+				// another writer committed in between; the session then leaves the journal as `replaced`, merging nothing.
+				// This row tests E9's recovery, which S keeps for every later refusal, so the session writes once first, as
+				// `prunedSession` does: that write lands and releases the pin. Every assertion below is E9's; `turns` gains
+				// that turn. For a race before the first write, the arm "an append" of the row "leaves the journal as
+				// replaced ..." below, which is this row's stimulus without that write, asserts S's outcome of each of
+				// them: `flushes` (each resolved), `sessionId` and `sessionFile` (a new session in a sibling), `notices`
+				// (one `replaced`), `errors` (none) and `turns` (its `left`: the journal holds the older build's turns
+				// only; its `moved`: the sibling holds the session's own).
+				ours.appendMessage(userTurn("mine before the race"));
+				await ours.flush();
 
 				// Four times over the session's life the older build appends a turn, and the session's next write is refused
 				// and recovered: each recovery's publish lands, so no run of refused publishes builds up.
@@ -2500,6 +2536,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					errors: [],
 					turns: [
 						"run the probe",
+						"mine before the race",
 						"racing turn 1",
 						"mine 1",
 						"racing turn 2",
@@ -2512,6 +2549,90 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				});
 				await ours.close();
 			});
+
+			for (const firstWrite of [
+				"an append",
+				"an append after an in-place redaction",
+				"a rewrite",
+				"an append after a switch",
+			] as const) {
+				it(`leaves the journal as replaced when its first write after the open, ${firstWrite}, is refused, taking in and reading nothing of it`, async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const storage = await db.open({ lease: STILL });
+					const dir = path.join(db.dir.path(), "sessions", "-project-");
+					const fileA = path.join(dir, `2026-12-25T00-00-00-000Z_${ID}.jsonl`);
+					const fileB = path.join(dir, `2026-12-25T00-00-00-000Z_${OTHER_ID}.jsonl`);
+					await storage.writeText(fileA, transcript(ID, "/project"));
+					await storage.writeText(fileB, transcript(OTHER_ID, "/project"));
+					await storage.drain();
+					const ours = closedAfter(await SessionManager.open(fileA, dir, storage, { suppressBreadcrumb: true }));
+					const observed = observe(ours);
+					await ours.claimOpenedSession();
+					// Unit S (5.1, C3): a load pins the revision it read, whether the open or a switch made it. The older
+					// build appends before this session's first write, so the store refuses that write against the pin, and
+					// the session leaves the journal as `replaced` at once: E9's recovery, which reads the journal and takes
+					// its turns in, does not run, and the journal keeps what the older build wrote. The session's later
+					// writes land in the sibling, so the older build's later appends refuse none of them. The arms hold S's
+					// outcome of the E9 assertions that five rows above make for a race before the first write; each of
+					// those rows now writes once first and names its assertions here: "an append" for "takes in the journal
+					// before it moves off as contested ...", "stays on its journal ..." and session A of "counts no
+					// recovery ..."; "an append after an in-place redaction" for "reconciles the journal it left ..."; "a
+					// rewrite" for session A of "counts refused recoveries ..."; "an append after a switch" for session B
+					// of the last two. In that arm no claim is taken at the switch, so the session leaves at its first
+					// write's claim, whose check finds the pinned read gone (5.1), before the store could refuse the write.
+					const switched = firstWrite === "an append after a switch";
+					if (switched) await ours.setSessionFile(fileB);
+					const file = switched ? fileB : fileA;
+					const redacted = firstWrite === "an append after an in-place redaction";
+					if (redacted)
+						ours.updateEntryBody("r1", entry => {
+							if (entry.type === "message" && entry.message.role === "toolResult")
+								entry.message.content = [{ type: "text", text: REDACTED }];
+						});
+					const { reads } = failReads(storage, file, () => undefined);
+					const flushes: string[] = [];
+					for (let episode = 1; episode <= 4; episode++) {
+						await appendAsOlderBuild(db, file, racingTurn(episode));
+						if (episode === 1 && firstWrite === "a rewrite") flushes.push(await outcomeOf(ours.rewriteEntries()));
+						ours.appendMessage(userTurn(`mine ${episode}`));
+						flushes.push(await outcomeOf(ours.flush()));
+					}
+
+					const sibling = ours.getSessionFile() ?? "";
+					const request = nextRequest(ours);
+					const left = journal((await db.row(file))?.content ?? "");
+					const moved = journal((await db.row(sibling))?.content ?? "");
+					const body = (text: string) => ({ revoked: text.includes(REVOKED), redacted: text.includes(REDACTED) });
+					expect({
+						flushes,
+						reads: reads(),
+						...observed,
+						newSession: ours.getSessionId() !== ID && ours.getSessionId() !== OTHER_ID,
+						request: { ...body(request), notice: request.includes(NOTICE) },
+						left: { ...left, toolBody: body(left.toolBody) },
+						moved: { ...moved, toolBody: body(moved.toolBody) },
+					}).toEqual({
+						flushes: Array(firstWrite === "a rewrite" ? 5 : 4).fill("resolved"),
+						reads: 0,
+						notices: [{ reason: "replaced", from: file, to: sibling }],
+						errors: [],
+						newSession: true,
+						request: { revoked: !redacted, redacted, notice: false },
+						left: {
+							sessionId: switched ? OTHER_ID : ID,
+							toolBody: { revoked: true, redacted: false },
+							turns: ["run the probe", "racing turn 1", "racing turn 2", "racing turn 3", "racing turn 4"],
+						},
+						moved: {
+							sessionId: ours.getSessionId(),
+							toolBody: { revoked: !redacted, redacted },
+							turns: ["run the probe", "mine 1", "mine 2", "mine 3", "mine 4"],
+						},
+					});
+					expect(sibling).not.toBe(file);
+					await ours.close();
+				});
+			}
 
 			it("marks the journal unread when the store cannot say what it holds, so the next write reads it", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -2571,6 +2692,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const ours = closedAfter(await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true }));
 				const observed = observe(ours);
 				await ours.claimOpenedSession();
+				// Unit S (5.1, C3): a load pins the revision it read, and the store refuses the first write after it when
+				// another writer committed in between; the session then leaves the journal as `replaced`, merging nothing.
+				// This row tests E9's recovery, which S keeps for every later refusal, so the session writes once first, as
+				// `prunedSession` does: that write lands and releases the pin. Every assertion below is E9's; `turns` gains
+				// B's first turn. For a race before A's first write, A leaves at that write and no recovery is counted: the
+				// arm "an append" of the row "leaves the journal as replaced ..." below asserts S's outcome of `left`
+				// (resolved, a sibling, one `replaced` notice). B is opened by `setSessionFile`, whose load pins B's read
+				// too: the arm "an append after a switch" asserts S's outcome of `flushed`, `sessionId`, `sessionFile`,
+				// `notices` and `turns` for a race before B's first write.
+				ours.appendMessage(userTurn("mine before the race"));
+				await ours.flush();
 
 				// Three writes of session A, each refused by the older build's append and recovered — the recovery
 				// reads the journal whole — whose own publish then fails: three recoveries counted against A.
@@ -2604,6 +2736,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await storage.refresh({ paths: [file] });
 				await ours.setSessionFile(file);
 				await ours.claimOpenedSession();
+				// Unit S: the load of B pins B's read as well; B's first write lands and releases that pin, so the refused
+				// write below is E9's recovery, as for A. That landed write does not reset the count of A's recoveries:
+				// the count stays A's because it is kept per session, which is what this row asserts.
+				ours.appendMessage(userTurn("mine in B before the race"));
+				await ours.flush();
 				await foreignWrite({ ...writer, op: "append", file, line: racingTurn(99).trimEnd() });
 				ours.appendMessage(userTurn("mine in B"));
 				const flushed = await outcomeOf(ours.flush());
@@ -2622,7 +2759,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					sessionId: OTHER_ID,
 					sessionFile: file,
 					notices: [],
-					turns: ["run the probe", "racing turn 99", "mine in B"],
+					turns: ["run the probe", "mine in B before the race", "racing turn 99", "mine in B"],
 				});
 				await ours.close();
 			});
@@ -2640,6 +2777,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const ours = closedAfter(await SessionManager.open(fileA, dir, storage, { suppressBreadcrumb: true }));
 				const observed = observe(ours);
 				await ours.claimOpenedSession();
+				// Unit S (5.1, C3): a load pins the revision it read, and the store refuses the first write after it when
+				// another writer committed in between; the session then leaves the journal as `replaced`, merging nothing.
+				// This row tests E9's recovery, which S keeps for every later refusal, so the session writes once first, as
+				// `prunedSession` does: that write lands and releases the pin. Every assertion below is E9's; `turns` gains
+				// B's first turn. For a race before A's first write, A leaves at that write: the arm "a rewrite" of the row
+				// "leaves the journal as replaced ..." below asserts S's outcome of `left` (the rewrite resolves, in a
+				// sibling, with one `replaced` notice, where E9 makes three refused recoveries). The arm "an append after a
+				// switch" asserts S's outcome of `switched` (its `left.sessionId`), `flushed`, `sessionId`, `sessionFile`,
+				// `notices` and `turns` for a race before B's first write.
+				ours.appendMessage(userTurn("mine before the race"));
+				await ours.flush();
 
 				// Three rewrites of session A, each refused and recovered, whose recovery's own publish another process
 				// refuses while that recovery reads, and whose reads after that fail: three recoveries of A that published
@@ -2670,6 +2818,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// The manager switches to session B, which another process then appends to once.
 				await ours.setSessionFile(fileB);
 				const switched = ours.getSessionId();
+				// Unit S: the load of B pins B's read as well. No claim is taken at the switch: B's first write takes it,
+				// the claim's check finds the read still held, and the write lands and releases the pin, so the refused
+				// write below is E9's recovery.
+				ours.appendMessage(userTurn("mine in B before the race"));
+				await ours.flush();
 				await foreignWrite({ ...writer, op: "append", file: fileB, line: racingTurn(99).trimEnd() });
 				ours.appendMessage(userTurn("mine in B"));
 				const flushed = await outcomeOf(ours.flush());
@@ -2690,7 +2843,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					sessionId: OTHER_ID,
 					sessionFile: fileB,
 					notices: [],
-					turns: ["run the probe", "racing turn 99", "mine in B"],
+					turns: ["run the probe", "mine in B before the race", "racing turn 99", "mine in B"],
 				});
 				await ours.close();
 			});

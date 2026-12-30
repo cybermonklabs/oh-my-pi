@@ -180,7 +180,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				"old body and the appended lines": [...before, ...laterLines("c", 2)].join(""),
 			});
 
-			expect(outcome).toBe("old body");
+			// Unit S (finding S-02): on SQLite each page compares the session row's `write_id` with the one the read's
+			// start statement returned, and the append sets a new one, so the read fails as a read conflict and the caller
+			// reads again (`retryRacedRead`; session-read-race-retry and session-manager-read-race-retry cover it).
+			expect(outcome).toBe(adapter === "sqlite" ? "read conflict" : "old body");
 			release?.();
 		}, 120_000);
 

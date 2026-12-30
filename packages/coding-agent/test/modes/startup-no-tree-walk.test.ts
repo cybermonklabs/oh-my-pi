@@ -1008,9 +1008,10 @@ for (const { kind, url } of STORES) {
 			await withStarted(async (started, store) => {
 				const { mode, term } = started;
 				// The resume read the root from its newest compaction on: a compacted root. Redis storage reads a
-				// session whole when it opens it.
+				// session whole when it opens it. SQL storage reads the root from its cut and then, at the revision
+				// the open adopts, the entries before the cut (unit S 5.1), so its open holds the whole root.
 				console.log(`partial open (${kind}): ${started.partialOpen}`);
-				if (kind !== "redis") expect(started.partialOpen).toBe(true);
+				if (kind !== "redis") expect(started.partialOpen).toBe(kind === "file");
 				// The CLI's own load before the open. It reads no worker transcript, and its index reads are counted
 				// here, not passed over: a `--resume <path>` asks the store for that path, and the one directory read
 				// left is the continuation lookup's, which lists the siblings. On SQL storage that listing selects

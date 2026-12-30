@@ -2466,6 +2466,15 @@ const OPERATIONS = {
 			],
 		],
 	},
+	readStoredRevision: {
+		async drive(fake) {
+			// Unit S: the row's size and tag (`xmin`) from one read-only statement.
+			await (await claiming(fake)).readStoredRevision?.(FILE);
+		},
+		sites: [
+			[/^SELECT byte_len, CAST\(xmin AS text\) AS tag FROM "public"\.omp_session_files WHERE path = \$1$/, "read"],
+		],
+	},
 	sweepExpiredLeases: {
 		async drive(fake) {
 			await (await claiming(fake)).sweepExpiredLeases();

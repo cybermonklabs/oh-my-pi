@@ -817,11 +817,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await second.manager.close();
 		});
 
-		// If this regresses, a second manager that read the session from its newest compaction on joins the entries
-		// before the cut, which the first can rewrite at any time, to its own in its sibling, or its notice does not say
-		// what it left out and who has it; or its first write meets the history fence, and flush rejects with its entry
-		// in no row.
-		it("moves a second manager that read the session from its newest compaction on to a sibling from the cut", async () => {
+		// Unit S 5.1 (version 13, on init-from-cut round 24): SQL storage reads the entries before the cut at the open,
+		// at the revision it adopts, so they are the entries the adopted read stood for, and the sibling keeps them all.
+		// If this regresses, the sibling drops entries the open read, or holds entries the first wrote after the open,
+		// or its notice counts entries as not kept; or its first write meets the history fence, and flush rejects with
+		// its entry in no row.
+		it("moves a second manager that read the session from its newest compaction on to a sibling with every entry it read", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -831,37 +832,24 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const before = await db.row(file);
 			const atOpen = await readWhole(db, file);
 			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
-			expect(second.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads the entries before the cut at the open, at the revision it adopts.
+			expect(second.isHistoryLoaded()).toBe(true);
 			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
 			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
 
 			await second.claimOpenedSession();
 			const sibling = second.getSessionFile() ?? "";
-			// What the second holds once it moved: the last entries of the session, from the cut on.
-			const fromCut = second.getEntries().map(entry => entry.id);
-			expect([fromCut.length > 0, fromCut.length < atOpen.ids.length]).toEqual([true, true]);
-			expect(atOpen.ids.slice(-fromCut.length)).toEqual(fromCut);
-			// The entries before the cut are the first's to rewrite: the notice counts them and names the first's
-			// process, where the store names one (a SQLite claim is an OS lock, which does not).
-			expect(moves).toEqual([
-				{
-					notice: {
-						reason: "open-elsewhere",
-						from: file,
-						to: sibling,
-						notKept: { entries: atOpen.ids.length - fromCut.length },
-						...(adapter === "sqlite" ? {} : { holder: { host: expect.any(String), pid: process.pid } }),
-					},
-					loaded: true,
-				},
-			]);
+			// What the second holds once it moved: every entry of the session as the open read it.
+			expect(second.getEntries().map(entry => entry.id)).toEqual(atOpen.ids);
+			// It keeps every entry, so the notice counts none as not kept and names no holder.
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
 			const appended = second.appendMessage(userTurn("from the second"));
 			await second.flush();
 
 			expect(await readWhole(db, sibling)).toEqual({
 				id: second.getSessionId(),
 				parentSession: atOpen.id,
-				ids: [...fromCut, appended],
+				ids: [...atOpen.ids, appended],
 			});
 			expect(await db.row(file)).toEqual(before);
 			await first.manager.close();
@@ -1194,11 +1182,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
-		// If this regresses, a session read from its newest compaction on that another holder took over joins the
-		// entries before the cut, which that holder can rewrite at any time, to its own in its sibling, or its notice
-		// does not say what it left out and who has it; or the sibling's whole body meets the history fence, and the
-		// entry the fence refused is in no row.
-		it("writes an entry the fence refused in a sibling from the cut, naming the entries it does not keep", async () => {
+		// Unit S 5.1 (version 13, on init-from-cut round 24): the entries before the cut were read at the open, at the
+		// revision the session adopted, so the sibling keeps them all. If this regresses, the sibling drops entries the
+		// open read, or holds entries the holder wrote, or its notice counts entries as not kept; or the sibling's whole
+		// body meets the history fence, and the entry the fence refused is in no row.
+		it("writes an entry the fence refused in a sibling that keeps every entry the open read", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -1208,8 +1196,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
 			const kept = manager.appendMessage(userTurn("kept in the session"));
 			await manager.flush();
-			// The append of a session nobody else holds reads nothing before the cut.
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// The append of a session nobody else holds reads nothing before the cut: unit S 5.1 read those entries at
+			// the open, at the revision it adopted.
+			expect(manager.isHistoryLoaded()).toBe(true);
 			const before = await db.row(file);
 			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
 			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
@@ -1220,42 +1209,33 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.flush();
 
 			const sibling = manager.getSessionFile() ?? "";
-			// What the session holds once it moved: the last entries of the session, from the cut on, then its two.
-			const held = manager.getEntries().map(entry => entry.id);
-			const fromCut = held.slice(0, -2);
-			expect([fromCut.length > 0, fromCut.length < atOpen.ids.length]).toEqual([true, true]);
-			expect(atOpen.ids.slice(-fromCut.length)).toEqual(fromCut);
-			// The holder that took the session over is a client of this process.
-			expect(moves).toEqual([
-				{
-					notice: {
-						reason: "open-elsewhere",
-						from: file,
-						to: sibling,
-						notKept: { entries: atOpen.ids.length - fromCut.length },
-						holder: { host: expect.any(String), pid: process.pid },
-					},
-					loaded: true,
-				},
-			]);
-			expect(held.slice(-2)).toEqual([kept, refused]);
+			// What the session holds once it moved: every entry the open read, then its two.
+			expect(manager.getEntries().map(entry => entry.id)).toEqual([...atOpen.ids, kept, refused]);
+			// It keeps every entry, so the notice counts none as not kept and names no holder.
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
 			expect(await readWhole(db, sibling)).toEqual({
 				id: manager.getSessionId(),
 				parentSession: atOpen.id,
-				ids: [...fromCut, kept, refused],
+				ids: [...atOpen.ids, kept, refused],
 			});
 			expect(await db.row(file)).toEqual(before);
 			await manager.close();
 			releaseNext?.();
 		}, 60_000);
 
-		it("reads the session again after an acquire when another holder wrote it since the open", async () => {
+		// Unit S 5.1 (version 13): the manager holds the pin of the read it adopted, so the acquire does not read the
+		// session again. It leaves the journal the other holder wrote to as `replaced`, as the store's refusal of its
+		// first write would, and goes on in a sibling that holds the session as it read it and the new turn.
+		it("leaves the session for a sibling after an acquire when another holder wrote it since the open", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
+			const atOpen = await readWhole(db, file);
 			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
 			// Between the open and the acquire, another holder writes a turn and lets go.
 			const other = await db.open({ lease: STILL });
 			const releaseOther = await other.acquireSessionClaim?.(ID, file);
@@ -1269,17 +1249,30 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await other.drain();
 			await storage.refresh();
 
+			const journal = (await db.row(file))?.content ?? "";
+
 			await manager.claimOpenedSession();
-			manager.appendMessage(userTurn("after the acquire"));
+			const added = manager.appendMessage(userTurn("after the acquire"));
 			await manager.flush();
 
-			const content = (await db.row(file))?.content ?? "";
-			const mine = content.split("\n").find(line => line.includes("after the acquire")) ?? "";
+			const sibling = manager.getSessionFile() ?? "";
+			const moved = (await db.row(sibling))?.content ?? "";
+			const mine = moved.split("\n").find(line => line.includes("after the acquire")) ?? "";
 			expect({
-				kept: content.includes("from the other holder"),
-				onTheOthersTurn: JSON.parse(mine || "{}").parentId,
-				ids: manager.getSessionId(),
-			}).toEqual({ kept: true, onTheOthersTurn: "o1", ids: ID });
+				notices,
+				left: manager.getSessionId() !== ID,
+				journal: ((await db.row(file))?.content ?? "") === journal && journal.includes("from the other holder"),
+				sibling: await readWhole(db, sibling),
+				othersTurn: moved.includes("from the other holder"),
+				parent: JSON.parse(mine || "{}").parentId,
+			}).toEqual({
+				notices: [{ reason: "replaced", from: file, to: sibling }],
+				left: true,
+				journal: true,
+				sibling: { id: manager.getSessionId(), parentSession: ID, ids: [...atOpen.ids, added] },
+				othersTurn: false,
+				parent: atOpen.ids.at(-1),
+			});
 			await manager.close();
 		});
 

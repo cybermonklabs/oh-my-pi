@@ -13,6 +13,7 @@ import { digestChunksSync, digestStream } from "../utils/file-hash";
 import { openPrivateTempFile, openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { SessionStorageBackend } from "./indexed-session-storage";
+import type { JournalWriteBase } from "./journal-revision";
 import {
 	LINE_STREAM_CHUNK,
 	SessionLeaseLostError,
@@ -48,13 +49,17 @@ export interface FullBody {
 	 * before the write starts or, for a streamed write, at the stream's end.
 	 * With `spendCost`, the writer's spend over the body goes with the write
 	 * (`SessionStorageBackend.writeFull`), bound to the body's byte length.
+	 * `base` is the write's base for a backend that compares tags (`JournalWriteBase`), passed on as it is.
+	 * Resolves true when the backend write ran and committed, false when the commit guard cancelled it (nothing
+	 * written): unit S keeps a pin across a cancelled publish.
 	 */
 	publish(
 		mtimeMs: number,
 		expectedSize: number | null | undefined,
 		mayPublish?: () => boolean,
 		spendCost?: number,
-	): Promise<void>;
+		base?: JournalWriteBase,
+	): Promise<boolean>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -446,15 +451,19 @@ const SUPERSEDED_STREAM_MESSAGE = "A session rewrite's commit guard failed while
  * ({@link SessionStorageBackend.writeFullStream}), so a guard that fails
  * while it reads (a seal, a superseding rewrite) fails the stream, and the
  * backend replaces nothing. The publish then settles as one the guard
- * refused before it began.
+ * refused before it began. True when the backend write committed, false
+ * when the guard refused it, before it began or at the stream's end.
  */
 async function publishStream(
 	write: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
 	chunks: AsyncIterable<Uint8Array>,
 	mayPublish: (() => boolean) | undefined,
-): Promise<void> {
-	if (!mayPublish) return write(chunks);
-	if (!mayPublish()) return;
+): Promise<boolean> {
+	if (!mayPublish) {
+		await write(chunks);
+		return true;
+	}
+	if (!mayPublish()) return false;
 	let refused = false;
 	async function* guarded(guard: () => boolean): AsyncGenerator<Uint8Array> {
 		yield* chunks;
@@ -464,8 +473,10 @@ async function publishStream(
 	}
 	try {
 		await write(guarded(mayPublish));
+		return true;
 	} catch (err) {
 		if (!refused) throw err;
+		return false;
 	}
 }
 
@@ -492,10 +503,11 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
-				if (mayPublish?.() === false) return;
+			publish: async (mtimeMs, expectedSize, mayPublish, spendCost, base) => {
+				if (mayPublish?.() === false) return false;
 				const spend = spendOver(spendCost, Buffer.byteLength(content, "utf-8"));
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, spend);
+				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, spend, base);
+				return true;
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,
@@ -578,7 +590,7 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize, mayPublish, spendCost) =>
+			publish: (mtimeMs, expectedSize, mayPublish, spendCost, base) =>
 				publishStream(
 					chunks =>
 						writeFullStream.call(
@@ -590,6 +602,7 @@ export class FullBodies {
 							kept.title,
 							expectedSize,
 							spendOver(spendCost, kept.byteLength),
+							base,
 						),
 					kept.chunks(),
 					mayPublish,
@@ -662,9 +675,9 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, spendCost, base) => {
 				try {
-					await publishStream(
+					return await publishStream(
 						chunks =>
 							writeFullStream.call(
 								this.#backend,
@@ -675,6 +688,7 @@ export class FullBodies {
 								measured.title,
 								expectedSize,
 								spendOver(spendCost, measured.bytes),
+								base,
 							),
 						streamLines(lines, measured),
 						mayPublish,

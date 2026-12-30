@@ -196,9 +196,13 @@ describe("an old resume record", () => {
 							wholeWrites: counted.whole(),
 							...kept,
 						});
-						// The control: the record was refused and the session read whole.
+						// The control: the record was refused and the session read whole. Unit S 5.1: on SQL storage the open
+						// already read the entries before the cut, at the revision it adopted, so the session is whole before
+						// the startup's admission and nothing reads or refuses the record.
 						expect(manager.isHistoryLoaded(), shown).toBe(true);
-						expect((SessionManager.historyFallbacks[REFUSED] ?? 0) - refusals, shown).toBe(1);
+						expect((SessionManager.historyFallbacks[REFUSED] ?? 0) - refusals, shown).toBe(
+							backend.name === "file" ? 1 : 0,
+						);
 						expect(manager.getSessionFile(), shown).toBe(seeded.file);
 						expect(manager.getSessionId(), shown).toBe(seeded.sessionId);
 						// The compaction line is as stored, and every stored line is still there, in order: a startup may
@@ -353,9 +357,11 @@ describe("an old resume record", () => {
 				expect((SessionManager.historyFallbacks[REFUSED] ?? 0) - refusals).toBe(0);
 				expect(edited).not.toEqual(PHASES);
 				// The new record is admitted: the reopen holds only the cut, and the to-do list comes from the record.
-				expect(next.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: on SQL storage the reopen also holds the entries before the cut, read at the revision it
+				// adopted, and the to-do list comes from the entries; it is the same list.
+				expect(next.isHistoryLoaded()).toBe(backend.name !== "file");
 				expect(next.readReducer(todoReducer, undefined).phases).toEqual(edited);
-				expect(next.isHistoryLoaded()).toBe(false);
+				expect(next.isHistoryLoaded()).toBe(backend.name !== "file");
 			},
 			180_000,
 		);

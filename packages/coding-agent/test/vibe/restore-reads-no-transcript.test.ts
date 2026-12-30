@@ -155,7 +155,10 @@ describe("a Vibe restore", () => {
 						suppressBreadcrumb: true,
 					});
 					cleanup.defer(() => manager.close());
-					expect(manager.isHistoryLoaded(), "the control: how the open read the session").toBe(read === "whole");
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision the open
+					// adopts; file storage keeps them unread until a reader needs them.
+					const loadedAtOpen = read === "whole" || backend.name !== "file";
+					expect(manager.isHistoryLoaded(), "the control: how the open read the session").toBe(loadedAtOpen);
 					const parent: VibeParentSession = {
 						getAgentId: () => "Main",
 						getSessionId: () => manager.getSessionId(),
@@ -171,7 +174,8 @@ describe("a Vibe restore", () => {
 					);
 					expect(transcriptReads).toEqual({ bytes: 0, paths: [] });
 					expect(restored).toBe(3);
-					expect(manager.isHistoryLoaded()).toBe(read === "whole");
+					// Unit S 5.1: SQL storage holds the entries before the cut from the open on.
+					expect(manager.isHistoryLoaded()).toBe(loadedAtOpen);
 					for (const id of Object.values(workers)) {
 						expect(AgentRegistry.global().get(id)).toMatchObject({
 							status: "parked",

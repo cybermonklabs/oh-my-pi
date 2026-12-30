@@ -185,12 +185,20 @@ function mysqlFake(): {
 				return mysqlResult(rows.delete(values[0] as string) ? 1 : 0);
 			}
 			// A title update: MySQL counts only a row the update changed, so 0 when no row matches and 0 when the
-			// matched row already holds every value the update sets.
+			// matched row already holds every value the update sets. Unit S: the update also binds the write's fresh
+			// `write_id`, which this fake does not keep (a real server then counts an existing row as changed).
 			if (
 				sql ===
-				"UPDATE omp_session_files SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ? WHERE path = ?"
+				"UPDATE omp_session_files SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ?, write_id = ? WHERE path = ?"
 			) {
-				const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+				const [title, source, updatedAt, mtimeMs, , path] = values as [
+					unknown,
+					unknown,
+					unknown,
+					number,
+					string,
+					string,
+				];
 				const existing = rows.get(path);
 				if (!existing) return mysqlResult(0);
 				const next: FakeRow = { ...existing, mtimeMs, title: [title, source, updatedAt] };
@@ -352,7 +360,14 @@ describe("SqlSessionStorage (MySQL title update)", () => {
 			const storage = await SqlSessionStorage.create({
 				client: racingTitleUpdate(client, async (update, _query, values) => {
 					const result = await update();
-					const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+					const [title, source, updatedAt, mtimeMs, , path] = values as [
+						unknown,
+						unknown,
+						unknown,
+						number,
+						string,
+						string,
+					];
 					// Another client creates the session's row after the update matched none, before the store looks.
 					created = row({ byteLen: 0, mtimeMs, title: [title, source, updatedAt] });
 					put(path, created);

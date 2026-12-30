@@ -75,6 +75,11 @@ import {
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
+/** Unit S 5.1: SQL storage (a storage that compares tags) reads a cut's entries before the cut at the open. */
+function historyAtOpen(manager: SessionManager): boolean {
+	return manager.getStorage().comparesTags === true;
+}
+
 const ROLE = "You review the parser changes of this repository.";
 const BODY = "x".repeat(4096);
 const requireAllStores = process.env.OMP_TEST_MEMORY_REQUIRE_ALL_STORES === "1";
@@ -455,7 +460,8 @@ describe("stored prompts after a resume-record partial open", () => {
 			suppressBreadcrumb: true,
 		});
 		expect(SessionManager.transcriptLoads.partial).toBe(before + 1);
-		expect(manager.isHistoryLoaded()).toBe(false);
+		// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+		expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 		try {
 			const blocks = await weakResumedBlocks(manager, fixture.digest);
 			expect(await collected(blocks, COLLECT_DEADLINE_MS)).toBe(true);
@@ -474,7 +480,8 @@ describe("stored prompts after a resume-record partial open", () => {
 		);
 		try {
 			expect(opened.path).toBe("partial");
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 			const stored = appendStoredPrompt(manager, "loaded after the cut");
 			manager.readReducer(promptRecordsReducer, undefined);
 			await manager.flush();
@@ -489,7 +496,8 @@ describe("stored prompts after a resume-record partial open", () => {
 				stored.id,
 			);
 			expect(manager.coldStoreStats().materializations).toBe(reads);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 		} finally {
 			await opened.close();
 		}
@@ -503,7 +511,8 @@ describe("stored prompts after a resume-record partial open", () => {
 			suppressBreadcrumb: true,
 		});
 		expect(SessionManager.transcriptLoads.partial).toBe(before + 1);
-		expect(manager.isHistoryLoaded()).toBe(false);
+		// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+		expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 		const loadHistory = vi.spyOn(manager, "loadHistory");
 		expect(() => manager.readReducer(promptRecordsReducer, fixture.digest)).toThrow(SessionHistoryNotLoadedError);
 		const opened = await openAgentSession(
@@ -515,11 +524,13 @@ describe("stored prompts after a resume-record partial open", () => {
 		);
 		try {
 			expect(opened.path).toBe("partial");
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 			expect(loadHistory).not.toHaveBeenCalled();
 			await opened.session.prompt("resume after the fence");
 			expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 			expect((await storedOutcome(dir, fixture.file)).storedPrompts).toBe(4);
 		} finally {
 			await opened.close();
@@ -553,7 +564,8 @@ describe("stored prompts after a resume-record partial open", () => {
 			try {
 				await opened.session.prompt("resume after the refused range");
 				expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
-				expect(opened.manager.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(opened.manager.isHistoryLoaded()).toBe(historyAtOpen(opened.manager));
 				expect(ranges).toHaveBeenCalledTimes(1);
 				expect(Object.values(SessionManager.historyFallbacks).reduce((sum, count) => sum + count, 0)).toBe(
 					fallbacks + 1,
@@ -588,10 +600,12 @@ describe("prompt records after a resume-record partial open", () => {
 				await reopen(dir, seed.file, bytes, storage, async opened => {
 					expect(opened.path).toBe(path);
 					expect(opened.session.model?.id).toBe(shape.model);
-					expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(opened.manager));
 					await opened.session.prompt("resume");
 					expect(endsWithReply(opened.manager)).toBe(true);
-					expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(opened.manager));
 					const [first] = opened.requests;
 					if (!first) throw new Error("Expected the resumed session's first request");
 					answers.push({
@@ -626,7 +640,8 @@ describe("prompt records after a resume-record partial open", () => {
 			await reopen(dir, seed.file, bytes, storage, async opened => {
 				expect(opened.path).toBe(path);
 				expect(opened.session.model?.id).toBe(UNBOUND_MODEL);
-				expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(opened.manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(opened.manager));
 				await opened.session.prompt("resume");
 				expect(endsWithReply(opened.manager)).toBe(true);
 				const [first] = opened.requests;
@@ -655,7 +670,8 @@ describe("prompt records after a resume-record partial open", () => {
 				const { manager, session } = opened;
 				expect(opened.path).toBe(path);
 				expect(session.model?.id).toBe(UNBOUND_MODEL);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				const bound = session.modelRegistry.find("anthropic", BOUND_MODEL);
 				if (!bound) throw new Error(`Expected ${BOUND_MODEL}`);
 				const loadHistory = vi.spyOn(manager, "loadHistory");
@@ -663,10 +679,12 @@ describe("prompt records after a resume-record partial open", () => {
 				// The rebuild's commit and the first reply ask whether the branch stores the new prompt: the record of
 				// every stored prompt answers, so neither reads an entry before the cut.
 				await session.setModel(bound);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				await session.prompt("after the switch");
 				expect(endsWithReply(manager)).toBe(true);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				if (path === "partial") {
 					expect(loadHistory).not.toHaveBeenCalled();
 					expect(SessionManager.transcriptLoads.history).toBe(loads);
@@ -698,11 +716,13 @@ describe("prompt records after a resume-record partial open", () => {
 			await reopen(dir, seed.file, bytes, storage, async opened => {
 				const { manager, session } = opened;
 				expect(opened.path).toBe(path);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				const loadHistory = vi.spyOn(manager, "loadHistory");
 				// The tool-set apply's commit asks what the branch stores for its rebuilt bytes, which it stores none of.
 				await session.setActiveToolsByName([]);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				if (path === "partial") expect(loadHistory).not.toHaveBeenCalled();
 				await session.prompt("after the tool change");
 				expect(endsWithReply(manager)).toBe(true);
@@ -736,13 +756,15 @@ describe("prompt records after a resume-record partial open", () => {
 					const { manager, session } = opened;
 					expect(opened.path).toBe(path);
 					expect(session.model?.id).toBe(BOUND_MODEL);
-					expect(manager.isHistoryLoaded()).toBe(path === "full");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 					const loadHistory = vi.spyOn(manager, "loadHistory");
 					const loads = SessionManager.transcriptLoads.history;
 					await session.prompt("resume");
 					// The reply stores its prompt when the branch stores none of its digest, which the record answers.
 					expect(endsWithReply(manager)).toBe(true);
-					expect(manager.isHistoryLoaded()).toBe(path === "full");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 					if (path === "partial") {
 						expect(loadHistory).not.toHaveBeenCalled();
 						expect(SessionManager.transcriptLoads.history).toBe(loads);
@@ -784,17 +806,20 @@ describe("prompt records after a resume-record partial open", () => {
 				const { manager, session } = opened;
 				expect(opened.path).toBe(path);
 				expect(session.model?.id).toBe(BOUND_MODEL);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				const loadHistory = vi.spyOn(manager, "loadHistory");
 				const loads = SessionManager.transcriptLoads.history;
 				await session.prompt("resume");
 				// Digest membership needs no body read and prevents a redundant prompt append.
 				expect(endsWithReply(manager)).toBe(true);
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				if (path === "partial") expect(loadHistory).not.toHaveBeenCalled();
 				// The commit resolves the stored listing from its exact range, not a whole-history preload.
 				await session.refreshBaseSystemPrompt();
-				expect(manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 				if (path === "partial") {
 					expect(loadHistory).not.toHaveBeenCalled();
 					expect(SessionManager.transcriptLoads.history).toBe(loads);
@@ -830,7 +855,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 					});
 					try {
 						if (loaded) await manager.loadHistory();
-						expect(manager.isHistoryLoaded()).toBe(loaded);
+						// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+						expect(manager.isHistoryLoaded()).toBe(loaded || historyAtOpen(manager));
 						const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 						if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
 						const prompt = new AppendOnlySystemPrompt(manager);
@@ -840,7 +866,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						// After leaving the append-only model, prunes read only the epoch and prompt membership.
 						expect(prompt.epoch).toBe(fixture.compaction);
 						expect(prompt.keepsPrompt()).toBe(true);
-						expect(manager.isHistoryLoaded()).toBe(loaded);
+						// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+						expect(manager.isHistoryLoaded()).toBe(loaded || historyAtOpen(manager));
 						expect(manager.coldStoreStats().materializations).toBe(reads);
 						// The last request on the append-only model warms the scan with the record.
 						expect(prompt.leading(model)).toEqual([`append-only prompt ${BODY}`]);
@@ -858,7 +885,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						// Read only now, the scan owner stayed live until collection settled.
 						expect(prompt.epoch).toBe(compaction);
 						expect(prompt.keepsPrompt()).toBe(false);
-						expect(manager.isHistoryLoaded()).toBe(loaded);
+						// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+						expect(manager.isHistoryLoaded()).toBe(loaded || historyAtOpen(manager));
 						expect(manager.coldStoreStats().materializations).toBe(reads);
 						expect(prompt.leading(model)).toBeUndefined();
 					} finally {
@@ -884,7 +912,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 					});
 					try {
 						if (loaded) await manager.loadHistory();
-						expect(manager.isHistoryLoaded()).toBe(loaded);
+						// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+						expect(manager.isHistoryLoaded()).toBe(loaded || historyAtOpen(manager));
 						const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 						if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
 						const prompt = new AppendOnlySystemPrompt(manager);
@@ -905,7 +934,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
 						// Read only now, the scan owner stayed live until collection settled; the new branch holds no record.
 						expect(prompt.leading(model)).toBeUndefined();
-						expect(manager.isHistoryLoaded()).toBe(loaded);
+						// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+						expect(manager.isHistoryLoaded()).toBe(loaded || historyAtOpen(manager));
 						expect(manager.coldStoreStats().materializations).toBe(reads);
 					} finally {
 						await manager.close();
@@ -1018,9 +1048,21 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 				});
 				try {
 					expect(SessionManager.transcriptLoads.partial).toBe(before + 1);
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 					const blocks = await weakResumedBlocks(manager, fixture.digest);
-					expect(await collected(blocks, COLLECT_DEADLINE_MS)).toBe(true);
+					// Unit S 5.1: SQL storage holds the prompt's entry from the open, and a manager with no history to read
+					// answers from its held entries (SessionManager.readReducerWindow), so the blocks stay held with the entry.
+					expect(await collected(blocks, COLLECT_DEADLINE_MS)).toBe(!historyAtOpen(manager));
+					if (historyAtOpen(manager)) {
+						// Unit S 5.1: the blocks served are the held entry's own.
+						const id = manager.readReducer(promptRecordsReducer, { record: fixture.digest }).storedPromptRecord
+							?.id;
+						const entry = id === undefined ? undefined : manager.getEntry(id);
+						expect(entry?.type === "custom" && isRecord(entry.data) ? entry.data.blocks : undefined).toBe(
+							blocks.deref(),
+						);
+					}
 					// The live reducer cache remains reachable across collection and still answers from the record.
 					expect((await readStoredPrompt(manager, fixture.digest))?.digest).toBe(fixture.digest);
 				} catch (error) {
@@ -1035,8 +1077,10 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 					cachedAnswer,
 				);
 				try {
-					expect(opened.path).toBe("partial");
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: SQL storage holds every entry from the open, so the session opens as a full open does.
+					expect(opened.path).toBe(historyAtOpen(manager) ? "full" : "partial");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 					const stored = appendStoredPrompt(manager, "loaded after the cut");
 					manager.readReducer(promptRecordsReducer, undefined);
 					await manager.flush();
@@ -1051,7 +1095,8 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 						stored.id,
 					);
 					expect(manager.coldStoreStats().materializations).toBe(reads);
-					expect(manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 				} finally {
 					await opened.close();
 				}
@@ -1094,19 +1139,26 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 					try {
 						await opened.session.prompt("resume after the refused range");
 						expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
-						expect(opened.manager.isHistoryLoaded()).toBe(false);
-						expect(ranges).toHaveBeenCalledTimes(1);
+						// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+						expect(opened.manager.isHistoryLoaded()).toBe(historyAtOpen(opened.manager));
+						// Unit S 5.1: on SQL storage the open holds the prompt's entry, so no range is read, refused or
+						// fallen back from.
+						const eager = historyAtOpen(opened.manager);
+						expect(ranges).toHaveBeenCalledTimes(eager ? 0 : 1);
+						// Unit S 5.1: as above.
 						expect(Object.values(SessionManager.historyFallbacks).reduce((sum, count) => sum + count, 0)).toBe(
-							fallbacks + 1,
+							fallbacks + (eager ? 0 : 1),
 						);
+						// Unit S 5.1: as above.
 						expect(
 							warn.mock.calls.some(
 								([message]) =>
 									message === "Session stored prompt first request window disagrees with transcript",
 							),
-						).toBe(true);
+						).toBe(!eager);
 						await opened.session.applyPendingPrompt("later boundary");
-						expect(ranges).toHaveBeenCalledTimes(1);
+						// Unit S 5.1: as above.
+						expect(ranges).toHaveBeenCalledTimes(eager ? 0 : 1);
 					} finally {
 						await opened.close();
 					}
@@ -1144,17 +1196,20 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 							const { manager, session } = opened;
 							expect(opened.path).toBe(path);
 							expect(session.model?.id).toBe(BOUND_MODEL);
-							expect(manager.isHistoryLoaded()).toBe(path === "full");
+							// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+							expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 							const loadHistory = vi.spyOn(manager, "loadHistory");
 							const loads = SessionManager.transcriptLoads.history;
 							await session.prompt("resume");
 							// Digest membership needs no body read and prevents a redundant prompt append.
 							expect(endsWithReply(manager)).toBe(true);
-							expect(manager.isHistoryLoaded()).toBe(path === "full");
+							// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+							expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 							if (path === "partial") expect(loadHistory).not.toHaveBeenCalled();
 							// The commit resolves the stored listing from its exact range, not a whole-history preload.
 							await session.refreshBaseSystemPrompt();
-							expect(manager.isHistoryLoaded()).toBe(path === "full");
+							// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+							expect(manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(manager));
 							if (path === "partial") {
 								expect(loadHistory).not.toHaveBeenCalled();
 								expect(SessionManager.transcriptLoads.history).toBe(loads);
@@ -1303,9 +1358,11 @@ describe("the holds a kept prompt's change goes on from after a resume-record pa
 				async opened => {
 					expect(opened.path).toBe(path);
 					expect(opened.session.model?.id).toBe(BOUND_MODEL);
-					expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(opened.manager));
 					await opened.session.prompt("third");
-					expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(opened.manager));
 					const [first] = opened.requests;
 					if (!first) throw new Error("Expected the third process's request");
 					// The stored prompt is kept, and its change goes on from the second process's hold
@@ -1428,7 +1485,9 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 							);
 							capture("hooks");
 							expect(render.mock.calls.length).toBeGreaterThan(rendersBeforeHooks);
-							expect(ranges).toHaveBeenCalledTimes(1);
+							// Unit S 5.1: SQL storage holds the prompt's entry from the open, so the hooks read no range.
+							const eager = historyAtOpen(manager);
+							expect(ranges).toHaveBeenCalledTimes(eager ? 0 : 1);
 							expect(startupPrompts).toHaveLength(1);
 							expect(withoutCacheControl(startupPrompts[0]!.map(text => ({ type: "text", text })))).toBe(
 								fixture.system,
@@ -1438,8 +1497,9 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 							const line = manager.readReducer(promptRecordsReducer, { record: fixture.digest })
 								.storedPromptRecord?.line;
 							if (!line) throw new Error("Expected the prompt's physical range");
-							expect(phases.find(phase => phase.phase === "hooks")!.bytes).toBe(line.bytes);
-							expect(phases.find(phase => phase.phase === "hooks")!.calls).toBe(1);
+							// Unit S 5.1: as above, the hooks read no byte on SQL storage.
+							expect(phases.find(phase => phase.phase === "hooks")!.bytes).toBe(eager ? 0 : line.bytes);
+							expect(phases.find(phase => phase.phase === "hooks")!.calls).toBe(eager ? 0 : 1);
 							expect(phases.find(phase => phase.phase === "SDK")!.bytes).toBe(0);
 							const hooks = opened.session.extensionRunner;
 							if (!hooks) throw new Error("Expected the declared startup extension");
@@ -1456,18 +1516,22 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 							}
 							await opened.session.prompt("one measured stored-prompt turn");
 							capture("first request");
-							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([line]);
+							// Unit S 5.1: as above, no range on SQL storage.
+							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(
+								eager ? [] : [line],
+							);
 							const measured = phases.filter(
 								phase => phase.phase === "first request" || phase.phase === "state response",
 							);
 							expect(measured.reduce((sum, phase) => sum + phase.bytes, 0)).toBe(0);
 							expect(beforeAgent.mock.calls[0]?.[2]).toEqual(opened.session.baseSystemPrompt);
 							expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
-							expect(manager.isHistoryLoaded()).toBe(false);
+							// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+							expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 							expect(chunks).not.toHaveBeenCalled();
 							expect(whole).not.toHaveBeenCalled();
 							await opened.session.applyPendingPrompt("stored prompt later response");
-							expect(ranges).toHaveBeenCalledTimes(1);
+							expect(ranges).toHaveBeenCalledTimes(eager ? 0 : 1);
 							const actual = withoutCacheControl(opened.requests[0]?.system);
 							render.mockRestore();
 							startupPromptHooks.delete(hookManager);
@@ -1624,17 +1688,26 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					const bLine = opened.manager.readReducer(promptRecordsReducer, { record: fixture.bDigest })
 						.storedPromptRecord?.line;
 					if (!aLine || !bLine) throw new Error("Expected both physical prompt ranges");
+					// Unit S 5.1: on SQL storage the open holds both prompts' entries, so no prompt is read by a range.
+					const eager = historyAtOpen(opened.manager);
 					await readRpcPromptState(opened.session);
-					expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([aLine]);
+					// Unit S 5.1: as above.
+					expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(eager ? [] : [aLine]);
 					store.counter.start(true);
 					await opened.session.setActiveToolPresentation(["read", "write"], [], true);
 					const read = store.counter.stop();
-					expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([aLine, bLine]);
-					expect(read.bytes).toBe(bLine.bytes);
-					expect(read.perCallBytes).toEqual([bLine.bytes]);
+					// Unit S 5.1: as above.
+					expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(
+						eager ? [] : [aLine, bLine],
+					);
+					// Unit S 5.1: as above.
+					expect(read.bytes).toBe(eager ? 0 : bLine.bytes);
+					// Unit S 5.1: as above.
+					expect(read.perCallBytes).toEqual(eager ? [] : [bLine.bytes]);
 					await opened.session.setActiveToolPresentation(["read", "write"], [], true);
 					await opened.session.applyPendingPrompt("stored prompt later A boundary");
-					expect(range).toHaveBeenCalledTimes(2);
+					// Unit S 5.1: as above.
+					expect(range).toHaveBeenCalledTimes(eager ? 0 : 2);
 					expect(chunks).not.toHaveBeenCalled();
 					expect(whole).not.toHaveBeenCalled();
 					await opened.session.prompt("send B with its recorded listing");
@@ -1644,7 +1717,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					expect(
 						opened.manager.getBranchFromCut().filter(entry => storedPromptDigestOf(entry) === fixture.bDigest),
 					).toHaveLength(0);
-					expect(opened.manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(historyAtOpen(opened.manager));
 					actual = {
 						system: withoutCacheControl(opened.requests[0]?.system),
 						tools: withoutCacheControl(opened.requests[0]?.tools),
@@ -1807,7 +1881,8 @@ it("awaits and labels a settings-change body read, then sends a full open's prom
 					system: withoutCacheControl(opened.requests[0]?.system),
 					messages: withoutCacheControl(opened.requests[0]?.messages),
 				});
-				expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+				// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+				expect(opened.manager.isHistoryLoaded()).toBe(path === "full" || historyAtOpen(opened.manager));
 			},
 			{
 				settings,
@@ -1901,7 +1976,8 @@ it("file: a stored-prompt I/O failure prevents startup hooks, then retry deliver
 		);
 		const { manager, session } = opened;
 		expect(opened.path).toBe("partial");
-		expect(manager.isHistoryLoaded()).toBe(false);
+		// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+		expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 		expect(systemPromptDigest(session.baseSystemPrompt)).not.toBe(fixture.digest);
 		const line = manager.readReducer(promptRecordsReducer, { record: fixture.digest }).storedPromptRecord?.line;
 		if (!line) throw new Error("Expected the stored prompt's physical range");
@@ -1925,7 +2001,8 @@ it("file: a stored-prompt I/O failure prevents startup hooks, then retry deliver
 			expect(startupPrompts).toEqual([]);
 			expect(errors).toEqual([]);
 			expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([line]);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 		} finally {
 			await Bun.write(fixture.file, source);
 		}
@@ -1938,7 +2015,8 @@ it("file: a stored-prompt I/O failure prevents startup hooks, then retry deliver
 		await session.applyPendingPrompt("stored prompt later boundary");
 		expect(startupPrompts).toHaveLength(1);
 		expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([line, line]);
-		expect(manager.isHistoryLoaded()).toBe(false);
+		// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+		expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 	} finally {
 		if (hookManager) startupPromptHooks.delete(hookManager);
 		try {
@@ -1975,7 +2053,8 @@ it("file: a prompt sent while /handoff restores a resumed session's stored promp
 		);
 		const { manager, session } = opened;
 		expect(opened.path).toBe("partial");
-		expect(manager.isHistoryLoaded()).toBe(false);
+		// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+		expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 		const line = manager.readReducer(promptRecordsReducer, { record: fixture.digest }).storedPromptRecord?.line;
 		if (!line) throw new Error("Expected the stored prompt's physical range");
 		// The restore's exact-range read of the stored prompt, held while a prompt is sent.
@@ -2343,7 +2422,8 @@ async function startupPromptAnswers(
 			await opened.session.prompt("send the startup hook's selected prompt");
 			capture("first request");
 			await opened.session.applyPendingPrompt("stored prompt later boundary");
-			expect(manager.isHistoryLoaded()).toBe(full);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(full || historyAtOpen(manager));
 			expect(chunks).not.toHaveBeenCalled();
 			expect(whole).not.toHaveBeenCalled();
 			expect(SessionManager.historyFallbacks).toEqual(fallbacks);
@@ -2492,13 +2572,16 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 					expect(actual.phases.SDK!.bytes).toBe(0);
 					expect(actual.phases.get_state!.bytes).toBe(0);
 					expect(actual.phases["first request"]!.bytes).toBe(0);
-					const expectedLines = scenario.kind === "same-inputs" ? [] : actual.lines;
+					// Unit S 5.1: SQL storage holds the prompt's entry from the open, so the hooks read no range.
+					const eager = store.storage.comparesTags === true;
+					const expectedLines = scenario.kind === "same-inputs" || eager ? [] : actual.lines;
 					expect(actual.rangeCalls).toEqual(expectedLines);
 					expect(actual.phaseRanges.hooks).toBe(expectedLines.length);
 					expect(actual.phases.hooks!.bytes).toBe(expectedLines.reduce((sum, line) => sum + line.bytes, 0));
 					expect(actual.phases.hooks!.perCallBytes).toEqual(expectedLines.map(line => line.bytes));
 					if (expectedLines.length > 0) expect(actual.labels[0]).toBe("stored prompt session_start");
-					expect(actual.declined).toBe(scenario.kind === "operator-frame" ? 1 : 0);
+					// Unit S 5.1: a session whole from the open counts no restore decline (SessionTools#applyPromptPlan).
+					expect(actual.declined).toBe(scenario.kind === "operator-frame" && !eager ? 1 : 0);
 					if (scenario.kind === "same-inputs" || scenario.kind === "held-settings") {
 						expect(actual.initialDigest).toBe(fixture.digests[0]);
 					}
@@ -2561,7 +2644,8 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 				});
 				try {
 					const first = readRpcPromptState(opened.session);
-					await entered.promise;
+					// Unit S 5.1: on SQL storage the open holds the prompt's entry, so get_state reads no range to wait on.
+					if (!historyAtOpen(opened.manager)) await entered.promise;
 					const second = readRpcPromptState(opened.session);
 					release.resolve();
 					for (const state of await Promise.all([first, second])) {
@@ -2572,8 +2656,12 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 					const line = opened.manager.readReducer(promptRecordsReducer, { record: seed.digest }).storedPromptRecord
 						?.line;
 					if (!line) throw new Error("Expected the stored prompt's physical range");
-					expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([line]);
-					expect(opened.manager.isHistoryLoaded()).toBe(false);
+					// Unit S 5.1: on SQL storage the prompt comes from the entries the open read, with no range read.
+					expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(
+						historyAtOpen(opened.manager) ? [] : [line],
+					);
+					// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+					expect(opened.manager.isHistoryLoaded()).toBe(historyAtOpen(opened.manager));
 				} finally {
 					release.resolve();
 					await opened.close();
@@ -2654,7 +2742,9 @@ async function recallRestoreAnswers(
 		const manager = full
 			? await openFullReference(fixture.file, dir.path(), fixture.bytes)
 			: await SessionManager.open(store.target, dir.path(), store.storage, { suppressBreadcrumb: true });
-		expect(manager.isHistoryLoaded()).toBe(full);
+		// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+		expect(manager.isHistoryLoaded()).toBe(full || historyAtOpen(manager));
+		const eager = !full && historyAtOpen(manager);
 		const storage = manager.getStorage();
 		const chunks = store.storage.readChunks!.bind(store.storage);
 		const ranges = vi.spyOn(store.storage, "readBytesRange");
@@ -2697,11 +2787,13 @@ async function recallRestoreAnswers(
 				},
 				answerFrom(22000),
 			);
-			expect(opened.path).toBe(full ? "full" : "partial");
+			// Unit S 5.1: SQL storage holds every entry from the open, so the session opens as a full open does.
+			expect(opened.path).toBe(full || eager ? "full" : "partial");
 			expect(ranges).not.toHaveBeenCalled();
 			expect(reads).not.toHaveBeenCalled();
 			expect(whole).not.toHaveBeenCalled();
-			if (!full) expect(manager.coldStoreStats().materializations).toBe(materializations);
+			// Unit S 5.1: on SQL storage the open finds the stored prompt in its held entries (getEntry), one cold record.
+			if (!full) expect(manager.coldStoreStats().materializations).toBe(materializations + (eager ? 1 : 0));
 			// Only fallback folding, not the SDK's bounded fold, contributes to the lifetime probe below.
 			prefixRefs.length = 0;
 			prefixIds.length = 0;
@@ -2726,7 +2818,8 @@ async function recallRestoreAnswers(
 			if (!full && change === "append") {
 				// A rejection or missing fallback cannot strand this test on the read barrier.
 				const arrival = await Promise.race([entered.promise.then(() => "reading"), startup.then(() => "settled")]);
-				expect(arrival).toBe("reading");
+				// Unit S 5.1: SQL storage holds every entry from the open, so startup reads nothing and settles first.
+				expect(arrival).toBe(eager ? "settled" : "reading");
 				manager.appendCustomEntry("test.benign-startup-append", { arrived: true });
 				release.resolve();
 			}
@@ -2825,6 +2918,8 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						reset();
 					}
 					const store = await memoryWindowStore(backend.kind, backend.url);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open: the session opens whole.
+					const sql = store.storage.comparesTags === true;
 					try {
 						const change = scenario === "append" || scenario === "read-failure" ? scenario : "none";
 						const reference = await recallRestoreAnswers(dir, store, fixture, true, change);
@@ -2836,12 +2931,14 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						expect(actual.fullRequest).toEqual(reference.fullRequest);
 						expect(actual.errors).toEqual([]);
 						expect(reference.errors).toEqual([]);
-						expect(actual.loaded).toBe(false);
+						// Unit S 5.1: SQL storage reads the entries before the cut at the open, so the session holds them.
+						expect(actual.loaded).toBe(sql);
 						expect(reference.loaded).toBe(true);
 						expect(actual.disagreements).toEqual([]);
-						expect(actual.ranges).toBe(1);
+						// Unit S 5.1: on SQL storage the prompt's line is held, and no window reads past the record's bound.
+						expect(actual.ranges).toBe(sql ? 0 : 1);
 						expect(reference.fallbacks).toEqual({});
-						if (scenario === "kept") {
+						if (scenario === "kept" || sql) {
 							expect(actual.wholeReads).toBe(0);
 							expect(actual.fallbacks).toEqual({});
 							expect(actual.planned).toEqual([]);
@@ -2852,7 +2949,8 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							expect(actual.planned).toEqual([expect.objectContaining({ reducer: recallReducer.id, reason })]);
 						}
 						if (scenario === "trimmed" || scenario === "append") {
-							expect(actual.prefixCount).toBe(8);
+							// Unit S 5.1: on SQL storage nothing past the record's bound is folded, so no prefix entry is seen.
+							expect(actual.prefixCount).toBe(sql ? 0 : 8);
 							expect(actual.retainedPrefix).toBeLessThanOrEqual(1);
 						}
 						if (scenario === "append") {
@@ -2860,11 +2958,12 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							expect(actual.declines).toEqual({});
 						} else {
 							expect(actual.request.system).not.toBe(fixture.system);
-							expect(actual.declines).toEqual({
-								[scenario === "read-failure" ? "recall-unreadable" : "recall-mismatch"]: 1,
-							});
+							// Unit S 5.1: a session whole from the open counts no restore decline (SessionTools#applyPromptPlan).
+							expect(actual.declines).toEqual(
+								sql ? {} : { [scenario === "read-failure" ? "recall-unreadable" : "recall-mismatch"]: 1 },
+							);
 						}
-						expect(actual.unavailable).toHaveLength(scenario === "read-failure" ? 1 : 0);
+						expect(actual.unavailable).toHaveLength(scenario === "read-failure" && !sql ? 1 : 0);
 					} finally {
 						await store.close();
 					}
@@ -2915,7 +3014,9 @@ async function legacyRecallRestoreAnswers(
 				},
 				answerFrom(24000),
 			);
-			expect(manager.isHistoryLoaded()).toBe(full);
+			// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+			expect(manager.isHistoryLoaded()).toBe(full || historyAtOpen(manager));
+			const eager = !full && historyAtOpen(manager);
 			const initialPrompt = [...opened.session.systemPrompt];
 			const reads = vi.spyOn(store.storage, "readChunks");
 			const ranges = vi.spyOn(store.storage, "readBytesRange");
@@ -2955,7 +3056,8 @@ async function legacyRecallRestoreAnswers(
 				if (!materialized && manager.isHistoryLoaded()) await afterHistory();
 			});
 			try {
-				if (full) await afterHistory();
+				// Unit S 5.1: SQL storage holds every entry from the open, so no load materializes it: as the full open.
+				if (full || eager) await afterHistory();
 				hookManager = opened.session.extensionRunner?.createContext().sessionManager;
 				if (!hookManager) throw new Error("Expected the legacy startup hook");
 				legacyRecallStartupPrompts.set(hookManager, hooks);
@@ -2974,7 +3076,8 @@ async function legacyRecallRestoreAnswers(
 				expect(reads).toHaveBeenCalledTimes(startupReads);
 				expect(ranges).toHaveBeenCalledTimes(startupRanges);
 				// The transcript-load counter, not the API call count, says how often older history was spliced in.
-				expect(SessionManager.transcriptLoads.history - historyLoads).toBe(full ? 0 : 1);
+				// Unit S 5.1: SQL storage counts its history load at the open, before this count starts.
+				expect(SessionManager.transcriptLoads.history - historyLoads).toBe(full || eager ? 0 : 1);
 				expect(errors).toEqual([]);
 				expect(manager.isHistoryLoaded()).toBe(true);
 				expect(hooks).toHaveLength(1);
@@ -3037,6 +3140,8 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						reset();
 					}
 					const store = await memoryWindowStore(backend.kind, backend.url);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open: the session opens whole.
+					const sql = store.storage.comparesTags === true;
 					try {
 						const reference = await legacyRecallRestoreAnswers(dir, store, fixture, true, change);
 						const actual = await legacyRecallRestoreAnswers(dir, store, fixture, false, change);
@@ -3044,7 +3149,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						expect(reference.fallbacks).toEqual({});
 						expect(reference.unavailable).toBe(0);
 						expect(actual.ranges).toBe(0);
-						if (change === "whole-rewrite") {
+						if (change === "whole-rewrite" && !sql) {
 							expect(actual.hooks[0]).toEqual(actual.initialPrompt);
 							expect(actual.state).toEqual(actual.initialPrompt);
 							expect(actual.request.system).not.toBe(fixture.system);
@@ -3057,11 +3162,12 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							expect(actual.state).toEqual(reference.state);
 							expect(actual.request).toEqual(reference.request);
 							expect(actual.fullRequest).toEqual(reference.fullRequest);
-							expect(actual.reads).toBe(1);
-							expect(actual.planned).toBe(1);
+							// Unit S 5.1: on SQL storage the session is whole from the open, so nothing reads past the bound.
+							expect(actual.reads).toBe(sql ? 0 : 1);
+							expect(actual.planned).toBe(sql ? 0 : 1);
 							expect(actual.unavailable).toBe(0);
 							const reason = pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND).message;
-							expect(actual.fallbacks).toEqual({ [reason]: 1 });
+							expect(actual.fallbacks).toEqual(sql ? {} : { [reason]: 1 });
 						}
 					} finally {
 						await store.close();
@@ -3247,6 +3353,8 @@ async function unusedPromptRestoreAnswers(
 		const manager = full
 			? await openFullReference(fixture.file, dir.path(), fixture.bytes)
 			: await SessionManager.open(store.target, dir.path(), store.storage, { suppressBreadcrumb: true });
+		// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open: the session opens whole.
+		const eager = !full && historyAtOpen(manager);
 		const ranges = vi.spyOn(store.storage, "readBytesRange");
 		const reads = vi.spyOn(store.storage, "readChunks");
 		try {
@@ -3267,16 +3375,18 @@ async function unusedPromptRestoreAnswers(
 				{ ...options(dir, "Build with ninja."), extensions: [declareStartupPromptReader], sessionManager: manager },
 				answerFrom(26000),
 			).finally(() => Reflect.deleteProperty(manager, "captureReducerBranch"));
-			expect(opened.path).toBe(full ? "full" : "partial");
+			// Unit S 5.1: SQL storage holds every entry from the open: no capture, no bodies to watch released.
+			expect(opened.path).toBe(full || eager ? "full" : "partial");
 			// The weak references name the bodies of the manager's own entries, which the capture left in place.
-			const heldAtOpen = full ? undefined : await liveAfterGc(prompts.bodies);
+			const heldAtOpen = full || eager ? undefined : await liveAfterGc(prompts.bodies);
 			const keep = manager.appendMessage(user("keep the newest request"));
 			manager.appendCompaction("summary after the open", undefined, keep, 1000);
 			opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
 			await manager.flush();
 			const cold = prompts.unused.map(id => isColdEntry(manager.getEntry(id)!));
 			const released: boolean[] = [];
-			if (!full) for (const body of prompts.bodies) released.push(await collected(body, COLLECT_DEADLINE_MS));
+			if (!full && !eager)
+				for (const body of prompts.bodies) released.push(await collected(body, COLLECT_DEADLINE_MS));
 			// Still pending: the restore has read no stored prompt, folded no capture and sent nothing.
 			const pending = {
 				ranges: ranges.mock.calls.length,
@@ -3344,21 +3454,27 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						seeded();
 					}
 					const store = await memoryWindowStore(backend.kind, backend.url);
+					// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open: the session opens whole.
+					const sql = store.storage.comparesTags === true;
 					try {
 						const reference = await unusedPromptRestoreAnswers(dir, store, fixture, true, kind);
 						const actual = await unusedPromptRestoreAnswers(dir, store, fixture, false, kind);
 						// Only the partial open captures, once, each target warm and without its body in any form.
 						expect(reference.captures).toEqual([]);
-						expect(actual.captures).toHaveLength(1);
-						const [captured] = actual.captures;
-						expect(captured?.targets).toEqual(kind === "session_init" ? ["warm", "warm"] : ["warm"]);
-						expect(captured?.bodyStrings).toBe(0);
-						expect(captured?.targetUnits).toBeLessThan(UNUSED_BODY_UNITS / 64);
+						// Unit S 5.1: on SQL storage the open is whole, as the reference's: no capture, nothing released.
+						expect(actual.captures).toHaveLength(sql ? 0 : 1);
+						if (!sql) {
+							const [captured] = actual.captures;
+							expect(captured?.targets).toEqual(kind === "session_init" ? ["warm", "warm"] : ["warm"]);
+							expect(captured?.bodyStrings).toBe(0);
+							expect(captured?.targetUnits).toBeLessThan(UNUSED_BODY_UNITS / 64);
+						}
 						// The sources kept their bodies through the capture, then went cold and released them while the
 						// restore was still pending; the newest init's prompt state stays as it was written.
-						expect(actual.heldAtOpen).toBe(kind === "session_init" ? 3 : 1);
+						expect(actual.heldAtOpen).toBe(sql ? undefined : kind === "session_init" ? 3 : 1);
 						expect(actual.cold).toEqual([true]);
-						expect(actual.released).toEqual(kind === "session_init" ? [true, true, true] : [true]);
+						// Unit S 5.1: on SQL storage the open is whole, so no unused prompt body is watched for release.
+						expect(actual.released).toEqual(sql ? [] : kind === "session_init" ? [true, true, true] : [true]);
 						expect(actual.pending).toEqual({ ranges: 0, wholeReads: 0, requests: 0 });
 						expect(actual.active).toEqual(kind === "session_init" ? activeSessionInit() : undefined);
 						// The restore decides and sends as the real full open does, without loading history.
@@ -3366,17 +3482,19 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						expect(reference.errors).toEqual([]);
 						expect(actual.state).toEqual(reference.state);
 						expect(actual.request).toEqual(reference.request);
-						expect(actual.loaded).toBe(false);
+						// Unit S 5.1: SQL storage holds every entry from the open, so the prompt's line is read from no range.
+						expect(actual.loaded).toBe(sql);
 						expect(reference.loaded).toBe(true);
-						expect(actual.ranges).toBe(1);
+						expect(actual.ranges).toBe(sql ? 0 : 1);
 						expect(reference.fallbacks).toEqual({});
 						const restored = withoutCacheControl(actual.state.map(text => ({ type: "text", text })));
 						if (kind === "session_init") {
 							const reason = pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND).message;
 							expect(restored).not.toBe(fixture.system);
-							expect(actual.wholeReads).toBe(1);
-							expect(actual.fallbacks).toEqual({ [reason]: 1 });
-							expect(actual.declines).toEqual({ "recall-mismatch": 1 });
+							expect(actual.wholeReads).toBe(sql ? 0 : 1);
+							expect(actual.fallbacks).toEqual(sql ? {} : { [reason]: 1 });
+							// Unit S 5.1: a session whole from the open counts no restore decline (SessionTools#applyPromptPlan).
+							expect(actual.declines).toEqual(sql ? {} : { "recall-mismatch": 1 });
 						} else {
 							expect(restored).toBe(fixture.system);
 							expect(actual.wholeReads).toBe(0);
@@ -3432,7 +3550,12 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							);
 							const query = { scope: undefined, texts: [fixture.lastBlock] };
 							// The record trimmed the stored prompt's recall: only a fold of the captured branch tells it.
-							expect(() => manager.readReducer(recallReducer, query)).toThrow(SessionHistoryNotLoadedError);
+							if (historyAtOpen(manager)) {
+								// Unit S 5.1: SQL storage holds every entry from the open, so the fold answers from them.
+								expect(manager.readReducer(recallReducer, query).recorded).toEqual([true]);
+							} else {
+								expect(() => manager.readReducer(recallReducer, query)).toThrow(SessionHistoryNotLoadedError);
+							}
 							const projected = manager.captureReducerBranch(recallBranchEntry);
 							const whole = manager.captureReducerBranch(entry => entry);
 							const projectedBodies = capturedBodies(projected, targets);
@@ -3464,7 +3587,8 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							expect(frozen).toEqual(wholeFrozen);
 							expect(frozen).toEqual(expected);
 							expect(recallReducer.read(frozen, now, query).recorded).toEqual([true]);
-							expect(manager.isHistoryLoaded()).toBe(false);
+							// Unit S 5.1: on SQL storage the open reads the entries before the cut, at the revision it adopts.
+							expect(manager.isHistoryLoaded()).toBe(historyAtOpen(manager));
 							// The projection copied: the live entries keep all five bodies, the newest init its prompt state.
 							const live = { units: 0, marked: 0 };
 							tallyHeld(

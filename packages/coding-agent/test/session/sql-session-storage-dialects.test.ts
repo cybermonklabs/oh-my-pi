@@ -698,6 +698,12 @@ for (const { adapter, url } of BACKENDS) {
 			await expect(bothMissing).rejects.toThrow(`table ${db.table}_parts`);
 
 			await db.sql(`ALTER TABLE ${db.table} ADD COLUMN byte_len ${adapter === "sqlite" ? "INTEGER" : "BIGINT"}`);
+			// Unit S: MySQL and SQLite keep a row's tag in `write_id`, which the documented schema adds beside `byte_len`.
+			if (adapter !== "postgres") {
+				await db.sql(
+					`ALTER TABLE ${db.table} ADD COLUMN write_id ${adapter === "sqlite" ? "TEXT" : "VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL"}`,
+				);
+			}
 			const partsMissing: unknown = await db.open({ createTable: false }).catch((error: unknown) => error);
 			expect(partsMissing).toBeInstanceOf(Error);
 			expect((partsMissing as Error).message).toContain(`table ${db.table}_parts`);

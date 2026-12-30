@@ -291,7 +291,8 @@ async function pair(
 	// does not move the partial session's next write to a sibling, as a file-backed writer of the same id would.
 	const full = await openFullReference(data.file, data.dir.path(), await Bun.file(data.file).text());
 	cleanup.push(() => full.close());
-	expect(partial.isHistoryLoaded()).toBe(false);
+	// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+	expect(partial.isHistoryLoaded()).toBe(store.storage.comparesTags === true);
 	return { partial, full };
 }
 
@@ -550,6 +551,8 @@ function fallbacksSince(before: Readonly<Record<string, number>>): Record<string
 
 for (const kind of MEMORY_STORES) {
 	const available = kind.kind === "file" || kind.kind === "sqlite" || kind.url !== undefined;
+	// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+	const historyAtOpen = kind.kind !== "file";
 	// Redis refreshes on read, so it resumes by a whole read and has no range read ("Resume from the newest
 	// compaction" in docs/session.md). The partial-open, byte-count and pre-cut patch cases run on the other stores.
 	if (kind.kind === "redis") {
@@ -597,7 +600,8 @@ for (const kind of MEMORY_STORES) {
 					suppressBreadcrumb: true,
 				});
 				const baselineReads = store.counter.stop();
-				expect(baseline.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(baseline.isHistoryLoaded()).toBe(historyAtOpen);
 				await baseline.close();
 				store.counter.start();
 				const partial = await SessionManager.open(store.target, undefined, store.storage, {
@@ -621,7 +625,9 @@ for (const kind of MEMORY_STORES) {
 				expect(actual.queries().join("\n")).toContain("question 4:");
 				expect(actual.queries().join("\n")).toContain("answer 5");
 				const requested = ranges.mock.calls.map(([, , bytes]) => bytes);
-				expect(requested.length).toBeGreaterThan(0);
+				// Unit S 5.1: on SQL storage the open holds the entries before the cut, so the recall reads no range.
+				if (historyAtOpen) expect(requested).toEqual([]);
+				else expect(requested.length).toBeGreaterThan(0);
 				expect(reads.perCallBytes).toEqual(requested);
 				expect(reads.bytes).toBe(requested.reduce((sum, bytes) => sum + bytes, 0));
 				expect(reads.bytes).toBeLessThanOrEqual(MEMORY_TRANSCRIPT_RANGE_LIMIT);
@@ -629,7 +635,8 @@ for (const kind of MEMORY_STORES) {
 				expect(chunks).not.toHaveBeenCalled();
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
-				expect(partial.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			});
 		}
 
@@ -657,7 +664,8 @@ for (const kind of MEMORY_STORES) {
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
 				expect(fallbacksSince(fallbacks)).toEqual({});
-				expect(partial.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			});
 		}
 
@@ -687,8 +695,9 @@ for (const kind of MEMORY_STORES) {
 			const warn = vi.spyOn(logger, "warn");
 			const pending = actual.start();
 			try {
+				// Unit S 5.1: on SQL storage the open holds the entries before the cut, so the recall reads no range and settles.
 				expect(await Promise.race([arrived.promise.then(() => "reading"), pending.then(() => "settled")])).toBe(
-					"reading",
+					historyAtOpen ? "settled" : "reading",
 				);
 				turn(partial, 6);
 				await partial.flush();
@@ -703,7 +712,8 @@ for (const kind of MEMORY_STORES) {
 			expect(load).not.toHaveBeenCalled();
 			expect(chunks).not.toHaveBeenCalled();
 			expect(defectCount(warn.mock.calls)).toBe(0);
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 		});
 
 		for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
@@ -724,7 +734,8 @@ for (const kind of MEMORY_STORES) {
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
 				expect(fallbacksSince(fallbacks)).toEqual({});
-				expect(partial.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			});
 		}
 
@@ -781,7 +792,11 @@ for (const kind of MEMORY_STORES) {
 					if (first === -1 || last === -1 || !patch) throw new Error("Expected the record's window and patch");
 					const ids = [...state.journal.slice(first, last + 1).map(entry => entry.id), patch.id];
 					const stored = ids.reduce((sum, id) => sum + state.items[id]!.line!.bytes, 0);
-					expect(ranges.mock.calls.map(([, , requested]) => requested)).toEqual([stored]);
+					// Unit S 5.1: on SQL storage the open holds the entries before the cut, so the reader reads no range.
+					expect(ranges.mock.calls.map(([, , requested]) => requested)).toEqual(historyAtOpen ? [] : [stored]);
+				} else if (historyAtOpen) {
+					// Unit S 5.1: as above.
+					expect(ranges.mock.calls).toEqual([]);
 				} else {
 					expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
 				}
@@ -838,7 +853,9 @@ for (const kind of MEMORY_STORES) {
 			const named = answer.appendWindow!.find(entry => entry.entryId === target);
 			expect(JSON.stringify(named)).toContain("patched U4 target");
 			expect(JSON.stringify(named)).not.toContain(OLDER_U4_PATCH);
-			expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
+			// Unit S 5.1: on SQL storage the open holds the entries before the cut, so the reader reads no range.
+			if (historyAtOpen) expect(ranges.mock.calls).toEqual([]);
+			else expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
 			expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
 			expect(reads.bytes).toBeLessThan(100_000);
 		});
@@ -856,7 +873,10 @@ for (const kind of MEMORY_STORES) {
 			await actual.retain();
 			expect(actual.transcripts()).toEqual(reference.transcripts());
 			expect(actual.transcripts()[0]).toContain("question 1:");
-			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			// Unit S 5.1: SQL storage holds every entry from the open, so the retain reads none (hindsight/state.ts:951).
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(
+				historyAtOpen ? 0 : 1,
+			);
 			chunks.mockClear();
 			ranges.mockClear();
 			for (const number of [6, 7]) {
@@ -871,7 +891,8 @@ for (const kind of MEMORY_STORES) {
 			expect(chunks).not.toHaveBeenCalled();
 			expect(ranges).not.toHaveBeenCalled();
 			expect(load).not.toHaveBeenCalled();
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 		});
 
 		it("full-session Hindsight extends its cache across a compaction written between two retains, reading no byte before the cut", async () => {
@@ -915,7 +936,8 @@ for (const kind of MEMORY_STORES) {
 			expect(chunks).not.toHaveBeenCalled();
 			expect(ranges).not.toHaveBeenCalled();
 			expect(load).not.toHaveBeenCalled();
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 		});
 
 		for (const patched of ["answer", "result"] as const) {
@@ -969,7 +991,10 @@ for (const kind of MEMORY_STORES) {
 					expect(actual.transcripts()[1]).toContain(patchedText);
 					expect(actual.transcripts()[1]).not.toContain("answer 5");
 					// The changed covered text requires the existing operation-local full read, not stale cache reuse.
-					expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+					// Unit S 5.1: SQL storage holds every entry from the open, so the retain reads none (state.ts:951).
+					expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(
+						historyAtOpen ? 0 : 1,
+					);
 				} else {
 					// Tool-result text is not retained in full-session mode: its body revision leaves this cache valid.
 					expect(actual.transcripts()[1]).toContain("answer 5");
@@ -978,7 +1003,8 @@ for (const kind of MEMORY_STORES) {
 				}
 				expect(ranges).not.toHaveBeenCalled();
 				expect(load).not.toHaveBeenCalled();
-				expect(partial.isHistoryLoaded()).toBe(false);
+				// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+				expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			});
 		}
 
@@ -997,7 +1023,10 @@ for (const kind of MEMORY_STORES) {
 			expect(actual.transcripts()[0]).toContain("question 1:");
 			expect(actual.transcripts()[0]).toContain("answer 5");
 			expect(actual.position()).toBe(5);
-			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			// Unit S 5.1: SQL storage holds every entry from the open, so the retain reads none (state.ts:1002).
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(
+				historyAtOpen ? 0 : 1,
+			);
 			chunks.mockClear();
 			const ranges = vi.spyOn(store.storage, "readBytesRange");
 			turn(partial, 6);
@@ -1013,7 +1042,8 @@ for (const kind of MEMORY_STORES) {
 			expect(ranges).not.toHaveBeenCalled();
 			expect(load).not.toHaveBeenCalled();
 			expect(defectCount(warn.mock.calls)).toBe(0);
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 		});
 
 		it("omits a record whose pre-cut patch names a post-cut target, instead of admitting an incorrect range plan", async () => {
@@ -1055,7 +1085,8 @@ for (const kind of MEMORY_STORES) {
 			expect(defectCount(warn.mock.calls)).toBe(0);
 			expect(fallbacksSince(fallbacks)).toEqual({});
 			expect(ranges.mock.calls.reduce((sum, [, , bytes]) => sum + bytes, 0)).toBeLessThan(100_000);
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			// The trim kept the result turn 6 names at the reach, and the window read it by its own range; it dropped the
 			// result that only turn 4, before the reach, names.
 			const state = decodeReducerState(
@@ -1067,11 +1098,15 @@ for (const kind of MEMORY_STORES) {
 			expect(state.toolResults["call-b"]).toBeUndefined();
 			expect(state.items[data.resultB]).toBeUndefined();
 			const kept = state.items[data.resultA]!.line!;
-			expect(
-				ranges.mock.calls.some(
-					([, start, bytes]) => start <= kept.start && kept.start + kept.bytes <= start + bytes,
-				),
-			).toBe(true);
+			// Unit S 5.1: SQL storage holds the kept result from the open, so the window reads no range.
+			if (historyAtOpen) expect(ranges.mock.calls).toEqual([]);
+			else {
+				expect(
+					ranges.mock.calls.some(
+						([, start, bytes]) => start <= kept.start && kept.start + kept.bytes <= start + bytes,
+					),
+				).toBe(true);
+			}
 		});
 
 		it("a first append under a larger cadence than the record's, past its kept results, reads the whole transcript once, then its next append no byte before the cut", async () => {
@@ -1091,17 +1126,21 @@ for (const kind of MEMORY_STORES) {
 			const load = vi.spyOn(partial, "loadHistory");
 			await actual.retain();
 			// Exactly one whole read, in this one append, reported under its own reason.
-			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
-			expect(fallbacksSince(fallbacks)).toEqual({ [reason]: 1 });
+			// Unit S 5.1: SQL storage holds every entry from the open: no whole read, no fallback, no reason logged.
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(
+				historyAtOpen ? 0 : 1,
+			);
+			expect(fallbacksSince(fallbacks)).toEqual(historyAtOpen ? {} : { [reason]: 1 });
 			// A refusal past the record's bound, as planned: logged at info with its reason, and no warning at all.
-			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual([reason]);
+			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual(historyAtOpen ? [] : [reason]);
 			expect(memoryReadReasons(warn.mock.calls)).toEqual([]);
 			// The document a full open gives: turn 4's call takes its result from turn 2.
 			expect(actual.transcripts()).toHaveLength(1);
 			expect(actual.transcripts()).toEqual(reference.transcripts());
 			expect(actual.transcripts()[0]).toContain("out-b.ts");
 			expect(load).not.toHaveBeenCalled();
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 			// The append left the scope its position: the next append reads no byte before the cut.
 			for (const number of [8, 9, 10, 11]) {
 				turn(partial, number);
@@ -1121,7 +1160,8 @@ for (const kind of MEMORY_STORES) {
 			expect(ranges).not.toHaveBeenCalled();
 			expect(load).not.toHaveBeenCalled();
 			expect(fallbacksSince(before)).toEqual({});
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Unit S 5.1: SQL storage reads a cut's entries before the cut at the open, at the revision it adopts.
+			expect(partial.isHistoryLoaded()).toBe(historyAtOpen);
 		});
 	});
 }

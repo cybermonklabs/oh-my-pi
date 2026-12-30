@@ -30,6 +30,7 @@ import {
 	type SessionStoredCover,
 	titledBytes,
 } from "./indexed-session-storage";
+import type { JournalRevision } from "./journal-revision";
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	BlobStore,
@@ -222,6 +223,11 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	/**
+	 * Unit S: the revision of the stored row the parsed bytes came from, as the read's statement returned it (SQL
+	 * storage); unset elsewhere, and for bytes that came from more than one read.
+	 */
+	sourceRevision?: JournalRevision;
 	/** Whether the last byte parsed is a line end; unset when the read parsed no byte. */
 	endsWithLineEnd?: boolean;
 	/** {@link sessionContentDigest} of the parsed snapshot, when the load was asked for one. */
@@ -656,6 +662,11 @@ export interface SessionCutVisit extends SessionSuffixVisit {
 	 * covers: the revision binds it, and the caller compares the revision the path holds instead.
 	 */
 	proof: (SessionSnapshotProof & { kind: "cut" | "cover" }) | undefined;
+	/**
+	 * Unit S: the revision of the row the read's start record names, on SQL storage: the revision a load that adopts
+	 * this read pins ({@link SessionLoadResult.sourceRevision}).
+	 */
+	journalRevision?: JournalRevision;
 }
 
 /**
@@ -697,6 +708,7 @@ export async function readSessionCut(
 		// counted, so the head is judged by the parse the load of a session of that size runs.
 		head: adoptedHead(storage, filePath, suffix.size, record.head, record.title),
 		revision: record.revision,
+		...(record.journalRevision !== undefined ? { journalRevision: record.journalRevision } : {}),
 		proof: cover
 			? { kind: "cover", cover }
 			: record.revision !== undefined
@@ -1340,6 +1352,7 @@ export async function loadEntriesFromFileStream(
 	let titleSlot: SessionTitleUpdate | undefined;
 	// What the stored read covered, from its start record (SessionStorageChunksStart.cover).
 	let cover: SessionReadCover | undefined;
+	let sourceRevision: JournalRevision | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -1354,6 +1367,7 @@ export async function loadEntriesFromFileStream(
 				chunks: options?.chunks,
 				onStart: start => {
 					cover = start.cover;
+					sourceRevision = start.journalRevision;
 				},
 				onStoredChunk: chunk => {
 					storedSeen = true;
@@ -1386,6 +1400,7 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
+		...(sourceRevision !== undefined ? { sourceRevision } : {}),
 		endsWithLineEnd: lastStored === undefined ? undefined : lastStored === 0x0a,
 		sourceDigest,
 		sourceFingerprint,
@@ -1538,20 +1553,37 @@ export class SessionSnapshotHasher {
  * A full rewrite or delete that races the read (`SessionReadConflictError`)
  * is read again from its start through {@link retryRacedRead}, never as one
  * whole-text read.
+ *
+ * With `seen`, unit S: `seen.revision` gets the revision of the stored row the read that gave the fingerprint
+ * started on (its start record's `journalRevision`, SQL storage), the one a load that adopts after this read pins;
+ * a raced pass read again leaves the revision of the pass whose fingerprint this returns.
  */
-export async function sessionSnapshotFingerprint(filePath: string, storage: SessionStorage): Promise<string> {
-	return retryRacedRead(() => fingerprintTranscriptPass(filePath, storage));
+export async function sessionSnapshotFingerprint(
+	filePath: string,
+	storage: SessionStorage,
+	seen?: { revision?: JournalRevision },
+): Promise<string> {
+	return retryRacedRead(() => fingerprintTranscriptPass(filePath, storage, seen));
 }
 
-/** One read of {@link sessionSnapshotFingerprint}, from the transcript's start. */
-async function fingerprintTranscriptPass(filePath: string, storage: SessionStorage): Promise<string> {
+/** One read of {@link sessionSnapshotFingerprint}, from the transcript's start; `seen` gets this read's revision. */
+async function fingerprintTranscriptPass(
+	filePath: string,
+	storage: SessionStorage,
+	seen?: { revision?: JournalRevision },
+): Promise<string> {
+	// A pass names only the revision it read itself: none, until its start record names one.
+	if (seen) seen.revision = undefined;
 	if (isArchivedSessionPath(filePath)) {
 		// An archived (gzipped) transcript loads through `readText`, which inflates it; it keeps no title beside it.
 		const hex = await hashTranscriptPass(filePath, storage);
 		return snapshotFingerprint(hex, hex);
 	}
 	const hasher = new SessionSnapshotHasher();
-	for await (const item of storedTranscriptChunks(filePath, storage)) hasher.update(item);
+	for await (const item of storedTranscriptChunks(filePath, storage)) {
+		if (seen && !(item instanceof Uint8Array)) seen.revision = item.journalRevision;
+		hasher.update(item);
+	}
 	return hasher.digest();
 }
 
@@ -1609,6 +1641,7 @@ export async function sessionSnapshotHolds(
 	filePath: string,
 	storage: SessionStorage,
 	proof: SessionSnapshotProof,
+	seen?: { revision?: JournalRevision },
 ): Promise<boolean> {
 	try {
 		if (proof.kind === "cover") {
@@ -1618,10 +1651,15 @@ export async function sessionSnapshotHolds(
 			return stored !== undefined && sameCover(read, stored);
 		}
 		if (proof.kind === "text") {
-			const { text, title } = await readStoredText(storage, filePath);
+			const { text, title, journalRevision } = await readStoredText(storage, filePath);
+			// Unit S: the verification read's revision is the one a load that adopts after it pins.
+			if (seen) seen.revision = journalRevision;
 			return textFingerprint(text, title).fingerprint === proof.fingerprint;
 		}
-		if (proof.kind === "chunks") return (await sessionSnapshotFingerprint(filePath, storage)) === proof.fingerprint;
+		if (proof.kind === "chunks") {
+			// Unit S: as for a text read, a load that adopts after this read pins the revision it read.
+			return (await sessionSnapshotFingerprint(filePath, storage, seen)) === proof.fingerprint;
+		}
 		if (!storage.readChunksWithHead) return false;
 		const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
 		let size = proof.from;
@@ -1629,6 +1667,7 @@ export async function sessionSnapshotHolds(
 		for await (const item of storage.readChunksWithHead(filePath, proof.from, SESSION_HEADER_PROBE_BYTES)) {
 			if (!(item instanceof Uint8Array)) {
 				head = item.head ? cutHeadDigest(item.head, item.title) : undefined;
+				if (seen) seen.revision = item.journalRevision;
 				continue;
 			}
 			size += item.byteLength;
@@ -1670,6 +1709,7 @@ function loadSessionText(
 	read: SessionStorageFullRead,
 	storage: SessionStorage,
 	options?: LoadSessionOptions,
+	sourceRevision?: JournalRevision,
 ): { loaded: SessionLoadResult; sourceSize: number } {
 	const { text, title } = read;
 	// Parse and count the stored bytes, with the title the storage keeps beside them. The digest is that of the
@@ -1677,6 +1717,7 @@ function loadSessionText(
 	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them; what
 	// the read covered, where the storage checks that, is what tells whether the store still holds them.
 	const loaded = parseSessionContent(text, title);
+	if (sourceRevision !== undefined) loaded.sourceRevision = sourceRevision;
 	if (options?.digest) {
 		const { fingerprint, display } = textFingerprint(text, title);
 		loaded.sourceDigest = display;
@@ -1725,7 +1766,7 @@ async function loadWithKnownSize(
 		options?.refresh && storage.readTextRefreshing
 			? await storage.readTextRefreshing(filePath, "stored")
 			: await readStoredText(storage, filePath);
-	return loadSessionText(read, storage, options);
+	return loadSessionText(read, storage, options, read.journalRevision);
 }
 
 /**
@@ -1797,6 +1838,8 @@ export interface SessionFileVisit {
 	malformedRecords: number;
 	/** Bytes read, or `null` when the path did not exist. */
 	sourceSize: number | null;
+	/** Unit S: {@link SessionLoadResult.sourceRevision} of the read that gave the bytes. */
+	sourceRevision?: JournalRevision;
 	/** Whether the last byte read is a line end; unset when the read gave no byte. */
 	endsWithLineEnd?: boolean;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
@@ -1838,6 +1881,7 @@ export function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
+		...(loaded.sourceRevision !== undefined ? { sourceRevision: loaded.sourceRevision } : {}),
 		endsWithLineEnd: loaded.endsWithLineEnd,
 		invalidHeader: loaded.invalidHeader,
 		sourceFingerprint: loaded.sourceFingerprint,
@@ -1887,7 +1931,7 @@ export async function visitSessionFile(
 			return missingSessionVisit(caught, filePath, storage, options);
 		}
 		if (read !== undefined) {
-			const { loaded, sourceSize } = loadSessionText(read, storage, options);
+			const { loaded, sourceSize } = loadSessionText(read, storage, options, read.journalRevision);
 			return visitLoadedSession({ ...loaded, sourceSize }, visit);
 		}
 		size = Number.POSITIVE_INFINITY;
@@ -1897,6 +1941,7 @@ export async function visitSessionFile(
 
 	let malformedRecords = 0;
 	let sourceSize = 0;
+	let sourceRevision: JournalRevision | undefined;
 	let lastStored: number | undefined;
 	let sawEntry = false;
 	let invalidHeader = false;
@@ -1937,6 +1982,7 @@ export async function visitSessionFile(
 				},
 				onStart: start => {
 					cover = start.cover;
+					sourceRevision = start.journalRevision;
 				},
 				onStoredChunk: chunk => {
 					storedSeen = true;
@@ -1962,6 +2008,7 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
+			...(sourceRevision !== undefined ? { sourceRevision } : {}),
 			endsWithLineEnd: lastStored === undefined ? undefined : lastStored === 0x0a,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
 			sourceFingerprint,
@@ -2038,7 +2085,7 @@ export async function probeSessionFile(
 			};
 		}
 		if (read !== undefined) {
-			const { loaded, sourceSize } = loadSessionText(read, storage, options);
+			const { loaded, sourceSize } = loadSessionText(read, storage, options, read.journalRevision);
 			const first = loaded.entries[0];
 			return {
 				header: isValidSessionHeader(first) ? first : undefined,

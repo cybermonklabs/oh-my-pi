@@ -298,7 +298,9 @@ describe("a switch into a compacted root", () => {
 					const shown = JSON.stringify({ errors: run.errors, loaded: run.loadedAtSync, hud: run.hud }, null, 1);
 					console.log(`${backend.name} ${label}: ${shown}`);
 					// The control: the switch read the root the way the test meant, and the syncs ran before any history load.
-					expect(run.loadedAtSync, shown).toBe(read === "whole");
+					// Unit S 5.1: on SQL storage the switch reads a cut's entries before the cut at the revision it adopts,
+					// so the root is whole when the syncs run; file storage keeps it on its cut.
+					expect(run.loadedAtSync, shown).toBe(read === "whole" || backend.name !== "file");
 					expect(run.errors, shown).toEqual([]);
 					if (hud === "dismissed") {
 						expect(run.hud, shown).not.toContain("SWITCH-TASK-ALPHA");
