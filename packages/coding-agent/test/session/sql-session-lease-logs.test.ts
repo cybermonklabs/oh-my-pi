@@ -126,9 +126,16 @@ postgresTest(
 		const id = "01a1f000-0000-7000-8000-00000000c1a2";
 		// How the next lease statement fails, on the server, inside the store's own transaction.
 		let fail: "none" | "timeout" | "cancel" = "none";
+		/** Heartbeat queries sent while nothing failed that answered. */
+		let clean = 0;
 		const failingLeases = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query, values) {
-				if (fail === "none" || !query.includes(db.leaseTable)) return executor.unsafe(query, values);
+				if (fail === "none" || !query.includes(db.leaseTable)) {
+					const sentClean = fail === "none";
+					const answer = await executor.unsafe(query, values);
+					if (sentClean && HEARTBEAT_BOUND.test(query)) clean++;
+					return answer;
+				}
 				// The heartbeat's one query gets the failing statements inside it, after its lock bound; a lease
 				// statement sent on its own runs in a transaction already open, so they go just before it there.
 				const oneShot = values === undefined && HEARTBEAT_BOUND.test(query);
@@ -198,7 +205,12 @@ postgresTest(
 				} finally {
 					fail = "none";
 				}
-				return beats().at(-1)?.[1] as Record<string, unknown>;
+				const failed = beats().at(-1)?.[1] as Record<string, unknown>;
+				// A beat sent while `fail` was still `how` can fail after this one, and would be read as the next
+				// case's. Beats never overlap, so a beat that answers clean after this shows every such beat ended.
+				const answered = clean;
+				await until(() => clean > answered, 20_000, { what: "a clean heartbeat after it" });
+				return failed;
 			};
 			const timedOut = await beat("timeout");
 			const cancelled = await beat("cancel");
