@@ -86,6 +86,8 @@ const codingAgentBucketPlans: Record<CodingAgentBucket, { label: string; paralle
 // Smaller workspace packages stay separate from native/TUI/integration suites so
 // their short TS suites can run together. CI still downloads the Linux x64 native
 // addon before this bucket: shared utility barrels may load native-backed modules.
+// robomp-web lives under python/robomp but is a root workspace, so `bun install`
+// gives it its dependencies like any package here.
 const fastWorkspacePackages = [
 	"packages/omptype",
 	"packages/utils",
@@ -96,6 +98,7 @@ const fastWorkspacePackages = [
 	"packages/mnemopi",
 	"packages/stats",
 	"packages/metaharness",
+	"python/robomp/web",
 ];
 
 // These suites cover the native package, TUI/browser-ish behavior, local servers,
@@ -115,9 +118,18 @@ const projectToolTestCommand: TestCommand = {
 	parallel: 1,
 };
 
-// Packages the CI buckets deliberately skip but a local full run should still
-// cover. robomp-web lives under python/robomp and is outside every CI TS bucket.
-const localOnlyWorkspacePackages = ["python/robomp/web"];
+// The repository's own scripts' tests, run from the root as the root bunfig.toml
+// (its preload) expects. `./scripts` is a path: a bare `scripts` is a substring
+// filter and also runs every test under any other `scripts` directory, such as
+// packages/coding-agent/scripts, which the coding-agent buckets own.
+function repoScriptsTestCommand(extraArgs: string[] = []): TestCommand {
+	return {
+		label: "scripts (repository scripts)",
+		cwd: ".",
+		command: ["bun", "test", ...extraArgs, "./scripts"],
+		parallel: 4,
+	};
+}
 
 const codingAgentNativePathPatterns = [
 	/(^|\/)[^/]*(bash|native|browser|cmux|mnemopi|hindsight|memory)[^/]*\.test\.ts$/i,
@@ -233,16 +245,26 @@ function rustTestCommand(): TestCommand {
 	};
 }
 
+// The file names `bun test` collects when it walks a directory (measured on bun
+// 1.4.5): `*.test.*`, `*_test.*`, `*.spec.*` and `*_spec.*`, each ending in .ts,
+// .tsx, .js, .jsx, .mts, .cts, .mjs or .cjs. Its walk skips node_modules and
+// directories whose name starts with a dot; collectTestsUnder does the same, so a
+// bucket holds every file a plain `bun test` in the package would run.
+const BUN_TEST_FILE_RE = /[._](?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/;
+
 async function collectTestsUnder(root: string, baseDir: string): Promise<string[]> {
 	const entries = await fs.readdir(root, { withFileTypes: true });
 	const files: string[] = [];
 	for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
 		const filePath = path.join(root, entry.name);
 		if (entry.isDirectory()) {
+			if (entry.name === "node_modules" || entry.name.startsWith(".")) {
+				continue;
+			}
 			files.push(...(await collectTestsUnder(filePath, baseDir)));
 			continue;
 		}
-		if (!entry.isFile() || !entry.name.endsWith(".test.ts")) {
+		if (!entry.isFile() || !BUN_TEST_FILE_RE.test(entry.name)) {
 			continue;
 		}
 		files.push(path.relative(baseDir, filePath).split(path.sep).join("/"));
@@ -263,25 +285,32 @@ function matchesAnyContentPattern(content: string, patterns: RegExp[]): boolean 
 }
 // Native/tooling tests are classified first because they need the lowest
 // concurrency; all coding-agent buckets run with the native addon available in CI.
+// The path patterns are written for `.test.ts`; a test of another shape (`.tsx`,
+// `.js`, `_test`, `.spec`) is matched as though it had that suffix, so it lands
+// where a `.test.ts` of the same name would.
 function classifyCodingAgentTest(testFile: string, content: string): CodingAgentBucket {
+	const pathForPatterns = testFile.replace(BUN_TEST_FILE_RE, ".test.ts");
 	if (
-		matchesAnyPath(testFile, codingAgentNativePathPatterns) ||
+		matchesAnyPath(pathForPatterns, codingAgentNativePathPatterns) ||
 		hasAnyMarker(content, codingAgentNativeContentMarkers)
 	) {
 		return "native";
 	}
-	if (matchesAnyPath(testFile, codingAgentUiPathPatterns) || hasAnyMarker(content, codingAgentUiContentMarkers)) {
+	if (
+		matchesAnyPath(pathForPatterns, codingAgentUiPathPatterns) ||
+		hasAnyMarker(content, codingAgentUiContentMarkers)
+	) {
 		return "ui";
 	}
 	if (
-		matchesAnyPath(testFile, codingAgentSingletonPathPatterns) ||
+		matchesAnyPath(pathForPatterns, codingAgentSingletonPathPatterns) ||
 		hasAnyMarker(content, codingAgentSingletonContentMarkers) ||
 		matchesAnyContentPattern(content, codingAgentSingletonContentPatterns)
 	) {
 		return "singleton";
 	}
 	if (
-		matchesAnyPath(testFile, codingAgentRuntimePathPatterns) ||
+		matchesAnyPath(pathForPatterns, codingAgentRuntimePathPatterns) ||
 		hasAnyMarker(content, codingAgentRuntimeContentMarkers)
 	) {
 		return "runtime";
@@ -292,7 +321,9 @@ function classifyCodingAgentTest(testFile: string, content: string): CodingAgent
 async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> {
 	codingAgentTestPartitionPromise ??= (async () => {
 		const codingAgentDir = path.join(repoRoot, "packages/coding-agent");
-		const testFiles = (await collectTestsUnder(path.join(codingAgentDir, "test"), codingAgentDir)).sort();
+		// The whole package, as `bun test` there walks it: its tests also live in
+		// src/ and scripts/, not only in test/.
+		const testFiles = (await collectTestsUnder(codingAgentDir, codingAgentDir)).sort();
 		const partition: CodingAgentTestPartition = {
 			singleton: [],
 			ui: [],
@@ -326,7 +357,11 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 		commands.push({
 			label: `packages/coding-agent (${plan.label}; ${testFiles.length} files; parallel=${plan.parallel}${chunkLabel}; ${chunk.length} files)`,
 			cwd: "packages/coding-agent",
-			command: ["bun", "test", ...onlyFailuresArgs, ...chunk],
+			// `./` makes each argument a path. Bun reads a bare argument as a
+			// substring filter over every file it walks: `test/a.test.ts` would
+			// also run `test/a.test.tsx` and `src/test/a.test.ts`, which other
+			// chunks own.
+			command: ["bun", "test", ...onlyFailuresArgs, ...chunk.map(testFile => `./${testFile}`)],
 			parallel: plan.parallel,
 		});
 	}
@@ -336,7 +371,7 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 	switch (mode) {
 		case "workspace":
-			return fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8));
+			return [...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8)), repoScriptsTestCommand()];
 		case "native":
 			return [...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4)), projectToolTestCommand];
 		case "coding-agent-singleton":
@@ -361,16 +396,14 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 				...(await commandsForMode("coding-agent-heavy")),
 			];
 		// `local-ts` is the full local TypeScript run that root `bun run test:ts`
-		// drives: every package the old `--workspaces` fan-out covered (the CI
-		// `all` set plus robomp-web, which CI omits), routed through
-		// this one quiet runner so the whole suite shares one progress stream and
-		// one failure report. Repo script tests remain available via `test:scripts`.
+		// drives: the CI `all` set, routed through this one quiet runner so the
+		// whole suite shares one progress stream and one failure report.
 		case "local-ts":
 			return [
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
+				repoScriptsTestCommand(onlyFailuresArgs),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				projectToolTestCommand,
-				...localOnlyWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				...(await commandsForMode("coding-agent-heavy")),
 			];
 		// `local` is what root `bun run test` drives: the full TS suite plus the
@@ -416,6 +449,9 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 	console.log(`$ ${renderedCommand}`);
 
 	if (isDryRun) {
+		// The directory the command runs in: which files a `bun test` runs
+		// depends on it (scripts/ci-test-ts.test.ts reads this line).
+		console.log(`  in ${testCommand.cwd}`);
 		return;
 	}
 
