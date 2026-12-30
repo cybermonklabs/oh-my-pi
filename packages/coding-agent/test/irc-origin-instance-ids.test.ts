@@ -3146,3 +3146,87 @@ describe("a refused attempt takes no claim and keeps the row's full retention", 
 		});
 	}, 30_000);
 });
+
+/**
+ * `Planner` sends from main and its name is held on a worker, whose sink refuses the sender's failure notice and is
+ * held there until `release`; `Parent` takes the notice by a sink that names its conversation. Returns the manager,
+ * the sender, the notices the parent takes, and the hold of the worker's refusal.
+ */
+async function refusalHeldOnWorker() {
+	const manager = new AsyncJobManager({});
+	cleanups.push(() => manager.dispose());
+	const worker = await startBridgeWorker();
+	const parent = realSession("Parent");
+	register("Parent", parent);
+	const planner = realSession("Planner", undefined, undefined, manager, undefined, "Parent");
+	register("Planner", planner, { parentId: "Parent" });
+	const notices: string[] = [];
+	manager.registerDeliverySink(
+		"Parent",
+		id => {
+			notices.push(id);
+		},
+		{ instanceId: () => parent.instanceId },
+	);
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	cleanups.push(() => release.resolve());
+	const original = manager.registerDeliverySink.bind(manager);
+	vi.spyOn(manager, "registerDeliverySink").mockImplementation((owner, sink, options) =>
+		original(
+			owner,
+			async (...args) => {
+				const outcome = await sink(...args);
+				entered.resolve();
+				await release.promise;
+				return outcome;
+			},
+			options,
+		),
+	);
+	await worker.open("Planner", { parentId: "Parent" });
+	await worker.registerPeerNoticeSink(manager, "Planner");
+	expect(refInstanceId(registry.get("Planner"))).not.toBe(planner.instanceId);
+	const id = manager.register(
+		"message",
+		"failure",
+		async () => {
+			throw new Error("Scout refused delivery");
+		},
+		{
+			ownerId: "Planner",
+			ownerInstanceId: planner.instanceId,
+			messageFailureOwners: planner.lineage,
+			queued: true,
+		},
+	);
+	await manager.waitForAll();
+	await entered.promise;
+	return { manager, worker, planner, id, notices, release };
+}
+
+describe("an eviction during a wait's watch is no acknowledgement", () => {
+	// If this regresses, the explicit eviction suppresses the watched id before it defers the eviction to the end of
+	// the watch: the worker's refusal then finds the id acknowledged, the wait's end does not queue the notice again,
+	// and the deferred eviction takes the row with it. The parent never gets the notice.
+	for (const mode of ["watch", "watch-evict", "watch-acknowledge-evict"] as const) {
+		it(`a notice the wait did not take reaches the parent once: ${mode}`, async () => {
+			const { manager, id, notices, release } = await refusalHeldOnWorker();
+			manager.watchJobs([id]);
+			if (mode === "watch-acknowledge-evict") manager.acknowledgeDeliveries([id]);
+			const evicted = mode === "watch" ? 0 : manager.evictCompletedJobs({ ownerId: "Planner" });
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			const watched = { held: manager.getJob(id) !== undefined, notices: notices.length };
+			manager.unwatchJobs([id]);
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			expect({ evicted, watched, row: manager.getJob(id) !== undefined, notices }).toEqual({
+				// The row is held for the watch, and goes when it ends.
+				evicted: 0,
+				watched: { held: true, notices: 0 },
+				row: mode === "watch",
+				notices: mode === "watch-acknowledge-evict" ? [] : [id],
+			});
+		}, 30_000);
+	}
+});

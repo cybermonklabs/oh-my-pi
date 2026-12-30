@@ -2503,19 +2503,24 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * before this step suppressed its id, so a notice nobody took that a sink
 	 * refuses after the eviction still goes on along its route
 	 * ({@link acknowledgeDeliveries}, `#refuseDelivery`).
+	 *
+	 * A row a live `wait` watches is neither suppressed nor evicted here: it goes
+	 * when the watch ends ({@link unwatchJobs}), after a wait that ended without
+	 * its result queued the delivery it skipped. Suppressing it first would read
+	 * as the wait's acknowledgement there, and the notice would go to no one.
 	 */
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
-			// Whether a wait or a consume took the result, read before the suppress step below marks the id.
-			const acknowledged = this.#suppressedDeliveries.has(job.id);
-			this.#suppressDeliveries([job.id]);
 			// A row a live `wait` watches goes when the watch ends: the wait takes its result first.
 			if (this.#watchedJobs.has(job.id)) {
 				this.#evictionsAfterWatch.set(job.id, "now");
 				continue;
 			}
+			// Whether a wait or a consume took the result, read before the suppress step below marks the id.
+			const acknowledged = this.#suppressedDeliveries.has(job.id);
+			this.#suppressDeliveries([job.id]);
 			if (this.#evictJob(job.id, acknowledged)) evicted += 1;
 		}
 		return evicted;
