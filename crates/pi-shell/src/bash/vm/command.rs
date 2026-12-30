@@ -289,6 +289,30 @@ pub fn exec(
 				s.stage = Stage::Finish;
 			},
 			Stage::Redirect => {
+				// A null command (redirections alone) never dispatches, where a
+				// command with a name takes a refused return of a mask nothing
+				// could report ([`dispatch`]): it takes it here, before a
+				// redirection opens (and truncates) anything, and fails with it
+				// instead of running.
+				if st(vp).argv.is_empty()
+					&& cmd.redirs.is_some()
+					&& op.flags & ir::Op::CAT == 0
+					&& let Some(err) = crate::sys::take_unreported_mask()
+				{
+					k.diag(cx, vp, line, Diag::MaskNotRestored { err });
+					let s = st(vp);
+					s.status = 126;
+					s.stage = Stage::Finish;
+					// The message goes to stderr as the shell has it, after the
+					// signals `kill` held for a job still deciding its pid.
+					if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+						return Flow::Block(WaitKey::Signal);
+					}
+					if let Some(fd) = exec::flush_out(k, vp) {
+						return Flow::Block(WaitKey::Write { fd });
+					}
+					continue;
+				}
 				// A take-in builtin (`jobs`, `fg`, `bg`, `disown`) resolves its
 				// job states ([`take_in_before_redirect`]) before its
 				// redirections are applied: a snapshot while it waits for the

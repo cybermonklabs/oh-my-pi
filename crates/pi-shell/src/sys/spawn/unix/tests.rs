@@ -4533,6 +4533,438 @@ mod refused_calls {
 		);
 	}
 
+	/// A terminal handover (`crate::sys::tty::set_foreground` on
+	/// `/dev/null`, whose `tcsetpgrp` fails with `ENOTTY` between the block
+	/// and the return) on a thread under a filter of [`refuse_restore`]'s
+	/// shape that refuses with `errno`, for calls from `caller`: the
+	/// handover's errno.
+	fn handover_refused_with(errno: c_int, caller: Range<u64>) -> Under<Result<(), Option<c_int>>> {
+		let null = std::fs::File::open("/dev/null").expect("/dev/null");
+		under(
+			false,
+			|stack| {
+				let restore =
+					[Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, stack), Cond::Caller(caller)];
+				Filter::default().refuse(libc::SYS_rt_sigprocmask, &restore, errno)
+			},
+			|| {
+				// SAFETY: getpgrp only reads this process's group.
+				let pgid = unsafe { libc::getpgrp() };
+				crate::sys::tty::set_foreground(std::os::fd::AsRawFd::as_raw_fd(&null), pgid)
+					.map_err(|e| e.raw_os_error())
+			},
+		)
+	}
+
+	/// `SIGTTOU`, which a terminal handover blocks: bit `n - 1` for signal
+	/// `n`.
+	const TTOU: u64 = 1 << (libc::SIGTTOU - 1);
+
+	/// The status of `script`, run in a shell in `dir` on the calling thread.
+	fn run_status(dir: &std::path::Path, script: &str) -> Option<i32> {
+		let shell = crate::shell::Shell::new(None);
+		let run = super::run_in(dir, script.to_owned());
+		super::one_thread()
+			.block_on(shell.run(run, None, crate::cancel::CancelToken::default()))
+			.expect("the run")
+			.exit_code
+	}
+
+	/// `printf ran > LABEL.out 2> LABEL.err`, run in a shell in `dir` on the
+	/// calling thread: its status, its standard output and its standard
+	/// error.
+	fn printf_ran(dir: &std::path::Path, label: &str) -> (Option<i32>, String, String) {
+		let status = run_status(dir, &format!("printf ran > {label}.out 2> {label}.err"));
+		let read = |suffix: &str| {
+			std::fs::read_to_string(dir.join(format!("{label}.{suffix}"))).unwrap_or_default()
+		};
+		(status, read("out"), read("err"))
+	}
+
+	/// Failure mode: two refused returns of a mask, each after a terminal
+	/// handover ([`handover_refused_with`]: `EPERM`, then `EACCES`), wait for
+	/// a command to take them, and the second replaces the first: the first
+	/// command fails with `Permission denied` alone, and the second runs
+	/// (status 0) as if a trap could run. Each command fails with one of
+	/// them, oldest first: 126 with `signal mask not restored: Operation not
+	/// permitted`, then 126 with `signal mask not restored: Permission
+	/// denied`; the command after them runs. (A reader's probe of round 4,
+	/// `cfo16r4_reader_each_pending_refusal_is_reported`.)
+	#[test]
+	fn each_refused_return_waiting_fails_a_command_of_its_own() {
+		if !alone("each_refused_return_waiting_fails_a_command_of_its_own") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let syscall = libc_syscall();
+		for errno in [libc::EPERM, libc::EACCES] {
+			let refused = handover_refused_with(errno, syscall.clone());
+			assert_ne!(
+				refused.mask & TTOU,
+				0,
+				"UNKNOWN: the filter refused no return of the mask after the handover"
+			);
+			assert_eq!(refused.result, Err(Some(errno)), "the handover's errno");
+		}
+		let first = printf_ran(dir.path(), "first");
+		let second = printf_ran(dir.path(), "second");
+		let refused = |text: &str| format!("signal mask not restored: {text}\n");
+		assert_eq!(
+			(
+				(first.0, first.1.as_str(), first.2.ends_with(&refused("Operation not permitted"))),
+				(second.0, second.1.as_str(), second.2.ends_with(&refused("Permission denied")))
+			),
+			((Some(126), "", true), (Some(126), "", true)),
+			"the two commands after the refusals: {first:?}, {second:?}"
+		);
+		let third = printf_ran(dir.path(), "third");
+		assert_eq!(third, (Some(0), "ran".to_owned(), String::new()), "the command after them");
+	}
+
+	/// Control for the row above: the same two handovers under a filter that
+	/// refuses nothing fail only as `tcsetpgrp` does on `/dev/null`, the
+	/// thread gets its mask back each time, and both commands run.
+	#[test]
+	fn handovers_whose_masks_come_back_fail_no_command() {
+		if !alone("handovers_whose_masks_come_back_fail_no_command") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		for errno in [libc::EPERM, libc::EACCES] {
+			let allowed = handover_refused_with(errno, 0..4096);
+			assert_eq!(
+				(allowed.result, allowed.mask),
+				(Err(Some(libc::ENOTTY)), THREAD_MASK),
+				"the handover and the thread's mask"
+			);
+		}
+		for label in ["first", "second"] {
+			let ran = printf_ran(dir.path(), label);
+			assert_eq!(ran, (Some(0), "ran".to_owned(), String::new()), "the {label} command");
+		}
+	}
+
+	/// Failure mode: a refused return of a mask after a terminal handover
+	/// waits for a command to take it, and a null command (`> deny`, a
+	/// redirection alone) never asks: it truncates the file and exits 0,
+	/// and the refusal goes to the command after it. The null command fails
+	/// with it (126) before it opens anything, so the file keeps what it
+	/// had, and the command after it runs. (A reader's probe of round 4,
+	/// `cfo16r4_reader_pending_refusal_reaches_a_redirection_only_command`.)
+	#[test]
+	fn a_null_command_fails_with_a_refused_return_waiting_and_opens_nothing() {
+		if !alone("a_null_command_fails_with_a_refused_return_waiting_and_opens_nothing") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let refused = handover_refused_with(REFUSED, libc_syscall());
+		assert_ne!(
+			refused.mask & TTOU,
+			0,
+			"UNKNOWN: the filter refused no return of the mask after the handover"
+		);
+		assert_eq!(refused.result, Err(Some(REFUSED)), "the handover's errno");
+		let target = dir.path().join("deny");
+		std::fs::write(&target, "sentinel").unwrap();
+		let status = run_status(dir.path(), "> deny");
+		let kept = std::fs::read(&target).unwrap();
+		let next = run_status(dir.path(), "true");
+		assert_eq!(
+			(status, kept.as_slice(), next),
+			(Some(126), b"sentinel".as_slice(), Some(0)),
+			"the null command's status, its file, then the next command's status"
+		);
+	}
+
+	/// Control for the row above: after a handover whose mask comes back, the
+	/// null command truncates its file and exits 0, and so does the command
+	/// after it.
+	#[test]
+	fn a_null_command_after_a_handover_whose_mask_comes_back_truncates_its_file() {
+		if !alone("a_null_command_after_a_handover_whose_mask_comes_back_truncates_its_file") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let allowed = handover_refused_with(REFUSED, 0..4096);
+		let target = dir.path().join("allow");
+		std::fs::write(&target, "sentinel").unwrap();
+		let status = run_status(dir.path(), "> allow");
+		let kept = std::fs::read(&target).unwrap();
+		let next = run_status(dir.path(), "true");
+		assert_eq!(
+			(allowed.result, allowed.mask, status, kept.as_slice(), next),
+			(Err(Some(libc::ENOTTY)), THREAD_MASK, Some(0), b"".as_slice(), Some(0)),
+			"the handover, the thread's mask, the null command's status and file, then the next \
+			 command"
+		);
+	}
+
+	/// What `printf 'payload\n' > FIFO` showed
+	/// ([`fifo_write_with_socket_stderr`]).
+	struct FifoWrite {
+		/// The shell's exit status.
+		status: i32,
+		/// What reached its standard error, a Unix stream socket.
+		stderr: String,
+		/// What reached the FIFO.
+		fifo:   Vec<u8>,
+		/// The FIFO's path.
+		path:   String,
+	}
+
+	/// `printf 'payload\n' > FIFO`, run by the shell's process main
+	/// (`crate::process::main`, as obash and pi-natives' `runShellMain` run
+	/// it) on a thread under the filter of [`refuse_restore`] for calls from
+	/// `caller`, with the process's standard error a Unix stream socket (as
+	/// Bun captures a child's) and the FIFO's other end held open.
+	fn fifo_write_with_socket_stderr(caller: Range<u64>) -> Under<FifoWrite> {
+		use std::{
+			io::Read as _,
+			os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
+		};
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let fifo = dir.path().join("fifo");
+		let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+		// SAFETY: mkfifo reads a NUL-terminated path.
+		let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+		assert_eq!(made, 0, "UNKNOWN: mkfifo: {}", io::Error::last_os_error());
+		// Both ends: the shell's open for writing pairs at once, and an empty
+		// FIFO reads as `WouldBlock`, not as nothing written.
+		let mut held = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&fifo)
+			.expect("the FIFO's ends");
+		let (socket, mut captured) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+		let path = fifo.to_str().expect("a UTF-8 path").to_owned();
+		// SAFETY: dup copies this process's standard error, put back below.
+		let saved = unsafe { libc::dup(2) };
+		assert!(saved >= 0, "dup: {}", io::Error::last_os_error());
+		// SAFETY: the test runs alone in its process ([`alone`]): nothing else
+		// writes to standard error while the socket is there.
+		assert_eq!(unsafe { libc::dup2(socket.as_raw_fd(), 2) }, 2);
+		let ran = under(
+			false,
+			|stack| refuse_restore(stack, caller),
+			|| {
+				let argv = ["bash", "-c", "printf 'payload\\n' > \"$1\"", "fifo-row", path.as_str()];
+				crate::process::main(argv, crate::process::ProcessOptions { embedded: true }).end()
+			},
+		);
+		// SAFETY: back to the descriptor saved above, then its copy closed.
+		unsafe {
+			libc::dup2(saved, 2);
+			libc::close(saved);
+		}
+		drop(socket);
+		captured.set_read_timeout(Some(SETTLE)).unwrap();
+		let mut stderr = Vec::new();
+		// To end of file, once every copy of the socket closed with the
+		// shell; what came before a timeout stays read.
+		let _ = captured.read_to_end(&mut stderr);
+		let mut bytes = [0u8; 64];
+		let fifo = match held.read(&mut bytes) {
+			Ok(n) => bytes[..n].to_vec(),
+			Err(e) if e.kind() == io::ErrorKind::WouldBlock => Vec::new(),
+			Err(e) => panic!("the FIFO's read: {e}"),
+		};
+		let stderr = String::from_utf8_lossy(&stderr).into_owned();
+		Under {
+			result:         FifoWrite { status: ran.result, stderr, fifo, path },
+			mask:           ran.mask,
+			launcher_ended: ran.launcher_ended,
+		}
+	}
+
+	/// Failure mode: a FIFO open whose start cannot give the thread its mask
+	/// back fails, and its diagnostic goes to standard error through that
+	/// descriptor's writer thread, whose start is refused the same way: on
+	/// a Unix stream socket (Bun's capture of standard error) the write
+	/// fails and the diagnostic is dropped, so the shell exits 1 with
+	/// nothing said. The diagnostic goes out on the shell's own thread
+	/// instead, and names the FIFO's refusal; nothing reaches the FIFO. (A
+	/// reader's probe of round 4, `cfo16r4-fifo.test.ts`, "the FIFO refusal
+	/// diagnostic reaches a readable stderr pipe".)
+	#[test]
+	fn a_refused_fifo_opens_diagnostic_reaches_a_socket_standard_error() {
+		if !alone("a_refused_fifo_opens_diagnostic_reaches_a_socket_standard_error") {
+			return;
+		}
+		let ran = fifo_write_with_socket_stderr(libc_syscall());
+		assert_ne!(
+			ran.mask & (1 << (libc::SIGINT - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask"
+		);
+		let wrote = &ran.result;
+		let refusal = format!("{}: Operation not permitted\n", wrote.path);
+		assert_eq!(
+			(wrote.status, wrote.stderr.contains(&refusal), wrote.fifo.as_slice()),
+			(1, true, b"".as_slice()),
+			"the shell's status, whether its standard error {:?} names the refusal, and the FIFO's \
+			 bytes",
+			wrote.stderr
+		);
+	}
+
+	/// Control for the row above: under a filter that refuses nothing the
+	/// FIFO gets its payload, the shell exits 0, and its standard error
+	/// stays empty.
+	#[test]
+	fn a_fifo_write_whose_masks_come_back_says_nothing_on_a_socket_standard_error() {
+		if !alone("a_fifo_write_whose_masks_come_back_says_nothing_on_a_socket_standard_error") {
+			return;
+		}
+		let ran = fifo_write_with_socket_stderr(0..4096);
+		let wrote = &ran.result;
+		assert_eq!(
+			(wrote.status, wrote.stderr.as_str(), wrote.fifo.as_slice()),
+			(0, "", b"payload\n".as_slice()),
+			"the shell's status, its standard error, and the FIFO's bytes"
+		);
+	}
+
+	/// The spawn path's read of the process's file-creation mask
+	/// (`State::new` with no mask given: `pi_builtins::read_process_umask`)
+	/// on a thread under a filter that refuses that thread's reads, so
+	/// `/proc/self/status` cannot be read and the read takes its clone route
+	/// (as under gVisor), and, for calls from `caller`, a `SIG_SETMASK` with
+	/// a set on that thread's stack and no old set: the clone route's return
+	/// of the mask (its block of every signal asks for the old set, and
+	/// runs). The mask read.
+	fn umask_read_under(caller: Range<u64>) -> Under<Option<u32>> {
+		under(
+			false,
+			|stack| {
+				let restore = [
+					Cond::Is(0, libc::SIG_SETMASK as u32),
+					Cond::In(1, stack),
+					Cond::In(2, 0..1),
+					Cond::Caller(caller),
+				];
+				Filter::default()
+					.refuse(libc::SYS_read, &[], libc::EACCES)
+					.refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+			},
+			|| super::super::State::new(None).umask(),
+		)
+	}
+
+	/// Failure mode: the read of the process's file-creation mask by a clone
+	/// (`pi_builtins`' `umask_without_fork`, where `/proc/self/status` has no
+	/// mask, as under gVisor), on the spawn path, cannot give the thread its
+	/// mask back ([`umask_read_under`]), and nothing reports it: the thread
+	/// keeps every signal blocked, and the shell's next command runs as if
+	/// a trap of one could run (status 0, nothing on its standard error).
+	/// The refusal is recorded as each one with no error path is, and the
+	/// next command fails with it: status 126, `signal mask not restored:
+	/// Operation not permitted`.
+	#[test]
+	fn a_refused_return_of_the_mask_after_the_clone_read_of_the_umask_fails_the_next_command() {
+		if !alone(
+			"a_refused_return_of_the_mask_after_the_clone_read_of_the_umask_fails_the_next_command",
+		) {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let read = umask_read_under(libc_syscall());
+		assert_ne!(
+			read.mask & (1 << (libc::SIGTRAP - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask after the clone read"
+		);
+		let (status, stderr) = run_true(dir.path());
+		assert_eq!(
+			(
+				read.result.is_some(),
+				status,
+				stderr.ends_with("signal mask not restored: Operation not permitted\n")
+			),
+			(true, Some(126), true),
+			"the mask read, then the next command's status, and its standard error {stderr:?}"
+		);
+	}
+
+	/// Control for the row above: the same reads refused, and a filter of
+	/// the same shape whose calls must come from the first page: the clone
+	/// read gives the thread its mask back, and the next command runs.
+	#[test]
+	fn the_clone_read_of_the_umask_whose_mask_comes_back_leaves_the_next_command_alone() {
+		if !alone("the_clone_read_of_the_umask_whose_mask_comes_back_leaves_the_next_command_alone") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let read = umask_read_under(0..4096);
+		let (status, stderr) = run_true(dir.path());
+		assert_eq!(
+			(read.result.is_some(), read.mask, status, stderr.as_str()),
+			(true, THREAD_MASK, Some(0), ""),
+			"the mask read, the thread's mask, then the next command"
+		);
+	}
+
+	/// A readiness watch of an empty pipe made first in this process, with
+	/// the soft `RLIMIT_NPROC` at `limit` (`None`: unchanged) while the
+	/// readiness thread starts: whether a plain thread could start under
+	/// that limit, the watch's error kind (`None`: it watched), and its text.
+	fn first_watch(limit: Option<libc::rlim_t>) -> (bool, Option<io::ErrorKind>, String) {
+		let (r, _w) = std::io::pipe().unwrap();
+		let mut was = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: plain data, written by getrlimit.
+		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &raw mut was) }, 0);
+		if let Some(cur) = limit {
+			let low = libc::rlimit { rlim_cur: cur, rlim_max: was.rlim_max };
+			// SAFETY: plain data; lowers the soft limit only.
+			assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const low) }, 0);
+		}
+		let plain = thread::Builder::new()
+			.spawn(|| ())
+			.map(|h| h.join().is_ok())
+			.unwrap_or(false);
+		let watched = crate::sys::ready::watch(
+			std::os::fd::AsRawFd::as_raw_fd(&r),
+			crate::sys::ready::READ,
+			std::task::Waker::noop(),
+		);
+		// SAFETY: plain data; puts back the limit read above.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const was) }, 0);
+		let err = watched.err();
+		let text = err.as_ref().map(ToString::to_string).unwrap_or_default();
+		(plain, err.map(|e| e.kind()), text)
+	}
+
+	/// Failure mode (round 4's regression): the readiness thread cannot
+	/// start (the thread limit, `EAGAIN`), so every watch fails for good,
+	/// and the watch's error is of the start's kind, `WouldBlock`, which a
+	/// caller reads as "not ready yet, a wake will come" (zpty's read parks
+	/// on it) where none comes. The watch fails as an error, of another
+	/// kind. (A reader's probe of round 4,
+	/// `cfo16r4_a_readiness_thread_that_cannot_start_fails_watches_as_errors_not_as_would_block`.)
+	#[test]
+	fn a_readiness_thread_that_cannot_start_fails_watches_as_errors_not_as_would_block() {
+		if !alone("a_readiness_thread_that_cannot_start_fails_watches_as_errors_not_as_would_block") {
+			return;
+		}
+		let (plain, kind, text) = first_watch(Some(1));
+		assert!(!plain, "UNKNOWN: a thread started under RLIMIT_NPROC 1");
+		assert!(
+			kind.is_some() && kind != Some(io::ErrorKind::WouldBlock),
+			"the first watch with no readiness thread: {kind:?} {text:?}"
+		);
+	}
+
+	/// Control for the row above: with the limit unchanged, the readiness
+	/// thread starts and the first watch is made.
+	#[test]
+	fn a_readiness_thread_that_starts_takes_the_first_watch() {
+		if !alone("a_readiness_thread_that_starts_takes_the_first_watch") {
+			return;
+		}
+		let (plain, kind, text) = first_watch(None);
+		assert_eq!((plain, kind), (true, None), "a plain thread, then the first watch: {text:?}");
+	}
+
 	/// Failure mode: the program starts without a limit its child could not
 	/// set, or the child sets it through musl's `setrlimit`, which answers
 	/// `prlimit64`'s `ENOSYS` with `__synccall`: the threads' lock, taken in

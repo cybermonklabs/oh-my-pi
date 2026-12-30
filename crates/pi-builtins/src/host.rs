@@ -760,6 +760,56 @@ mod msys {
 	}
 }
 
+/// The errnos of refused returns of a thread's signal mask that their
+/// callers had no way to report ([`mask_not_restored`]), oldest first.
+static UNREPORTED_MASKS: std::sync::Mutex<std::collections::VecDeque<i32>> =
+	std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// How many refusals [`UNREPORTED_MASKS`] holds: what each command reads,
+/// without the lock, where nothing was refused.
+static UNREPORTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Record `err`, a refused return of the calling thread's signal mask that
+/// its caller has no way to report: the read of the process's mask by a
+/// clone (`umask_without_fork`, on the spawn path through
+/// [`read_process_umask`]), and pi-shell's own such callers (its terminal
+/// handovers, a spawned program's waiter or kill started from a poll or a
+/// drop). That thread keeps signals blocked, so a trap of one may never
+/// run: the shell fails a command with each refusal, in order
+/// ([`take_unreported_mask`]). Each refusal is kept until a command takes
+/// it; none replaces another. Process-wide, as the shell's work moves
+/// between threads.
+#[cfg(unix)]
+pub fn mask_not_restored(err: &io::Error) {
+	let errno = err
+		.raw_os_error()
+		.filter(|&e| e != 0)
+		.unwrap_or(libc::EPERM);
+	let mut masks = UNREPORTED_MASKS
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	masks.push_back(errno);
+	UNREPORTED_COUNT.store(masks.len(), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The oldest refused return of a mask [`mask_not_restored`] recorded and
+/// no command took yet; each is given once.
+#[must_use = "a refusal taken is given to no other command: report it"]
+pub fn take_unreported_mask() -> Option<io::Error> {
+	use std::sync::atomic::Ordering;
+	// Every command asks: a read, without the lock, where nothing was
+	// refused.
+	if UNREPORTED_COUNT.load(Ordering::SeqCst) == 0 {
+		return None;
+	}
+	let mut masks = UNREPORTED_MASKS
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	let errno = masks.pop_front();
+	UNREPORTED_COUNT.store(masks.len(), Ordering::SeqCst);
+	errno.map(io::Error::from_raw_os_error)
+}
+
 /// Read the calling process's file-creation mask without changing it.
 ///
 /// Linux and Android use `/proc/self/status` when it has the mask. Where it
@@ -819,6 +869,8 @@ extern "C" fn clone_read_umask(arg: *mut libc::c_void) -> libc::c_int {
 /// neither the address space nor the descriptor table, so it holds no copy of
 /// any descriptor and leaves no window a concurrent spawn could catch. `None`
 /// when the stack cannot be mapped or the clone is refused (a seccomp filter).
+/// A refused return of the thread's mask afterwards is recorded for the
+/// shell to report ([`mask_not_restored`]): the mask read still stands.
 ///
 /// Every signal, glibc's internal 32 and 33 included, is blocked for the
 /// calling thread across the clone and the wait, and the thread's mask is put
@@ -874,7 +926,11 @@ fn umask_without_fork() -> Option<u32> {
 			}
 		}
 	}
-	restore_signal_mask(blocked);
+	if let Err(refused) = restore_signal_mask(blocked) {
+		// The thread keeps every signal blocked; its caller (the spawner's
+		// start, a utility's creation mask) has no way to say so.
+		mask_not_restored(&refused);
+	}
 	// SAFETY: the mapping is this function's, and the child no longer runs.
 	unsafe { libc::munmap(stack, STACK) };
 	(pid > 0 && mask != u32::MAX).then_some(mask)
@@ -906,20 +962,31 @@ fn block_every_signal() -> Option<u64> {
 /// Puts back exactly the mask [`block_every_signal`] returned, glibc's
 /// internal signals included; does nothing when it changed none. Any signal
 /// that arrived meanwhile is delivered here.
+///
+/// # Errors
+///
+/// When the system refuses the call (a syscall filter may): the thread then
+/// keeps every signal blocked.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn restore_signal_mask(before: Option<u64>) {
-	if let Some(before) = before {
-		// SAFETY: `before` is the kernel's 64-signal set the block above read
-		// from this thread; the kernel only reads it, and no old set is wanted.
-		unsafe {
-			libc::syscall(
-				libc::SYS_rt_sigprocmask,
-				libc::SIG_SETMASK,
-				&raw const before,
-				std::ptr::null_mut::<u64>(),
-				size_of::<u64>(),
-			)
-		};
+fn restore_signal_mask(before: Option<u64>) -> io::Result<()> {
+	let Some(before) = before else {
+		return Ok(());
+	};
+	// SAFETY: `before` is the kernel's 64-signal set the block above read
+	// from this thread; the kernel only reads it, and no old set is wanted.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_SETMASK,
+			&raw const before,
+			std::ptr::null_mut::<u64>(),
+			size_of::<u64>(),
+		)
+	};
+	if rc == 0 {
+		Ok(())
+	} else {
+		Err(io::Error::last_os_error())
 	}
 }
 

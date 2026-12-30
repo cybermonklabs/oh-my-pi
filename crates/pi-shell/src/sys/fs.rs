@@ -74,6 +74,12 @@ pub struct StdFile {
 	/// writes take that route: at the first write the process may be out
 	/// of descriptors, and the shell's report that it is goes out as one.
 	spare:          Option<fs::File>,
+	/// The [`BlockingWriter`]'s start could not give the starting thread its
+	/// mask back (`crate::sys::thread::HelperError::MaskNotRestored`): its
+	/// writes go out on the calling thread instead, waiting, as that first
+	/// one did. Set once; the start is not tried again, so one refusal is
+	/// recorded, not one per write.
+	writes_here:    bool,
 	/// Linux only: a fresh non-blocking open file description of a pipe's
 	/// write end. Externals keep the blocking description they inherited.
 	#[cfg(target_os = "linux")]
@@ -217,8 +223,9 @@ struct WriterState {
 
 impl BlockingWriter {
 	/// Starts the thread, which writes through `file`, a descriptor of its
-	/// own ([`StdFile`]'s `spare`).
-	fn start(mut file: fs::File) -> io::Result<Self> {
+	/// own ([`StdFile`]'s `spare`). Fails as its helper thread's start does
+	/// (`crate::sys::thread::spawn_helper`).
+	fn start(mut file: fs::File) -> Result<Self, crate::sys::thread::HelperError> {
 		let (jobs, queue) = std::sync::mpsc::channel::<(Mark, Vec<u8>)>();
 		let state = Arc::new(parking_lot::Mutex::new(WriterState::default()));
 		let shared = Arc::clone(&state);
@@ -590,6 +597,7 @@ impl StdFile {
 			watch: [None, None],
 			writer: None,
 			spare: None,
+			writes_here: false,
 			#[cfg(target_os = "linux")]
 			private_writer,
 			#[cfg(all(test, unix))]
@@ -751,21 +759,48 @@ impl StdFile {
 		}
 	}
 
+	/// Writes a chunk of `buf` on the calling thread, waiting until it is in
+	/// the kernel ([`StdFile`]'s `writes_here`): its length, and a mark that
+	/// is done.
+	fn write_here(&mut self, buf: &[u8]) -> io::Result<(usize, Mark)> {
+		let chunk = &buf[..buf.len().min(BLOCKING_WRITE_CHUNK)];
+		write_all_waiting(&mut self.file, chunk)?;
+		let mark = Mark::new();
+		mark.finish(Ok(()));
+		Ok((chunk.len(), mark))
+	}
+
 	/// A write handed to this descriptor's [`BlockingWriter`], started on
-	/// the first one: its length and its chunk's mark.
+	/// the first one: its length and its chunk's mark. Where that start
+	/// could not give this thread its mask back, the refusal is recorded for
+	/// the engine to report (`crate::sys::mask_not_restored`), and this write
+	/// and every later one go out on this thread ([`Self::write_here`]): what
+	/// the first one carries (a diagnostic of a refusal, often) still
+	/// reaches the descriptor, a socket as a pipe or a file.
 	fn poll_blocking_write(
 		&mut self,
 		cx: &Context<'_>,
 		buf: &[u8],
 	) -> Poll<io::Result<(usize, Mark)>> {
+		if self.writes_here {
+			return Poll::Ready(self.write_here(buf));
+		}
 		if self.writer.is_none() {
-			let file = match self.spare.take() {
+			let started = match self.spare.take() {
 				Some(file) => Ok(file),
 				None => self.file.try_clone(),
-			};
-			match file.and_then(BlockingWriter::start) {
+			}
+			.map_err(crate::sys::thread::HelperError::NotStarted)
+			.and_then(BlockingWriter::start);
+			match started {
 				Ok(writer) => self.writer = Some(writer),
-				Err(e) => return Poll::Ready(Err(e)),
+				#[cfg(unix)]
+				Err(crate::sys::thread::HelperError::MaskNotRestored(refused)) => {
+					crate::sys::mask_not_restored(&refused);
+					self.writes_here = true;
+					return Poll::Ready(self.write_here(buf));
+				},
+				Err(e) => return Poll::Ready(Err(e.into())),
 			}
 		}
 		#[cfg(all(test, unix))]

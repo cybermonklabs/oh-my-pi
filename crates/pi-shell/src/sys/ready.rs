@@ -264,10 +264,13 @@ thread_local! {
 #[error("readiness poller thread is not running: {0}")]
 struct PollerDown(Arc<io::Error>);
 
-/// The error of a watch while the readiness thread is down: of the kind
-/// the start's error is, which it names.
+/// The error of a watch while the readiness thread is down: it names the
+/// start's error, and is of kind `Other`, never the start's own kind. A
+/// start that failed for want of threads (`EAGAIN`) is `WouldBlock`, which a
+/// caller reads as "not ready yet, a wake will come" (zpty's read parks on
+/// it): no wake comes, as nothing is watched.
 fn down(start: &Arc<io::Error>) -> io::Error {
-	io::Error::new(start.kind(), PollerDown(Arc::clone(start)))
+	io::Error::other(PollerDown(Arc::clone(start)))
 }
 
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {

@@ -18,8 +18,9 @@ mod fsmeta;
 mod host;
 #[cfg(target_os = "linux")]
 pub use host::prefer_oom_kill;
+pub use host::take_unreported_mask;
 #[cfg(unix)]
-pub use host::read_process_umask;
+pub use host::{mask_not_restored, read_process_umask};
 mod openfile;
 mod stdio;
 /// The shell's locale categories, shared by the locale-aware utilities.

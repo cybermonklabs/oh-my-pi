@@ -131,38 +131,26 @@ pub(crate) fn restore_mask(old: &libc::sigset_t) -> std::io::Result<()> {
 	}
 }
 
-/// The errno of a refused return of a thread's mask that its caller had no
-/// way to report ([`mask_not_restored`]); 0 for none.
-static UNREPORTED_MASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
 /// Record `err`, a refused return of the calling thread's mask that its
 /// caller has no way to report: the job control's terminal handovers
-/// (`tty::set_foreground`, whose errors it ignores), and a spawned
-/// program's waiter or kill, handed to a helper thread from a poll or a
-/// drop (`spawn::unix`'s `unpark` and `escalate_at`). That thread keeps
-/// signals blocked, so a trap of one may never run: the engine fails its
-/// next command with the error ([`take_unreported_mask`]). Process-wide, as
-/// the engine's work moves between threads.
+/// (`tty::set_foreground`, whose errors it ignores), a spawned program's
+/// waiter or kill, handed to a helper thread from a poll or a drop
+/// (`spawn::unix`'s `unpark` and `escalate_at`), and a descriptor's writer
+/// thread whose start left the thread blocked while the write went out
+/// (`fs::StdFile`). That thread keeps signals blocked, so a trap of one may
+/// never run: the engine fails a command with each refusal, in order
+/// ([`take_unreported_mask`]). One record with `pi_builtins`, whose read
+/// of the process umask by a clone records its own: process-wide, as the
+/// engine's work moves between threads.
 #[cfg(unix)]
 pub(crate) fn mask_not_restored(err: &std::io::Error) {
-	let errno = err
-		.raw_os_error()
-		.filter(|&e| e != 0)
-		.unwrap_or(libc::EPERM);
-	UNREPORTED_MASK.store(errno, std::sync::atomic::Ordering::SeqCst);
+	pi_builtins::mask_not_restored(err);
 }
 
-/// The refused return of a mask [`mask_not_restored`] recorded, once.
+/// The oldest refused return of a mask [`mask_not_restored`] (or
+/// `pi_builtins`) recorded and no command took yet; each is given once.
 pub(crate) fn take_unreported_mask() -> Option<std::io::Error> {
-	use std::sync::atomic::Ordering;
-	// Every command asks: a read, without a write, where nothing was refused.
-	if UNREPORTED_MASK.load(Ordering::Relaxed) == 0 {
-		return None;
-	}
-	match UNREPORTED_MASK.swap(0, Ordering::SeqCst) {
-		0 => None,
-		errno => Some(std::io::Error::from_raw_os_error(errno)),
-	}
+	pi_builtins::take_unreported_mask()
 }
 
 #[cfg(test)]
