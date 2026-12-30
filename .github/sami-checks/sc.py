@@ -1757,26 +1757,30 @@ def platform_results(pc_dir, commit):
         # The report's line names tests its list did not select (pc.py classify); where this reader
         # did not read every leg report of the platform, the note says so. Each of those tests is
         # named above by what the line reads of it, so the unit's verdict is weighed as any other:
-        # a NEW failure it can read fails it (the summary's rule (i)).
+        # a NEW failure it can read fails it (the summary's rule (i)). Each crate's note says so too
+        # (no_leg_said, below).
+        no_leg_said = ""
         if UNSELECTED in line and (unread_legs or not legs.get(p)):
-            note = "; ".join([note or line, f"{os.path.basename(__file__)}: the report's line names tests its list did not "
-                              "select, and " + (f"{unread_legs} of its {len(legs[p])} leg reports were not read"
-                                                if legs.get(p) else "no leg report of it was found") + " here"])
-        if (unplaced or unaccounted) and status == "PASS":
-            status = "UNKNOWN"
-        # Names of the line this reader cannot read are a fact of the unit it could not read: a PASS
-        # line is no pass, and the summary weighs a FAIL line as it weighs a test it could not read
-        # (rule (i)): a NEW failure it can read fails the unit, else the unit reads UNKNOWN.
+            no_leg_said = (f"{os.path.basename(__file__)}: the report's line names tests its list did not select, and "
+                           + (f"{unread_legs} of its {len(legs[p])} leg reports were not read" if legs.get(p)
+                              else "no leg report of it was found") + " here")
+            note = "; ".join([note or line, no_leg_said])
+        # A test this reader cannot place (unplaced, unaccounted), names of the line it cannot read
+        # (`unread`: a fact of every crate), a flaky case with no recorded retry, and a pass whose
+        # leg contradicts tests.tsv (below) do not change the platform's status here: each crate
+        # unit below weighs its own, so a NEW failure of one crate is never read UNKNOWN for a test
+        # of another (rule (i) of the summary weighs a failing crate beside what it cannot read).
+        # Names of the line this reader cannot read make a PASS crate UNKNOWN; the summary weighs
+        # a FAIL crate as it weighs a test it could not read (rule (i)).
         unread = [f"{os.path.basename(__file__)}: {unread_names}"] if unread_names else []
         if unread:
             note = "; ".join([note or line] + unread)
-            if status == "PASS":
-                status = "UNKNOWN"
         # What the report said of the platform (an UNKNOWN line's reason: a leg with no results, no
         # test list) stays in the note beside what this reader adds to it.
+        unrecorded_said = ("a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
+                           if unrecorded else "")
         if unrecorded:
-            status, note = "UNKNOWN", "; ".join(([note] if note else []) + [
-                "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])])
+            note = "; ".join(([note] if note else []) + [unrecorded_said])
         # The table is closed on this path too: each test of the platform whose outcome no row names
         # is named, with the reader and the type, with no cap. The unit reads UNKNOWN for them unless
         # a failure of it can be read: that failure outranks them, and the unit reads FAIL naming them.
@@ -1813,19 +1817,21 @@ def platform_results(pc_dir, commit):
         # failure (a fault was found beside the contradiction), and the tests no row names. A PASS
         # line is no pass beside a contradiction; beside a failure the line counted, the unit is
         # weighed as any unit beside a test this reader cannot read (the summary's rule (i)): a
-        # NEW failure it can read fails it, else it reads UNKNOWN.
-        if contradicted:
-            as_passed = [n for n in contradicted if said_tsv[n] == "PASS"]
-            told = "; ".join(([
+        # NEW failure it can read fails it, else it reads UNKNOWN. Each crate below holds its own
+        # contradicted tests among its failures, so the platform's status stays as it is here.
+        def contradiction_said(names):
+            as_passed = [n for n in names if said_tsv[n] == "PASS"]
+            as_unchecked = [n for n in names if said_tsv[n] == "UNCHECKED"]
+            return "; ".join(([
                 f"{os.path.basename(__file__)}: the platform report's test list counts as passed what its JUnit report "
                 "does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in as_passed)] if as_passed else []) + ([
                 f"{os.path.basename(__file__)}: the platform report's test list reads as checking nothing what its JUnit "
-                "report reads as a failure: " + "; ".join(f"{n}: {unreadable[n]}" for n in unchecked_here)]
-                if unchecked_here else []))
+                "report reads as a failure: " + "; ".join(f"{n}: {unreadable[n]}" for n in as_unchecked)]
+                if as_unchecked else []))
+
+        if contradicted:
             kept = ([line] if status == "FAIL" else []) + ([note] if note else [])
-            note = "; ".join(kept + [told])
-            if status == "PASS":
-                status = "UNKNOWN"
+            note = "; ".join(kept + [contradiction_said(contradicted)])
         # Where the report's test list holds no test of the platform (its line says why), this
         # reader places none of the leg's tests: that is one fact, and the tests that passed are
         # counted in the note, not named one by one there (results.json's `unreadable` names
@@ -1854,7 +1860,7 @@ def platform_results(pc_dir, commit):
         # known failure beside it makes the unit KNOWN (a unit with a failure NEW still fails). The
         # platform checks build only these crates, so this needs a report of another revision.
         orphans = list(dict.fromkeys([named[f] for f in bad if platform_crate(named[f]) not in PLATFORM_UNITS]
-                                     + [n for n in unchecked + unplaced + unaccounted
+                                     + [n for n in unchecked + unplaced + unaccounted + unrecorded
                                         if platform_crate(n) not in PLATFORM_UNITS]))
         orphan_said = {n: "; ".join(([unreadable[n]] if n in unreadable else [])
                                     + [f"{ORPHAN} ({', '.join(PLATFORM_UNITS)}), so no unit reads it"]) for n in orphans}
@@ -1869,12 +1875,11 @@ def platform_results(pc_dir, commit):
             # (above): one that did not pass is among its failures; one that passed is no pass
             # either, so a crate that would read PASS with one reads UNKNOWN, naming it.
             unplaced_c = [n for n in unplaced if platform_crate(n) == c]
-            unplaced_failed_c = [n for n in unplaced_failed if platform_crate(n) == c]
-            # The crate's tests the report's line names as unselected that no leg report read here
-            # holds (above): one read as anything but a pass is among its failures; one read as
-            # passed is no pass either, so a crate that would read PASS with one reads UNKNOWN.
+            # The crate's tests the report's line names as unselected that the leg reports read here
+            # do not account for (above: no leg read here ran it, or they hold only its pass where the
+            # line reads a failure): one read as anything but a pass is among its failures; one read
+            # as passed is no pass either, so a crate that would read PASS with one reads UNKNOWN.
             unaccounted_c = [n for n in unaccounted if platform_crate(n) == c]
-            unaccounted_failed_c = [n for n in unaccounted_failed if platform_crate(n) == c]
             # The tests of this crate whose outcome no row names: under a verdict it could read, the
             # crate reads UNKNOWN for them unless a failure of the crate can be read, which outranks
             # them (the unit then fails, naming them), as the platform's verdict weighs them above.
@@ -1905,16 +1910,39 @@ def platform_results(pc_dir, commit):
                 if unaccounted_c:
                     status_c = "UNKNOWN" if status_c == "PASS" else status_c
                     note_c = "; ".join(([note_c] if note_c else []) + [
-                        f"{os.path.basename(__file__)}: the report's line names tests its list did not select that no "
-                        "leg report read here holds: " + "; ".join(f"{n}: {unreadable[n]}" for n in unaccounted_c)])
+                        f"{os.path.basename(__file__)}: the report's line names tests its list did not select that the "
+                        "leg reports read here do not account for: " + "; ".join(f"{n}: {unreadable[n]}" for n in unaccounted_c)])
+                # What the platform's note says above that is the crate's too: the report's line names
+                # unselected tests and not every leg report was read (each crate: any of them may be its);
+                # names of the line this reader cannot read (each crate: a PASS crate reads UNKNOWN, and
+                # a FAIL crate is weighed by rule (i), through its `unread`); the crate's flaky cases with
+                # no recorded retry (UNKNOWN, as the platform would read); and the crate's own
+                # contradicted tests, which are among its failures. As for the platform: a PASS line is
+                # no pass beside one (the crate's only failures are these, which read UNKNOWN); beside a
+                # failure the line counted, the crate's note keeps the line first, and the summary's rule
+                # (i) weighs the crate. None of them makes another crate UNKNOWN, so a crate's readable
+                # NEW failure fails its row.
+                contradicted_here_c = [n for n in contradicted if platform_crate(n) == c]
+                unrecorded_c = sorted({n for n in unrecorded if platform_crate(n) == c})
+                note_c = "; ".join(([line] if contradicted_here_c and status == "FAIL" else [])
+                                   + ([note_c] if note_c else []) + ([no_leg_said] if no_leg_said else []) + unread
+                                   + (["a flaky case has no recorded retry: " + ", ".join(unrecorded_c[:12])]
+                                      if unrecorded_c else [])
+                                   + ([contradiction_said(contradicted_here_c)] if contradicted_here_c else []))
+                if unread:
+                    status_c = "UNKNOWN" if status_c == "PASS" else status_c
+                if unrecorded_c or (contradicted_here_c and status == "PASS"):
+                    status_c = "UNKNOWN"
             if orphans:
                 status_c = "UNKNOWN" if status_c == "PASS" else status_c
                 note_c = "; ".join(([note_c] if note_c else []) + [orphan_note])
-            # The passed column counts every test of the crate a leg's JUnit report read as passed,
-            # placed or not; a test no leg read here holds is in none.
-            res = result(p, c, "runner", status_c, exit_code, secs,
-                         len(mine_c) - len(bad_c) + len(unplaced_c) + len(unaccounted_failed_c) - len(unchecked_c),
-                         len(bad_c),
+            # The passed column counts every test of the crate tests.tsv reads as passed and its leg
+            # does not contradict, and each of its leg's passes the list does not hold; no test that is
+            # a failure of the crate: a test no leg read here holds is in none, and a pass whose
+            # failure the line reads in a leg not read here is that failure.
+            passed_c = (len([n for n in passed_here if platform_crate(n) == c and n not in contradicted])
+                        + len([n for n in unplaced_c if n not in bad]))
+            res = result(p, c, "runner", status_c, exit_code, secs, passed_c, len(bad_c),
                          len(ignored.get(c, ())), bad_c, [x for x in times if platform_crate(x[0]) == c], note_c,
                          self_skipped=unchecked_c,
                          skip_lines={n: unknown_said.get(n) or [f"UNKNOWN: (the platform report reads {n} UNCHECKED)"] for n in unchecked_c},
@@ -1925,6 +1953,13 @@ def platform_results(pc_dir, commit):
             contradicted_c = [n for n in contradicted + unplaced_unnamed + unaccounted_failed if platform_crate(n) == c]
             if contradicted_c:
                 res["contradicted"] = contradicted_c
+            if unread:
+                res["unread"] = unread
+            # The crate's listed tests no leg report read here holds: tests.tsv still says what each
+            # did, so a known-failure entry of one that passed reads "passed", as with its leg.
+            listed_unread_c = sorted(n for n in listed - ran if platform_crate(n) == c)
+            if listed_unread_c:
+                res["listed_unread"] = listed_unread_c
             out.append(skip_verdict(res))
     return out
 
@@ -6917,6 +6952,124 @@ def selftest():
               else "  the control: the same with its leg read: it stays, exit 0" if leg
               else "an entry of a listed test that passed, its leg not read here: listed as passed",
               (f"`{other_n}`: passed (listed for" in out, f"`{other_n}`: no longer in its unit" in out, row_is(out), rc), want)
+    open(known_file, "w").write(known_tn)
+    # Each crate unit weighs its own evidence (the MX readers' probes; spool r19's rules, per crate):
+    # what one crate holds and this reader cannot read never makes another crate's NEW failure read
+    # UNKNOWN, and a failure the report's line names is never dropped. Each case is one report of the
+    # three crates, whose three results the summary reads together, as sami-checks.yml's does.
+    kept_mac = {f: open(os.path.join(res, f)).read() for f in os.listdir(res) if f.startswith("macos")}
+    for f in kept_mac:
+        os.remove(os.path.join(res, f))
+
+    def crates_run(name, line, rows, legs, keep=None, known=""):
+        """({crate: result}, the summary) of one macOS report: verdicts.tsv's LINE; tests.tsv's ROWS
+        [(binary, test, verdict)]; the leg reports LEGS [{binary::test: its JUnit case's body}], of
+        which only the leg numbers KEEP (every one by default) are in the download; KNOWN the
+        known-failure entries."""
+        os.makedirs(os.path.join(d, name, "pc-report"))
+        write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
+        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
+        write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+              + "".join(f"macos\thead\tuser\t{b}\t{t}\t{v}\t{'1/1' if v == 'PASS' else '0/1'}\t0\t{int(v == 'FAIL')}\t0\t0\n"
+                        for b, t, v in rows))
+        for i, cases in enumerate(legs, 1):
+            if keep is None or i in keep:
+                os.makedirs(os.path.join(d, name, f"pc-results-macos-head-user-{i}"))
+                write(f"{name}/pc-results-macos-head-user-{i}/meta.env",
+                      f"platform=macos\ntree=head\nwho=user\nleg={i}\nrun_exit=100\nrun_seconds=60\n")
+                write(f"{name}/pc-results-macos-head-user-{i}/junit.xml", '<testsuites><testsuite name="t">' + "".join(
+                    f'<testcase classname="{n.split("::", 1)[0]}" name="{n.split("::", 1)[1]}" time="1">{x}</testcase>'
+                    for n, x in cases.items()) + "</testsuite></testsuites>")
+        got = {r["unit"]: r for r in platform_results(os.path.join(d, name), commit) if r["row"] == "macos"}
+        for c, r in got.items():
+            json.dump(r, open(os.path.join(res, f"macos-crate-{c}.json"), "w"))
+        open(known_file, "w").write(known + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+        return got, summary()
+
+    fail_case = '<failure message="left 1, right 2"/>'
+    unsel = lambda s: f" (and the reports hold 1 {UNSELECTED}: {s})"
+    k_entry = "macos\trunner\tpi-shell\tpi-shell::a::k\tthe host lacks a tool\n"
+    newf_entry = "macos\trunner\tpi-vfs\tpi-vfs::b::newf\tthe host lacks a tool\n"
+    base_rows = [("pi-shell", "a::k", "FAIL"), ("pi-vfs", "b::v", "PASS"), ("pi-walker", "c::w", "PASS")]
+    leg_base = {"pi-shell::a::k": fail_case, "pi-vfs::b::v": "", "pi-walker::c::w": ""}
+    # MX Sol 1, Anth S1: the line names a failure of a pi-vfs test its list did not select; the leg
+    # read here holds only a skipped case of it, and the leg that failed it is not in the download.
+    # The failure is kept in pi-vfs by name and reads UNKNOWN beside pi-shell's known failure, exit
+    # 2, never KNOWN. Red before: KNOWN, exit 0, the test in no field. The controls in the same run:
+    # with no skipped case, the same; with both legs read, it is a NEW failure of the leg, exit 1.
+    for kind, legs_, keep, want in (
+            ("skip", [dict(leg_base, **{"pi-vfs::b::x": "<skipped/>"}), {"pi-vfs::b::x": fail_case}], {1},
+             (True, "UNKNOWN", 2, True, False)),
+            ("none", [dict(leg_base), {"pi-vfs::b::x": fail_case}], {1}, (True, "UNKNOWN", 2, True, False)),
+            ("both", [dict(leg_base, **{"pi-vfs::b::x": "<skipped/>"}), {"pi-vfs::b::x": fail_case}], None,
+             (True, "FAIL", 1, False, True))):
+        got, (rc, out) = crates_run(f"crate-s1-{kind}", "FAIL (1 failed: pi-shell a::k) run=3 ignored=0"
+                                    + unsel("pi-vfs b::x (FAIL)"), base_rows, legs_, keep, k_entry)
+        check("a pi-vfs failure the line names as unselected, held here only as skipped, beside pi-shell's known failure: "
+              "kept, UNKNOWN, exit 2" if kind == "skip" else "  the control: with no skipped case here, the same"
+              if kind == "none" else "  the control: both legs read: a NEW failure, exit 1",
+              ("pi-vfs::b::x" in got["pi-vfs"]["failures"], row_is(out), rc, "FAILED `pi-vfs::b::x`: UNKNOWN (" in out,
+               "FAILED `pi-vfs::b::x`: **NEW**" in out), want)
+    # MX Sol 2, Anth S2: no leg report is in the download, the line names a pass its list did not
+    # select (pi-walker), and tests.tsv reads a pi-vfs failure no entry names. That NEW failure fails
+    # its crate and the row, exit 1; pi-walker reads UNKNOWN for the pass no leg holds, and each
+    # crate's note says no leg report was found. Red before: UNKNOWN, exit 2, while the detail line
+    # read the failure NEW. The controls in the same run: with the pi-vfs failure on the list,
+    # UNKNOWN, exit 2; the line naming nothing, KNOWN, exit 0.
+    for kind, said, known, want in (("new", unsel("pi-walker c::u (PASS)"), k_entry, ("FAIL", 1, True, "UNKNOWN", True)),
+                                    ("known", unsel("pi-walker c::u (PASS)"), k_entry + newf_entry,
+                                     ("UNKNOWN", 2, False, "UNKNOWN", True)),
+                                    ("none", "", k_entry + newf_entry, ("KNOWN", 0, False, "PASS", False))):
+        got, (rc, out) = crates_run(f"crate-s2-{kind}", "FAIL (2 failed: pi-shell a::k, pi-vfs b::newf) run=4 ignored=0" + said,
+                                    base_rows + [("pi-vfs", "b::newf", "FAIL")],
+                                    [dict(leg_base, **{"pi-vfs::b::newf": fail_case})], set(), known)
+        check("no leg report read, the line naming an unselected pass, beside a NEW pi-vfs failure: FAIL, exit 1"
+              if kind == "new" else "  the control: the pi-vfs failure on the list: UNKNOWN, exit 2" if kind == "known"
+              else "  the control: the line naming nothing: KNOWN, exit 0",
+              (row_is(out), rc, "FAILED `pi-vfs::b::newf`: **NEW**" in out, got["pi-walker"]["status"],
+               "and no leg report of it was found here" in got["pi-vfs"]["note"]), want)
+    # MX Anth C1: a pi-shell pass whose output says it checked nothing (pc.py reads PASS; this reader
+    # reads no pass, `contradicted`) beside a NEW pi-vfs failure: pi-vfs fails the row, exit 1, and
+    # the pi-shell test reads UNKNOWN by name. Red before: every crate UNKNOWN, exit 2. The controls
+    # in the same run: the pi-vfs failure on the list, UNKNOWN, exit 2; no skip line, FAIL, exit 1.
+    said_skip = "<system-out>skipping: this host has no tty\n</system-out>"
+    for kind, case_s, known, want in (("new", said_skip, "", ("FAIL", 1, True, True, "PASS")),
+                                      ("known", said_skip, newf_entry, ("UNKNOWN", 2, False, True, "PASS")),
+                                      ("plain", "", "", ("FAIL", 1, True, False, "PASS"))):
+        got, (rc, out) = crates_run(f"crate-c1-{kind}", "FAIL (1 failed: pi-vfs b::newf) run=4 ignored=0",
+                                    [("pi-shell", "a::s", "PASS"), ("pi-vfs", "b::v", "PASS"), ("pi-vfs", "b::newf", "FAIL"),
+                                     ("pi-walker", "c::w", "PASS")],
+                                    [{"pi-shell::a::s": case_s, "pi-vfs::b::v": "", "pi-vfs::b::newf": fail_case,
+                                      "pi-walker::c::w": ""}], None, known)
+        check("a pi-shell pass that said it checked nothing beside a NEW pi-vfs failure: FAIL, exit 1, the pass UNKNOWN"
+              if kind == "new" else "  the control: the pi-vfs failure on the list: UNKNOWN, exit 2" if kind == "known"
+              else "  the control: no skip line: FAIL, exit 1",
+              (row_is(out), rc, "FAILED `pi-vfs::b::newf`: **NEW**" in out, "FAILED `pi-shell::a::s`: UNKNOWN (" in out,
+               got["pi-walker"]["status"]), want)
+    # A pi-shell flaky case with no record of its retries (the reading of the elements planted
+    # broken, as above) reads UNKNOWN in pi-shell alone: a NEW pi-vfs failure beside it fails the row,
+    # exit 1. Red before: every crate UNKNOWN, exit 2. The control in the same run: the pi-vfs
+    # failure on the list, UNKNOWN, exit 2.
+    g = globals()
+    kept_attempts = g["nextest_attempts"]
+    g["nextest_attempts"] = lambda flaky, rerun, out, names=(): []
+    try:
+        for kind, known, want in (("new", "", ("FAIL", 1, True, "UNKNOWN")), ("known", newf_entry, ("UNKNOWN", 2, False, "UNKNOWN"))):
+            got, (rc, out) = crates_run(f"crate-unrecorded-{kind}", "FAIL (2 failed: pi-shell a::r, pi-vfs b::newf) run=4 ignored=0",
+                                        [("pi-shell", "a::r", "FAIL"), ("pi-vfs", "b::v", "PASS"), ("pi-vfs", "b::newf", "FAIL"),
+                                         ("pi-walker", "c::w", "PASS")],
+                                        [{"pi-shell::a::r": failed_twice, "pi-vfs::b::v": "", "pi-vfs::b::newf": fail_case,
+                                          "pi-walker::c::w": ""}], None, known)
+            check("a pi-shell flaky case with no recorded retry beside a NEW pi-vfs failure: FAIL, exit 1" if kind == "new"
+                  else "  the control: the pi-vfs failure on the list: UNKNOWN, exit 2",
+                  (row_is(out), rc, "FAILED `pi-vfs::b::newf`: **NEW**" in out, got["pi-shell"]["status"]), want)
+    finally:
+        g["nextest_attempts"] = kept_attempts
+    for f in os.listdir(res):
+        if f.startswith("macos-crate-"):
+            os.remove(os.path.join(res, f))
+    for f, text in kept_mac.items():
+        open(os.path.join(res, f), "w").write(text)
     open(known_file, "w").write(known_tn)
     # A listed test that timed out did not pass: its known-failure entry is never listed as passed,
     # though the failure is shown as `binary::test (TIMEOUT)`. Red before: "passed" was listed, from
