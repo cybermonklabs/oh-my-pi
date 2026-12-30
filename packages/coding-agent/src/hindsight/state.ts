@@ -5,6 +5,7 @@ import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { findPersistedRecall, persistRecall, withdrawRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
+import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
 import type { HindsightClientApi, MentalModelSummary, RecallOptions, RecallResponse, RetainResponse } from "./client";
 import { HindsightAppendRetainer, type RetainTextMask } from "./append-retain";
@@ -939,7 +940,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const generation = ++this.#recallGeneration;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
 		// memories cannot be looked up by id, so changes since are not reported.
-		const persisted = findPersistedRecall(this.session.sessionManager, this.#recallScope());
+		const persisted = findPersistedRecall(this.session.sessionManager, [
+			this.#recallScope(),
+			this.#earlierRecallScope(),
+		]);
 		if (persisted !== undefined) {
 			return {
 				context: persisted.text || undefined,
@@ -1046,10 +1050,27 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Identifies the server, account, bank and tag filter a recall reads, so a persisted
-	 * recall is only reused for the same ones. The account is a hash of the API token.
+	 * Identifies the server, bank and tag filter a recall reads, so a persisted recall is only reused for the same
+	 * ones. The server is `hindsight.apiUrl` without a key its userinfo or query can carry
+	 * ({@link endpointUrlWithoutCredentials}). Nothing in it derives from a credential: the recall entry is written
+	 * into the session, which is stored, copied and read wherever the transcript is.
 	 */
 	#recallScope(): string {
+		return JSON.stringify([
+			"hindsight",
+			this.config.hindsightApiUrl === null ? null : endpointUrlWithoutCredentials(this.config.hindsightApiUrl),
+			this.bankId,
+			this.recallTags ?? [],
+			this.recallTagsMatch ?? null,
+		]);
+	}
+
+	/**
+	 * The scope earlier releases recorded for the same recall: `hindsight.apiUrl` as configured and a hash of the
+	 * API token, then the bank and tag filter. Matched so that a transcript they wrote resumes with the recall its
+	 * first prompt sent; never written ({@link #recallScope} is).
+	 */
+	#earlierRecallScope(): string {
 		return JSON.stringify([
 			"hindsight",
 			this.config.hindsightApiUrl,
