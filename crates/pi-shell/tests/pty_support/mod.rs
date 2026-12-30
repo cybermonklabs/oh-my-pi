@@ -1130,16 +1130,55 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// blocks does not wait so ([`wait_until_it_waits`]). Bounded as every
 /// wait ([`TIMEOUT`]): then it fails, naming the processes still running.
 ///
-/// Blocked is read per platform ([`running_below`]): on Linux the state of
-/// each thread in `/proc/PID/task/TID/stat`, on macOS the threads
-/// `proc_pidinfo` counts as running. A wait that returns at once is no wait:
-/// where a caller gets the promise on one platform and nothing on another, a
-/// signal lands at an arbitrary point of the command there, and a command that
-/// polls (a loop around `/bin/sleep 0.01`) takes an `INT` as its own child's
-/// business — the macOS failures of `process_signals`'
-/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`, 10 of
-/// 40 runs at Cut18 where the Linux legs of the same trees showed none.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Blocked is read per platform: on Linux the state of each thread in
+/// `/proc/PID/task/TID/status` ([`reading_below`]), on macOS the threads
+/// `proc_pidinfo` counts as running ([`running_below`]). A wait that returns
+/// at once is no wait: where a caller gets the promise on one platform and
+/// nothing on another, a signal lands at an arbitrary point of the command
+/// there, and a command that polls (a loop around `/bin/sleep 0.01`) takes
+/// an `INT` as its own child's business — the macOS failures of
+/// `process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`,
+/// 10 of 40 runs at Cut18 where the Linux legs of the same trees showed none.
+///
+/// On Linux one reading is no instant: it reads one thread after another.
+/// obash's launcher thread wakes the shell's first thread once the program
+/// it launched has `exec`ed, and goes back to sleep; when that falls
+/// between the reads of the two threads, the reading sees both asleep while
+/// the first thread runs on to its foreground wait. So the wait returns
+/// only once a reading where every thread sleeps (or is stopped, or a
+/// zombie) is followed by one that is the same: the same threads, states
+/// and context switch counts (`voluntary_ctxt_switches` plus
+/// `nonvoluntary_ctxt_switches`). A thread whose count did not move between
+/// its two reads did not run between them, and the first reading ended
+/// before the second began, so every thread slept at one instant, with no
+/// hand-off in flight. A thread still there whose record cannot be read or
+/// decoded is not asleep: the wait reads again, and at its bound it fails
+/// naming that thread. Two limits: a thread that blocks on its way to its
+/// wait, for longer than the gap between two readings, looks the same as
+/// one in its wait; and where `status` gives no counts (gVisor), two
+/// readings agree on threads and states alone.
+#[cfg(target_os = "linux")]
+pub fn wait_blocked(pid: i32) {
+	let deadline = Instant::now() + TIMEOUT;
+	let mut last: Option<Vec<Thread>> = None;
+	loop {
+		let mut now = Vec::new();
+		reading_below(pid, &mut now);
+		now.sort_unstable_by_key(|t| (t.pid, t.tid));
+		let quiet = now.iter().all(Thread::asleep);
+		if quiet && last.as_ref() == Some(&now) {
+			return;
+		}
+		assert!(Instant::now() < deadline, "after {TIMEOUT:?}, {}", not_ready(pid, &now));
+		thread::sleep(Duration::from_millis(if quiet { 1 } else { 5 }));
+		last = quiet.then_some(now);
+	}
+}
+
+/// [`wait_blocked`] on macOS: until no process at or below `pid` has a
+/// thread running, in one reading ([`running_below`]).
+#[cfg(target_os = "macos")]
 pub fn wait_blocked(pid: i32) {
 	let deadline = Instant::now() + TIMEOUT;
 	loop {
@@ -1150,10 +1189,9 @@ pub fn wait_blocked(pid: i32) {
 		}
 		assert!(
 			Instant::now() < deadline,
-			"after {TIMEOUT:?}, still running below {pid} (pid or thread id, state, name): \
-			 {running:?}"
+			"after {TIMEOUT:?}, still running below {pid} (pid, running threads, name): {running:?}"
 		);
-		std::thread::sleep(Duration::from_millis(5));
+		thread::sleep(Duration::from_millis(5));
 	}
 }
 
@@ -1263,43 +1301,122 @@ fn running_threads(pid: i32) -> Option<i32> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const fn wait_shell_blocked(_pid: i32) {}
 
-/// Each of `pid` and the processes below it that has a thread running or
-/// in an uninterruptible wait (state `R` or `D`), into `out` with that
-/// thread's id, state and name ([`wait_blocked`]); one gone is none.
+/// One thread in a reading of [`wait_blocked`]: its process, its id, its
+/// name, and what its `status` says; `None` for a thread still there whose
+/// `status` could not be read or held no state.
 #[cfg(target_os = "linux")]
-fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
-	if running_itself(pid, out) {
+#[derive(Debug, PartialEq, Eq)]
+struct Thread {
+	pid:  i32,
+	tid:  i32,
+	name: String,
+	seen: Option<Seen>,
+}
+
+/// A thread's state letter and its context switch count, voluntary plus
+/// not; no count where `status` gives neither (gVisor).
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+	state:    String,
+	switches: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl Thread {
+	/// Read, and neither running nor in an uninterruptible wait (state `R`
+	/// or `D`): sleeping, stopped, traced or a zombie.
+	fn asleep(&self) -> bool {
+		self
+			.seen
+			.as_ref()
+			.is_some_and(|seen| !matches!(seen.state.as_str(), "R" | "D"))
+	}
+
+	/// Its process, id, state (`unreadable` with none) and name, for a
+	/// failure.
+	fn shown(&self) -> (i32, i32, &str, &str) {
+		let state = self
+			.seen
+			.as_ref()
+			.map_or("unreadable", |seen| seen.state.as_str());
+		(self.pid, self.tid, state, &self.name)
+	}
+}
+
+/// Why [`wait_blocked`]'s last reading at `pid` did not end the wait: the
+/// threads running or unreadable in it, or, with none, the whole reading.
+#[cfg(target_os = "linux")]
+fn not_ready(pid: i32, reading: &[Thread]) -> String {
+	let running: Vec<_> = reading
+		.iter()
+		.filter(|t| !t.asleep())
+		.map(Thread::shown)
+		.collect();
+	if running.is_empty() {
+		let all: Vec<_> = reading.iter().map(Thread::shown).collect();
+		format!(
+			"every thread below {pid} slept at the last reading, but no two readings in a row agreed \
+			 (pid, thread id, state, name): {all:?}"
+		)
+	} else {
+		format!("still running or unreadable below {pid} (pid, thread id, state, name): {running:?}")
+	}
+}
+
+/// `pid` and each process below it, each thread into `out` ([`threads_of`]);
+/// one gone is none ([`wait_blocked`]).
+#[cfg(target_os = "linux")]
+fn reading_below(pid: i32, out: &mut Vec<Thread>) {
+	if threads_of(pid, out) {
 		for kid in children(pid) {
-			running_below(kid, out);
+			reading_below(kid, out);
 		}
 	}
 }
 
 /// Each thread of `pid` that is running or in an uninterruptible wait
-/// (state `R` or `D`), into `out` with its id, state and name; whether
-/// `pid` is there at all ([`wait_until_it_waits`], [`running_below`]).
-/// `/proc/PID/stat` gives the state of the first thread alone. obash hands
-/// each spawn to a launcher thread and waits on a futex until the program
-/// has exec'd, so while the launcher is runnable and has not yet cloned a
-/// pipeline's next stage, the first thread sleeps and that stage does not
-/// exist: a signal sent then reaches every process of the pipeline but that
-/// one (`process_signals`'
-/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`: the `cat`
-/// of `{ … } | cat` lived to print what its first stage wrote after the
-/// `INT`). A process none of whose threads can be read while it is still
-/// there counts as running, so a wait does not pass blind: bounded, it
-/// fails naming the process.
+/// (state `R` or `D`), or that cannot be read, into `out` with its id, state
+/// (`unreadable`) and name; whether `pid` is there at all
+/// ([`wait_until_it_waits`]).
 #[cfg(target_os = "linux")]
 fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
-	let Some((name, _)) = task_state(&format!("/proc/{pid}/stat")) else {
-		return false;
+	let mut threads = Vec::new();
+	let there = threads_of(pid, &mut threads);
+	out.extend(threads.iter().filter(|t| !t.asleep()).map(|t| {
+		let (_, tid, state, name) = t.shown();
+		(tid, state.to_owned(), name.to_owned())
+	}));
+	there
+}
+
+/// Each thread of `pid` into `out`, as its `status` gives it; whether `pid`
+/// is there at all. Every thread counts: `/proc/PID/stat` gives the state of
+/// the first thread alone, and obash hands each spawn to a launcher thread
+/// and waits on a futex until the program has `exec`ed, so while the
+/// launcher is runnable and has not yet cloned a pipeline's next stage, the
+/// first thread sleeps and that stage does not exist: a signal sent then
+/// reaches every process of the pipeline but that one (`process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`: the `cat`
+/// of `{ … } | cat` lived to print what its first stage wrote after the
+/// `INT`). The file is read as bytes: a name need not be UTF-8
+/// (`PR_SET_NAME` takes any bytes). A thread that ended since the listing
+/// is none. A thread still there whose `status` cannot be read or holds no
+/// state, and a process still there whose threads cannot be listed, go in
+/// with none ([`Thread`]), so a wait does not pass blind: bounded, it fails
+/// naming them.
+#[cfg(target_os = "linux")]
+fn threads_of(pid: i32, out: &mut Vec<Thread>) -> bool {
+	let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+		Ok(tasks) => tasks,
+		Err(_) if fs::metadata(format!("/proc/{pid}")).is_err() => return false,
+		Err(_) => {
+			let name = name_in(&format!("/proc/{pid}/comm"));
+			out.push(Thread { pid, tid: pid, name, seen: None });
+			return true;
+		},
 	};
-	let mut read = 0;
-	for task in fs::read_dir(format!("/proc/{pid}/task"))
-		.into_iter()
-		.flatten()
-		.flatten()
-	{
+	for task in tasks.flatten() {
 		let Some(tid) = task
 			.file_name()
 			.to_str()
@@ -1307,29 +1424,49 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 		else {
 			continue;
 		};
-		// A thread that ended since the listing is none.
-		let Some((thread, state)) = task_state(&format!("/proc/{pid}/task/{tid}/stat")) else {
-			continue;
-		};
-		read += 1;
-		if matches!(state.as_str(), "R" | "D") {
-			out.push((tid, state, thread));
+		let dir = format!("/proc/{pid}/task/{tid}");
+		match fs::read(format!("{dir}/status")) {
+			Ok(status) => {
+				let (name, seen) = thread_status(&status);
+				out.push(Thread { pid, tid, name, seen });
+			},
+			Err(_) if fs::metadata(&dir).is_err() => {},
+			Err(_) => out.push(Thread { pid, tid, name: name_in(&format!("{dir}/comm")), seen: None }),
 		}
-	}
-	if read == 0 && fs::metadata(format!("/proc/{pid}/stat")).is_ok() {
-		out.push((pid, "no thread state readable".to_owned(), name));
 	}
 	true
 }
 
-/// The name and state a `stat` file of `/proc` gives (`ID (COMM) STATE …`;
-/// COMM may hold spaces); `None` when it cannot be read.
+/// The name, state letter and context switch count a `status` file of
+/// `/proc` gives (`Name:`, `State:`, `voluntary_ctxt_switches:` plus
+/// `nonvoluntary_ctxt_switches:`), the name decoded lossily; no state where
+/// the file holds none, no count where it lacks either switch line.
 #[cfg(target_os = "linux")]
-fn task_state(path: &str) -> Option<(String, String)> {
-	let stat = fs::read_to_string(path).ok()?;
-	let (open, close) = (stat.find('(')?, stat.rfind(')')?);
-	let state = stat[close + 1..].split_whitespace().next()?.to_owned();
-	Some((stat[open + 1..close].to_owned(), state))
+fn thread_status(status: &[u8]) -> (String, Option<Seen>) {
+	let (mut name, mut state, mut voluntary, mut forced) = (String::new(), None, None, None);
+	for line in status.split(|&b| b == b'\n') {
+		let Some(colon) = line.iter().position(|&b| b == b':') else {
+			continue;
+		};
+		let value = String::from_utf8_lossy(&line[colon + 1..]);
+		let value = value.trim();
+		match &line[..colon] {
+			b"Name" => value.clone_into(&mut name),
+			b"State" => state = value.split_whitespace().next().map(str::to_owned),
+			b"voluntary_ctxt_switches" => voluntary = value.parse::<u64>().ok(),
+			b"nonvoluntary_ctxt_switches" => forced = value.parse::<u64>().ok(),
+			_ => {},
+		}
+	}
+	let switches = voluntary.zip(forced).map(|(v, f)| v + f);
+	(name, state.map(|state| Seen { state, switches }))
+}
+
+/// A `comm` file of `/proc`, decoded lossily; empty where it cannot be read.
+#[cfg(target_os = "linux")]
+fn name_in(comm: &str) -> String {
+	fs::read(comm)
+		.map_or_else(|_| String::new(), |name| String::from_utf8_lossy(&name).trim_end().to_owned())
 }
 
 /// The children of `pid`: each of its threads' `children` file, or, where
@@ -1367,8 +1504,10 @@ fn children(pid: i32) -> Vec<i32> {
 /// it is gone.
 #[cfg(target_os = "linux")]
 fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
-	// `PID (COMM) STATE PPID PGRP …`; COMM may hold spaces.
-	let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+	// `PID (COMM) STATE PPID PGRP …`; COMM may hold spaces, and need not be
+	// UTF-8.
+	let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+	let stat = String::from_utf8_lossy(&stat);
 	let (open, close) = (stat.find('(')?, stat.rfind(')')?);
 	let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
 	let state = rest.first()?;
