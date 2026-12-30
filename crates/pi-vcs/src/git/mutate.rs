@@ -2194,6 +2194,8 @@ impl PendingWorktree {
 				Err(err) => return Err(err.into()),
 			}
 		};
+		#[cfg(test)]
+		test_hooks::after_registration_made(&admin);
 		let locked = match lock {
 			Some(reason) if !reason.is_empty() && !reason.ends_with('\n') => format!("{reason}\n"),
 			Some(reason) => reason.to_owned(),
@@ -2997,6 +2999,7 @@ mod test_hooks {
 		static BEFORE_MARKER_RELEASE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static BEFORE_TREE_REMOVAL: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static AFTER_REGISTRATION_MOVED: RefCell<Option<Hook>> = const { RefCell::new(None) };
+		static AFTER_REGISTRATION_MADE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static BEFORE_ENTRY_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		#[cfg(target_os = "linux")]
 		static UNLINK_ERROR: RefCell<Option<ErrnoHook>> = const { RefCell::new(None) };
@@ -3110,6 +3113,21 @@ mod test_hooks {
 		});
 	}
 
+	/// Runs `hook` with the registration's administrative directory the
+	/// moment an add on this thread has made it in `worktrees/`, until
+	/// [`clear`].
+	pub fn set_after_registration_made(hook: impl FnMut(&Path) + 'static) {
+		AFTER_REGISTRATION_MADE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+	}
+
+	pub fn after_registration_made(admin: &Path) {
+		AFTER_REGISTRATION_MADE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().as_mut() {
+				hook(admin);
+			}
+		});
+	}
+
 	/// Runs `hook` with the registration's administrative directory just
 	/// before a failed add on this thread releases its marker, until
 	/// [`clear`].
@@ -3121,6 +3139,7 @@ mod test_hooks {
 		BEFORE_MARKER_RELEASE.with(|slot| *slot.borrow_mut() = None);
 		BEFORE_TREE_REMOVAL.with(|slot| *slot.borrow_mut() = None);
 		AFTER_REGISTRATION_MOVED.with(|slot| *slot.borrow_mut() = None);
+		AFTER_REGISTRATION_MADE.with(|slot| *slot.borrow_mut() = None);
 		BEFORE_ENTRY_OPEN.with(|slot| *slot.borrow_mut() = None);
 		#[cfg(target_os = "linux")]
 		UNLINK_ERROR.with(|slot| *slot.borrow_mut() = None);
@@ -4712,6 +4731,51 @@ mod tests {
 		repo.worktree_prune().unwrap();
 		assert!(pending.admin.join("gitdir").is_file(), "a clear removed a live add's registration");
 		assert!(locked.join("gitdir").is_file(), "a clear removed a locked registration");
+	}
+
+	/// Git's `worktree prune`, which `git maintenance run --auto` runs in the
+	/// background after a commit from git 2.54 on, removes at once a
+	/// registration that holds neither `locked` nor `gitdir`. One that runs
+	/// the moment an add's registration appears in `worktrees/` must find it
+	/// locked and keep it, so the add completes; a registration made there
+	/// and locked after is removed under the add, which then fails with
+	/// `NotFound`. The control: the same prune removes a registration that
+	/// holds no lock, so it ran and prunes what git prunes.
+	#[test]
+	fn a_prune_the_moment_the_registration_appears_keeps_it() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let lockless = repo.info().common_dir.join("worktrees").join("lockless");
+		fs::create_dir_all(&lockless).unwrap();
+		let root = temp.path().to_path_buf();
+		let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+		let record = std::rc::Rc::clone(&seen);
+		test_hooks::set_after_registration_made(move |admin| {
+			git(&root, &["worktree", "prune"]);
+			record
+				.borrow_mut()
+				.push((admin.to_path_buf(), lockless.exists()));
+		});
+		let added = repo.worktree_add(&tree, "main", WorktreeAddOptions {
+			detach:       true,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+			lock:         None,
+		});
+		test_hooks::clear();
+		let seen = seen.take();
+		assert_eq!(seen.len(), 1, "the seam ran {} times, not once", seen.len());
+		let (admin, control_kept) = &seen[0];
+		assert!(
+			!control_kept,
+			"the prune kept a registration with no lock: it did not run as git runs it"
+		);
+		if let Err(err) = added {
+			panic!("the add failed after a prune at the moment its registration appeared: {err}");
+		}
+		assert!(admin.join("gitdir").is_file(), "the prune removed the add's registration");
+		assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
 	}
 
 	#[test]
