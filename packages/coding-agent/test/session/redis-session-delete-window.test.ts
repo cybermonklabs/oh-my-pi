@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { afterAll, expect, it } from "bun:test";
 import { RedisClient } from "bun";
 import {
 	RedisSessionStorage,
@@ -11,9 +11,19 @@ import {
 	redisCommandStats,
 	redisKeyState as keyState,
 	type RedisStoredKey as StoredKey,
+	startPrivateRedis,
 } from "../helpers/redis-session-fixture";
 
-const URL = process.env.OMP_TEST_REDIS_URL;
+/**
+ * Every row here counts what `INFO commandstats` holds: each asks that a delete step ran no SCAN, or
+ * that every SCAN in a delete came from the deleting client. Those counters are the server's, and they
+ * hold the calls a script makes, which a client-side count cannot see — so the rows run on a server of
+ * this process's own, never on a shared one, where another test chunk's SCAN lands in the window.
+ * {@link startPrivateRedis} starts it whenever a shared Redis is configured, or fails the file.
+ */
+const PRIVATE = await startPrivateRedis(process.env.OMP_TEST_REDIS_URL);
+afterAll(() => PRIVATE?.stop());
+const URL = PRIVATE?.url;
 const PARENT = "/s/p.jsonl";
 const DIRECTORY = "/s/p/";
 const LATE = `${DIRECTORY}Late*[x].jsonl`;

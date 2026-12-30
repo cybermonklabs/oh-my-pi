@@ -13,6 +13,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { redisCommandName, redisSentCount } from "../helpers/redis-session-fixture";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 const PG = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -309,28 +310,29 @@ describe("rv m2r2", () => {
 				const rows = await redisRows(admin, prefix);
 				expect(rows).toEqual(await expectedOf(admin, prefix));
 				expect(rows.length).toBe((640 / 8) * 2);
-				// A new store reads the completed index without a key scan or another fill.
+				// A new store reads the completed index without a key scan or another fill. The count is this
+				// store's own: the server's `INFO commandstats` counter holds every client's SCANs, and our pod
+				// gives 13 test chunks one Redis, so another chunk's SCAN would land inside the window.
 				const sent: string[] = [];
+				const commands: string[] = [];
 				const spy = new Proxy(admin, {
 					get(target, key) {
 						const value = Reflect.get(target, key);
 						if (typeof value !== "function") return value;
 						return (...args: unknown[]) => {
 							sent.push(String(key) === "send" ? String((args[1] as string[])[0]).split("\n")[0] : String(key));
+							commands.push(redisCommandName(key, args));
 							return value.apply(target, args);
 						};
 					},
 				});
-				const scans = async () => {
-					const info = String(await admin.send("INFO", ["commandstats"]));
-					return Number(/^cmdstat_scan:calls=(\d+)/m.exec(info)?.[1] ?? 0);
-				};
-				const before = await scans();
 				const fresh = await RedisSessionStorage.create({ client: spy as unknown as RedisClient, prefix });
 				await fresh.refresh();
 				const [firstPath, firstId] = rows[0];
 				expect((await fresh.findPathsById(firstId))?.some(row => row.path === firstPath)).toBe(true);
-				const scanDelta = (await scans()) - before;
+				// The fresh store loads its index, so an empty record would mean the recorder is not its client.
+				expect(commands.length).toBeGreaterThan(0);
+				const scanDelta = redisSentCount(commands, "scan");
 				expect(fresh.listAllSync().sort()).toEqual([...(await redisFiles(admin, prefix)).keys()].sort());
 				expect(scanDelta).toBe(0);
 				console.log(
