@@ -563,6 +563,7 @@ import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { heldShellProcesses } from "../exec/bash-executor";
 import { type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
+import { reapsBackground } from "../exec/settings";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
 import { discardRecordReceipts, IrcBridge, type IrcBridgeHost, type IrcPendingSnapshot } from "./irc-bridge";
 import {
@@ -5628,7 +5629,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		releaseCompletionHandles(this.#agentId);
 		releaseJudgmentBatches(this.#agentId);
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
-		manager?.closeOwnerJobs(this.#agentId, this.backgroundLifecycle, reason);
+		// With `bash.reapBackground` off, a shell child's row retires and its process keeps running.
+		const lifecycle = reapsBackground(this.backgroundLifecycle, this.settings) ? "interactive" : "externalHost";
+		manager?.closeOwnerJobs(this.#agentId, lifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });
 		// Invalidate this owner's in-flight/drained deliveries and open notify
 		// channels against the new generation, then drop any follow-up already
