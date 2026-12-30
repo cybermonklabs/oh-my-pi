@@ -5882,6 +5882,7 @@ dependencies = [
  "objc2-foundation",
  "omp-ast",
  "omp-iso",
+ "omp-shell",
  "omp-vfs",
  "omp-xfs",
  "onig",
@@ -6131,6 +6132,7 @@ version = "19.9.0"
 dependencies = [
  "async-trait",
  "libc",
+ "memchr",
  "parking_lot",
  "tokio",
  "tokio-util",
