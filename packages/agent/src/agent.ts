@@ -401,6 +401,12 @@ export interface AgentContinueOptions extends Partial<FollowUpWake> {
 	queuedOnly?: boolean;
 	/** Apply to the first model dispatch only, and only if it still targets this model. */
 	firstRequestEffort?: { model: Model; effort: Effort };
+	/**
+	 * Hears that the continuation ended without starting a turn: a `queuedOnly` drain found nothing to deliver (a
+	 * dequeue hook can take the queued input back as the drain starts), an `accept` wake found no batch it accepts, or
+	 * an abort came first.
+	 */
+	onNoTurn?: () => void;
 }
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
@@ -2429,14 +2435,17 @@ export class Agent {
 	 */
 	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
-		return this.#inLogContext(() => this.#continue(signal, options));
+		return this.#inLogContext(async () => {
+			if (!(await this.#continue(signal, options))) options?.onNoTurn?.();
+		});
 	}
 
-	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
+	/** Resolves `true` when it started a turn. */
+	async #continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<boolean> {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
-		if (options?.queuedOnly && !this.hasQueuedMessages()) return;
+		if (options?.queuedOnly && !this.hasQueuedMessages()) return false;
 
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#runningPrompt = promise;
@@ -2454,14 +2463,14 @@ export class Agent {
 			if (options?.accept && !(unpairedToolCallTail(messages) && this.#steeringQueue.length > 0)) {
 				// Only the opening batch authorizes this wake, not earlier history or a batch
 				// that a withdrawal left behind.
-				if (unpairedToolCallTail(messages)) return;
+				if (unpairedToolCallTail(messages)) return false;
 				const steering = await this.#dequeueAfterHooks("steering", dequeueSignal);
-				if (this.#abortController !== continuationAbortController) return;
+				if (this.#abortController !== continuationAbortController) return false;
 				const accepted =
 					steering.length > 0
 						? steering
 						: await this.#dequeueAfterHooks("followUp", dequeueSignal, options.accept);
-				if (accepted.length === 0 || this.#abortController !== continuationAbortController) return;
+				if (accepted.length === 0 || this.#abortController !== continuationAbortController) return false;
 				options.onClaimed?.();
 				await this.#runLoop(
 					accepted,
@@ -2469,7 +2478,7 @@ export class Agent {
 					signal,
 					true,
 				);
-				return;
+				return true;
 			}
 			// Reached with `accept` only for that steer: the run is claimed now.
 			if (options?.accept) options.onClaimed?.();
@@ -2482,30 +2491,31 @@ export class Agent {
 				// Unanswered tool calls must run before queued messages to preserve tool/result pairing.
 				if (tail?.role === "assistant" && unpairedToolCallTail([tail])) {
 					await this.#runLoop(undefined, undefined, signal, true);
-					return;
+					return true;
 				}
 				// Start with queued input, not an extra model call on the existing context.
 				const queuedSteering = await this.#dequeueAfterHooks("steering", dequeueSignal);
-				if (this.#abortController !== continuationAbortController) return;
+				if (this.#abortController !== continuationAbortController) return false;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
-					return;
+					return true;
 				}
 
 				const queuedFollowUp = await this.#dequeueAfterHooks("followUp", dequeueSignal);
-				if (this.#abortController !== continuationAbortController) return;
+				if (this.#abortController !== continuationAbortController) return false;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(queuedFollowUp, undefined, signal, true);
-					return;
+					return true;
 				}
 
 				// A dequeue hook may withdraw the queued input while the drain starts.
-				if (options?.queuedOnly) return;
+				if (options?.queuedOnly) return false;
 				if (!literalTail) throw new Error("No messages to continue from");
 				if (literalTail === tail) throw new Error("Cannot continue from message role: assistant");
 			}
 
 			await this.#runLoop(undefined, options, signal, true);
+			return true;
 		} finally {
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
