@@ -146,6 +146,8 @@ function newSession(options: SessionOptions = {}): TestSession {
 			find: (provider: string, id: string) =>
 				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
 			isUsingOAuth: () => false,
+			getAvailable: () => MODELS,
+			selectorSuppression: () => undefined,
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
