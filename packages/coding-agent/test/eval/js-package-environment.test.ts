@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -7,7 +7,8 @@ import { Settings } from "../../src/config/settings";
 import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import type { JsExecutorOptions } from "../../src/eval/js/executor";
-import { resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
+import { installJsPackages, resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
+import * as workerClient from "../../src/subprocess/worker-client";
 import type { ToolSession } from "../../src/tools";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
@@ -61,6 +62,36 @@ function ompOnlyPackage(...roots: string[]): string {
 	return picked;
 }
 
+/** This process's own OOM adjustment (Linux). */
+const OOM_SCORE = "/proc/self/oom_score_adj";
+
+/**
+ * Whether this process can run below the highest OOM adjustment, 1000 (Linux): a child, which inherits this
+ * process's floor, sets 999. Not where a privileged writer set the floor at 1000, or `/proc` is read-only.
+ */
+const CAN_RUN_BELOW_TOP_OOM_SCORE =
+	process.platform === "linux" &&
+	Bun.spawnSync([
+		"/bin/sh",
+		"-c",
+		`{ printf 999 > ${OOM_SCORE} && read -r score < ${OOM_SCORE} && [ "$score" = 999 ]; } 2>/dev/null`,
+	]).exitCode === 0;
+
+/**
+ * Run `test` with this process's OOM adjustment below 1000, so that a child that reads 1000 shows that its spawn
+ * raised it: a shell that runs its programs at 1000 may have started this process there, and children inherit it.
+ * `test` gets that adjustment; this process's own comes back afterwards.
+ */
+async function belowTopOomScore(test: (score: string) => Promise<void>): Promise<void> {
+	const lowered = fsSync.readFileSync(OOM_SCORE, "utf8").trim() === "1000";
+	if (lowered) fsSync.writeFileSync(OOM_SCORE, "999");
+	try {
+		await test(fsSync.readFileSync(OOM_SCORE, "utf8"));
+	} finally {
+		if (lowered) fsSync.writeFileSync(OOM_SCORE, "1000");
+	}
+}
+
 describe("persistent JavaScript package environments", () => {
 	const managedRoots: string[] = [];
 
@@ -89,6 +120,55 @@ describe("persistent JavaScript package environments", () => {
 		expect(result.output).toContain("eval.autoProvision is disabled");
 		await expect(fs.access(path.join(environment.root, "package.json"))).rejects.toBeDefined();
 	});
+
+	// Failure mode: the package installer, and what it starts, keeps omp's OOM adjustment, so the kernel, picking one
+	// process to kill when memory runs out, may kill omp in its place; or the spawn changes omp's own adjustment.
+	it.skipIf(!CAN_RUN_BELOW_TOP_OOM_SCORE)(
+		"gives the package installer and its child the highest OOM score, not the host",
+		async () => {
+			using workspace = TempDir.createSync("omp-js-package-oom-");
+			const installer = workspace.join("bun");
+			// omp raises the installer's adjustment right after the spawn returns, which can be after the installer's
+			// first instructions: the stub waits up to about 5 s for the raise, then records its adjustment and the one
+			// its child inherits. Its third argument is the environment root (`add --cwd <root> ...`).
+			fsSync.writeFileSync(
+				installer,
+				[
+					"#!/bin/sh",
+					`read -r score < ${OOM_SCORE}`,
+					"tries=0",
+					'while [ "$score" != 1000 ] && [ "$tries" -lt 50 ]; do',
+					"\tsleep 0.1",
+					"\ttries=$((tries + 1))",
+					`\tread -r score < ${OOM_SCORE}`,
+					"done",
+					`printf '%s\\n' "$score" > "$3/installer-scores"`,
+					`/bin/cat ${OOM_SCORE} >> "$3/installer-scores"`,
+					"",
+				].join("\n"),
+				{ mode: 0o755 },
+			);
+			const settingsState = beginSettingsTest();
+			setAgentDir(workspace.join("agent"));
+			const runtime = spyOn(workerClient, "resolveExecutablePath").mockReturnValue(installer);
+			try {
+				await belowTopOomScore(async score => {
+					await installJsPackages({
+						cwd: workspace.path(),
+						packages: ["example-package"],
+						environment: "project",
+						autoProvision: false,
+					});
+					expect(fsSync.readFileSync(OOM_SCORE, "utf8")).toBe(score);
+				});
+			} finally {
+				runtime.mockRestore();
+				restoreSettingsTestState(settingsState);
+			}
+			expect(fsSync.readFileSync(workspace.join("installer-scores"), "utf8")).toBe("1000\n1000\n");
+		},
+		30_000,
+	);
 
 	it("resolves file imports from the filename while preserving cwd and repeat execution", async () => {
 		using workspace = TempDir.createSync("omp-js-file-workspace-");

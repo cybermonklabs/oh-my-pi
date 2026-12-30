@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, the package installer that eval runs for JavaScript dependencies (`bun add`) now gets `oom_score_adj` 1000, like bash commands, eval kernels and debug adapters, so when memory runs out the kernel kills the install rather than omp; omp's own score is unchanged.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

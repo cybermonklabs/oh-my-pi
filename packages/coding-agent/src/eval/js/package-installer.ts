@@ -1,6 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentCacheDir, isEnoent, ptree, withFileLock, writeRuntimeManifest } from "@oh-my-pi/pi-utils";
+import {
+	getAgentCacheDir,
+	isEnoent,
+	ptree,
+	raiseOomScore,
+	withFileLock,
+	writeRuntimeManifest,
+} from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tools/tool-errors";
 import { trackDownload } from "../../downloads/activity";
 import { resolveExecutablePath } from "../../subprocess/worker-client";
@@ -125,6 +132,28 @@ function installFailure(
 }
 
 /**
+ * Run Bun's package manager to add `packages` to the environment at `root`. The installer is a process omp starts
+ * for the model, so, like eval kernels and debug adapters, it gets the highest OOM score right after its spawn: when
+ * memory runs out, the kernel kills the installer, and what it starts afterwards, rather than omp.
+ */
+async function runInstaller(
+	root: string,
+	packages: readonly string[],
+	signal: AbortSignal | undefined,
+): Promise<ptree.ExecResult> {
+	using child = ptree.spawn([resolveExecutablePath(), "add", "--cwd", root, "--ignore-scripts", ...packages], {
+		// In a compiled distribution the resolved executable is omp.
+		// BUN_BE_BUN re-enters Bun's real package-manager
+		// CLI instead of recursively dispatching omp's command parser.
+		env: { ...Bun.env, BUN_BE_BUN: "1" },
+		signal,
+		stderr: "full",
+	});
+	raiseOomScore(child.pid);
+	return await child.wait({ stderr: "full", allowNonZero: true });
+}
+
+/**
  * Reconcile explicit JavaScript requirements in a host-owned package
  * environment. This never touches the persistent eval worker, so an install
  * failure or cancellation cannot discard its namespace; the executor restarts
@@ -145,20 +174,10 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 			options.signal?.throwIfAborted();
 			if (mode === "managed") await ensureManagedManifest(environment, options.autoProvision, options.signal);
 			const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
-			const result = await ptree
-				.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
-					// In a compiled distribution the resolved executable is omp.
-					// BUN_BE_BUN re-enters Bun's real package-manager
-					// CLI instead of recursively dispatching omp's command parser.
-					env: { ...Bun.env, BUN_BE_BUN: "1" },
-					signal: options.signal,
-					allowNonZero: true,
-					stderr: "full",
-				})
-				.catch((error: unknown) => {
-					tracker.fail(error);
-					throw error;
-				});
+			const result = await runInstaller(environment.root, packages, options.signal).catch((error: unknown) => {
+				tracker.fail(error);
+				throw error;
+			});
 			if (!result.ok) {
 				// Bun's own `error: …` line names the failing package; the thrown error carries the full log.
 				const bunError = result.stderr.split("\n").findLast(line => line.startsWith("error:"));
