@@ -4933,8 +4933,7 @@ mod refused_calls {
 		}
 		let plain = thread::Builder::new()
 			.spawn(|| ())
-			.map(|h| h.join().is_ok())
-			.unwrap_or(false);
+			.is_ok_and(|h| h.join().is_ok());
 		let watched = crate::sys::ready::watch(
 			std::os::fd::AsRawFd::as_raw_fd(&r),
 			crate::sys::ready::READ,
@@ -4943,7 +4942,7 @@ mod refused_calls {
 		// SAFETY: plain data; puts back the limit read above.
 		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const was) }, 0);
 		let err = watched.err();
-		let text = err.as_ref().map(ToString::to_string).unwrap_or_default();
+		let text = err.as_ref().map_or_else(String::new, ToString::to_string);
 		(plain, err.map(|e| e.kind()), text)
 	}
 
