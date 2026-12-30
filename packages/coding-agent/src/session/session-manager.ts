@@ -1435,6 +1435,11 @@ export class SessionManager {
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
 	/**
+	 * Bumped by every {@link restoreState}. A whole-body write that a restore replaced while it was in the store
+	 * reports its failure to the caller that started it only ({@link #rewriteAtomically}).
+	 */
+	#restoreGeneration = 0;
+	/**
 	 * Epoch of the in-flight atomic rewrite, or `null` when no rewrite is running.
 	 * The fence in {@link #appendToSessionFile} only applies while this matches
 	 * `#diskEpoch`: once a synchronous rewrite (`flushSync` → `#rewriteSynchronously`)
@@ -2382,17 +2387,34 @@ export class SessionManager {
 		if (this.#released) return;
 
 		const startEpoch = this.#diskEpoch;
+		const startRestoreGeneration = this.#restoreGeneration;
+		let supersededFailure: Error | undefined;
 		await this.#scheduleDiskWork(
 			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
-					this.#fileIsCurrent = true;
-					this.#materializeBreadcrumb();
-					this.#rewriteRequired = false;
-					this.#hasTitleSlot = true;
+				try {
+					if (await this.#runFencedAtomicRewrite(startEpoch)) {
+						this.#fileIsCurrent = true;
+						this.#materializeBreadcrumb();
+						this.#rewriteRequired = false;
+						this.#hasTitleSlot = true;
+					}
+				} catch (error) {
+					if (this.#restoreGeneration === startRestoreGeneration) throw error;
+					// A restore replaced the view this write was for while the write was in the store, so the
+					// failure is that view's. The caller that started the write gets it; the restored session
+					// does not latch it (#noteDiskFailure would make its next flush and close throw an error
+					// about a write it never made). The failure is still logged and its blob refs re-checked.
+					supersededFailure = toError(error);
+					forgetExternalizedBlobs(this.#blobs);
+					logger.warn("A session write that a restore superseded failed", {
+						sessionFile: this.#sessionFile,
+						error: supersededFailure.message,
+					});
 				}
 			},
 			{ epoch: startEpoch },
 		);
+		if (supersededFailure) throw supersededFailure;
 	}
 
 	/**
@@ -2473,9 +2495,21 @@ export class SessionManager {
 					throw error;
 				}
 				if (this.#diskEpoch !== epoch) {
+					// Superseded while the body was in the store. After a restore to another session that body
+					// landed in the session left, and recording its size here would make this session's next
+					// write fail against bytes it never wrote: only a body in the file this manager still writes
+					// says anything about its journal (checked again after the read, which a restore can overtake).
 					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
+						if (
+							sessionFile === this.#sessionFile &&
+							textMatchesLines(await this.#storage.readText(sessionFile), body.lines) &&
+							sessionFile === this.#sessionFile
+						) {
 							this.#recordFullRewrite(body.bytes);
+							// The file now holds the superseded body, not this manager's view: a restore of an
+							// earlier view of this session lands here, and appending to that body would leave the
+							// restored entries off disk under the next entry. The next write publishes the whole view.
+							this.#rewriteRequired = true;
 						}
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
@@ -3082,6 +3116,12 @@ export class SessionManager {
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#moveWriter.assertWritable();
 		this.#closeWriterEventually();
+		// The restore resets the disk chain, so it moves the epoch as every chain reset does. Work queued for the
+		// view it replaces then skips, a rewrite not yet in the store fails its commit guard, and one already in
+		// the store settles on its superseded path (#runFencedAtomicRewrite) instead of marking the restored view
+		// current and recording that write's size as the restored file's.
+		this.#diskEpoch++;
+		this.#restoreGeneration++;
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 
