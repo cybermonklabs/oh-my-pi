@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A shell command or eval cell whose job was cancelled, or an eval cell whose session stopped it, no longer moves to the background when its foreground wait ends: the call ends as aborted instead of reporting a background job.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

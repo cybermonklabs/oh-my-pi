@@ -7,7 +7,12 @@ import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import {
+	deriveEvalJobSlug,
+	promoteRunningForegroundJob,
+	raceJobSettlement,
+	resolveAutoBackgroundWaitMs,
+} from "../async";
 import { LineJournal, runJobOutputs } from "../async/job-output";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
@@ -553,8 +558,19 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					throw new ToolAbortError(latestText || "Eval cell aborted");
 				}
 		}
+		// Main may have cancelled the row, the cell may have settled, or the session may have stopped the cell
+		// while the wait reported: promote only a row that still runs in the foreground.
+		const promotion = promoteRunningForegroundJob(autoBgManager, jobId, {
+			foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
+			stopped: sessionAbortController.signal.aborted,
+		});
+		if (promotion === "settled") {
+			const settled = await completion.promise;
+			if (settled.kind === "completed") return settled.result;
+			throw settled.error;
+		}
+		if (promotion === "ended") throw new ToolAbortError(latestText || "Eval cell aborted");
 		backgrounded = true;
-		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
 		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
 	}
