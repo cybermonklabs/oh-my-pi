@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as path from "node:path";
 import * as runtimeIdentity from "@oh-my-pi/pi-coding-agent/session/runtime-identity";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { $which, TempDir, VERSION } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 
 const BUILD_A: runtimeIdentity.RuntimeIdentity = { version: "1.0.0", commit: "a".repeat(40), branch: "will/a" };
 const BUILD_B: runtimeIdentity.RuntimeIdentity = { ...BUILD_A, diff: "beef" };
@@ -19,19 +21,51 @@ function appendTurn(session: SessionManager): string {
 	return session.appendMessage({ role: "user", content: "turn", timestamp: 1 });
 }
 
+/**
+ * The commit a source checkout stamps, read with the git CLI from the directory of the module that writes the
+ * stamp, independently of the native reader that module uses. Undefined when git finds no commit there under
+ * `packages/coding-agent/`, as in a copy without `.git`, which is stamped like an installed build.
+ */
+async function checkoutCommit(): Promise<string | undefined> {
+	if (!$which("git")) throw new Error("git is not on PATH; this test reads the expected commit with it");
+	const moduleDir = path.dirname(
+		Bun.resolveSync("@oh-my-pi/pi-coding-agent/session/runtime-identity", import.meta.dir),
+	);
+	// Git hooks export GIT_DIR and GIT_WORK_TREE, which override discovery from moduleDir. LC_ALL=C keeps git in English.
+	const env = Object.fromEntries(Object.entries(Bun.env).filter(([name]) => !name.startsWith("GIT_")));
+	// The native reader skips git's ownership check, so git must not refuse a checkout another user owns.
+	const git = await $`git -c 'safe.directory=*' rev-parse --show-prefix --verify --quiet HEAD`
+		.cwd(moduleDir)
+		.env({ ...env, LC_ALL: "C" })
+		.quiet()
+		.nothrow();
+	const stderr = git.stderr.toString().trim();
+	if (git.exitCode !== 0) {
+		if (stderr.includes("not a git repository")) return undefined;
+		// On a branch with no commit yet, `--verify --quiet` exits 1 with no message after it prints the prefix.
+		if (git.exitCode > 1 || stderr) throw new Error(`git rev-parse failed in ${moduleDir}: ${stderr}`);
+	}
+	const [prefix, commit] = git.text().split("\n");
+	return prefix.startsWith("packages/coding-agent/") && commit ? commit : undefined;
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 describe("session runtime identity", () => {
-	it("writes source build identity without an uncommitted-diff stamp", async () => {
+	it("writes the build identity of the tree it runs from, without an uncommitted-diff stamp", async () => {
 		using tempDir = TempDir.createSync("pi-runtime-identity-source-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		appendTurn(session);
 		await session.ensureOnDisk();
 		const reloaded = await SessionManager.open(session.getSessionFile()!, tempDir.path());
 		const runtime = reloaded.getEntries()[0].runtime!;
-		expect(runtime.commit).toBeString();
+		const commit = await checkoutCommit();
+		expect(runtime.version).toBe(VERSION);
+		expect(runtime.commit).toBe(commit);
+		// Without a commit the stamp is an installed build's: no branch either.
+		if (!commit) expect(runtime.branch).toBeUndefined();
 		expect(runtime.diff).toBeUndefined();
 		await reloaded.close();
 		await session.close();
