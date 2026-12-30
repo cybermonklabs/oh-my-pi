@@ -4093,15 +4093,7 @@ mod refused_calls {
 		}
 		// The first spawn starts the process's reaper with its launcher.
 		assert_eq!(vfork::reap(spawn_sh(&[]).unwrap()), Ok(()));
-		let reaper = std::fs::read_dir("/proc/self/task")
-			.unwrap()
-			.filter_map(Result::ok)
-			.find(|task| {
-				std::fs::read_to_string(task.path().join("comm"))
-					.is_ok_and(|comm| comm.trim_end() == "omp-reap")
-			})
-			.and_then(|task| task.file_name().to_str()?.parse::<c_int>().ok())
-			.expect("a reaper");
+		let reaper = reaper_tid().expect("a reaper");
 		WATCHED.store(reaper, Ordering::Relaxed);
 		let usr1 = action(libc::SIGUSR1, None);
 		// SAFETY: a handler that only records; the old action comes back
@@ -4222,7 +4214,7 @@ mod refused_calls {
 			);
 			assert!(started.launcher_ended, "the launcher of {start} failed start runs on");
 		}
-		assert_eq!(threads_named("omp-reap"), 1, "the process's reapers");
+		assert_eq!(reapers(), 1, "the process's reapers");
 	}
 
 	/// Failure mode: the shell runs a command whose program's start could
@@ -4483,6 +4475,27 @@ mod refused_calls {
 			thread::sleep(Duration::from_millis(5));
 		}
 		threads_named("omp-reap")
+	}
+
+	/// The thread id of the process's reaper once it has named itself
+	/// `omp-reap` (as for [`reapers`]: a std thread names itself after it
+	/// starts), [`SETTLE`] at most; `None` where none did by then.
+	fn reaper_tid() -> Option<c_int> {
+		let deadline = Instant::now() + SETTLE;
+		loop {
+			let found = std::fs::read_dir("/proc/self/task")
+				.unwrap()
+				.filter_map(Result::ok)
+				.find(|task| {
+					std::fs::read_to_string(task.path().join("comm"))
+						.is_ok_and(|comm| comm.trim_end() == "omp-reap")
+				})
+				.and_then(|task| task.file_name().to_str()?.parse::<c_int>().ok());
+			if found.is_some() || Instant::now() >= deadline {
+				return found;
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
 	}
 
 	/// Failure mode: the reaper's start (`vfork::start_reaper`) cannot give
