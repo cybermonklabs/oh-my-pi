@@ -28,6 +28,16 @@ interface RecallLog {
 	rollbacks: number;
 }
 
+/** Holds the next memory-instructions render after it read the adopted recall, until released. */
+let nextRenderHold: { reached: () => void; released: Promise<void> } | undefined;
+
+function holdNextRender(): { reached: Promise<void>; release: () => void } {
+	const reached = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	nextRenderHold = { reached: reached.resolve, released: released.promise };
+	return { reached: reached.promise, release: released.resolve };
+}
+
 /**
  * A memory backend that recalls once per conversation, as Hindsight and Mnemopi do: a committed recall is adopted
  * into the memory instructions and is not offered again unless the turn gives it back. The first `failures` turns,
@@ -41,7 +51,14 @@ function recallingBackend(log: RecallLog, failures: number, declined: readonly n
 		id: "hindsight",
 		async start() {},
 		async buildDeveloperInstructions() {
-			return adopted ? `Memory instructions.\n\n${adopted}` : "Memory instructions.";
+			const instructions = adopted ? `Memory instructions.\n\n${adopted}` : "Memory instructions.";
+			const hold = nextRenderHold;
+			if (hold) {
+				nextRenderHold = undefined;
+				hold.reached();
+				await hold.released;
+			}
+			return instructions;
 		},
 		async clear() {},
 		async enqueue() {},
@@ -202,6 +219,38 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 		expect(copiesIn(fourth.system, "alpha-7") + copiesIn(fourth.messages, "alpha-7")).toBe(0);
 		expect(copiesIn(fourth.messages, NOTICE)).toBe(1);
 		expect(log).toEqual({ commits: 2, rollbacks: 1 });
+	}, 30_000);
+
+	it("renders a recall given back out of the head a fold still rendering at the cancel publishes", async () => {
+		let release = () => {};
+		const { requests, log } = await run(
+			1,
+			[
+				"first",
+				async session => {
+					vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+						async () => {
+							const hold = holdNextRender();
+							release = hold.release;
+							// Compaction starts its fold without awaiting it: the fold has read the adopted recall
+							// and is still rendering when the turn is cancelled.
+							void session.forceHeadFold();
+							await hold.reached;
+							await session.abort();
+						},
+					);
+					await session.prompt("second");
+					release();
+				},
+				"third",
+			],
+			[3],
+		);
+		const [, third] = requests;
+		if (!third || requests.length !== 2) throw new Error("Expected the first and third requests");
+
+		expect(copiesIn(third.system, "alpha-7")).toBe(0);
+		expect(log).toEqual({ commits: 1, rollbacks: 1 });
 	}, 30_000);
 
 	it("keeps a recall promoted into the first turn's system prompt there, once", async () => {

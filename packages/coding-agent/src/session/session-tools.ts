@@ -3872,11 +3872,14 @@ export class SessionTools {
 	/**
 	 * Renders the head again when a fold since `previous` made it and no request has sent it: that fold
 	 * rendered memory that a cancelled turn has since given back, which the next request must not carry.
+	 * Decided in the serialized head work, after a fold still rendering when this is called has published.
 	 */
 	#refoldUnsentHeadSince(previous: CommittedHead | undefined): void {
-		const head = this.#currentHead();
-		if (!head || head === previous || this.#headSent(head)) return;
-		this.proposeHeadRefresh().catch(error => {
+		this.runToolRegistryMutation(async () => {
+			const head = this.#currentHead();
+			if (!head || head === previous || this.#headSent(head)) return;
+			await this.proposeHeadRefresh();
+		}).catch(error => {
 			logger.debug("Head refresh after a given-back memory recall failed", { error: String(error) });
 		});
 	}
