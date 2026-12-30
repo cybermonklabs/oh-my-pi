@@ -23,21 +23,49 @@ use std::{io, thread};
 const FAULTS: [libc::c_int; 6] =
 	[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS];
 
+/// Why [`spawn_helper`] ran nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum HelperError {
+	/// No thread was made (the OS's error: `EAGAIN` at the thread limit), or
+	/// the signals could not be blocked around its start. The calling
+	/// thread's mask is as it was.
+	#[error(transparent)]
+	NotStarted(io::Error),
+	/// The OS refused to give the calling thread its mask back: that thread
+	/// keeps every signal but [`FAULTS`] blocked, and the helper ended
+	/// without running its work.
+	#[error("signal mask not restored: {0}")]
+	MaskNotRestored(io::Error),
+}
+
+/// The OS error, as it came: a spawn reports it as the OS's refusal to run
+/// the program (its `raw_os_error`).
+impl From<HelperError> for io::Error {
+	fn from(err: HelperError) -> Self {
+		match err {
+			HelperError::NotStarted(err) | HelperError::MaskNotRestored(err) => err,
+		}
+	}
+}
+
 /// Spawn `f` on a thread `builder` describes, with every signal but
 /// [`FAULTS`] blocked there.
 ///
 /// The mask is set in the calling thread around the spawn, which the new
 /// thread inherits, so no signal reaches it before it runs. It goes back
 /// through `crate::sys::restore_mask`, which keeps a block of glibc's
-/// signals 32 and 33.
+/// signals 32 and 33. The thread runs `f` only once the calling thread has
+/// its mask back: where that is refused, it ends without running `f`, so
+/// no caller's fallback does the work a second time.
 ///
 /// # Errors
 ///
-/// When the thread cannot be created.
-pub fn spawn_helper<F, T>(builder: thread::Builder, f: F) -> io::Result<thread::JoinHandle<T>>
+/// [`HelperError::NotStarted`] when the thread cannot be created or the
+/// signals cannot be blocked; [`HelperError::MaskNotRestored`] when the
+/// calling thread cannot get its mask back.
+pub fn spawn_helper<F>(builder: thread::Builder, f: F) -> Result<(), HelperError>
 where
-	F: FnOnce() -> T + Send + 'static,
-	T: Send + 'static,
+	F: FnOnce() + Send + 'static,
 {
 	#[cfg(unix)]
 	{
@@ -47,22 +75,36 @@ where
 		let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
 		// SAFETY: both sets are valid for the calls, and each signal number
 		// is a valid one.
-		unsafe {
+		let rc = unsafe {
 			libc::sigfillset(&raw mut blocked);
 			for sig in FAULTS {
 				libc::sigdelset(&raw mut blocked, sig);
 			}
-			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old)
+		};
+		// Refused: no thread starts with the signals open.
+		if rc != 0 {
+			return Err(HelperError::NotStarted(io::Error::from_raw_os_error(rc)));
 		}
-		let spawned = builder.spawn(f);
-		if let Err(refused) = crate::sys::restore_mask(&old) {
-			crate::sys::mask_not_restored(&refused);
+		let (open, gate) = std::sync::mpsc::sync_channel::<()>(1);
+		let spawned = builder.spawn(move || {
+			if gate.recv().is_ok() {
+				f();
+			}
+		});
+		match crate::sys::restore_mask(&old) {
+			// `open` goes unsent: the thread, if made, ends.
+			Err(refused) => Err(HelperError::MaskNotRestored(refused)),
+			Ok(()) => {
+				// Fails only where no thread was made, to take it.
+				let _ = open.send(());
+				spawned.map(drop).map_err(HelperError::NotStarted)
+			},
 		}
-		spawned
 	}
 	#[cfg(not(unix))]
 	{
-		builder.spawn(f)
+		builder.spawn(f).map(drop).map_err(HelperError::NotStarted)
 	}
 }
 
@@ -73,16 +115,16 @@ mod tests {
 	/// A helper thread blocks the shell's signals and none a fault raises.
 	#[test]
 	fn a_helper_thread_blocks_the_shells_signals_but_not_the_fault_signals() {
-		let mask = spawn_helper(thread::Builder::new(), || {
+		let (sent, mask) = std::sync::mpsc::channel();
+		spawn_helper(thread::Builder::new(), move || {
 			// SAFETY: plain data, filled by pthread_sigmask.
 			let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
 			// SAFETY: a null new set only reads the thread's mask.
 			unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask) };
-			mask
+			let _ = sent.send(mask);
 		})
-		.expect("spawn a helper thread")
-		.join()
-		.expect("the helper thread returns");
+		.expect("spawn a helper thread");
+		let mask = mask.recv().expect("the helper thread sends its mask");
 		// SAFETY: `mask` was filled by pthread_sigmask.
 		let blocked = |sig| unsafe { libc::sigismember(&raw const mask, sig) } == 1;
 		for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGWINCH, libc::SIGCHLD] {

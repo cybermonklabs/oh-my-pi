@@ -3369,7 +3369,10 @@ mod refused_calls {
 		io,
 		ops::Range,
 		ptr,
-		sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+		sync::{
+			atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+			mpsc::RecvTimeoutError,
+		},
 		thread,
 		time::{Duration, Instant},
 	};
@@ -4412,6 +4415,62 @@ mod refused_calls {
 			(ran.result, ran.mask, status, stderr.as_str()),
 			((Ok(super::ExitStatus::Exited(0)), Err(Some(libc::ENOTTY))), THREAD_MASK, Some(0), ""),
 			"the spawn and the handover, the thread's mask, then the next command"
+		);
+	}
+
+	/// The start of a helper thread (`crate::sys::thread::spawn_helper`)
+	/// whose work sends on a channel, and the channel's answer within
+	/// [`SETTLE`]: `Ok` where the work ran, `Disconnected` where the thread
+	/// dropped it unrun.
+	fn helper_ran() -> (io::Result<()>, Result<(), RecvTimeoutError>) {
+		let (done, ran) = std::sync::mpsc::channel::<()>();
+		let started = crate::sys::thread::spawn_helper(thread::Builder::new(), move || {
+			let _ = done.send(());
+		})
+		.map_err(io::Error::from);
+		(started, ran.recv_timeout(SETTLE))
+	}
+
+	/// Failure mode: a helper thread (`crate::sys::thread::spawn_helper`)
+	/// cannot give the starting thread its mask back ([`refuse_restore`]),
+	/// and starts anyway: the starting thread keeps every signal but the
+	/// fault signals blocked while the helper's work goes on, and a caller's
+	/// fallback for a failed start would do that work a second time. The
+	/// start fails with the error, and the helper drops its work unrun.
+	#[test]
+	fn a_refused_return_of_the_mask_fails_a_helpers_start_before_its_work() {
+		if !alone("a_refused_return_of_the_mask_fails_a_helpers_start_before_its_work") {
+			return;
+		}
+		let syscall = libc_syscall();
+		let started = under(false, |stack| refuse_restore(stack, syscall), helper_ran);
+		assert_ne!(
+			started.mask & (1 << (libc::SIGINT - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask after the helper's start"
+		);
+		let (start, work) = started.result;
+		assert_eq!(
+			(start.as_ref().err().and_then(io::Error::raw_os_error), work),
+			(Some(REFUSED), Err(RecvTimeoutError::Disconnected)),
+			"the helper's start ({start:?}), then its work"
+		);
+	}
+
+	/// Control for the row above: the same filter with calls only from the
+	/// first page refuses nothing, so the helper starts, its work runs, and
+	/// the starting thread gets its mask back.
+	#[test]
+	fn a_helper_whose_mask_comes_back_runs_its_work() {
+		if !alone("a_helper_whose_mask_comes_back_runs_its_work") {
+			return;
+		}
+		let started = under(false, |stack| refuse_restore(stack, 0..4096), helper_ran);
+		let (start, work) = started.result;
+		assert_eq!(
+			(start.as_ref().map_err(io::Error::raw_os_error), work, started.mask),
+			(Ok(&()), Ok(()), THREAD_MASK),
+			"the helper's start, its work, and the starting thread's mask"
 		);
 	}
 

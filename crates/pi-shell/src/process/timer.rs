@@ -53,8 +53,9 @@ impl Timers {
 		st.slots.insert(id, Arc::clone(&slot));
 		st.heap.push(Reverse((at, id)));
 		if !st.started {
-			st.started = true;
 			let shared = Arc::clone(&self.0);
+			// A helper that cannot start (or cannot give this thread its
+			// mask back) panics here: no timer would ever fire.
 			crate::sys::thread::spawn_helper(
 				thread::Builder::new().name("shell-timers".into()),
 				move || {
@@ -62,6 +63,7 @@ impl Timers {
 				},
 			)
 			.expect("spawning the timer thread");
+			st.started = true;
 		}
 		drop(st);
 		self.0.cv.notify_one();

@@ -337,8 +337,10 @@ impl<T: Send + 'static> Threaded<T> {
 			},
 		);
 		match spawned {
-			Ok(_) => FsPoll::Pending(Box::new(Self(slot))),
-			Err(e) => FsPoll::Ready(Err(e)),
+			Ok(()) => FsPoll::Pending(Box::new(Self(slot))),
+			// A refused return of this thread's mask included: the lookup
+			// fails with the error, and nothing runs it.
+			Err(e) => FsPoll::Ready(Err(e.into())),
 		}
 	}
 }

@@ -136,11 +136,13 @@ pub(crate) fn restore_mask(old: &libc::sigset_t) -> std::io::Result<()> {
 static UNREPORTED_MASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Record `err`, a refused return of the calling thread's mask that its
-/// caller has no way to report (the job control's terminal handovers, whose
-/// errors it ignores). That thread keeps signals blocked, so a trap of one
-/// may never run: the engine fails its next command with the error
-/// ([`take_unreported_mask`]). Process-wide, as the engine's work moves
-/// between threads.
+/// caller has no way to report: the job control's terminal handovers
+/// (`tty::set_foreground`, whose errors it ignores), and a spawned
+/// program's waiter or kill, handed to a helper thread from a poll or a
+/// drop (`spawn::unix`'s `unpark` and `escalate_at`). That thread keeps
+/// signals blocked, so a trap of one may never run: the engine fails its
+/// next command with the error ([`take_unreported_mask`]). Process-wide, as
+/// the engine's work moves between threads.
 #[cfg(unix)]
 pub(crate) fn mask_not_restored(err: &std::io::Error) {
 	let errno = err

@@ -98,6 +98,7 @@ use crate::{
 		proc::{self, ProcInfo, ProcState},
 		pump::{Feed, Pump, Pumps},
 		rlimit,
+		thread::HelperError,
 	},
 };
 
@@ -135,8 +136,9 @@ static IDLE: Mutex<Vec<Arc<Mailbox>>> = Mutex::new(Vec::new());
 
 /// Wait for the exit of `pid` on a parked waiter, or a new one: it records
 /// the status in `tracker` and reaps the process when nobody holds its
-/// `ExtProc` any more.
-fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()> {
+/// `ExtProc` any more. A new waiter that cannot start, or cannot give this
+/// thread its mask back, waits for nothing.
+fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> Result<(), HelperError> {
 	let parked = IDLE.lock().pop();
 	if let Some(mb) = parked {
 		*mb.job.lock() = Some((pid, tracker, shared));
@@ -151,7 +153,6 @@ fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()>
 			.stack_size(SMALL_STACK),
 		move || waiter(&mb),
 	)
-	.map(drop)
 }
 
 /// A waiter thread: wait for each external handed to `mb`, park in
@@ -1048,11 +1049,12 @@ fn started(
 	#[cfg(not(target_os = "linux"))]
 	let parked = false;
 	if !parked && let Err(e) = watch(pid, Arc::clone(&tracker), Arc::clone(shared)) {
-		// Without a waiter nobody would observe the exit: undo the spawn
-		// (the child is unreaped, so its scope is still ours).
+		// Without a waiter nobody would observe the exit, and where this
+		// thread could not get its mask back it keeps the helper's: undo
+		// the spawn (the child is unreaped, so its scope is still ours).
 		let _ = scope.signal(Signal::Kill);
 		shared.state.reap(pid);
-		return Err(e);
+		return Err(e.into());
 	}
 	Ok(Box::new(UnixProc {
 		pid,
@@ -2756,12 +2758,18 @@ impl UnixProc {
 	}
 
 	/// Hand the process to a waiter thread (it reaps when abandoned); wait
-	/// here when no thread can be started.
+	/// here when no thread can be started. A poll or a drop has no error to
+	/// return: a refused return of this thread's mask is recorded for the
+	/// engine to report (`crate::sys::mask_not_restored`).
 	fn unpark(&mut self) {
 		crate::sys::park::exits::forget(self.pid);
 		if self.pidfd.take().is_some()
-			&& watch(self.pid, Arc::clone(&self.tracker), Arc::clone(&self.shared)).is_err()
+			&& let Err(unwatched) =
+				watch(self.pid, Arc::clone(&self.tracker), Arc::clone(&self.shared))
 		{
+			if let HelperError::MaskNotRestored(refused) = &unwatched {
+				crate::sys::mask_not_restored(refused);
+			}
 			let status = wait_exit(self.pid, &self.tracker);
 			if self.tracker.exited(status) {
 				self.shared.state.reap(self.pid);
@@ -2880,7 +2888,9 @@ impl Drop for UnixProc {
 }
 
 /// [`escalate`] on a thread of its own; at once when no thread can be
-/// started (KILL now rather than never).
+/// started (KILL now rather than never). A drop has no error to return: a
+/// refused return of this thread's mask is recorded for the engine to
+/// report (`crate::sys::mask_not_restored`).
 fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, journal: Journal) {
 	let waiter = Arc::clone(tracker);
 	let fallback = journal.clone();
@@ -2890,7 +2900,10 @@ fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, journal: 
 			.stack_size(SMALL_STACK),
 		move || escalate(&waiter, scope, kill_at, &journal),
 	);
-	if started.is_err() {
+	if let Err(unstarted) = started {
+		if let HelperError::MaskNotRestored(refused) = &unstarted {
+			crate::sys::mask_not_restored(refused);
+		}
 		let now = Instant::now();
 		tracker.lock().schedule_kill(now);
 		escalate(tracker, scope, now, &fallback);
