@@ -756,12 +756,12 @@ impl GitRepo {
 	pub fn worktree_reclaim_abandoned(&self, path: &Path) -> Result<Vec<String>> {
 		let common = &self.info().common_dir;
 		sweep_moved_registrations(common);
-		sweep_stale_staged_registrations(common);
+		let swept = sweep_stale_staged_registrations(common);
 		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
-			return Ok(Vec::new());
+			return Ok(swept);
 		};
 		let target = resolve_leaf(path);
-		let mut notes = Vec::new();
+		let mut notes = swept;
 		for entry in entries {
 			let admin = entry?.path();
 			if registered_tree(&admin).is_some_and(|tree| resolve_leaf(&tree) == target)
@@ -2935,6 +2935,32 @@ const STAGED_REGISTRATION: &str = "omp-adding-worktree-";
 /// killed add left: a live add moves its own into `worktrees/` at once.
 const STALE_STAGED_REGISTRATION: std::time::Duration = std::time::Duration::from_hours(1);
 
+/// A name for a registration this process stages: [`STAGED_REGISTRATION`],
+/// then the pid, the time and a count, all digits. It is as short whatever
+/// the tree's name, so a tree name as long as the filesystem allows still
+/// stages, and the sweep can tell it from any other name
+/// ([`staging_process`]).
+fn staged_registration_name() -> String {
+	static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let stamp = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |since| since.as_nanos());
+	let count = STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	format!("{STAGED_REGISTRATION}{}-{stamp}-{count}", std::process::id())
+}
+
+/// The process that staged the registration `name` names, when `name` is
+/// one [`staged_registration_name`] gives.
+fn staging_process(name: &str) -> Option<u32> {
+	let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+	let mut fields = name.strip_prefix(STAGED_REGISTRATION)?.split('-');
+	let pid = fields.next().filter(|&field| digits(field))?;
+	let well_formed = fields.next().is_some_and(digits)
+		&& fields.next().is_some_and(digits)
+		&& fields.next().is_none();
+	if well_formed { pid.parse().ok() } else { None }
+}
+
 /// Makes the registration `admin`, an entry of `common`'s `worktrees/`,
 /// appear there already holding `locked`. Git's `worktree prune` removes at
 /// once a registration that has neither `locked` nor `gitdir`, and git from
@@ -2945,15 +2971,13 @@ const STALE_STAGED_REGISTRATION: std::time::Duration = std::time::Duration::from
 /// anything at `admin` fails it with `AlreadyExists`. A prune that leaves
 /// `worktrees/` empty removes the directory (git's
 /// `delete_worktrees_dir_if_empty`), so it is made again once. On a failure
-/// the staged registration is removed.
+/// the staged registration is removed. Where no such rename is to be had
+/// (the rename fails with `EINVAL`, `ENOSYS` or `ENOTSUP`, as on NFS or
+/// CIFS, or the system has none), the registration is made in place
+/// instead ([`make_registration_in_place`]), and there the prune window is
+/// only as small as git's own.
 fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result<()> {
-	let name = admin
-		.file_name()
-		.map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-	let stamp = std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.map_or(0, |since| since.as_nanos());
-	let staged = common.join(format!("{STAGED_REGISTRATION}{name}-{}-{stamp}", std::process::id()));
+	let staged = common.join(staged_registration_name());
 	fs::create_dir(&staged)?;
 	let mut published =
 		fs::write(staged.join("locked"), locked).and_then(|()| rename_no_replace(&staged, admin));
@@ -2964,7 +2988,12 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 	{
 		published = fs::create_dir_all(root).and_then(|()| rename_no_replace(&staged, admin));
 	}
-	if published.is_err() {
+	if let Err(err) = &published
+		&& err.kind() == io::ErrorKind::Unsupported
+	{
+		let _ = fs::remove_dir_all(&staged);
+		published = make_registration_in_place(admin, locked);
+	} else if published.is_err() {
 		let _ = fs::remove_dir_all(&staged);
 	}
 	published?;
@@ -2973,19 +3002,50 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 	Ok(())
 }
 
-/// Renames `from` to `to` unless something is at `to`, which fails with
-/// `AlreadyExists` and changes nothing. Linux and macOS check and rename in
-/// one step. Elsewhere, and on a filesystem that cannot (`EINVAL`), `to` is
-/// checked first; something made there between the check and the rename
-/// then meets the system's own rename, which on POSIX replaces an empty
-/// directory.
+/// The fallback of [`publish_registration`] where no rename replaces
+/// nothing: on Linux and macOS a rename that fails with `EINVAL`, `ENOSYS`
+/// or `ENOTSUP` (NFS, CIFS), and every system other than Linux, macOS and
+/// Windows. It makes the registration `admin` in place and locks it at
+/// once, git's own order. `mkdir` takes the name and replaces nothing, so
+/// an entry another registrar makes there fails it with `AlreadyExists`
+/// and stays as it was (the row
+/// `a_publish_without_an_exclusive_rename_keeps_an_entry_made_at_that_moment`).
+/// The limit, there only: a prune between the `mkdir` and the `locked`
+/// write can still remove the registration, so the prune window is as
+/// small as the one git's own `git worktree add` leaves, no smaller. The
+/// add then fails with `NotFound`; it is not left unlocked.
+fn make_registration_in_place(admin: &Path, locked: &str) -> io::Result<()> {
+	#[cfg(test)]
+	test_hooks::before_fallback_publish(admin);
+	let mut made = fs::create_dir(admin);
+	if let Err(err) = &made
+		&& err.kind() == io::ErrorKind::NotFound
+		&& let Some(root) = admin.parent()
+	{
+		made = fs::create_dir_all(root).and_then(|()| fs::create_dir(admin));
+	}
+	made?;
+	fs::write(admin.join("locked"), locked).inspect_err(|_| {
+		let _ = fs::remove_dir(admin);
+	})
+}
+
+/// Renames `from` to `to` in one step that replaces nothing: anything at
+/// `to` fails it with `AlreadyExists` and changes nothing. That is
+/// `renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
+/// `RENAME_EXCL` on macOS and `MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` on Windows. Where the filesystem has no such
+/// rename (the call fails with `EINVAL`, `ENOSYS` or `ENOTSUP`, as on NFS or
+/// CIFS) or the system has none, it fails with `Unsupported` and changes
+/// nothing: a check and then a rename would replace an empty directory
+/// another registrar made between the two.
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 	#[cfg(test)]
-	let exclusive = !test_hooks::exclusive_rename_unsupported();
-	#[cfg(not(test))]
-	let exclusive = true;
+	if test_hooks::exclusive_rename_unsupported() {
+		return Err(io::ErrorKind::Unsupported.into());
+	}
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
-	if exclusive {
+	{
 		use std::os::unix::ffi::OsStrExt;
 		let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
 		let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
@@ -2993,24 +3053,20 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 			return Ok(());
 		}
 		let err = io::Error::last_os_error();
-		if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
-			return Err(err);
+		if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
+			return Err(io::Error::new(io::ErrorKind::Unsupported, err));
 		}
+		Err(err)
 	}
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	let _ = exclusive;
-	if fs::symlink_metadata(to).is_ok() {
-		return Err(io::ErrorKind::AlreadyExists.into());
+	#[cfg(windows)]
+	{
+		rename_exclusive(from, to)
 	}
-	#[cfg(test)]
-	test_hooks::before_fallback_publish(to);
-	fs::rename(from, to).map_err(|err| {
-		if fs::symlink_metadata(to).is_ok() {
-			io::Error::new(io::ErrorKind::AlreadyExists, err)
-		} else {
-			err
-		}
-	})
+	#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+	{
+		let _ = (from, to);
+		Err(io::ErrorKind::Unsupported.into())
+	}
 }
 
 /// `renameat2` with `RENAME_NOREPLACE`: `EEXIST` when anything is at `to`.
@@ -3037,31 +3093,140 @@ fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> libc::c_int {
 	unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) }
 }
 
-/// Deletes the registrations earlier adds staged more than
-/// [`STALE_STAGED_REGISTRATION`] ago and never moved into `worktrees/` (a
-/// kill between the two). Git never reads them; a fresh one is a live add's,
-/// and stays. A failure is left for the next add.
-fn sweep_stale_staged_registrations(common: &Path) {
+/// `MoveFileExW` with no flag, so neither a replace nor a copy:
+/// `ERROR_ALREADY_EXISTS` when anything is at `to`.
+#[cfg(windows)]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+	use std::os::windows::ffi::OsStrExt;
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+	}
+	let wide = |path: &Path| {
+		path
+			.as_os_str()
+			.encode_wide()
+			.chain([0])
+			.collect::<Vec<u16>>()
+	};
+	let (from, to_wide) = (wide(from), wide(to));
+	// SAFETY: both pointers are live NUL-terminated wide paths, and no flag
+	// lets the move replace anything.
+	if unsafe { MoveFileExW(from.as_ptr(), to_wide.as_ptr(), 0) } != 0 {
+		return Ok(());
+	}
+	let err = io::Error::last_os_error();
+	// The move failed and changed nothing; what is at `to` is why.
+	if err.kind() != io::ErrorKind::AlreadyExists && fs::symlink_metadata(to).is_ok() {
+		return Err(io::Error::new(io::ErrorKind::AlreadyExists, err));
+	}
+	Err(err)
+}
+
+/// Removes what earlier adds staged and never moved into `worktrees/` (a
+/// kill between the two), and returns notes naming each entry it removed or
+/// kept. An entry goes only when it is an add's staging: named as
+/// [`staged_registration_name`] names one, a directory holding `locked`
+/// alone or nothing, older than [`STALE_STAGED_REGISTRATION`], of a process
+/// that has ended ([`process_has_ended`]). Anything else whose name starts
+/// with [`STAGED_REGISTRATION`] stays, named in the notes; a fresh staging,
+/// a live add's, stays unnamed.
+fn sweep_stale_staged_registrations(common: &Path) -> Vec<String> {
+	let mut notes = Vec::new();
 	let Ok(entries) = fs::read_dir(common) else {
-		return;
+		return notes;
 	};
 	for entry in entries.filter_map(std::result::Result::ok) {
-		let stale = entry
-			.metadata()
-			.and_then(|meta| meta.modified())
+		let name = entry.file_name();
+		let name = name.to_string_lossy();
+		if !name.starts_with(STAGED_REGISTRATION) {
+			continue;
+		}
+		let path = entry.path();
+		let Some(pid) = staging_process(&name) else {
+			notes.push(format!(
+				"kept {}: its name starts as an add's staged registration's does, but no add staged it",
+				path.display()
+			));
+			continue;
+		};
+		// Gone since the listing: a live add moved it in.
+		let Ok(meta) = fs::symlink_metadata(&path) else {
+			continue;
+		};
+		let stale = meta
+			.modified()
 			.ok()
 			.and_then(|at| at.elapsed().ok())
 			.is_some_and(|age| age > STALE_STAGED_REGISTRATION);
-		if stale
-			&& entry.file_type().is_ok_and(|kind| kind.is_dir())
-			&& entry
-				.file_name()
-				.to_string_lossy()
-				.starts_with(STAGED_REGISTRATION)
-		{
-			let _ = fs::remove_dir_all(entry.path());
+		if !stale {
+			continue;
 		}
+		if !meta.is_dir() || !holds_a_lock_alone(&path) {
+			notes.push(format!(
+				"kept {}: named as an add's staged registration, but it holds what no add stages",
+				path.display()
+			));
+			continue;
+		}
+		if !process_has_ended(pid) {
+			notes.push(format!(
+				"kept {}: a registration process {pid} staged over an hour ago; it still runs",
+				path.display()
+			));
+			continue;
+		}
+		let removed = match fs::remove_file(path.join("locked")) {
+			Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+			_ => fs::remove_dir(&path),
+		};
+		notes.push(match removed {
+			Ok(()) => format!(
+				"removed {}: a registration process {pid}, now ended, staged and never moved into \
+				 worktrees/",
+				path.display()
+			),
+			Err(err) => format!(
+				"could not remove {}, a registration process {pid}, now ended, staged and never moved \
+				 into worktrees/: {err}",
+				path.display()
+			),
+		});
 	}
+	notes
+}
+
+/// Whether the directory `dir` holds the file `locked` alone, or nothing:
+/// what an add stages.
+fn holds_a_lock_alone(dir: &Path) -> bool {
+	fs::read_dir(dir).is_ok_and(|mut entries| {
+		entries.all(|entry| {
+			entry.is_ok_and(|entry| {
+				entry.file_name() == "locked" && entry.file_type().is_ok_and(|kind| kind.is_file())
+			})
+		})
+	})
+}
+
+/// Whether process `pid` has ended: `kill` with no signal finds no such
+/// process. One that exists, or that this process may not signal, runs.
+#[cfg(unix)]
+fn process_has_ended(pid: u32) -> bool {
+	let Ok(pid) = libc::pid_t::try_from(pid) else {
+		return false;
+	};
+	if pid <= 0 {
+		return false;
+	}
+	// SAFETY: signal 0 sends nothing; it only checks that the process exists.
+	let status = unsafe { libc::kill(pid, 0) };
+	status == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Elsewhere no such check is made, and the age alone decides.
+#[cfg(not(unix))]
+const fn process_has_ended(_pid: u32) -> bool {
+	true
 }
 
 /// Prefix of a registration a reclaim moved out of `worktrees/` before
@@ -5014,8 +5179,9 @@ mod tests {
 	fn a_reclaim_deletes_only_stale_staged_registrations() {
 		let (_temp, repo) = fixture();
 		let common = repo.info().common_dir.clone();
-		let stale = common.join(format!("{STAGED_REGISTRATION}wt-123-456"));
-		let fresh = common.join(format!("{STAGED_REGISTRATION}wt-123-789"));
+		let ended = ended_pid();
+		let stale = common.join(format!("{STAGED_REGISTRATION}{ended}-1-0"));
+		let fresh = common.join(format!("{STAGED_REGISTRATION}{ended}-2-0"));
 		for staged in [&stale, &fresh] {
 			fs::create_dir(staged).unwrap();
 			fs::write(staged.join("locked"), LOCK_WHILE_ADDING).unwrap();
@@ -5025,16 +5191,18 @@ mod tests {
 			- std::time::Duration::from_secs(60);
 		fs::File::open(&stale).unwrap().set_modified(then).unwrap();
 		let trees = tempfile::tempdir().unwrap();
-		assert!(
-			repo
-				.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
-				.unwrap()
-				.is_empty()
-		);
+		let notes = repo
+			.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+			.unwrap();
 		assert!(!stale.exists(), "a stale staged registration was left behind");
 		assert!(
 			fresh.join("locked").is_file(),
 			"a fresh staged registration, a live add's, was removed"
+		);
+		let shown = stale.display().to_string();
+		assert!(
+			notes.len() == 1 && notes[0].contains(&shown),
+			"the reclaim did not name what it removed, and that alone: {notes:?}"
 		);
 	}
 
