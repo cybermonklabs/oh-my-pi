@@ -10,10 +10,10 @@
 # change, the same check runs at the tree's upstream base: the merge base of the tree and upstream's
 # main, fetched here (upstream is public; the checkout holds the fork's whole history without
 # blobs, and upstream comes in the same way). sc.py rustfmt reads a place as upstream's own (KNOWN)
-# when the lines it rewrites are lines the fork left as they are (`git diff -U0` from the base maps
-# them) and the base's run fails the same run at the lines they map to; a place a fork change
-# brought reads FAIL; one in a file the base's run did not check (rustfmt's own -v names each file
-# it checks) stays unsorted (UNKNOWN).
+# when the lines it rewrites are lines the fork left as they are (`git diff -U0 --minimal` from the
+# base maps them) and the base's run fails the same run at the lines they map to; a place a fork
+# change brought reads FAIL; one in a file the base's run did not check (rustfmt's own -v names each
+# file it checks) stays unsorted (UNKNOWN).
 #
 # SC_PLANT=rustfmt first appends sc.py's planted function to the first target root of each
 # workspace in the tree (the row's control: a fork-side place each unit must name). The verdicts
@@ -60,9 +60,9 @@ for m in "${manifests[@]}"; do
 done
 
 # The upstream base (upstream-base.sh), only when some workspace has places to sort, and the fork's
-# changes from it (`git diff -U0` of the base and the tree as checked, plant and all) in each file
-# with places, headed by the path as rustfmt printed it: a place on lines the fork left as they are
-# maps to its line at the base.
+# changes from it (`git diff -U0 --minimal` of the base and the tree as checked, plant and all) in
+# each file with places, headed by the path as rustfmt printed it: a place on lines the fork left as
+# they are maps to its line at the base.
 base=- base_tree=$SC/upstream-base setup=$logs/rustfmt-upstream-base.log fork=$logs/rustfmt-fork.diff
 if [ "$places" = 1 ]; then
 	if b=$(upstream_base "$SC_TREE" "$base_tree" "$setup"); then

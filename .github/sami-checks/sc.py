@@ -3695,6 +3695,47 @@ def selftest():
     r = fr(roots + wrap, 1, base=at_base, bex="1", fork=diff(("sdk/w/src/lib.rs", []), only=True))
     check("rustfmt: a place in a file the fork's diff does not name is unsorted",
           (r["status"], r["unsorted_places"]), ("UNKNOWN", [wrapped + " (no diff of sdk/w/src/a.rs from the upstream base)"]))
+    # The fork's diff is git's minimal one (upstream-base.sh fork_diff, `git diff -U0 --minimal`). Past
+    # 256 steps of edit cost git's default diff cuts its search at the furthest path, which can pair
+    # lines the fork left with lines it added: in a composition with a member that added lines earlier
+    # in host.rs (0a8060a6), upstream's run in a struct literal after a destructure the fork wrote as a
+    # block read as the fork's. Generated here: 125 pairs of lines the fork swapped, that destructure
+    # and literal, then 260 more swapped pairs. The control: git's default diff of the same files
+    # removes the literal's first line, so the row can fail on this git.
+    fd_repo = tempfile.mkdtemp(prefix="fork-diff-", dir=d)
+    fd_fields = ["name", "argv", "env", "cwd", "stdio", "fds", "fs", "cancel", "commands", "reported_error"]
+    fd_name = "\t\t\tname: if name.is_empty() { default_name.to_string() } else { name },"
+
+    def fd_swapped(tag, n):
+        lines = [f"\tlet {tag}{i} = {i};" for i in range(2 * n)]
+        return lines, [lines[i ^ 1] for i in range(2 * n)]
+
+    def fd_literal(fork):
+        head = (["\t\tlet Self {"] + [f"\t\t\t{f}," for f in fd_fields + ["too_long"]] + ["\t\t} = self;"]) if fork else \
+            ["\t\tlet Self { " + ", ".join(fd_fields) + " } = self;"]
+        return head + ["\t\tOpened {", fd_name] + [f"\t\t\t{f}," for f in fd_fields[1:]] + (["\t\t\ttoo_long,"] if fork else []) + ["\t\t}"]
+
+    (fd_b1, fd_f1), (fd_b2, fd_f2) = fd_swapped("a", 125), fd_swapped("z", 260)
+    fd_base, fd_tree = fd_b1 + fd_literal(False) + fd_b2, fd_f1 + fd_literal(True) + fd_f2
+    fd_git = ["git", "-C", fd_repo, "-c", "user.name=selftest", "-c", "user.email=selftest@invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", fd_repo], check=True)
+    open(os.path.join(fd_repo, "x.rs"), "w").write("\n".join(fd_base) + "\n")
+    subprocess.run(fd_git + ["add", "x.rs"], check=True)
+    fd_sha = subprocess.run(fd_git + ["commit-tree", "-m", "base", subprocess.run(fd_git + ["write-tree"], capture_output=True, text=True,
+                                                                                   check=True).stdout.strip()],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    open(os.path.join(fd_repo, "x.rs"), "w").write("\n".join(fd_tree) + "\n")
+    fd_out = os.path.join(d, "fork-diff-minimal.diff")
+    fd_run = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1" && fork_diff "$2" "$3" "$4" "$5" x.rs', "fork-diff",
+                             os.path.join(os.path.dirname(os.path.abspath(__file__)), "upstream-base.sh"), fd_repo, fd_sha, fd_out,
+                             os.path.join(d, "fork-diff-minimal.log")], capture_output=True, text=True)
+    fd_default = write("fork-diff-default.diff", "### x.rs\n" + subprocess.run(fd_git + ["diff", "-U0", "--no-color", fd_sha, "--", "x.rs"],
+                                                                              capture_output=True, text=True).stdout)
+    fd_n = fd_base.index(fd_name) + 1
+    fd_got = (read_fork_diff(fd_out) or {}).get("x.rs")
+    check("rustfmt: the fork's diff is git's minimal one: upstream's line after lines a long default diff pairs wrongly stays the base's",
+          (fd_run.returncode, None if fd_got is None else base_kept(fd_got, fd_n, fd_n), base_kept(read_fork_diff(fd_default)["x.rs"], fd_n, fd_n)),
+          (0, True, False))
     # A run the base passes on lines the fork left, in a file with items rustfmt skips there: the
     # base's check did not read those items, so the run is unsorted, not the fork's.
     open(os.path.join(fbase, "sdk", "w", "src", "a.rs"), "w").write("#[rustfmt::skip]\nfn x() {}\n")
@@ -7564,9 +7605,9 @@ def read_rustfmt(log, tree):
 def read_fork_diff(path):
     """rustfmt.sh's record of the fork's changes from the upstream base: for each file with places, a
     `### <path>` line (the path as rustfmt printed it, relative to the tree) and then the hunk headers
-    of `git diff -U0 <base> -- <that file>`. {file: [(base start, base count, tree start, tree
-    count), ...]}, or None when it cannot be read. A file with no hunk is the base's, unchanged; a
-    file it does not name was not read."""
+    of `git diff -U0 --minimal <base> -- <that file>` (upstream-base.sh fork_diff). {file: [(base
+    start, base count, tree start, tree count), ...]}, or None when it cannot be read. A file with no
+    hunk is the base's, unchanged; a file it does not name was not read."""
     lines = read_lines(path)
     if lines is None:
         return None

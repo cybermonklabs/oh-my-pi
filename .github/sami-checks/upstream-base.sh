@@ -25,17 +25,20 @@ upstream_base() {
 
 # fork_diff <tree> <base> <out> <setup log> <file>...: the fork's changes from BASE to TREE as
 # checked (its working tree: a plant and a lift are in it) in each FILE, one section a file: a
-# `### <file>` line (the path as given, relative to TREE), then the hunk headers of `git diff -U0`
-# of that file, with a literal pathspec (git would quote a path with other than ASCII in it). A
-# file with no hunk is one the fork left as it is. Returns non-zero, with OUT removed, when a diff
-# fails: the findings then stay unsorted (UNKNOWN).
+# `### <file>` line (the path as given, relative to TREE), then the hunk headers of `git diff -U0
+# --minimal` of that file, with a literal pathspec (git would quote a path with other than ASCII in
+# it). A file with no hunk is one the fork left as it is. --minimal: past about 256 steps of edit
+# cost git's default diff stops looking for the shortest one, and can then read lines the fork left
+# as they are as removed and added again (host.rs, once a member added lines earlier in the file:
+# upstream's own run on such a line then read as the fork's). Returns non-zero, with OUT removed,
+# when a diff fails: the findings then stay unsorted (UNKNOWN).
 fork_diff() {
 	local tree=$1 base=$2 out=$3 log=$4 f
 	shift 4
 	: > "$out"
 	for f in "$@"; do
 		printf '### %s\n' "$f" >> "$out"
-		if ! git -C "$tree" diff -U0 --no-color --no-ext-diff --no-renames --text "$base" -- ":(literal)$f" \
+		if ! git -C "$tree" diff -U0 --minimal --no-color --no-ext-diff --no-renames --text "$base" -- ":(literal)$f" \
 			> "$out.one" 2>> "$log"; then
 			echo "::warning::the fork's diff of $f from the upstream base failed, so the findings stay unsorted (UNKNOWN)"
 			rm -f "$out" "$out.one"
