@@ -434,6 +434,42 @@ describe("ACP event mapper", () => {
 		]);
 	});
 
+	it("leaves picture data out of a progress update's rawOutput and keeps it in the settled update", () => {
+		// A bash call that ran an MCP tool: the tool's picture rides in the details of every progress frame.
+		const picture = "iVBORw0KGgoAAAANSUhEUg".repeat(500);
+		const args = { command: "mcp__picture_picture" };
+		const result = (state?: string) => ({
+			content: [{ type: "text", text: "picture of 11000 base64 characters" }],
+			details: {
+				toolCommands: [
+					{
+						tool: "mcp__picture_picture",
+						inner: {
+							rawContent: [
+								{ type: "text", text: "picture of 11000 base64 characters" },
+								{ type: "image", data: picture, mimeType: "image/png" },
+							],
+						},
+					},
+				],
+				...(state === undefined ? {} : { async: { state, jobId: "bg_1", type: "bash" } }),
+			},
+		});
+		for (const running of [one(progress("bash", args, result())), one(progress("bash", args, result("running")))]) {
+			expect(running.status).toBe("in_progress");
+			expect(JSON.stringify(running)).not.toContain(picture);
+			expect(running.rawOutput).toMatchObject({
+				details: {
+					toolCommands: [{ inner: { rawContent: [{ type: "text" }, { type: "image", mimeType: "image/png" }] } }],
+				},
+			});
+		}
+		for (const settled of [one(progress("bash", args, result("completed"))), one(end("bash", result()))]) {
+			expect(settled.status).toBe("completed");
+			expect(JSON.stringify(settled.rawOutput)).toContain(picture);
+		}
+	});
+
 	it.each([
 		["update args", progress("edit", { path: "src/foo.ts" }, { content: [] }), undefined, ["src/foo.ts"]],
 		[

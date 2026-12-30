@@ -220,11 +220,13 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				buildToolStartContent(event.toolName, event.args),
 				extractToolCallContent(event.partialResult, options),
 			);
+			const status = toolUpdateStatus(event.partialResult);
 			const update: SessionUpdate = {
 				sessionUpdate: "tool_call_update",
 				toolCallId: event.toolCallId,
-				status: toolUpdateStatus(event.partialResult),
-				rawOutput: event.partialResult,
+				status,
+				// Each progress frame repeats the pictures the call already has; the settled update carries them.
+				rawOutput: status === "in_progress" ? withoutMediaData(event.partialResult) : event.partialResult,
 			};
 			if (content.length > 0) {
 				update.content = content;
@@ -855,6 +857,33 @@ function toolUpdateStatus(partialResult: unknown): "in_progress" | "completed" |
 	const state = extractStringProperty<AsyncStateContainer>((details as AsyncJobContainer).async, "state");
 	if (state === "completed") return "completed";
 	return state === "failed" || state === "cancelled" ? "failed" : "in_progress";
+}
+
+/**
+ * `value` without the `data` of its picture and audio blocks, at any depth.
+ * Parts without such a block are shared, not copied.
+ */
+function withoutMediaData(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		let copy: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item = withoutMediaData(value[index]);
+			if (item !== value[index]) (copy ??= value.slice())[index] = item;
+		}
+		return copy ?? value;
+	}
+	if (typeof value !== "object" || value === null) return value;
+	const record = value as Record<string, unknown>;
+	if ((record.type === "image" || record.type === "audio") && typeof record.data === "string") {
+		const { data: _data, ...rest } = record;
+		return rest;
+	}
+	let copy: Record<string, unknown> | undefined;
+	for (const [key, item] of Object.entries(record)) {
+		const stripped = withoutMediaData(item);
+		if (stripped !== item) (copy ??= { ...record })[key] = stripped;
+	}
+	return copy ?? value;
 }
 
 function extractToolCallContent(value: unknown, options: AcpEventMapperOptions): ToolCallContent[] {

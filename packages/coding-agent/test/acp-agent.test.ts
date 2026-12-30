@@ -2952,6 +2952,48 @@ describe("ACP agent", () => {
 		finishPrompt();
 	});
 
+	it("sends a progress update's content only when it changed, and the settled update whole", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const picture = "iVBORw0KGgoAAAANSUhEUg".repeat(500);
+		const result = (text: string) => ({
+			content: [
+				{ type: "text", text },
+				{ type: "image", data: picture, mimeType: "image/png" },
+			],
+		});
+		const progress = (text: string) => ({
+			type: "tool_execution_update",
+			toolCallId: "tc-picture",
+			toolName: "picture",
+			args: {},
+			partialResult: result(text),
+		});
+		scriptPrompt(session, () => {
+			session.emit({ type: "tool_execution_start", toolCallId: "tc-picture", toolName: "picture", args: {} });
+			session.emit(progress("drawing"), progress("drawing"), progress("drawing"), progress("drawn"));
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "tc-picture",
+				toolName: "picture",
+				result: result("drawn"),
+				isError: false,
+			});
+			session.finishTurn();
+		});
+		await promptText(harness, sessionId, "draw");
+		const updates = updatesOf(harness, "tool_call_update", sessionId).filter(
+			update => update.toolCallId === "tc-picture",
+		);
+		expect(updates.map(update => [update.status, JSON.stringify(update).includes(picture)])).toEqual([
+			["in_progress", true],
+			["in_progress", false],
+			["in_progress", false],
+			["in_progress", true],
+			["completed", true],
+		]);
+		expect(updates[1]).not.toHaveProperty("content");
+	});
+
 	it("maps agent-busy rejections to a typed session_busy error instead of internalError", async () => {
 		const { harness, sessionId, session } = await openSession();
 		// An autonomous turn streams without an owning ACP promptTurn, so no implicit cancel fires.

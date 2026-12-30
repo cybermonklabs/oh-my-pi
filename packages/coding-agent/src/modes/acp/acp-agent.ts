@@ -447,6 +447,8 @@ type ManagedSessionRecord = {
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
+	/** The content of each open call's last progress update, as sent (JSON). */
+	progressContentById: Map<string, string>;
 	openToolCallIds: Set<string>;
 	/** Live terminal cards of bash calls; absent when the client cannot draw them. */
 	displayTerminals: AcpDisplayTerminals | undefined;
@@ -1760,6 +1762,7 @@ export class AcpAgent implements Agent {
 		const openToolCallIds = [...record.openToolCallIds];
 		record.openToolCallIds.clear();
 		record.toolArgsById.clear();
+		record.progressContentById.clear();
 		const notifyOpenTools = Promise.allSettled(
 			openToolCallIds.map(toolCallId =>
 				this.#connection.sessionUpdate({
@@ -2201,6 +2204,7 @@ export class AcpAgent implements Agent {
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
+			progressContentById: new Map(),
 			openToolCallIds: new Set(),
 			displayTerminals: undefined,
 			extensionsConfigured: false,
@@ -2393,6 +2397,9 @@ export class AcpAgent implements Agent {
 				record.openToolCallIds.delete(notification.update.toolCallId);
 			}
 			record.displayTerminals?.apply(event, notification.update, record.session.sessionManager.getCwd());
+			if (notification.update.sessionUpdate === "tool_call_update") {
+				this.#omitUnchangedProgressContent(record, notification.update);
+			}
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
 				record.displayTerminals?.announced(event.toolCallId);
@@ -2443,6 +2450,29 @@ export class AcpAgent implements Agent {
 				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
+		}
+	}
+
+	/**
+	 * Leave out the content of a progress update when the client already has
+	 * it from the call's last progress update: an update without `content`
+	 * keeps the shown content, and a tool's picture would otherwise go to the
+	 * client again with every progress frame. A settled update keeps its content.
+	 */
+	#omitUnchangedProgressContent(
+		record: ManagedSessionRecord,
+		update: Extract<SessionUpdate, { sessionUpdate: "tool_call_update" }>,
+	): void {
+		if (update.status !== "in_progress") {
+			record.progressContentById.delete(update.toolCallId);
+			return;
+		}
+		if (!update.content) return;
+		const content = JSON.stringify(update.content);
+		if (record.progressContentById.get(update.toolCallId) === content) {
+			delete update.content;
+		} else {
+			record.progressContentById.set(update.toolCallId, content);
 		}
 	}
 
@@ -2602,6 +2632,7 @@ export class AcpAgent implements Agent {
 		record.displayTerminals?.closeAll();
 		record.openToolCallIds.clear();
 		record.toolArgsById.clear();
+		record.progressContentById.clear();
 		// Keep the slot occupied until cancel cleanup finishes — `#runCancelCleanup`
 		// evicts the slot in its finally block once both flags say it's safe.
 		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
