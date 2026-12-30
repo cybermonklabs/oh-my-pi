@@ -72,3 +72,60 @@ test("FileLock taken with removeOnRelease removes its lock file as it is release
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+// If this regresses, a release whose lock file the filesystem refuses to remove says nothing, and the file stays
+// with no error naming it; or the release keeps the lock, so the path stays held.
+test.skipIf(process.platform === "win32")(
+	"FileLock taken with removeOnRelease lets go of its lock and throws, naming the file and the errno, when it cannot remove its file",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-native-lock-"));
+		const lockPath = path.join(root, "resource.lock");
+		try {
+			const owner = FileLock.tryAcquire(lockPath, { removeOnRelease: true });
+			const ownerAcquired = owner.acquired;
+			// The dir cannot be written, so its files cannot be removed.
+			await fs.chmod(root, 0o500);
+			const probe = path.join(root, "probe");
+			const writable = await Bun.write(probe, "").then(
+				() => true,
+				() => false,
+			);
+			if (writable)
+				throw new Error(`UNKNOWN: this user may write in ${root} at mode 0500, so no removal is refused`);
+
+			const released = (() => {
+				try {
+					owner.release();
+					return "released";
+				} catch (err) {
+					return err instanceof Error ? err.message : String(err);
+				}
+			})();
+
+			const afterRelease = {
+				fileKept: await Bun.file(lockPath).exists(),
+				held: FileLock.isHeld(lockPath),
+			};
+			// The file that stayed reads as not held, and the next holder takes it.
+			const next = FileLock.tryAcquire(lockPath);
+			const nextAcquired = next.acquired;
+			next.release();
+			expect({
+				ownerAcquired,
+				namesFileAndErrno: released.includes(`the lock file ${lockPath} could not be removed (EACCES: `),
+				saysReleased: released.includes("the lock is released"),
+				afterRelease,
+				nextAcquired,
+			}).toEqual({
+				ownerAcquired: true,
+				namesFileAndErrno: true,
+				saysReleased: true,
+				afterRelease: { fileKept: true, held: false },
+				nextAcquired: true,
+			});
+		} finally {
+			await fs.chmod(root, 0o700);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+);

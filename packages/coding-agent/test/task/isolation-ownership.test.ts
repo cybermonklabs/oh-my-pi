@@ -9,7 +9,7 @@ import {
 	startTokenCommand,
 	takeIsolationSlot,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isFileLockHeld, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 const { IsoBackendKind } = natives;
@@ -247,4 +247,58 @@ describe("a slot's lease", () => {
 			afterNext: false,
 		});
 	});
+
+	// If this regresses, a slot whose lock file cannot be removed as its run gives it back keeps that file with no word
+	// of it, or the give-back throws and the run's cleanup stops there.
+	it.skipIf(process.platform === "win32")(
+		"warns with the lock file and the errno when it cannot remove that file, and lets the next run take the slot",
+		async () => {
+			using temp = TempDir.createSync("@omp-slot-lease-");
+			const slot = path.join(temp.path(), "slot");
+			const warned: unknown[] = [];
+			vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+				if (message.startsWith("isolation: the slot's lease is let go")) warned.push(fields);
+			});
+			const first = await takeIsolationSlot(slot, "Kept");
+			// The worktrees dir cannot be written, so the lock file in it cannot be removed.
+			await fs.chmod(temp.path(), 0o500);
+			let released: string;
+			try {
+				const writable = await Bun.write(path.join(temp.path(), "probe"), "").then(
+					() => true,
+					() => false,
+				);
+				if (writable) {
+					throw new Error(`UNKNOWN: this user may write in ${temp.path()} at mode 0500, so no removal is refused`);
+				}
+				try {
+					first.release();
+					released = "released";
+				} catch (err) {
+					released = String(err);
+				}
+			} finally {
+				await fs.chmod(temp.path(), 0o700);
+			}
+			const afterRelease = {
+				fileKept: (await fs.readdir(temp.path())).includes("slot.lock"),
+				held: isFileLockHeld(slot),
+			};
+			const next = await attempt(slot, "Next");
+
+			expect({ released, warned, afterRelease, next, afterNext: await fs.readdir(temp.path()) }).toEqual({
+				released: "released",
+				warned: [
+					{
+						dir: slot,
+						agentId: "Kept",
+						error: expect.stringContaining(`the lock file ${slot}.lock could not be removed (EACCES: `),
+					},
+				],
+				afterRelease: { fileKept: true, held: false },
+				next: "taken",
+				afterNext: [],
+			});
+		},
+	);
 });

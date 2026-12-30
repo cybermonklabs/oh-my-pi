@@ -311,4 +311,135 @@ describe("worktree clear task-isolation ownership", () => {
 			await holder?.release();
 		}
 	});
+
+	/** Whether `dir` is there. */
+	async function present(dir: string): Promise<boolean> {
+		return fs.stat(dir).then(
+			() => true,
+			() => false,
+		);
+	}
+
+	/** The error `clear` printed for `dir` in its last JSON document, if it printed one. */
+	function printedError(dir: string): string | undefined {
+		const report = JSON.parse(printed.at(-1) ?? "{}") as { results?: { path: string; error?: string }[] };
+		return report.results?.find(entry => entry.path === dir)?.error;
+	}
+
+	// If this regresses, `clear` removes a slot a run took the lease of and had not written to yet when the scan read it
+	// empty, and the run's marker and work go with it.
+	for (const held of [true, false]) {
+		it(`${held ? "refuses an empty slot a run holds the lease of, by name" : "removes an empty slot no run holds the lease of"}, as the scan read it`, async () => {
+			const id = held ? "empty-held" : "empty-free";
+			const slot = taskIsolationBaseDir(path.join(base, "repo"), id);
+			const work = path.join(slot, "m", "work.txt");
+			await fs.mkdir(slot, { recursive: true });
+			const holder = held ? await holdSlotLeaseElsewhere(slot) : undefined;
+			const readdir = fs.readdir;
+			let scanned = false;
+			// The run that holds the lease writes its marker and its work just after the scan read the slot empty.
+			vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+				const entries = await readdir(...args);
+				if (args[0] === slot && !scanned) {
+					scanned = true;
+					if (holder) {
+						await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: holder.pid, id }));
+						await Bun.write(work, "uncaptured\n");
+					}
+				}
+				return entries;
+			}) as unknown as typeof fs.readdir);
+			try {
+				const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+				if (!scanned) throw new Error("UNKNOWN: the scan never read the slot");
+
+				expect({
+					cleared,
+					slot: await present(slot),
+					work: await Bun.file(work).exists(),
+					error: printedError(slot),
+					lockFile: await present(`${slot}.lock`),
+				}).toEqual(
+					holder
+						? {
+								cleared: { removed: 0, failed: 1 },
+								slot: true,
+								work: true,
+								error: `a run holds the lease of the slot ${slot} (the slot's marker names the run of agent id "${id}", pid ${holder.pid}); its workspace stays as it is`,
+								lockFile: process.platform !== "win32",
+							}
+						: { cleared: { removed: 1, failed: 0 }, slot: false, work: false, error: undefined, lockFile: false },
+				);
+			} finally {
+				await holder?.release();
+			}
+		});
+	}
+
+	// If this regresses, `clear --all` removes the workspace of a run that holds its slot's lease, with the work in it.
+	it("refuses with --all too a slot a run holds the lease of, by name, and removes one whose live marker holds none", async () => {
+		const leased = taskIsolationBaseDir(path.join(base, "repo"), "all-leased");
+		const unleased = taskIsolationBaseDir(path.join(base, "repo"), "all-unleased");
+		for (const slot of [leased, unleased]) {
+			await fs.mkdir(path.join(slot, "m"), { recursive: true });
+			await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
+		}
+		const holder = await holdSlotLeaseElsewhere(leased);
+		await Bun.write(path.join(leased, ISOLATION_OWNER_FILE), JSON.stringify({ pid: holder.pid, id: "all-leased" }));
+		// The marker names this live process, which holds no lease of the slot: `--all` removes it all the same.
+		await writeIsolationOwner(unleased, "all-unleased");
+		try {
+			const cleared = await clearWorktrees({ all: true, dryRun: false, json: true });
+
+			expect({
+				cleared,
+				leasedWork: await Bun.file(path.join(leased, "m", "work.txt")).exists(),
+				leasedError: printedError(leased),
+				unleased: await present(unleased),
+			}).toEqual({
+				cleared: { removed: 1, failed: 1 },
+				leasedWork: true,
+				leasedError: `a run holds the lease of the slot ${leased} (the slot's marker names the run of agent id "all-leased", pid ${holder.pid}); its workspace stays as it is`,
+				unleased: false,
+			});
+		} finally {
+			await holder.release();
+		}
+	});
+
+	// If this regresses, `clear` removes a slot whose marker a live process that holds no lease wrote between the scan
+	// and the removal, with that process's work in it.
+	it("keeps a slot whose marker a live process that holds no lease wrote after the scan, by name", async () => {
+		const slot = taskIsolationBaseDir(path.join(base, "repo"), "late-marker");
+		await fs.mkdir(path.join(slot, "m"), { recursive: true });
+		await Bun.write(path.join(slot, "m", "work.txt"), "uncaptured\n");
+		await Bun.write(
+			path.join(slot, ISOLATION_OWNER_FILE),
+			JSON.stringify({ pid: await deadPid(), id: "late-marker" }),
+		);
+		// A live process (this one) that takes no lease writes its marker while the scan reads the slot's marker.
+		let rewritten = false;
+		const live = ownership.hasLiveIsolationOwner;
+		vi.spyOn(ownership, "hasLiveIsolationOwner").mockImplementation(async dir => {
+			const owned = await live(dir);
+			if (dir === slot && !rewritten) {
+				rewritten = true;
+				await writeIsolationOwner(slot, "late-marker");
+			}
+			return owned;
+		});
+
+		const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+
+		if (!rewritten) throw new Error("UNKNOWN: the scan never read the slot's marker");
+		expect({
+			cleared,
+			work: await Bun.file(path.join(slot, "m", "work.txt")).exists(),
+			error: printedError(slot),
+		}).toEqual({
+			cleared: { removed: 0, failed: 1 },
+			work: true,
+			error: `a live process that holds no lease writes in the slot ${slot} (the slot's marker names the run of agent id "late-marker", pid ${process.pid}); its workspace stays as it is`,
+		});
+	});
 });

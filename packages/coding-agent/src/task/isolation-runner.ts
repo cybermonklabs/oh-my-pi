@@ -395,6 +395,11 @@ export interface RetainedWorkspace {
 	 * manual unmount instead of advertising plain `worktree clear`.
 	 */
 	sidecarOk: boolean;
+	/**
+	 * Set when the workspace could not be moved out of its slot, so it stays there, where the next isolated run of its
+	 * agent id removes it: the error must say to recover the changes before that run starts.
+	 */
+	leftInSlot?: boolean;
 }
 
 export async function retainIsolationWorkspace(
@@ -423,7 +428,11 @@ export async function retainIsolationWorkspace(
 	}
 	// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
 	releaseIsolationSlotHold(baseDir);
-	return { dir: retainedBase ? path.join(retainedBase, path.basename(isolationDir)) : isolationDir, sidecarOk };
+	return {
+		dir: retainedBase ? path.join(retainedBase, path.basename(isolationDir)) : isolationDir,
+		sidecarOk,
+		...(retainedBase === undefined ? { leftInSlot: true } : {}),
+	};
 }
 
 /**
@@ -515,6 +524,11 @@ interface IsolationErrorContext {
 	 * unmount instead of advertising plain `worktree clear`.
 	 */
 	sidecarMissing?: boolean;
+	/**
+	 * The run's agent id, set when the kept workspace could not leave its slot ({@link RetainedWorkspace.leftInSlot}):
+	 * the next isolated run of that agent id removes it, so the message says so.
+	 */
+	leftInSlotOf?: string;
 }
 
 function renderIsolationError(context: IsolationErrorContext): string {
@@ -633,13 +647,21 @@ async function removeDeadBaselines(slot: string): Promise<void> {
 }
 
 /**
- * Keep the run's workspace past the run, its changes not captured. The baseline is not in the dir
- * {@link IsolationWorkspace.retain} moves, so the workspace is always kept, whatever becomes of the baseline: the run's
- * end removes the baseline after this.
+ * Keep the run's workspace past the run, its changes not captured, and say what the run's error tells of it. The
+ * baseline is not in the dir {@link IsolationWorkspace.retain} moves, so the workspace is always kept, whatever becomes
+ * of the baseline: the run's end removes the baseline after this.
  */
-async function retainWorkspace(state: IsolationRunState, workspace: IsolationWorkspace): Promise<RetainedWorkspace> {
+async function retainWorkspace(
+	state: IsolationRunState,
+	workspace: IsolationWorkspace,
+): Promise<Pick<IsolationErrorContext, "retainedDir" | "sidecarMissing" | "leftInSlotOf">> {
 	state.retainWorkspace = true;
-	return workspace.retain();
+	const retained = await workspace.retain();
+	return {
+		retainedDir: retained.dir,
+		sidecarMissing: !retained.sidecarOk,
+		...(retained.leftInSlot ? { leftInSlotOf: state.agentId } : {}),
+	};
 }
 
 /**
@@ -692,8 +714,7 @@ async function releaseKeptAliveRun(state: IsolationRunState): Promise<void> {
 				renderIsolationError({
 					kind: "patch-capture-failed",
 					message: captureErr instanceof Error ? captureErr.message : String(captureErr),
-					retainedDir: retained.dir,
-					sidecarMissing: !retained.sidecarOk,
+					...retained,
 				}),
 			);
 		}
@@ -912,8 +933,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 							message: msg,
 							captureError: patchErr instanceof Error ? patchErr.message : String(patchErr),
 							rescueBranch,
-							retainedDir: retained.dir,
-							sidecarMissing: !retained.sidecarOk,
+							...retained,
 						}),
 					});
 				}
@@ -960,8 +980,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					error: renderIsolationError({
 						kind: "nested-capture-failed",
 						message: persistErr instanceof Error ? persistErr.message : String(persistErr),
-						retainedDir: retained.dir,
-						sidecarMissing: !retained.sidecarOk,
+						...retained,
 					}),
 				});
 			}
@@ -977,8 +996,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					error: renderIsolationError({
 						kind: "patch-capture-failed",
 						message: patchErr instanceof Error ? patchErr.message : String(patchErr),
-						retainedDir: retained.dir,
-						sidecarMissing: !retained.sidecarOk,
+						...retained,
 					}),
 				});
 			}

@@ -12,6 +12,9 @@
  *     marker naming the live omp process; a
  *     sandbox whose owner is still running is reported `live` and never
  *     removed without `--all`, so `clear` reclaims only crashed leftovers.
+ *     A dir named as a slot (`isTaskIsolationSlot`), whatever it holds, is
+ *     removed only under the slot's lease, `--all` too: one a run holds the
+ *     lease of is refused by name.
  *     An ovnfs-backed sandbox has no `m`; its record names the ovnfs checkout,
  *     which `clear` removes first (`task/ovnfs.ts`).
  *   - **Task-isolation baselines** (`task/isolation-runner.ts`): the private
@@ -32,6 +35,7 @@ import { getWorktreesDir, isEnoent, isFileLockHeld, tryAcquireFileLock } from "@
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import {
+	describeSlotMarker,
 	hasLiveBaselineOwner,
 	hasLiveIsolationOwner,
 	holdsOnlyBaselineFiles,
@@ -269,7 +273,7 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 					await fs.rm(target.path, { recursive: true, force: true });
 					parentsToPrune.add(target.parentRepo);
 				}
-			} else if (target.kind === "task-isolation") {
+			} else if (takesSlotLease(target)) {
 				await removeTaskIsolationDir(target.path, options.all === true);
 			} else {
 				await fs.rm(target.path, { recursive: true, force: true });
@@ -415,24 +419,54 @@ function slotLeaseHeld(dir: string): boolean {
 }
 
 /**
+ * Whether `clear` removes `entry` as a task-isolation dir ({@link removeTaskIsolationDir}): a sandbox, or a dir named as
+ * a slot whatever the scan found in it. An empty slot may be one a run took a moment ago and has not written to yet.
+ */
+function takesSlotLease(entry: WorktreeEntry): boolean {
+	if (entry.kind === "task-isolation") return true;
+	return (entry.kind === "empty" || entry.kind === "stray") && isTaskIsolationSlot(entry.path);
+}
+
+/**
  * Remove the task-isolation dir `dir`: stop a retained mount, remove the ovnfs checkouts its record names, then the
  * dir. A dir named as a slot is removed only while this command holds the slot's lease, so no run opens in it
- * meanwhile; one a run holds is refused by name, except with `--all` (`all`), which removes live sandboxes too. A
+ * meanwhile, `--all` (`all`) too; one a run holds is refused by name, with what its marker says. Under the lease the
+ * marker is read again: a live process that writes there without the lease keeps the slot, except with `--all`. A
  * checkout that cannot be removed keeps the dir, and the error names it. The lease's release removes the slot's lock
- * file, as a run's does.
+ * file, as a run's does; a lock file it cannot remove stays, reads as not held, and is named in a warning.
  */
 async function removeTaskIsolationDir(dir: string, all: boolean): Promise<void> {
-	const lease = isTaskIsolationSlot(dir) ? tryAcquireFileLock(dir, { removeOnRelease: true }) : undefined;
-	if (lease === null && !all) {
-		throw new Error(`a run holds the lease of the slot ${dir}; its workspace stays as it is`);
+	if (!isTaskIsolationSlot(dir)) {
+		await removeIsolationContents(dir);
+		return;
+	}
+	const lease = tryAcquireFileLock(dir, { removeOnRelease: true });
+	if (lease === null) {
+		throw new Error(
+			`a run holds the lease of the slot ${dir} (${await describeSlotMarker(dir)}); its workspace stays as it is`,
+		);
 	}
 	try {
-		await stopRetainedMount(dir);
-		await releaseOvnfsCheckout(dir);
-		await fs.rm(dir, { recursive: true, force: true });
+		if (!all && (await hasLiveIsolationOwner(dir))) {
+			throw new Error(
+				`a live process that holds no lease writes in the slot ${dir} (${await describeSlotMarker(dir)}); its workspace stays as it is`,
+			);
+		}
+		await removeIsolationContents(dir);
 	} finally {
-		lease?.release();
+		try {
+			lease.release();
+		} catch (err) {
+			console.error(chalk.dim(`warning: ${err instanceof Error ? err.message : String(err)}`));
+		}
 	}
+}
+
+/** Stop the retained mount of the task-isolation dir `dir`, remove the ovnfs checkouts its record names, then `dir`. */
+async function removeIsolationContents(dir: string): Promise<void> {
+	await stopRetainedMount(dir);
+	await releaseOvnfsCheckout(dir);
+	await fs.rm(dir, { recursive: true, force: true });
 }
 
 /**

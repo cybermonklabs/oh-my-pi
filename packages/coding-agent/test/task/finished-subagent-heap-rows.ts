@@ -2,10 +2,14 @@
  * A session that has run many task subagents keeps no part of a finished subagent's conversation in its heap.
  *
  * The rows are defined here and run from four test files, each well under the test harness's 1,200 s for one file
- * (all seven rows in one file took 1,291 s): finished-subagent-heap.test.ts (the conversation and live rows, about
- * 310 s), finished-subagent-heap-extensions.test.ts (the extension rows, about 310 s),
- * finished-subagent-heap-isolated.test.ts (the isolated rows, about 380 s) and finished-subagent-heap-trim.test.ts
- * (the trim row, about 300 s). Each calls {@link defineFinishedSubagentHeapRows} with its groups.
+ * (all seven rows in one file took 1,291 s). On the harness's workers, finished-subagent-heap.test.ts (the
+ * conversation and live rows) took 468-522 s, finished-subagent-heap-extensions.test.ts (the extension rows) 297-306 s,
+ * finished-subagent-heap-isolated.test.ts (the isolated rows) 264-278 s and finished-subagent-heap-trim.test.ts (the
+ * trim row) 290-319 s. The runs, one file each: 20261230T091957Z-033570b3-ccd7, 20261230T092929Z-033570b3-ab04,
+ * 20261230T092931Z-033570b3-cb2d and 20261230T092930Z-033570b3-bbb7 (522, 306, 268 and 319 s);
+ * 20261230T133708Z-70ab6e68-b27e, 20261230T133704Z-70ab6e68-ffb9, 20261230T133659Z-70ab6e68-8cf2 and
+ * 20261230T133700Z-70ab6e68-b40a (479, 301, 278 and 309 s); and all four in 20261230T134740Z-70ab6e68-6a44 (468, 297,
+ * 264 and 290 s). Each calls {@link defineFinishedSubagentHeapRows} with its groups.
  *
  * The probe (test/fixtures/finished-subagent-heap-probe.ts) runs one root `AgentSession` in a process of its own,
  * against this file's Anthropic Messages stub on 127.0.0.1 (no network): the real provider, request and stream

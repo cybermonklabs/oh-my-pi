@@ -22,6 +22,10 @@ export interface FileLockOptions {
 
 /** An exclusive OS-backed lease. Releasing an already released handle is safe. */
 export interface FileLockHandle {
+	/**
+	 * Let go of the lease. A lease taken with {@link TryAcquireFileLockOptions.removeOnRelease} whose lock file could
+	 * not be removed is let go of still, and then throws an error naming the file and the errno.
+	 */
 	release(): void;
 }
 
@@ -29,10 +33,12 @@ export interface FileLockHandle {
 export interface TryAcquireFileLockOptions {
 	/**
 	 * Remove `${filePath}.lock` as the lease is released, while it is still held, so a released lease leaves no
-	 * file (Unix; a Windows lease has no file). A lease that ends with its process leaves the file, and the next
-	 * holder removes it. Every Unix attempt keeps a lock only on the file the path still names, so a process that
-	 * opened the file just before its removal does not hold the lock of a removed file. Use it only for a path that
-	 * no older build locks: an older build does not make that check.
+	 * file (Unix; a Windows lease has no file). A release that cannot remove the file lets go of the lease still,
+	 * leaves the file, which reads as not held, and then throws an error naming the file and the errno. A lease that
+	 * ends with its process leaves the file, and the next holder removes it. Every Unix attempt keeps a lock only on
+	 * the file the path still names, so a process that opened the file just before its removal does not hold the
+	 * lock of a removed file. Use it only for a path that no older build locks: an older build does not make that
+	 * check.
 	 */
 	removeOnRelease?: boolean;
 }

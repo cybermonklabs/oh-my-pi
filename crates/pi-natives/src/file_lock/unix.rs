@@ -102,16 +102,72 @@ impl PlatformFileLock {
 	/// when `path` still names the file this handle locked. An attempt that
 	/// opened the file before the removal and locks it after finds the path
 	/// gone or naming a new file, and does not keep that lock ([`try_acquire`]).
-	/// A file that cannot be removed stays, as every lock file did before; the
-	/// release that follows lets go of the lock either way.
-	pub fn remove_file(&self, path: &str) {
+	/// A file that cannot be removed stays, as every lock file did before, and
+	/// the error names the path and the errno; the release that follows lets
+	/// go of the lock either way, so the file that stays reads as not held.
+	pub fn remove_file(&self, path: &str) -> io::Result<()> {
 		let Some(file) = self.file.as_ref() else {
-			return;
+			return Ok(());
 		};
-		if matches!(is_linked_at(file, path), Ok(true)) {
-			let _ = std::fs::remove_file(path);
+		let removed = match is_linked_at(file, path) {
+			Ok(true) => unlink(path),
+			Ok(false) => return Ok(()),
+			Err(error) => Err(error),
+		};
+		match removed {
+			Ok(()) => Ok(()),
+			// Gone between the check and the removal: nothing is left to remove.
+			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+			Err(error) => Err(io::Error::new(
+				error.kind(),
+				format!("the lock file {path} could not be removed ({}: {error})", errno_name(&error)),
+			)),
 		}
 	}
+}
+
+/// Remove `path`. In a test, the next removal on a thread fails once with the
+/// errno [`UNLINK_FAULT`] holds there, as a removal the filesystem refuses
+/// does, whatever the user running the test may write.
+fn unlink(path: &str) -> io::Result<()> {
+	#[cfg(test)]
+	if let Some(errno) = UNLINK_FAULT.take() {
+		return Err(io::Error::from_raw_os_error(errno));
+	}
+	std::fs::remove_file(path)
+}
+
+#[cfg(test)]
+thread_local! {
+	/// The errno the next [`unlink`] on this thread fails with, once.
+	pub(super) static UNLINK_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The symbolic name of the errno `error` carries, for the errors `stat(2)`
+/// and `unlink(2)` report; `os error N` for another errno, and the error's
+/// kind when it carries none.
+fn errno_name(error: &io::Error) -> String {
+	let Some(code) = error.raw_os_error() else {
+		return format!("{:?}", error.kind());
+	};
+	let name = match code {
+		libc::EACCES => "EACCES",
+		libc::EBADF => "EBADF",
+		libc::EBUSY => "EBUSY",
+		libc::EFAULT => "EFAULT",
+		libc::EIO => "EIO",
+		libc::EISDIR => "EISDIR",
+		libc::ELOOP => "ELOOP",
+		libc::ENAMETOOLONG => "ENAMETOOLONG",
+		libc::ENOENT => "ENOENT",
+		libc::ENOMEM => "ENOMEM",
+		libc::ENOTDIR => "ENOTDIR",
+		libc::EOVERFLOW => "EOVERFLOW",
+		libc::EPERM => "EPERM",
+		libc::EROFS => "EROFS",
+		_ => return format!("os error {code}"),
+	};
+	name.to_owned()
 }
 
 /// Times an attempt opens the path again after the file it locked was removed
@@ -191,7 +247,7 @@ mod tests {
 		let path = unique_lock_path("removed-race");
 		let mut first = try_acquire(&path).expect("acquire").expect("free lock");
 		let opened_before_the_removal = open_lock_file(&path).expect("open while held");
-		first.remove_file(&path);
+		first.remove_file(&path).expect("remove the first's file");
 		first.release().expect("release the first");
 		let mut third = try_acquire(&path)
 			.expect("acquire after the removal")
@@ -200,7 +256,7 @@ mod tests {
 		let second = lock_opened(&path, opened_before_the_removal).expect("lock the opened file");
 
 		assert!(second.is_none(), "the second holds the lock of a path the third holds");
-		third.remove_file(&path);
+		third.remove_file(&path).expect("remove the third's file");
 		third.release().expect("release the third");
 		assert!(!Path::new(&path).exists(), "the third's lock file is gone");
 	}
@@ -212,7 +268,7 @@ mod tests {
 		let path = unique_lock_path("removed-reopen");
 		let mut first = try_acquire(&path).expect("acquire").expect("free lock");
 		let opened_before_the_removal = open_lock_file(&path).expect("open while held");
-		first.remove_file(&path);
+		first.remove_file(&path).expect("remove the first's file");
 		first.release().expect("release the first");
 
 		let mut second = lock_opened(&path, opened_before_the_removal)
@@ -231,7 +287,7 @@ mod tests {
 			(linked.dev(), linked.ino()),
 			"the second holds a file the path does not name"
 		);
-		second.remove_file(&path);
+		second.remove_file(&path).expect("remove the second's file");
 		second.release().expect("release the second");
 	}
 
@@ -245,7 +301,9 @@ mod tests {
 		std::fs::remove_file(&path).expect("remove the held file from outside");
 		std::fs::write(&path, b"another file").expect("make another file at the path");
 
-		holder.remove_file(&path);
+		holder
+			.remove_file(&path)
+			.expect("a replaced file is not this holder's to remove");
 		holder.release().expect("release");
 
 		assert_eq!(std::fs::read(&path).expect("the other file stays"), b"another file".to_vec());

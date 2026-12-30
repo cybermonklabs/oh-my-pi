@@ -57,11 +57,13 @@ pub struct FileLock {
 #[napi(object)]
 pub struct FileLockOptions {
 	/// Remove the lock file as the lock is let go, while it is still held, so a
-	/// released lock leaves no file (Unix; a Windows lock has no file). A lock
-	/// that ends with its process leaves its file, and the next holder removes
-	/// it. Use it only for a path that no older build locks: an older build can
-	/// keep a lock on the removed file while the next holder locks the new file
-	/// at that path.
+	/// released lock leaves no file (Unix; a Windows lock has no file). A
+	/// release that cannot remove the file lets go of the lock still, leaves
+	/// the file, which reads as not held, and then throws an error naming the
+	/// file and the errno. A lock that ends with its process leaves its file,
+	/// and the next holder removes it. Use it only for a path that no older
+	/// build locks: an older build can keep a lock on the removed file while
+	/// the next holder locks the new file at that path.
 	pub remove_on_release: Option<bool>,
 }
 
@@ -141,29 +143,58 @@ impl FileLock {
 		self.inner.is_some()
 	}
 
-	/// Release this handle's ownership without affecting a successor.
+	/// Release this handle's ownership without affecting a successor. A
+	/// `removeOnRelease` lock whose file could not be removed is released
+	/// still, and then throws an error that names the file and the errno.
 	#[napi]
 	pub fn release(&mut self) -> napi::Result<()> {
 		self.release_native().map_err(|error| {
-			napi::Error::from_reason(format!("Failed to release native file lock: {error}"))
+			if error
+				.get_ref()
+				.is_some_and(|inner| inner.is::<LockFileKept>())
+			{
+				napi::Error::from_reason(error.to_string())
+			} else {
+				napi::Error::from_reason(format!("Failed to release native file lock: {error}"))
+			}
 		})
 	}
 
 	/// Release native ownership while preserving the handle on failure. A
 	/// handle taken with `removeOnRelease` first removes its lock file, while it
-	/// still holds the lock.
+	/// still holds the lock. A removal that fails does not keep the lock: the
+	/// release goes on, and then returns a [`LockFileKept`] error.
 	pub(crate) fn release_native(&mut self) -> io::Result<()> {
 		let Some(mut inner) = self.inner.take() else {
 			return Ok(());
 		};
-		if let Some(path) = self.removes.take() {
-			inner.remove_file(&path);
-		}
+		let removed = self
+			.removes
+			.take()
+			.map_or(Ok(()), |path| inner.remove_file(&path));
 		if let Err(error) = inner.release() {
 			self.inner = Some(inner);
 			return Err(error);
 		}
-		Ok(())
+		removed.map_err(|error| io::Error::new(error.kind(), LockFileKept(error)))
+	}
+}
+
+/// The error of a release that let go of its lock but could not remove its
+/// lock file (`removeOnRelease`). The file stays, and reads as not held: the
+/// next holder takes it, and removes it as it lets go.
+#[derive(Debug)]
+struct LockFileKept(io::Error);
+
+impl std::fmt::Display for LockFileKept {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}; the lock is released, and the file stays, where it reads as not held", self.0)
+	}
+}
+
+impl std::error::Error for LockFileKept {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(&self.0)
 	}
 }
 
@@ -235,6 +266,49 @@ mod tests {
 		kept.release_native().expect("release again");
 		assert_eq!(Path::new(&path).exists(), cfg!(unix), "a lock without the option keeps its file");
 		let _ = std::fs::remove_file(&path);
+	}
+
+	/// If this regresses, a release whose lock file the filesystem refuses to
+	/// remove says nothing, and the file stays behind with no error naming it;
+	/// or the release keeps the lock, and the path stays held.
+	#[cfg(unix)]
+	#[test]
+	fn a_lock_file_that_cannot_be_removed_is_reported_once_the_lock_is_released() {
+		use std::path::Path;
+
+		use super::{FileLock, LockFileKept, platform::UNLINK_FAULT};
+
+		let path = unique_lock_path("kept-file");
+		let mut lock = FileLock::acquire(Path::new(&path), true).expect("acquire");
+		assert!(lock.is_acquired());
+		UNLINK_FAULT.set(Some(libc::EACCES));
+
+		let error = lock
+			.release_native()
+			.expect_err("a refused removal is an error");
+
+		let injected = UNLINK_FAULT.take().is_none();
+		let message = error.to_string();
+		assert_eq!(
+			(
+				injected,
+				error
+					.get_ref()
+					.is_some_and(|inner| inner.is::<LockFileKept>()),
+				message.contains(&format!("the lock file {path} could not be removed (EACCES: ")),
+				message.contains("the lock is released"),
+				lock.is_acquired(),
+				Path::new(&path).exists(),
+				FileLock::is_held_path(&path).expect("probe after the release"),
+			),
+			(true, true, true, true, false, true, false),
+			"{message}"
+		);
+		// The file that stayed is free: the next holder takes it, and removes it.
+		let mut next = FileLock::acquire(Path::new(&path), true).expect("acquire the kept file");
+		assert!(next.is_acquired());
+		next.release_native().expect("release the next holder");
+		assert!(!Path::new(&path).exists(), "the next holder left the file");
 	}
 
 	#[cfg(target_os = "linux")]

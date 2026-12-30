@@ -675,6 +675,45 @@ describe("isolated agent released as its run finishes", () => {
 		]);
 	});
 
+	// If this regresses, the run's error names a retained workspace that could not leave its slot as if it were safe
+	// there, though the next isolated run of the agent id removes it: only the log says so.
+	it.each([
+		{ moves: true, id: "RetainedMovedAside" },
+		{ moves: false, id: "RetainedInSlot" },
+	])(
+		"says in the run's error when the next run of the id removes its retained workspace (moves out: $moves)",
+		async ({ moves, id }) => {
+			const session = agentSession(async () => {});
+			const rename = fs.rename;
+			let refused = 0;
+			// Every move of the slot aside fails, as a dir another process holds open makes it fail on Windows.
+			vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+				if (!moves && String(to).includes(".retained-")) {
+					refused++;
+					throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${String(from)}'`), {
+						code: "EBUSY",
+					});
+				}
+				return rename(from, to);
+			});
+			// No root patch can be written, so the run keeps its workspace.
+			const { settled } = await runInWorktree(id, session, onRelease => finalizeFinished(id, session, onRelease), {
+				blockRootPatch: true,
+			});
+			await AgentLifecycleManager.global().release(id);
+			if (!moves && refused === 0)
+				throw new Error("UNKNOWN: no move out of the slot was tried, so the case did not arise");
+
+			expect({
+				retained: settled.error?.includes("Isolation workspace retained at") ?? false,
+				notice:
+					settled.error?.includes(
+						`It could not be moved out of its slot, so the next isolated run of agent id "${id}" removes it: recover the changes before that run starts.`,
+					) ?? false,
+			}).toEqual({ retained: true, notice: !moves });
+		},
+	);
+
 	it("keeps a branch-mode run's root patch, named in the agent's history, when a kill's release still disposes the session as the run ends", async () => {
 		// If this regresses, a branch-mode agent killed as its run ends leaves no `<id>.patch`: the kill's release finds
 		// the worktree unchanged since the run's end and writes none, so its history names no patch, and the Agent Hub

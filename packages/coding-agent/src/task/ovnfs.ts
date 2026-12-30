@@ -41,6 +41,7 @@ import {
 	confirmSlotUnchanged,
 	ISOLATION_OWNER_FILE,
 	readIsolationOwner,
+	refuseLiveMarkerOwner,
 	type SlotHold,
 	takeIsolationSlot,
 	writeIsolationOwner,
@@ -339,11 +340,15 @@ class OvnfsWorkspace implements IsolationWorkspace {
 		}
 	}
 
-	/** The checkout stays where it is; its record leaves the deterministic slot so a later run with this id keeps it. */
+	/**
+	 * The checkout stays where it is; its record leaves the deterministic slot so a later run with this id keeps it. A
+	 * record that cannot leave stays, and the next run of this id removes the checkout: the run's error says so.
+	 */
 	async retain(): Promise<RetainedWorkspace> {
 		const slot = this.baseDir;
+		let preserved: string | undefined;
 		try {
-			const preserved = await vacateIsolationSlot(slot);
+			preserved = await vacateIsolationSlot(slot);
 			if (preserved === undefined) {
 				logger.warn(
 					"a retained ovnfs workspace's record could not be moved out of its slot; the next run of its agent id removes its checkout",
@@ -355,7 +360,7 @@ class OvnfsWorkspace implements IsolationWorkspace {
 			// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
 			this.hold.release();
 		}
-		return { dir: this.dir, sidecarOk: true };
+		return { dir: this.dir, sidecarOk: true, ...(preserved === undefined ? { leftInSlot: true } : {}) };
 	}
 
 	/**
@@ -429,7 +434,8 @@ async function remakeSlot(baseDir: string, agentId: string): Promise<void> {
 /**
  * Make `baseDir` this run's own empty slot, once the run of agent `agentId` holds the slot's lease
  * ({@link takeIsolationSlot}). What another run left in it is read once, and each move or removal acts only on that
- * and checks first that it is still there ({@link confirmSlotUnchanged}).
+ * and checks first that it is still there ({@link confirmSlotUnchanged}). A slot whose marker names another process
+ * that is still alive is refused before anything moves or goes ({@link refuseLiveMarkerOwner}).
  *
  * A record of the request of the run this one waited for (`waited`) moves aside: that request may have ended with no
  * answer, and the name it holds may be an older run's checkout. A record of a name no daemon judged
@@ -438,6 +444,7 @@ async function remakeSlot(baseDir: string, agentId: string): Promise<void> {
  */
 async function takeSlot(baseDir: string, agentId: string, waited: string | undefined): Promise<void> {
 	if (await claimFreeSlot(baseDir)) return;
+	await refuseLiveMarkerOwner(baseDir, agentId);
 	const captured = await captureSlot(baseDir, [ISOLATION_OWNER_FILE, OVNFS_CHECKOUT_FILE]);
 	const recordText = captured[OVNFS_CHECKOUT_FILE];
 	let record: CheckoutRecord | undefined;

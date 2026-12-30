@@ -25,7 +25,7 @@ import {
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import * as ownership from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
-import { retainIsolationWorkspace } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { type RetainedWorkspace, retainIsolationWorkspace } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
@@ -486,6 +486,55 @@ describe("worktree isolation helpers", () => {
 			}
 		});
 
+		// If this regresses, a run removes the workspace and the work of a live process that writes in the slot without
+		// its lease (an older build), since the free lease alone let it reclaim the slot.
+		it("refuses a slot whose marker names a live process that holds no lease, and removes none of it", async () => {
+			const backend = await useCopyBackend("omp-worktree-live-marker-");
+			const skipped: unknown[] = [];
+			vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+				if (message.startsWith("isolation: skipped reclaiming")) skipped.push(fields);
+			});
+			const other = Bun.spawn([process.execPath, "-e", "await new Response(Bun.stdin.stream()).text()"], {
+				stdin: "pipe",
+				stdout: "ignore",
+				stderr: "ignore",
+			});
+			try {
+				const id = "native-live-marker";
+				const slot = taskIsolationBaseDir(repo, id);
+				const lesson = path.join(slot, "m", "lesson.txt");
+				await fs.mkdir(path.dirname(lesson), { recursive: true });
+				await Bun.write(lesson, "the live process's work\n");
+				await Bun.write(path.join(slot, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
+
+				const refusal = await ensureIsolation(repo, id).then(
+					async handle => {
+						await cleanupIsolation(handle);
+						return "opened";
+					},
+					(err: unknown) => String(err),
+				);
+
+				expect({
+					refusal,
+					lessonKept: await Bun.file(lesson).exists(),
+					starts: backend.starts.mock.calls.length,
+					skipped,
+				}).toEqual({
+					refusal: expect.stringContaining(
+						`the slot ${slot} is in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id "${id}", pid ${other.pid}, which is alive); this run (agent id "${id}") removes none of it`,
+					),
+					lessonKept: true,
+					starts: 0,
+					skipped: [{ dir: slot, agentId: id, ownerId: id, ownerPid: other.pid }],
+				});
+			} finally {
+				other.stdin.end();
+				await other.exited;
+				backend.restore();
+			}
+		});
+
 		it("reports retained work that could not leave its slot, and its removal by the next run of the id", async () => {
 			const backend = await useCopyBackend("omp-worktree-retained-in-slot-");
 			const reported: Array<{ message: string; fields: unknown }> = [];
@@ -499,7 +548,7 @@ describe("worktree isolation helpers", () => {
 				await Bun.write(path.join(first.mergedDir, "uncaptured.txt"), "work the run could not capture\n");
 				// Every rename out of the slot fails while the worktrees dir cannot be written.
 				await fs.chmod(backend.worktrees, 0o555);
-				let retained: { dir: string };
+				let retained: RetainedWorkspace;
 				try {
 					retained = await retainIsolationWorkspace(first.mergedDir, natives.IsoBackendKind.Rcopy);
 				} finally {
@@ -509,6 +558,7 @@ describe("worktree isolation helpers", () => {
 					throw new Error("UNKNOWN: the slot moved aside, so the case did not arise");
 				const second = await ensureIsolation(repo, id);
 				await cleanupIsolation(second);
+				expect(retained.leftInSlot).toBe(true);
 				expect(
 					reported.filter(
 						({ message }) =>

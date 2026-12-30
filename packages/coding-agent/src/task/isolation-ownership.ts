@@ -13,7 +13,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
-import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import { type FileLockHandle, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 
 const { IsoBackendKind } = natives;
 
@@ -185,6 +185,39 @@ export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
 }
 
 /**
+ * Refuse the slot `baseDir`, whose lease the run of agent `id` holds, when its marker names another process that is
+ * still alive: a process that writes in the slot without its lease (an older build, or a run that lost its lease),
+ * whose workspace and files this run must not remove. A marker that names this process is an earlier run's of this
+ * process, whose work is reclaimed; one that names a process that is gone, or no marker, leaves the slot to this run.
+ * The refusal goes to the log, as a reclaim this run skipped, and is thrown.
+ */
+export async function refuseLiveMarkerOwner(baseDir: string, id: string): Promise<void> {
+	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+	if (owner === undefined || sameProcess(owner, await ownProcess())) return;
+	if (!(await isOwnerProcessLive(owner))) return;
+	logger.warn("isolation: skipped reclaiming a slot whose marker names a live process that holds no lease", {
+		dir: baseDir,
+		agentId: id,
+		ownerId: owner.id,
+		ownerPid: owner.pid,
+	});
+	throw new Error(
+		`isolation failed: the slot ${baseDir} is in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}, which is alive); this run (agent id ${JSON.stringify(id)}) removes none of it. Wait for that run to end, or start this run with a different agent id.`,
+	);
+}
+
+/**
+ * What the marker of the slot `baseDir` says of the run it names, for a refusal to quote: the marker may still be an
+ * earlier run's, so it is quoted as what the slot says, not as the run that holds the slot's lease.
+ */
+export async function describeSlotMarker(baseDir: string): Promise<string> {
+	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+	return owner === undefined
+		? "the slot names no run yet"
+		: `the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}`;
+}
+
+/**
  * How long a run waits for the run of this process that holds its slot and has not opened its workspace yet: a
  * launch still opening, or a cancelled launch whose late cleanup still runs under the slot's lease. A cancelled
  * checkout request ends as soon as the daemon reads the cancel; this bound covers a holder that never ends, which
@@ -221,10 +254,24 @@ export interface SlotHold {
 	release(): void;
 }
 
+/**
+ * Give back the slot `key` that `holder` holds. The lease is let go of even when its lock file cannot be removed; that
+ * file then stays, reads as not held, and the next run that takes the slot removes it as it gives the slot back. The
+ * removal's error, which names the file and the errno, goes to the log.
+ */
 function releaseHolder(key: string, holder: SlotHolder): void {
 	if (slotHolders.get(key) === holder) slotHolders.delete(key);
-	holder.lease.release();
-	holder.changed.resolve();
+	try {
+		holder.lease.release();
+	} catch (err) {
+		logger.warn("isolation: the slot's lease is let go, but its lock file could not be removed", {
+			dir: key,
+			agentId: holder.id,
+			error: err instanceof Error ? err.message : String(err),
+		});
+	} finally {
+		holder.changed.resolve();
+	}
 }
 
 /**
@@ -268,11 +315,7 @@ export async function takeIsolationSlot(baseDir: string, id: string): Promise<Sl
 		if (lease === null) {
 			// The lease says only that another process holds the slot. The marker may still be an earlier run's, until
 			// the holder writes its own, so it is quoted as what the slot says, not as the holder.
-			const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
-			const marker =
-				owner === undefined
-					? "the slot names no run yet"
-					: `the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}`;
+			const marker = await describeSlotMarker(baseDir);
 			throw new Error(
 				`isolation failed: the slot ${baseDir} is held by another omp process, which holds the slot's lease (${marker}); this run (agent id ${JSON.stringify(id)}) takes none of it. Wait for that run to end, or start this run with a different agent id.`,
 			);

@@ -242,6 +242,54 @@ describe("ovnfs checkout recovery", () => {
 		}
 	});
 
+	// If this regresses, a run removes by name the checkout of a live process that writes in the slot without its lease
+	// (an older build), since the free lease alone let it reclaim the slot.
+	it("refuses a slot whose marker names a live process that holds no lease, and removes nothing of it", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(op.op);
+			if (op.op === "rm") return {};
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "live-marker");
+		await fs.mkdir(repo);
+		const other = Bun.spawn([process.execPath, "-e", "await new Response(Bun.stdin.stream()).text()"], {
+			stdin: "pipe",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		try {
+			const baseDir = await plant(repo, "LiveMarker", STALE, other.pid);
+			const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text();
+
+			const result = await ovnfsWorkspace(COMMAND)(repo, "LiveMarker").then(
+				workspace => ({ workspace, error: undefined }),
+				(err: unknown) => ({ workspace: undefined, error: String(err) }),
+			);
+			await result.workspace?.cleanup().catch(() => {});
+
+			expect({
+				opened: result.workspace !== undefined,
+				refusal: result.error,
+				ops,
+				record: await readRecord(baseDir),
+				owner: await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text(),
+			}).toEqual({
+				opened: false,
+				refusal: expect.stringContaining(
+					`the slot ${baseDir} is in use by another omp process, which does not hold the slot's lease (the slot's marker names the run of agent id "LiveMarker", pid ${other.pid}, which is alive)`,
+				),
+				ops: [],
+				record: { command: COMMAND, checkout: STALE },
+				owner,
+			});
+		} finally {
+			other.stdin.end();
+			await other.exited;
+		}
+	});
+
 	it("refuses a slot a run of this process still works in", async () => {
 		const removed: string[] = [];
 		mockDaemon(op => {
@@ -874,8 +922,9 @@ describe("ovnfs checkout recovery", () => {
 
 		const retained = await workspace.retain();
 
-		expect({ retained: retained.dir, reported }).toEqual({
+		expect({ retained: retained.dir, leftInSlot: retained.leftInSlot, reported }).toEqual({
 			retained: workspace.dir,
+			leftInSlot: true,
 			reported: [{ dir: slot, agentId: id, checkout: path.basename(workspace.dir) }],
 		});
 	});
