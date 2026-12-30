@@ -1,5 +1,6 @@
 /** Stats readers must read entry_patch fields as if they were written inline, and never expose records as entries. */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
@@ -17,7 +18,7 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-entry-patches-");
+installStatsTestIsolation("pi-stats-entry-patches-");
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -272,6 +273,7 @@ describe("a session whose passes appended entry_patch records reads as with thos
 					stats: parsed.stats,
 					userStats: parsed.userStats,
 					userLinks: parsed.userLinks,
+					messageErrors: parsed.messageErrors,
 					toolCalls: parsed.toolCalls,
 					toolResults: parsed.toolResults,
 					toolApprovals: parsed.toolApprovals,
@@ -319,6 +321,39 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			patched: await stored(file, "patched"),
 			reconciliation: db.prepare("SELECT value FROM meta WHERE key = 'session_reconciliation'").get(),
 		}).toEqual({ patched: await stored(inline, "inline"), reconciliation: null });
+	});
+
+	it("a database that stored rows before its records applied derives them again once, for the files modified since records were written", async () => {
+		const file = await writeSession("patched");
+		const old = await writeSession("inline");
+		const beforeRecords = new Date("2026-11-01T00:00:00Z");
+		await fs.utimes(old, beforeRecords, beforeRecords);
+		await syncAllSessions({ workers: 1 });
+		const setChars = (db: Database, sessionFile: string, chars: number) =>
+			db.prepare("UPDATE user_messages SET chars = ? WHERE session_file = ?").run(chars, sessionFile);
+		const stored = async () => {
+			const db = await initDb();
+			const charsOf = (sessionFile: string) =>
+				db
+					.query<{ chars: number }, [string]>("SELECT chars FROM user_messages WHERE session_file = ?")
+					.get(sessionFile)?.chars;
+			return { patched: charsOf(file), old: charsOf(old) };
+		};
+		let db = await initDb();
+		setChars(db, file, PROMPT.length);
+		setChars(db, old, -7);
+		db.prepare("DELETE FROM meta WHERE key = 'entry_patch_v1'").run();
+		closeDb();
+		await syncAllSessions({ workers: 1 });
+		expect(await stored()).toEqual({ patched: PROMPT_ELIDED.length, old: -7 });
+		db = await initDb();
+		setChars(db, file, -7);
+		closeDb();
+		const later = await syncAllSessions({ workers: 1 });
+		expect({ later, stored: await stored() }).toEqual({
+			later: { processed: 0, files: 0 },
+			stored: { patched: -7, old: -7 },
+		});
 	});
 
 	it("a record sets its fields on the last of the entries that share its target's id, in one read or two", async () => {
@@ -545,6 +580,8 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		expect(cursorRow?.parser_state).toBeTruthy();
 		const m1State = JSON.parse(cursorRow!.parser_state);
 		delete m1State.pendingReplies;
+		delete m1State.replyLink;
+		delete m1State.replyVersion;
 		db.prepare("UPDATE file_offsets SET parser_state = ? WHERE session_file = ?").run(
 			JSON.stringify(m1State),
 			patched,
@@ -682,6 +719,26 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		]);
 	});
 
+	it("sends a trace cached by a build that read past the records again, not as unchanged", async () => {
+		const file = await writeSession("patched");
+		const url = `http://127.0.0.1/api/session/trace?file=${encodeURIComponent(file)}`;
+		const first = await handleApi(new Request(url));
+		const etag = first.headers.get("ETag") ?? "";
+		await first.arrayBuffer();
+		const statusFor = async (ifNoneMatch: string) => {
+			const response = await handleApi(new Request(url, { headers: { "If-None-Match": ifNoneMatch } }));
+			await response.arrayBuffer();
+			return response.status;
+		};
+		const olderBuilds = etag.replace(/^"\d+:/, '"5:');
+		const previousComposedBuilds = etag.replace(/^"\d+:/, '"6:');
+		expect({
+			current: await statusFor(etag),
+			olderBuilds: await statusFor(olderBuilds),
+			previousComposedBuilds: await statusFor(previousComposedBuilds),
+		}).toEqual({ current: 304, olderBuilds: 200, previousComposedBuilds: 200 });
+	});
+
 	it("the span drawer reads an entry with the fields the records set, and no record", async () => {
 		serveApi();
 		for (const form of FORMS) {
@@ -752,6 +809,47 @@ describe("a session whose passes appended entry_patch records reads as with thos
 					.query("SELECT tokens_before, tokens_after FROM snapcompact_compactions WHERE session_file = ?")
 					.all(file),
 			).toEqual([{ tokens_before: 100_000, tokens_after: 20_000 }]);
+		}
+	});
+
+	it("stores the reworded error of a failed request when its record precedes the request or arrives in a later sync", async () => {
+		for (const order of ["record-first", "record-last"]) {
+			const file = sessionPath(`reworded-${order}`);
+			const failed = {
+				type: "message",
+				id: `failed-${order}`,
+				parentId: null,
+				timestamp: iso(T),
+				message: {
+					role: "assistant",
+					content: [],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-opus-4-5",
+					stopReason: "error",
+					errorMessage: "529 overloaded",
+					timestamp: T,
+					usage: USAGE,
+				},
+			};
+			const record = {
+				type: "custom",
+				customType: "entry_patch",
+				id: `reword-${order}`,
+				parentId: null,
+				timestamp: iso(T + 1000),
+				data: { patches: [{ entryId: failed.id, message: { errorMessage: "Gave up after 3 attempts" } }] },
+			};
+			const entries = order === "record-first" ? [record, failed] : [failed, record];
+			await Bun.write(file, jsonl(entries.slice(0, 1)));
+			await syncAllSessions({ files: [file], workers: 1 });
+			await fs.appendFile(file, jsonl(entries.slice(1)));
+			await syncAllSessions({ files: [file], workers: 1 });
+			const db = await initDb();
+			expect({
+				order,
+				stored: db.query("SELECT error_message FROM messages WHERE session_file = ?").all(file),
+			}).toEqual({ order, stored: [{ error_message: "Gave up after 3 attempts" }] });
 		}
 	});
 });

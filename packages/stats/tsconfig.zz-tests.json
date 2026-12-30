@@ -1,0 +1,1 @@
+{ "extends": "/legion/scratch/tmp/s199/joined/packages/stats/tsconfig.client.json", "compilerOptions": {"rootDir": "/"}, "include": ["/legion/scratch/tmp/s199/joined/packages/stats/test/**/*.ts", "/legion/scratch/tmp/s199/joined/packages/stats/test/**/*.tsx"] }
