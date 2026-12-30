@@ -659,11 +659,30 @@ async function detachSubmodules(
 type RegistrationNotice = (error: Error | null, notice: string) => void;
 
 /**
+ * `err` with each notice of `heard` that asks a person to act added to its message: a worktree registration left as
+ * it is (it may make the start fail, and says how to remove it), or a record of the registrations that cannot be
+ * read or written. The message of a failed start is what the task's result shows; the log alone reaches no one.
+ */
+function withRegistrationNotices(err: unknown, heard: readonly string[]): unknown {
+	const told = heard.filter(
+		notice => notice.startsWith("cannot ") || notice.startsWith("left the incomplete worktree registration "),
+	);
+	if (told.length === 0) return err;
+	const added = `\n${told.join("\n")}`;
+	if (err instanceof Error) {
+		err.message += added;
+		return err;
+	}
+	return new Error(`${String(err)}${added}`);
+}
+
+/**
  * Materialise the isolated checkout of agent `id` for the repository at `baseCwd`. An abort of `signal` ends a
  * wait for the source repository's worktree registration lock; what such a wait says (which process holds the
- * lock, a lock that holds within this process only, a dead holder's registration removed) goes to the log. A
- * start that fails, or is aborted, after its backend began is stopped before its dir goes, so it leaves no
- * registration in the source repository and no mount behind.
+ * lock, a lock that holds within this process only, a dead holder's registration removed) goes to the log, and
+ * the error of a start that fails also carries each notice that asks a person to act. A start that fails, or is
+ * aborted, after its backend began is stopped before its dir goes, so it leaves no registration in the source
+ * repository and no mount behind.
  */
 export async function ensureIsolation(
 	baseCwd: string,
@@ -678,8 +697,10 @@ export async function ensureIsolation(
 	const resolution = await natives.isoResolve(preferred ?? null);
 	const candidates = resolution.candidates.length > 0 ? resolution.candidates : [resolution.kind];
 	let fallbackReason = resolution.reason ?? null;
+	const heard: string[] = [];
 	const onNotice: RegistrationNotice = (_error, notice) => {
 		logger.warn("isolation: worktree registration lock", { id, repoRoot, notice });
+		heard.push(notice);
 	};
 
 	for (const candidate of candidates) {
@@ -725,18 +746,18 @@ export async function ensureIsolation(
 				});
 				if (!unavailable && needsNativeTeardown(candidate)) {
 					await writeRetainedBackend(baseDir, candidate);
-					throw err;
+					throw withRegistrationNotices(err, heard);
 				}
 			}
 			await fs.rm(baseDir, { recursive: true, force: true });
 			if (!unavailable) {
-				throw err;
+				throw withRegistrationNotices(err, heard);
 			}
 			fallbackReason ??= message;
 		}
 	}
 
-	throw new Error(fallbackReason ?? "No isolation backend is available.");
+	throw withRegistrationNotices(new Error(fallbackReason ?? "No isolation backend is available."), heard);
 }
 
 /**

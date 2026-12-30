@@ -50,8 +50,8 @@ use std::{
 	collections::{HashMap, HashSet},
 	fmt,
 	fs::{self, File, OpenOptions, TryLockError},
-	io,
-	path::{Path, PathBuf},
+	io::{self, Write},
+	path::{Component, Path, PathBuf},
 	sync::{Arc, Condvar, LazyLock, Mutex, PoisonError},
 	thread,
 	time::{Duration, Instant},
@@ -266,7 +266,7 @@ impl RegistrationGuard {
 		// The dead writers' intents this holder kept stay after its own.
 		record.extend(self.kept.iter().map(Intent::record));
 		self.intended = Some(name.to_owned());
-		fs::write(self.key.join(INTENT_FILE), record)
+		write_intents(&self.key, &record)
 	}
 
 	/// [`Self::intend`] for the registration `git worktree add <checkout>`
@@ -628,6 +628,9 @@ fn cannot_look(admin: &Path, err: &io::Error) {
 /// later holder looks again. `intended` is the checkout the dead writer was
 /// writing; `why` names the side that could not be read, so that the notice
 /// does not blame the writer's checkout for a failure on the registration's.
+/// The notice says what to look at and the command that removes the
+/// registration: git's own commands (`git worktree remove`, `prune`,
+/// `unlock`) die on a registration git did not finish writing, or keep it.
 fn cannot_own(admin: &Path, intended: &Path, why: &Unproven) {
 	let intended = git_spelling(intended);
 	let intended = intended.display();
@@ -635,9 +638,16 @@ fn cannot_own(admin: &Path, intended: &Path, why: &Unproven) {
 		Unproven::Gitdir(err) => format!(
 			"its gitdir cannot be read ({err}), and the omp process that died was writing {intended}"
 		),
-		Unproven::NoCheckout(text) => format!(
-			"its gitdir holds {text:?}, which names no checkout (git writes <checkout>/.git there), \
-			 and the omp process that died was writing {intended}"
+		Unproven::NoCheckout { text, why } => format!(
+			"its gitdir holds {}, which names no checkout: {why} (git writes there the absolute path \
+			 of <checkout>/.git and a newline, or that path relative to the registration where the \
+			 repository sets extensions.relativeWorktrees), and the omp process that died was \
+			 writing {intended}",
+			escaped(text)
+		),
+		Unproven::Writing { pid } => format!(
+			"nothing is written in its gitdir yet, and omp process {pid}, which recorded that it \
+			 writes {intended}, still runs"
 		),
 		Unproven::Recorded { recorded, err } => format!(
 			"the checkout it records, {}, cannot be read ({err}), and the omp process that died was \
@@ -661,11 +671,50 @@ fn cannot_own(admin: &Path, intended: &Path, why: &Unproven) {
 			git_spelling(recorded).display()
 		),
 	};
+	let shown = git_spelling(admin);
 	notice(&format!(
 		"cannot tell which checkout the worktree registration {} belongs to: {reading}; it is left \
-		 as it is, and the next start of the repository looks again",
-		git_spelling(admin).display()
+		 as it is, and the next start of the repository looks again. Until it is gone, `git \
+		 worktree add` can fail on it (it dies on an empty commondir), and so can an isolated start \
+		 of the repository: look at {} and at {intended}, and once no git command is writing that \
+		 registration, remove it with `{}` (no git command removes a registration git did not \
+		 finish writing)",
+		shown.display(),
+		shown.display(),
+		removal_command(admin)
 	));
+}
+
+/// The command that removes the directory `dir` in the platform's shell,
+/// for a person to run once they have looked at it.
+fn removal_command(dir: &Path) -> String {
+	let dir = git_spelling(dir).display().to_string();
+	if cfg!(windows) {
+		format!("rmdir /s /q \"{dir}\"")
+	} else {
+		format!("rm -rf -- '{}'", dir.replace('\'', r"'\''"))
+	}
+}
+
+/// `text` in double quotes, with each quote, backslash, control character
+/// and white space other than a space escaped, so that a notice shows every
+/// character that is there.
+fn escaped(text: &str) -> String {
+	let mut shown = String::with_capacity(text.len() + 2);
+	shown.push('"');
+	for c in text.chars() {
+		match c {
+			'"' | '\\' => {
+				shown.push('\\');
+				shown.push(c);
+			},
+			' ' => shown.push(' '),
+			c if c.is_control() || c.is_whitespace() => shown.extend(c.escape_default()),
+			c => shown.push(c),
+		}
+	}
+	shown.push('"');
+	shown
 }
 
 /// Remove each registration of `common_dir` that a holder of the lock left
@@ -775,12 +824,70 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Option<Vec<Intent>> {
 	}
 	// After the registrations: a removal cut short leaves the intents for the
 	// next holder.
-	let _ = if kept.is_empty() {
-		fs::remove_file(intent_file)
-	} else {
-		fs::write(intent_file, kept.iter().map(Intent::record).collect::<String>())
-	};
+	keep_only(common_dir, &kept);
 	Some(kept)
+}
+
+/// Leave in [`INTENT_FILE`] of `dir` the intents `kept` alone, or no file
+/// where there are none. A write that fails leaves the file as it was, with
+/// every intent it held ([`write_intents`]), and says so: a later holder then
+/// reads intents whose registrations are gone, which name nothing.
+fn keep_only(dir: &Path, kept: &[Intent]) {
+	let intent_file = dir.join(INTENT_FILE);
+	let written = if kept.is_empty() {
+		fs::remove_file(&intent_file).or_else(|err| match err.kind() {
+			io::ErrorKind::NotFound => Ok(()),
+			_ => Err(err),
+		})
+	} else {
+		write_intents(dir, &kept.iter().map(Intent::record).collect::<String>())
+	};
+	if let Err(err) = written {
+		notice(&format!(
+			"cannot write {}, which names the worktree registrations omp processes are writing: \
+			 {err}; it is left as it was, with every intent it held, and the next start of the \
+			 repository reads it again",
+			git_spelling(&intent_file).display()
+		));
+	}
+}
+
+/// Write `text` as the whole of [`INTENT_FILE`] in `dir`, or leave that
+/// file as it was: `text` goes to a file of its own beside it, which is
+/// flushed to the disk and then renamed over it, so that a write cut short (a
+/// full disk, a killed process) never leaves the record short of an intent
+/// it held. One name serves every holder: only the holder of the lock writes
+/// it, and a holder that died part way leaves one for the next to write over.
+fn write_intents(dir: &Path, text: &str) -> io::Result<()> {
+	let file = dir.join(INTENT_FILE);
+	let next = dir.join(format!("{INTENT_FILE}.next"));
+	let written = File::create(&next).and_then(|mut out| {
+		write_all_of(&mut out, text.as_bytes())?;
+		out.sync_all()?;
+		drop(out);
+		fs::rename(&next, &file)
+	});
+	if written.is_err() {
+		let _ = fs::remove_file(&next);
+	}
+	written
+}
+
+#[cfg(test)]
+thread_local! {
+	/// Set by a row: each write of [`write_all_of`] on this thread writes this
+	/// many bytes and then fails, as a full disk would.
+	static WRITES_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `out.write_all(bytes)`, which a row can cut short.
+fn write_all_of(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+	#[cfg(test)]
+	if let Some(after) = WRITES_FAIL_AFTER.with(std::cell::Cell::get) {
+		out.write_all(&bytes[..after.min(bytes.len())])?;
+		return Err(io::Error::new(io::ErrorKind::StorageFull, "the row cut this write short"));
+	}
+	out.write_all(bytes)
 }
 
 /// Tell ([`tell_unclaimed`]) each half-written registration of `common_dir`
@@ -892,10 +999,13 @@ enum Owned {
 enum Unproven {
 	/// Its `gitdir` cannot be read.
 	Gitdir(io::Error),
-	/// Its `gitdir` holds this, which names no checkout: git writes
-	/// `<checkout>/.git` there, so a path with no parent, or one whose last
-	/// part is not `.git`, is no record of whose registration this is.
-	NoCheckout(String),
+	/// Its `gitdir` holds `text`, which git does not write there, for the
+	/// reason `why` ([`checkout_in_gitdir`]): it is no record of whose
+	/// registration this is.
+	NoCheckout { text: String, why: String },
+	/// Nothing is written in its `gitdir` yet, and the process that recorded
+	/// the intent, `pid`, still runs: it may be writing it now.
+	Writing { pid: u32 },
 	/// The checkout its `gitdir` records cannot be read.
 	Recorded { recorded: PathBuf, err: io::Error },
 	/// The checkout the dead writer's intent names cannot be read.
@@ -1040,16 +1150,13 @@ impl Intent {
 	}
 
 	/// Whether `admin` is the registration this intent names: its name, and
-	/// a `gitdir`, when written, naming this intent's checkout. A `gitdir`
-	/// that cannot be read answers neither yes nor no: it is the record of
-	/// whose registration this is, and a holder that reads a failure as a yes
-	/// removes another checkout's registration. Nor does one that names no
-	/// checkout: git writes `<checkout>/.git` there, so a path with no parent
-	/// (`/`, `C:\`) or whose last part is not `.git` was written by something
-	/// else, and says nothing of whose registration this is. Git writes that
-	/// path relative to the registration under `worktree.useRelativePaths`
-	/// (Git 2.48 and later), and the registration, not this process's working
-	/// directory, is what such a path leads from.
+	/// a `gitdir` naming this intent's checkout, or none written yet by a
+	/// writer known to be dead. A `gitdir` answers yes or no only where its
+	/// text is one git writes ([`checkout_in_gitdir`]); any other text, and a
+	/// `gitdir` that cannot be read, answers neither: it is the record of
+	/// whose registration this is, and a holder that reads it as a yes removes
+	/// another checkout's registration, and as a no drops the one record that
+	/// names this one.
 	fn owns(&self, admin: &Path) -> Owned {
 		if admin
 			.file_name()
@@ -1057,30 +1164,151 @@ impl Intent {
 		{
 			return Owned::Other;
 		}
-		let gitdir = match fs::read_to_string(admin.join("gitdir")) {
-			Ok(gitdir) => gitdir,
-			// `git worktree add` creates each file of the registration empty
-			// and then fills it: nothing is written yet that could name
-			// another checkout, and only this intent names the name.
-			Err(err) if err.kind() == io::ErrorKind::NotFound => return Owned::Ours,
+		let text = match fs::read_to_string(admin.join("gitdir")) {
+			Ok(text) => text,
+			Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
 			Err(err) => return Owned::Unknown(Unproven::Gitdir(err)),
 		};
-		let recorded = gitdir.trim();
-		if recorded.is_empty() {
-			return Owned::Ours;
+		if text.is_empty() {
+			// `git worktree add` creates the file and then writes it in one
+			// write: nothing is written yet that could name another checkout.
+			// The registration is this intent's where the process that
+			// recorded it, under this very name, is known to be dead; while it
+			// runs, it may be the one writing it.
+			return if self.writer_alive() {
+				Owned::Unknown(Unproven::Writing { pid: self.pid })
+			} else {
+				Owned::Ours
+			};
 		}
-		let path = Path::new(recorded);
-		let checkout = match (path.parent(), path.file_name()) {
-			(Some(checkout), Some(leaf)) if leaf == ".git" && !checkout.as_os_str().is_empty() => {
-				checkout
+		match checkout_in_gitdir(&text, admin) {
+			Ok(checkout) => same_checkout(&checkout, &self.checkout),
+			Err(why) => Owned::Unknown(Unproven::NoCheckout { text, why }),
+		}
+	}
+}
+
+/// The checkout the text `text` of the registration `admin`'s `gitdir`
+/// names, where it is a text git writes there; else why it is not. Only what
+/// every check proves passes, and anything else is refused: the path and one
+/// newline, with no other white space at its ends and no control character
+/// in it; an absolute path in the platform's own form (a `\\?\` spelling
+/// among them), or a relative one where the repository sets
+/// `extensions.relativeWorktrees`; and, with `.` parts and repeated or
+/// trailing separators taken away, a last part of `.git` whose directory is
+/// not the root of a file system.
+///
+/// Git writes the checkout's real path, which holds no `.` or `..`. In an
+/// absolute path either is refused: after a symlink, `..` leads where the
+/// file system says, not the text, and in a `\\?\` path neither is resolved.
+/// Git 2.48 and later write the path relative to the registration under
+/// `worktree.useRelativePaths`, which sets that extension, and read it
+/// against the registration's real path, lexically; so does this.
+fn checkout_in_gitdir(text: &str, admin: &Path) -> Result<PathBuf, String> {
+	let path = text.strip_suffix('\n').unwrap_or(text);
+	if path.is_empty() {
+		return Err("it holds no path".to_owned());
+	}
+	if path.starts_with(char::is_whitespace) || path.ends_with(char::is_whitespace) {
+		return Err("it begins or ends with white space".to_owned());
+	}
+	if path.contains(char::is_control) {
+		return Err("it holds a control character".to_owned());
+	}
+	let path = Path::new(path);
+	let gitdir = if path.is_absolute() {
+		if path
+			.components()
+			.any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+		{
+			return Err(
+				"it holds a `.` or `..` part, which only the file system can resolve".to_owned(),
+			);
+		}
+		path.components().collect::<PathBuf>()
+	} else {
+		if !path.components().all(|part| {
+			matches!(part, Component::Normal(_) | Component::CurDir | Component::ParentDir)
+		}) {
+			return Err("it is relative to a drive or a root, not to the registration".to_owned());
+		}
+		match admin
+			.parent()
+			.and_then(Path::parent)
+			.map(relative_worktrees)
+		{
+			Some(Ok(true)) => {},
+			Some(Ok(false)) | None => {
+				return Err(
+					"it is a relative path, and the repository does not set \
+					 extensions.relativeWorktrees"
+						.to_owned(),
+				);
 			},
-			_ => return Owned::Unknown(Unproven::NoCheckout(recorded.to_owned())),
-		};
-		if checkout.is_absolute() {
-			same_checkout(checkout, &self.checkout)
-		} else {
-			same_checkout(&admin.join(checkout), &self.checkout)
+			Some(Err(err)) => {
+				return Err(format!(
+					"it is a relative path, and whether the repository sets \
+					 extensions.relativeWorktrees cannot be read ({err})"
+				));
+			},
 		}
+		let base = fs::canonicalize(admin).map_err(|err| {
+			format!(
+				"it is a relative path, and the real path of the registration it leads from cannot be \
+				 read ({err})"
+			)
+		})?;
+		lexically(base, path)
+	};
+	match (gitdir.parent(), gitdir.file_name()) {
+		(Some(checkout), Some(leaf)) if leaf == ".git" => match checkout.parent() {
+			Some(_) => Ok(checkout.to_path_buf()),
+			None => Err("it names the root of a file system as the checkout".to_owned()),
+		},
+		(_, Some(_)) => Err("its last part is not .git".to_owned()),
+		(_, None) => Err("it names no file".to_owned()),
+	}
+}
+
+/// The relative path `relative` read from `base` as its text reads, without
+/// the file system: each `.` part taken away, and each `..` with the part
+/// before it. Part by part, not `base.join(relative)`: Windows reads `/` as a
+/// separator in `relative` and not after the `\\?\` of a real path.
+fn lexically(base: PathBuf, relative: &Path) -> PathBuf {
+	let mut read = base;
+	for part in relative.components() {
+		match part {
+			Component::CurDir => {},
+			Component::ParentDir => {
+				read.pop();
+			},
+			part => read.push(part),
+		}
+	}
+	read
+}
+
+/// Whether the repository whose common dir is `common_dir` sets
+/// `extensions.relativeWorktrees`, as git reads its own config file there:
+/// git writes the paths of a registration relative to it only then.
+fn relative_worktrees(common_dir: &Path) -> io::Result<bool> {
+	let mut cmd = std::process::Command::new("git");
+	crate::git_process::clear_local_git_env(&mut cmd);
+	let read = cmd
+		.arg("config")
+		.arg("--file")
+		.arg(git_spelling(&common_dir.join("config")))
+		.args(["--bool", "--get", "extensions.relativeWorktrees"])
+		.stdin(std::process::Stdio::null())
+		.output()?;
+	match read.status.code() {
+		Some(0) => Ok(String::from_utf8_lossy(&read.stdout).trim() == "true"),
+		// Not set.
+		Some(1) => Ok(false),
+		_ => Err(io::Error::other(format!(
+			"git config: {}",
+			String::from_utf8_lossy(&read.stderr).trim()
+		))),
 	}
 }
 
@@ -1190,12 +1418,7 @@ impl Drop for RegistrationGuard {
 		// that could not read the record never recorded an intent in it
 		// (`intend` refuses), so it never comes here with one to take away.
 		if self.intended.is_some() {
-			let file = self.key.join(INTENT_FILE);
-			let _ = if self.kept.is_empty() {
-				fs::remove_file(file)
-			} else {
-				fs::write(file, self.kept.iter().map(Intent::record).collect::<String>())
-			};
+			keep_only(&self.key, &self.kept);
 		}
 		// Unlocked before it is closed: a child forked but not yet exec'd
 		// shares the open file, and would keep the lock until it execs.
@@ -2396,25 +2619,6 @@ mod tests {
 		assert_eq!(read, "unknown");
 	}
 
-	/// Git writes a registration's `gitdir` relative to the registration
-	/// under `worktree.useRelativePaths` (Git 2.48 and later). It leads from
-	/// the registration, not from this process's working directory.
-	#[test]
-	fn owns_reads_a_gitdir_written_relative_to_the_registration() {
-		let dir = scratch("own-relative");
-		let admin = dir.join(".git").join("worktrees").join("m");
-		let checkout = dir.join("iso").join("m");
-		fs::create_dir_all(&admin).unwrap();
-		fs::create_dir_all(&checkout).unwrap();
-		let intent = Intent { name: "m".to_owned(), pid: std::process::id(), start: 0, checkout };
-		fs::write(admin.join("gitdir"), "../../../iso/m/.git\n").unwrap();
-		let ours = owned(&intent.owns(&admin));
-		fs::write(admin.join("gitdir"), "../../../other/m/.git\n").unwrap();
-		let other = owned(&intent.owns(&admin));
-		let _ = fs::remove_dir_all(&dir);
-		assert_eq!((ours, other), ("ours", "other"));
-	}
-
 	/// The intent records the checkout as git will write it, so that one
 	/// checkout a start named through a symlink reads as one checkout.
 	#[cfg(unix)]
@@ -2552,7 +2756,7 @@ mod tests {
 				notices.iter().any(|notice| {
 					notice.starts_with("cannot tell which checkout the worktree registration ")
 						&& notice.contains(&format!(
-							"belongs to: its gitdir holds {text:?}, which names no checkout"
+							"belongs to: its gitdir holds \"{text}\\n\", which names no checkout: "
 						))
 				}),
 				"gitdir {text:?}: {notices:?}"
@@ -2566,7 +2770,7 @@ mod tests {
 		assert!(
 			notices
 				.iter()
-				.any(|notice| notice.contains("not-dot-git\", which names no checkout")),
+				.any(|notice| notice.contains("not-dot-git\\n\", which names no checkout: ")),
 			"{notices:?}"
 		);
 	}
@@ -2710,5 +2914,357 @@ mod tests {
 			))),
 			"the dead writer's side: {notices:?}"
 		);
+	}
+
+	/// The registration `m` of the repository whose git dir is `dir/.git`,
+	/// the checkout `dir/iso/m` a writer meant it for, another checkout
+	/// `dir/other/m`, and the intent of that writer: `start` is its start
+	/// time (0: a writer that is dead).
+	fn gitdir_fixture(label: &str, start: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf, Intent) {
+		let dir = scratch(label);
+		let admin = dir.join(".git").join("worktrees").join("m");
+		let checkout = dir.join("iso").join("m");
+		let other = dir.join("other").join("m");
+		fs::create_dir_all(&admin).unwrap();
+		fs::create_dir_all(checkout.join("sub")).unwrap();
+		fs::create_dir_all(&other).unwrap();
+		let intent = Intent {
+			name: "m".to_owned(),
+			pid: std::process::id(),
+			start,
+			checkout: checkout.clone(),
+		};
+		(dir, admin, checkout, other, intent)
+	}
+
+	/// A `gitdir` answers whose registration it is only where its text is one
+	/// git writes: the absolute path of `<checkout>/.git` and one newline.
+	/// Any other text reads as neither this checkout nor another, so that the
+	/// registration and the intent stay: white space at either end (a text
+	/// of white space alone among them), a control character, a `..` part, a
+	/// relative path where the repository does not set
+	/// `extensions.relativeWorktrees`, the root of a file system as the
+	/// checkout, and, on Windows, a path relative to a drive. The controls: a
+	/// trailing separator and a repeated one are only spellings, and another
+	/// checkout reads as another.
+	#[test]
+	fn owns_reads_only_a_gitdir_text_git_writes() {
+		let (dir, admin, checkout, other, intent) = gitdir_fixture("own-default-deny", 0);
+		let own = checkout.join(".git").display().to_string();
+		let sep = std::path::MAIN_SEPARATOR;
+		let read = |text: String| {
+			fs::write(admin.join("gitdir"), &text).unwrap();
+			let reading = owned(&intent.owns(&admin));
+			(text, reading)
+		};
+		let controls = [
+			(read(format!("{own}\n")), "ours"),
+			(read(format!("{own}{sep}\n")), "ours"),
+			(read(format!("{}{sep}{sep}.git\n", checkout.display())), "ours"),
+			(read(own.clone()), "ours"),
+			(read(format!("{}\n", other.join(".git").display())), "other"),
+		];
+		let mut texts = vec![
+			"\n".to_owned(),
+			" \t\n".to_owned(),
+			" \n".to_owned(),
+			format!(" {own}\n"),
+			format!("{own} \n"),
+			format!("{own}\t\n"),
+			format!("\t{own}\n"),
+			format!("{own}\r\n"),
+			format!("{own}\n\n"),
+			format!("{own}\x0c\n"),
+			format!("{own}\u{a0}\n"),
+			format!("{own}\0\n"),
+			format!("\x1b{own}\n"),
+			format!("{own}\x1b\n"),
+			format!("m{sep}.git\n"),
+			format!(".{sep}m{sep}.git\n"),
+			format!("{}{sep}sub{sep}..{sep}.git\n", checkout.display()),
+			format!("{sep}.git\n"),
+			format!("{sep}{sep}.git\n"),
+		];
+		if cfg!(windows) {
+			texts.extend(["C:m\\.git\n".to_owned(), "C:.git\n".to_owned(), "\\m\\.git\n".to_owned()]);
+		}
+		let probes: Vec<_> = texts.into_iter().map(read).collect();
+		let _ = fs::remove_dir_all(&dir);
+		for ((text, reading), expected) in &controls {
+			assert_eq!(reading, expected, "control gitdir {text:?}: {controls:?}");
+		}
+		let wrong: Vec<_> = probes
+			.iter()
+			.filter(|(_, reading)| *reading != "unknown")
+			.collect();
+		assert!(wrong.is_empty(), "read as a checkout: {wrong:?}");
+	}
+
+	/// Nothing written in `gitdir` yet (the file empty, or not there) reads
+	/// as the intent's registration only where its writer is dead: while it
+	/// runs, it may be the one writing it. The control: the same registration
+	/// of a dead writer reads as its own.
+	#[test]
+	fn owns_reads_a_gitdir_not_yet_written_as_ours_only_once_its_writer_is_dead() {
+		let start = OWN_START.expect("this process's start");
+		let read = |label: &str, start: u64| {
+			let (dir, admin, _, _, intent) = gitdir_fixture(label, start);
+			fs::write(admin.join("gitdir"), "").unwrap();
+			let empty = owned(&intent.owns(&admin));
+			fs::remove_file(admin.join("gitdir")).unwrap();
+			let missing = owned(&intent.owns(&admin));
+			let _ = fs::remove_dir_all(&dir);
+			(empty, missing)
+		};
+		let dead = read("own-empty-dead", 0);
+		let alive = read("own-empty-alive", start);
+		assert_eq!(dead, ("ours", "ours"), "the control: a dead writer's registration");
+		assert_eq!(alive, ("unknown", "unknown"), "a live writer's registration");
+	}
+
+	/// Git writes a registration's `gitdir` relative to the registration
+	/// under `worktree.useRelativePaths` (Git 2.48 and later), which sets
+	/// `extensions.relativeWorktrees` in the repository's config. Only there
+	/// is a relative path read, from the registration's real path, not from
+	/// this process's working directory; anywhere else it reads as neither
+	/// checkout, and so does a config git cannot read as a yes or a no.
+	#[test]
+	fn owns_reads_a_relative_gitdir_only_where_the_repository_sets_relative_worktrees() {
+		let (dir, admin, _, _, intent) = gitdir_fixture("own-relative", 0);
+		let config = dir.join(".git").join("config");
+		let texts = ["../../../iso/m/.git\n", "../../../other/m/.git\n", "./../../../iso/m/.git\n"];
+		let read_with = |config_text: Option<&str>| {
+			if let Some(config_text) = config_text {
+				fs::write(&config, config_text).unwrap();
+			}
+			texts
+				.iter()
+				.map(|text| {
+					fs::write(admin.join("gitdir"), text).unwrap();
+					owned(&intent.owns(&admin))
+				})
+				.collect::<Vec<_>>()
+		};
+		let no_config = read_with(None);
+		let set = read_with(Some("[extensions]\n\trelativeWorktrees = true\n"));
+		let unset = read_with(Some("[core]\n\tbare = false\n"));
+		let off = read_with(Some("[extensions]\n\trelativeWorktrees = false\n"));
+		let unreadable = read_with(Some("[extensions]\n\trelativeWorktrees = maybe\n"));
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(set, ["ours", "other", "ours"], "the extension is set");
+		for (label, readings) in [
+			("no config", &no_config),
+			("unset", &unset),
+			("set to false", &off),
+			("not a boolean", &unreadable),
+		] {
+			assert_eq!(readings, &["unknown"; 3], "the extension is {label}");
+		}
+	}
+
+	/// A `gitdir` of white space alone is no record of whose registration
+	/// this is: the holder leaves the registration and the intent, and tells
+	/// what the `gitdir` holds, every character shown, why it proves nothing,
+	/// what to look at and the command that removes the registration.
+	#[test]
+	fn a_registration_whose_gitdir_holds_white_space_stays_and_the_notice_says_what_to_do() {
+		let (registration, intent, notices) =
+			left_of_a_registration_whose_gitdir_holds("own-blank", |_, _| " \t".to_owned());
+		assert_eq!((registration, intent), (true, true), "{notices:?}");
+		let told = notices.iter().find(|notice| {
+			notice.starts_with("cannot tell which checkout the worktree registration ")
+		});
+		let Some(told) = told else {
+			panic!("not told: {notices:?}")
+		};
+		assert!(
+			told.contains(r#"belongs to: its gitdir holds " \t\n", which names no checkout: it begins or ends with white space"#),
+			"{told}"
+		);
+		let removal = if cfg!(windows) {
+			"`rmdir /s /q \""
+		} else {
+			"`rm -rf -- '"
+		};
+		assert!(told.contains(removal), "no command to remove it: {told}");
+		assert!(told.contains("worktrees"), "{told}");
+	}
+
+	/// The control of the row above: a `gitdir` that names the dead writer's
+	/// own checkout, as git writes it, removes the registration.
+	#[test]
+	fn a_registration_whose_gitdir_names_the_dead_writers_checkout_goes() {
+		let (registration, intent, notices) =
+			left_of_a_registration_whose_gitdir_holds("own-written", |own, _| {
+				own.join(".git").display().to_string()
+			});
+		assert_eq!((registration, intent), (false, false), "{notices:?}");
+	}
+
+	/// The reading of a `gitdir` text, file system aside: each text git does
+	/// not write is refused for its own reason, and the spellings of a path
+	/// git writes give its checkout.
+	#[test]
+	fn checkout_in_gitdir_refuses_each_text_git_does_not_write_for_its_reason() {
+		let dir = scratch("gitdir-reasons");
+		let admin = dir.join(".git").join("worktrees").join("m");
+		fs::create_dir_all(&admin).unwrap();
+		let root = if cfg!(windows) { r"C:\" } else { "/" };
+		let sep = std::path::MAIN_SEPARATOR;
+		let mut refused = vec![
+			(String::new(), "it holds no path"),
+			("\n".to_owned(), "it holds no path"),
+			(" \t\n".to_owned(), "white space"),
+			(format!("{root}a{sep}.git\r\n"), "white space"),
+			(format!("{root}a{sep}.g\x01it\n"), "control character"),
+			(format!("\x1b{root}a{sep}.git\n"), "control character"),
+			(format!("{root}a{sep}b{sep}..{sep}.git\n"), "`..`"),
+			(format!("{root}.git\n"), "root of a file system"),
+			(format!("{root}a{sep}git\n"), "last part is not .git"),
+			(format!("m{sep}.git\n"), "does not set extensions.relativeWorktrees"),
+		];
+		let mut read = vec![
+			(format!("{root}a{sep}b{sep}.git\n"), PathBuf::from(format!("{root}a{sep}b"))),
+			(format!("{root}a{sep}b{sep}.git{sep}\n"), PathBuf::from(format!("{root}a{sep}b"))),
+			(format!("{root}a{sep}{sep}b{sep}.git"), PathBuf::from(format!("{root}a{sep}b"))),
+		];
+		if cfg!(windows) {
+			refused.extend([
+				(r"C:m\.git".to_owned(), "relative to a drive or a root"),
+				(r"\m\.git".to_owned(), "relative to a drive or a root"),
+				(r"\\server\share\.git".to_owned(), "root of a file system"),
+				(r"\\?\C:\m\.\.git".to_owned(), "`.`"),
+				(r"\\?\C:\m\..\.git".to_owned(), "`..`"),
+			]);
+			read.extend([
+				(r"\\server\share\m\.git".to_owned(), PathBuf::from(r"\\server\share\m")),
+				(r"\\?\UNC\server\share\m\.git".to_owned(), PathBuf::from(r"\\?\UNC\server\share\m")),
+				(r"\\?\C:\a\b\.git".to_owned(), PathBuf::from(r"\\?\C:\a\b")),
+				("C:/a/b/.git\n".to_owned(), PathBuf::from(r"C:\a\b")),
+			]);
+		}
+		let refusals: Vec<_> = refused
+			.iter()
+			.map(|(text, _)| (text, checkout_in_gitdir(text, &admin)))
+			.collect();
+		let readings: Vec<_> = read
+			.iter()
+			.map(|(text, _)| (text, checkout_in_gitdir(text, &admin)))
+			.collect();
+		let _ = fs::remove_dir_all(&dir);
+		for ((_, expected), (text, reading)) in read.iter().zip(&readings) {
+			assert_eq!(reading.as_ref(), Ok(expected), "gitdir {text:?}");
+		}
+		for ((_, why), (text, refusal)) in refused.iter().zip(&refusals) {
+			assert!(
+				refusal.as_ref().is_err_and(|reason| reason.contains(why)),
+				"gitdir {text:?}: {refusal:?}, not refused for {why:?}"
+			);
+		}
+	}
+
+	/// Each character of a `gitdir` shows in a notice: white space other than
+	/// a space and each control character escaped, and so are a quote and a
+	/// backslash, so that the quoted text ends where the text does.
+	#[test]
+	fn escaped_shows_every_character_of_a_text() {
+		assert_eq!(escaped(" \t\n"), r#"" \t\n""#);
+		assert_eq!(escaped("a\0b\x1b\r\u{a0}"), r#""a\u{0}b\u{1b}\r\u{a0}""#);
+		assert_eq!(escaped(r#"C:\m "x""#), r#""C:\\m \"x\"""#);
+		assert_eq!(escaped("/ä/.git"), r#""/ä/.git""#);
+	}
+
+	/// The common dir `dir` with three dead writers' intents: `a`, whose
+	/// registration names its own checkout (it goes), and `b` and `c`, whose
+	/// registrations name none (they stay). Returns the text of the intents.
+	fn three_dead_intents(dir: &Path) -> String {
+		let (pid, start) = killed_process();
+		let mut text = String::new();
+		for name in ["a", "b", "c"] {
+			let admin = half_written(dir, name);
+			if name != "a" {
+				fs::write(admin.join("gitdir"), "/\n").unwrap();
+			}
+			text.push_str(&intent_record(name, pid, start, &dir.join(name)));
+		}
+		fs::write(dir.join(INTENT_FILE), &text).unwrap();
+		text
+	}
+
+	/// A write of the intents a holder keeps that fails part way leaves the
+	/// file as it was, with every intent it held, and says so; the control,
+	/// the same holder with nothing cut short, leaves the two it kept. The
+	/// write is cut short after a few bytes, as a full disk cuts it.
+	#[test]
+	fn a_failed_write_of_the_intents_keeps_every_intent_and_says_so() {
+		let run = |label: &str, fails: bool| {
+			let dir = scratch(label);
+			let before = three_dead_intents(&dir);
+			let ((), notices) = noticed(Arc::default(), || {
+				WRITES_FAIL_AFTER.with(|after| after.set(fails.then_some(5)));
+				let guard = lock_worktree_registrations(&dir);
+				WRITES_FAIL_AFTER.with(|after| after.set(None));
+				drop(guard.unwrap());
+			});
+			let after = fs::read_to_string(dir.join(INTENT_FILE)).unwrap_or_default();
+			let removed = !dir.join("worktrees").join("a").exists();
+			let strays = fs::read_dir(&dir)
+				.unwrap()
+				.filter_map(Result::ok)
+				.map(|entry| entry.file_name().to_string_lossy().into_owned())
+				.filter(|name| name.starts_with(INTENT_FILE) && name != INTENT_FILE)
+				.collect::<Vec<_>>();
+			let _ = fs::remove_dir_all(&dir);
+			(before, after, removed, strays, notices)
+		};
+		let (before, after, removed, strays, notices) = run("intents-write-fails", true);
+		assert!(removed, "the registration a is proven its writer's: {notices:?}");
+		assert_eq!(after, before, "the intents after a failed write: {notices:?}");
+		assert!(strays.is_empty(), "left beside the intents: {strays:?}");
+		assert!(
+			notices
+				.iter()
+				.any(|notice| notice.starts_with("cannot write ")
+					&& notice.contains("it is left as it was, with every intent it held")),
+			"{notices:?}"
+		);
+		let (before, after, removed, strays, notices) = run("intents-write-whole", false);
+		let kept: String = before.split_inclusive('\n').skip(4).collect();
+		assert!(removed, "{notices:?}");
+		assert_eq!(after, kept, "the control: b and c stay, a goes: {notices:?}");
+		assert!(strays.is_empty(), "left beside the intents: {strays:?}");
+		assert!(
+			!notices
+				.iter()
+				.any(|notice| notice.starts_with("cannot write ")),
+			"{notices:?}"
+		);
+	}
+
+	/// A holder's own intent that cannot be written fails the step that
+	/// would register, and leaves the intents the file held whole.
+	#[test]
+	fn an_intent_that_cannot_be_written_fails_and_keeps_the_intents_there() {
+		let dir = scratch("intend-write-fails");
+		let before = three_dead_intents(&dir);
+		let ((intended, held), notices) = noticed(Arc::default(), || {
+			let mut guard = lock_worktree_registrations(&dir).unwrap();
+			let held = fs::read_to_string(dir.join(INTENT_FILE)).unwrap_or_default();
+			WRITES_FAIL_AFTER.with(|after| after.set(Some(3)));
+			let intended = guard.intend("d", &dir.join("d"));
+			WRITES_FAIL_AFTER.with(|after| after.set(None));
+			let after = fs::read_to_string(dir.join(INTENT_FILE)).unwrap_or_default();
+			drop(guard);
+			(intended.map_err(|err| err.kind()), (held, after))
+		});
+		let after_drop = fs::read_to_string(dir.join(INTENT_FILE)).unwrap_or_default();
+		let _ = fs::remove_dir_all(&dir);
+		assert!(OWN_START.is_some(), "this platform reads no start time, so no intent is written");
+		assert_eq!(intended, Err(io::ErrorKind::StorageFull), "{notices:?}");
+		let (held, after) = held;
+		// The control: the holder kept b and c, and that is what it held.
+		assert_eq!(held.lines().count(), 8, "{before:?} {held:?}");
+		assert_eq!(after, held, "the intents after a failed write of its own");
+		assert_eq!(after_drop, held, "the intents once the holder let go");
 	}
 }
