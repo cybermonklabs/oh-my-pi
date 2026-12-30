@@ -928,6 +928,44 @@ describe("input that a cut turn leaves to the model", () => {
 		}
 	});
 
+	it.each([false, true])(
+		"is not sent when a listener of the abort's signal compacts as an explicit abort starts (compacts: %p)",
+		async compactOnAbort => {
+			await using rig = await Rig.open("succeeds");
+			const { session } = rig;
+			const { agent } = session;
+			const entered = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			let compacting: Promise<string> | undefined;
+			const unsubscribe = agent.addBeforeModelCallHook(async signal => {
+				unsubscribe();
+				// The abort fires this signal before it stops the agent's run.
+				signal?.addEventListener(
+					"abort",
+					() => {
+						if (!compactOnAbort) return;
+						compacting = session.compact().then(
+							() => "done",
+							(error: Error) => error.name,
+						);
+					},
+					{ once: true },
+				);
+				entered.resolve();
+				await released.promise;
+			});
+			await session.followUp("SECOND");
+			await entered.promise;
+			expect(rig.requests).toEqual([]);
+			const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+			released.resolve();
+			await stopping;
+			expect(await compacting).toBe(compactOnAbort ? "done" : undefined);
+			await session.waitForIdle();
+			expect(rig.requests).toEqual([]);
+		},
+	);
+
 	it.each(["the queue goes on", "the steer is withdrawn", "the client starts every turn"] as const)(
 		"is answered when a compaction starts as the agent cancels a queued delivery (%s)",
 		async mode => {
