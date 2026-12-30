@@ -14,6 +14,7 @@ import {
 	RESPONSES_GATEWAY_BASE_URL,
 	responsesTextAnswer,
 } from "../helpers/openai-gateway";
+import { pinWallClock } from "../helpers/pinned-wall-clock";
 import { pinSnapshotHost } from "../helpers/snapshot-host";
 
 export interface RestartInput {
@@ -23,6 +24,8 @@ export interface RestartInput {
 	sessionFile: string;
 	turnOffset: number;
 	out: string;
+	/** The test process's wall clock: the child's calendar date stays on its day ({@link pinWallClock}). */
+	wallClock: number;
 	appendSystemPrompt?: string;
 	prompt: string;
 	secret: string;
@@ -39,6 +42,7 @@ export interface RestartResult {
 }
 
 const input = JSON.parse(Bun.argv[2]!) as RestartInput;
+const clock = pinWallClock(input.wallClock);
 process.env.INVENTORY_SERVICE_API_KEY = input.secret;
 const messages = input.model === "claude-opus-5-5";
 const base = input.direct ? OPENAI_BASE_URL : RESPONSES_GATEWAY_BASE_URL;
@@ -98,5 +102,6 @@ try {
 	restoreHost();
 	fetch.mockRestore();
 	authStorage.close();
+	clock.restore();
 }
 process.exit(0);
