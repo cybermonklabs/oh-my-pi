@@ -103,7 +103,7 @@ import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Settings } from "../config/settings";
 import { getProviderSemaphore } from "../task/provider-concurrency";
-import { CostCapError, type CostGateApi } from "./cost-gate";
+import { CostCapError, type CostCapRefusal, type CostGateApi } from "./cost-gate";
 import {
 	NO_CONVERSATION_REQUESTS,
 	type NoConversationRequest,
@@ -754,6 +754,27 @@ export const carriedTicketStreamFn: StreamFn = (model, context, options) => {
 /** The ticket `options` carry ({@link carrySendTicket}), if any: for a step of the session's send that has no hold of its own (an upload of the request's images). */
 export function carriedSendTicket(options: object | undefined): SendTicket | undefined {
 	return (options as CarryingOptions | undefined)?.[CARRIED_TICKET];
+}
+
+/**
+ * `streamFn` with each cost-cap refusal it throws for a model call of a session's run (a `model-call` ticket, which
+ * only the main loop sends with) reported to `report`, as the session's stream function reports its own read of the
+ * cap. A retry the image fallback makes after its wait meets the send point's first read here; that refusal is the
+ * run's, held ({@link CostCapError}), and reported once, so turn recovery neither retries it nor falls back. A refusal
+ * of another request (a warm replay) is not the run's, and is not reported.
+ */
+export function reportingLoopCapRefusals(streamFn: StreamFn, report: (refusal: CostCapRefusal) => void): StreamFn {
+	return (model, context, options) => {
+		try {
+			return streamFn(model, context, options);
+		} catch (error) {
+			const ticket = carriedSendTicket(options);
+			if (error instanceof CostCapError && ticket && "path" in ticket && ticket.path === "model-call") {
+				report(error.refusal);
+			}
+			throw error;
+		}
+	};
 }
 
 // ---------------------------------------------------------------------------------------------------------------

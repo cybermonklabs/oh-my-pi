@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { PerplexityProvider, searchPerplexity } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity";
 import { getAvailableAuthMethods } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity-auth";
 
@@ -567,6 +570,70 @@ describe("Perplexity OAuth transport failure (issue #5315)", () => {
 			searchPerplexity({ query: "q", authStorage: oauthOriginStorage, fetch: fetchMock }),
 		).rejects.toThrow();
 		expect(askCalls).toBe(1); // a real HTTP error is final, not retried
+	});
+
+	it.each([
+		{
+			label: "control: with the cap open, a socket failure is retried once",
+			capped: false,
+			expected: { wire: [OAUTH_ASK_URL, OAUTH_ASK_URL], refusals: [], answer: "OAuth answer", held: false },
+		},
+		{
+			label: "the cost cap's held refusal is final: no request, no retry of the send",
+			capped: true,
+			expected: { wire: [], refusals: ["perplexity/pplx_pro"], answer: undefined, held: true },
+		},
+	])("an ask under a cost cap: $label", async ({ capped, expected }) => {
+		const gate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 0, () => {});
+		if (capped) gate.record(2);
+		const refusals: string[] = [];
+		const removeGuard = addModelCallGuard({
+			refuse: model => {
+				const reason = gate.check()?.message;
+				if (reason !== undefined) refusals.push(`${model.provider}/${model.id}`);
+				return reason;
+			},
+		});
+		const wire: string[] = [];
+		const event = {
+			final: true,
+			display_model: "pplx_pro",
+			uuid: "req-capped",
+			blocks: [{ intended_usage: "ask_text", markdown_block: { answer: "OAuth answer" } }],
+		};
+		const fetchMock: FetchImpl = async input => {
+			wire.push(input instanceof Request ? input.url : String(input));
+			if (wire.length === 1) throw new TypeError("socket connection closed before an HTTP response");
+			const answer = `data: ${JSON.stringify(event)}\n\n`;
+			return new Response(answer, { headers: { "Content-Type": "text/event-stream" } });
+		};
+		try {
+			const outcome = await searchPerplexity({
+				query: "q",
+				authStorage: oauthOriginStorage,
+				fetch: fetchMock,
+				subscription_model: "pplx_pro",
+			}).then(
+				response => ({ answer: response.answer, failure: undefined }),
+				(failure: unknown) => ({ answer: undefined, failure }),
+			);
+			const cap = gate.check()?.message;
+			const failure = outcome.failure;
+			expect({
+				wire,
+				refusals,
+				answer: outcome.answer,
+				held: AIError.isHeldModelCall(failure),
+				refusedByCap: cap !== undefined && failure instanceof Error && failure.message.includes(cap),
+			}).toEqual({
+				...expected,
+				wire: [...expected.wire],
+				refusals: [...expected.refusals],
+				refusedByCap: capped,
+			});
+		} finally {
+			removeGuard();
+		}
 	});
 });
 

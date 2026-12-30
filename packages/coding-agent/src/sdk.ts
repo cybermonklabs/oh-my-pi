@@ -289,8 +289,10 @@ import { StaleRequestError } from "./session/session-request-census";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
 import {
+	carriedTicketStreamFn,
 	carrySendTicket,
 	noConversation,
+	reportingLoopCapRefusals,
 	type SendTicket,
 	type SessionSend,
 	sendCodexPrewarm,
@@ -5365,14 +5367,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// concurrency slot for the one request alone, not the whole subagent
 		// lifecycle (the nested-spawn deadlock of issue #3749), and the cost gate,
 		// read when the attempt starts and when it goes out, and charged its cost.
+		// A refusal of the cap there for the main loop's request (an image-source
+		// retry that waited) is reported as this run's, as the stream function's own read is.
 		const settingsBoundStreamFn = wrapStreamFnWithBlobUrlFallback(
-			createSettingsAwareStreamFn(settings, undefined, {
-				canAutoAccept: streamModel =>
-					anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
-				notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
-				onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-				disableServerSideFallback: options.disableServerSideFallback,
-			}),
+			createSettingsAwareStreamFn(
+				settings,
+				reportingLoopCapRefusals(carriedTicketStreamFn, refusal => session?.reportCostCapRefusal(refusal)),
+				{
+					canAutoAccept: streamModel =>
+						anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+					notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+					onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+					disableServerSideFallback: options.disableServerSideFallback,
+				},
+			),
 			() => blobBroker.current,
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
@@ -5475,6 +5483,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
+				// The refusal is held (`CostCapError`) and reported once, so turn recovery
+				// neither retries it nor falls back to another model.
 				const refusal = currentCostGate()?.check();
 				if (refusal) {
 					session.reportCostCapRefusal(refusal);

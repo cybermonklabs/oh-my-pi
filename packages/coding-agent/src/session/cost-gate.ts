@@ -1,4 +1,5 @@
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import type { ModelUsageEntry } from "./session-entries";
@@ -17,11 +18,17 @@ export interface CostCapRefusal {
 	readonly message: string;
 }
 
-/** Rejects a model request the cost gate refused (the caller sends nothing). */
+/**
+ * Rejects a model request the cost gate refused (the caller sends nothing). The refusal is held, as a model-call
+ * guard's is (`isHeldModelCall`): nothing went out, and a resend meets the same cap, so no retry sends it again. A
+ * refusal of a session's main loop that the session reports (`reportCostCapRefusal`) is final for turn recovery too: it
+ * neither retries it nor falls back to another model.
+ */
 export class CostCapError extends Error {
 	constructor(readonly refusal: CostCapRefusal) {
 		super(refusal.message);
 		this.name = "CostCapError";
+		AIError.markHeldModelCall(this);
 	}
 }
 
