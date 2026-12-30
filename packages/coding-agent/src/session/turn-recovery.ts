@@ -5,7 +5,9 @@ import {
 	type AgentRouteStop,
 	isSyntheticToolResultMessage,
 	type ThinkingLevel,
+	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
+import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
 	AssistantRetryRecovery,
@@ -56,16 +58,20 @@ import streamStallContinueTemplate from "../prompts/system/stream-stall-continue
 import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
+import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { previewLine } from "@oh-my-pi/pi-tui/render/render-utils";
 import { escapeHarnessTags } from "./harness-tags";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { observedPromptCacheTier, resolvePromptCacheTier } from "./cache-warmer";
 import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
+import { cfgCompactionEnabled } from "./context-settings";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
+import { MODEL_COOLDOWN_ENTRY_TYPE, type ModelCooldownEntryData } from "./open-facts";
 import {
 	ModelCooldownError,
 	type ModelRouter,
@@ -85,6 +91,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	assistantTurnProducedOutput,
+	createBranchSummaryMessage,
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isExcludedFromContext,
@@ -114,7 +121,7 @@ import {
 import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
-import type { SessionEntry } from "./session-entries";
+import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
@@ -130,10 +137,13 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgModelLoopGuardEnabled,
+	cfgProvidersCacheRetention,
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryFallbackChains,
 	cfgRetryFallbackNotice,
+	cfgRetryFallbackReturn,
+	cfgRetryFallbackReturnMaxTokens,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReserveConfirmTimeout,
@@ -500,6 +510,52 @@ export interface RecoveryCompactionResult {
 }
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
+
+/** What the return before a compaction takes off a prompt cache's lifetime: a tenth of it, at most five minutes. */
+const FALLBACK_RETURN_CACHE_MARGIN_MS = 5 * 60 * 1000;
+
+/**
+ * Anthropic's error type for an HTTP 429 rate limit, in its own body (`{"type":"rate_limit_error",...}`), escaped in a
+ * gateway's wrapper, or in the short form `429 rate_limit_error: ...`.
+ */
+const ANTHROPIC_RATE_LIMIT_TYPE = /\brate_limit_error\b/;
+/** A spend limit, credits or a plan: the allowances a 429 names when it is spent rather than rate-limited. */
+const SPENT_ALLOWANCE = /\bspend(?:ing)?[\s_-]?(?:limit|cap)|\bcredit|\b(?:plan|subscription|membership)s?\b/i;
+
+/**
+ * Whether a cooldown's recorded cause (`<cause>: <error text>`) is a rate limit or an overload, the failures after
+ * which `retry.fallbackReturn: compaction` holds a session on its fallback. The cause is `error` or `usage` (a 429
+ * carries the usage-limit flag, so a rate limit records `usage`), and the text is an HTTP 429, 529 or 503, or one the
+ * rate-limit parser reads as a rate, concurrency or capacity limit. Anthropic's `rate_limit_error` (with no other
+ * status) holds unless it names a spend limit, credits or a plan: its message "would exceed your account's rate
+ * limit" is a rate limit, though the parser reads it as a spent quota. Any other quota the parser reads as exhausted
+ * (a plan's usage limit, the usage check before a turn) holds nothing, whatever its status, nor does any other status
+ * (401, 404, 400, 500), a refusal, a credential or an extension cause.
+ */
+function holdsFallback(cause: string): boolean {
+	const text = /^(?:error|usage): (.*)$/s.exec(cause)?.[1];
+	if (text === undefined) return false;
+	const status = /^\s*(\d{3})\b/.exec(text)?.[1];
+	if ((status === undefined || status === "429") && ANTHROPIC_RATE_LIMIT_TYPE.test(text)) {
+		return !SPENT_ALLOWANCE.test(text);
+	}
+	const reason = parseRateLimitReason(text);
+	if (reason === "QUOTA_EXHAUSTED") return false;
+	if (status !== undefined) return status === "429" || status === "529" || status === "503";
+	return reason === "RATE_LIMIT_EXCEEDED" || reason === "CONCURRENT_LIMIT" || reason === "MODEL_CAPACITY_EXHAUSTED";
+}
+
+/**
+ * `cause`, a cooldown's recorded cause, with the whole error text of `failure` (the failed reply it was recorded
+ * for) when the record cut it (`ModelRouter` keeps the first 157 characters): a spend limit, credits or a plan named
+ * past the cut still decides {@link holdsFallback}.
+ */
+function wholeCause(cause: string, failure: string | undefined): string {
+	const cut = /^(\w+): ([\s\S]*)\.\.\.$/.exec(cause);
+	const whole = failure?.trim();
+	if (!cut || whole === undefined || whole.length <= cut[2]!.length || !whole.startsWith(cut[2]!)) return cause;
+	return `${cut[1]}: ${whole}`;
+}
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
@@ -3017,6 +3073,189 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * With `retry.fallbackReturn: compaction`, the position in `candidates` of the fallback the session stays on
+	 * after a rate limit or an overload of `requested`, its requested model; undefined when it may return. Read from
+	 * the transcript, so a resume, a fork and a revived subagent answer alike: the newest reply came from a fallback,
+	 * and since `requested` last answered there was no compaction `requested` reads, no `/clear` and no model
+	 * choice, or it failed again after it. The failure is the newest cooldown of `requested` recorded there
+	 * ({@link holdsFallback}); with none recorded there, another session's cooldown of `requested` moved this one,
+	 * and that holds too. A compaction `requested` cannot read (an OpenAI native one) would hand it the messages
+	 * before it, so it ends nothing, and the read goes on past it (the loaded branch, not the cut: such a compaction
+	 * is the serving model's cut) with no early return after it: the next automatic compaction writes none while
+	 * `requested` reads the session's routes. An automatic switch (a prewalk or a context promotion) is no choice and
+	 * ends nothing, whichever model it names, unless it switched to the model the newest reply came from: those
+	 * replies are not a fallback's. No hold with compaction off, which nothing would end, or with usage-aware fallback
+	 * under `fail-closed`, whose check before a call ends the turn on a held fallback at its reserve.
+	 * `retry.fallbackReturnMaxTokens` lets a session return while `requested`'s prompt cache still holds the prompt it
+	 * last answered ({@link #promptCacheLifeMs}) and what was added since, `pending` (the run's input no entry
+	 * records yet) included, is at most that many tokens as `requested` counts them.
+	 */
+	#stayingOn(
+		requested: Model,
+		candidates: readonly RouteCandidate[],
+		pending: readonly AgentMessage[],
+	): number | undefined {
+		const settings = this.#host.settings;
+		if (cfgRetryFallbackReturn.get(settings) !== "compaction" || !cfgCompactionEnabled.get(settings))
+			return undefined;
+		if (cfgRetryUsageAwareFallback.get(settings) && cfgRetryUsageReservePolicy.get(settings) === "fail-closed") {
+			return undefined;
+		}
+		const requestedRoute = formatModelStringWithRouting(requested);
+		const asked = this.#host.requestedModel();
+		if (asked && formatModelStringWithRouting(asked) !== requestedRoute) return undefined;
+		const branch = this.#host.sessionManager.getLoadedBranch();
+		let staying: number | undefined;
+		let released = false;
+		let unreadable = false;
+		let cause: string | undefined;
+		// The newest failed reply of `requested`: its whole error text, which a long cooldown cause cuts.
+		let failure: string | undefined;
+		let switchChecked = false;
+		let answer: AssistantMessage | undefined;
+		let answerIndex = 0;
+		const added: AgentMessage[] = [];
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			// `/clear` drops the context: `requested` is sent only what follows it.
+			if (entry.type === "reset_boundary") {
+				released = true;
+				break;
+			}
+			if (entry.type === "compaction") {
+				if (!canReplayRemoteCompaction(entry.preserveData, requested)) {
+					unreadable = true;
+					continue;
+				}
+				released = true;
+				break;
+			}
+			if (entry.type === "model_change") {
+				if (entry.role === PREWALK_MODEL_CHANGE_ROLE || entry.role === EPHEMERAL_MODEL_CHANGE_ROLE) {
+					// Only the newest automatic switch before the newest reply chose the model that reply came from.
+					if (staying !== undefined && !switchChecked) {
+						switchChecked = true;
+						const serving = candidates[staying]!.model;
+						if (entry.model === `${serving.provider}/${serving.id}`) return undefined;
+					}
+					continue;
+				}
+				released = true;
+				break;
+			}
+			if (entry.type === "custom" && entry.customType === MODEL_COOLDOWN_ENTRY_TYPE) {
+				const data = entry.data as ModelCooldownEntryData | undefined;
+				if (data?.route === requestedRoute) cause ??= data.cause;
+				continue;
+			}
+			// An extension's message and a branch summary are sent with the conversation, so they count.
+			if (entry.type === "custom_message") {
+				const message = customMessageEntryMessage(entry);
+				if (message) added.push(message);
+				continue;
+			}
+			if (entry.type === "branch_summary") {
+				if (entry.summary) added.push(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+				continue;
+			}
+			if (entry.type !== "message") continue;
+			const { message } = entry;
+			if (
+				message.role === "assistant" &&
+				message.stopReason === "error" &&
+				message.provider === requested.provider &&
+				message.model === requested.id
+			) {
+				failure ??= message.errorMessage;
+				// A `cyber_policy` refusal records no cooldown (`#routeAfterFailure`): its reply is the only trace.
+				if (AIError.isCyberPolicyRefusal(message)) cause ??= "refusal";
+			}
+			if (message.role === "assistant" && message.stopReason !== "error") {
+				const { provider, model } = message;
+				if (provider === requested.provider && model === requested.id) {
+					answer = message;
+					answerIndex = index;
+					break;
+				}
+				if (staying === undefined) {
+					staying = candidates.findIndex(({ model: route }) => route.provider === provider && route.id === model);
+					if (staying < 1) return undefined;
+				}
+			}
+			added.push(message);
+		}
+		// A run compacts after its return gate, so the fallback may answer once more: only a new failure holds again.
+		if (staying === undefined || (released && cause === undefined)) return undefined;
+		if (cause !== undefined && !holdsFallback(wholeCause(cause, failure))) return undefined;
+		const maxTokens = cfgRetryFallbackReturnMaxTokens.get(settings);
+		if (maxTokens <= 0 || answer === undefined || unreadable) return staying;
+		const lifeMs = this.#promptCacheLifeMs(requested, answer);
+		if (lifeMs === undefined || Date.now() - answer.timestamp >= lifeMs) return staying;
+		// The prompt `requested` cached is gone once the history it read was rewritten (a shake, a prune, an image
+		// drop): a return would write it again.
+		if (this.#historyRewrittenAt !== undefined && this.#historyRewrittenAt >= answer.timestamp) return staying;
+		for (let index = 0; index < answerIndex; index++) {
+			const entry = branch[index]!;
+			if (entry.type !== "message") continue;
+			const { message } = entry;
+			const rewrittenAt =
+				message.role === "toolResult"
+					? message.prunedAt
+					: message.role === "user"
+						? message.historyRewriteAt
+						: undefined;
+			if (rewrittenAt !== undefined && rewrittenAt >= answer.timestamp) return staying;
+		}
+		const tokenizer = this.#tokenizerFor(requested);
+		let tokens = 0;
+		for (const messages of [pending, added]) {
+			for (const message of messages) {
+				tokens += tokenizer.countMessage(message);
+				if (tokens > maxTokens) return staying;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * How long after `answer`, its last reply, `requested`'s prompt cache is taken to hold the prompt: the lifetime of
+	 * the tier the reply wrote, else of the tier its requests ask for (the model's own, else Anthropic's five minutes
+	 * or hour), less {@link FALLBACK_RETURN_CACHE_MARGIN_MS}; undefined when its requests cache nothing.
+	 */
+	#promptCacheLifeMs(requested: Model, answer: AssistantMessage): number | undefined {
+		const retention = cfgProvidersCacheRetention.get(this.#host.settings);
+		const isOAuth = requested.api === "anthropic-messages" && this.#host.modelRegistry.isUsingOAuth(requested);
+		const tier =
+			(answer.usage ? observedPromptCacheTier(answer.usage) : undefined) ??
+			resolvePromptCacheTier(requested, { cacheRetention: retention === "auto" ? undefined : retention }, isOAuth);
+		if (tier === undefined) return undefined;
+		const lifeMs = (requested.promptCache?.[tier] ?? (tier === "long" ? 3600 : 300)) * 1000;
+		return lifeMs - Math.min(FALLBACK_RETURN_CACHE_MARGIN_MS, lifeMs / 10);
+	}
+
+	/** A tokenizer that counts as `model`'s requests do: the agent's when it counts alike, else one kept for it. */
+	#tokenizerFor(model: Model): Tokenizer {
+		const options = { imagePlaceholder: this.#host.agent.imagePlaceholderFor(model) };
+		const live = this.#host.agent.tokenizer;
+		if (live.countsAlike(model, options)) return live;
+		if (!this.#returnTokenizer?.countsAlike(model, options)) this.#returnTokenizer = new Tokenizer(model, options);
+		return this.#returnTokenizer;
+	}
+
+	#returnTokenizer: Tokenizer | undefined;
+
+	/** When this process last rewrote the session's history in place (a shake, an image drop). */
+	#historyRewrittenAt: number | undefined;
+
+	/**
+	 * Notes that the session's history was rewritten in place (a shake, an image drop), which leaves no stamp on
+	 * every message it changed: the hold's early return reads it ({@link #stayingOn}).
+	 */
+	noteHistoryRewrite(): void {
+		this.#historyRewrittenAt = Date.now();
+	}
+
+	/**
 	 * What the router is asked for a run whose requested model is `requested`: its candidates
 	 * ({@link routeCandidates}), the session's effort cap, and the turn's own tests of a candidate. A
 	 * candidate the turn passes over (`excludes`): a model that made a classifier refusal in the turn
@@ -3025,8 +3264,15 @@ export class TurnRecovery {
 	 * the requested model it left until the next walk, a same-provider Anthropic model while the signer of
 	 * the replayed thinking is retried, or a model that would forfeit a live refusal credit). With
 	 * `retry.usageAwareFallback` on, a candidate whose usage is spent does not
-	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
-	 * request, so the route the record site counts on is the route the next run takes.
+	 * serve (`admits`). While the session stays on a fallback ({@link #stayingOn}), the candidates before that
+	 * fallback, the requested model first, serve only when no other can: among the candidates the usage check admits,
+	 * so a held candidate's own usage still decides first. The hold leaves a failed call alone, which the setting must
+	 * not change: nothing is held while a retry saga is open (`#retryAttempt`: the walk after a failure and the route
+	 * of each retried run), and `options.hold: false` asks without the hold (the rate-limit resend decision,
+	 * {@link hasRateLimitFallback}, which can run before the saga counts the failure). `options.pending` is the input of the
+	 * run about to start, which the hold's early return counts. The agent's route hook, the side requests
+	 * and the record site all ask this one request, so the route the record site counts on is the route the next run
+	 * takes.
 	 */
 	routeRequest(
 		requested: Model,
@@ -3034,9 +3280,15 @@ export class TurnRecovery {
 		// The request walk whose refusal the choice reads: the saga's own for the turn's walk; a side request (a
 		// compaction summary's walk, a handoff) passes its own.
 		refusal: RefusalWalk = this.#refusalWalk,
+		options?: { hold?: boolean; pending?: readonly AgentMessage[] },
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
+		const held =
+			options?.hold === false || this.#retryAttempt > 0
+				? undefined
+				: this.#stayingOn(requested, candidates, options?.pending ?? []);
+		const staying = new Set(candidates.slice(0, held ?? 0));
 		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
 		// (not cooling, not held back by the turn) holds it; when none does, each stays a candidate and the run
 		// compacts to fit the route it takes (or stops on the overflow).
@@ -3063,6 +3315,8 @@ export class TurnRecovery {
 			const router = this.#host.modelRouter();
 			anotherFits ??= candidates.some(
 				candidate =>
+					// A held session compacts on its fallback; it does not take the whole context back.
+					!staying.has(candidate) &&
 					!turnExcludes(candidate.model) &&
 					// The route the failure came from serves no retry the record site walks away from.
 					(failed === undefined ||
@@ -3081,32 +3335,38 @@ export class TurnRecovery {
 				turnExcludes(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
 			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
 			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
-			// unless a person confirms reserve spending before the call.
-			admits: usageAware
-				? async (candidate, signal) => {
-						const health = await this.#readCandidateUsage(
-							candidate.model,
-							() => signal?.aborted === true,
-							signal,
-						);
-						if (health === "stale" || health === undefined) return true;
-						if (isUsageSpent(health)) {
-							const now = Date.now();
-							return health.accounts.every(
-								account =>
-									account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
-							);
+			// unless a person confirms reserve spending before the call. A candidate the hold puts back serves only
+			// when no candidate after it can, once its usage admits it, and the hold is the reason it was passed over.
+			admits:
+				usageAware || staying.size > 0
+					? async (candidate, signal) => {
+							const admitted = usageAware ? await this.#admitsUsage(candidate, signal) : true;
+							if (admitted !== true || !staying.has(candidate)) return admitted;
+							return {
+								reserve: `${formatModelStringWithRouting(candidate.model)} waits for the next compaction (retry.fallbackReturn: compaction)`,
+							};
 						}
-						if (health.state === "depleted") return "reserve";
-						if (health.state !== "reserve") return true;
-						// Fail-closed refuses reserve spending outright; confirm with a person to ask admits it (the check
-						// before the call asks); otherwise the reserve serves only after the candidates after it.
-						const policy = cfgRetryUsageReservePolicy.get(this.#host.settings);
-						if (policy === "fail-closed") return false;
-						return policy === "confirm" && this.#host.hasUsageFallbackConfirmer?.() === true ? true : "reserve";
-					}
-				: undefined,
+					: undefined,
 		};
+	}
+
+	/** The usage check `routeRequest`'s `admits` makes of a candidate under `retry.usageAwareFallback`. */
+	async #admitsUsage(candidate: RouteCandidate, signal: AbortSignal | undefined): Promise<boolean | "reserve"> {
+		const health = await this.#readCandidateUsage(candidate.model, () => signal?.aborted === true, signal);
+		if (health === "stale" || health === undefined) return true;
+		if (isUsageSpent(health)) {
+			const now = Date.now();
+			return health.accounts.every(
+				account => account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
+			);
+		}
+		if (health.state === "depleted") return "reserve";
+		if (health.state !== "reserve") return true;
+		// Fail-closed refuses reserve spending outright; confirm with a person to ask admits it (the check
+		// before the call asks); otherwise the reserve serves only after the candidates after it.
+		const policy = cfgRetryUsageReservePolicy.get(this.#host.settings);
+		if (policy === "fail-closed") return false;
+		return policy === "confirm" && this.#host.hasUsageFallbackConfirmer?.() === true ? true : "reserve";
 	}
 
 	/**
@@ -3412,7 +3672,8 @@ export class TurnRecovery {
 		if (!retrySettings.rateLimitWalksChain) return false;
 		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
 		const route = formatModelStringWithRouting(model);
-		const request = this.routeRequest(this.#host.requestedModel() ?? model);
+		// Without the hold: whether a 429 is resent by the provider is the same under every `retry.fallbackReturn`.
+		const request = this.routeRequest(this.#host.requestedModel() ?? model, undefined, undefined, { hold: false });
 		const answer = this.#host.modelRouter().chooseNow({
 			...request,
 			excludes: candidate => {

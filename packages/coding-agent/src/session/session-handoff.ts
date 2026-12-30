@@ -43,7 +43,8 @@ export interface SessionHandoffHost {
 	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`). It throws, and nothing is sent, when no route can serve
 	 * and the requested model lacks more than a key (the turn's own tests pass it over).
 	 */
-	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
+	/** `pending` is the request's own input, which the hold's early return counts (`retry.fallbackReturnMaxTokens`). */
+	chooseSideRoute(signal?: AbortSignal, pending?: readonly AgentMessage[]): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
 	sessionId(): string;
@@ -121,8 +122,15 @@ export class SessionHandoff {
 				throw new Error("No model selected for handoff");
 			}
 			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
-			// for it before anything is built.
-			const model = await this.#host.chooseSideRoute(handoffSignal);
+			// for it before anything is built. Its instructions count toward the early return of a held session.
+			const model = await this.#host.chooseSideRoute(handoffSignal, [
+				{
+					role: "user",
+					content: [{ type: "text", text: renderHandoffPrompt(customInstructions) }],
+					attribution: "agent",
+					timestamp: Date.now(),
+				},
+			]);
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

@@ -253,10 +253,14 @@ export type AgentRouteChoice =
 	| { wait: number }
 	| { blocked: AgentRouteStop };
 
-/** What a route hook is asked: the model the agent holds, and the run's abort signal. */
+/**
+ * What a route hook is asked: the model the agent holds, the run's abort signal, and the run's input no history holds
+ * yet (its prompts and the queued batch it took), which its first request sends.
+ */
 export interface AgentRouteRequest {
 	model: Model;
 	signal: AbortSignal;
+	pending?: readonly AgentMessage[];
 }
 
 /** Chooses the route that serves a run; asked once per run, before its first request. */

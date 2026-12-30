@@ -112,6 +112,13 @@ export type RouteAnswer<T extends RouteCandidate> =
 	| { kind: "none"; keyless?: readonly T[] }
 	| { kind: "aborted" };
 
+/**
+ * The host's answer for a candidate: `false` passes it over, `"reserve"` keeps it for when no candidate after it can
+ * serve (a coding plan at its usage reserve), and `{ reserve }` keeps it so with `reserve` as the reason it was
+ * passed over.
+ */
+export type RouteAdmission = boolean | "reserve" | { readonly reserve: string };
+
 /** What a run asks the router: see the module's doc comment. */
 export interface RouteRequest<T extends RouteCandidate> {
 	/** The candidates, in order. */
@@ -122,11 +129,8 @@ export interface RouteRequest<T extends RouteCandidate> {
 	ceiling?: Effort;
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
-	/**
-	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
-	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
-	 */
-	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
+	/** The host's own test of a candidate that is not cooling, before its key is read ({@link RouteAdmission}). */
+	admits?(candidate: T, signal: AbortSignal | undefined): RouteAdmission | Promise<RouteAdmission>;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
@@ -364,8 +368,12 @@ export class ModelRouter {
 				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
 				continue;
 			}
-			if (admitted === "reserve") {
-				passOver(`usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`);
+			if (admitted === "reserve" || typeof admitted === "object") {
+				passOver(
+					typeof admitted === "object"
+						? admitted.reserve
+						: `usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`,
+				);
 				reserved.push(candidate);
 				continue;
 			}
