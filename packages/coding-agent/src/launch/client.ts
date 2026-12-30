@@ -6,6 +6,7 @@ import { getGlobalDaemonRuntimeDir, isEexist, isEnoent, logger, postmortem, toEr
 import { brokerEnvFromParent, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
 import {
+	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
@@ -18,7 +19,7 @@ import {
 	parseDaemonWireMessage,
 } from "./protocol";
 
-const CONNECT_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT_MS = DAEMON_BROKER_CONNECT_TIMEOUT_MS;
 const CONNECT_RETRY_MS = 50;
 const TOKEN_FILE = "broker.token";
 /** Delay before replaying a completion its sink failed to handle, without dropping browser leases. */

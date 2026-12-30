@@ -27,6 +27,7 @@ import {
 import type { DaemonReadySpec, DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import { daemonProcessDomain, hasLiveDaemonProjectPresence, pruneDeadDaemonRuntimeDirs } from "./presence";
 import {
+	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
 	DAEMON_PTY_COLUMNS,
@@ -639,6 +640,12 @@ class DaemonBroker {
 	/** Startup's record recovery, which shutdown() waits for so it can retire what recovery adopted. */
 	#recovery: Promise<void> | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	/**
+	 * Whether a client has authenticated since startup. Until one has, the idle wait is at least the time the client
+	 * that spawned this broker goes on dialling it, so that client is served: at the bare grace, the shutdown could
+	 * come before its first request, and the client then lost its connection or found no broker to connect to.
+	 */
+	#servedClient = false;
 	#shuttingDown = false;
 
 	constructor(
@@ -780,6 +787,7 @@ class DaemonBroker {
 				void this.#handleLine(socket, line, () => {
 					if (authenticated) return;
 					authenticated = true;
+					this.#servedClient = true;
 					this.#clients.add(socket);
 					clearTimeout(this.#idleTimer);
 					this.#idleTimer = undefined;
@@ -2240,7 +2248,7 @@ class DaemonBroker {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			});
-		}, this.#idleGraceMs);
+		}, this.#servedClient ? this.#idleGraceMs : Math.max(this.#idleGraceMs, DAEMON_BROKER_CONNECT_TIMEOUT_MS));
 	}
 
 	/**
