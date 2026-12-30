@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Biome and SwiftLint runs now stop at a time limit (25 s, or the caller's longer timeout), a memory cap on their process tree (4 GiB, sampled every 250 ms; Linux and macOS) and output caps (16 MiB of stdout, 1 MiB of stderr). A lint ended at one of these reports as failed, not as a clean file, and so does a lint whose end was not seen (its supervisor could not start or failed, it was stopped from outside, or the linter was killed by a signal); a linter that cannot be found still reports no diagnostics, on Windows too; Biome skips files outside a Biome project. On Linux, where the run's supervisor can act as a child subreaper, a cancel, a limit, the end of the run and omp's exit (also a crash, a SIGKILL or a Ctrl-C during shutdown) end every process the linter started, also one in another process group or session, once the supervisor's sweep finishes. On macOS, and on Linux without a usable `/proc` or in another PID namespace, they end the linter's process group, and a process that left it runs on; the macOS path is tested only as a simulation on Linux. On Windows there is no memory cap and omp's exit does not end the run. If the small supervisor process that runs each linter dies on a fatal error or its sweep cannot finish, the linter's processes may run on, and the lint reports as failed.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
