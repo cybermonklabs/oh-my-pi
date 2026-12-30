@@ -92,6 +92,7 @@ function sessionWithJobs(
 			await waitForIdle();
 		},
 		getLastAssistantMessage: () => last,
+		state: { messages: [] },
 		dispose: async () => {
 			retryCancelled.resolve();
 			events.push(`dispose(pending=${pending})`);

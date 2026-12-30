@@ -34,6 +34,8 @@ import {
 
 /** What the refused read of the stored branch says. */
 const READ_REFUSED = "The stored branch could not be read";
+/** What the append of the continue reminder that throws after the session recorded it says. */
+const REMINDER_APPEND_REFUSED = "storage refused the continue reminder's append";
 /** A server error the retry policy retries until its budget is spent. */
 const SERVER_ERROR = "503 service unavailable: overloaded_error";
 
@@ -267,10 +269,11 @@ describe("the end of a retry whose read of the stored branch throws", () => {
 	/**
 	 * The run of {@link answeredRetryRun}, with each read of the branch end refused for the whole prompt when
 	 * `refuse` holds, as a session refuses it until its history is loaded again: the answered retry's end, and the
-	 * record of the reminder that continues the cut-off answer, read it in that window. The file is opened again
-	 * after.
+	 * record of the reminder that continues the cut-off answer, read it in that window. With `reminderRecorded`, the
+	 * append of that reminder throws {@link REMINDER_APPEND_REFUSED} once the session has recorded it. The file is
+	 * opened again after.
 	 */
-	async function wholePromptRun(refuse: boolean) {
+	async function wholePromptRun(refuse: boolean, reminderRecorded = false) {
 		const sessionManager = sessions.createSessionManager();
 		sessions.answers = [
 			{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME },
@@ -280,6 +283,14 @@ describe("the end of a retry whose read of the stored branch throws", () => {
 		const events = recordEvents(session);
 		let armed = refuse;
 		const refused = refuseBranchEndReads(sessionManager, () => armed);
+		const appendCustom = sessionManager.appendCustomMessageEntry.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendCustomMessageEntry").mockImplementation(
+			(...args: Parameters<typeof appendCustom>) => {
+				const id = appendCustom(...args);
+				if (reminderRecorded && args[0] === "continue-reminder") throw new Error(REMINDER_APPEND_REFUSED);
+				return id;
+			},
+		);
 		let outcome: { prompt: unknown; idle: unknown };
 		try {
 			outcome = await promptWithin(session, "Answer in two parts");
@@ -320,6 +331,23 @@ describe("the end of a retry whose read of the stored branch throws", () => {
 			source: "retry",
 			message: `The session could not save the reminder to continue the interrupted answer (${READ_REFUSED}). So a reloaded session does not hold it.`,
 		});
+	}, 60_000);
+
+	// The append records the reminder, then throws: the reopened file holds it, so "does not hold it" would be false.
+	// The row above, whose refused read leaves the reminder unwritten, is the control.
+	it("says the continue reminder may not be saved yet when its append throws after the session recorded it", async () => {
+		const run = await wholePromptRun(false, true);
+		expect(run.refused.throws).toBe(0);
+		expect(run.outcome).toEqual({ prompt: "done", idle: "idle" });
+		expect(run.branch.filter(item => item === "custom:continue-reminder")).toEqual(["custom:continue-reminder"]);
+		expect(run.events.notices.map(({ level, source, message }) => ({ level, source, message }))).toEqual([
+			{
+				level: "warning",
+				source: "retry",
+				message: `The session's write of the reminder to continue the interrupted answer failed (${REMINDER_APPEND_REFUSED}). So it may not have saved the reminder yet, and a reloaded session may not hold it.`,
+			},
+		]);
+		expect(run.session.unsavedRecordWarnings).toBe(1);
 	}, 60_000);
 
 	// The stamps read the branch through its entries, not its end: a refused end read leaves them as the control's.

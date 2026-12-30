@@ -40,6 +40,7 @@ import {
 
 const HISTORY_DENIED = "storage failed while reading the older history";
 const VIEW_DENIED = "storage refused the read of the branch";
+const MARK_WRITE_DENIED = "storage refused the write of the continued mark";
 const END_DENIED = "storage refused the read of the branch end";
 const RECORD_CHANGED = "the resume record no longer holds";
 const OVERLOAD = "503 service unavailable: overloaded_error";
@@ -284,9 +285,15 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		};
 	}
 
-	/** The warning an answered retry's end gives when its read for the failed turn (`error`) fails with `detail`. */
+	/**
+	 * The warning an answered retry's end gives when its read for the failed turn (`error`) fails with `detail`. A turn
+	 * the answer continued from is named with the text it said, {@link FIRST_TEXT}: a reloaded session leaves it out.
+	 */
 	const unfound = (detail: string, error: string, outcome: string) =>
-		`The retry ended, but the session could not find its failed turns in its saved conversation (${detail}). So it did not save that the failed turn (${error}) was ${outcome}. A reloaded session does not show that outcome.`;
+		`The retry ended, but the session could not find its failed turns in its saved conversation (${detail}). So it did not save that ${failedTurn(error, outcome.includes("continued from"))} was ${outcome}. A reloaded session does not show that outcome.`;
+	/** How a warning names the failed turn (`error`): with its text when an answer `continued` from it. */
+	const failedTurn = (error: string, continued: boolean) =>
+		continued ? `the failed turn (${error}) with the text "${FIRST_TEXT}"` : `the failed turn (${error})`;
 
 	it("saves the answered retry's outcome, keeps the partial reply live and after a reload, warns of nothing (control)", async () => {
 		const run = await answeredRun("none");
@@ -351,7 +358,7 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		expect(run.rebuilt).not.toContain(PARTIAL);
 		const error = run.failed[0]?.error ?? "no failed turn";
 		expect(run.retryNotices).toEqual([
-			`The retry ended, but the session could not read the end of its saved conversation, or find its failed turns there (${RECORD_CHANGED}). So it did not save that the failed turn (${error}) was recovered and continued from. A reloaded session does not show that outcome.`,
+			`The retry ended, but the session could not read the end of its saved conversation, or find its failed turns there (${RECORD_CHANGED}). So it did not save that ${failedTurn(error, true)} was recovered and continued from. A reloaded session does not show that outcome.`,
 		]);
 		expect(run.publication).toBe("resolved");
 		expect([...run.observed].sort()).toEqual([...run.replies].sort());
@@ -513,9 +520,10 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 
 	/**
 	 * A reply whose stream is cut after its text, continued outside any retry: the continuation's answer marks the
-	 * kept reply `continued`. With `refuse`, the read of the branch for that mark is refused once.
+	 * kept reply `continued`. `read`: the read of the branch for that mark is refused once; `write`: the write of the
+	 * mark (`patchEntries`) is refused once.
 	 */
-	async function cutStreamRun(refuse: boolean) {
+	async function cutStreamRun(fault: "none" | "read" | "write") {
 		const manager = sessions.createSessionManager();
 		await manager.ensureOnDisk();
 		const file = manager.getSessionFile();
@@ -532,12 +540,20 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		const refusedAt: string[] = [];
 		const view = manager.getBranchView.bind(manager);
 		vi.spyOn(manager, "getBranchView").mockImplementation(((...args: unknown[]) => {
-			if (refuse && refusedAt.length === 0 && onStack("#continuedStamps") && onStack("storedBranchFor")) {
+			if (fault === "read" && refusedAt.length === 0 && onStack("#continuedStamps") && onStack("storedBranchFor")) {
 				refusedAt.push("branch (continued)");
 				throw new Error(VIEW_DENIED);
 			}
 			return (view as (...a: unknown[]) => unknown)(...args);
 		}) as never);
+		const patch = manager.patchEntries.bind(manager);
+		vi.spyOn(manager, "patchEntries").mockImplementation(async (...args: Parameters<typeof patch>) => {
+			if (fault === "write" && refusedAt.length === 0 && args[0].some(entry => entry.message?.continued === true)) {
+				refusedAt.push("patch (continued)");
+				throw new Error(MARK_WRITE_DENIED);
+			}
+			return patch(...args);
+		});
 		const prompt = await inFiveSeconds(session.prompt("Answer in two parts"));
 		const idle = await inFiveSeconds(session.waitForIdle());
 		return {
@@ -552,7 +568,7 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 	}
 
 	it("marks the turn a cut stream's continuation continued from (control)", async () => {
-		const run = await cutStreamRun(false);
+		const run = await cutStreamRun("none");
 		expect(run.requests).toBe(2);
 		expect(run.refusedAt).toEqual([]);
 		expect(run.failed).toEqual([expect.objectContaining({ continued: true })]);
@@ -561,7 +577,7 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 	}, 30_000);
 
 	it("names the turn a cut stream's continuation continued from when that mark cannot be saved", async () => {
-		const run = await cutStreamRun(true);
+		const run = await cutStreamRun("read");
 		expect(run.requests).toBe(2);
 		expect(run.refusedAt).toEqual(["branch (continued)"]);
 		expect(run.prompt).toBe("settled");
@@ -571,7 +587,23 @@ describe("an end that cannot find the failed turns it records an outcome on", ()
 		expect(run.rebuilt).not.toContain(PARTIAL);
 		const error = run.failed[0]?.error ?? "no failed turn";
 		expect(run.retryNotices).toEqual([
-			`The answer continued from the failed turn (${error}), but the session could not save that (${VIEW_DENIED}). So a reloaded session does not show it.`,
+			`The answer continued from ${failedTurn(error, true)}, but the session could not save that (${VIEW_DENIED}). So a reloaded session does not show it.`,
+		]);
+	}, 30_000);
+
+	it("says the mark may not be saved when the write of the mark a cut stream's continuation made is refused", async () => {
+		const run = await cutStreamRun("write");
+		expect(run.requests).toBe(2);
+		expect(run.refusedAt).toEqual(["patch (continued)"]);
+		expect(run.prompt).toBe("settled");
+		expect(run.idle).toBe("settled");
+		expect(run.failed).toEqual([expect.objectContaining({ continued: false })]);
+		expect(run.live).toContain(PARTIAL);
+		const error = run.failed[0]?.error ?? "no failed turn";
+		// A refused write may still have landed (the store's latched failure does not say), so the warning says only
+		// that the mark may not be saved; the refused read above wrote nothing and keeps its text.
+		expect(run.retryNotices).toEqual([
+			`The answer continued from ${failedTurn(error, true)}, but the session may not have saved that (${MARK_WRITE_DENIED}). So a reloaded session may not show it.`,
 		]);
 	}, 30_000);
 });

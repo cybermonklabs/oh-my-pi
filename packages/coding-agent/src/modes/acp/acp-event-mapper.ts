@@ -185,6 +185,17 @@ export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 	}
 }
 
+/**
+ * The text an ACP client is shown for a session `notice`, or `undefined` for one that stays off the wire. Every
+ * warning and error notice goes to the client, whatever its source (a retry's end that could not save or confirm a
+ * failed turn, a Bash result the session could not save, any other): an ACP client has no other way to learn of it.
+ * An info notice stays off the wire.
+ */
+export function noticeMessageText(event: Extract<AgentSessionEvent, { type: "notice" }>): string | undefined {
+	if (event.level === "info") return undefined;
+	return `${event.level === "error" ? "Error" : "Warning"}: ${event.message}`;
+}
+
 export function mapAgentSessionEventToAcpSessionUpdates(
 	event: AgentSessionEvent,
 	sessionId: string,
@@ -265,6 +276,17 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+		case "notice": {
+			const text = noticeMessageText(event);
+			if (text === undefined) return [];
+			return [
+				toSessionNotification(sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text },
+					messageId: crypto.randomUUID(),
+				}),
+			];
+		}
 		default:
 			return [];
 	}

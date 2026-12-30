@@ -130,6 +130,7 @@ describe("print mode disposes the session before terminating", () => {
 				onPersistenceNotice: () => () => {},
 			},
 			getLastAssistantMessage: () => abortedMsg,
+			state: { messages: [] },
 			disableStopTimeTodoReminders: () => {},
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForIdle: async () => {},

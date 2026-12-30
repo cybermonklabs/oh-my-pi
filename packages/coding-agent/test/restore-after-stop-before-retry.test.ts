@@ -105,6 +105,7 @@ async function openStrandedSession(options: { abortAtContinuationStart?: boolean
 	let readToRefuse = 0;
 	let reads = 0;
 	let refuseStopSave = false;
+	let refuseAfterRecord = false;
 	const refused: number[] = [];
 	const notices: string[] = [];
 	const read = sessionManager.readReducer.bind(sessionManager);
@@ -121,6 +122,7 @@ async function openStrandedSession(options: { abortAtContinuationStart?: boolean
 	vi.spyOn(sessionManager, "appendMessage").mockImplementation((...args: Parameters<typeof appendMessage>) => {
 		const [message] = args;
 		if (refuseStopSave && message.role === "assistant" && message.errorMessage === "Retry cancelled") {
+			if (refuseAfterRecord) appendMessage(...args);
 			throw new Error(STOP_SAVE_REFUSED);
 		}
 		return appendMessage(...args);
@@ -178,9 +180,13 @@ async function openStrandedSession(options: { abortAtContinuationStart?: boolean
 				readToRefuse = 0;
 			}
 		},
-		/** Whether the session refuses to save the `Retry cancelled` record a stop ends the turn with. */
-		refuseStopSave(refuse: boolean): void {
+		/**
+		 * Whether the session refuses to save the `Retry cancelled` record a stop ends the turn with: its append throws
+		 * before the session records it, or, with `afterRecord`, once it has.
+		 */
+		refuseStopSave(refuse: boolean, afterRecord = false): void {
 			refuseStopSave = refuse;
+			refuseAfterRecord = afterRecord;
 		},
 		/** Quits (a dispose with no reason), then reads the file as `omp --restore` would. */
 		async quitAndReopen() {
@@ -242,6 +248,27 @@ describe("a stop after a key retry's backoff, before its continuation started", 
 		expect(reopened.restorable).toBe(true);
 		expect(stranded.notices).toEqual([
 			`The retry was stopped, but the session could not save the stop (${STOP_SAVE_REFUSED}). So \`omp --restore\` can still retry the stopped turn.`,
+		]);
+	}, 30_000);
+
+	// The append records the stop, then throws: the reopened file holds it, so `omp --restore` does not retry the turn,
+	// and "can still retry" would be false. The row above, whose append throws before the record, is the control.
+	it("tells the user the stop may not be saved yet when its append throws after the session recorded it", async () => {
+		const stranded = await openStrandedSession();
+		const prompt = stranded.session.prompt("go");
+		await stranded.window;
+		stranded.refuseStopSave(true, true);
+		stranded.session.abortRetry();
+		stranded.release();
+		await prompt;
+		await stranded.session.waitForIdle();
+		stranded.refuseStopSave(false);
+		const reopened = await stranded.quitAndReopen();
+		expect(stranded.retries.at(-1)).toEqual({ type: "auto_retry_end", finalError: "Retry cancelled" });
+		expect(reopened.restorable).toBe(false);
+		expect(reopened.tail).toMatchObject({ stopReason: "aborted", errorMessage: "Retry cancelled" });
+		expect(stranded.notices).toEqual([
+			`The retry was stopped, but the session's write to its saved conversation failed (${STOP_SAVE_REFUSED}). So it may not have saved the stop yet, and \`omp --restore\` may still retry the stopped turn.`,
 		]);
 	}, 30_000);
 

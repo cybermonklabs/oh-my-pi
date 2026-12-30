@@ -6,7 +6,7 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
@@ -76,6 +76,30 @@ export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
 	return sanitizeText(text).replace(/[\r\n\t]+/g, " ");
+}
+
+/**
+ * The failed turns the saved conversation keeps before `answer` in its run, in order. A retry that kept a failed turn
+ * (its tool calls never ran, so their synthetic results replay safely) and a malformed call's continuation go on from
+ * that turn, and mark it `continued` in the session once the answer settles: the model takes its text as said, and
+ * `answer` holds only the rest. Text mode held that text back while it streamed, so it prints it before `answer`. A
+ * kept turn whose mark could not be saved is not printed: a reloaded session leaves it out, and the warning that names
+ * the lost mark quotes its text. The walk stops at the input that started the run, and at an earlier finished answer:
+ * a turn kept before that one (a job's result woke the session for another turn since) is not what `answer` went on
+ * from. Empty when `messages` does not hold `answer`.
+ */
+function keptFailedTurns(messages: readonly AgentMessage[], answer: AssistantMessage): AssistantMessage[] {
+	const kept: AssistantMessage[] = [];
+	for (let index = messages.lastIndexOf(answer) - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "user") break;
+		if (message.role !== "assistant") continue;
+		if (message.stopReason === "stop") break;
+		if ((message.stopReason === "error" || message.stopReason === "aborted") && message.continued === true) {
+			kept.unshift(message);
+		}
+	}
+	return kept;
 }
 
 /** Drop the provider-opaque replay payload (e.g. encrypted reasoning items) before printing. */
@@ -679,12 +703,15 @@ async function runPrintModeCore(
 				process.stderr.write(`${sanitizeText(assistantMsg.errorDisplayMessage ?? assistantMsg.errorMessage)}\n`);
 			}
 
-			// Output text content; narration the provider returned as thinking is part of the reply.
-			for (const content of presentNarrationAsAnswer(assistantMsg).content) {
-				if (content.type === "text") {
-					stdout.writeLine(`${sanitizeText(content.text)}\n`);
-				} else if (printThoughts && content.type === "thinking" && content.thinking.trim().length > 0) {
-					stdout.writeLine(`${sanitizeText(content.thinking)}\n`);
+			// Output text content; narration the provider returned as thinking is part of the reply. So is the text of a
+			// failed turn the run kept and went on from, held back while it streamed: it comes first.
+			for (const message of [...keptFailedTurns(session.state.messages, assistantMsg), assistantMsg]) {
+				for (const content of presentNarrationAsAnswer(message).content) {
+					if (content.type === "text") {
+						stdout.writeLine(`${sanitizeText(content.text)}\n`);
+					} else if (printThoughts && content.type === "thinking" && content.thinking.trim().length > 0) {
+						stdout.writeLine(`${sanitizeText(content.thinking)}\n`);
+					}
 				}
 			}
 		}
