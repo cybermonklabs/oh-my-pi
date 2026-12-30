@@ -9,6 +9,7 @@
  */
 import { basename } from "node:path";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { rawHttpRequestDumpPath } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import type { SessionEntry } from "./session-entries";
 
@@ -24,6 +25,7 @@ export interface ProviderRefusalData {
 	/** Policy category such as `reasoning_extraction`; absent when the provider names none. */
 	category?: string;
 	explanation?: string;
+	/** How omp showed the failure: it can name the local request dump. */
 	errorMessage?: string;
 	requestId?: string;
 	responseId?: string;
@@ -52,7 +54,7 @@ export function providerRefusalData(message: AssistantMessage): ProviderRefusalD
 		stopType: details?.type ?? message.stopReason,
 		category: details?.category ?? undefined,
 		explanation: details?.explanation ?? undefined,
-		errorMessage: message.errorMessage,
+		errorMessage: errorDisplayText(message),
 		requestId: message.requestId,
 		responseId: message.responseId,
 		demotedReasoningBlocks: message.demotedReasoningBlocks,
@@ -99,7 +101,7 @@ export function refusalReportFileName(refusal: Pick<AssistantMessage, "requestId
 export function formatRefusalReport(message: AssistantMessage): string {
 	const details = message.stopDetails;
 	const stop = details?.category ? `${details.type} (${details.category})` : (details?.type ?? message.stopReason);
-	const dump = rawHttpRequestDumpPath(message.errorMessage ?? "");
+	const dump = rawHttpRequestDumpPath(errorDisplayText(message) ?? "");
 	const timing = refusalTiming(message);
 	const lines = [
 		"omp refusal report",

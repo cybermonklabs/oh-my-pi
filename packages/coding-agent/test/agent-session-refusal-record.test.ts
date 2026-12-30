@@ -187,12 +187,33 @@ it("writes no refusal report for a turn that fails without a refusal", async () 
 	expect(reports).toEqual([]);
 });
 
+it("keeps the request dump that only the shown text names in the refusal report and record", async () => {
+	const shown = "Refusal (reasoning_extraction): Blocked.\nraw-http-request=/private/workspace/dump.json";
+	const { session } = persistentSession(
+		createMockModel({
+			responses: [{ ...refusal(), responseRequestId: REFUSAL_REQUEST_ID, errorDisplayMessage: shown }, DONE],
+		}).stream,
+	);
+	await session.prompt("Implement entr");
+	await session.waitForIdle();
+
+	expect(refusalRecords(session).map(record => record.data)).toMatchObject([
+		{ requestId: REFUSAL_REQUEST_ID, errorMessage: shown },
+	]);
+	const report = await Bun.file(
+		path.join(session.sessionManager.getArtifactsDir()!, `refusal-${REFUSAL_REQUEST_ID}.txt`),
+	).text();
+	expect(report).toContain("local request dump (not attached): dump.json");
+	expect(report).not.toContain("/private/");
+});
+
 it("marks a missing capture without fabricating events or attaching a private path or error body", () => {
 	const report = formatRefusalReport(
 		assistantMessage(sonnet(), [], {
 			stopReason: "error",
 			stopDetails: { type: "refusal", category: "reasoning_extraction", explanation: "Blocked.\nSecond line." },
-			errorMessage: "private-error-body\nraw-http-request=/private/workspace/dump.json",
+			errorMessage: "private-error-body",
+			errorDisplayMessage: "private-error-body\nraw-http-request=/private/workspace/dump.json",
 		}),
 	);
 	expect(report).toContain("explanation: Blocked. Second line.");
