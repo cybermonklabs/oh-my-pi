@@ -594,12 +594,8 @@ jobs:
          - name: Test workspace packages and repo scripts (TS)
            env:
               OMP_TEST_CONCURRENCY: "4"
-           run: |
-              bun run ci:test:ts:workspace
-              # Not `test:scripts`: scripts/install.test.ts fails on main
-              # (its install.sh smoke-check executes a fake binary), so running
-              # the whole group here would red this job on an unrelated break.
-              bun test scripts/release.test.ts scripts/ci-build-upload.test.ts scripts/run-rs-task.test.ts scripts/test-preload.test.ts
+           # The workspace mode also runs every test under scripts/.
+           run: bun run ci:test:ts:workspace
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)

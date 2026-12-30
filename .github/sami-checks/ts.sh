@@ -92,7 +92,11 @@ small)
 	;;
 ca)
 	shard=$2
-	mapfile -t files < <(cd "$SC_TREE/packages/coding-agent" && find test -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) | LC_ALL=C sort)
+	# Every file `bun test` in the package would collect (scripts/ci-test-ts.ts BUN_TEST_FILE_RE):
+	# *.test.*, *_test.*, *.spec.*, *_spec.* in .ts/.tsx/.js/.jsx/.mts/.cts/.mjs/.cjs, in test/,
+	# src/ and scripts/ alike, outside node_modules and dot directories.
+	mapfile -t files < <(cd "$SC_TREE/packages/coding-agent" && find . \( -name node_modules -o -name '.?*' \) -prune -o \
+		-type f -regextype posix-extended -regex '.*/[^/]*[._](test|spec)\.([cm]?[jt]s|[jt]sx)' -print | sed 's|^\./||' | LC_ALL=C sort)
 	mine=()
 	for i in "${!files[@]}"; do
 		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] && mine+=("./${files[$i]}")
