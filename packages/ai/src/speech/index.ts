@@ -37,36 +37,16 @@ export function synthesizeSpeech(
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
 	if (request.voice === undefined && model.voice !== undefined) request = { ...request, voice: model.voice };
-<<<<<<< HEAD
-	switch (model.api) {
-		case "xai-tts":
-			return synthesizeXaiSpeech(model, request, options);
-		case "openai-speech":
-			return synthesizeOpenAiSpeech(model, request, options);
-		case "xiaomi-tts":
-			return synthesizeXiaomiSpeech(model, request, options);
-		default:
-			throw new AIError.ConfigurationError(`Unsupported speech API: ${model.api}`);
-	}
-||||||| 571236a1085b
-	switch (model.api) {
-		case "xai-tts":
-			return synthesizeXaiSpeech(model, request, options);
-		case "openai-speech":
-			return synthesizeOpenAiSpeech(model, request, options);
-		default:
-			throw new AIError.ConfigurationError(`Unsupported speech API: ${model.api}`);
-	}
-=======
 	return guardModelRequest(model, () => {
 		switch (model.api) {
 			case "xai-tts":
 				return synthesizeXaiSpeech(model, request, options);
 			case "openai-speech":
 				return synthesizeOpenAiSpeech(model, request, options);
+			case "xiaomi-tts":
+				return synthesizeXiaomiSpeech(model, request, options);
 			default:
 				throw new AIError.ConfigurationError(`Unsupported speech API: ${model.api}`);
 		}
 	});
->>>>>>> 899836acd5f0
 }

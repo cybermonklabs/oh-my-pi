@@ -146,21 +146,9 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(JSON.stringify(wire)).toContain("Non-Claude foreign reasoning.");
 	});
 
-<<<<<<< HEAD
 	it("omits unclassified direct-API reasoning from replay on official Claude targets", () => {
 		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
 			baseUrl: "https://api.anthropic.com",
-||||||| 571236a1085b
-	it("preserves unclassified direct-API structured reasoning in tool_result on official Claude targets", () => {
-		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
-			baseUrl: "https://api.anthropic.com",
-=======
-	it("preserves same-model structured reasoning in tool_result on a custom Claude host that replays no unsigned thinking", () => {
-		// Same model on a custom host with `replayUnsignedThinking: false`: its own block is demoted, then relocated.
-		const claudeTarget = testModel("anthropic-messages", "custom-claude", "claude-sonnet-4-6", {
-			baseUrl: "https://claude-gateway.example.com/v1",
-			compat: { replayUnsignedThinking: false },
->>>>>>> 899836acd5f0
 		});
 		const note = "- `src/finetune.py:12`: `batch_size = 32`";
 		const messages: Message[] = [
@@ -172,9 +160,9 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 					{ type: "toolCall", id: "call_local_1", name: "read", arguments: { path: "finetune.py" } },
 				],
 				{
-					api: "anthropic-messages",
-					provider: "custom-claude",
-					model: "claude-sonnet-4-6",
+					api: "openai-completions",
+					provider: "local-vllm",
+					model: "my-custom-finetune-7b",
 					stopReason: "toolUse",
 					timestamp: 2,
 				},

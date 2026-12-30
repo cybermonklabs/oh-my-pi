@@ -30,14 +30,8 @@ import {
 	judgmentImagePatches,
 	resolveJudgmentImageInput,
 } from "@oh-my-pi/pi-catalog/compat/judgment-images";
-<<<<<<< HEAD
 import { resolveJudgmentBasePath, resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
-||||||| 571236a1085b
-import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
-=======
-import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
->>>>>>> 899836acd5f0
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
@@ -540,12 +534,8 @@ export class NativeJudge implements Judge {
 						signal,
 						imageAssets: chunkAssets,
 						priceUsage: options?.priceUsage,
-<<<<<<< HEAD
 						onPartialUsage: usage => rejected.push(usage),
-||||||| 571236a1085b
-=======
 						beforeDispatch: options?.beforeDispatch,
->>>>>>> 899836acd5f0
 					});
 				} catch (error) {
 					failed.abort(error);
@@ -672,20 +662,14 @@ export class NativeJudge implements Judge {
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 		hold: JudgeOptions["beforeDispatch"],
 	): Promise<{ payload: unknown; headers: Headers }> {
-<<<<<<< HEAD
 		const endpoint = this.#endpoint(key);
 		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
-||||||| 571236a1085b
-		const target = this.#wire.target(this.baseUrl, this.model, key);
-=======
-		const target = this.#wire.target(this.baseUrl, this.model, key);
 		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor),
 		// and a wire may build its target from a root of its own. Only a target that is still not an
 		// absolute URL has no root, and is never sent.
 		if (!URL.canParse(target.url)) {
 			throw new AIError.ConfigurationError(`${this.label} did not resolve a base URL`);
 		}
->>>>>>> 899836acd5f0
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,

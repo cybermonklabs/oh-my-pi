@@ -72,11 +72,14 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 
 /**
  * Follow every field the provider has set on the source block except its text, which is projected
- * separately. `for…in` leaves out symbol keys, the provider's own stream bookkeeping.
+ * separately, and its duration, which `#copyThinkingDuration` copies only to a block that still holds
+ * the source block's whole text. `for…in` leaves out symbol keys, the provider's own stream bookkeeping.
  */
 function syncThinking(target: ThinkingContent, source: ThinkingContent | undefined): void {
 	const { thinking } = target;
-	for (const key in source) Reflect.set(target, key, source[key as keyof ThinkingContent]);
+	for (const key in source) {
+		if (key !== "duration") Reflect.set(target, key, source[key as keyof ThinkingContent]);
+	}
 	target.thinking = thinking;
 }
 
@@ -291,14 +294,8 @@ class LeakedThinkingProjector {
 			return;
 		}
 		this.#appendThinkingTail(index, source);
-<<<<<<< HEAD
 		syncThinking(this.#partial.content[index] as ThinkingContent, source);
-||||||| 571236a1085b
-		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
-=======
-		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
 		this.#copyThinkingDuration(index, srcIndex, source);
->>>>>>> 899836acd5f0
 		if (!this.#pendingThinkingEnds.delete(index)) return;
 		if (this.#thinking?.index === index) this.#thinking = undefined;
 		this.#emitThinkingEnd(index);
@@ -450,19 +447,7 @@ class LeakedThinkingProjector {
 		for (const call of this.#scanner.refused(madeCall)) {
 			this.#emitHealedToolCall(call.name, call.arguments, this.#healedSource);
 		}
-<<<<<<< HEAD
-		return this.#mergeServerToolHistory(message);
-||||||| 571236a1085b
-		this.#flushHealer();
-		this.#closeText();
-		this.#closeThinking();
-		return this.#mergeServerToolHistory(message);
-=======
-		this.#flushHealer();
-		this.#closeText();
-		this.#closeThinking();
 		return this.#mergeEventlessBlocks(message);
->>>>>>> 899836acd5f0
 	}
 
 	#apply(events: readonly InbandScanEvent[], signature: string | undefined, srcIndex: number): void {
@@ -622,6 +607,7 @@ class LeakedThinkingProjector {
 		anchored.sort((left, right) => left.sourceIndex - right.sourceIndex || left.order - right.order);
 		return anchored.map(({ block }) => block);
 	}
+
 	#closeText(): void {
 		if (!this.#text) return;
 		const block = this.#partial.content[this.#text.index] as TextContent;

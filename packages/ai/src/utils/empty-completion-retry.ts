@@ -14,7 +14,7 @@
  * classifier and are separately bounded by the caller's policy.
  */
 import * as AIError from "../error";
-<<<<<<< HEAD
+import { heldModelCall } from "../model-call-guard";
 import type {
 	Api,
 	AssistantMessage,
@@ -24,12 +24,6 @@ import type {
 	Model,
 	StreamOptions,
 } from "../types";
-||||||| 571236a1085b
-import type { AssistantMessage, AssistantMessageEvent, Context, DiscardedAttemptReason } from "../types";
-=======
-import { heldModelCall } from "../model-call-guard";
-import type { Api, AssistantMessage, AssistantMessageEvent, Context, DiscardedAttemptReason, Model } from "../types";
->>>>>>> 899836acd5f0
 import { AssistantMessageEventStream } from "./event-stream";
 import { notifyProviderRetry, waitForRetry } from "./retry-wait";
 

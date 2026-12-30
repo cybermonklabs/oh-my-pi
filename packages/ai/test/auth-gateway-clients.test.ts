@@ -218,7 +218,6 @@ describe("auth-gateway scoped clients", () => {
 		expect(scoped.frames).toEqual(unscoped.frames);
 	});
 
-<<<<<<< HEAD
 	it.each([
 		{ caller: "scoped", token: CI_TOKEN, textVerbosity: "low" },
 		{ caller: "ordinary", token: GATEWAY_TOKEN, textVerbosity: "high" },
@@ -234,12 +233,7 @@ describe("auth-gateway scoped clients", () => {
 		expect(granted.calls[0]?.options?.textVerbosity).toBe(textVerbosity);
 	});
 
-	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {
-||||||| 571236a1085b
-	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {
-=======
 	it("keeps pi-native client options, strips parent lineage, and restricts attribution and billing to unscoped callers", async () => {
->>>>>>> 899836acd5f0
 		const granted = createMockModel({ provider: "mock", id: "granted", handler: { content: ["ok"] } });
 		await boot([granted], [CI_CLIENT]);
 		const callerOptions = {

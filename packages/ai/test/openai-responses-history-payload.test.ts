@@ -885,23 +885,6 @@ describe("OpenAI responses history payload", () => {
 				const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
 				expect(String(outputs[0]?.output ?? "")).toBe("abi.h contents");
 				expect(String(outputs[1]?.output ?? "")).toBe("next.h contents");
-<<<<<<< HEAD
-||||||| 571236a1085b
-
-				// Without the opt-in the structured context is left out cleanly.
-				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
-				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
-				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
-				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
-=======
-
-				// Without the opt-in the structured context is left out cleanly.
-				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
-				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
-				expect(JSON.stringify(omitted.input)).not.toContain(nativeTrace);
-				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
-				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
->>>>>>> 899836acd5f0
 			},
 		);
 	});

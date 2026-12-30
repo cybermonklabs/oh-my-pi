@@ -666,19 +666,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#upsertCacheStmt = prepare(
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
-<<<<<<< HEAD
-			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE key >= ? AND key < ?");
 			this.#deleteCachePrefixExceptStmt = prepare(
 				"DELETE FROM cache WHERE substr(key, 1, ?) = ? AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE substr(cache.key, 1, length(value)) = value)",
 			);
 			this.#listCacheKeysStmt = prepare(
 				`SELECT key FROM cache WHERE substr(key, 1, ?) = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
 			);
-||||||| 571236a1085b
-			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
-=======
-			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE key >= ? AND key < ?");
->>>>>>> 899836acd5f0
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 			this.#getCredentialBlockStmt = prepare(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -2297,16 +2291,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
 	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		try {
-<<<<<<< HEAD
-			if (except?.length) this.#deleteCachePrefixExceptStmt.run(prefix.length, prefix, JSON.stringify(except));
-			else this.#deleteCachePrefixStmt.run(prefix.length, prefix);
-||||||| 571236a1085b
-			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
-=======
-			// A bound string stores each lone surrogate as U+FFFD, so the range starts from that form.
-			const start = prefix.toWellFormed();
-			this.#deleteCachePrefixStmt.run(start, prefixSuccessor(start) ?? ABOVE_ALL_TEXT);
->>>>>>> 899836acd5f0
+			if (except?.length) {
+				this.#deleteCachePrefixExceptStmt.run(prefix.length, prefix, JSON.stringify(except));
+			} else {
+				// A bound string stores each lone surrogate as U+FFFD, so the range starts from that form.
+				const start = prefix.toWellFormed();
+				this.#deleteCachePrefixStmt.run(start, prefixSuccessor(start) ?? ABOVE_ALL_TEXT);
+			}
 		} catch {
 			// Ignore cache delete failures
 		}

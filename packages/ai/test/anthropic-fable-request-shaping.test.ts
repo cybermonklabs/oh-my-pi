@@ -265,21 +265,11 @@ describe("Anthropic preserved-thinking request shaping", () => {
 describe("Anthropic forced tool_choice", () => {
 	const named = { type: "tool", name: "get_weather" } as const;
 	it.each([
-<<<<<<< HEAD
-		["claude-fable-5", named, "auto"],
-		["claude-mythos-5", "any", "auto"],
-		["claude-opus-5-5", named, "auto"],
-		["claude-opus-5-6", named, "auto"],
-		["claude-sonnet-5-6", "any", "auto"],
-||||||| 571236a1085b
-		["claude-fable-5", named, "auto"],
-		["claude-mythos-5", "any", "auto"],
-		["claude-opus-5-5", named, "auto"],
-=======
 		["claude-fable-5", named, undefined],
 		["claude-mythos-5", "any", undefined],
 		["claude-opus-5-5", named, undefined],
->>>>>>> 899836acd5f0
+		["claude-opus-5-6", named, undefined],
+		["claude-sonnet-5-6", "any", undefined],
 		["claude-opus-5", named, "tool"],
 	] as const)("maps %s forced choice (%j) to %s", async (id, toolChoice, wire) => {
 		const payload = await capturePayload(adaptiveModel(id), { toolChoice });

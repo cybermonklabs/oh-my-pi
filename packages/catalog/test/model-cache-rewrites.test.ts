@@ -454,39 +454,15 @@ describe("model cache write churn", () => {
 		expect(readIds(clock, provider)?.sort()).toEqual(["dynamic-a", "static-a"]);
 	});
 
-<<<<<<< HEAD
-	// One case per provider: every bundled catalog's disk round trip on one clock can outlast the 5 s case bound on a
-	// loaded machine.
+	// One case per provider, on one in-memory connection for the write and the read: what is checked is that each
+	// snapshot parses back whole, not that it is on the disk. Every bundled catalog's round trip through a database
+	// file on one clock outlasted the 5 s case bound on a loaded machine.
 	it.each(getBundledProviders())("reads back the bundled %s snapshot it writes", providerId => {
-		const models = getBundledModels(providerId);
-		writeModelCache(providerId, Date.now(), models, false, "fp", dbPath);
-		expect(readModelCache(providerId, TTL_MS, Date.now, dbPath)?.models.length).toBe(models.length);
-||||||| 571236a1085b
-	it("reads back every bundled provider snapshot it writes", () => {
-		const rejected: string[] = [];
-		for (const providerId of getBundledProviders()) {
-			const models = getBundledModels(providerId as GeneratedProvider);
-			writeModelCache(providerId, Date.now(), models, false, "fp", dbPath);
-			const entry = readModelCache(providerId, TTL_MS, Date.now, dbPath);
-			if (entry?.models.length !== models.length) rejected.push(providerId);
-		}
-		expect(rejected).toEqual([]);
-=======
-	it("reads back every bundled provider snapshot it writes", () => {
-		// What is checked is that each snapshot parses back whole, not that it is on the disk: one in-memory
-		// connection serves the writes and reads. A database file synced the disk some 400 times here, and on a
-		// loaded machine those syncs alone outlasted the test's timeout.
 		const memoryDb = ":memory:";
 		using _cache = retainModelCacheConnection(memoryDb);
-		const rejected: string[] = [];
-		for (const providerId of getBundledProviders()) {
-			const models = getBundledModels(providerId as GeneratedProvider);
-			writeModelCache(providerId, Date.now(), models, false, "fp", memoryDb);
-			const entry = readModelCache(providerId, TTL_MS, Date.now, memoryDb);
-			if (entry?.models.length !== models.length) rejected.push(providerId);
-		}
-		expect(rejected).toEqual([]);
->>>>>>> 899836acd5f0
+		const models = getBundledModels(providerId);
+		writeModelCache(providerId, Date.now(), models, false, "fp", memoryDb);
+		expect(readModelCache(providerId, TTL_MS, Date.now, memoryDb)?.models.length).toBe(models.length);
 	});
 
 	it("keeps an offline fallback snapshot instead of writing and deleting it every startup", async () => {

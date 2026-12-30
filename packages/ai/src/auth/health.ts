@@ -166,35 +166,19 @@ export class CredentialHealth implements HealthApi {
 			pool.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
 				const credentialType = entry.credential.type;
 				const providerKey = providerTypeKey(provider, credentialType);
-<<<<<<< HEAD
-				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
+				let block = blockDepletion(
+					this.#deps.blocks.blockedUntilByCause(provider, providerKey, index, blockScopes),
+				);
 				// A block under a scope the strategy can vouch for must still read
 				// its report: the refresh that read starts reconciles the block, or
 				// the credential idles until the clock runs out even after quota
 				// is restored.
-				if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
-||||||| 571236a1085b
-				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
-				// A block under a scope the strategy can vouch for must still fetch
-				// a probe report, or it outlives the recovery that report would
-				// prove: no report means no reconciliation, so the credential idles
-				// until the clock runs out even after quota is restored.
-				if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
-=======
-				let block = blockDepletion(
-					this.#deps.blocks.blockedUntilByCause(provider, providerKey, index, blockScopes),
-				);
-				// A block under a scope the strategy can vouch for must still fetch
-				// a probe report, or it outlives the recovery that report would
-				// prove: no report means no reconciliation, so the credential idles
-				// until the clock runs out even after quota is restored.
 				if (block !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
 					// An account held by an account-policy or auth block is read here,
 					// before any report is fetched (a protected block makes canHeal
 					// false), so an exhausted window that no usage block records yet
 					// reads "account-policy" or "auth" while that block lasts; its
 					// usage-limit answer then writes the usage block the next read sees.
->>>>>>> 899836acd5f0
 					return {
 						credentialId: entry.id,
 						credentialType,

@@ -83,19 +83,11 @@ export interface OpenAIStreamRequestInit {
 	fetch?: FetchImpl;
 	/** Override the default transport attempt budget for this request. */
 	maxAttempts?: number;
-<<<<<<< HEAD
-	/**
-	 * Longest server-stated wait (`Retry-After`/quota hint) the transport sleeps
-	 * out; a longer one surfaces the response at once so session retry and
-	 * model fallback run. `<= 0` disables the cap. Default `60_000`.
-||||||| 571236a1085b
-=======
 	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
 	retryRateLimits?: boolean;
 	/**
 	 * The caller's cap on one wait (see `StreamOptions.maxRetryDelayMs`): a response that asks for a longer one ends
 	 * the request. It only shortens this transport's own cap, {@link MAX_RETRY_DELAY_MS}; 0 and below leave that one.
->>>>>>> 899836acd5f0
 	 */
 	maxRetryDelayMs?: number;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
@@ -140,16 +132,8 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			signal: init.signal,
 			fetch: init.fetch,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
-<<<<<<< HEAD
-			maxDelayMs:
-				init.maxRetryDelayMs === undefined || init.maxRetryDelayMs > 0
-					? init.maxRetryDelayMs
-					: Number.POSITIVE_INFINITY,
-			onRetry: init.onRetry,
-||||||| 571236a1085b
-=======
 			maxDelayMs: Math.min(init.maxRetryDelayMs ?? MAX_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS),
->>>>>>> 899836acd5f0
+			onRetry: init.onRetry,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429
 			// (`rate_limit_type: max_parallel_requests`) surfaces immediately instead of
@@ -163,13 +147,9 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
-<<<<<<< HEAD
 				// A relayed 5xx carrying a usage-policy refusal fails identically on replay.
 				!AIError.isPromptPolicyRefusal(bodyText) &&
-||||||| 571236a1085b
-=======
 				!AIError.isCyberPolicyRefusal(bodyText) &&
->>>>>>> 899836acd5f0
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).
 			// Cold large-context streams legitimately exceed it; the caller's
