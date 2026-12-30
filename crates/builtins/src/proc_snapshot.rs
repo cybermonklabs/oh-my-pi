@@ -260,15 +260,22 @@ pub mod sys {
 		super::env_var_value(environ.split(|byte| *byte == 0), name).map(<[u8]>::to_vec)
 	}
 
+	/// The value after `key` (such as `Tgid:`) in `/proc/<pid>/status`.
+	///
+	/// Trimmed; `None` when unreadable or absent. The file is read as bytes:
+	/// its `Name:` line holds the process name, which can be any bytes.
+	pub fn status_value(pid: i32, key: &str) -> Option<String> {
+		let status = fs::read(format!("/proc/{pid}/status")).ok()?;
+		let value = status
+			.split(|byte| *byte == b'\n')
+			.find_map(|line| line.strip_prefix(key.as_bytes()))?;
+		Some(std::str::from_utf8(value).ok()?.trim().to_owned())
+	}
+
 	/// Whether `pid` ignores `SIGHUP` (the `SigIgn` mask of
 	/// `/proc/<pid>/status`), as `nohup` leaves it; `None` when unreadable.
 	pub fn ignores_hangup(pid: i32) -> Option<bool> {
-		let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-		let mask = status
-			.lines()
-			.find_map(|line| line.strip_prefix("SigIgn:"))?
-			.trim();
-		let mask = u64::from_str_radix(mask, 16).ok()?;
+		let mask = u64::from_str_radix(&status_value(pid, "SigIgn:")?, 16).ok()?;
 		Some(mask & (1 << (libc::SIGHUP - 1)) != 0)
 	}
 
