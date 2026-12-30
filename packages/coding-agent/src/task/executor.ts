@@ -4623,6 +4623,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							...(conversation ? { conversation } : {}),
 							...(ownerRequest?.messageId !== undefined ? { replyTo: ownerRequest.messageId } : {}),
 							...(wokenInstance !== undefined ? { fromInstance: wokenInstance } : {}),
+							// The report reaching the owner is the owner taking something of the manager's: a withdrawal
+							// every mailbox dropped goes again with it.
+							reached: () => ownerManager.ownerReached(ownerId),
 						});
 					}
 				}

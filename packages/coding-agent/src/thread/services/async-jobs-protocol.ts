@@ -212,6 +212,8 @@ export type AsyncJobManagerProtocol = {
 	 */
 	claimResult: RpcMethod<[ref: AsyncJobResultRef, claimant: ResultClaimantWire], ResultClaimWire>;
 	settleResultClaim: RpcMethod<[ref: AsyncJobResultRef, delivered: boolean], void>;
+	/** A worker's text-only owner report reached its owner: main's manager sends an untold withdrawal again. */
+	ownerReached: RpcMethod<[ownerId: string], void>;
 	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], ResultInspection>;
 	/** Read on main, as {@link inspectResult} is; it hands over no result, so the wire viewer takes no holder. */
 	resultIsOpenTo: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], boolean>;

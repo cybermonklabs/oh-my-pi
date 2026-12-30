@@ -470,6 +470,11 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		this.#remote.callSync("settleResultClaim", ref, delivered);
 	}
 
+	/** Main's manager holds every withdrawal; nothing waits on the answer. */
+	ownerReached(ownerId: string): void {
+		this.#remote.notify("ownerReached", ownerId);
+	}
+
 	/** Whether the branch of this thread still holds one of the asks the row names; read here, decided on main. */
 	#holdsAsk(ref: AsyncJobResultRef, holdsEntry: ((entryId: string) => boolean) | undefined): boolean {
 		// With no entry test, every ask of the row counts as the caller's (`holdsAnAsk` of irc/owner-report), so no entry is read:

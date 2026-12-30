@@ -335,6 +335,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 			};
 		},
 		settleResultClaim: (manager, ref, delivered) => manager.settleResultClaim(ref, delivered),
+		ownerReached: (manager, ownerId) => manager.ownerReached(ownerId),
 		inspectResult: (manager, ref, viewer) =>
 			manager.inspectResult(ref, { instanceId: viewer.instanceId, holdsEntry: branchOf(viewer.holdsAsk) }),
 		resultIsOpenTo: (manager, ref, viewer) =>

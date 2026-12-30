@@ -298,12 +298,14 @@ export interface LostNoticeSend {
 }
 
 /**
- * One result a withdrawal names ({@link lostOwnerResultsWithdrawnBody}): the job, the child whose report of it was
- * lost, and the conversation it was for. `later` says whether another job holds the same id: one of the owner's
- * that `stands` (its result is not this one), or one this same notice names after it (`named`).
+ * One result a withdrawal names ({@link lostOwnerResultsWithdrawnBody}): the job, its registration (the identity of
+ * that one run, which a later job under the same id never shares), the child whose report of it was lost, and the
+ * conversation it was for. `later` says whether another job holds the same id: one of the owner's that `stands`
+ * (its result is not this one), or one this same notice names after it (`named`).
  */
 export interface WithdrawnResult {
 	jobId: string;
+	registration?: string;
 	agentId: string;
 	conversation?: OwnerConversation;
 	later?: "stands" | "named";
@@ -311,14 +313,12 @@ export interface WithdrawnResult {
 
 /**
  * What one notice tells an owner about results of its own that no longer wait: it names every one of them, with the
- * child each came from where they came from more than one. A job under an id that a later job holds now is "an
- * earlier job", so the notice never says that the job the owner can wait for now lost its result.
+ * child each came from where they came from more than one. A job under an id that a later job of the owner's holds
+ * now is "an earlier job X (not the job X there is now)"; any other is named with its registration as well, which a
+ * job that takes the id after the notice went never shares. So the notice never says that the job the owner can
+ * wait for now lost its result, whenever it is read.
  */
 export function lostOwnerResultsWithdrawnBody(results: readonly WithdrawnResult[]): string {
-	const only = results.length === 1 ? results[0] : undefined;
-	if (only && only.later === undefined) {
-		return lostOwnerReportBody(only.agentId, only.jobId, only.conversation, true);
-	}
 	const conversationOf = (result: WithdrawnResult): string =>
 		result.conversation
 			? `for your conversation ${describeConversation(result.conversation)}`
@@ -331,15 +331,15 @@ export function lostOwnerResultsWithdrawnBody(results: readonly WithdrawnResult[
 		if (children.length > 1) notes.push(`from ${result.agentId}`);
 		if (conversations.length > 1) notes.push(conversationOf(result));
 		if (result.later === "stands") notes.push(`not the job ${result.jobId} there is now`);
+		else if (result.registration !== undefined) notes.push(`registration ${result.registration}`);
 		const name = result.later === undefined ? result.jobId : `an earlier job ${result.jobId}`;
 		return notes.length === 0 ? name : `${name} (${notes.join("; ")})`;
 	});
+	const only = results.length === 1 ? results[0] : undefined;
 	if (only) {
 		const name = names[0]!;
-		return (
-			`A report from ${only.agentId} ${of} was lost before it was read. ` +
-			`${name.charAt(0).toUpperCase()}${name.slice(1)} no longer keeps its result.`
-		);
+		const subject = only.later === undefined ? `Job ${name}` : `${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+		return `A report from ${only.agentId} ${of} was lost before it was read. ${subject} no longer keeps its result.`;
 	}
 	return (
 		`Reports from ${children.join(", ")} ${of} were lost before they were read. These jobs no longer keep their ` +
@@ -456,6 +456,12 @@ export interface UnconfirmedOwnerReportOptions {
 	sequence?: number;
 	/** Session-instance id of the reporting agent's conversation: the sender. */
 	fromInstance?: string;
+	/**
+	 * Told once a text-only report reached the owner: its session took it, or the owner read the copy its mailbox
+	 * kept (`AsyncJobManagerApi.ownerReached`). A report of a job's result needs none: its claim settles on the
+	 * thread that holds the row and counts there.
+	 */
+	reached?: () => void;
 }
 
 /**
@@ -556,14 +562,23 @@ export async function sendUnconfirmedOwnerReport(
 			}
 			// A report that holds a claim gives the bus, as the fate of a copy it keeps, the claim's custody on the thread
 			// that holds the job's row (`rowThreadFate`): the bus settles the claim from that fate where the copy is, also
-			// when this thread is gone by then.
+			// when this thread is gone by then. A text-only report holds no claim: the owner's read of its copy is told
+			// to `reached`.
+			const reached = options.reached;
 			const receipt = await IrcBus.global().send(
 				unconfirmedOwnerReport(agentId, ownerId, text, options, holder, holdsAsk),
 				undefined,
-				claim ? (claim.rowThreadFate ?? claim.settle) : undefined,
+				claim
+					? (claim.rowThreadFate ?? claim.settle)
+					: reached
+						? read => {
+								if (read) tellOwnerReached(reached, agentId, ownerId);
+							}
+						: undefined,
 			);
 			if (receipt.outcome !== "failed") {
 				delivered = true;
+				if (!claim && reached) tellOwnerReached(reached, agentId, ownerId);
 				return;
 			}
 			// A message the bus kept in the owner's mailbox is the report's one copy: the claim stays the report's, so no
@@ -593,6 +608,19 @@ export async function sendUnconfirmedOwnerReport(
 		});
 	} finally {
 		if (claim) settleReportClaim(claim, delivered, agentId, ownerId);
+	}
+}
+
+/** Tell `reached` that a text-only owner report reached its owner; a failure is logged, never thrown at the bus. */
+function tellOwnerReached(reached: () => void, agentId: string, ownerId: string): void {
+	try {
+		reached();
+	} catch (error) {
+		logger.warn("Owner report: its manager could not be told that the report reached the owner", {
+			from: agentId,
+			to: ownerId,
+			error: error instanceof Error ? error.message : String(error),
+		});
 	}
 }
 

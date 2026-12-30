@@ -68,8 +68,8 @@ const HELD_RESULT_BUDGET = 99;
 /**
  * How many times an owner's withdrawal notice is sent again after a mailbox dropped it unread ({@link
  * AsyncJobManager.#withdraw}). After the last try the person sees a warning that names each job, and the jobs stay
- * in the owner's record: the next delivery that reaches the owner, or the next withdrawal, names them again. No
- * result of a lost report ends up neither readable nor named with nobody told.
+ * in the owner's record: the next time the owner takes anything of this manager's, or the next withdrawal, names
+ * them again. No result of a lost report ends up neither readable nor named with nobody told.
  */
 const WITHDRAWAL_RESENDS = 3;
 /** One result an owner's withdrawal names ({@link AsyncJobManager.#withdraw}): the row's names, never the row. */
@@ -79,6 +79,13 @@ interface WithdrawnEntry {
 	agentId: string;
 	conversation?: OwnerConversation;
 }
+/**
+ * A withdrawn result as the owner's record holds it: `ready` once every promise of it this manager sent is with the
+ * owner or nowhere (each send's `done`), so no notice names the loss before the promise it withdraws has landed.
+ */
+interface HeldWithdrawal extends WithdrawnEntry {
+	ready: boolean;
+}
 /** The key of a withdrawn result: its registration, so a later row under a reused id is another result. */
 function withdrawnKey(entry: WithdrawnEntry): string {
 	return entry.registration ?? `\u0000${entry.jobId}`;
@@ -87,7 +94,7 @@ function withdrawnKey(entry: WithdrawnEntry): string {
 interface WithdrawalRecord {
 	ownerId: string;
 	/** The withdrawn results, each under its own registration ({@link withdrawnKey}). */
-	results: Map<string, WithdrawnEntry>;
+	results: Map<string, HeldWithdrawal>;
 	/** The notice the owner has now, so the next withdrawal takes back that one and nothing else. */
 	messageId?: string;
 	/** What that notice says: a withdrawal that would say the same leaves it where it is. */
@@ -923,6 +930,13 @@ export interface AsyncJobManagerApi {
 	/** Settle a report's claim on `ref`'s result: delivered, it holds for good; else it is handed back. */
 	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void;
 	/**
+	 * Something reached `ownerId` that carries no claim of this manager's: a text-only report of a child's that the
+	 * owner's session took or the owner read (`sendUnconfirmedOwnerReport`'s `reached`). Every other way the owner
+	 * takes something of this manager's counts already: a claim taken by any route, a report or lost-report notice
+	 * read. A withdrawal of lost results that every mailbox dropped goes to the owner again.
+	 */
+	ownerReached(ownerId: string): void;
+	/**
 	 * The settled result of `ref`'s registration for the conversation `viewer` names, without taking its claim:
 	 * `proc://<id>` and the jobs sheet show it and leave its delivery as it was. Nothing for a conversation the job
 	 * is not bound to, as for {@link claimResult}. Only those two inspectors call it (the `omp/job-result-claim` rule).
@@ -1340,6 +1354,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 
 		this.#jobs.set(id, job);
+		this.#retellReusedId(job);
 		return id;
 	}
 
@@ -1374,6 +1389,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		recordResult(job, { text: result.text, ...(result.structured ? { structured: result.structured } : {}) });
 		this.#jobs.set(id, job);
+		this.#retellReusedId(job);
 		this.#recordAgentReply(job);
 		if (result.silent) this.#silentResults.add(job);
 		else this.#enqueueDelivery(job);
@@ -1621,9 +1637,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const held = this.#claimOf(resultRef);
 		if (held) {
 			// The route that holds the claim reads what it claimed again; any other route gets nothing.
-			return claimant.holder !== undefined && held.holderId === claimant.holder
-				? won()
-				: { won: false, reason: held.holder };
+			if (claimant.holder === undefined || held.holderId !== claimant.holder) {
+				return { won: false, reason: held.holder };
+			}
+			// A later `wait()` of the eval cell or vibe session that holds it takes the result again, as the first did.
+			this.#ownerReached(job.ownerId);
+			return won();
 		}
 		// A snapshot supersedes the result's queued push: recorded before the acknowledgement drops it (#16135). The
 		// id's marks are the live row's; an evicted row's delivery reads the claim this takes.
@@ -1759,6 +1778,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#endedHeldRetention.delete(job);
 			this.#unsaidPromises.delete(job);
 			if (this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
+			// The owner took a result: every route that hands one over (`wait`, an eval or vibe `wait()`, a work
+			// pool's batch, a sink's delivery) takes its claim here, so a withdrawal no mailbox kept goes with it.
+			this.#ownerReached(job.ownerId);
 		}
 	}
 
@@ -2013,21 +2035,41 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * than the one slot the budget keeps for them, and no message of anyone else's is taken for one of ours. The
 	 * record is the owner's word of what went. A read forgets the results the notice it read named and nothing else,
 	 * a later registration under one of their ids included; a mailbox that drops the notice unread has it again; and
-	 * when every try is dropped, the person sees a warning that names each job and the next delivery that reaches
-	 * the owner has the notice again ({@link #ownerReached}). `waitFor` is what the notice must not pass: the sends
-	 * of the promise it withdraws.
+	 * when every try is dropped, the person sees a warning that names each job and the next time the owner takes
+	 * anything of this manager's it has the notice again ({@link #ownerReached}). `waitFor` is the sends of the
+	 * promise this result withdraws: the notice names the result only once each of them is with the owner or
+	 * nowhere, so the owner's last word about the job is the withdrawal, never a promise that lands after it.
 	 */
 	#withdraw(ownerId: string, result: WithdrawnEntry, waitFor: readonly Promise<void>[] = []): void {
 		const record: WithdrawalRecord = this.#withdrawals.get(ownerId) ?? { ownerId, results: new Map(), tries: 0 };
-		record.results.set(withdrawnKey(result), result);
-		// A loss more is news of its own: the notice that says it has every resend again.
-		record.tries = 0;
-		record.untold = false;
+		const key = withdrawnKey(result);
+		const entry: HeldWithdrawal = { ...result, ready: waitFor.length === 0 };
+		record.results.set(key, entry);
 		this.#withdrawals.set(ownerId, record);
-		this.#tellWithdrawals(record, waitFor);
+		if (entry.ready) {
+			this.#lossToTell(record);
+			return;
+		}
+		void Promise.all(waitFor).then(() => {
+			entry.ready = true;
+			if (record.results.get(key) === entry) this.#lossToTell(record);
+		});
 	}
 
-	/** Something of this manager's reached `ownerId`: a withdrawal every mailbox dropped goes to it again now. */
+	/** A loss more is news of its own: the notice that says it has every resend again. */
+	#lossToTell(record: WithdrawalRecord): void {
+		record.tries = 0;
+		record.untold = false;
+		this.#tellWithdrawals(record);
+	}
+
+	/**
+	 * The owner took something of this manager's: a result by any route (the one place a claim is taken, {@link
+	 * #takeClaim}, which every `wait`, eval and vibe `wait()`, work pool batch and sink delivery goes through, and a
+	 * holder's read of its claim again in {@link claimResult}), a report it read, a lost-report notice it read, or a
+	 * text-only report of a child's that reached it ({@link AsyncJobManagerApi.ownerReached}). A withdrawal every
+	 * mailbox dropped goes to it again now.
+	 */
 	#ownerReached(ownerId: string | undefined): void {
 		const record = ownerId === undefined ? undefined : this.#withdrawals.get(ownerId);
 		if (!record?.untold) return;
@@ -2036,27 +2078,56 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#tellWithdrawals(record);
 	}
 
-	/**
-	 * Send `record`'s notice once the one before it is where it can be replaced and `waitFor` has settled: one
-	 * withdrawal of an owner's at a time.
-	 */
-	#tellWithdrawals(record: WithdrawalRecord, waitFor: readonly Promise<void>[] = []): void {
-		const after = Promise.all([record.sending ?? Promise.resolve(), ...waitFor]);
-		record.sending = after.then(() => this.#sayWithdrawals(record));
+	ownerReached(ownerId: string): void {
+		this.#ownerReached(ownerId);
 	}
 
-	/** Replace `record`'s notice with one that names every result in it, unless the owner has those words already. */
+	/**
+	 * A job that takes an id its owner's withdrawal names: the notice says again which job it means, so the copy the
+	 * owner reads calls the earlier one "an earlier job" and never names the job the owner can wait for now.
+	 */
+	#retellReusedId(job: AsyncJob): void {
+		const record = job.ownerId === undefined ? undefined : this.#withdrawals.get(job.ownerId);
+		if (!record) return;
+		for (const entry of record.results.values()) {
+			if (entry.jobId === job.id && entry.registration !== job.registration) {
+				this.#tellWithdrawals(record);
+				return;
+			}
+		}
+	}
+
+	/** Send `record`'s notice once the one before it is where it can be replaced: one withdrawal of an owner's at a time. */
+	#tellWithdrawals(record: WithdrawalRecord): void {
+		const after = record.sending ?? Promise.resolve();
+		record.sending = after
+			.then(() => this.#sayWithdrawals(record))
+			.catch(error => {
+				// The names stay in the record: the next time the owner takes anything of this manager's, they go again.
+				record.untold = true;
+				logger.error("A withdrawal of lost results could not be sent", {
+					ownerId: record.ownerId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+	}
+
+	/**
+	 * Replace `record`'s notice with one that names every result in it whose promises have landed, unless the owner
+	 * has those words already.
+	 */
 	async #sayWithdrawals(record: WithdrawalRecord): Promise<void> {
 		const ownerId = record.ownerId;
 		if (this.#disposed || this.#withdrawals.get(ownerId) !== record || record.results.size === 0) return;
-		const named = [...record.results];
+		const named = [...record.results].filter(([, entry]) => entry.ready);
+		if (named.length === 0) return;
 		const results = named.map(([, entry], index) => this.#withdrawnResult(ownerId, entry, named.slice(index + 1)));
 		const body = lostOwnerResultsWithdrawnBody(results);
 		if (record.messageId !== undefined && record.said === body) return;
 		const previous = record.messageId;
 		// The notice taken back here is replaced, not lost: its end must not read as a mailbox drop.
 		record.messageId = undefined;
-		if (previous !== undefined) IrcBus.global().retract(ownerId, previous);
+		if (previous !== undefined) this.#retractWithdrawal(ownerId, previous);
 		const messageId = `wake-withdrawal-${randomUUID()}`;
 		record.messageId = messageId;
 		record.said = body;
@@ -2100,6 +2171,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
+	 * Take back `ownerId`'s notice `messageId`, which a new one replaces. A take-back that fails leaves that copy where
+	 * it is: the replacement still goes, and names every result the old one did.
+	 */
+	#retractWithdrawal(ownerId: string, messageId: string): void {
+		try {
+			IrcBus.global().retract(ownerId, messageId);
+		} catch (error) {
+			logger.warn("A replaced withdrawal could not be taken back", {
+				ownerId,
+				messageId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
 	 * How `ownerId`'s notice names `entry`: "an earlier job" where a later job of the owner's holds its id now, or a
 	 * later registration under its id comes `after` it in the same notice.
 	 */
@@ -2118,6 +2205,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return {
 			jobId: entry.jobId,
 			agentId: entry.agentId,
+			...(entry.registration !== undefined ? { registration: entry.registration } : {}),
 			...(entry.conversation ? { conversation: entry.conversation } : {}),
 			...(later ? { later } : {}),
 		};
