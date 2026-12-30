@@ -1155,20 +1155,40 @@ fn a_measured_tracked_program_has_its_own_descriptors_alone() {
 }
 
 /// Checks that a measured program, reporting to `changes`, has its own stdio
-/// open and nothing else.
+/// open and nothing else, but what this process was started with and every
+/// exec keeps (GitHub's runner leaves two such descriptors open).
 #[cfg(target_os = "linux")]
 fn check_own_descriptors(changes: Option<SpawnChanges>) {
+	// With the file each is open on: another test of this process can close
+	// one meanwhile, and its number then be taken again.
+	let inherited: Vec<String> = super::open_without_cloexec()
+		.into_iter()
+		.filter_map(|fd| {
+			let file = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+			Some(format!("{fd} {}", file.display()))
+		})
+		.collect();
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
 	let _pipe = io::pipe().unwrap();
 	// The list has the descriptor it was read through too, closed by then.
-	let a = sh("for fd in /proc/$$/fd/*; do [ -e \"$fd\" ] && echo \"${fd##*/}\"; done; :");
+	let a = sh("for fd in /proc/$$/fd/*; do [ -e \"$fd\" ] && echo \"${fd##*/} \
+	            $(/usr/bin/readlink \"$fd\")\"; done; :");
 	let out = MemFile::default();
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
 	let mut p = s.spawn_measured_tracked(sp, changes).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
-	assert_eq!(String::from_utf8_lossy(&out.captured()), "0\n1\n2\n");
+	let out = String::from_utf8(out.captured()).unwrap();
+	let own: Vec<&str> = out
+		.lines()
+		.filter(|open| !inherited.iter().any(|kept| kept == open))
+		.collect();
+	let numbers: Vec<&str> = own
+		.iter()
+		.filter_map(|open| open.split(' ').next())
+		.collect();
+	assert_eq!(numbers, ["0", "1", "2"], "the program's descriptors: {own:?}");
 }
 
 /// Failure mode: a program under a low open-files limit (`ulimit -n 3`)
