@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { createExtensionAgentActions } from "../../src/extensibility/extensions/agents-handler";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
@@ -80,6 +81,8 @@ export interface AgentsProbe {
 	peerSubscribe(id: string): Promise<void>;
 	/** Prompt the session of `id` through its peer handle (main routes it to the home thread). */
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
+	/** Wake `id` and prompt it through the `pi.agents` actions of the local session `owner`; the ids that session sees. */
+	extensionPrompt(owner: string, id: string, text: string): Promise<string[]>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
 	/**
@@ -287,6 +290,12 @@ const probe: AgentsProbe = {
 		const session = AgentRegistry.global().get(id)?.session;
 		if (!session) throw new Error(`no session for ${id}`);
 		return { accepted: await session.prompt(text) };
+	},
+	extensionPrompt: async (owner, id, text) => {
+		const agents = createExtensionAgentActions(local(owner));
+		await agents.agentsEnsureLive(id);
+		await agents.agentsPrompt(id, text);
+		return agents.agentsList().map(ref => ref.id);
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
 	adopt: async (id, options) => {

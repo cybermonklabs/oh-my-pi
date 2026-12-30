@@ -25,7 +25,12 @@ import {
 	AgentLifecycleManager,
 	type PersistedSubagentReviverFactory,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type RegisterInput,
+	qualifyPersistedAgentId,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -1623,6 +1628,18 @@ describe("buildWakeRelayBody", () => {
 		expect(body).toContain("# Partial report");
 		expect(body).toContain("history://SmokeKid");
 	});
+});
+
+it.each([1, 2])("names what an agent under qualified id %s spawns by its bare name", async ordinal => {
+	const cwd = makeTempDir();
+	const id = qualifyPersistedAgentId("AcpSessionB", "Worker", ordinal);
+	const ref: AgentRef = { ...createRef(await createPersistedSession(cwd)), id, parentId: "AcpSessionB" };
+	const created = stubCreate();
+	await (
+		await reviverFor(cwd, ref)
+	)(ref);
+
+	expect(created.options).toMatchObject({ agentId: id, parentTaskPrefix: "Worker" });
 });
 
 describe("fail-closed revival", () => {
