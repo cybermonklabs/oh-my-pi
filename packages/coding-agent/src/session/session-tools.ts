@@ -2488,8 +2488,9 @@ export class SessionTools {
 			}
 			if (!this.#headDrift) return;
 			if (!this.#headFoldAllowed(false)) {
-				// A resumed head can lack tools this process started with: carry them, as a held refresh does.
-				this.#commitHead(undefined, "tool-change", true);
+				// A resumed head can lack tools this process started with. An append-only model carries them, as a
+				// held refresh does; any other model keeps the head and is told the change by notice.
+				if (isAppendOnlyModel(model)) this.#commitHead(undefined, "tool-change", true);
 				return;
 			}
 			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
