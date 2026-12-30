@@ -4829,6 +4829,8 @@ export class TurnRecovery {
 		}
 
 		const continuation = ++this.#retryContinuation;
+		// Of this attempt: a failure of its run begins the next attempt before that run's `onEnd` may be heard.
+		const repliesEndedBefore = this.#repliesEndedAtAttempt;
 		// Retry via continue() outside the agent_end event callback chain. A
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
@@ -4858,7 +4860,7 @@ export class TurnRecovery {
 			// the backoff. Then no reply ends the saga. A reply that ended since the attempt began does, however late its
 			// settle runs.
 			onEnd: () => {
-				if (this.#retryContinuation !== continuation || this.#repliesEnded !== this.#repliesEndedAtAttempt) return;
+				if (this.#retryContinuation !== continuation || this.#repliesEnded !== repliesEndedBefore) return;
 				const closed: Promise<unknown> = this.#retryCancelRequested
 					? this.#endCancelledRetry({ detachExtensions: true })
 					: this.#failRetryAfterLocalContinueError(message, new Error("the run ended without a reply"));
