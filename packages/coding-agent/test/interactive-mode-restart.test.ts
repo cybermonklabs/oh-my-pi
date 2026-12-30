@@ -123,6 +123,8 @@ describe("InteractiveMode restart", () => {
 	});
 
 	it("resumes a journal created in a flag-looking relative directory", async () => {
+		// Relative on purpose: this case needs a session directory whose path starts with "-", so the restart
+		// command carries a flag-looking --session-dir value. An "@" prefix would make it absolute.
 		using relativeDir = TempDir.createSync("-omp-restart-");
 		await sessionManager.close();
 		sessionManager = SessionManager.create(tempDir.path(), relativeDir.path());

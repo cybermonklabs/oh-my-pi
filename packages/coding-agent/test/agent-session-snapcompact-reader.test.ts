@@ -36,6 +36,7 @@ import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-codi
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { readFromCutInThisCase } from "./helpers/read-from-cut";
 
 const REASONING = "PRIVATE-REASONING";
 const PLAIN_LEGEND = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";
@@ -323,7 +324,10 @@ describe("snapcompact archive read by another model", () => {
 		}
 	}
 
-	/** `sessionManager`'s file opened again, read from its newest compaction on. */
+	/**
+	 * `sessionManager`'s file opened again, read from its newest compaction on. Only the two cases below, whose
+	 * subject is that read, call it, each with the switch on for itself ({@link readFromCutInThisCase}).
+	 */
 	async function openFromCut(sessionManager: SessionManager, sessionDir: string): Promise<SessionManager> {
 		await sessionManager.flush();
 		const opened = await SessionManager.open(sessionManager.getSessionFile()!, sessionDir, new FileSessionStorage(), {
@@ -334,6 +338,10 @@ describe("snapcompact archive read by another model", () => {
 	}
 
 	it("reads a resumed session's branch from the cut at each Claude conversion, so its history bound still applies", async () => {
+		// FINDING (INFRA-9191): this subject cannot be covered under whole-open. It is the branch a session read from its
+		// newest compaction on gives, and the bound that refuses an entry before the cut; the archive lookup asks for that
+		// branch only while history is unloaded (session-maintenance.ts), which no production open leaves. Pinned.
+		using _cut = readFromCutInThisCase();
 		const cwd = path.join(tempDir, "bound");
 		const sessionDir = path.join(cwd, "sessions");
 		const sessionManager = SessionManager.create(cwd, sessionDir);
@@ -362,6 +370,10 @@ describe("snapcompact archive read by another model", () => {
 	});
 
 	it("looks up a resumed session's summary that no archive backs once, checking its history bound each time", async () => {
+		// FINDING (INFRA-9191): this subject cannot be covered under whole-open. It is an archive miss looked up once on a
+		// session read from its newest compaction on, with its bound checked at each conversion; a session read whole
+		// checks no bound. Pinned.
+		using _cut = readFromCutInThisCase();
 		const cwd = path.join(tempDir, "bound-miss");
 		const sessionDir = path.join(cwd, "sessions");
 		const sessionManager = SessionManager.create(cwd, sessionDir);

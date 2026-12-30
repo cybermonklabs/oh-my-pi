@@ -20,6 +20,7 @@ import { decodeReducerState, fullReadSessionReducer } from "@oh-my-pi/pi-coding-
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { answer, FRESH_TEXT, useKeptTurnSessions } from "./helpers/kept-turn-session";
+import { readFromCutInThisCase } from "./helpers/read-from-cut";
 
 /** The records the session file of `sessionManager` stores, each as its line holds it. */
 async function storedRecords(sessionManager: SessionManager): Promise<RawFileEntry[]> {
@@ -36,6 +37,10 @@ describe("a completed reply before a compaction's cut", () => {
 	// stored line does not hold, so a resume from the record and a full read
 	// of the file read different memory transcripts.
 	it("is folded into the compaction's resume record as the session file stores it", async () => {
+		// FINDING (INFRA-9191): this subject cannot be covered under whole-open. The case checks what a resume that
+		// starts from the compaction's resume record reads, against a full read of the same file; only a read from the
+		// cut consumes the record, and every production open reads the whole session, so it stays pinned to the switch.
+		using _cut = readFromCutInThisCase();
 		// The earlier answer is long and the kept-recent budget small, so the cut
 		// falls on the later prompt and the earlier reply lies before it.
 		sessions.answers = [{ stream: answer("An earlier answer. ".repeat(1_500)) }, { stream: answer(FRESH_TEXT) }];

@@ -5,8 +5,12 @@ import { appendRepoFlag, ghApiHostArgs, parseRepoRef } from "./gh-common";
 import type { ViewLookupResult } from "./gh-view";
 import {
 	getOrFetchView,
+	getPrDiffAtRevision,
 	getRetainedGeneration,
 	keepSharedCopy,
+	type PrDiffAtRevision,
+	putPrDiffAtRevision,
+	resolveCacheTtl,
 	retainCachedGeneration,
 	resolveGithubCacheAuthKey,
 } from "./github-cache";
@@ -281,11 +285,23 @@ export interface GhPrFileApi {
 	additions?: number;
 	deletions?: number;
 	patch?: string;
+	/** `.../contents/<path>?ref=<commit>`: the head commit, or for a removed file the commit it was removed from. */
+	contents_url?: string;
 }
 
-export interface GhPrApi {
-	changed_files?: number;
+/** The base and head commits a large diff is read between, and the account gh reads it as. */
+type PrRevision = Omit<PrDiffAtRevision, "rendered">;
+
+interface GhPrRevisionResponse {
+	data?: {
+		viewer?: { login?: string };
+		repository?: { pullRequest?: { baseRefOid?: string; headRefOid?: string; changedFiles?: number } | null } | null;
+	};
 }
+
+// GraphQL, because no REST response names the account it was served to.
+const PR_REVISION_QUERY =
+	"query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) { baseRefOid headRefOid changedFiles } } }";
 
 /**
  * GitHub rejects the aggregate PR diff endpoint with HTTP 406 once the diff
@@ -378,17 +394,19 @@ export async function fetchPrDiffViaFilesApi(
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
+	changedFiles: number | undefined,
+	onPage?: (files: GhPrFileApi[]) => void,
 ): Promise<string> {
 	const ref = parseRepoRef(repo);
-	const pull = await github.json<GhPrApi>(
-		cwd,
-		["api", ...ghApiHostArgs(ref), "--method", "GET", `/repos/${ref.slug}/pulls/${number}`],
-		signal,
-		{ repoProvided: true },
-	);
-	if ((pull.changed_files ?? 0) > PR_DIFF_FILES_MAX) {
+	// The files endpoint stops at the cap without an error, so an unknown count could pass off a partial diff as whole.
+	if (typeof changedFiles !== "number" || !Number.isSafeInteger(changedFiles) || changedFiles < 0) {
 		throw new ToolError(
-			`Pull request changes ${pull.changed_files} files, exceeding GitHub's ${PR_DIFF_FILES_MAX}-file limit for the per-file diff API.`,
+			`GitHub did not report how many files the pull request changes, so its diff cannot be checked against the ${PR_DIFF_FILES_MAX}-file limit of the per-file diff API.`,
+		);
+	}
+	if (changedFiles > PR_DIFF_FILES_MAX) {
+		throw new ToolError(
+			`Pull request changes ${changedFiles} files, exceeding GitHub's ${PR_DIFF_FILES_MAX}-file limit for the per-file diff API.`,
 		);
 	}
 
@@ -411,6 +429,7 @@ export async function fetchPrDiffViaFilesApi(
 			signal,
 			{ repoProvided: true },
 		);
+		onPage?.(response);
 		for (const file of response) {
 			const section = buildSyntheticDiffSection(file);
 			if (section) sections.push(section);
@@ -425,11 +444,109 @@ export async function fetchPrDiffViaFilesApi(
 	return sections.length > 0 ? `${sections.join("\n")}\n` : "";
 }
 
+interface PrRevisionRead {
+	revision: PrRevision | undefined;
+	changedFiles: number | undefined;
+}
+
+/** One pull request read: its revision when the account and both commits are known, and its file count. */
+async function readPrRevision(
+	cwd: string,
+	repo: string,
+	number: number,
+	signal: AbortSignal | undefined,
+): Promise<PrRevisionRead> {
+	const ref = parseRepoRef(repo);
+	const [owner = "", name = ""] = ref.slug.split("/");
+	const response = await github.json<GhPrRevisionResponse>(
+		cwd,
+		[
+			"api",
+			"graphql",
+			...ghApiHostArgs(ref),
+			"-f",
+			`query=${PR_REVISION_QUERY}`,
+			"-f",
+			`owner=${owner}`,
+			"-f",
+			`name=${name}`,
+			"-F",
+			`number=${number}`,
+		],
+		signal,
+		// A GraphQL call names no repository in its path; GH_REPO names it for a gh that picks credentials by repository.
+		{ repoProvided: true, env: { GH_REPO: repo } },
+	);
+	const account = response.data?.viewer?.login;
+	const pull = response.data?.repository?.pullRequest;
+	const baseSha = pull?.baseRefOid;
+	const headSha = pull?.headRefOid;
+	return {
+		revision: account && baseSha && headSha ? { account, baseSha, headSha } : undefined,
+		changedFiles: pull?.changedFiles,
+	};
+}
+
+/** Where large diffs are kept by revision: the credential namespace and the configured hard TTL. */
+export interface PrDiffRevisionCache {
+	authKey: string;
+	maxAgeMs: number;
+}
+
+/** The head commit a file entry was computed at. A removed file's entry names the commit it was removed from. */
+function fileEntryHead(file: GhPrFileApi): string | undefined {
+	if (file.status === "removed" || !file.contents_url) return undefined;
+	try {
+		return new URL(file.contents_url).searchParams.get("ref") ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Read a diff too large for `gh pr diff` from its file pages, after `before`
+ * read the revision, and keep it by that revision. Each file entry names the
+ * head commit it was computed at, so a push between the pages shows without
+ * another request.
+ */
+async function fetchLargePrDiff(
+	cwd: string,
+	repo: string,
+	number: number,
+	signal: AbortSignal | undefined,
+	cache: PrDiffRevisionCache | null,
+	before: PrRevisionRead,
+): Promise<string> {
+	const { revision, changedFiles } = before;
+	const heads = new Set<string>();
+	// A page of removed files only names no head, so a push before it would go unseen. An empty page adds nothing.
+	let everyPageNamesHead = true;
+	const text = await fetchPrDiffViaFilesApi(cwd, repo, number, signal, changedFiles, files => {
+		let named = false;
+		for (const file of files) {
+			const head = fileEntryHead(file);
+			if (head) {
+				heads.add(head);
+				named = true;
+			}
+		}
+		if (files.length > 0 && !named) everyPageNamesHead = false;
+	});
+	if (heads.size > 1) throw new ToolError(`${repo}#${number} changed while its diff was read; read it again.`);
+	// Keep only a diff whose every page names the head the pull request read gave; a push after that read
+	// leaves a whole diff of the new head, which the caller still gets.
+	if (cache && revision && everyPageNamesHead && heads.has(revision.headSha)) {
+		putPrDiffAtRevision(cache.authKey, repo, number, { ...revision, rendered: text });
+	}
+	return text;
+}
+
 export async function fetchPrDiffFresh(
 	cwd: string,
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
+	cache: PrDiffRevisionCache | null = null,
 ): Promise<{ rendered: string; sourceUrl: string | undefined; payload: PrDiffPayload }> {
 	const args = ["pr", "diff", String(number), "--color", "never"];
 	appendRepoFlag(args, repo, String(number));
@@ -443,7 +560,18 @@ export async function fetchPrDiffFresh(
 			number,
 			err: String(err),
 		});
-		text = await fetchPrDiffViaFilesApi(cwd, repo, number, signal);
+		// The per-file read needs the file count from a pull request read; this one also gives the revision.
+		const before = await readPrRevision(cwd, repo, number, signal);
+		const { revision } = before;
+		const stored = cache && revision ? getPrDiffAtRevision(cache.authKey, repo, number, cache.maxAgeMs) : null;
+		text =
+			stored &&
+			revision &&
+			stored.account === revision.account &&
+			stored.baseSha === revision.baseSha &&
+			stored.headSha === revision.headSha
+				? stored.rendered
+				: await fetchLargePrDiff(cwd, repo, number, signal, cache, before);
 	}
 	const payload = parsePrUnifiedDiff(text);
 	// `rendered` already carries the verbatim diff; blank the payload copy so
@@ -460,6 +588,8 @@ export async function fetchPrDiffFresh(
  */
 export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
+	const ttl = resolveCacheTtl(options.settings);
+	const revisionCache = authKey !== null && ttl.enabled ? { authKey, maxAgeMs: ttl.hardMs } : null;
 	const lookup = await getOrFetchView<PrDiffPayload>({
 		repo: options.repo,
 		kind: "pr-diff",
@@ -468,7 +598,7 @@ export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<Vi
 		settings: options.settings,
 		authKey,
 		signal: options.signal,
-		fetchFresh: signal => fetchPrDiffFresh(options.cwd, options.repo, options.number, signal),
+		fetchFresh: signal => fetchPrDiffFresh(options.cwd, options.repo, options.number, signal, revisionCache),
 	});
 	return {
 		rendered: lookup.rendered,

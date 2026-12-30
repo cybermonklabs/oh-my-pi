@@ -18,8 +18,18 @@ const configs = [
 	{ name: "sqlite", adapter: "sqlite", url: "sqlite" },
 	{ name: "postgres indexed", adapter: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 	{ name: "postgres keyed", adapter: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL, noIndex: true },
-	{ name: "maria RC", adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL, isolation: "READ COMMITTED" },
-	{ name: "maria RR", adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL, isolation: "REPEATABLE READ" },
+	{
+		name: "maria RC",
+		adapter: "mysql",
+		url: process.env.OMP_TEST_SQL_MYSQL_URL,
+		isolation: "READ COMMITTED" as const,
+	},
+	{
+		name: "maria RR",
+		adapter: "mysql",
+		url: process.env.OMP_TEST_SQL_MYSQL_URL,
+		isolation: "REPEATABLE READ" as const,
+	},
 	{ name: "redis", adapter: "redis", url: process.env.OMP_TEST_REDIS_URL },
 ];
 interface Worker {
@@ -73,22 +83,19 @@ for (const c of configs)
 		`two and three real store processes stay in step: ${c.name}`,
 		async () => {
 			const redis = c.adapter === "redis";
-			const db = redis ? undefined : await openLeaseDb(c.adapter as SqlSessionStorageAdapter, c.url!);
+			const db = redis
+				? undefined
+				: await openLeaseDb(c.adapter as SqlSessionStorageAdapter, c.url!, { isolation: c.isolation });
 			const admin = redis ? new RedisClient(c.url!) : undefined;
 			const table = redis ? `rv3-process:${crypto.randomUUID()}:` : db!.table;
-			let previous: string | undefined;
 			const workers: Worker[] = [];
 			try {
-				if (c.isolation) {
-					previous = String((await db!.sql("SELECT @@global.transaction_isolation AS level"))[0].level);
-					await db!.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${c.isolation}`);
-				}
 				if (redis) await RedisSessionStorage.enablePathIndex({ client: admin!, prefix: table });
 				else await (await db!.open({ claims: false })).drain();
 				if (c.noIndex) await db!.sql(`DROP INDEX IF EXISTS ${table}_ids_cpath`);
 				if (c.adapter === "postgres" && !c.noIndex)
 					await db!.sql(`CREATE INDEX IF NOT EXISTS ${table}_ids_cpath ON ${table}_ids (path COLLATE "C")`);
-				const config = { url: redis ? c.url : db!.dsn, table, redis };
+				const config = { url: redis ? c.url : db!.dsn, table, redis, isolation: c.isolation };
 				workers.push(await worker(config), await worker(config));
 				let state = 4231;
 				const random = (n: number) => {
@@ -148,7 +155,6 @@ for (const c of configs)
 				);
 			} finally {
 				await Promise.all(workers.map(w => w.close()));
-				if (previous) await db!.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${previous.replaceAll("-", " ")}`);
 				if (admin) {
 					const keys = (await admin.send("KEYS", [`${table}*`])) as string[];
 					if (keys.length) await admin.send("DEL", keys);

@@ -8,7 +8,7 @@ import * as pyRuntime from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { restoreEnvValue } from "../helpers/settings-test-state";
+import { restoreEnvValue, useInMemorySettings } from "../helpers/settings-test-state";
 
 function languages(tool: EvalTool): string[] {
 	const wire = toolWireSchema(tool) as { properties: { language: { enum?: string[]; const?: string } } };
@@ -48,6 +48,7 @@ describe("eval Python availability contract", () => {
 	}
 
 	it("publishes a failed probe before the next schema and prelude are requested", async () => {
+		using _settings = await useInMemorySettings();
 		const owner = session();
 		const tool = new EvalTool(owner);
 		const failure = "/tmp/broken-python (exit code 1)";
@@ -75,6 +76,7 @@ describe("eval Python availability contract", () => {
 	});
 
 	it("refreshes failed and successful availability instead of retaining a stale language enum", async () => {
+		using _settings = await useInMemorySettings();
 		const owner = session();
 		const tool = new EvalTool(owner);
 		const candidateProbe = vi.spyOn(probe, "probeCandidates").mockResolvedValue({
@@ -95,6 +97,7 @@ describe("eval Python availability contract", () => {
 	});
 
 	it("does not turn a cancelled or deadline-limited probe into permanent unavailability", async () => {
+		using _settings = await useInMemorySettings();
 		const owner = session();
 		const tool = new EvalTool(owner);
 		const candidateProbe = vi.spyOn(probe, "probeCandidates").mockResolvedValue({
@@ -115,6 +118,7 @@ describe("eval Python availability contract", () => {
 	});
 
 	it("does not advertise Python again when it is the only enabled runtime and its probe failed", async () => {
+		using _settings = await useInMemorySettings();
 		const owner = session({ "eval.js": false });
 		const tool = new EvalTool(owner);
 		expect(languages(tool)).toEqual(["py"]);
@@ -135,6 +139,7 @@ describe("eval Python availability contract", () => {
 	});
 
 	it("drops a failed snapshot when PATH changes so a repaired runtime can be discovered", async () => {
+		using _settings = await useInMemorySettings();
 		const owner = session();
 		const tool = new EvalTool(owner);
 		vi.spyOn(probe, "probeCandidates").mockResolvedValue({ ok: false, aborted: false, failures: ["broken"] });
@@ -150,6 +155,7 @@ describe("eval Python availability contract", () => {
 	});
 
 	it("does not retain a startup failure after the Python module search environment changes", async () => {
+		using _settings = await useInMemorySettings();
 		const owner = session();
 		const tool = new EvalTool(owner);
 		vi.spyOn(probe, "probeCandidates").mockResolvedValue({ ok: false, aborted: false, failures: ["startup failed"] });

@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
 import { getGlobalDaemonRuntimeDir, isEexist, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { brokerEnvFromParent, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
 import {
@@ -388,13 +389,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
 		if (reconnected) {
-			for (const sink of this.#reconnectSinks) {
-				try {
-					sink();
-				} catch (error) {
-					logger.warn("Daemon broker reconnect sink failed", { error: toError(error).message });
-				}
-			}
+			notifyObservers(this.#reconnectSinks, sink => sink(), "Daemon broker reconnect sink failed");
 		}
 	}
 

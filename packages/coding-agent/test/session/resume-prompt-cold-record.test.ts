@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -26,6 +27,7 @@ import {
 	systemPromptDigest,
 } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionReducerBranchSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -47,7 +49,7 @@ import {
 	pastReducerBound,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
-import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
@@ -73,6 +75,11 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Most cases here open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, and
+// measure what that open reads, restores and sends against a full open's: each of them turns the cut open on for itself
+// (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does, every open whole.
 
 const ROLE = "You review the parser changes of this repository.";
 const BODY = "x".repeat(4096);
@@ -85,13 +92,23 @@ const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cac
  */
 const answerFrom = (base: number) => (turn: number) => cachedAnswer(base + turn);
 
+/**
+ * A digest as long as the stored one and different in every character. A stored digest is unpadded hex
+ * (`systemPromptDigest`), 1-16 characters, so a fixed replacement outgrows a short one and the damaged line no
+ * longer fits the original physical line.
+ */
+function otherDigest(data: unknown): string {
+	const digest = isRecord(data) && typeof data.digest === "string" ? data.digest : "";
+	return digest.replace(/./g, char => (char === "0" ? "1" : "0"));
+}
+
 /** Deliberately damaged responses of an exact-range reader; the fallback sees the real stored transcript. */
 const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
 	"another entry id": entry => {
 		entry.id = "bad-id00";
 	},
 	"another stored digest": entry => {
-		if (entry.type === "custom") entry.data = { ...(entry.data as object), digest: "another-digest" };
+		if (entry.type === "custom") entry.data = { ...(entry.data as object), digest: otherDigest(entry.data) };
 	},
 	"actual blocks disagree with the digest": entry => {
 		if (entry.type === "custom") entry.data = { ...(entry.data as object), blocks: ["unchecked blocks"] };
@@ -447,6 +464,7 @@ afterEach(() => {
 
 describe("stored prompts after a resume-record partial open", () => {
 	it("releases decoded record blocks and blocks whose loaded source later goes cold, without reading cold records to find a digest", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-cold-");
 		const fixture = await seedPrompt(dir, false);
 		const before = SessionManager.transcriptLoads.partial;
@@ -495,6 +513,7 @@ describe("stored prompts after a resume-record partial open", () => {
 	}, 60_000);
 
 	it("restores the sole pre-cut prompt lazily by range without loading history, and sends its original bytes", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-fence-");
 		const fixture = await seedPrompt(dir, true);
 		const before = SessionManager.transcriptLoads.partial;
@@ -527,6 +546,7 @@ describe("stored prompts after a resume-record partial open", () => {
 
 	for (const [damage, damaged] of Object.entries(DAMAGED_PROMPT_RANGES)) {
 		it(`uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 			const fixture = await seedPrompt(dir, false);
 			const storage = new FileSessionStorage();
@@ -574,6 +594,7 @@ describe("stored prompts after a resume-record partial open", () => {
 describe("prompt records after a resume-record partial open", () => {
 	for (const { name, shape, recorded, other } of NEWEST_PROMPTS) {
 		it(`${name}: the partial open reads no history, and its first request equals a full open's`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-preload-");
 			const seed = await seedPrompts(dir, shape);
 			expect(seed.answers.recorded).toBe(recorded);
@@ -606,6 +627,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}
 
 	it("an older stored prompt resumed under a non-restoring model adds no startup read, and the first request equals a full open's", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-skip-");
 		const seed = await seedPrompts(dir, {
 			model: BOUND_MODEL,
@@ -639,6 +661,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("a switch from a partial open under a model that binds no prompt to one that binds it reads no history, and sends and stores the prompt a full open's switch does", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-switch-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[0].shape);
 		expect(seed.answers.recorded).toBe("none");
@@ -685,6 +708,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("a tool-set change after a partial open under a model that binds no prompt commits its rebuilt prompt without reading the history, and the next request equals a full open's", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-tools-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[0].shape);
 		expect(seed.answers.other).toBe("range");
@@ -715,6 +739,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("changed operator inputs send and store the new prompt without loading history, as after a full open", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-changed-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[1].shape);
 		expect(seed.answers.recorded).toBe("range");
@@ -768,6 +793,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("returns to an older pre-cut prompt by range, stores no redundant prompt and matches a full open", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-dropped-");
 		const seed = await seedPrompts(dir, { model: BOUND_MODEL, before: 0, after: 3, replyAfterCut: false });
 		expect(seed.answers.own).toBe("range");
@@ -819,6 +845,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind} (loaded=${loaded}): a warmed append-only prompt scan's blocks leave memory once a compaction makes its record cold, with nothing reading the scan`,
 			async () => {
+				// With history loaded this is the session every production open gives: only the unloaded arm reads the cut.
+				using _cut = loaded ? undefined : readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-append-only-prompt-cold-");
 				const fixture = await seedPrompt(dir, false);
 				const store = await memoryWindowStore(backend.kind, backend.url);
@@ -873,6 +901,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind} (loaded=${loaded}): a warmed append-only prompt scan's blocks leave memory once a tree move makes its record cold, with nothing reading the scan`,
 			async () => {
+				// With history loaded this is the session every production open gives: only the unloaded arm reads the cut.
+				using _cut = loaded ? undefined : readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-append-only-prompt-moved-");
 				const fixture = await seedPrompt(dir, false);
 				const store = await memoryWindowStore(backend.kind, backend.url);
@@ -1006,6 +1036,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 	it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: releases decoded record blocks and blocks whose loaded source later goes cold, without reading cold records to find a digest`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-cold-");
 			const fixture = await seedPrompt(dir, false);
 			const store = await memoryWindowStore(backend.kind, backend.url);
@@ -1065,6 +1096,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 		it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind}: uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 				const fixture = await seedPrompt(dir, false);
 				const store = await memoryWindowStore(backend.kind, backend.url);
@@ -1120,6 +1152,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 	it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: returns to an older pre-cut prompt by range, stores no redundant prompt and matches a full open`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-dropped-");
 			const seed = await seedPrompts(dir, { model: BOUND_MODEL, before: 0, after: 3, replyAfterCut: false });
 			expect(seed.answers.own).toBe("range");
@@ -1284,6 +1317,7 @@ async function seedHeldChange(dir: TempDir, inputs: Partial<CreateAgentSessionOp
 
 describe("the holds a kept prompt's change goes on from after a resume-record partial open", () => {
 	it("a third process keeps the stored prompt the second held a told change on, reads no history, tells the change no second time, and sends a full open's request", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-continued-");
 		const seed = await seedHeldChange(dir);
 		const bytes = await Bun.file(seed.file).bytes();
@@ -1362,6 +1396,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		() => {
 			for (const firstBoundary of ["first request", "state response"] as const) {
 				it(`c-resume-reads stored prompt: hooks read one exact line before ${firstBoundary}, then reuse it`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-prompt-range-phases-");
 					await Bun.write(
 						dir.join("range-skills/check/SKILL.md"),
@@ -1515,6 +1550,10 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 }
 
 it("rejects legacy copied-body prompt state and opens the real complete transcript", async () => {
+	// The subject is the read from the cut refusing a record at open: it reads its windows back from the end, meets
+	// the legacy copied body in the record there and reads the real complete transcript (INFRA-9191 review).
+	using _cut = readFromCutInThisCase();
+	using suffix = countSuffixReads();
 	using dir = TempDir.createSync("@omp-prompt-range-old-state-");
 	const fixture = await seedPrompt(dir, false);
 	await rewriteCompaction(fixture.file, fixture.compaction, compaction => {
@@ -1525,6 +1564,7 @@ it("rejects legacy copied-body prompt state and opens the real complete transcri
 	});
 	const storage = new FileSessionStorage();
 	const ranges = vi.spyOn(storage, "readBytesRange");
+	const before = suffix.count;
 	const opened = await openAgentSession(
 		fixture.file,
 		dir.path(),
@@ -1533,6 +1573,8 @@ it("rejects legacy copied-body prompt state and opens the real complete transcri
 		cachedAnswer,
 	);
 	try {
+		// The open read its windows back from the end before refusing the record and reading the session whole.
+		expect(suffix.count - before).toBeGreaterThan(0);
 		expect(opened.manager.isHistoryLoaded()).toBe(true);
 		await opened.session.prompt("resume from the incompatible state");
 		expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
@@ -1597,6 +1639,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 	it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: initial A then post-apply B uses B's recorded roster, devices and skills and reads B's exact range once`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-prompt-range-distinct-");
 			const undo = deterministic();
 			const fixture = await seedPromptPair(dir);
@@ -1687,6 +1730,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 }
 
 it("uses the open-time hold decision when a state response first applies the prompt six minutes later", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-prompt-range-open-clock-");
 	const fixture = await seedHeldChange(dir);
 	const undo = deterministic(REOPEN_IDS);
@@ -1722,6 +1766,7 @@ it("uses the open-time hold decision when a state response first applies the pro
 }, 120_000);
 
 it("applies after beginDispose and persists the same parked prompt and live build as a real full open", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-prompt-range-dispose-");
 	const fixture = await seedPrompt(dir, false);
 	const writer = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
@@ -1771,6 +1816,7 @@ it("applies after beginDispose and persists the same parked prompt and live buil
 }, 120_000);
 
 it("awaits and labels a settings-change body read, then sends a full open's prompt after the setting is set back", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-prompt-range-settings-");
 	const fixture = await seedHeldChange(dir);
 	const bytes = await Bun.file(fixture.file).bytes();
@@ -1877,6 +1923,7 @@ function declareStartupPromptReader(pi: ExtensionAPI): void {
 }
 
 it("file: a stored-prompt I/O failure prevents startup hooks, then retry delivers the restored prompt once", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-startup-prompt-retry-");
 	const reset = deterministic();
 	let opened: OpenedSession | undefined;
@@ -2066,6 +2113,7 @@ async function bufferedStartupPromptAnswers(
 
 for (const eventType of ["credential_disabled", "mcp_notification"] as const) {
 	it(`file: buffered ${eventType} sees a full open's restored prompt and populated usage before its first await, in order with one exact range`, async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-buffered-startup-prompt-");
 		const reset = deterministic();
 		let fixture: { file: string; digest: string };
@@ -2313,6 +2361,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind}: ${scenario.name}`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-startup-prompt-");
 				let fixture: StartupPromptFixture;
 				if (scenario.kind === "held-settings") {
@@ -2441,6 +2490,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 	it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: concurrent get_state calls without startup hooks share one pending stored-prompt range read`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-prompt-state-dedup-");
 			const seed = await seedPrompt(dir, false);
 			const store = await memoryWindowStore(backend.kind, backend.url);
@@ -2717,6 +2767,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		() => {
 			for (const scenario of ["trimmed", "append", "kept", "read-failure"] as const) {
 				it(`${scenario}: startup hooks and the complete first request match the real open-time full open, without retaining history or re-reading`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-frozen-recall-prompt-");
 					const reset = deterministic();
 					let fixture: RecallPromptFixture;
@@ -2930,6 +2981,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		() => {
 			for (const change of ["none", "body-update", "whole-rewrite"] as const) {
 				it(`${change}: benign materialization and SDK body edits preserve the open-time decision; a rewritten prefix declines once`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-legacy-frozen-recall-");
 					const reset = deterministic();
 					let fixture: RecallPromptFixture;
@@ -3230,6 +3282,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		() => {
 			for (const kind of UNUSED_PROMPT_KINDS) {
 				it(`${kind}: a pending restore keeps no copy of another build's unused prompt body once its entry goes cold, and the first request equals a full open's`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-frozen-recall-unused-");
 					const seeded = deterministic();
 					let fixture: Pick<RecallPromptFixture, "file" | "bytes" | "system">;
@@ -3292,6 +3345,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 			}
 
 			it("the frozen recall fold over a capture without unused prompt bodies answers as over the whole capture and as a full open, and the live entries keep every body", async () => {
+				using _cut = readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-frozen-recall-parity-");
 				const seeded = deterministic();
 				let fixture: RecallPromptFixture;
@@ -3389,3 +3443,485 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		},
 	);
 }
+
+/**
+ * A manual handoff on a session resumed from its newest compaction reads the entries before the cut first. The
+ * read below is a real file-backed read, held at its storage call for {@link HELD_READ_MS}: long enough that an
+ * interrupt that waits for it cannot pass for one that does not. The rows ask what an interrupt does while the
+ * read is held, and what follows once the read settles.
+ */
+describe("handoff claim abort signal while the history read is held", () => {
+	const HELD_READ_MS = 750;
+	/** The interrupt bound: Sol measured 0.4-12.1 ms where the claim carries a signal; the margin is for a loaded box. */
+	const INTERRUPT_BOUND_MS = 50;
+	const DOCUMENT = "## Goal\nHandoff published after its cancellation";
+	const EARLIER_SUMMARY = "summary of the earlier turns";
+	const MANUAL_MARK = "handoff-claim-abort-manual-pass";
+	type Interrupt = "abort" | "abortCompaction";
+	const INTERRUPTS: readonly Interrupt[] = ["abort", "abortCompaction"];
+
+	type Outcome<T> = { status: "resolved"; value: T } | { status: "rejected"; message: string };
+	interface Observed<T> {
+		result: Promise<Outcome<T>>;
+		settled(): boolean;
+		/** Milliseconds from `from` to settling, once settled. */
+		settledAfter(from: number): number | undefined;
+	}
+
+	function observe<T>(work: Promise<T>): Observed<T> {
+		let at: number | undefined;
+		const result = work.then(
+			value => {
+				at = performance.now();
+				return { status: "resolved" as const, value };
+			},
+			(error: unknown) => {
+				at = performance.now();
+				return { status: "rejected" as const, message: error instanceof Error ? error.message : String(error) };
+			},
+		);
+		return {
+			result,
+			settled: () => at !== undefined,
+			settledAfter: from => (at === undefined ? undefined : +(at - from).toFixed(1)),
+		};
+	}
+
+	/** A session resumed from its newest compaction, whose older entries are not read yet. */
+	async function coldSession(dir: TempDir) {
+		const fixture = await seedPrompt(dir, true);
+		const storage = new FileSessionStorage();
+		const opened = await openAgentSession(
+			fixture.file,
+			dir.path(),
+			storage,
+			{
+				...options(dir, "Build with ninja."),
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": false,
+					"compaction.keepRecentTokens": 1,
+					"compaction.methodOrder": ["handoff"],
+					"retry.enabled": false,
+					"compaction.thresholdTokens": 50000,
+					"compaction.modelThresholdsEnabled": false,
+				}),
+			},
+			answerFrom(28000),
+		);
+		// Apply the stored prompt now, so the handoff reaches SessionMaintenance without awaiting it.
+		await opened.session.applyPendingPrompt("handoff claim abort: stored prompt applied up front");
+		expect(opened.path).toBe("partial");
+		expect(opened.manager.isHistoryLoaded()).toBe(false);
+		return { ...opened, storage };
+	}
+
+	/** Both overloads of `FileSessionStorage.readChunks`, forwarded with the caller's argument count. */
+	type ReadChunksArgs = [path: string, fromByte?: number, view?: "stored", maxBytes?: number];
+
+	/** Holds the physical read of the older entries at its first chunk until `release`; `release(message)` fails it. */
+	function holdRead(storage: FileSessionStorage) {
+		const started = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<string | undefined>();
+		const original = storage.readChunks.bind(storage);
+		const reads = vi.spyOn(storage, "readChunks").mockImplementation((...args: ReadChunksArgs) => {
+			return (async function* () {
+				started.resolve();
+				const failure = await released.promise;
+				if (failure) throw new Error(failure);
+				yield* Reflect.apply(original, storage, args);
+			})();
+		});
+		return { started: started.promise, release: released.resolve, reads };
+	}
+
+	/** Generation calls, by the pass that made them: the manual handoff carries {@link MANUAL_MARK}. */
+	function mockGeneration() {
+		const passes: string[] = [];
+		const spy = vi.spyOn(compaction, "generateHandoffFromContext").mockImplementation(async (...args) => {
+			passes.push(JSON.stringify(args).includes(MANUAL_MARK) ? "manual" : "automatic");
+			return DOCUMENT;
+		});
+		return { spy, passes };
+	}
+
+	async function persistedSummaries(manager: SessionManager): Promise<string[]> {
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a file-backed session");
+		return (await Bun.file(file).text())
+			.trimEnd()
+			.split("\n")
+			.map(line => JSON.parse(line))
+			.filter(entry => entry.type === "compaction")
+			.map(entry => entry.summary);
+	}
+
+	async function readStarted(gate: { started: Promise<void> }, work: Observed<unknown>, what: string) {
+		await withTimeout(
+			Promise.race([
+				gate.started,
+				work.result.then(outcome => {
+					throw new Error(`${what} settled before the history read: ${JSON.stringify(outcome)}`);
+				}),
+			]),
+			5_000,
+			`${what} never reached the history read`,
+		);
+	}
+
+	/** Sends the interrupt; returns what settles when it takes effect: abort()'s promise, or the handoff itself. */
+	function interrupt(
+		session: OpenedSession["session"],
+		kind: Interrupt,
+		handoff: Observed<unknown>,
+	): Observed<unknown> {
+		if (kind === "abort") return observe(session.abort({ reason: USER_INTERRUPT_LABEL }));
+		const returned = session.abortCompaction();
+		expect(returned).toBeUndefined();
+		return handoff;
+	}
+
+	for (const kind of INTERRUPTS) {
+		it(`${kind}() resolves within the bound while the handoff's history read is held`, async () => {
+			using dir = TempDir.createSync("@omp-handoff-claim-bound-");
+			const opened = await coldSession(dir);
+			const { session, manager, storage } = opened;
+			const gate = holdRead(storage);
+			mockGeneration();
+			const handoff = observe(session.handoff(MANUAL_MARK));
+			let stop: Observed<unknown> | undefined;
+			try {
+				await readStarted(gate, handoff, "the handoff");
+				const sent = performance.now();
+				stop = interrupt(session, kind, handoff);
+				await Bun.sleep(HELD_READ_MS);
+				const held = {
+					interruptMs: stop.settledAfter(sent) ?? "pending",
+					handoff: handoff.settled() ? "settled" : "pending",
+					claimed: session.isCompacting,
+					loaded: manager.isHistoryLoaded(),
+					reads: gate.reads.mock.calls.length,
+				};
+				gate.release(undefined);
+				const outcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+				console.log("handoff-claim bound", JSON.stringify({ kind, heldMs: HELD_READ_MS, held, outcome }));
+				expect({ loaded: held.loaded, reads: held.reads }).toEqual({ loaded: false, reads: 1 });
+				expect(held.interruptMs).toBeNumber();
+				expect(held.interruptMs as number).toBeLessThanOrEqual(INTERRUPT_BOUND_MS);
+				expect({ handoff: held.handoff, claimed: held.claimed }).toEqual({ handoff: "settled", claimed: false });
+			} finally {
+				gate.release(undefined);
+				await Promise.allSettled([handoff.result, stop?.result]);
+				await opened.close();
+			}
+		}, 20_000);
+	}
+
+	for (const kind of INTERRUPTS) {
+		it(`${kind}() leaves no generation call and no compaction entry when the read then succeeds`, async () => {
+			using dir = TempDir.createSync("@omp-handoff-claim-nogen-");
+			const opened = await coldSession(dir);
+			const { session, manager, storage } = opened;
+			const gate = holdRead(storage);
+			const generation = mockGeneration();
+			const handoff = observe(session.handoff(MANUAL_MARK));
+			let stop: Observed<unknown> | undefined;
+			try {
+				await readStarted(gate, handoff, "the handoff");
+				stop = interrupt(session, kind, handoff);
+				await Bun.sleep(HELD_READ_MS);
+				gate.release(undefined);
+				const outcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+				await withTimeout(stop.result, 5_000, "the interrupt never settled");
+				const summaries = await persistedSummaries(manager);
+				console.log(
+					"handoff-claim no-generation",
+					JSON.stringify({ kind, outcome, generated: generation.passes, summaries }),
+				);
+				expect(generation.passes).toEqual([]);
+				expect(summaries).toEqual([EARLIER_SUMMARY]);
+				expect(outcome).toEqual({
+					status: "rejected",
+					message: kind === "abort" ? USER_INTERRUPT_LABEL : "Handoff cancelled",
+				});
+			} finally {
+				gate.release(undefined);
+				await Promise.allSettled([handoff.result, stop?.result]);
+				await opened.close();
+			}
+		}, 20_000);
+	}
+
+	it("beginDispose() stops the handoff while its history read is held: no generation, claim released", async () => {
+		// Interactive shutdown marks the session disposing first and tears down later; the handoff's claim follows the
+		// disposal signal, so it does not wait for the read and then generate.
+		using dir = TempDir.createSync("@omp-handoff-claim-dispose-");
+		const opened = await coldSession(dir);
+		const { session, manager, storage } = opened;
+		const gate = holdRead(storage);
+		const generation = mockGeneration();
+		const handoff = observe(session.handoff(MANUAL_MARK));
+		try {
+			await readStarted(gate, handoff, "the handoff");
+			const sent = performance.now();
+			session.beginDispose();
+			await Bun.sleep(HELD_READ_MS);
+			const held = {
+				settledMs: handoff.settledAfter(sent) ?? "pending",
+				claimed: session.isCompacting,
+				loaded: manager.isHistoryLoaded(),
+			};
+			gate.release(undefined);
+			const outcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+			console.log("handoff-claim dispose", JSON.stringify({ held, outcome, generated: generation.passes }));
+			expect(held.loaded).toBe(false);
+			expect(held.settledMs).toBeNumber();
+			expect(held.settledMs as number).toBeLessThanOrEqual(INTERRUPT_BOUND_MS);
+			expect(held.claimed).toBe(false);
+			expect(outcome).toEqual({ status: "rejected", message: "Session disposed" });
+			expect(generation.passes).toEqual([]);
+		} finally {
+			gate.release(undefined);
+			await Promise.allSettled([handoff.result]);
+			await opened.close();
+		}
+	}, 20_000);
+
+	it("releases the claim on abort() so a later prompt starts a turn while the read is still held", async () => {
+		using dir = TempDir.createSync("@omp-handoff-claim-prompt-");
+		const opened = await coldSession(dir);
+		const { session, manager, storage } = opened;
+		const gate = holdRead(storage);
+		const generation = mockGeneration();
+		const handoff = observe(session.handoff(MANUAL_MARK));
+		const text = "ordinary prompt after the interrupted handoff";
+		const sentPrompt = () => opened.requests.filter(request => JSON.stringify(request).includes(text)).length;
+		let stop: Observed<unknown> | undefined;
+		let turn: Observed<boolean> | undefined;
+		try {
+			await readStarted(gate, handoff, "the handoff");
+			stop = observe(session.abort({ reason: USER_INTERRUPT_LABEL }));
+			await Promise.race([stop.result, Bun.sleep(INTERRUPT_BOUND_MS)]);
+			const promptedAt = performance.now();
+			turn = observe(session.prompt(text));
+			while (sentPrompt() === 0 && performance.now() - promptedAt < HELD_READ_MS) await Bun.sleep(5);
+			const held = {
+				requestMs: sentPrompt() > 0 ? +(performance.now() - promptedAt).toFixed(1) : "none",
+				claimed: session.isCompacting,
+				loaded: manager.isHistoryLoaded(),
+				reads: gate.reads.mock.calls.length,
+			};
+			gate.release(undefined);
+			const outcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+			const turnOutcome = await withTimeout(turn.result, 10_000, "the prompt never settled");
+			console.log(
+				"handoff-claim prompt",
+				JSON.stringify({ held, outcome, turnOutcome, generated: generation.passes }),
+			);
+			expect({ loaded: held.loaded, reads: held.reads }).toEqual({ loaded: false, reads: 1 });
+			expect(held.claimed).toBe(false);
+			expect(held.requestMs).toBeNumber();
+			expect(turnOutcome.status).toBe("resolved");
+			expect(generation.passes).toEqual([]);
+		} finally {
+			gate.release(undefined);
+			await Promise.allSettled([handoff.result, stop?.result, turn?.result]);
+			await opened.close();
+		}
+	}, 30_000);
+
+	it("stops only the handoff: an idle pass that shares the held read still gets it", async () => {
+		using dir = TempDir.createSync("@omp-handoff-claim-shared-");
+		const opened = await coldSession(dir);
+		const { session, manager, storage } = opened;
+		for (let i = 0; i < 4; i++) {
+			manager.appendMessage(user(`Additional retained question ${i} ${"question ".repeat(800)}`));
+			manager.appendMessage(assistant(`Additional retained answer ${i} ${"answer ".repeat(800)}`, "anthropic"));
+		}
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		expect(manager.isHistoryLoaded()).toBe(false);
+		const gate = holdRead(storage);
+		const generation = mockGeneration();
+		const before = await persistedSummaries(manager);
+		const idle = observe(session.runIdleCompaction());
+		let handoff: Observed<unknown> | undefined;
+		try {
+			await readStarted(gate, idle, "the idle pass");
+			handoff = observe(session.handoff(MANUAL_MARK));
+			await Bun.sleep(10);
+			const sent = performance.now();
+			session.abortCompaction();
+			await Bun.sleep(HELD_READ_MS);
+			const held = {
+				handoffMs: handoff.settledAfter(sent) ?? "pending",
+				idle: idle.settled() ? "settled" : "pending",
+				loaded: manager.isHistoryLoaded(),
+				reads: gate.reads.mock.calls.length,
+			};
+			gate.release(undefined);
+			const handoffOutcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+			const idleOutcome = await withTimeout(idle.result, 10_000, "the idle pass never settled");
+			const after = await persistedSummaries(manager);
+			console.log(
+				"handoff-claim shared read",
+				JSON.stringify({ held, handoffOutcome, idleOutcome, generated: generation.passes, before, after }),
+			);
+			expect(held).toMatchObject({ idle: "pending", loaded: false, reads: 1 });
+			expect(held.handoffMs).toBeNumber();
+			expect(held.handoffMs as number).toBeLessThanOrEqual(INTERRUPT_BOUND_MS);
+			expect(handoffOutcome).toEqual({ status: "rejected", message: "Handoff cancelled" });
+			// The idle pass gets the read the handoff stopped waiting for, and compacts on it.
+			expect(idleOutcome.status).toBe("resolved");
+			expect(manager.isHistoryLoaded()).toBe(true);
+			expect(generation.passes).toEqual(["automatic"]);
+			expect(after).toEqual([...before, DOCUMENT]);
+		} finally {
+			gate.release(undefined);
+			await Promise.allSettled([idle.result, handoff?.result]);
+			await opened.close();
+		}
+	}, 30_000);
+
+	it("refuses a second handoff during the held read and still releases the first's claim on abortCompaction()", async () => {
+		using dir = TempDir.createSync("@omp-handoff-claim-reentrant-");
+		const opened = await coldSession(dir);
+		const { session, manager, storage } = opened;
+		const gate = holdRead(storage);
+		const generation = mockGeneration();
+		const first = observe(session.handoff(MANUAL_MARK));
+		let second: Observed<unknown> | undefined;
+		try {
+			await readStarted(gate, first, "the first handoff");
+			second = observe(session.handoff(MANUAL_MARK));
+			const refusal = await withTimeout(second.result, 1_000, "the second handoff was not refused");
+			const claimedAfterRefusal = session.isCompacting;
+			const sent = performance.now();
+			session.abortCompaction();
+			await Bun.sleep(HELD_READ_MS);
+			const held = {
+				firstMs: first.settledAfter(sent) ?? "pending",
+				claimed: session.isCompacting,
+				loaded: manager.isHistoryLoaded(),
+				reads: gate.reads.mock.calls.length,
+			};
+			gate.release(undefined);
+			const outcome = await withTimeout(first.result, 5_000, "the first handoff never settled");
+			const summaries = await persistedSummaries(manager);
+			console.log(
+				"handoff-claim reentrant",
+				JSON.stringify({ refusal, claimedAfterRefusal, held, outcome, generated: generation.passes, summaries }),
+			);
+			expect(refusal).toEqual({ status: "rejected", message: "Compaction already in progress" });
+			expect(claimedAfterRefusal).toBe(true);
+			expect({ loaded: held.loaded, reads: held.reads }).toEqual({ loaded: false, reads: 1 });
+			expect(held.firstMs).toBeNumber();
+			expect(held.firstMs as number).toBeLessThanOrEqual(INTERRUPT_BOUND_MS);
+			expect(held.claimed).toBe(false);
+			expect(outcome).toEqual({ status: "rejected", message: "Handoff cancelled" });
+			expect(generation.passes).toEqual([]);
+			expect(summaries).toEqual([EARLIER_SUMMARY]);
+		} finally {
+			gate.release(undefined);
+			await Promise.allSettled([first.result, second?.result]);
+			await opened.close();
+		}
+	}, 20_000);
+
+	it("reports the abort, not the read that fails after it, and a retry reads and hands off", async () => {
+		using dir = TempDir.createSync("@omp-handoff-claim-late-failure-");
+		const opened = await coldSession(dir);
+		const { session, manager, storage } = opened;
+		const gate = holdRead(storage);
+		const generation = mockGeneration();
+		// The shared read outlives a handoff that stopped waiting for it; the retry must not join it before it fails.
+		const sharedReads: Promise<void>[] = [];
+		const loadHistory = manager.loadHistory.bind(manager);
+		vi.spyOn(manager, "loadHistory").mockImplementation((...args) => {
+			const read = loadHistory(...args);
+			sharedReads.push(read);
+			return read;
+		});
+		const handoff = observe(session.handoff(MANUAL_MARK));
+		let stop: Observed<unknown> | undefined;
+		try {
+			await readStarted(gate, handoff, "the handoff");
+			const sent = performance.now();
+			stop = observe(session.abort({ reason: USER_INTERRUPT_LABEL }));
+			await Bun.sleep(HELD_READ_MS);
+			const held = {
+				abortMs: stop.settledAfter(sent) ?? "pending",
+				claimed: session.isCompacting,
+				loaded: manager.isHistoryLoaded(),
+			};
+			gate.release("injected failure of the older-history read");
+			const outcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+			await withTimeout(stop.result, 5_000, "abort() never settled");
+			const readOutcomes = (await Promise.allSettled(sharedReads)).map(read => read.status);
+			const claimedAfter = session.isCompacting;
+			gate.reads.mockRestore();
+			const retry = await withTimeout(session.handoff(MANUAL_MARK), 10_000, "the retry never settled");
+			const summaries = await persistedSummaries(manager);
+			console.log(
+				"handoff-claim late failure",
+				JSON.stringify({
+					held,
+					outcome,
+					readOutcomes,
+					claimedAfter,
+					retry,
+					generated: generation.passes,
+					summaries,
+				}),
+			);
+			expect(held.loaded).toBe(false);
+			expect(held.abortMs).toBeNumber();
+			expect(held.abortMs as number).toBeLessThanOrEqual(INTERRUPT_BOUND_MS);
+			expect(held.claimed).toBe(false);
+			expect(outcome).toEqual({ status: "rejected", message: USER_INTERRUPT_LABEL });
+			expect(readOutcomes).toEqual(["rejected"]);
+			expect(claimedAfter).toBe(false);
+			expect(retry?.document).toBe(DOCUMENT);
+			expect(generation.passes).toEqual(["manual"]);
+			expect(summaries).toEqual([EARLIER_SUMMARY, DOCUMENT]);
+		} finally {
+			gate.release(undefined);
+			await Promise.allSettled([handoff.result, stop?.result]);
+			await opened.close();
+		}
+	}, 30_000);
+
+	it("guard: a read that fails with no interrupt rejects with its own error and releases the claim", async () => {
+		using dir = TempDir.createSync("@omp-handoff-claim-read-failure-");
+		const opened = await coldSession(dir);
+		const { session, manager, storage } = opened;
+		const gate = holdRead(storage);
+		const generation = mockGeneration();
+		const handoff = observe(session.handoff(MANUAL_MARK));
+		try {
+			await readStarted(gate, handoff, "the handoff");
+			await Bun.sleep(HELD_READ_MS);
+			const held = { handoff: handoff.settled() ? "settled" : "pending", claimed: session.isCompacting };
+			gate.release("injected failure of the older-history read");
+			const outcome = await withTimeout(handoff.result, 5_000, "the handoff never settled");
+			const claimedAfter = session.isCompacting;
+			gate.reads.mockRestore();
+			const retry = await withTimeout(session.handoff(MANUAL_MARK), 10_000, "the retry never settled");
+			console.log(
+				"handoff-claim read failure",
+				JSON.stringify({ held, outcome, claimedAfter, retry, generated: generation.passes }),
+			);
+			expect(held).toEqual({ handoff: "pending", claimed: true });
+			expect(outcome).toEqual({ status: "rejected", message: "injected failure of the older-history read" });
+			expect(claimedAfter).toBe(false);
+			expect(retry?.document).toBe(DOCUMENT);
+			expect(generation.passes).toEqual(["manual"]);
+			expect(await persistedSummaries(manager)).toEqual([EARLIER_SUMMARY, DOCUMENT]);
+		} finally {
+			gate.release(undefined);
+			await Promise.allSettled([handoff.result]);
+			await opened.close();
+		}
+	}, 30_000);
+});

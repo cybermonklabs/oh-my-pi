@@ -152,6 +152,25 @@ zpty -d c",
 	);
 }
 
+/// `zpty -w` of standard input past the input limit (256 MiB) reports it,
+/// writes nothing and returns 1. Before, it returned 0 with no message and
+/// dropped the input. The input is a sparse file of 256 MiB and a byte.
+#[test]
+fn zsh_mod_zpty_reports_stdin_past_the_input_limit() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let path = dir.path().join("big");
+	std::fs::File::create(&path)
+		.and_then(|f| f.set_len((256 << 20) + 1))
+		.expect("sparse input");
+	let script = format!(
+		"zmodload zsh/zpty\nzpty c cat\nzpty -w c < '{}'; print w=$?\nzpty -d c",
+		path.display()
+	);
+	let (out, err, status) = zsh(&script);
+	assert_eq!((out.as_str(), status), ("w=1\n", 0), "stderr: {err}");
+	assert!(err.contains("input exceeds 256 MiB, the most a read keeps"), "stderr: {err}");
+}
+
 /// Reads after the command finished: what it wrote is still there, and a
 /// read without a parameter copies everything to standard output.
 #[test]

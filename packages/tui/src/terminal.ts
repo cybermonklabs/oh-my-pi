@@ -2,6 +2,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as fs from "node:fs";
 import { TtyWriter } from "@oh-my-pi/pi-natives";
 import { $env, isBunTestRuntime, isTerminalHeadless, isWsl } from "@oh-my-pi/pi-utils/env";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -1844,13 +1845,7 @@ export class ProcessTerminal implements Terminal {
 				const supportsSixel = da1SixelAttributePattern.test(sequence);
 				if (supportsSixel !== this.#sixelSupport) {
 					this.#sixelSupport = supportsSixel;
-					for (const callback of this.#sixelSupportCallbacks) {
-						try {
-							callback(supportsSixel);
-						} catch {
-							// Capability subscribers must not interrupt sentinel handling.
-						}
-					}
+					notifyObservers(this.#sixelSupportCallbacks, callback => callback(supportsSixel), null);
 				}
 				// A cycle that is owed a sentinel without holding a slot claims this
 				// one: an orphan whose colour was swallowed, or a cycle retired
@@ -2632,7 +2627,7 @@ export class ProcessTerminal implements Terminal {
 		if (skipReason !== null) {
 			this.#logTspFallback(skipReason);
 			this.#tspResult = null;
-			for (const cb of this.#tspCallbacks) cb(null);
+			notifyObservers(this.#tspCallbacks, cb => cb(null), "TSP: hello subscriber failed");
 			return;
 		}
 		this.#tspPending = true;
@@ -2684,13 +2679,7 @@ export class ProcessTerminal implements Terminal {
 			this.#tspTimeout = undefined;
 		}
 		this.#tspResult = result;
-		for (const cb of this.#tspCallbacks) {
-			try {
-				cb(result);
-			} catch (error) {
-				logger.warn("TSP: hello subscriber failed", { error: String(error) });
-			}
-		}
+		notifyObservers(this.#tspCallbacks, cb => cb(result), "TSP: hello subscriber failed");
 	}
 
 	/** Finish the handshake in either phase and notify subscribers once. */
@@ -2700,13 +2689,7 @@ export class ProcessTerminal implements Terminal {
 		this.#glyphProtocolReplyBuffer = "";
 		this.#glyphProtocolResult = supported;
 		setTerminalGlyphProtocol(supported);
-		for (const cb of this.#glyphProtocolCallbacks) {
-			try {
-				cb(supported);
-			} catch {
-				// Ignore subscriber errors — capability reporting must not crash input.
-			}
-		}
+		notifyObservers(this.#glyphProtocolCallbacks, cb => cb(supported), null);
 	}
 
 	/**
@@ -2728,22 +2711,9 @@ export class ProcessTerminal implements Terminal {
 		const mode: TerminalAppearance = luminance < 0.5 ? "dark" : "light";
 		const changed = mode !== this.#appearance;
 		this.#appearance = mode;
-		// oxlint-disable-next-line unicorn/no-useless-spread -- callbacks may unsubscribe while reporting
-		for (const cb of [...this.#appearanceReportCallbacks]) {
-			try {
-				cb(mode, requestToken);
-			} catch {
-				/* ignore callback errors */
-			}
-		}
+		notifyObservers([...this.#appearanceReportCallbacks], cb => cb(mode, requestToken), null);
 		if (!changed) return;
-		for (const cb of this.#appearanceCallbacks) {
-			try {
-				cb(mode, requestToken);
-			} catch {
-				/* ignore callback errors */
-			}
-		}
+		notifyObservers(this.#appearanceCallbacks, cb => cb(mode, requestToken), null);
 	}
 
 	#enableModifyOtherKeysFallback(): void {
@@ -2848,13 +2818,7 @@ export class ProcessTerminal implements Terminal {
 	#resolvePrivateMode(mode: number, supported: boolean, confirmed: boolean, status?: number): void {
 		if (this.#privateModeSupport.has(mode)) return;
 		this.#privateModeSupport.set(mode, supported);
-		for (const cb of this.#privateModeCallbacks) {
-			try {
-				cb(mode, supported, confirmed, status);
-			} catch {
-				// Ignore subscriber errors — capability reporting must not crash input.
-			}
-		}
+		notifyObservers(this.#privateModeCallbacks, cb => cb(mode, supported, confirmed, status), null);
 		if (mode === 2048 && supported) this.#enableInBandResize();
 		if (mode === 2031) this.#syncWindowsTerminalAppearancePolling(supported);
 		// Confirmed bracketed-paste support means a genuine paste arrives

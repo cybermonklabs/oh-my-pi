@@ -99,6 +99,13 @@ const SETTLE_STEPS: u32 = 4;
 /// a waker, so this only bounds the cost of a lost one.
 const MAX_PARK: Duration = Duration::from_secs(1);
 
+/// Test only: the most one read keeps in the sessions this process starts,
+/// in place of [`EngineConfig::input_limit`]'s default (0 keeps it). Only a
+/// test's own child process sets it, so no other test's session sees it.
+#[cfg(test)]
+pub(crate) static TEST_INPUT_LIMIT: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
+
 /// Configuration of a new [`Session`].
 pub struct SessionConfig {
 	/// The shell's initial environment, all exported (no inheritance from
@@ -161,6 +168,13 @@ pub struct RunOptions {
 	/// observer receives units lazily, including persistent function bodies
 	/// only when this command executes them.
 	pub events:         Option<Arc<dyn EventSink>>,
+	/// This script is a later part of the command the previous run started
+	/// (a command the minimizer runs as several scripts, or a new shell's
+	/// setup scripts and the first command after them): the root's jobs that
+	/// command started keep their notices here. Otherwise the run starts a
+	/// new command, and no job an earlier command started gives a notice in
+	/// its output ([`Shell::start_command`]).
+	pub same_command:   bool,
 }
 
 impl RunOptions {
@@ -174,6 +188,7 @@ impl RunOptions {
 			reported_error: None,
 			text_capture:   false,
 			events:         None,
+			same_command:   false,
 		}
 	}
 }
@@ -187,6 +202,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("pipe_tap", &self.pipe_tap.is_some())
 			.field("reported_error", &self.reported_error)
 			.field("events", &self.events.is_some())
+			.field("same_command", &self.same_command)
 			.finish()
 	}
 }
@@ -411,7 +427,15 @@ impl Session {
 		let tools = ToolCalls::new(tools, host.spawn_log(), waker.clone());
 		// A subshell's background in-engine work ends with it: nothing
 		// (no process for `pkill`, no job for `kill %N`) could reach it.
-		let engine = Engine::new(EngineConfig { end_orphan_jobs: true, ..EngineConfig::default() });
+		let engine = Engine::new(EngineConfig {
+			end_orphan_jobs: true,
+			#[cfg(test)]
+			input_limit: match TEST_INPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
+				0 => EngineConfig::default().input_limit,
+				limit => limit,
+			},
+			..EngineConfig::default()
+		});
 		let (mut shell, store) = match image {
 			None => {
 				let mut store = MemStore::new();
@@ -685,8 +709,16 @@ impl Driver {
 	/// Run one job to completion and send its outcome.
 	async fn run(&mut self, job: Job) {
 		let Job { options, stdio, cancel, reply } = job;
-		let RunOptions { command, env, cwd, pipe_tap, reported_error, text_capture, events } =
-			options;
+		let RunOptions {
+			command,
+			env,
+			cwd,
+			pipe_tap,
+			reported_error,
+			text_capture,
+			events,
+			same_command,
+		} = options;
 		self.host.set_pipe_tap(pipe_tap);
 		// A command owns its observer generation, even when successive
 		// observers request identical event masks.
@@ -699,6 +731,11 @@ impl Driver {
 			.iter()
 			.map(|(name, _)| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
 			.collect();
+		if !same_command {
+			// Before the submission, and so before any trap the shell
+			// queued while idle can run and report a job.
+			self.shell.start_command();
+		}
 		// Submission only queues the script. Bind its exact identity before
 		// any scheduler turn can announce an older background tool child.
 		let run = self.shell.submit(Script {
@@ -1088,7 +1125,7 @@ mod tests {
 		&source[node.lo as usize..node.hi as usize]
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_descriptor_wrappers_keep_thin_handles_and_shared_identity() {
 		use crate::bash::{CmdTag, FdFlags, FdRef, Host, RunId, StdFd, Vpid};
 		let mut host = PiHost::new(
@@ -1120,7 +1157,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_visible_output_covers_builtin_native_external_and_loop_iterations() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1148,7 +1185,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_pipeline_redirection_substitution_and_merged_stderr_are_real_visible_output() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1180,7 +1217,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_pipeline_and_background_children_keep_their_real_engine_tags() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1218,7 +1255,7 @@ mod tests {
 		assert_eq!(children.len(), 2);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_separate_stderr_capture_keeps_descriptor_two() {
 		let mut session = session();
 		let script = "/bin/sh -c 'printf external >&2'; printf builtin >&2";
@@ -1244,7 +1281,7 @@ mod tests {
 	/// Output written while no command tags the fds (an arithmetic
 	/// command's diagnostic, an xtrace line of one) is visible output too:
 	/// the trace holds every byte the capture got.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_output_written_outside_a_simple_command_is_visible_output() {
 		let mut session = session();
 		let (captured, trace) =
@@ -1254,7 +1291,7 @@ mod tests {
 		assert_eq!(trace_output(&trace.snapshot()), captured.stdout);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_shared_capture_preserves_external_stdout_stderr_interleaving() {
 		let mut session = session();
 		let script =
@@ -1272,7 +1309,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_background_interleaving_preserves_output_order_and_producer() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1292,7 +1329,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_unit_bytes_include_heredoc_but_not_the_next_command() {
 		use crate::bash::syntax::{Features, parse_all};
 
@@ -1308,7 +1345,7 @@ mod tests {
 		assert_eq!(parse_all(source, Features::NONE).unwrap().commands.len(), 1);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_assignments_scopes_status_and_replay_order_are_retained() {
 		use crate::bash::{event::AssignScope, trace::history::HistoryData};
 		let mut session = session();
@@ -1341,7 +1378,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_quiet_external_output_advances_revision_before_command_end() {
 		let mut session = session();
 		let gates = tempfile::tempdir().unwrap();
@@ -1387,7 +1424,7 @@ mod tests {
 		assert_eq!(captured.stdout, "firstsecond");
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_assignment_retains_full_value_length_when_value_is_cut() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1405,7 +1442,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_builtin_setters_report_actual_values_scopes_vpids_and_source() {
 		use crate::bash::{event::AssignScope, trace::history::HistoryData};
 		let mut session = session();
@@ -1457,7 +1494,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_raw_file_capture_preserves_bytes_and_finalizes_utf8_only_at_eof() {
 		use std::io::Seek;
 		let mut session = session();
@@ -1488,7 +1525,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_extra_output_alias_keeps_one_real_kernel_stream() {
 		let mut session = session();
 		let script = "exec 3>&1; /bin/sh -c 'printf a; printf b >&3; printf c'";
@@ -1506,7 +1543,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_utf8_continues_across_commands_with_exact_fragment_provenance() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1545,7 +1582,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_sibling_deferred_functions_keep_each_materialized_setter_span() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1566,7 +1603,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_cached_function_units_are_announced_lazily_to_each_run() {
 		let mut session = session();
 		let (_, first) = trace_capture(&mut session, "f() { echo hello; }; f").await;
@@ -1589,7 +1626,7 @@ mod tests {
 		}));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_tool_child_run_keeps_root_epoch_status_and_producer() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
@@ -1639,7 +1676,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_old_background_tool_runs_cannot_claim_the_next_root() {
 		let mut session = session();
 		let dir = tempfile::tempdir().unwrap();
@@ -1668,7 +1705,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_utf8_split_writes_and_merged_stderr_preserve_text() {
 		let mut session = session();
 		// Separate real external writes split both an accented character and
@@ -1687,7 +1724,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_history_and_output_caps_are_explicit_and_bounded() {
 		use crate::bash::trace::history::{
 			HISTORY_BYTES, HISTORY_EVENTS, HISTORY_OUTPUT_BYTES, HistoryData,
@@ -1717,7 +1754,7 @@ mod tests {
 		assert!(matches!(snapshot.history.last().unwrap().data, HistoryData::RunEnd { status: 0 }));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_cancelled_run_detaches_its_observer_before_the_next_call() {
 		let mut session = session();
 		let trace = Arc::new(crate::bash::trace::RunTrace::new("/bin/sleep 30"));
@@ -1741,7 +1778,7 @@ mod tests {
 		assert_eq!(trace.version(), old_version);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trace_old_background_work_never_enters_a_successive_run() {
 		let mut session = session();
 		let dir = tempfile::tempdir().unwrap();
@@ -1768,7 +1805,7 @@ mod tests {
 		assert_eq!(runs.len(), 1, "events from the old background run are filtered too");
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn echo_is_captured_through_a_pipe() {
 		let mut s = session();
 		let c = sh(&mut s, "echo hi").await;
@@ -1776,7 +1813,7 @@ mod tests {
 		assert!(!c.outcome.cancelled);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn exec_standard_redirections_end_at_run_boundary() {
 		let mut s = session();
 		let first = sh(&mut s, "exec >/dev/null; echo hidden").await;
@@ -1796,7 +1833,7 @@ mod tests {
 		assert_eq!(sh(&mut s, "read -r x || echo eof").await.stdout, "eof\n");
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn exec_higher_fds_persist_across_runs() {
 		let mut s = session();
 		let dir = tempfile::tempdir().unwrap();
@@ -1808,7 +1845,7 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(output).unwrap(), "file\n");
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn background_output_stays_with_starting_run() {
 		let dir = tempfile::tempdir().unwrap();
 		for (i, job) in ["(GO; echo late) &", "(GO; /bin/echo late) &", "{ GO; echo late >&2; } &"]
@@ -1832,7 +1869,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn background_output_is_captured_when_waited_in_starting_run() {
 		/// Rings once the run's `wait` parks on the job and the job then
 		/// parks in its loop's `sleep 0.01`: with nothing left to run, the
@@ -1880,7 +1917,7 @@ mod tests {
 		assert_eq!((c.outcome.status, c.stdout.as_str(), c.stderr.as_str()), (0, "job\n", "error\n"));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn background_external_holding_pipe_does_not_delay_run() {
 		let mut s = session();
 		let (_reader, writer) = io::pipe().unwrap();
@@ -1903,7 +1940,7 @@ mod tests {
 		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 128 + libc::SIGTERM);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn background_job_remains_waitable_in_later_run() {
 		let mut s = session();
 		s.run("(sleep 0.1; exit 7) &", RunStdio::default(), CancellationToken::new())
@@ -1912,7 +1949,7 @@ mod tests {
 		assert_eq!(sh(&mut s, "sleep 0.3; wait %1").await.outcome.status, 7);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn statuses_follow_bash() {
 		let mut s = session();
 		assert_eq!(sh(&mut s, "false").await.outcome.status, 1);
@@ -1921,7 +1958,7 @@ mod tests {
 		assert!(c.stderr.contains("nosuchcmd: command not found"), "stderr: {:?}", c.stderr);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn state_persists_across_runs() {
 		let mut s = session();
 		let dir = tempfile::tempdir().unwrap();
@@ -1933,7 +1970,7 @@ mod tests {
 		assert_eq!(c.outcome.cwd, BString::from(dir.as_os_str().as_bytes()));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn per_run_env_is_visible_in_that_run_only() {
 		let mut s = session();
 		sh(&mut s, "KEEP=old").await;
@@ -1947,7 +1984,7 @@ mod tests {
 		assert_eq!(c.stdout, "unset old\n");
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn cwd_override_applies_and_persists() {
 		let mut s = session();
 		let dir = tempfile::tempdir().unwrap();
@@ -1968,7 +2005,7 @@ mod tests {
 		assert!(matches!(err, SessionError::RelativeCwd(_)));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn exit_ends_the_command_not_the_session() {
 		let mut s = session();
 		assert_eq!(sh(&mut s, "y=7; exit 3; y=8").await.outcome.status, 3);
@@ -1977,7 +2014,7 @@ mod tests {
 		assert_eq!((c.outcome.status, c.stdout.as_str()), (0, "7\n"));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn outcome_says_whether_exit_ended_the_command() {
 		let mut s = session();
 		assert!(!sh(&mut s, "false").await.outcome.exited);
@@ -1986,7 +2023,7 @@ mod tests {
 		assert!(!sh(&mut s, "set +e; (exit 4)").await.outcome.exited);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn live_external_jobs_counts_background_externals_until_they_end() {
 		let mut s = session();
 		assert_eq!(s.live_external_jobs().await.unwrap(), 0);
@@ -2000,7 +2037,7 @@ mod tests {
 		assert_eq!(s.live_external_jobs().await.unwrap(), 0);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn pipe_taps_and_reported_errors_last_one_run() {
 		#[derive(Default)]
 		struct Taps(Mutex<Vec<(String, String, Arc<Mirror>)>>);
@@ -2052,7 +2089,7 @@ mod tests {
 		assert_eq!(taps.0.lock().len(), 1);
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn url_paths_are_absolute_working_directories() {
 		let mut s = session();
 		// No provider serves the scheme: the directory check fails, the
@@ -2069,14 +2106,14 @@ mod tests {
 		assert_eq!(outcome.cwd, "virtual://dir");
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn pipeline_into_an_external() {
 		let mut s = session();
 		let c = sh(&mut s, "printf 'a\\nb\\n' | /usr/bin/sort -r").await;
 		assert_eq!((c.outcome.status, c.stdout.as_str()), (0, "b\na\n"));
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn external_runs_in_its_own_session_and_cancel_stops_it() {
 		let mut s = session();
 		let children = s.children();
@@ -2125,7 +2162,7 @@ mod tests {
 	/// once the script says its trap is set: a cancel that reaches the run
 	/// before the `trap` command ends it by the TERM itself (143), and a
 	/// fixed 200 ms delay lost that race on a loaded machine.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn trapped_term_escalates_to_kill() {
 		let mut s = session();
 		let cancel = CancellationToken::new();

@@ -11,8 +11,9 @@
  * name the product reads, except those in {@link KEEP}, with omp directories and git and jj
  * configuration of its own ({@link createTestEnv}), and with this Bun as `bun` and the real `git`
  * and `jj` first on PATH ({@link createTestPath}). A test that needs one of these names sets its
- * own value. A child a test runs as production starts without the machine's names too, but with
- * neither the marker nor the test's omp directories, and in a home of its own
+ * own value; a runner that picks the Chrome the tests launch names it in
+ * {@link TEST_CHROME_CONTROL}. A child a test runs as production starts without the machine's
+ * names too, but with neither the marker nor the test's omp directories, and in a home of its own
  * ({@link createProductionChildEnv}).
  *
  * The names come from `scripts/test-env-census.ts` (`test-env-names.json`), plus
@@ -67,6 +68,7 @@ const KEEP: Record<string, string> = {
 	BUN_ENV: "the runtime's test signal",
 	BUN_BE_BUN: "Bun's own re-exec marker",
 	OMP_FORCE_RUST_TASKS: "the test runner's own control (scripts/run-rs-task.ts)",
+	PI_PYTHON_INTEGRATION: "the opt-in of the integration tests that spawn a real Python (docs/python-repl.md)",
 	OMP_APPLEFM_SWIFTC: "the Swift compiler pi-natives' build.rs builds the macOS bridge with; test:rs builds first",
 	OMP_APPLEFM_MODULE_CACHE: "the Swift module cache pi-natives' build.rs builds the macOS bridge with",
 	APPVEYOR: "the CI system the run is on",
@@ -85,6 +87,42 @@ const KEEP_PREFIXES = ["PI_TEST_", "OMP_TEST_"];
 export function isMachineEnvName(name: string): boolean {
 	if (name in KEEP || KEEP_PREFIXES.some(prefix => name.startsWith(prefix))) return false;
 	return CENSUS_NAMES.has(name) || name in UNSEEN || MACHINE_ENV_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
+/**
+ * The runner's control for the Chrome a test launches. `PUPPETEER_EXECUTABLE_PATH`, which
+ * launch.ts takes before any Chrome it finds, is a name the product reads, so a test process
+ * starts without it: a value a runner exports under that name reaches no test. Without one, a
+ * test on Linux launches the first system Chrome it finds (a CI runner's preinstalled
+ * google-chrome), else the build under `~/.omp/puppeteer`, downloaded on first use. A runner that
+ * installs the Chrome for Testing build the tree pins (`.github/sami-checks/chrome.ts`) names it
+ * here instead, and each test process gets it as `PUPPETEER_EXECUTABLE_PATH`
+ * ({@link testChromeEnv}).
+ */
+export const TEST_CHROME_CONTROL = "OMP_TEST_PUPPETEER_EXECUTABLE_PATH";
+
+/**
+ * The Chrome names a test process starts with: none when {@link TEST_CHROME_CONTROL} is unset or
+ * blank in `base`, else the absolute path of the file it names, under that name and as
+ * `PUPPETEER_EXECUTABLE_PATH`. A relative path is resolved here, against the directory the runner
+ * started in, because `scripts/ci-test-ts.ts` starts each package's tests in that package's
+ * directory, where the preload reads the control again. It throws when the path names no
+ * executable file: the Chromium-gated cases skip when their Chrome cannot start
+ * (`packages/coding-agent/test/tools/chromium-probe.ts`), so a wrong path would pass a run that
+ * launched no browser. It checks the path only; a file there that cannot start Chrome still
+ * leaves those cases to skip.
+ */
+export function testChromeEnv(base: Record<string, string | undefined>): Record<string, string> {
+	const named = base[TEST_CHROME_CONTROL];
+	if (named === undefined || named.trim() === "") return {};
+	const file = path.resolve(named);
+	let executable = false;
+	try {
+		fs.accessSync(file, fs.constants.X_OK);
+		executable = fs.statSync(file).isFile();
+	} catch {}
+	if (!executable) throw new Error(`${TEST_CHROME_CONTROL} names ${named}, which is not an executable file`);
+	return { [TEST_CHROME_CONTROL]: file, PUPPETEER_EXECUTABLE_PATH: file };
 }
 
 /** The names {@link createTestEnv} sets. */
@@ -342,8 +380,8 @@ export function windowsLauncher(file: string, args: readonly string[] = []): str
  * `scripts/run-rs-task.ts test:rs`, and the `bun test` processes `scripts/ci-test-ts.ts` starts
  * (their preload applies the same again, and changes nothing more). `base` without the machine's
  * names, with this Bun as `bun` and the real `git` and `jj` first on PATH ({@link createTestPath}),
- * the omp directories and git and jj configuration of {@link createTestEnv}, and the test-runtime
- * marker.
+ * the omp directories and git and jj configuration of {@link createTestEnv}, the Chrome the runner
+ * names ({@link testChromeEnv}), and the test-runtime marker.
  */
 export function createTestChildEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {};
@@ -355,6 +393,7 @@ export function createTestChildEnv(base: Record<string, string | undefined>): Re
 		...env,
 		[name]: createTestPath(env[name] ?? ""),
 		...createTestEnv(),
+		...testChromeEnv(base),
 		PI_TEST_RUNTIME: "1",
 	};
 }

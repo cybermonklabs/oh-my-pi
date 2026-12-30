@@ -11,7 +11,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 
 // A hook-supplied native compaction that covers only the history before the
 // kept tail must persist its replay boundary, or the rebuilt context drops the
-// tail instead of replaying it after the native history.
+// tail instead of replaying it after the native history. The live route is an
+// OpenAI Responses model, which can read the hook's OpenAI payload: the append
+// refuses a payload the live route cannot read (INFRA-9191).
 describe("hook-provided compaction replay boundary", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
@@ -19,7 +21,7 @@ describe("hook-provided compaction replay boundary", () => {
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -37,9 +39,9 @@ describe("hook-provided compaction replay boundary", () => {
 		const assistant = (text: string, timestamp: number) => ({
 			role: "assistant" as const,
 			content: [{ type: "text" as const, text }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
+			api: "openai-responses" as const,
+			provider: "openai" as const,
+			model: "gpt-5.4",
 			stopReason: "stop" as const,
 			usage: {
 				input: 1000,
@@ -80,8 +82,8 @@ describe("hook-provided compaction replay boundary", () => {
 			},
 			emitBeforeAgentStart: async () => undefined,
 		};
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
+		const bundled = getBundledModel("openai", "gpt-5.4");
+		if (!bundled) throw new Error("Expected built-in OpenAI model to exist");
 		session = new AgentSession({
 			agent: new Agent({
 				initialState: { model: bundled, systemPrompt: ["Test"], tools: [], messages: [] },

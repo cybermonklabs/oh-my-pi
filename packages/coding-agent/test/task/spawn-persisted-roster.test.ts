@@ -34,7 +34,7 @@ async function transcript(
 }
 
 it("starts an IRC-enabled subagent without listing older transcripts, which are still discoverable on demand", async () => {
-	using temp = TempDir.createSync("omp-cold-spawn-");
+	using temp = TempDir.createSync("@omp-cold-spawn-");
 	const cwd = temp.path();
 	const storage = new FileSessionStorage();
 	const root = await transcript(cwd, temp.join("sessions"), storage);

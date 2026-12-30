@@ -8,9 +8,11 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	type QueuedWrites,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStorageDrainOptions,
 	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -937,17 +939,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** Paths changed locally while each in-flight backend read of the index ({@link #merge}) ran. */
 	readonly #refreshWindows = new Set<Set<string>>();
 	/**
-	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or of
-	 * the whole store, reports it.
+	 * The first failure of a drain-tracked backend op per path, with the op's number ({@link #opSeq}), until a
+	 * {@link drain} of that path, or a drain with no path, reports it; or the {@link QueuedWrites} of
+	 * {@link writesQueued} that holds the op. A failure is reported only for its own paths: on a store that every
+	 * in-process session shares, another session's refused write is not this session's to report.
 	 */
-	readonly #drainErrors = new Map<string, Error>();
-	/**
-	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
-	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
-	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
-	 * and the failure counts only against its own paths (see {@link #drainErrors}).
-	 */
-	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
+	readonly #drainErrors = new Map<string, { error: Error; seq: number }>();
+	/** The number of the backend op queued last ({@link #enqueuePaths}): an op queued later has a higher one. */
+	#opSeq = 0;
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1369,44 +1368,130 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Quiesce every pending backend op, then report a failure of a drain-tracked op not reported before.
-	 * With `path`: the first failure on `path`, else a failure on another path while no write has landed
-	 * on the store since it (it may be the store refusing every write), once per path. Without `path`: the
-	 * first failure on any path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain.
+	 * How often a drain that still waits says so again (see {@link drain}). Tests shorten it.
+	 * @internal
 	 */
-	async drain(path?: string): Promise<void> {
-		// Quiesce EVERY pending backend operation, not just the drain-tracked
-		// fire-and-forget publishes: an atomic write whose commit guard passed
-		// just before a terminal seal is still on the wire with
-		// `trackDrain: false`, and a graceful shutdown (SessionManager.close)
-		// must not return while it can still publish under a reopened path.
-		// An asynchronous write still waiting for its turn, or preparing its
-		// body, has queued nothing yet, so its place in the write order counts too.
-		while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-			await Promise.allSettled([
+	static storeWaitLogIntervalMs = 10_000;
+
+	/**
+	 * Wait for the backend writes of `path` alone, then report the first failure of a drain-tracked op on
+	 * `path` not reported before. Its writes are every op queued or in flight on it ({@link #pathPending}) and
+	 * every asynchronous write holding a place in its write order ({@link #asyncWriteTail}), until none is left.
+	 * A write on another path is never waited for, and a failure on another path is never reported here: every
+	 * in-process session writes through one store, so some other session has a write in flight at almost every
+	 * moment, and a drain that waited for the whole store could wait without end (the 2026-12-30 stall of a
+	 * subagent whose compaction flushed while eight others wrote). Cross-path waits that remain are the
+	 * backend's own: an op that names several paths (a rename) waits for each of them, SQLite runs one
+	 * statement queue per database file, and the SQL store lands queued blobs in order.
+	 *
+	 * Without `path`, or with `wholeStore`, wait until no path of the store has an op queued or in flight, as
+	 * every drain did before. `SessionManager.close()` keeps that wait until a close can name the files its
+	 * manager left and their subagent trees, whose writes it must not return before. With `path` it still
+	 * reports only `path`'s failure; without, the first failure of any path.
+	 *
+	 * A drain that waits says so, with the path and what it waits for, and again at every
+	 * {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits.
+	 */
+	async drain(path?: string, options?: SessionStorageDrainOptions): Promise<void> {
+		if (path === undefined || options?.wholeStore) {
+			// Every pending backend op, drain-tracked or not: an atomic write whose commit guard passed just before
+			// a terminal seal is still on the wire with `trackDrain: false`, and a close must not return while it
+			// can still publish under a reopened path. An asynchronous write still waiting for its turn, or
+			// preparing its body, has queued nothing yet, so its place in the write order counts too.
+			await this.waitSaying(path, "every write of the store", () => [
 				...this.#drainPending,
 				...this.#pathPending.values(),
 				...this.#asyncWriteTail.values(),
 			]);
+		} else {
+			// The newest op queued on a path runs after every op queued on it before (see #enqueuePaths), so
+			// waiting for it until none is left covers them all; a drain-tracked op is one of them.
+			await this.waitSaying(path, "the writes queued for this path", () => {
+				const work: Promise<void>[] = [];
+				const queued = this.#pathPending.get(path);
+				if (queued) work.push(queued);
+				const ordered = this.#asyncWriteTail.get(path);
+				if (ordered) work.push(ordered);
+				return work;
+			});
 		}
 		if (path === undefined) {
 			const first = this.#drainErrors.values().next().value;
 			this.#drainErrors.clear();
-			this.#unconfirmedFailure = undefined;
-			if (first) throw first;
+			if (first) throw first.error;
 			return;
 		}
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
-		const unconfirmed = this.#unconfirmedFailure;
-		if (own) {
-			unconfirmed?.reportedTo.add(path);
-			throw own;
-		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			throw unconfirmed.error;
+		if (own) throw own.error;
+	}
+
+	/**
+	 * {@link SessionStorage.writesQueued}: the ops queued or in flight on `path` now ({@link #pathTails}) and the
+	 * asynchronous writes holding a place in its write order now ({@link #asyncWriteTail}). The batch still
+	 * gathering lines on `path` closes here, so a line another session queues later goes in a batch of its own,
+	 * which the drain does not wait for. The drain reports a failure of a drain-tracked op on `path` queued
+	 * before this was taken, and leaves a later op's failure for that op's own session to drain. Every
+	 * drain-tracked op is queued when its write is called, so none of the session's is left out.
+	 */
+	writesQueued(path: string, _options?: { underClaim?: boolean }): QueuedWrites | undefined {
+		this.#gathering.delete(path);
+		const work: Promise<void>[] = [];
+		const queued = this.#pathTails.get(path);
+		if (queued) work.push(queued);
+		const ordered = this.#asyncWriteTail.get(path);
+		if (ordered) work.push(ordered);
+		if (work.length === 0) return undefined;
+		const through = this.#opSeq;
+		return {
+			drain: async () => {
+				// Each drain waits for the same writes: a second flush that starts while the first waits waits too.
+				let pending = work;
+				await this.waitSaying(path, "the writes its session queued before it left this path", () => {
+					const now = pending;
+					pending = [];
+					return now;
+				});
+				const own = this.#drainErrors.get(path);
+				if (own && own.seq <= through) {
+					this.#drainErrors.delete(path);
+					throw own.error;
+				}
+			},
+		};
+	}
+
+	/**
+	 * Wait until `work()` names nothing left. A wait says so when it starts, with `path` and what it waits for
+	 * (`waitsFor`), and the paths that still hold a write; again at every
+	 * {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits; and how long it took, once it said so
+	 * again. A drain that finds nothing to wait for says nothing. A backend's own drain waits (the SQL store's
+	 * lease releases) say so through it too.
+	 */
+	protected async waitSaying(path: string | undefined, waitsFor: string, work: () => Promise<void>[]): Promise<void> {
+		let pending = work();
+		if (pending.length === 0) return;
+		const started = Date.now();
+		const state = () => {
+			const paths = [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys()])];
+			return { path, waitsFor, pendingPaths: paths.length, firstPendingPaths: paths.slice(0, 5) };
+		};
+		logger.debug("Session store drain waits", state());
+		let said = false;
+		const timer = setInterval(() => {
+			said = true;
+			logger.warn("Session store drain still waiting", { ...state(), waitedMs: Date.now() - started });
+		}, IndexedSessionStorage.storeWaitLogIntervalMs);
+		// The wait never holds the process open by itself.
+		timer.unref?.();
+		try {
+			while (pending.length > 0) {
+				await Promise.allSettled(pending);
+				pending = work();
+			}
+		} finally {
+			clearInterval(timer);
+			if (said) logger.debug("Session store drain waited", { path, waitsFor, waitedMs: Date.now() - started });
 		}
 	}
 
@@ -2591,6 +2676,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// backend never accepted. Absolute publishes carry their own backend
 		// validation and chain on the caught tail, so a superseding publish
 		// still runs to converge (e.g. a newer title update over a failed one).
+		const seq = ++this.#opSeq;
 		const previous = unique.map(
 			path =>
 				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
@@ -2608,18 +2694,14 @@ export class IndexedSessionStorage implements SessionStorage {
 						throw err;
 					}),
 			)
-			.then(wrote => {
-				// A write landed: the store accepts writes, so an earlier failure
-				// was not the whole store's.
-				if (wrote !== false) this.#unconfirmedFailure = undefined;
-			});
+			// A task that wrote nothing (`false`) settles as one that wrote.
+			.then(() => {});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
-				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, { error, seq });
 			}
 			throw error;
 		});

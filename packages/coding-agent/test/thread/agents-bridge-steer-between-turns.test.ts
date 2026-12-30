@@ -14,6 +14,7 @@ import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
+import { stopTestWorker } from "./worker-test-helpers";
 
 const cleanups: Array<() => unknown> = [];
 
@@ -42,7 +43,7 @@ async function startWorker(): Promise<AgentsProbe> {
 		services: [identityThreadService, agentsThreadService, probeService],
 		initTimeoutMs: 60_000,
 	});
-	cleanups.push(() => worker.terminate("test end"));
+	cleanups.push(() => stopTestWorker(worker));
 	await worker.ready;
 	return probe.promise;
 }

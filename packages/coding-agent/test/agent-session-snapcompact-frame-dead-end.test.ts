@@ -14,7 +14,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 /**
@@ -323,6 +323,46 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
 		expect(recovery.length).toBe(1);
 		expect(recovery[0].level).toBe("info");
+	});
+
+	it("INFRA-9191: a rebuilt archive the live route cannot read is refused at the append; the next tier runs", async () => {
+		await createSession({ frameCount: SEEDED_FRAME_COUNT });
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+		const shakeSpy = vi
+			.spyOn(session, "shake")
+			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
+		const [firstKept] = sessionManager.getBranch();
+		if (!firstKept) throw new Error("Expected a seeded branch");
+		// The rebuilt archive carries an OpenAI remote payload, which the live Claude route cannot replay.
+		vi.spyOn(snapcompact, "compact").mockImplementation(async () => ({
+			summary: "Rebuilt archive at a smaller frame budget.",
+			shortSummary: "rebuilt snapcompact archive",
+			firstKeptEntryId: firstKept.id,
+			tokensBefore: 150_000,
+			details: { readFiles: [], modifiedFiles: [] },
+			preserveData: {
+				...makeArchivePreserveData(4),
+				openaiRemoteCompaction: {
+					provider: "openai",
+					replacementHistory: [{ type: "compaction", encrypted_content: "frame-rescue-native" }],
+					compactionItem: { type: "compaction", encrypted_content: "frame-rescue-native" },
+				},
+			},
+		}));
+		const warn = vi.spyOn(logger, "warn");
+
+		await triggerMaintenance();
+
+		const compactions = sessionManager
+			.getBranch()
+			.filter((entry): entry is CompactionEntry => entry.type === "compaction");
+		expect(compactions.map(entry => entry.summary)).toEqual(["Archived history onto stale snapcompact frames."]);
+		expect(
+			warn.mock.calls.some(call => call[0] === "Dead-end snapcompact frame rescue was refused at the append"),
+		).toBe(true);
+		expect(shakeSpy).toHaveBeenCalled();
 	});
 
 	it("rebuilds the archive for a Claude reader without its reasoning", async () => {

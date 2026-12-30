@@ -8,6 +8,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
@@ -1567,17 +1568,13 @@ export class MCPManager implements MCPManagerApi {
 			return;
 		}
 
-		for (const listener of this.#notificationListeners) {
-			try {
-				listener(serverName, method, params);
-			} catch (error) {
-				logger.debug("MCP notification listener threw", {
-					path: `mcp:${serverName}`,
-					method,
-					error,
-				});
-			}
-		}
+		notifyObservers(
+			this.#notificationListeners,
+			listener => listener(serverName, method, params),
+			error => {
+				logger.debug("MCP notification listener threw", { path: `mcp:${serverName}`, method, error });
+			},
+		);
 	}
 
 	/** Handle server-to-client JSON-RPC requests (e.g. ping, roots/list). */

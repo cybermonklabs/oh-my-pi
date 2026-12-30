@@ -34,7 +34,7 @@ import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agen
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { type McpManagerProtocol, RemoteMCPManager } from "@oh-my-pi/pi-coding-agent/thread/services/mcp-remote";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
-import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL, UNLOADER_TOOL } from "./fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -725,7 +725,7 @@ describe("a parked subagent's MCP tool view", () => {
 		setSubagentWorkerPoolForTests(pool);
 		releases.push(() => {
 			setSubagentWorkerPoolForTests(undefined);
-			pool.dispose();
+			return pool.dispose();
 		});
 		return pool;
 	}
@@ -851,6 +851,7 @@ describe("a parked subagent's MCP tool view", () => {
 			if (!worker) throw new Error("expected the subagent's home worker");
 			worker.terminate("worker exited after the park");
 			expect(worker.alive).toBe(false);
+			await withTimeout(worker.ended, 5_000, `Worker ${worker.threadId} did not exit before cold tool-view revival`);
 			if (placement === "the main thread") setSubagentWorkerPoolForTests(undefined);
 			await ownerLoadsBeta();
 

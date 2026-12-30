@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { useInMemorySettings } from "./helpers/settings-test-state";
 
 const sharedAuthStorage = createInMemoryAuthStorage();
 const sharedModelRegistry = new ModelRegistry(sharedAuthStorage);
@@ -223,6 +224,7 @@ describe("AgentSession user shortcut hooks", () => {
 	});
 
 	it("shares Python state between eval and user shortcut execution", async () => {
+		using _settings = await useInMemorySettings();
 		createSession();
 		const evalSessionId = session.getEvalSessionId();
 		if (!evalSessionId) throw new Error("Expected eval session ID");

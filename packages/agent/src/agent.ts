@@ -58,6 +58,7 @@ import {
 	toolKeyForPrefix,
 	toolSpecsFingerprint,
 } from "./append-only-context";
+import { countRequestTokens } from "./output-budget";
 import { agentPauseGate } from "./pause";
 import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { isProviderRefusalMessage } from "./replay-policy";
@@ -516,6 +517,8 @@ interface QueuedMessageClaim {
 interface AgentRunState {
 	model: Model;
 	endsAfterTurn: boolean;
+	/** The tail of unpaired tool calls the run resumes, read as the run's route hook was last asked. */
+	resumedTail?: AssistantMessage;
 }
 
 /** The upstream routing a model's requests carry (OpenRouter's, Vercel AI Gateway's), part of its route. */
@@ -793,7 +796,7 @@ export class Agent {
 		if (opts.initialState?.pendingToolCalls)
 			this.#state.pendingToolCalls = new Set(opts.initialState.pendingToolCalls);
 		this.#imagePlaceholder = opts.imagePlaceholder;
-		this.#syncTokenizer(this.#state.model);
+		this.#tokenizer = this.#tokenizerFor(this.#state.model);
 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
 		this.#transformContext = opts.transformContext;
 		this.#steeringMode = opts.steeringMode || "one-at-a-time";
@@ -1354,7 +1357,7 @@ export class Agent {
 				this.#tokenizer.nativeHistoryReplay ||
 			(model ? this.imagePlaceholderFor(model) : undefined) !== this.#tokenizer.imagePlaceholder
 		) {
-			this.#syncTokenizer(model);
+			this.#tokenizer = this.#tokenizerFor(model);
 		}
 		return this.#tokenizer;
 	}
@@ -1369,17 +1372,16 @@ export class Agent {
 	}
 
 	/**
-	 * Swap the tokenizer only when the encoding, image or thinking-replay
-	 * pricing, replayed-reasoning reader, native-history replay state or image
-	 * placeholder actually changes, so the warm per-message memo survives
-	 * same-pricing model switches.
+	 * A tokenizer that counts as this agent's requests to `model` are counted: this agent's own when its encoding,
+	 * image or thinking-replay pricing, replayed-reasoning reader, native-history replay state and image placeholder
+	 * all match, so the warm per-message memo survives same-pricing model switches; else a new one.
 	 */
-	#syncTokenizer(model: Model | null | undefined): void {
+	#tokenizerFor(model: Model | null | undefined): Tokenizer {
 		const options = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState),
 			imagePlaceholder: model ? this.imagePlaceholderFor(model) : undefined,
 		};
-		if (!this.#tokenizer.countsAlike(model, options)) this.#tokenizer = new Tokenizer(model, options);
+		return this.#tokenizer.countsAlike(model, options) ? this.#tokenizer : new Tokenizer(model, options);
 	}
 
 	get appendOnlyContext(): AppendOnlyContextManager | undefined {
@@ -2094,7 +2096,9 @@ export class Agent {
 	 * messages, which are then the history rebuilt for the route. The loop asks before it emits anything, so those
 	 * messages are the run's starting history and stay this agent's copy of the loop's context: the run's messages
 	 * join both as their events arrive. The same route keeps the run's effort unless the choice names one. The route
-	 * installed is `run`'s for the rest of the run: a model the host writes while it follows the switch is not.
+	 * installed is `run`'s for the rest of the run: a model the host writes while it follows the switch is not. A kept
+	 * route whose history the hook rebuilt (`historyRebuilt`) gives the loop the agent's messages the same way, and
+	 * the tail below goes back for it too.
 	 *
 	 * A run that resumes a tail of unpaired tool calls runs them on the new route too: when the rebuilt history no
 	 * longer ends in that tail (a compaction for the route folded it in), the tail goes back at its end, in the
@@ -2116,12 +2120,16 @@ export class Agent {
 			this.setThinkingLevel(choice.thinkingLevel);
 			this.setDisableReasoning(choice.disableReasoning === true);
 		}
-		if (choice.model === from) return {};
-		const resumedTail = unpairedToolCallTail(this.#state.messages);
-		this.setModel(choice.model);
-		const to = this.#state.model ?? choice.model;
-		run.model = to;
-		const stop = await this.#onRouteChange?.({ from, to, signal });
+		const resumedTail = run.resumedTail;
+		const kept = choice.model === from;
+		if (kept && choice.historyRebuilt !== true) return {};
+		let stop: AgentRouteStop | undefined | void;
+		if (!kept) {
+			this.setModel(choice.model);
+			const to = this.#state.model ?? choice.model;
+			run.model = to;
+			stop = await this.#onRouteChange?.({ from, to, signal });
+		}
 		if (resumedTail && !unpairedToolCallTail(this.#state.messages)) this.#state.messages.push(resumedTail);
 		if (stop) return { blocked: stop };
 		return { history: this.#state.messages.slice() };
@@ -2237,7 +2245,7 @@ export class Agent {
 		// Sessions may start with no model selected (`initialState.model: undefined`).
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
 		this.#state.model = resolved;
-		this.#syncTokenizer(resolved);
+		this.#tokenizer = this.#tokenizerFor(resolved);
 	}
 
 	/**
@@ -2252,7 +2260,7 @@ export class Agent {
 		const refitted = this.#modelResolver ? this.#modelResolver(model) : model;
 		if (!isSameRoute(current, refitted)) return false;
 		this.#state.model = refitted;
-		this.#syncTokenizer(refitted);
+		this.#tokenizer = this.#tokenizerFor(refitted);
 		const run = this.#run;
 		if (run && isSameRoute(run.model, refitted)) run.model = refitted;
 		return true;
@@ -3139,6 +3147,9 @@ export class Agent {
 		const loopAbortController = this.#abortController;
 		if (!loopAbortController) throw new Error("Agent run state was not initialized");
 		let handedOff = this.#adoptHandedOffQueuedMessages(loopAbortController);
+		// What opened the run, for the residual line ({@link AgentLoopConfig.onFirstRequestAccepted}): new messages, a
+		// queued batch (also one that enters the loop with no messages), or neither (a continuation or retry).
+		const opener = messages?.length ? "prompt" : openingBatch || handedOff?.length ? "queued" : "continue";
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
@@ -3152,10 +3163,18 @@ export class Agent {
 		this.#cursorToolResultBuffer = [];
 
 		const reasoning = this.#state.thinkingLevel;
-		const routeHook = this.#routeHook;
 		// The run's route: the model it starts on until its hook installs another; no other write reaches its requests.
 		const run: AgentRunState = { model, endsAfterTurn: false };
 		this.#run = run;
+		// Each ask of the run's route hook reads the resumed tail just before the hook runs: the hook may rebuild a kept
+		// route's history and fold that tail in, and a run that waits for a route asks again ({@link #chooseRunRoute}).
+		const hostRouteHook = this.#routeHook;
+		const routeHook: AgentRouteHook | undefined =
+			hostRouteHook &&
+			(request => {
+				run.resumedTail = unpairedToolCallTail(this.#state.messages);
+				return hostRouteHook(request);
+			});
 
 		// The run's one copy of the messages. A route the run's hook installs replaces it with the history rebuilt for
 		// that route before the loop records anything (`#chooseRunRoute`).
@@ -3360,8 +3379,8 @@ export class Agent {
 						const pending = [...(messages ?? []), ...(openingBatch?.messages ?? []), ...(handedOff ?? [])];
 						const route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal, pending);
 						if ("history" in route && route.history) {
-							// The run started with the old route's request options: every option that follows the
-							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).
+							// The run started with the request options of the route as it was: every option that follows
+							// the model is read again, from the state the host's switch or fit left ({@link #modelRunOptions}).
 							Object.assign(config, this.#modelRunOptions(run.model, this.#state.thinkingLevel));
 						} else if (!("wait" in route) && !("blocked" in route)) {
 							// The same route at the effort its choice named.
@@ -3371,6 +3390,24 @@ export class Agent {
 						return route;
 					}
 				: undefined,
+			onFirstRequestAccepted: ({ model: requestModel, context: requestContext }) => {
+				const contextWindow = requestModel.contextWindow;
+				if (!contextWindow || contextWindow <= 0) return;
+				// A full local count, by the model the request went to (the host may have switched since): a usage
+				// anchor misses framing that grew after it, and replayed native history is counted as sent.
+				const estimatedPromptTokens = countRequestTokens(
+					requestContext,
+					requestModel,
+					this.#tokenizerFor(requestModel),
+				);
+				if (estimatedPromptTokens <= contextWindow) return;
+				logger.warn("First request of a run accepted above the context window", {
+					route: `${requestModel.provider}/${requestModel.id}`,
+					estimatedPromptTokens,
+					contextWindow,
+					opener,
+				});
+			},
 			endsRunAfterTurn: () => run.endsAfterTurn,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			cursorOnToolResult,

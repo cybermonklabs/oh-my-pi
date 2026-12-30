@@ -454,6 +454,73 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
 }
 
 /**
+ * A store is rewritten without the records that no entry names
+ * ({@link compactColdStore}) only from this size on: below it, the space such
+ * records take does not matter.
+ */
+const COMPACT_MIN_BYTES = 4 * 1024 * 1024;
+/**
+ * The share of a store's bytes in records that no entry names, from which the
+ * store is rewritten ({@link compactColdStore}). After a rewrite the store holds
+ * only named records, so it stays below 1.5 times the bytes the entries name,
+ * and the bytes a rewrite copies are at most twice the bytes it drops.
+ */
+const COMPACT_DEAD_SHARE = 1 / 3;
+
+/** Set a hidden slot as {@link setHiddenSlot} does; false, with nothing changed, where the slot cannot be set (a frozen entry). */
+function moveHiddenSlot(target: object, key: symbol, value: unknown): boolean {
+	return Reflect.defineProperty(target, key, { value, writable: true, enumerable: false, configurable: true });
+}
+
+/**
+ * Rewrite `store` without the records that none of `entries` names. A cold
+ * entry names its record, and an entry made whole names the former record
+ * that it takes back when it goes cold unchanged. The store only appends:
+ * an entry that a write changed (a prune pass that blanks a tool result) goes
+ * back to the store as a new record and leaves its old record behind. So the
+ * rewrite runs when the store holds {@link COMPACT_MIN_BYTES} or more and at
+ * least {@link COMPACT_DEAD_SHARE} of its bytes are in records no entry names.
+ * Each of `entries` that names a record of `store` then names its copy in the
+ * new store, which is returned. The result is undefined when nothing is to be
+ * dropped or the rewrite failed; `store` then stays in use. A copy of an entry
+ * that is not in `entries` (in a snapshot taken to roll a switch back, in a
+ * deferred reader's branch, in a persistent copy of the session) still names
+ * `store`: `store` stays open while such a copy refers to it, and closes when
+ * it is collected.
+ */
+export function compactColdStore(entries: readonly SessionEntry[], store: ColdEntryStore): ColdEntryStore | undefined {
+	if (store.bytes < COMPACT_MIN_BYTES) return undefined;
+	const named = new Map<number, ColdRecord>();
+	let namedBytes = 0;
+	const name = (record: ColdRecord | undefined): void => {
+		if (record?.store !== store || named.has(record.offset)) return;
+		named.set(record.offset, record);
+		namedBytes += record.length;
+	};
+	for (const entry of entries) {
+		const slots: ColdEntrySlots = entry as object;
+		name(recordOf(entry));
+		name(slots[COLD_FORMER]);
+	}
+	if (store.bytes - namedBytes < store.bytes * COMPACT_DEAD_SHARE) return undefined;
+	const rewritten = store.rewrite([...named.values()].sort((a, b) => a.offset - b.offset));
+	if (!rewritten) return undefined;
+	for (const entry of entries) {
+		const slots: ColdEntrySlots = entry as object;
+		const copy = slots[COLD_STORE] === store ? rewritten.moved.get(slots[COLD_OFFSET] ?? 0) : undefined;
+		// The store first: an entry whose slots cannot be set keeps naming its old record, which stays readable.
+		if (copy && moveHiddenSlot(entry, COLD_STORE, copy.store)) {
+			moveHiddenSlot(entry, COLD_OFFSET, copy.offset);
+			moveHiddenSlot(entry, COLD_LENGTH, copy.length);
+		}
+		const former = slots[COLD_FORMER];
+		const formerCopy = former?.store === store ? rewritten.moved.get(former.offset) : undefined;
+		if (formerCopy) moveHiddenSlot(entry, COLD_FORMER, formerCopy);
+	}
+	return rewritten.store;
+}
+
+/**
  * Make `entry` cold, in place: write its record to the store `openStore`
  * returns (called only when a record is written) and turn into an accessor
  * each value of the entry too large to keep ({@link COLD_STRING_MAX_UNITS},

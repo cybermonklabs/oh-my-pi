@@ -9,6 +9,7 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { cancelAgentRegistration } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -24,6 +25,7 @@ import {
 	runIsolatedSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -317,6 +319,26 @@ describe("isolated agent release", () => {
 
 	it("commits follow-up work made after the run-end branch", async () => {
 		expect(await commitsAcrossRelease("ReleaseChanged", WORK_PATCH, `${WORK_PATCH}+follow-up\n`)).toBe(2);
+	});
+
+	it("commits follow-up work of an agent whose ref the registry removes without a release", async () => {
+		// An SDK host that disposes the child itself unregisters it (`unregisterUnlessParked`). If this regresses, the
+		// adoption goes with the ref and nothing runs its release hook: the work done since the run-end branch is never
+		// committed and the worktree stays for the life of the process.
+		const id = "RemovedFollowUp";
+		const released = Promise.withResolvers<void>();
+		const commits = await commitsAcrossRelease(id, WORK_PATCH, `${WORK_PATCH}+follow-up\n`, {
+			cleanup: async () => {
+				events.push("worktree removed");
+				released.resolve();
+			},
+			afterRun: async () => {
+				expect(AgentRegistry.global().unregister(id)).toBe(true);
+				await released.promise;
+			},
+		});
+		expect(commits).toBe(2);
+		expect(events).toEqual(["commit", "irc wakes released", "commit", "worktree removed"]);
 	});
 
 	it("lets held peer messages wake the agent only after the run-end branch is committed", async () => {
@@ -1820,4 +1842,93 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			reservable: true,
 		});
 	}, 90_000);
+
+	it("preserves parked follow-up edits when the launch and cancel overlap", async () => {
+		// If this regresses, a launch of a parked agent's id that yields before its registry read lets a Cancel drop the
+		// adoption in between: the launch reclaims the ref the release still owns and rebuilds the checkout before the
+		// release captures the parked agent's follow-up edit.
+		const id = "ParkedCancelIntegration";
+		const repoRoot = temp.join("main");
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(repoRoot);
+		await fs.mkdir(artifactsDir);
+		await initRepository(repoRoot);
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = mockModels(authStorage);
+		const lifecycle = AgentLifecycleManager.global();
+		const registry = AgentRegistry.global();
+		const native = nativeWorkspace(natives.IsoBackendKind.Rcopy);
+		const replacementOpened = Promise.withResolvers<void>();
+		let opened = 0;
+		let payload = "";
+		const launch = () =>
+			launchIsolated({
+				agentId: id,
+				repoRoot,
+				artifactsDir,
+				mergeMode: "patch",
+				authStorage,
+				modelRegistry,
+				keepAlive: true,
+				structured: false,
+				openWorkspace: async (root, agentId) => {
+					const generation = ++opened;
+					const workspace = await native(root, agentId);
+					payload = path.join(workspace.dir, "lesson.txt");
+					if (generation === 2) replacementOpened.resolve();
+					return workspace;
+				},
+			});
+		const first = await launch();
+		expect({ exitCode: first.exitCode, error: first.error }).toEqual({ exitCode: 0, error: undefined });
+		await lifecycle.park(id);
+		expect(registry.get(id)?.status).toBe("parked");
+		expect(lifecycle.has(id)).toBe(true);
+		await Bun.write(payload, "only in the old workspace\n");
+
+		const captureStarted = Promise.withResolvers<void>();
+		const allowCapture = Promise.withResolvers<void>();
+		let contentAtRelease: string | undefined;
+		let captures = 0;
+		const capture = worktreeModule.captureDeltaPatch;
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockImplementation(async (...args) => {
+			if (++captures === 1) {
+				captureStarted.resolve();
+				await allowCapture.promise;
+				contentAtRelease = await Bun.file(path.join(String(args[0]), "lesson.txt")).text();
+			}
+			return capture(...args);
+		});
+
+		const replacement = launch();
+		const cancellation = cancelAgentRegistration(
+			{ agentRegistry: registry, agentLifecycle: () => lifecycle } as ToolSession,
+			registry.get(id)?.parentId,
+			id,
+		);
+		let stateBeforeCapture: string;
+		try {
+			await captureStarted.promise;
+			stateBeforeCapture = await Promise.race([
+				replacementOpened.promise.then(() => "workspace opened"),
+				replacement.then(() => "refused"),
+				Bun.sleep(1500).then(() => "waiting"),
+			]);
+		} finally {
+			allowCapture.resolve();
+		}
+		const cancelled = await cancellation;
+		const second = await replacement;
+		const patchPath = path.join(artifactsDir, `${id}.patch`);
+		const savedPatch = await Bun.file(patchPath)
+			.text()
+			.catch(() => "");
+		const followUpSaved = savedPatch.includes("+only in the old workspace");
+		expect(cancelled.status).toBe("cancelled");
+		expect({ contentAtRelease, followUpSaved }).toEqual({
+			contentAtRelease: "only in the old workspace\n",
+			followUpSaved: true,
+		});
+	}, 15000);
 });

@@ -8,6 +8,7 @@ import {
 	withTimeout,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { CDPSession, Page, Target } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
@@ -2555,7 +2556,11 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
 			queueMicrotask(() => {
 				// A terminated worker thread reports nothing more; neither does a terminated core.
 				if (terminated) return;
-				for (const listener of hostListeners) listener(msg as WorkerOutbound);
+				notifyObservers(
+					hostListeners,
+					listener => listener(msg as WorkerOutbound),
+					"Browser inline worker output observer failed",
+				);
 			}),
 		onMessage: handler => {
 			const typed = handler as (message: WorkerInbound) => void;
@@ -2570,7 +2575,7 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
 		mode: "inline",
 		send: msg =>
 			queueMicrotask(() => {
-				for (const listener of workerListeners) listener(msg);
+				notifyObservers(workerListeners, listener => listener(msg), "Browser inline worker input observer failed");
 			}),
 		onMessage: handler => {
 			hostListeners.add(handler);

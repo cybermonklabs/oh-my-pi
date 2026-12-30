@@ -365,7 +365,7 @@ describe("the request after a lazy MCP loader's call", () => {
 				setSubagentWorkerPoolForTests(pool);
 				releases.push(() => {
 					setSubagentWorkerPoolForTests(undefined);
-					pool.dispose();
+					return pool.dispose();
 				});
 			}
 			const result = await runSubprocess({

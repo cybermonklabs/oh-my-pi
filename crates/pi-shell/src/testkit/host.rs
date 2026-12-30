@@ -172,14 +172,36 @@ impl Drop for BufferedCaptureFile {
 	}
 }
 
-/// Stdin from bytes; the read position is shared, so it survives a restore.
-struct Stdin(Arc<Mutex<(Vec<u8>, usize)>>);
+/// Stdin bytes and the read position, shared, so they survive a restore.
+#[derive(Default)]
+struct StdinBytes {
+	data:   Vec<u8>,
+	pos:    usize,
+	/// Answer `Pending` once (waking at once) at each multiple of this many
+	/// bytes, as a pipe whose writer is slower than its reader
+	/// ([`FakeHost::with_stdin_pauses`]).
+	pause:  Option<usize>,
+	/// The position of the last such `Pending`.
+	paused: usize,
+}
+
+/// Stdin from bytes.
+struct Stdin(Arc<Mutex<StdinBytes>>);
 
 impl File for Stdin {
-	fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		let mut s = self.0.lock();
-		let (data, pos) = &mut *s;
-		let n = buf.len().min(data.len() - *pos);
+		let StdinBytes { data, pos, pause, paused } = &mut *s;
+		let mut n = buf.len().min(data.len() - *pos);
+		if let Some(every) = *pause {
+			if *pos > 0 && *pos < data.len() && pos.is_multiple_of(every) && *paused != *pos {
+				*paused = *pos;
+				cx.waker().wake_by_ref();
+				return Poll::Pending;
+			}
+			// No read crosses the next pause.
+			n = n.min(every - *pos % every);
+		}
 		buf[..n].copy_from_slice(&data[*pos..*pos + n]);
 		*pos += n;
 		Poll::Ready(Ok(n))
@@ -334,7 +356,7 @@ pub struct FakeHost {
 	pub stdout:  Capture,
 	/// Captured fd 2.
 	pub stderr:  Capture,
-	stdin:       Arc<Mutex<(Vec<u8>, usize)>>,
+	stdin:       Arc<Mutex<StdinBytes>>,
 	tools:       Vec<(BString, ToolFn)>,
 	natives:     Vec<Native>,
 	/// The natives answer only after a `PATH` search found nothing
@@ -392,7 +414,7 @@ impl FakeHost {
 			fs:          MemFs::new(),
 			stdout:      Capture::default(),
 			stderr:      Capture::default(),
-			stdin:       Arc::new(Mutex::new((Vec::new(), 0))),
+			stdin:       Arc::default(),
 			tools:       Vec::new(),
 			natives:     Vec::new(),
 			fallback:    false,
@@ -604,7 +626,18 @@ impl FakeHost {
 
 	/// Provide stdin bytes.
 	pub fn with_stdin(self, bytes: &[u8]) -> Self {
-		*self.stdin.lock() = (bytes.to_vec(), 0);
+		{
+			let mut s = self.stdin.lock();
+			s.data = bytes.to_vec();
+			s.pos = 0;
+		}
+		self
+	}
+
+	/// Make a stdin read answer `Pending` once (waking at once) at each
+	/// multiple of `every` bytes, as a pipe whose writer is slower.
+	pub fn with_stdin_pauses(self, every: usize) -> Self {
+		self.stdin.lock().pause = Some(every);
 		self
 	}
 

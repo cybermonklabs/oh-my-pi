@@ -5,6 +5,7 @@ export * from "./bytes";
 export * from "./color";
 export * from "./dirs";
 export * from "./env";
+export * from "./error-text";
 export * from "./event-loop-slice";
 export * from "./executable";
 export * from "./fetch-retry";

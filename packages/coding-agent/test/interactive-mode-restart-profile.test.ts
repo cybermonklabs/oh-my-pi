@@ -2,9 +2,9 @@ import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-it("native restart preserves the active profile and reopens its persisted session", async () => {
+async function runRestartProbe(...args: string[]): Promise<unknown> {
 	using tempDir = TempDir.createSync("@omp-restart-profile-");
-	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/restart-profile.ts")], {
+	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/restart-profile.ts"), ...args], {
 		cwd: tempDir.path(),
 		env: {
 			...process.env,
@@ -30,7 +30,11 @@ it("native restart preserves the active profile and reopens its persisted sessio
 		child.exited,
 	]);
 	expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-	const result = JSON.parse(stdout.trim());
+	return JSON.parse(stdout.trim());
+}
+
+it("native restart preserves the active profile and reopens its persisted session", async () => {
+	const result = (await runRestartProbe()) as { profile: string; entries: unknown[] };
 	expect(result.profile).toBe("restart-work");
 	expect(result.entries).toEqual(
 		expect.arrayContaining([
@@ -41,3 +45,17 @@ it("native restart preserves the active profile and reopens its persisted sessio
 		]),
 	);
 }, 30_000);
+
+it.skipIf(process.platform === "win32")(
+	"restart delivers a posted subagent report before replacing the process",
+	async () => {
+		expect(await runRestartProbe("retire")).toEqual({
+			events: ["cleanup posted report", "report received", "stdout drained", "exec"],
+			reports: ["final report"],
+			nativePostReturned: true,
+			reportsWhenPosted: 0,
+			exitHookRan: false,
+		});
+	},
+	30_000,
+);

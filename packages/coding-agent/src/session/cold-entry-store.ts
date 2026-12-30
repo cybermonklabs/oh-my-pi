@@ -6,6 +6,7 @@
  */
 import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
+import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
@@ -32,6 +33,35 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  * once, so a write can be smaller and so can the block a failed write leaves.
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
+/**
+ * Free space a write to a store's file leaves on the file's filesystem: this
+ * share of the filesystem, and at least {@link MIN_FREE_BYTES}. The filesystem
+ * also holds what the session journal and the agent's tools write, and a full
+ * one stops them; the store can keep its records compressed in memory instead.
+ * So a write that would leave less moves the store to memory, as a failed
+ * write does ({@link refuseNearlyFull}).
+ */
+const MIN_FREE_FRACTION = 0.05;
+/** The least free space a write to a store's file leaves, for a small filesystem ({@link MIN_FREE_FRACTION}). */
+const MIN_FREE_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Throw when writing `bytes` to a file under `dir` would leave its filesystem
+ * less free space than {@link MIN_FREE_FRACTION} keeps. A filesystem whose free
+ * space cannot be read is not refused.
+ */
+function refuseNearlyFull(dir: string, bytes: number): void {
+	let stats: fs.StatsFs;
+	try {
+		stats = fs.statfsSync(dir);
+	} catch {
+		return;
+	}
+	const floor = Math.max(MIN_FREE_BYTES, stats.blocks * stats.bsize * MIN_FREE_FRACTION);
+	if (stats.bavail * stats.bsize - bytes < floor) {
+		throw new Error(`Fewer than ${Math.ceil(floor)} bytes would stay free on the filesystem of ${dir}`);
+	}
+}
 /**
  * Record bytes read back, or written by a load, between two full collections.
  * One synchronous loop over many cold entries (an extension reading every
@@ -118,6 +148,20 @@ let openFailureLogged = false;
  */
 const storeRegistry = new FinalizationRegistry<PrivateTempFile>(file => file.close());
 
+/** Whether a store whose rewrite failed was reported; once per process is enough. */
+let rewriteFailureLogged = false;
+
+/**
+ * Run one full collection once the current task has ended. A store that a
+ * rewrite replaced ({@link ColdEntryStore.rewrite}) closes its file when it is
+ * collected, and only then is the file's disk free; the engine's own next full
+ * collection can come much later. The collection runs outside the rewrite's
+ * frames, which still refer to the store.
+ */
+function collectReplacedStoreSoon(): void {
+	setTimeout(() => Bun.gc(true), 0).unref();
+}
+
 interface CachedRecord {
 	readonly entry: Readonly<Record<string, unknown>>;
 	/** The record's size with its images resolved ({@link freezeAndMeasure}), at least its bytes in the store. */
@@ -131,7 +175,8 @@ interface CachedRecord {
  * descriptor closes, and a killed process leaves nothing). Otherwise the
  * records are kept in memory: where the platform has no account ids (Windows,
  * see {@link open}), where that file cannot be made, and from a failed write
- * to it on (a full disk), they are zstd-compressed in blocks of whole records
+ * to it on (a full disk, or a write that would leave its filesystem less free
+ * space than {@link MIN_FREE_FRACTION} keeps), they are zstd-compressed in blocks of whole records
  * of at most {@link WRITE_BATCH_BYTES} (a larger record alone); the records
  * gathered for the next block stay as bytes, and the records the file already
  * holds are read from it. A read of a record in a block decompresses that
@@ -149,6 +194,8 @@ export class ColdEntryStore {
 	readonly #blobs: BlobStore;
 	/** The store's file; undefined for a store kept in memory from its start. */
 	readonly #file: PrivateTempFile | undefined;
+	/** The directory of {@link #file}, whose filesystem a write leaves free space on ({@link refuseNearlyFull}). */
+	readonly #dir: string | undefined;
 	#closed = false;
 	/** Bytes handed out to records. */
 	#bytes = 0;
@@ -201,6 +248,7 @@ export class ColdEntryStore {
 			return new ColdEntryStore(
 				blobs,
 				openPrivateTempFileSync("omp-cold", uid, "Older session entry store directory"),
+				getPrivateTempDir("omp-cold", uid),
 			);
 		} catch (error) {
 			if (!openFailureLogged) {
@@ -214,10 +262,11 @@ export class ColdEntryStore {
 		}
 	}
 
-	/** A store over `file`, or in memory without one; see {@link open}. */
-	private constructor(blobs: BlobStore, file: PrivateTempFile | undefined) {
+	/** A store over `file` in `dir`, or in memory without one; see {@link open}. */
+	private constructor(blobs: BlobStore, file: PrivateTempFile | undefined, dir?: string) {
 		this.#blobs = blobs;
 		this.#file = file;
+		this.#dir = dir;
 		this.#inMemory = file === undefined;
 		if (file) storeRegistry.register(this, file, this);
 	}
@@ -230,6 +279,11 @@ export class ColdEntryStore {
 	/** Bytes of records written to the store. */
 	get bytes(): number {
 		return this.#bytes;
+	}
+
+	/** Managers holding the store ({@link retain}). */
+	get holders(): number {
+		return this.#holders;
 	}
 
 	/** Whether new records are kept compressed in memory: the store has no file, or a write to it failed. */
@@ -347,6 +401,38 @@ export class ColdEntryStore {
 		return record;
 	}
 
+	/**
+	 * A new store with a copy of each record in `records`, which are records
+	 * of this store in offset order. The result maps the offset of each record
+	 * here to its copy. A compaction uses this to drop the records that no
+	 * entry names (`compactColdStore` in cold-entries.ts). The new store is
+	 * made as {@link open} makes one, so its writes leave the free space that
+	 * {@link refuseNearlyFull} keeps, and go to compressed memory where its file
+	 * cannot take them. When a record cannot be read, the new store closes, the
+	 * result is undefined, and this store stays as it was. When the copy is
+	 * made and this store has a file, a full collection runs after the current
+	 * task. So when nothing else refers to this store, it closes its file soon.
+	 */
+	rewrite(records: readonly ColdRecord[]): { store: ColdEntryStore; moved: Map<number, ColdRecord> } | undefined {
+		if (this.#closed) return undefined;
+		const store = ColdEntryStore.open(this.#blobs);
+		const moved = new Map<number, ColdRecord>();
+		try {
+			for (const record of records) moved.set(record.offset, store.append(this.#read(record)));
+		} catch (error) {
+			store.close();
+			if (!rewriteFailureLogged) {
+				rewriteFailureLogged = true;
+				logger.warn("Older session entries stay in their store: copying the records the entries name failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			return undefined;
+		}
+		if (this.#file) collectReplacedStoreSoon();
+		return { store, moved };
+	}
+
 	/** Whether `record` of this store holds exactly `data`, so an entry that goes cold unchanged can take it back. */
 	holds(record: ColdRecord, data: Buffer): boolean {
 		return record.store === this && record.length === data.length && this.#read(record).equals(data);
@@ -354,7 +440,8 @@ export class ColdEntryStore {
 
 	/**
 	 * Write the gathered records to the file, or compress them into one block
-	 * when the store keeps its records in memory. A failed write (a full disk)
+	 * when the store keeps its records in memory. A failed write (a full disk,
+	 * or one {@link refuseNearlyFull} refuses before it starts)
 	 * moves the store to blocks, the records that write held first, and tries
 	 * no write again, so a full disk costs one attempt; the file keeps serving
 	 * the records it holds.
@@ -367,6 +454,7 @@ export class ColdEntryStore {
 		if (this.#file && !this.#inMemory) {
 			const fd = this.#file.fd;
 			try {
+				if (this.#dir !== undefined) refuseNearlyFull(this.#dir, data.length);
 				let done = 0;
 				while (done < data.length) {
 					done += fs.writeSync(fd, data, done, data.length - done, this.#written + done);

@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { MessageChannel, type MessagePort, receiveMessageOnPort } from "node:worker_threads";
 import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
@@ -1203,7 +1204,7 @@ function spawnJsProcess(): JsEvalWorkerHandle {
 function wrapBunWorker(worker: Worker, outbox: MessagePort): JsEvalWorkerHandle {
 	const handlers = new Set<(msg: WorkerOutbound) => void>();
 	const deliver = (data: unknown): void => {
-		for (const handler of handlers) handler(data as WorkerOutbound);
+		notifyObservers(handlers, handler => handler(data as WorkerOutbound), "JS eval worker message observer failed");
 	};
 	outbox.on("message", deliver);
 	// The Worker itself decides process lifetime; the port never adds to it.

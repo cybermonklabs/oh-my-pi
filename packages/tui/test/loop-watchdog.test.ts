@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import { LoopWatchdog } from "@oh-my-pi/pi-tui/loop-watchdog";
+import { LoopWatchdog, type LoopWatchdogOptions } from "@oh-my-pi/pi-tui/loop-watchdog";
 import {
 	currentLoopPhase,
 	logger,
@@ -11,17 +11,26 @@ import {
 
 /**
  * Contract: LoopWatchdog turns event-loop lag into exactly one
- * `logger.warn("ui.loop-blocked", { blockedMs, cpuMs, phase, phaseMs? })` line
- * per block. A tick more than `thresholdMs` past its deadline logs only on the
- * rising edge. Its phase must outweigh unlabeled time after that deadline;
- * only named phases include `phaseMs`. A stopped watchdog emits nothing.
+ * `logger.warn("ui.loop-blocked", { blockedMs, cpuMs, phase, phaseMs?, pause })` line
+ * per late tick. Every tick more than `thresholdMs` past its deadline logs,
+ * including each tick in a run of late ticks. Its phase must outweigh unlabeled
+ * time after that deadline; only named phases include `phaseMs`. An injected
+ * clock has no heartbeat evidence, so `pause` is "unknown". A stopped watchdog
+ * emits nothing.
  *
  * Time and the timer are injected so the test drives elapsed time deterministically
  * instead of sleeping. `schedule` captures the armed callback so the test fires
  * ticks by hand; firing re-arms via schedule, so the captured callback always
  * advances to the next pending tick.
  */
-function harness(options: Partial<{ intervalMs: number; thresholdMs: number; sleepMs: number }> = {}) {
+const active = new Set<LoopWatchdog>();
+function track(options: LoopWatchdogOptions): LoopWatchdog {
+	const wd = new LoopWatchdog(options);
+	active.add(wd);
+	return wd;
+}
+
+function harness(options: Partial<{ intervalMs: number; thresholdMs: number }> = {}) {
 	let nowValue = 0;
 	let scheduled: (() => void) | undefined;
 	const now = () => nowValue;
@@ -29,7 +38,7 @@ function harness(options: Partial<{ intervalMs: number; thresholdMs: number; sle
 		scheduled = cb;
 		return {};
 	};
-	const wd = new LoopWatchdog({ now, schedule, ...options });
+	const wd = track({ intervalMs: 250, thresholdMs: 250, now, schedule, ...options });
 	return {
 		wd,
 		setNow(value: number): void {
@@ -49,6 +58,8 @@ function drain(): void {
 }
 beforeEach(drain);
 afterEach(() => {
+	for (const wd of active) wd.stop();
+	active.clear();
 	vi.restoreAllMocks();
 	drain();
 });
@@ -68,7 +79,7 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy.mock.calls[0]).toEqual([
 			"ui.loop-blocked",
-			{ blockedMs: 310, cpuMs: expect.any(Number), phase: "render", phaseMs: 310 },
+			{ blockedMs: 310, cpuMs: expect.any(Number), phase: "render", phaseMs: 310, pause: "unknown" },
 		]);
 	});
 
@@ -83,7 +94,7 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).not.toHaveBeenCalled();
 	});
 
-	test("dedupes a run of short blocks: two consecutive late ticks under a second log only once", () => {
+	test("logs each late tick in a run of short blocks: two consecutive late ticks under a second log twice", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const { wd, setNow, fireTick } = harness();
 
@@ -95,16 +106,25 @@ describe("LoopWatchdog", () => {
 		fireTick();
 		setNow(850);
 		pushLoopPhase("render");
-		setNow(1200); // blockedMs = 350 again, but still blocked → no second log
+		setNow(1200); // blockedMs = 350 again: a second late tick logs again
 		popLoopPhase();
 		fireTick();
 
-		expect(warnSpy).toHaveBeenCalledTimes(1);
+		expect(warnSpy.mock.calls).toEqual([
+			[
+				"ui.loop-blocked",
+				{ blockedMs: 350, cpuMs: expect.any(Number), phase: "render", phaseMs: 350, pause: "unknown" },
+			],
+			[
+				"ui.loop-blocked",
+				{ blockedMs: 350, cpuMs: expect.any(Number), phase: "render", phaseMs: 350, pause: "unknown" },
+			],
+		]);
 	});
 
 	test("logs a block of a second or more that follows another block with no on-time tick between", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const { wd, setNow, fireTick } = harness({ sleepMs: 120_000 });
+		const { wd, setNow, fireTick } = harness();
 
 		wd.start(); // deadline at 250
 		setNow(1_950); // a 1.7 s block, logged; next deadline 2,200
@@ -113,27 +133,27 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 1_700, cpuMs: expect.any(Number), phase: "unknown" }],
-			["ui.loop-blocked", { blockedMs: 32_500, cpuMs: expect.any(Number), phase: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 1_700, cpuMs: expect.any(Number), phase: "unknown", pause: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 32_500, cpuMs: expect.any(Number), phase: "unknown", pause: "unknown" }],
 		]);
 	});
 
-	test("treats a long missed interval as system sleep, not an event-loop block", () => {
+	test("reports a long missed interval in full, not as system sleep", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const { wd, setNow, fireTick } = harness({ sleepMs: 5_000 });
+		const { wd, setNow, fireTick } = harness();
 
 		wd.start(); // deadline at 250
-		setNow(10_250); // blockedMs = 10_000 exceeds the sleep cutoff, and no CPU was burned
+		setNow(70_250); // blockedMs = 70_000, past any sleep cutoff, with almost no CPU burned: still reported in full
 		fireTick();
 
-		expect(warnSpy).not.toHaveBeenCalled();
-
-		setNow(10_760); // next deadline is 10_500 → a real 260ms stall still reports
-		fireTick();
 		expect(warnSpy).toHaveBeenCalledTimes(1);
-		const [event, ctx] = warnSpy.mock.calls[0] as [string, { blockedMs: number; phase: string }];
-		expect(event).toBe("ui.loop-blocked");
-		expect(ctx.blockedMs).toBe(260);
+
+		setNow(70_760); // next deadline is 70_500 → a real 260ms stall also reports
+		fireTick();
+		expect(warnSpy.mock.calls.map(([event, ctx]) => [event, (ctx as { blockedMs: number }).blockedMs])).toEqual([
+			["ui.loop-blocked", 70_000],
+			["ui.loop-blocked", 260],
+		]);
 	});
 
 	test("emits nothing for a tick that fires after stop()", () => {
@@ -181,6 +201,7 @@ describe("LoopWatchdog", () => {
 			cpuMs: expect.any(Number),
 			phase: "ui.select-filter",
 			phaseMs: 350,
+			pause: "unknown",
 		});
 	});
 
@@ -205,6 +226,7 @@ describe("LoopWatchdog", () => {
 			blockedMs: 350,
 			cpuMs: expect.any(Number),
 			phase: "unknown",
+			pause: "unknown",
 		});
 	});
 
@@ -230,6 +252,7 @@ describe("LoopWatchdog", () => {
 			cpuMs: expect.any(Number),
 			phase: "ui.select-filter",
 			phaseMs: 350,
+			pause: "unknown",
 		});
 	});
 
@@ -260,7 +283,7 @@ describe("LoopWatchdog", () => {
 		setNow(600); // block #1 (350) → logs; re-arm 850
 		popLoopPhase();
 		fireTick();
-		setNow(850); // on-time → falling edge resets #wasBlocked; re-arm 1100
+		setNow(850); // on-time → no warning; re-arm 1100
 		fireTick();
 		setNow(1100);
 		pushLoopPhase("render");
@@ -271,7 +294,7 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(2);
 	});
 
-	test("consumes different phases on deduped and recovery ticks before a phase-less block", () => {
+	test("logs each late tick's own phase and consumes the recovery tick's phase before a phase-less block", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const { wd, setNow, fireTick } = harness();
 
@@ -286,7 +309,7 @@ describe("LoopWatchdog", () => {
 		pushLoopPhase("B");
 		setNow(1200);
 		popLoopPhase();
-		fireTick(); // B consumed without a warning; next deadline 1450
+		fireTick(); // B logs with its own phase; next deadline 1450
 
 		setNow(1450);
 		pushLoopPhase("C");
@@ -298,8 +321,9 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "A", phaseMs: 350 }],
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "A", phaseMs: 350, pause: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "B", phaseMs: 350, pause: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "unknown", pause: "unknown" }],
 		]);
 	});
 
@@ -315,7 +339,7 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "unknown", pause: "unknown" }],
 		]);
 	});
 
@@ -333,7 +357,7 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "A", phaseMs: 350 }],
+			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "A", phaseMs: 350, pause: "unknown" }],
 		]);
 	});
 
@@ -345,18 +369,18 @@ describe("LoopWatchdog", () => {
 			callbacks.push(cb);
 			return {};
 		};
-		const wd = new LoopWatchdog({ now: () => nowValue, schedule });
+		const wd = track({ now: () => nowValue, schedule });
 
-		wd.start(); // arms callbacks[0] under generation 0
+		wd.start(); // arms callbacks[0] for the first run
 		const stale = callbacks[callbacks.length - 1]!;
-		wd.stop(); // generation bumped
-		wd.start(); // arms callbacks[1] under generation 1
+		wd.stop(); // retires that run
+		wd.start(); // arms callbacks[1] for a new run
 		expect(callbacks).toHaveLength(2);
 
 		nowValue = 5000; // the stale callback would otherwise be a huge block
 		stale();
 
-		expect(warnSpy).not.toHaveBeenCalled(); // generation mismatch short-circuits
+		expect(warnSpy).not.toHaveBeenCalled(); // the retired run short-circuits
 		expect(callbacks).toHaveLength(2); // and it did NOT re-arm a parallel timer chain
 	});
 
@@ -369,7 +393,7 @@ describe("LoopWatchdog", () => {
 			cb = c;
 			return { unref };
 		};
-		const wd = new LoopWatchdog({ now: () => nowValue, schedule });
+		const wd = track({ now: () => nowValue, schedule });
 
 		wd.start();
 		expect(unref).toHaveBeenCalledTimes(1); // armed on start
@@ -381,7 +405,7 @@ describe("LoopWatchdog", () => {
 	test("stop() cancels the armed timer handle so no stale tick is left pending", () => {
 		const cancel = vi.fn();
 		const schedule = (_cb: () => void) => ({ cancel });
-		const wd = new LoopWatchdog({ now: () => 0, schedule });
+		const wd = track({ now: () => 0, schedule });
 
 		wd.start(); // arms a handle exposing cancel()
 		wd.stop();
@@ -416,18 +440,20 @@ describe("LoopWatchdog", () => {
 });
 
 /**
- * A long overshoot is classified by CPU time, not by duration. System sleep and
- * a CPU-bound wedge both produce an arbitrarily large gap, so duration alone
- * cannot separate them — and suppressing on duration discards exactly the worst
- * stalls. Issue #5372 reported an 82,391ms block that older builds logged and
- * current builds drop silently.
+ * A long overshoot is reported in full whatever the CPU. System sleep and a
+ * CPU-bound wedge both produce an arbitrarily large gap, and process CPU time
+ * cannot separate them either: cgroup throttling and scheduler contention can
+ * make a wedged loop burn almost no CPU. Issue #5372 reported an 82,391ms block
+ * that older builds logged and later builds dropped silently as suspension.
  */
 describe("LoopWatchdog long-block classification", () => {
-	function cpuHarness(options: Partial<{ intervalMs: number; thresholdMs: number; sleepMs: number }> = {}) {
+	function cpuHarness(options: Partial<{ intervalMs: number; thresholdMs: number }> = {}) {
 		let nowValue = 0;
 		let cpuValue = 0;
 		let scheduled: (() => void) | undefined;
-		const wd = new LoopWatchdog({
+		const wd = track({
+			intervalMs: 250,
+			thresholdMs: 250,
 			now: () => nowValue,
 			cpuNow: () => cpuValue,
 			schedule: (cb: () => void) => {
@@ -450,7 +476,7 @@ describe("LoopWatchdog long-block classification", () => {
 		};
 	}
 
-	test("reports a CPU-bound wedge longer than sleepMs instead of discarding it", () => {
+	test("reports a CPU-bound 82-second wedge in full", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const h = cpuHarness();
 
@@ -465,16 +491,18 @@ describe("LoopWatchdog long-block classification", () => {
 		expect(ctx.cpuMs).toBeGreaterThan(80_000);
 	});
 
-	test("still suppresses a suspend/resume gap of the same duration", () => {
+	test("reports a gap of the same duration with no CPU consumed in full", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const h = cpuHarness();
 
 		h.wd.start();
-		// Same wall gap, but the process was suspended: no CPU consumed.
+		// Same wall gap, but almost no CPU consumed: suspension and a throttled wedge look alike.
 		h.set(82_641, 3);
 		h.fireTick();
 
-		expect(warnSpy).not.toHaveBeenCalled();
+		expect(warnSpy.mock.calls).toEqual([
+			["ui.loop-blocked", { blockedMs: 82_391, cpuMs: 3, phase: "unknown", pause: "unknown" }],
+		]);
 	});
 
 	test("reports a long CPU-bound block when the process is CPU throttled", () => {
@@ -489,15 +517,19 @@ describe("LoopWatchdog long-block classification", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 	});
 
-	test("isStalled() does not report a suspend/resume gap as a stall", () => {
-		// A laptop waking from sleep is not batched typing: input read before or
-		// after the resumed tick must still classify as a responsive loop.
+	test("isStalled() reports a zero-CPU gap as a stall before and after its tick", () => {
+		// CPU time cannot tell a resumed laptop from a throttled wedge, so input read
+		// before or after the late tick is treated as possibly batched typing.
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const h = cpuHarness();
 
 		h.wd.start();
 		h.set(82_641, 3); // same gap as a wedge, but no CPU consumed
-		expect(h.wd.isStalled()).toBe(false);
+		expect(h.wd.isStalled()).toBe(true);
 		h.fireTick();
-		expect(h.wd.isStalled()).toBe(false);
+		expect(h.wd.isStalled()).toBe(true);
+		expect(warnSpy.mock.calls).toEqual([
+			["ui.loop-blocked", { blockedMs: 82_391, cpuMs: 3, phase: "unknown", pause: "unknown" }],
+		]);
 	});
 });

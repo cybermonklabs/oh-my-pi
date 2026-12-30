@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 import {
 	deterministic,
 	generateEveryKindSession,
@@ -10,9 +11,16 @@ import {
 	REOPEN_IDS,
 } from "./resume-tail-fixture";
 
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
+
 for (const kind of ["deferred extension", "custom-tool onSession"] as const) {
 	describe(`partial resume: ${kind}`, () => {
 		it("loads older entries before its first callback and invokes it once", async () => {
+			// The subject is the admission that loads the history a read from the cut left unread before the first
+			// callback runs; on a whole open the entry is there already, so the trace alone cannot tell (INFRA-9191
+			// review).
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-hook-");
 			registerFoldedCards();
 			const undo = deterministic();
@@ -55,6 +63,8 @@ export default function(api) {
 					: { preloadedCustomToolPaths: [{ path: module }] },
 			);
 			try {
+				// The open read from the cut: only then is there older history for the admission to load.
+				expect(opened.path).toBe("partial");
 				const errors: unknown[] = [];
 				await initializeExtensions(opened.session, {
 					reportSendError: (_action, error) => errors.push(error),

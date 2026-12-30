@@ -243,13 +243,15 @@ export interface AgentRouteStop {
  *   there: no effort, for a model without reasoning or a route run with reasoning off), with reasoning turned off
  *   when `disableReasoning` is true (an explicit `off`) and on otherwise. Answering the agent's own model object keeps
  *   the route, and keeps its effort unless `thinkingLevel` is present; any other model object installs it for the run.
+ *   `historyRebuilt`, with the agent's own model, says the hook rebuilt the agent's messages for the kept route (a
+ *   compaction fitted them to it): the run starts from them, as it does from the history an installed route leaves.
  * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
  * - `blocked`: no route can serve within the host's bound; the run ends where it would send its first request, as a
  *   gate stop does ({@link AgentPreModelCallStop}): its input is recorded and nothing is sent (a resumed tail of
  *   unpaired tool calls runs first, so their results pair with them). Its `agent_end` carries `stop`.
  */
 export type AgentRouteChoice =
-	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean }
+	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean; historyRebuilt?: boolean }
 	| { wait: number }
 	| { blocked: AgentRouteStop };
 
@@ -279,9 +281,9 @@ export type AgentRouteChange = (change: {
 }) => Promise<AgentRouteStop | undefined | void>;
 
 /**
- * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed,
- * is the history the run started from, rebuilt for the new route: the run's context becomes it followed by the run's
- * new messages.
+ * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed or
+ * the hook rebuilt the kept route's history, is the history the run started from, rebuilt for the route: the run's
+ * context becomes it followed by the run's new messages.
  */
 export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
 
@@ -660,6 +662,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
 	 */
 	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;
+
+	/**
+	 * Called once per run, when the run's first provider request is accepted: its input and staged delivery are
+	 * committed, and the call is about to go to the stream. The stream or the transport can still stop before the
+	 * request is dispatched. An observer: it changes no state and no request, and a throw from it is logged, not raised.
+	 */
+	onFirstRequestAccepted?: (call: { model: Model; context: Context }) => void;
 
 	/**
 	 * Read after each turn ends ({@link onTurnEnd} included): true ends the run there, before another model call, as an

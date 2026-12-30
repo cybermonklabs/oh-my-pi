@@ -63,7 +63,10 @@ function makeBridge(streaming: boolean) {
 	const woken: AgentMessage[][] = [];
 	const steered: AgentMessage[] = [];
 	const host = {
-		agent: { steer: (message: AgentMessage) => steered.push(message) } as unknown as Agent,
+		agent: {
+			steer: (message: AgentMessage) => steered.push(message),
+			peekSteeringQueue: () => steered,
+		} as unknown as Agent,
 		isDisposed: () => false,
 		isStreaming: () => streaming,
 		planModeEnabled: () => false,

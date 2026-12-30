@@ -14,6 +14,7 @@ import {
 	WhichCachePolicy,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { NATIVES_DIR_HANDOFF_ENV_KEY, nativesDirHandoff, nativesDirHandoffDir } from "@oh-my-pi/pi-natives/natives-dir";
 import { filterChildShellEnv, setLaunchNativesDir, stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
@@ -353,7 +354,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 		serialization: "advanced",
 		windowsHide: true,
 		ipc(message) {
-			for (const handler of inbound) handler(message as Outbound);
+			notifyObservers(inbound, handler => handler(message as Outbound), "Worker IPC message observer failed");
 		},
 		onDisconnect() {
 			disconnected.resolve();
@@ -374,7 +375,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 			void stderrDrained.promise.finally(() => {
 				const suffix = stderrTail.suffix();
 				const err = new Error(`${options.exitLabel} exited with ${reason}${suffix}`);
-				for (const handler of errors) handler(err);
+				notifyObservers(errors, handler => handler(err), "Worker exit observer failed");
 			});
 		},
 	});
@@ -388,7 +389,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 		if (faulted) return;
 		faulted = true;
 		const err = new Error(`${options.exitLabel}: worker sent a malformed IPC frame; recycling worker`, { cause });
-		for (const handler of errors) handler(err);
+		notifyObservers(errors, handler => handler(err), "Worker IPC fault observer failed");
 		// Recycle the (possibly still-alive) worker; mark the exit intentional so
 		// the SIGKILL's onExit does not surface a duplicate error.
 		intentionalExit.value = true;
@@ -577,7 +578,11 @@ export function createUnavailableWorker<
 	const emit = (message: WorkerOutboundBase): void => {
 		// The stub only ever emits pong/error — members of every concrete worker
 		// Outbound union — but the generic cannot prove it, hence the assertion.
-		for (const listener of listeners) listener(message as unknown as Outbound);
+		notifyObservers(
+			listeners,
+			listener => listener(message as unknown as Outbound),
+			"Unavailable worker reply observer failed",
+		);
 	};
 	return {
 		send(message) {

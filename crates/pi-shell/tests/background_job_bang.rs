@@ -157,7 +157,7 @@ fn probe_row(start: &str, early: &str, late: &str, verdict: &str) -> String {
 
 /// A command substitution, a `( )` subshell and a pipeline stage expand
 /// `$!` to the parent's: a command substitution saw none.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_subshell_sees_the_parents_bang() {
 	assert_bash_outputs(&[
 		(r#"/bin/sleep 0.1 & [ "$!" = "$(echo $!)" ] && echo same || echo differ; wait"#, "same\n"),
@@ -173,7 +173,7 @@ async fn every_subshell_sees_the_parents_bang() {
 
 /// The child `$!` names is not the subshell's to wait for: `wait PID`,
 /// `wait` and `wait -n PID` in the subshell leave it alone.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subshell_does_not_wait_for_its_parents_child() {
 	assert_bash_outputs(&[
 		(
@@ -191,7 +191,7 @@ async fn a_subshell_does_not_wait_for_its_parents_child() {
 
 /// `$!` of a background pipeline is its last process's pid, as the process
 /// reports `$$` itself (it was the shell's virtual pid).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_background_pipelines_bang_is_its_last_process() {
 	assert_bash_outputs(&[(
 		r#"T=$(mktemp); /bin/sleep 0.1 | /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 0.1' sh "$T" & p=$!; wait; [ "$p" = "$(cat "$T")" ] && echo last; rm -f "$T""#,
@@ -212,7 +212,7 @@ const FIFO: &str = r#"d=$(mktemp -d); mkfifo "$d/p"; exec 3<>"$d/p"; rm -r "$d";
 /// `$!` names the job at once, as bash's forked child is known by its pid
 /// from the start. It waited for the job to end, which waited for a read
 /// that came after `$!`, or never: every row hung to the run's bound.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_builtin_job_does_not_wait_for_its_output() {
 	let job = |start: &str, then: &str| {
 		format!(
@@ -247,7 +247,7 @@ async fn bang_of_a_builtin_job_does_not_wait_for_its_output() {
 /// for an `exec` its body might run after the loop: every row hung to the
 /// run's bound. The `select` row is the one only `for`'s decision passes;
 /// in the `for … in` row the inner `while` would decide too.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_function_job_does_not_wait_for_its_loop() {
 	let killed = |body: &str| format!(r#"f() {{ {body} }}; f & kill "$!"; wait "$!"; echo "st=$?""#);
 	let rows = [
@@ -275,7 +275,7 @@ async fn bang_of_a_function_job_does_not_wait_for_its_loop() {
 /// function's argument; a lone command's here-document): `$!` names the job
 /// at once. The job waited for the substitution, a child that waited for
 /// the row: every row hung to the run's bound.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_function_job_does_not_wait_for_a_command_substitution() {
 	let read = r#"$(read -r l <&3; echo "$l")"#;
 	let fed = |def: &str| format!(r#"{FIFO} {def}; f & p=$!; echo go >&3; wait "$p"; echo "st=$?""#);
@@ -301,7 +301,7 @@ async fn bang_of_a_function_job_does_not_wait_for_a_command_substitution() {
 /// and `source` read the whole file before they run it: the read of a
 /// file that is not regular, which may wait for the row, decides the
 /// job's own pid before it starts.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_source_job_does_not_wait_for_its_file() {
 	let fifo = |start: &str| {
 		format!(
@@ -337,7 +337,7 @@ async fn bang_of_a_source_job_does_not_wait_for_its_file() {
 /// function call's trap runs again in the job under `set -T`, as in bash's
 /// child: an action there that loops without end leaves `$!` waiting for
 /// nothing. The loop rows hung to the run's bound.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_job_does_not_wait_for_its_debug_trap() {
 	let in_function = |action: &str| {
 		format!(
@@ -378,7 +378,7 @@ async fn bang_of_a_job_does_not_wait_for_its_debug_trap() {
 /// body's own, a loop's) before it `exec`s a program: `$!` does not wait
 /// for that open, whose reader the row opens next. These rows pass before
 /// and after the loop change; they pin it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_function_job_does_not_wait_for_a_compound_redirection() {
 	let opened = |def: &str| {
 		format!(
@@ -402,7 +402,7 @@ async fn bang_of_a_function_job_does_not_wait_for_a_compound_redirection() {
 /// The job's lone program opens it itself, so `$!` is its pid; a builtin's
 /// job keeps its own pid. Bash rows that pass before and after this change;
 /// [`bang_of_a_zsh_job_does_not_wait_for_its_fifo_open`] is zsh's.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_job_does_not_wait_for_its_fifo_open() {
 	let opened = |job: &str| {
 		format!(
@@ -418,7 +418,7 @@ async fn bang_of_a_job_does_not_wait_for_its_fifo_open() {
 /// recurses until the row's `kill` ends it): `$!` names the job at once.
 /// Nothing the job ran decided its pid, and a reader of `$!` waited for
 /// it: every row hung to the run's bound.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_job_that_reenters_eval_or_source_is_there_at_once() {
 	let killed =
 		|start: &str| format!(r#"{start} & p=$!; echo got; kill "$p"; wait "$p"; echo "st=$?""#);
@@ -446,7 +446,7 @@ async fn bang_of_a_job_that_reenters_eval_or_source_is_there_at_once() {
 /// shell before it forks, as bash runs it, so nothing it runs decides.
 /// With nothing to run, `eval` answers at once, and a `builtin` whose
 /// output waits leaves the job its own pid.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrapped_jobs_bang_names_what_bash_names() {
 	let rows = [
 		(pid_row(r#"eval "exec $c""#), "program\nst=143\n"),
@@ -489,7 +489,7 @@ async fn a_wrapped_jobs_bang_names_what_bash_names() {
 /// group's `exec`, is known by its program's pid, as in bash: `ir` lowers
 /// the substitution's body ahead of the command, behind a jump, and `$!`
 /// named another process (bash 5.3.20 and 5.2.21 print `program`).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_whose_words_hold_a_substitution_is_known_by_its_program() {
 	let rows = [
 		(pid_row(r#"PROG "$(true)""#), "program\nst=143\n"),
@@ -512,7 +512,7 @@ async fn a_job_whose_words_hold_a_substitution_is_known_by_its_program() {
 /// engine names the program), a function job that loops before it `exec`s
 /// the program, and a lone program. The first four named the job's own
 /// pid, which no OS process has.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_jobs_bang_is_a_live_process() {
 	let rows = [
 		(alive_row(r#"eval "$c""#), "alive\nst=143\n"),
@@ -533,7 +533,7 @@ async fn a_jobs_bang_is_a_live_process() {
 /// nothing decided its pid before the `exec`. The last row reads `$!` only
 /// once the program runs ([`late_pid_row`]): its 5000-pass loop has ended
 /// unseen. Every row named the job's own pid before this change.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_that_runs_something_before_exec_is_known_by_its_program() {
 	let rows = [
 		pid_row("f() { local y=2; exec PROG; }; f"),
@@ -577,7 +577,7 @@ async fn a_job_that_runs_something_before_exec_is_known_by_its_program() {
 /// an `eval` whose text runs another program first names that program,
 /// which has ended (`not-found`; bash names its subshell, alive). `kill`
 /// and `wait` of `$!` still reach the program.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_that_waits_before_exec_keeps_its_own_pid() {
 	let rows = [
 		(pid_kind_row("f() { /usr/bin/true; exec PROG; }; f"), "virtual\nst=143\n"),
@@ -706,7 +706,7 @@ fn bang_of_a_zsh_source_job_does_not_wait_for_its_file() {
 /// rows open the FIFO in the job's own vproc (`read`, a `while read` loop,
 /// `mapfile`): that open decides where it is made, as before, and stays
 /// the job's progress.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_of_a_job_whose_child_opens_a_fifo_is_there_at_once() {
 	let opened = |body: &str| {
 		format!(

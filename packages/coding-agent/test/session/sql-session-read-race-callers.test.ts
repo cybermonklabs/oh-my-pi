@@ -146,9 +146,9 @@ describe("a reader of a SQLite session an older release re-creates after the fir
 		// data the export would embed (buildSessionData).
 		await using db = await openLeaseDb("sqlite", "sqlite");
 		const { reader, file, release } = await storedSession(db, BEFORE);
-		// That open reads the session twice (again after it looked at the recorded directory) and keeps the
-		// second read, so the race lands right after the second read's first chunk.
-		const race = olderReleaseRecreates(reader, db, file, Buffer.byteLength(BEFORE.join("")) + 1);
+		// That open reads the session once, whole and in chunks (every open does, INFRA-9191), and that read is
+		// the one the export embeds, so the race lands right after its first chunk.
+		const race = olderReleaseRecreates(reader, db, file);
 		const previous = defaultSessionStorage();
 		setDefaultSessionStorage(reader);
 		let exported: string;

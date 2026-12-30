@@ -5,6 +5,7 @@ import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import { formatDuration, replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { getDaemonRuntimeDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { type DaemonBrokerClient, daemonClientForProject } from "./client";
 import { canonicalProjectDir } from "./paths";
 import type { DaemonOperation, DaemonRpcResult } from "./protocol";
@@ -87,7 +88,7 @@ function subscribe(session: ToolSession, client: DaemonBrokerClient): void {
 		const tracked = serviceState(session).owned.get(notification.daemon.name);
 		if (tracked?.id === notification.daemon.id && tracked.startedAt === notification.daemon.startedAt) {
 			track(session, notification.daemon);
-			for (const listener of serviceState(session).listeners) listener();
+			notifyObservers(serviceState(session).listeners, listener => listener(), "Service completion observer failed");
 		}
 		return session.queueLaunchCompletion?.(notification);
 	});
@@ -95,7 +96,7 @@ function subscribe(session: ToolSession, client: DaemonBrokerClient): void {
 		unsubscribe({ preservePending: true });
 		clients.delete(client);
 		serviceState(session).owned.clear();
-		for (const listener of serviceState(session).listeners) listener();
+		notifyObservers(serviceState(session).listeners, listener => listener(), "Service disposal observer failed");
 	});
 	session.registerSessionChangeCallback?.(() => {
 		// The previous session stays resumable (`/resume`, fork parent), so keep its
@@ -103,7 +104,11 @@ function subscribe(session: ToolSession, client: DaemonBrokerClient): void {
 		unsubscribe({ preservePending: true });
 		clients.delete(client);
 		serviceState(session).owned.clear();
-		for (const listener of serviceState(session).listeners) listener();
+		notifyObservers(
+			serviceState(session).listeners,
+			listener => listener(),
+			"Service session change observer failed",
+		);
 	});
 }
 

@@ -107,6 +107,14 @@ export class WarmReviveInputsMissingError extends Error {
 	}
 }
 
+/** The worker's retirement deadline expired while it could still own the transcript. */
+export class WorkerRetirementPendingError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "WorkerRetirementPendingError";
+	}
+}
+
 const AGENT_RELEASE_GRACE_MS = 5000;
 
 async function persistAgentTombstone(sessionFile: string, storage: SessionStorage): Promise<void> {
@@ -249,6 +257,7 @@ interface ParkInFlight {
 	ref: AgentRef;
 	/** Resolves when the park attempt finishes (success, cancel, or dispose error). */
 	promise: Promise<void>;
+	retirementDeadline?: AbortSignal;
 	/** Cancel before the session is detached. Returns true if cancel took effect. */
 	cancel: () => boolean;
 	/** True once cancel() succeeded (ensureLive kept the live session). */
@@ -492,10 +501,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * {@link forgetReviver} for every adoption held by the plain-data `reviver` whose state `matches`: the warm
 	 * revivers of a host thread that died, all at once. Main-thread bridging only.
 	 */
-	forgetRevivers<S>(reviver: AgentReviveState<S>["reviver"], matches: (state: S) => boolean): void {
+	forgetRevivers<S>(
+		reviver: AgentReviveState<S>["reviver"],
+		matches: (state: S) => boolean,
+		retirement?: { ended: Promise<void>; deadline: AbortSignal },
+	): void {
 		for (const adopted of this.#adopted.values()) {
 			// The reviver is the state's own: an adoption holds the two together.
-			if (adopted.reviver === reviver && matches(adopted.reviveState as S)) forgetAdoptedReviver(adopted);
+			if (adopted.reviver !== reviver || !matches(adopted.reviveState as S)) continue;
+			if (retirement) this.parkUntil(adopted.ref.id, adopted.ref, retirement.ended, retirement.deadline);
+			forgetAdoptedReviver(adopted);
 		}
 	}
 
@@ -520,7 +535,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	async reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {
 		const ref = this.#registry.get(id);
 		if (ref !== expected || ref.status !== "parked" || ref.session) return false;
-		if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
+		// A release in flight owns the ref (it dropped the adoption before it captures what the agent holds) until it
+		// ends, so the ref is not a corpse to reclaim.
+		if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id) || this.isReleasing(id)) return false;
 
 		const persistedFactory = ref.sessionFile ? this.#persistedReviverFactory : undefined;
 		if (persistedFactory) {
@@ -536,7 +553,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// The factory awaited I/O; another lifecycle operation may now own or
 			// have replaced this ref. Revalidate every reclaim invariant.
 			if (this.#registry.get(id) !== ref || ref.status !== "parked" || ref.session) return false;
-			if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
+			if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id) || this.isReleasing(id))
+				return false;
 		}
 		return this.#registry.unregister(id, ref);
 	}
@@ -691,11 +709,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * probe would refuse the transcript as another process's live session, and
 	 * the claim would move the revived session to a new file. A park already in
 	 * flight for `id` ends first. Main thread only.
+	 * A revive arriving before native end can wait only through the worker's retirement deadline.
 	 */
-	parkUntil(id: string, ref: AgentRef, ended: Promise<void>): void {
+	parkUntil(id: string, ref: AgentRef, ended: Promise<void>, retirementDeadline?: AbortSignal): void {
 		const prior = this.#parks.get(id);
 		const park: ParkInFlight = {
 			ref,
+			retirementDeadline,
 			promise: Promise.all([prior?.promise, ended]).then(
 				() => {},
 				() => {},
@@ -705,6 +725,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			detached: true,
 		};
 		this.#parks.set(id, park);
+		if (retirementDeadline) {
+			const clearDeadline = () => {
+				park.retirementDeadline = undefined;
+			};
+			void ended.then(clearDeadline, clearDeadline);
+		}
 		void park.promise.then(() => {
 			if (this.#parks.get(id) === park) this.#parks.delete(id);
 		});
@@ -759,7 +785,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			} else {
 				// Already committed to detach (or no live session): wait for park,
 				// then fall through to the revive path.
-				await park.promise;
+				const deadline = park.retirementDeadline;
+				await untilAborted(deadline, park.promise).catch(error => {
+					if (deadline?.aborted) {
+						throw new WorkerRetirementPendingError(`Agent "${id}" is still waiting for its worker to stop.`);
+					}
+					throw error;
+				});
 			}
 		}
 
@@ -780,6 +812,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					: `Agent "${id}" is being released and cannot be revived.`,
 			);
 		}
+		// Worker retirement can replace the awaited park with a fence that also waits for native close.
+		// This comes after the release check, so a kill that started meanwhile still rejects at once.
+		const currentPark = this.#parks.get(id);
+		if (park && currentPark && currentPark !== park) return this.ensureLiveTarget(id, coldRevive);
 		if (ref.status === "aborted") ref = await this.#reopen(id, ref, coldRevive?.reviverFactory);
 		// A revive attaches its session before it finishes initializing it: join the revive rather
 		// than hand out a session whose extensions have not re-registered their tools yet. This
@@ -1088,15 +1124,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (!options?.tombstone) this.#registry.unregister(id, ref);
 			return true;
 		} finally {
-			// A revive may start again once no release of this ref is left.
-			const releases = (this.#releasing.get(ref) ?? 1) - 1;
-			if (releases > 0) this.#releasing.set(ref, releases);
-			else this.#releasing.delete(ref);
-			// Waiters for the agent settle once no release of its id is left.
-			if (!this.isReleasing(id)) {
-				this.#releaseWaiters.get(id)?.resolve();
-				this.#releaseWaiters.delete(id);
-			}
+			this.#endRelease(ref);
+		}
+	}
+
+	/** One release of `ref` has ended: a revive may start again once none is left, and the waiters of its id settle. */
+	#endRelease(ref: AgentRef): void {
+		const releases = (this.#releasing.get(ref) ?? 1) - 1;
+		if (releases > 0) this.#releasing.set(ref, releases);
+		else this.#releasing.delete(ref);
+		if (!this.isReleasing(ref.id)) {
+			this.#releaseWaiters.get(ref.id)?.resolve();
+			this.#releaseWaiters.delete(ref.id);
 		}
 	}
 
@@ -1263,6 +1302,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			clearTimeout(adopted.timer);
 			this.#adopted.delete(event.ref.id);
 			dropReviver(adopted);
+			// The registry removed the agent without a release (its session's own dispose unregisters it): no
+			// release will run the hook now, so what it holds (a retained isolation worktree, with the work done
+			// in it since the run ended) goes with the agent instead of staying uncaptured for the life of the process.
+			const onRelease = adopted.onRelease;
+			if (onRelease) {
+				const ref = event.ref;
+				// The hook is this generation's release: until it ends, the agent counts as releasing
+				// ({@link isReleasing}), and a fresh spawn of the id waits for it ({@link freeAgentIdForSpawn}), since a new
+				// generation's worktree opens where the hook captures and then deletes. A park of this ref may still be
+				// disposing its session, which writes what the hook releases: the hook runs once that park has finished.
+				this.#releasing.set(ref, (this.#releasing.get(ref) ?? 0) + 1);
+				const park = this.#parks.get(ref.id);
+				const runHook = async (): Promise<void> => onRelease(this.#teardown.signal);
+				const release = (park?.ref === ref ? park.promise.then(runHook, runHook) : runHook()).finally(() =>
+					this.#endRelease(ref),
+				);
+				trackLateCleanup(release, { id: ref.id, resource: "adopted-agent" });
+			}
 			return;
 		}
 		if (event.type !== "status_changed") return;
@@ -1292,11 +1349,22 @@ export class AgentIdOwnedError extends Error {
  * readable at `history://`. The isolation runner and the task executor ask while they hold the id's launch reservation
  * ({@link AgentRegistryApi.reserveLaunch}), before the workspace and the spawn's transcript open, so no second launch
  * of the id passes in between; `createAgentSession` asks again before it writes the transcript it was handed. A
- * refused spawn changes nothing another agent owns.
+ * refused spawn changes nothing another agent owns. A release of an earlier generation of the id in flight
+ * ({@link AgentLifecycleManager.isReleasing}) is waited for first: its hook captures and deletes that generation's
+ * isolation worktree, which sits where the new generation's would open, and publishes its history under the id. A
+ * release can start while this waits, so the wait ends only at a read that finds none, and the registry read and the
+ * reclaim's own checks follow that read with no yield between: a release that starts later finds the id taken or the
+ * spawn refused. An abort of `signal` ends the wait with an `AbortError`; a spawn that is not waiting does not read it.
  */
-export async function freeAgentIdForSpawn(registry: AgentRegistryApi, id: string): Promise<boolean> {
+export async function freeAgentIdForSpawn(
+	registry: AgentRegistryApi,
+	id: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const lifecycle = AgentLifecycleManager.global();
+	const managed = lifecycle.manages(registry);
+	while (managed && lifecycle.isReleasing(id)) await untilAborted(signal, lifecycle.whenReleased(id));
 	const current = registry.get(id);
 	if (!current) return true;
-	const lifecycle = AgentLifecycleManager.global();
-	return lifecycle.manages(registry) && (await lifecycle.reclaimDeadCorpse(id, current));
+	return managed && (await lifecycle.reclaimDeadCorpse(id, current));
 }

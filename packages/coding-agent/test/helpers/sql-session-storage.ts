@@ -148,3 +148,71 @@ export class HeldSqlClient implements SqlSessionStorageClient {
 		return this.#client.transaction(transaction => callback(transaction));
 	}
 }
+
+/** The isolation levels a MySQL-family case runs a store's transactions at, whatever the server's default is. */
+export type MySqlTestIsolation = "READ COMMITTED" | "REPEATABLE READ";
+
+/**
+ * `client`, whose `transaction()` runs at `isolation` on a connection of its own. MySQL and MariaDB refuse `SET
+ * TRANSACTION ISOLATION LEVEL` inside a transaction, and without `SESSION` or `GLOBAL` it holds for the next
+ * transaction on that connection alone, so the level is set on a reserved connection right before its `START
+ * TRANSACTION`. The level of a case is then its own: no case sets the server's default, which every connection of
+ * every other case on that server would take (the buckets of this suite share one server and run at the same time),
+ * and no case depends on the default an operator's server starts at.
+ *
+ * A raw `reserve()` goes through untouched: the store sets the level of a chunked read's snapshot itself.
+ */
+export function mysqlTestClient(
+	client: SqlSessionStorageClient,
+	isolation: MySqlTestIsolation | undefined,
+): SqlSessionStorageClient {
+	if (!isolation || client.options.adapter !== "mysql") return client;
+	const reserve = client.reserve?.bind(client);
+	if (!reserve) throw new Error("a MySQL case that sets its isolation level needs a client with reserve()");
+	return {
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		reserve,
+		end: () => client.end?.() ?? Promise.resolve(),
+		async transaction(callback) {
+			const connection = await reserve();
+			// Whether the connection can go back to the pool: its transaction ended, so nothing of this case is left on it.
+			let reusable = false;
+			let failed = false;
+			let cleanupError: unknown;
+			let hasCleanupError = false;
+			try {
+				await connection.unsafe(`SET TRANSACTION ISOLATION LEVEL ${isolation}`);
+				await connection.unsafe("START TRANSACTION");
+				try {
+					await callback(connection);
+				} catch (error) {
+					// A deadlock victim's transaction is gone already; its ROLLBACK says so and changes nothing.
+					try {
+						await connection.unsafe("ROLLBACK");
+						reusable = true;
+					} catch {}
+					throw error;
+				}
+				await connection.unsafe("COMMIT");
+				reusable = true;
+			} catch (error) {
+				failed = true;
+				throw error;
+			} finally {
+				try {
+					if (reusable) await connection.release();
+					else await connection.close();
+				} catch (error) {
+					if (reusable) await connection.close().catch(() => undefined);
+					// The case's own failure is the one to report; a cleanup failure alone is this one.
+					if (!failed) {
+						cleanupError = error;
+						hasCleanupError = true;
+					}
+				}
+			}
+			if (hasCleanupError) throw cleanupError;
+		},
+	};
+}

@@ -58,8 +58,10 @@ if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 }
 
 // On Windows `process.title` is the shared console title, not a process name
-// (see `setProcessName`): every omp child would retitle the pane's tab.
-if (process.platform !== "win32") {
+// (see `setProcessName`): every omp child would retitle the pane's tab. Worker
+// threads re-enter this module, and `process.title` is the whole process's: a
+// thread that set it would replace the name its host gave itself.
+if (process.platform !== "win32" && Bun.isMainThread) {
 	try {
 		process.title = APP_NAME;
 	} catch {}
@@ -101,11 +103,15 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--no-pty": true,
 };
 
-/** Complete the OS-visible process-name setup after speculative first paint. */
+/**
+ * Complete the OS-visible process-name setup after speculative first paint. A
+ * worker helper may name itself (`omp lsp mux`) before this import settles; the
+ * generic name never replaces that.
+ */
 async function setFullProcessName(): Promise<void> {
 	// Latency boundary: bun:ffi/node:os are unnecessary before the first frame.
-	const { setProcessName } = await import("@oh-my-pi/pi-utils/process-name");
-	setProcessName(APP_NAME);
+	const { setDefaultProcessName } = await import("@oh-my-pi/pi-utils/process-name");
+	setDefaultProcessName(APP_NAME);
 }
 
 /** Install PI_PROXY handling before any command implementation can make a provider request. */
@@ -146,6 +152,9 @@ async function showHelp(config: CliConfig<CommandMetadata>): Promise<void> {
  * tarball installs all exercise it on every CI run.
  */
 async function runSmokeTest(): Promise<void> {
+	const { smokeTestLoopPauseWitness } = await import("@oh-my-pi/pi-tui/loop-pause-witness");
+	const pauseWitnessRoute = await smokeTestLoopPauseWitness("cli-inbox");
+	process.stdout.write(`loop-pause witness smoke: ${pauseWitnessRoute}\n`);
 	const { smokeTestSyncWorker, startServer } = await import("@oh-my-pi/omp-stats");
 	const { smokeTestTinyTitleWorker } = await import("./tiny/title-client");
 	const { smokeTestSttWorker } = await import("./stt/asr-client");
@@ -200,6 +209,7 @@ const JS_EVAL_WORKER_ARG = "__omp_worker_js_eval";
 const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
 const STT_WORKER_ARG = "__omp_worker_stt";
 const TTS_WORKER_ARG = "__omp_worker_tts";
+const LOOP_PAUSE_WORKER_ARG = "__omp_worker_loop_pause";
 const MNEMOPI_EMBED_WORKER_ARG = "__omp_worker_mnemopi_embed";
 
 async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
@@ -251,6 +261,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./eval/js/worker-entry");
+		return true;
+	}
+	if (arg === LOOP_PAUSE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("@oh-my-pi/pi-tui/loop-pause-witness-entry");
 		return true;
 	}
 	if (arg === SUBAGENT_WORKER_ARG) {

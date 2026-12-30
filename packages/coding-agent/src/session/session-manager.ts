@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	ImageContent,
 	Message,
@@ -15,6 +16,7 @@ import {
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
+	isBunTestRuntime,
 	isEexist,
 	isEnoent,
 	isEnotdir,
@@ -64,6 +66,7 @@ import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
+	compactColdStore,
 	convertColdEntries,
 	convertToColdEntry,
 	copyColdEntry,
@@ -84,6 +87,7 @@ import {
 } from "./cold-entry-policy";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
+import type { CompactionReader } from "./compaction-reader";
 import type { Journal } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
@@ -106,6 +110,8 @@ import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	type CompactionCut,
+	cutKeepingUnread,
 	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
@@ -252,6 +258,7 @@ import {
 	isSqlStoreError,
 	isWriterFault,
 	MemorySessionStorage,
+	type QueuedWrites,
 	retryRacedRead,
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
@@ -259,6 +266,7 @@ import {
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
+	type SessionStorageDrainOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -305,7 +313,7 @@ const ACK_COMPARE_WINDOW_BYTES = 1 << 16;
  * alone. Bounds what a heal holds in memory however long the backlog grew.
  */
 export const SESSION_TAIL_APPEND_CHUNK_BYTES = 4 * 1024 * 1024;
-/** `details.kind` of the empty `branch_summary` {@link SessionManager.discardEntryDurably} writes. */
+/** `details.kind` of the empty `branch_summary` {@link SessionManager.discardEntry} writes. */
 export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /**
  * Read-back-and-retry passes one full rewrite makes after meeting another
@@ -319,6 +327,13 @@ const MAX_WRITE_CONFLICT_RECOVERIES = 3;
  * tool call) by the deep writer.
  */
 const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
+/**
+ * A close's drain still waits for every write of the store, not only its own file's: a subagent may still
+ * write into a session this manager left (`/new`, a fork, a switch), and the close must not return before that
+ * write lands. It stays until a close can name the files it left and their subagent trees. A flush drains its
+ * own file alone (see {@link SessionStorage.drain}). The store says how long the wait holds and what holds it.
+ */
+const CLOSE_DRAIN: SessionStorageDrainOptions = { wholeStore: true };
 
 /** Drains a switch runs for writes made while it loads its target, before it sets the new file (#setSessionFile). */
 const GAP_DRAIN_PASSES = 4;
@@ -2124,6 +2139,24 @@ export type SessionIdCreation =
 	| { status: "held" }
 	| { status: "owned-elsewhere" };
 
+/** The fields and checks of {@link SessionManager.appendCompaction} beside the summary and its cut. */
+export interface CompactionAppendOptions<T> {
+	details?: T;
+	fromExtension?: boolean;
+	preserveData?: Record<string, unknown>;
+	method?: CompactionMethod;
+	/** A producer's explicit replay point; the cut keeps the entries after `readLeafId` without one. */
+	providerReplayThroughEntryId?: string;
+	/** The last entry the compaction's pass read ({@link cutKeepingUnread}). */
+	readLeafId?: string;
+	/** The projected context size after the compaction, or its projection from the final cut. Synchronous, no side effects. */
+	tokensAfter?: number | ((cut: CompactionCut) => number);
+	/** Whether the route live at the append can start its context from the entry ({@link CompactionReader}). */
+	reader?: CompactionReader;
+	/** Runs once the journal holds the entry, before its append observers hear of it. */
+	onInserted?: (id: string) => void;
+}
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -2149,6 +2182,15 @@ export type SessionIdCreation =
  * repointed.
  */
 export class SessionManager {
+	/**
+	 * Whether an open may read a session from its newest compaction's cut on (#loadTranscriptTail), the entries before
+	 * the cut unread. Off: every open reads the whole session, a resume, a switch and a subagent's revive included
+	 * (INFRA-9191; Sami's ruling of 2026-12-29 on INFRA-9347: the resume-record logic is to be deleted). Only the tests
+	 * of that logic turn it on, until it is deleted; `PI_SESSION_READ_FROM_CUT=1` turns it on in the processes and
+	 * workers those tests start. Outside a test runtime (isBunTestRuntime) the variable is ignored, so no omp a user
+	 * runs reads from a cut.
+	 */
+	static readFromCut = isBunTestRuntime() && process.env.PI_SESSION_READ_FROM_CUT === "1";
 	/**
 	 * Which way the loads of session transcripts in this process went: `partial` from the newest compaction on,
 	 * `full` the whole transcript, `history` a completed on-demand splice, and `recovery` a snapshot-proof read
@@ -2239,7 +2281,34 @@ export class SessionManager {
 	readonly #reducerReads = new SessionReducerReads();
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
 	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
-	#sessionFile: string | undefined;
+	#sessionFileValue: string | undefined;
+	/**
+	 * Files this manager moved off (a switch, `/new`, a fork, a branch, a move, a restored state, a move off to a
+	 * sibling) while the store still had writes queued there, each with those writes as the store had them when it
+	 * left ({@link SessionStorage.writesQueued}), until a flush has waited for them once ({@link #drainOwnWrites}).
+	 * A switch closes the writer of the file it leaves without waiting for what the store still has queued there
+	 * (see the gap drains in {@link #setSessionFile}): a turn made while the switch loaded its target, a publish
+	 * whose confirmation nobody awaits. A flush must not return before those land, or report the session it left
+	 * as stored while it is not; it waited for them only while every drain waited for the whole store. Only the
+	 * writes queued when it left are its own: every write it makes names the file it is at when it is made, so a
+	 * write queued there later is another manager's, which no flush of this one waits for or reports.
+	 */
+	readonly #leftWritePaths = new Map<string, QueuedWrites>();
+	/** Every change of the session file goes through here, so a file left is never missed ({@link #leftWritePaths}). */
+	get #sessionFile(): string | undefined {
+		return this.#sessionFileValue;
+	}
+	set #sessionFile(file: string | undefined) {
+		const left = this.#sessionFileValue;
+		if (left !== undefined && left !== file) {
+			// The claim it holds is the one of the file it is at, which it gives up once it has moved off.
+			const queued = this.#storage.writesQueued?.(left, { underClaim: this.#sessionClaim?.release !== undefined });
+			if (queued) this.#leftWritePaths.set(left, queued);
+		}
+		// Back at a file it left: its writes are the current file's again, which every flush drains.
+		if (file !== undefined) this.#leftWritePaths.delete(file);
+		this.#sessionFileValue = file;
+	}
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
@@ -2278,6 +2347,8 @@ export class SessionManager {
 	readonly #coldStoreEnabled: boolean;
 	/** The store new cold entries go to; created when the first entry turns cold. */
 	#coldStore: ColdEntryStore | undefined;
+	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
+	#coldStoreBytesChecked = 0;
 	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
 	#coldCutModel: Model | undefined;
 	/**
@@ -2487,6 +2558,12 @@ export class SessionManager {
 	 * a loaded or copied compaction has none.
 	 */
 	#recordMaskEpochs = new WeakMap<object, EntryMaskProvenance>();
+	/**
+	 * The bookkeeping of a compaction whose resume record is being built ({@link #resumeRecordFor}): its record-omission
+	 * and fallback counts, their log lines, and its mask provenance. Held until the append's check passes, so a refused
+	 * compaction counts nothing and leaves no provenance. Undefined outside a build, where bookkeeping lands at once.
+	 */
+	#stagedBookkeeping: Array<() => void> | undefined;
 	/** Outer whole-write token held by `#moveTo` across relocation and its trailing atomic rewrite. */
 	#relocationWriteToken: WholeWriteToken | undefined;
 	/** Active whole-journal write tokens opened by this manager (settled tokens are removed). */
@@ -4616,37 +4693,51 @@ export class SessionManager {
 		}
 	}
 
+	/** Lands `effect` now, or with the compaction whose resume record is being built ({@link #stagedBookkeeping}). */
+	#bookkeep(effect: () => void): void {
+		if (this.#stagedBookkeeping) this.#stagedBookkeeping.push(effect);
+		else effect();
+	}
+
 	#omitMaskedRecord(reason: keyof typeof SessionManager.storeMaskRecordOmissions, compactionId: string): true {
-		SessionManager.storeMaskRecordOmissions[reason]++;
-		logger.warn("Compaction written without its resume record: store mask changed", { reason, compactionId });
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordOmissions[reason]++;
+			logger.warn("Compaction written without its resume record: store mask changed", { reason, compactionId });
+		});
 		return true;
 	}
 
 	#omitRestoredProvenance(compactionId: string): true {
-		SessionManager.storeMaskRecordOmissions["restored-provenance"]++;
-		logger.warn("Compaction written without its resume record: restored journal provenance is unverified", {
-			reason: "restored-provenance",
-			compactionId,
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordOmissions["restored-provenance"]++;
+			logger.warn("Compaction written without its resume record: restored journal provenance is unverified", {
+				reason: "restored-provenance",
+				compactionId,
+			});
 		});
 		return true;
 	}
 
 	#omitPatchedRestoredProvenance(compactionId: string): true {
-		SessionManager.storeMaskRecordOmissions["patch-source-changed"]++;
-		logger.warn("Compaction written without its resume record: patched entry has unverified restored provenance", {
-			reason: "patch-source-changed",
-			provenance: "restored",
-			compactionId,
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordOmissions["patch-source-changed"]++;
+			logger.warn("Compaction written without its resume record: patched entry has unverified restored provenance", {
+				reason: "patch-source-changed",
+				provenance: "restored",
+				compactionId,
+			});
 		});
 		return true;
 	}
 
 	#rejectMaskedBase(reason: ResumeStateMaskChange | "base-rule-changed", compactionId: string): true {
 		if (this.#history) return this.#omitMaskedRecord(reason, compactionId);
-		SessionManager.storeMaskRecordFallbacks[reason]++;
-		logger.info("Compaction resume record rebuilt from complete history: store mask changed", {
-			reason,
-			compactionId,
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordFallbacks[reason]++;
+			logger.info("Compaction resume record rebuilt from complete history: store mask changed", {
+				reason,
+				compactionId,
+			});
 		});
 		return true;
 	}
@@ -6087,6 +6178,30 @@ export class SessionManager {
 		this.#closeLeftColdStore = false;
 		store?.retain();
 		this.#coldStore = store;
+		this.#coldStoreBytesChecked = 0;
+	}
+
+	/**
+	 * Rewrite the cold store without the records that no entry names, and
+	 * make the new store the one new cold entries go to ({@link compactColdStore}).
+	 * A check reads every entry, so it runs only after the store has grown by
+	 * an eighth since the last check. Only a store that no other manager holds
+	 * is rewritten: a clone that shares the entries would then read them from a
+	 * store that only this manager holds, and this manager's close closes it.
+	 */
+	#compactColdStore(): void {
+		const store = this.#coldStore;
+		if (!store?.writable || store.holders !== 1) return;
+		if (store.bytes - this.#coldStoreBytesChecked < store.bytes / 8) return;
+		this.#coldStoreBytesChecked = store.bytes;
+		const compacted = compactColdStore(this.#entries, store);
+		if (!compacted) return;
+		// Not #adoptColdStore: a failed close that left the store open for these
+		// entries must close the store that they now name.
+		compacted.retain();
+		this.#coldStore = compacted;
+		this.#coldStoreBytesChecked = compacted.bytes;
+		store.release(false);
 	}
 
 	/**
@@ -6117,6 +6232,7 @@ export class SessionManager {
 		const entries = this.#entries;
 		if (phase === "convert") {
 			convertColdEntries(entries, boundary, () => this.#openColdStore());
+			this.#compactColdStore();
 			return;
 		}
 		hydrateKeptEntries(entries, boundary);
@@ -6164,11 +6280,16 @@ export class SessionManager {
 		}
 	}
 
-	#recordEntry(entry: SessionEntry): void {
+	/** Drops an append after terminal release: logged, and a flush or close of a stopped session reports it unsaved (see #stopLeftEntriesUnsaved). */
+	#dropAfterRelease(type: SessionEntry["type"]): void {
+		logger.warn("Dropped session entry appended after terminal release", { type });
+		if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
+	}
+
+	/** Records `entry` in the journal. `onRecorded` runs once the journal holds the entry, before its append observers hear of it. */
+	#recordEntry(entry: SessionEntry, onRecorded?: () => void): void {
 		if (this.#released) {
-			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
-			// A flush or close of a stopped session reports it unsaved (see #stopLeftEntriesUnsaved).
-			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
+			this.#dropAfterRelease(entry.type);
 			return;
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
@@ -6192,6 +6313,7 @@ export class SessionManager {
 			batch.externalLeafId = sessionEntryLeafId(entry);
 		}
 		this.#appendToSessionFile(entry);
+		onRecorded?.();
 		if (batch) batch.deferredNotifications.push(entry);
 		else this.#notifyEntryAppended(entry);
 	}
@@ -6834,9 +6956,11 @@ export class SessionManager {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
 			const preloaded = refreshWithRead ? undefined : options?.preloaded;
-			// A refreshing store opens with one refreshing read, so it takes no tail read (#loadTranscriptTail): it
-			// reads the whole session, and its stored row with it.
-			const tailRead = !refreshWithRead;
+			// No open reads a session from its newest compaction's cut (#loadTranscriptTail) unless a test of that logic
+			// asks for it (readFromCut): every one reads the whole session, as a refreshing store's one refreshing read
+			// does. Readers of a session held from the cut on throw SessionHistoryNotLoadedError where they need an
+			// entry before it, and the interactive start had such readers (INFRA-9191).
+			const tailRead = !refreshWithRead && SessionManager.readFromCut;
 			// `gc --archive` leaves cold transcripts gzipped outside the sessions
 			// tree. Bring one back to its own path before anything reads or appends
 			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
@@ -6879,10 +7003,11 @@ export class SessionManager {
 					});
 				}
 			}
-			// A session that holds a compaction is read from its newest compaction's cut on, its older entries left
-			// for loadHistory(); an archived copy, and a transcript the caller already read whole, are read whole. So
-			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
-			// follow does), published whole, before any await could read the entries before a cut.
+			// With readFromCut, a session that holds a compaction is read from its newest compaction's cut on, its older
+			// entries left for loadHistory(); an archived copy, and a transcript the caller already read whole, are read
+			// whole. So is one whose claim another process refused: the adoption below moves it to a sibling (or its
+			// parent follow does), published whole, before any await could read the entries before a cut.
+			if (!tailRead) logger.debug("Every open reads the whole session", { sessionFile: resolvedSessionFile });
 			const refusedClaim = options?.claimed?.release === null;
 			loaded =
 				(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
@@ -7287,8 +7412,21 @@ export class SessionManager {
 		return load;
 	}
 
-	/** {@link loadHistory}'s read of `history`, then the splice into this manager's entries. */
+	/**
+	 * {@link loadHistory}'s read of `history`, then the splice into this manager's entries. A read writes the older
+	 * entries' records to the cold store before it checks them, so a read that fails, or one done again, leaves
+	 * records that no entry names: the store is checked for them once the load ends ({@link #compactColdStore}).
+	 */
 	async #readHistory(history: SessionHistory): Promise<void> {
+		try {
+			await this.#readAndSpliceHistory(history);
+		} finally {
+			this.#compactColdStore();
+		}
+	}
+
+	/** The read and the splice of {@link #readHistory}. */
+	async #readAndSpliceHistory(history: SessionHistory): Promise<void> {
 		const older = await retryRacedRead(async () => {
 			const bounded = await this.#readEntriesBeforeCut(history);
 			if (bounded) return bounded;
@@ -8744,9 +8882,64 @@ export class SessionManager {
 			() => undefined,
 		);
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
+			await this.#drainOwnWrites();
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
+	}
+
+	/**
+	 * The paths this manager's own writes may still be queued on, besides the files it left
+	 * ({@link #leftWritePaths}): its session file; and while {@link moveTo} is part-way through, the path its writes
+	 * go to ({@link #liveRelocationWritePath}: the destination once the rename landed, while `#sessionFile` still
+	 * names the source).
+	 */
+	#ownWritePaths(): string[] {
+		const paths = new Set<string>();
+		if (this.#sessionFile) paths.add(this.#sessionFile);
+		const live = this.#liveRelocationWritePath();
+		if (live) paths.add(live);
+		return [...paths];
+	}
+
+	/**
+	 * Drain every path of {@link #ownWritePaths} and the writes of every file left ({@link #leftWritePaths}), and
+	 * any that become one while they drain, each once; then reject with the first failure a drain reported. A
+	 * drain of one path never waits for another path's writes (see {@link SessionStorage.drain}), so the session
+	 * file's drain alone would let a flush during a move return while the entries written at the destination are
+	 * still queued, and a flush after a switch return while the turn queued to the file it left is still queued,
+	 * and miss their failures; it waited for them only while every drain waited for the whole store. A file left
+	 * is drained by what was queued there when the manager left it, not by its path: the path's queue holds the
+	 * writes another manager makes there later, which are not this one's to wait for or report. It leaves
+	 * {@link #leftWritePaths} once that drain settled, failed or not, unless the manager left it again meanwhile.
+	 */
+	async #drainOwnWrites(): Promise<void> {
+		const drained = new Set<string>();
+		const drainedLeft = new Set<QueuedWrites>();
+		let failure: { error: unknown } | undefined;
+		for (;;) {
+			const paths = this.#ownWritePaths().filter(path => !drained.has(path));
+			const left = [...this.#leftWritePaths].filter(([, queued]) => !drainedLeft.has(queued));
+			if (paths.length === 0 && left.length === 0) break;
+			for (const path of paths) {
+				drained.add(path);
+				try {
+					await this.#storage.drain(path);
+				} catch (error) {
+					failure ??= { error };
+				}
+			}
+			for (const [path, queued] of left) {
+				drainedLeft.add(queued);
+				try {
+					await queued.drain();
+				} catch (error) {
+					failure ??= { error };
+				} finally {
+					if (this.#leftWritePaths.get(path) === queued) this.#leftWritePaths.delete(path);
+				}
+			}
+		}
+		if (failure) throw failure.error;
 	}
 
 	/**
@@ -8778,9 +8971,10 @@ export class SessionManager {
 			}).catch(() => undefined);
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
-			// flush() see the write durably visible to readers.
+			// flush() see the write durably visible to readers: this manager's own
+			// writes only, never another session's (see #drainOwnWrites).
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#drainOwnWrites();
 			}).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
@@ -8830,11 +9024,10 @@ export class SessionManager {
 	 * publish is unconfirmed fails the store's size check. That publish's
 	 * confirmation rewrites the transcript, the refused entries included, so
 	 * the wait covers it before {@link flush} reports what is left. When the
-	 * drain of this session's file fails and the flush still fails after it,
-	 * the wait rejects with the drain's error (a failed write to this file, or
-	 * to another while the store has landed none since; see
-	 * {@link SessionStorage.drain}) instead of the size-check conflict the
-	 * flush still holds.
+	 * drain of this manager's own writes fails and the flush still fails after
+	 * it, the wait rejects with the drain's error (a failed write to this file,
+	 * or to the path a move writes to; see {@link #drainOwnWrites}) instead of
+	 * the size-check conflict the flush still holds.
 	 *
 	 * A write the lease fence refused latches no failure: the loss moves the
 	 * session to a sibling, whose publish carries the refused entries. Under
@@ -8858,10 +9051,10 @@ export class SessionManager {
 			flushed = this.flush();
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
-			// The drain hands back (and clears) this file's first failure, and the
-			// conflict latched first keeps that failure out of the persistence log:
-			// report it in place of the conflict when the flush fails too.
-			flushed = this.#storage.drain(this.#sessionFile).then(
+			// The drain hands back (and clears) the first failure of this manager's
+			// own writes, and the conflict latched first keeps that failure out of the
+			// persistence log: report it in place of the conflict when the flush fails too.
+			flushed = this.#drainOwnWrites().then(
 				() => this.flush(),
 				drainError =>
 					this.flush().catch(() => {
@@ -8999,7 +9192,7 @@ export class SessionManager {
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
 			// release reports its own failure, and every write settled above.
-			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
+			await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN).catch(() => undefined);
 			this.#forgetMoveOffs();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
@@ -9315,7 +9508,7 @@ export class SessionManager {
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
+			await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
@@ -9328,7 +9521,7 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN);
 			}).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the
@@ -10881,23 +11074,54 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries
-	 * its resume record, built before any reader sees the entry ({@link #resumeRecordFor}).
+	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries its resume record,
+	 * built before any reader sees the entry ({@link #resumeRecordFor}). An extension carry rule that wrote an entry
+	 * while the record was built moved the leaf: the compaction and its record are built again on the new leaf, once.
+	 *
+	 * A locally computed compaction names the last entry its pass read (`readLeafId`): its cut keeps the entries after
+	 * it, which the summary never read ({@link cutKeepingUnread}), and `tokensAfter` is projected from that final cut.
+	 * `reader` is asked last, after the carry rules, just before the journal holds the entry: its refusal is thrown,
+	 * and nothing is written and no bookkeeping published. `onInserted` runs once the journal holds the entry, before
+	 * its append observers hear of it. A released manager drops the compaction as it drops any append after terminal
+	 * release ({@link #dropAfterRelease}): before the entry is built, and after the carry rules when one released it, so
+	 * neither `tokensAfter` nor `reader` runs for it. Such a drop, and a leaf that moved after the last build, write
+	 * nothing and throw `CompactionCancelledError`.
 	 */
 	appendCompaction<T = unknown>(
 		summary: string,
 		shortSummary: string | undefined,
 		firstKeptEntryId: string,
 		tokensBefore: number,
-		options: {
-			details?: T;
-			fromExtension?: boolean;
-			preserveData?: Record<string, unknown>;
-			method?: CompactionMethod;
-			providerReplayThroughEntryId?: string;
-			tokensAfter?: number;
-		} = {},
+		options: CompactionAppendOptions<T> = {},
 	): string {
+		const build = (): CompactionEntry<T> => {
+			const cut = cutKeepingUnread(
+				this.#index.branchView(false),
+				{ firstKeptEntryId, providerReplayThroughEntryId: options.providerReplayThroughEntryId },
+				options.preserveData,
+				options.readLeafId,
+			);
+			return {
+				type: "compaction",
+				...this.#freshEntryFields(),
+				summary,
+				shortSummary,
+				firstKeptEntryId: cut.firstKeptEntryId,
+				tokensBefore,
+				tokensAfter: typeof options.tokensAfter === "function" ? options.tokensAfter(cut) : options.tokensAfter,
+				method: options.method,
+				providerReplayThroughEntryId: cut.providerReplayThroughEntryId,
+				details: options.details,
+				fromExtension: options.fromExtension,
+				preserveData: options.preserveData,
+			};
+		};
+		const cancelIfReleased = (): void => {
+			if (!this.#released) return;
+			this.#dropAfterRelease("compaction");
+			throw new CompactionCancelledError("The session was released before the compaction was appended");
+		};
+		cancelIfReleased();
 		if (this.#history) {
 			const kept = firstKeptEntryId || options.providerReplayThroughEntryId;
 			if (kept && !this.#index.has(kept)) this.#fence("compact from an entry before the loaded cut");
@@ -10909,23 +11133,22 @@ export class SessionManager {
 			)
 				this.#fence("compact without a usable previous reducer state");
 		}
-		const entry: CompactionEntry<T> = {
-			type: "compaction",
-			...this.#freshEntryFields(),
-			summary,
-			shortSummary,
-			firstKeptEntryId,
-			tokensBefore,
-			tokensAfter: options.tokensAfter,
-			method: options.method,
-			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
-			details: options.details,
-			fromExtension: options.fromExtension,
-			preserveData: options.preserveData,
-		};
-		const resume = this.#resumeRecordFor(entry);
-		if (resume) holdResumeRecord(entry, resume);
-		this.#recordEntry(entry);
+		let entry = build();
+		let resume = this.#resumeRecordFor(entry);
+		cancelIfReleased();
+		if (this.#index.leafId() !== entry.parentId) {
+			entry = build();
+			resume = this.#resumeRecordFor(entry);
+			cancelIfReleased();
+		}
+		const unreadable = options.reader?.(entry);
+		if (this.#index.leafId() !== entry.parentId) {
+			throw new CompactionCancelledError("The session's leaf moved while the compaction was appended");
+		}
+		if (unreadable) throw unreadable;
+		resume.publish();
+		if (resume.record) holdResumeRecord(entry, resume.record);
+		this.#recordEntry(entry, () => options.onInserted?.(entry.id));
 		return entry.id;
 	}
 
@@ -10935,10 +11158,25 @@ export class SessionManager {
 	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
 	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
 	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
-	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed.
+	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed. Its
+	 * bookkeeping lands when the caller publishes it, once the compaction is accepted ({@link #stagedBookkeeping}).
 	 */
-	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
-		if (this.#released || this.#entriesReleased) return undefined;
+	#resumeRecordFor(compaction: CompactionEntry): { record: ResumeRecord | undefined; publish: () => void } {
+		const staged: Array<() => void> = [];
+		const publish = () => {
+			for (const effect of staged) effect();
+		};
+		if (this.#released || this.#entriesReleased) return { record: undefined, publish };
+		const outer = this.#stagedBookkeeping;
+		this.#stagedBookkeeping = staged;
+		try {
+			return { record: this.#buildCompactionResumeRecord(compaction), publish };
+		} finally {
+			this.#stagedBookkeeping = outer;
+		}
+	}
+
+	#buildCompactionResumeRecord(compaction: CompactionEntry): ResumeRecord | undefined {
 		const mask = this.storeMask();
 		const epoch = storeMaskEpoch(mask);
 		const ruleIdentity = mask?.ruleIdentity ?? "off";
@@ -10953,6 +11191,7 @@ export class SessionManager {
 			holdsEveryEntry: this.#history === undefined,
 			maskChanged: (entry, source) =>
 				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			warn: (message, fields) => this.#bookkeep(() => logger.warn(message, fields)),
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
 				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
@@ -10981,11 +11220,12 @@ export class SessionManager {
 				this.#omitMaskedRecord("written-entry-epoch", compaction.id);
 				return undefined;
 			}
-			this.#recordMaskEpochs.set(compaction, {
+			const provenance: EntryMaskProvenance = {
 				epoch,
 				wholeRevision: this.#provenanceWholeRevision,
 				...(pendingWholeToken ? { pendingWholeToken } : {}),
-			});
+			};
+			this.#bookkeep(() => this.#recordMaskEpochs.set(compaction, provenance));
 		}
 		return record;
 	}
@@ -11063,7 +11303,7 @@ export class SessionManager {
 		if (!isEntryPatchData(JSON.parse(written ?? "null"))) {
 			throw new Error("Entry patch holds a value its session line cannot hold");
 		}
-		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
+		const rewrite = this.patchRewritesFile(patches);
 		if (!rewrite) {
 			const mask = this.storeMask();
 			const epoch = storeMaskEpoch(mask);
@@ -11126,6 +11366,15 @@ export class SessionManager {
 		} finally {
 			if (patchToken) this.#settlePatchWrite(patchToken, writeSucceeded);
 		}
+	}
+
+	/**
+	 * Whether {@link patchEntries} rewrites the file for these patches instead of appending a
+	 * record: a target's line, as this manager last loaded or wrote it, holds
+	 * {@link TRANSCRIPT_READ_CAP} bytes or more.
+	 */
+	patchRewritesFile(patches: readonly EntryPatch[]): boolean {
+		return patches.some(patch => this.#oversizedLines.has(patch.entryId));
 	}
 
 	/**
@@ -11542,7 +11791,10 @@ export class SessionManager {
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
 		const result = update(entry);
-		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
+		if (wasCold) {
+			convertToColdEntry(entry, () => this.#openColdStore());
+			this.#compactColdStore();
+		}
 		return result;
 	}
 
@@ -11594,7 +11846,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * Durably move the active branch past a discarded entry.
+	 * Move the active branch past a discarded entry in the session's write order.
 	 *
 	 * The loader reconstructs the active branch from the last physical journal
 	 * entry, so changing the in-memory leaf alone is lost on reload. A
@@ -11612,14 +11864,20 @@ export class SessionManager {
 	 * cap sets it on the in-memory message after that append. A caller that
 	 * keeps every part of the turn off the branch (a refused reply's text)
 	 * passes `recordErrorMessage: false`.
+	 *
+	 * The marker and the copies are handed to storage before this returns, ahead
+	 * of any later entry, but the store may not hold them yet: a failed write is
+	 * latched as every append's is, and {@link flush} reports it.
+	 * {@link discardEntryDurably} waits for the store. Returns false, and writes
+	 * nothing, when the manager holds no entry `entryId`.
 	 */
-	async discardEntryDurably(
+	discardEntry(
 		entryId: string,
 		rowsAfter: readonly SessionEntry[] = [],
 		options: { recordErrorMessage?: boolean } = {},
-	): Promise<void> {
+	): boolean {
 		const entry = this.#index.get(entryId);
-		if (!entry) return;
+		if (!entry) return false;
 		const children = this.#index.childrenOf(entryId);
 		const errorMessage =
 			options.recordErrorMessage !== false && entry.type === "message" && entry.message.role === "assistant"
@@ -11635,7 +11893,16 @@ export class SessionManager {
 		} else if (children.every((child): child is ServiceTierChangeEntry => child.type === "service_tier_change")) {
 			for (const child of children) this.appendServiceTierChange(child.serviceTier);
 		}
-		await this.flush();
+		return true;
+	}
+
+	/** {@link discardEntry}, then a wait for the store to hold the marker and the copies ({@link flush}). */
+	async discardEntryDurably(
+		entryId: string,
+		rowsAfter: readonly SessionEntry[] = [],
+		options: { recordErrorMessage?: boolean } = {},
+	): Promise<void> {
+		if (this.discardEntry(entryId, rowsAfter, options)) await this.flush();
 	}
 
 	/**
@@ -11941,8 +12208,9 @@ export class SessionManager {
 			await manager.close();
 			if (written) {
 				await manager.#storage.deleteSessionWithArtifacts(written);
-				// Durable before the refusal, so the launch that goes on never sees this one again.
-				await manager.#storage.drain();
+				// Durable before the refusal, so the launch that goes on never sees this one again. The delete
+				// is one op over the session's paths, so the drain of its file waits for all of them.
+				await manager.#storage.drain(written);
 			}
 			return { status: "owned-elsewhere" };
 		}

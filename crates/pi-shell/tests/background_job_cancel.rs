@@ -14,7 +14,7 @@ use pi_shell::{Shell, ShellOptions, ShellRunOptions, cancel::CancelToken, testki
 /// cancel reaching its background job: a run that still waits for the grace
 /// never returns, and the runner fails the test rather than a wall-clock
 /// assertion that a loaded host beats. The jobs outlive that bound too.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_run_stops_waiting_on_its_background_job() {
 	let secs = testkit::child::LIFETIME.as_secs();
 	for script in [

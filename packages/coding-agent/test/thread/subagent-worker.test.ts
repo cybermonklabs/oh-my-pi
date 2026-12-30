@@ -24,7 +24,7 @@ function nextImmediate(): Promise<void> {
 /** Fake timers for the rest of the test (idle countdowns started from here on are driven by `vi`). */
 function useFakeTimers(): void {
 	vi.useFakeTimers();
-	cleanups.push(() => vi.useRealTimers());
+	cleanups.unshift(() => vi.useRealTimers());
 }
 
 /** A pool of up to `maxWorkers`; `options` overrides the rest (e.g. `hostsOnMain: false` to place every run on a worker). */
@@ -91,9 +91,7 @@ describe("SubagentWorker", () => {
 		await expect(worker.link.call("ping", -1)).rejects.toBeInstanceOf(RpcClosedError);
 		expect(worker.link.closed).toBe(true);
 		expect(worker.alive).toBe(false);
-		// The real worker's trailing `close` event arrives from another thread with no
-		// observable signal; give it time to land, then assert it reported nothing more.
-		await Bun.sleep(50);
+		await worker.ended;
 		expect(exits).toHaveLength(1);
 		expect(exits[0]).toContain("crashed");
 		expect(probe.exits).toEqual(exits);
@@ -239,9 +237,11 @@ describe("SubagentWorkerPool", () => {
 		vi.advanceTimersByTime(999);
 		expect(exits).toEqual([]);
 		vi.advanceTimersByTime(1);
+		expect(pool.workers()).toEqual([]);
+		expect(exits).toEqual([]);
+		await Promise.all([a.worker.ended, b.worker.ended]);
 		expect(exits.map(exit => exit.reason)).toEqual(["idle", "idle"]);
 		expect(exits.every(exit => exit.worker.link.closed)).toBe(true);
-		expect(pool.workers()).toEqual([]);
 	});
 
 	it("keeps a worker with a resident session alive past idleMs and terminates it idleMs after the release", async () => {
@@ -256,6 +256,7 @@ describe("SubagentWorkerPool", () => {
 		vi.advanceTimersByTime(1_000);
 		expect(lease.worker.exitReason).toBe("idle");
 		expect(pool.workers()).toEqual([]);
+		await lease.worker.ended;
 	});
 
 	it("fails a run whose worker dies at startup with that worker's own error", async () => {
@@ -283,6 +284,7 @@ describe("SubagentWorkerPool", () => {
 		expect(pool.workers()).toEqual([worker]);
 		vi.advanceTimersByTime(400);
 		expect(worker.exitReason).toBe("idle");
+		await worker.ended;
 	});
 
 	it("logs each placement and each worker exit with its runs in flight and its live workers", async () => {
@@ -309,6 +311,7 @@ describe("SubagentWorkerPool", () => {
 		for (const placement of placements) placement.release();
 		vi.advanceTimersByTime(1_000);
 		expect(worker.exitReason).toBe("idle");
+		await worker.ended;
 		expect(records).toEqual([
 			["Subagent run placed", { where: "main", mainRuns: 1, workerRuns: {}, liveWorkers: 0 }],
 			["Subagent run placed", { where: id, mainRuns: 1, workerRuns: { [id]: 1 }, liveWorkers: 1 }],

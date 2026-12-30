@@ -54,6 +54,7 @@
 ### Fixed
 
 - A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
+- Chat completions no longer sends a request again 500 ms after an HTTP 408, 429 or 5xx that the transport returned without a retry (`x-should-retry: false`, a retry hint above its cap, or its last attempt). That error now goes to the caller, so session recovery waits the response's `retry-after`, refuses a wait above `retry.maxDelayMs`, reports the retry, and sends no retry when retry is off. The transport's own retries are unchanged, and an error inside a 200 stream still gets the one replay its replay policy allows. Backport of upstream 7c6642a3 ([#19729](https://github.com/can1357/oh-my-pi/issues/19729)).
 - Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
 - OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.

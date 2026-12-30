@@ -68,7 +68,7 @@ const FIFO: &str = r#"d=$(mktemp -d); mkfifo "$d/p"; exec 3<>"$d/p"; rm -r "$d";
 /// foreground pipeline's: only a simple stage's, not a `{ … }` or `( … )`
 /// stage's (bash forks for those first). A `time`d job forks first: under
 /// `set -T` it runs its stages' traps itself.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_debug_trap_runs_in_the_shell_before_it_forks() {
 	let trap = |functrace: &str, body: &str| {
 		format!(
@@ -133,7 +133,7 @@ wait; trap - DEBUG; echo "v=${{v-unset}}""#
 /// shell; under `extdebug` a failing trap skips the stage or the job. (`ir`
 /// lowers a word's substitution body in place ahead of the command, behind
 /// a jump.)
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stage_whose_words_hold_a_substitution_runs_its_debug_trap_in_the_shell() {
 	let dbg = r#"trap 'echo "dbg $BASH_COMMAND"' DEBUG;"#;
 	let rows = [
@@ -211,7 +211,7 @@ async fn a_stage_whose_words_hold_a_substitution_runs_its_debug_trap_in_the_shel
 /// In a background job's DEBUG trap the shell's own `$BASHPID` and
 /// `$BASH_SUBSHELL` (0) show, and `$LINENO` is the command's line, with
 /// and without `set -T`; `trap -p` lists the trap inside a job.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_background_jobs_debug_trap_sees_the_shell() {
 	let seen = |functrace: &str| {
 		format!(
@@ -236,7 +236,7 @@ async fn a_background_jobs_debug_trap_sees_the_shell() {
 /// it in the shell, where `(( BASH_SUBSHELL ))` is false and it does
 /// nothing, so `$!` never waits. It ran in the job and `$!` waited for it:
 /// every row hung to the run's bound.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bang_does_not_wait_for_a_lone_jobs_debug_trap() {
 	let rows = [
 		(
@@ -280,7 +280,7 @@ fn bounded(action: &str, body: &str) -> String {
 /// inside that substitution runs none either. A subshell runs the trap
 /// again in bash too, so none of these rows has one. Each row is
 /// [`bounded`].
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_debug_trap_does_not_run_itself_again() {
 	let rows = [
 		(bounded("x=$(echo y)", "/usr/bin/true"), "done\n"),
@@ -304,7 +304,7 @@ async fn a_debug_trap_does_not_run_itself_again() {
 /// (`execute_function`: a DEBUG trap loses the RETURN trap), also under
 /// `set -T`, which gives functions the RETURN trap. Control: the same
 /// function called by the script runs it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_debug_trap_action_runs_no_return_trap() {
 	let rows = [
 		(
@@ -321,7 +321,7 @@ async fn a_debug_trap_action_runs_no_return_trap() {
 /// last program. `kill` of `$!` ends the job, and `wait` of that `$!`
 /// gives the program's status (143): a background job's `!` does not
 /// invert it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_negated_pipelines_bang_names_what_bash_names() {
 	let row = pid_row("! : | PROG");
 	assert_bash_outputs(&[(row.as_str(), "program\nst=143\n")]).await;
@@ -371,7 +371,7 @@ fn a_timed_pipelines_bang_is_its_last_program() {
 /// [`bounded`]. A program the tool runs hides the caller's traps on its own
 /// (`Script::as_program`); a builtin it runs (`timeout 5 echo hi`) is the
 /// row where only this rule keeps the subshell's trap from running.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tools_command_runs_no_debug_trap() {
 	let rows = [
 		(
@@ -404,7 +404,7 @@ async fn a_tools_command_runs_no_debug_trap() {
 /// whose pipeline never started (the trap `return`ed) is not used by the
 /// next call. No row writes into a skipped reader: whether that write meets
 /// a closed pipe is a race in bash too.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn extdebug_skips_a_job_or_a_stage_before_it_forks() {
 	let skip = |body: &str| {
 		format!(
@@ -472,7 +472,7 @@ async fn extdebug_skips_a_job_or_a_stage_before_it_forks() {
 /// stages are all compound (no stage trap runs in the shell for it) starts
 /// every stage, as in bash 5.3.20. Before, it took `f`'s skip and dropped
 /// its first stage (`end` alone). Last row: the same with no stale skip.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_extdebug_skip_reaches_no_other_pipeline() {
 	let trap = r#"trap 'case $BASH_COMMAND in *mark*) if (( n++ == 0 )); then false; fi;; "echo second") if (( n == 1 )); then n=2; return; fi;; esac' DEBUG"#;
 	let stale = |rest: &str| {
@@ -507,7 +507,7 @@ async fn a_stale_extdebug_skip_reaches_no_other_pipeline() {
 /// calls a function, or runs a builtin the staged path runs: the program,
 /// as bash names it, since the shell ran the trap before it forked. The
 /// job kept its own pid while the trap ran in it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lone_jobs_debug_trap_does_not_change_its_bang() {
 	let rows = [
 		(pid_row("set -T; trap '/usr/bin/true' DEBUG; PROG"), "program\nst=143\n"),
@@ -713,7 +713,7 @@ fn debug_trap_state_survives_a_restored_snapshot() {
 /// itself) runs for the commands after it there and in the shell, as in
 /// bash 5.2.21 and 5.3.20; the shell does not run the pipeline's stage
 /// traps again when the stage ends (the `Spawn` is under way then).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_debug_trap_set_in_a_lastpipe_stage_runs_from_then_on() {
 	let row = r#"shopt -s lastpipe; set +m; echo x | { trap 'echo "dbg:$BASH_COMMAND"' DEBUG; read -r v; }; trap - DEBUG; echo "v=$v""#;
 	assert_bash_outputs(&[(row, "dbg:read -r v\ndbg:trap - DEBUG\nv=x\n")]).await;

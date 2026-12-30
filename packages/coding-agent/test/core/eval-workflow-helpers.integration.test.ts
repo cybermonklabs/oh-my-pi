@@ -11,10 +11,13 @@ import * as path from "node:path";
 import { disposeAllKernelSessions, executePythonWithKernel } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
 
 describe.skipIf(!SHOULD_RUN)("python eval workflow helpers", () => {
+	scopeInMemorySettingsForSuite();
+
 	afterEach(async () => {
 		await disposeAllKernelSessions();
 	});
@@ -47,7 +50,7 @@ describe.skipIf(!SHOULD_RUN)("python eval workflow helpers", () => {
 			const code = [
 				"p = write('local://notes/merge-map.md', 'hello')",
 				"print('WROTE', str(p))",
-				"append('local://notes/merge-map.md', ' world')",
+				"write('local://notes/merge-map.md', read('local://notes/merge-map.md') + ' world')",
 				"print('READ', read('local://notes/merge-map.md'))",
 			].join("\n");
 			const result = await executePythonWithKernel(kernel, code, { localRoots: { local: root } });

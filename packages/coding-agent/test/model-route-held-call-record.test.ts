@@ -231,10 +231,13 @@ describe("a failed reply a walk leaves is written to the session", () => {
 		expect(noticeAt).toBeGreaterThan(markerAt);
 	}, 30_000);
 
-	it("a write that fails while the walk drops the held reply ends the retry, so the prompt returns", async () => {
-		// A full disk: the marker that moves the branch past the held reply cannot be flushed.
+	it("a write that throws while the walk drops the held reply ends the retry, so the prompt returns", async () => {
+		// The write of the marker that moves the branch past the held reply throws. (A flush of the marker that fails
+		// later does not stop the walk: model-route-held-call-no-flush-wait.test.ts.)
 		const sessionManager = SessionManager.inMemory();
-		vi.spyOn(sessionManager, "discardEntryDurably").mockRejectedValue(new Error("ENOSPC: no space left on device"));
+		vi.spyOn(sessionManager, "discardEntry").mockImplementation(() => {
+			throw new Error("ENOSPC: no space left on device");
+		});
 		const { live, requests } = rows.session({
 			model: rows.opus,
 			chains: OPUS_TO_SOL,

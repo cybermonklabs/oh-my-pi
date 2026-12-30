@@ -1196,7 +1196,7 @@ mod tests {
 	/// The guard sees the command as the shell runs it, so an expanded
 	/// subcommand is still a stash; listing stays available.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn stash_is_refused_however_it_is_spelled() {
 		let (_temp, repo) = fixture();
 		std::fs::write(repo.join("tracked.txt"), "mine\n").expect("edit");
@@ -1221,7 +1221,7 @@ mod tests {
 	}
 
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn reset_unstages_but_never_discards_or_moves_head() {
 		let (_temp, repo) = fixture();
 		std::fs::write(repo.join("tracked.txt"), "mine\n").expect("edit");
@@ -1249,7 +1249,7 @@ mod tests {
 	/// forms run, while whole-tree, redirected, and branch-switching ones still
 	/// do not.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn working_tree_rewrites_wait_for_a_conflict() {
 		let (_temp, repo) = fixture();
 		git(&repo, &["checkout", "-qb", "side"]);
@@ -1342,7 +1342,7 @@ mod tests {
 	/// git keeps `REBASE_HEAD` after a rebase that stopped on a conflict
 	/// finishes; the rebase is over, so working-tree rewrites are refused again.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_finished_rebase_is_not_a_conflict() {
 		let (_temp, repo) = fixture();
 		git(&repo, &["checkout", "-qb", "side"]);
@@ -1377,7 +1377,7 @@ mod tests {
 	/// staged. The main checkout and a clone stay guarded, whatever directory a
 	/// command meant to leave the main checkout for.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn own_checkouts_run_after_saving_what_they_discard() {
 		let (_temp, repo) = fixture();
 		let parent = repo.parent().expect("fixture parent").to_owned();
@@ -1483,7 +1483,7 @@ mod tests {
 	/// marker never permits discarding shared work. Private checkouts retain
 	/// discarded edits.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn ovnfs_checkout_marker_is_repo_local_and_preserves_discarded_changes() {
 		const CHILD: &str = "PI_GUARD_TEST_GLOBAL_HOME";
 		if std::env::var_os(CHILD).is_none() {
@@ -1549,7 +1549,7 @@ mod tests {
 	/// A submodule is as shared as the checkout it lives in, and a command
 	/// that recurses into submodules cannot save what it discards there.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_submodule_follows_its_superproject() {
 		let (_temp, repo) = fixture();
 		let parent = repo.parent().expect("fixture parent").to_owned();
@@ -1609,7 +1609,7 @@ mod tests {
 	/// Every worktree of a bare repository is linked, and one of them is where
 	/// a person works: none counts as one agent's.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn worktrees_of_a_bare_repository_stay_guarded() {
 		let (_temp, repo) = fixture();
 		let parent = repo.parent().expect("fixture parent").to_owned();
@@ -1635,7 +1635,7 @@ mod tests {
 	/// Mid-merge a path restore runs without a save only when git cannot
 	/// write one; a save it wrote but could not keep refuses the command.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_save_that_cannot_be_kept_refuses_even_mid_merge() {
 		let (_temp, repo) = fixture();
 		let parent = repo.parent().expect("fixture parent").to_owned();
@@ -1662,7 +1662,7 @@ mod tests {
 	/// entries saved on its own branch, and one with a detached HEAD none; a
 	/// commit named by id is the caller's choice.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn worktrees_take_back_only_their_own_stash_entries() {
 		let (_temp, repo) = fixture();
 		let parent = repo.parent().expect("fixture parent").to_owned();

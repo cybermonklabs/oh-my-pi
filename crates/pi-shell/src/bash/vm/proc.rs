@@ -2651,6 +2651,21 @@ impl Scratch {
 	pub fn probing(&self) -> Option<&Probe> {
 		self.io.as_ref().and_then(|io| io.probing.as_ref())
 	}
+
+	/// The probe in flight, when it last gave the turn back with input still
+	/// coming ([`ScratchIo::gave_turn`]) rather than waiting for it. The
+	/// mark stays for that probe's next perform, which takes it; without a
+	/// probe in flight it is dropped.
+	pub fn turn_given(&mut self) -> Option<Probe> {
+		let io = self.io.as_mut()?;
+		if !io.gave_turn {
+			return None;
+		}
+		if io.probing.is_none() {
+			io.gave_turn = false;
+		}
+		io.probing.clone()
+	}
 }
 
 /// What a pipeline `Spawn` keeps beside its children ([`Scratch::pipeline`]).
@@ -2676,42 +2691,82 @@ pub struct PipelineWait {
 #[derive(Default)]
 pub struct ScratchIo {
 	/// Progress of a `Redir` op or the redirection stage of an `Exec`.
-	pub redir:   RedirProgress,
+	pub redir:     RedirProgress,
 	/// fds saved by the `Exec`'s own redirections.
-	pub saved:   Vec<Saved>,
+	pub saved:     Vec<Saved>,
 	/// Results of file probes and lookups (pollable builtins, `[[ -f ]]`).
-	pub probes:  Vec<(Probe, ProbeResult)>,
+	pub probes:    Vec<(Probe, ProbeResult)>,
 	/// The probe whose fs operation is in flight (`Scratch::live`), with its
 	/// partial progress.
-	pub probing: Option<Probe>,
+	pub probing:   Option<Probe>,
 	/// PATH search of the probe in flight (boxed: the size guard below,
 	/// and few ops search).
-	pub search:  Option<Box<PathSearch>>,
+	pub search:    Option<Box<PathSearch>>,
 	/// Bytes read so far by an `Input`/`Read` probe.
-	pub input:   Vec<u8>,
+	pub input:     Vec<u8>,
 	/// The pathname-expansion walk of the `Glob` probe in flight.
-	pub walk:    Option<Box<super::glob::Walk>>,
+	pub walk:      Option<Box<super::glob::Walk>>,
 	/// The zsh part ([`ScratchZsh`]), created by zsh code on first use
 	/// ([`Self::zsh()`]): a bash op's progress neither carries nor clears it.
-	pub zsh:     Option<Box<ScratchZsh>>,
+	pub zsh:       Option<Box<ScratchZsh>>,
 	/// The `{var}` redirections a bash `( … )`'s own `Redir` op made so far
 	/// (a simple command's are [`ExecState::var_fds`]), which bash makes in
 	/// the subshell's fork: when they fail the shell forgets them at once
 	/// ([`super::redir::forget_var_fds`]), else after the fork
 	/// ([`Saves::vars`]). No other op takes one. Boxed: few ops have one.
 	#[expect(clippy::box_collection, reason = "8 B where a Vec is 24: the size guard below")]
-	pub var_fds: Option<Box<Vec<VarFd>>>,
+	pub var_fds:   Option<Box<Vec<VarFd>>>,
 	/// The child bash forks for the op's redirections, which all their
 	/// words and expansion passes share ([`super::redir::ChildState`]).
 	/// Not imaged, like [`Self::walk`]: a restored op starts the child over
 	/// from the shell's state. Boxed: few ops have one.
-	pub child:   Option<Box<super::redir::ChildState>>,
+	pub child:     Option<Box<super::redir::ChildState>>,
+	/// The probe in flight gave the turn back with input still coming
+	/// (`probe::yield_turn`), rather than waiting for it: its op goes on with
+	/// it before running its builtin again ([`Scratch::turn_given`]). Not
+	/// imaged: a restored op runs its builtin again once, which is only
+	/// slower.
+	pub gave_turn: bool,
+	/// What the input probe in flight had counted in [`Self::input`] when it
+	/// gave the turn back or waited for more: its next perform goes on from
+	/// these counts instead of counting the input again. Not imaged: a
+	/// restored op counts its input once.
+	pub counts:    Option<InputCounts>,
+}
+
+/// What an input probe has counted in its input so far
+/// ([`ScratchIo::counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputCounts {
+	/// The delimiters (that no `\` escapes).
+	pub delims:     usize,
+	/// The bytes kept that are no characters ([`Probe::Input`] `nchars`):
+	/// NULs it drops, each escaping `\`, and the escaped bytes that vanish.
+	pub uncounted:  usize,
+	/// The input ends with a `\` that escapes the next byte.
+	pub escaped:    bool,
+	/// The input ends with a `\` pair that vanishes ([`Probe::Input`]
+	/// `escapes`).
+	pub after_pair: bool,
 }
 
 impl ScratchIo {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { redir, saved, probes, probing, search, input, walk, zsh, var_fds, child } = self;
+		let Self {
+			redir,
+			saved,
+			probes,
+			probing,
+			search,
+			input,
+			walk,
+			zsh,
+			var_fds,
+			child,
+			gave_turn,
+			counts,
+		} = self;
 		*redir = RedirProgress::default();
 		saved.clear();
 		probes.clear();
@@ -2724,6 +2779,8 @@ impl ScratchIo {
 		}
 		*var_fds = None;
 		*child = None;
+		*gave_turn = false;
+		*counts = None;
 	}
 
 	/// The op's zsh I/O progress, created on first use.
@@ -2839,7 +2896,9 @@ pub enum Probe {
 	Access { path: BString, mode: u8 },
 	/// PATH search for a command name over `$PATH` = `path`.
 	Path { name: BString, path: BString },
-	/// Whole-file read (`source`).
+	/// Whole-file read (`source`); past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes it answers `Bytes(Err(_))`.
 	Read { path: BString },
 	/// `cd` target validation.
 	Chdir { path: BString },
@@ -2847,18 +2906,38 @@ pub enum Probe {
 	/// to EOF, else the read ends with the `lines`-th delimiter (1 but for
 	/// `mapfile`); `nchars` caps the count; `part` numbers successive reads
 	/// of one command (continuation lines, `select` re-prompts); `timeout_ns`
-	/// gives up after that long without complete input (`read -t`, `TMOUT`).
+	/// gives up after that long without complete input (`read -t`, `TMOUT`),
+	/// whether or not the fd ever blocks. `squeeze_nul` keeps a run of NUL
+	/// bytes as one: bash's `read` drops NULs (a `\` before a run still
+	/// takes the first), so an endless NUL source (`/dev/zero`) is not kept.
+	/// `escapes` `Some(v)`: a `\` takes the byte after it as it is, so an
+	/// escaped delimiter does not end the input, and a `\` and `v` vanish
+	/// together (bash's `\` newline, zsh's `\` and its delimiter): a pair
+	/// right after another is not kept, so endless continuation lines are
+	/// not kept either, and they stay in one part. Under `nchars` the bytes
+	/// that are no characters do not count: dropped NULs, each escaping
+	/// `\`, and an escaped `v` or NUL.
+	/// `span_parts` makes the parts of one read share the deadline the first
+	/// sets and the bound on input: bash's `read -t` limits the whole
+	/// command, whose parts end where a multibyte character leaves `-n`
+	/// short, and `mapfile` with a count or a callback reads its lines in
+	/// parts.
 	/// Nothing past the end is consumed: a regular file's read-ahead is given
 	/// back, other fds are read a byte at a time. `fd`
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
-	/// ([`super::jobctl::open_key_terminal`]).
+	/// ([`super::jobctl::open_key_terminal`]). Input past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes answers `Bytes(Err(_))`.
 	Input {
-		fd:         i32,
-		delim:      Option<u8>,
-		lines:      u32,
-		nchars:     Option<usize>,
-		part:       u32,
-		timeout_ns: Option<u64>,
+		fd:          i32,
+		delim:       Option<u8>,
+		lines:       u32,
+		nchars:      Option<usize>,
+		part:        u32,
+		timeout_ns:  Option<u64>,
+		squeeze_nul: bool,
+		escapes:     Option<u8>,
+		span_parts:  bool,
 	},
 	/// Whether fd has input available, without reading it (`read -t 0`).
 	Ready { fd: i32 },
@@ -3241,8 +3320,14 @@ pub enum Live {
 	/// [`Host::spawn`](crate::bash::Host::spawn) of the external of a
 	/// `Dispatch` still in flight: no process exists yet.
 	Spawn(crate::bash::host::SpawnFuture),
-	/// The timer of an `Input` probe with a timeout.
+	/// The timer of a probe that waits at most a given time (`sysread -t`,
+	/// `zselect -t`, a history file lock's backoff).
 	Timer(Box<dyn crate::bash::host::Timer>),
+	/// The deadline of an `Input` probe with a timeout; the next part of
+	/// the same read keeps it ([`Probe::Input`] `span_parts`).
+	ReadDeadline(crate::bash::host::Deadline),
+	/// That deadline, and the timer that wakes the read waiting for input.
+	ReadTimer(Box<(crate::bash::host::Deadline, Box<dyn crate::bash::host::Timer>)>),
 	/// `read_dir` of a glob walk in flight.
 	OpenDir(Box<dyn FsPending<Box<dyn crate::bash::fs::DirIter>>>),
 	/// The listing of a glob walk.
@@ -3277,7 +3362,13 @@ impl Live {
 			Self::File(file) => file.kind() == crate::bash::fs::FileKind::Regular,
 			Self::Write(w) => w.0.kind() == crate::bash::fs::FileKind::Regular,
 			// Network traffic is not asked twice.
-			Self::Task(_) | Self::Ext(_) | Self::Timer(_) | Self::Zftp(_) | Self::None => false,
+			Self::Task(_)
+			| Self::Ext(_)
+			| Self::Timer(_)
+			| Self::ReadDeadline(_)
+			| Self::ReadTimer(_)
+			| Self::Zftp(_)
+			| Self::None => false,
 		}
 	}
 }

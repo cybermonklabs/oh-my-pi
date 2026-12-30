@@ -13,6 +13,7 @@ import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { IpcConnection, ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { logger, toError } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { RefCountedWorkerHandle } from "./worker-client";
 
 const CONNECT_TIMEOUT_MS = 3_000;
@@ -88,12 +89,12 @@ function createSocketWorkerHandle<Req, Res>(channel: LineChannel, logPath: strin
 		if (terminated) return;
 		void logTail(logPath).then(tail => {
 			const error = new Error(tail ? `${WORKER_CONNECTION_CLOSED}: ${tail}` : WORKER_CONNECTION_CLOSED);
-			for (const handler of errors) handler(error);
+			notifyObservers(errors, handler => handler(error), "Shared worker socket close observer failed");
 		});
 	};
 	channel.onLine = line => {
 		const message = JSON.parse(line) as Res;
-		for (const handler of messages) handler(message);
+		notifyObservers(messages, handler => handler(message), "Shared worker socket message observer failed");
 	};
 	channel.onClose = reportClosed;
 	if (channel.closed) reportClosed();
@@ -147,10 +148,10 @@ export class LazyWorkerHandle<Req, Res> implements RefCountedWorkerHandle<Req, R
 				}
 				this.#inner = inner;
 				inner.onMessage(message => {
-					for (const handler of this.#messages) handler(message);
+					notifyObservers(this.#messages, handler => handler(message), "Lazy worker message observer failed");
 				});
 				inner.onError(error => {
-					for (const handler of this.#errors) handler(error);
+					notifyObservers(this.#errors, handler => handler(error), "Lazy worker close observer failed");
 				});
 				if (this.#refed) inner.ref();
 				else inner.unref();
@@ -161,7 +162,7 @@ export class LazyWorkerHandle<Req, Res> implements RefCountedWorkerHandle<Req, R
 			(error: unknown) => {
 				if (this.#terminated) return;
 				const failure = toError(error);
-				for (const handler of this.#errors) handler(failure);
+				notifyObservers(this.#errors, handler => handler(failure), "Lazy worker connection observer failed");
 			},
 		);
 	}

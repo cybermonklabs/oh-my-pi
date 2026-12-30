@@ -192,6 +192,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
 	deleteSessionWithArtifactsIf: true,
+	writesQueued: true,
 	waitForAppendAdmission: true,
 } satisfies Record<OptionalStorageMethod, true>;
 

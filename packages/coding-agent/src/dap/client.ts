@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import { isEnoent, logger, ptree } from "@oh-my-pi/pi-utils";
+import { logListenerFailure } from "@oh-my-pi/pi-utils/listener-failures";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -688,11 +689,15 @@ export class DapClient {
 			try {
 				await handler(message.body, message);
 			} catch (error) {
-				logger.warn("DAP event handler failed", {
-					adapter: this.adapter.name,
-					event: message.event,
-					error: toErrorMessage(error),
-				});
+				logListenerFailure(
+					messageText =>
+						logger.warn("DAP event handler failed", {
+							adapter: this.adapter.name,
+							event: message.event,
+							error: messageText,
+						}),
+					error,
+				);
 			}
 		}
 	}

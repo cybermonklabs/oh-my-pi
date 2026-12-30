@@ -29,6 +29,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 async function start(opened: OpenedSession): Promise<void> {
 	const errors: unknown[] = [];
@@ -43,6 +47,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 	afterEach(() => vi.restoreAllMocks());
 
 	it("keeps a declared extension and core readers partial after hooks and one turn", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-open-");
 		registerFoldedCards();
 		// A distinct declaration keeps this inline factory from claiming the fixture's host-owned reducer.
@@ -92,6 +97,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 	}, 120_000);
 
 	it("loads and retries only an injected side-effect-free reader, without replaying a hook", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-injected-");
 		registerFoldedCards();
 		const reducer = { ...foldedCardsReducer, id: "fixture.resume-injected.cards" };
@@ -141,6 +147,11 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 	}, 120_000);
 
 	it("loads before the first undeclared hook and before a changed declaration can cause a side effect", async () => {
+		// The subject is the record this open takes and the admission that refuses it: with the read from the cut on
+		// the open is bounded, and the complete history is loaded before the first undeclared hook runs and before a
+		// changed declaration can cause a side effect (INFRA-9191 review).
+		using _cut = readFromCutInThisCase();
+		using suffix = countSuffixReads();
 		using dir = TempDir.createSync("@omp-resume-hooks-");
 		const reducer = { ...foldedCardsReducer, id: "fixture.resume-changed.cards" };
 		let declare = true;
@@ -165,10 +176,16 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 			observations.length = 0;
 			declare = changed;
 			version = reducer.version + (changed ? 1 : 0);
+			const before = suffix.count;
 			const opened = await openAgentSession(fixture.file, dir.path(), new FileSessionStorage(), {
 				extensions: [extension],
 			});
+			const reads = suffix.count - before;
 			try {
+				// The open read windows back from the end to find the cut; a whole open reads none.
+				expect(reads).toBeGreaterThan(0);
+				// The one transcript load of the open read from the cut; the admission loads the rest after it.
+				expect(opened.path).toBe("partial");
 				if (changed) expect(opened.manager.isHistoryLoaded()).toBe(true);
 				await start(opened);
 				expect(observations).toEqual([true]);
@@ -186,6 +203,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 	}, 120_000);
 
 	it("restores host-owned autoresearch state through a real partial SDK open and preserves the first request", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-autoresearch-");
 		const previousDbDir = process.env.OMP_AUTORESEARCH_DB_DIR;
 		process.env.OMP_AUTORESEARCH_DB_DIR = dir.join("autoresearch-db");
@@ -259,6 +277,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 	}, 120_000);
 
 	it("restores the image-drop journal across branches and compactions without loading older entries", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-image-drops-");
 		registerFoldedCards();
 		const undo = deterministic();
@@ -312,6 +331,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 	}, 120_000);
 
 	it("keeps a real resumed SDK session partial through a turn that runs one real subagent", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-task-");
 		registerFoldedCards();
 		await Bun.write(

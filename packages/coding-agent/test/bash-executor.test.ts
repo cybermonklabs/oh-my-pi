@@ -916,6 +916,53 @@ exit 64
 		expect(() => process.kill(pid, "SIGKILL")).not.toThrow();
 	});
 
+	it("keeps the notice of an earlier command's killed job out of a later command's output", async () => {
+		if (process.platform === "win32") {
+			return;
+		}
+
+		// A persistent session of its own: the shared one may hold other tests' jobs.
+		const sessionKey = `earlier-job-notice-${process.pid}-${Date.now()}`;
+		const sleepBin = $which("sleep");
+		if (!sleepBin) throw new Error("sleep executable not found");
+		const run = (command: string) => executeBash(command, { cwd: tempDir, timeout: 30_000, sessionKey });
+		const job = `${shellQuote(sleepBin)} 30 >/dev/null 2>&1 &`;
+		// Only ESRCH means the pid is gone; EPERM names a live process of another user.
+		const gone = (pid: number) => {
+			try {
+				process.kill(pid, 0);
+				return false;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException).code === "ESRCH";
+			}
+		};
+		try {
+			const pid = Number.parseInt((await run(`${job} echo $!`)).output.trim(), 10);
+			expect(pid).toBeGreaterThan(0);
+			process.kill(pid, "SIGKILL");
+			// The idle shell reaps it; until then the pid names a zombie.
+			await pollUntil(() => gone(pid), Date.now() + 60_000);
+			expect(gone(pid)).toBe(true);
+
+			expect((await run("echo done")).output.trim()).toBe("done");
+
+			// The control: a command's own job that a signal killed keeps its notice.
+			const own = await run(
+				`${job} p=$!; kill -9 $p; while kill -0 $p 2>/dev/null; do sleep 0.01; done\necho after`,
+			);
+			expect(own.output).toContain(" Killed ");
+			expect(own.output.trim().endsWith("after")).toBe(true);
+
+			// The minimizer runs this command as several scripts; the job is still its own.
+			expect((await run(`start_job() { ${job} p=$!; }`)).exitCode).toBe(0);
+			const chained = await run('start_job; kill -9 "$p"; wait "$p"; echo done');
+			expect(chained.output).toContain(" Killed ");
+			expect(chained.output.trim().endsWith("done")).toBe(true);
+		} finally {
+			releaseShellSessions(sessionKey);
+		}
+	});
+
 	it("times out before follow-up output", async () => {
 		if (process.platform === "win32") {
 			return;

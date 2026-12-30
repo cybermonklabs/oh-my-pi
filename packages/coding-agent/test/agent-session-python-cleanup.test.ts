@@ -12,6 +12,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { scopeInMemorySettingsForSuite } from "./helpers/settings-test-state";
 
 const OK_EXECUTION = { status: "ok", cancelled: false, timedOut: false, stdinRequested: false } as const;
 
@@ -74,6 +75,17 @@ class FakeKernel {
 		return { confirmed: true };
 	});
 }
+
+/**
+ * Serves `kernel` from `PythonKernel.start`. A real start returns a new process, so the double refuses
+ * to hand out a kernel that was shut down: the executor would replace it at once, forever, on
+ * microtasks that no test timeout can interrupt.
+ */
+const serveKernel = (kernel: FakeKernel) =>
+	vi.spyOn(pythonKernel.PythonKernel, "start").mockImplementation(async () => {
+		if (!kernel.alive) throw new Error("FakeKernel start: the kernel to serve was already shut down");
+		return kernel as unknown as PythonKernelInstance;
+	});
 
 const getModel = () => {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -172,6 +184,8 @@ const createMockKernel = () => {
 };
 
 describe("AgentSession python cleanup", () => {
+	scopeInMemorySettingsForSuite();
+
 	const tempDirs: TempDir[] = [];
 	let originalNullPrompt: string | undefined;
 
@@ -361,9 +375,7 @@ describe("AgentSession python cleanup", () => {
 		kernel.blockedExecutionStarted = () => blockedExecutionStarted.resolve();
 		kernel.blockedExecutionReject = error => blockedExecution.reject(error);
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		const startSpy = vi
-			.spyOn(pythonKernel.PythonKernel, "start")
-			.mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		const startSpy = serveKernel(kernel);
 		const firstSession = await createSession(tempDir, cwd);
 		const secondSession = await createSession(tempDir, cwd);
 		expect(startSpy).toHaveBeenCalledTimes(0);
@@ -376,6 +388,10 @@ describe("AgentSession python cleanup", () => {
 				firstExecutionSettled = true;
 			});
 			await blockedExecutionStarted.promise;
+			// The second session becomes a kernel owner only after its call's asynchronous setup. Run its
+			// cell before the first session starts disposing, so that release finds the kernel shared and
+			// the first cell is released well inside the disposal drain deadline.
+			await secondSession.executePython("print('second')");
 
 			const disposeFirst = firstSession.dispose().then(() => {
 				expect(blockedExecutionSettled).toBe(true);
@@ -386,17 +402,10 @@ describe("AgentSession python cleanup", () => {
 			expect(firstDisposed).toBe(false);
 			expect(blockedExecutionSettled).toBe(false);
 			expect(firstExecutionSettled).toBe(false);
-
-			const secondExecution = secondSession.executePython("print('second')");
-			await Bun.sleep(0);
-
-			expect(firstDisposed).toBe(false);
-			expect(blockedExecutionSettled).toBe(false);
-			expect(firstExecutionSettled).toBe(false);
 			expect(kernel.shutdownCalls).toBe(0);
 
 			blockedExecution.resolve(OK_EXECUTION);
-			await Promise.all([observedFirstExecution, secondExecution, disposeFirst]);
+			await Promise.all([observedFirstExecution, disposeFirst]);
 
 			expect(startSpy).toHaveBeenCalledTimes(1);
 			expect(kernel.shutdownCalls).toBe(0);
@@ -492,9 +501,7 @@ describe("AgentSession python cleanup", () => {
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
 		const sleepSpy = vi.spyOn(Bun, "sleep").mockResolvedValue(undefined);
 
-		const startSpy = vi
-			.spyOn(pythonKernel.PythonKernel, "start")
-			.mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		const startSpy = serveKernel(kernel);
 
 		const firstSession = await createSession(tempDir, cwd);
 		const secondSession = await createSession(tempDir, cwd);
@@ -745,7 +752,7 @@ describe("AgentSession python cleanup", () => {
 		};
 
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		vi.spyOn(pythonKernel.PythonKernel, "start").mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		serveKernel(kernel);
 
 		const session = await createSession(tempDir, cwd);
 

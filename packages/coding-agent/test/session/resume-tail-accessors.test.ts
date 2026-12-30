@@ -17,6 +17,10 @@ import {
 	registerFoldedCards,
 	REOPEN_IDS,
 } from "./resume-tail-fixture";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 // These readers expose header/runtime metadata, not answers derived from entry history.
 const METADATA: Record<string, true> = {
@@ -105,6 +109,7 @@ const REDUCED: Record<string, Read> = {
 
 describe("partial session entry-accessor census", () => {
 	it("exercises every runtime entry reader against a full open and fences older-history queries", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-accessors-");
 		const undo = deterministic();
 		const fixture = await generateEveryKindSession(dir.path());
@@ -181,6 +186,7 @@ describe("partial session entry-accessor census", () => {
 	}, 120_000);
 
 	it("keeps cloned managers partial and independently loads their older entries", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-clone-");
 		const undo = deterministic();
 		const fixture = await generateEveryKindSession(dir.path());
@@ -206,6 +212,7 @@ describe("partial session entry-accessor census", () => {
 	}, 120_000);
 
 	it("applies the same fence to the actual extension session handle", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-handle-");
 		registerFoldedCards();
 		const undo = deterministic();

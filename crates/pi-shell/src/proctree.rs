@@ -556,8 +556,40 @@ mod platform {
 	/// its status. `None` when the answer may be wrong: `/proc` could not be
 	/// listed, or a process's stat file could not be read for a reason other
 	/// than the process having ended (out of descriptors, say).
+	///
+	/// Where [`getpgid_answers_are_the_kernels`] holds, each process's group is
+	/// first asked of the kernel (`getpgid`, one system call). A process in
+	/// another group, or in group 0 (a group with no id in this PID namespace,
+	/// a kernel thread's for one), is passed over unread. One in `pgid`, or
+	/// one whose group the call refused, has its stat file read. Any refusal
+	/// counts as not giving the group, `ESRCH` too: a seccomp filter can
+	/// answer `ESRCH` or `EPERM` for a live process whose stat file this
+	/// process may still read and which it may still signal, and only the
+	/// stat file tells whether the process is a live member.
+	///
+	/// Where it does not hold, the thread has a seccomp filter or a tracer,
+	/// which can put any value in place of an answer: a filter can return 0
+	/// (`SECCOMP_RET_ERRNO`), and one that passes the call to a supervisor
+	/// (`SECCOMP_RET_USER_NOTIF`) another positive group. No answer is then
+	/// taken as given: every process's stat file is read. The check is read
+	/// before the first process and again after the last: when a filter, or
+	/// a tracer that is still there, came during the scan, each process
+	/// passed over has its stat file read after all. A tracer that attaches,
+	/// changes an answer and leaves between the two reads shows in neither:
+	/// the scan then passes over the member whose answer it changed, which a
+	/// scan of every stat file finds unless the tracer changes that read too.
+	///
+	/// In a debug test build, with 20,900 to 22,600 processes (15,300 to
+	/// 16,600 of them kernel threads) at a load of 690 to 730 on 288 CPUs, a
+	/// scan that asked for the group took 0.06 s to 0.08 s, and one that read
+	/// every stat file 4.5 s to 10.3 s.
 	pub fn group_has_live_member(pgid: i32) -> Option<bool> {
 		let entries = list_proc(pgid).ok()?;
+		// Read on the thread that makes the `getpgid` calls.
+		let answers_hold = getpgid_answers_are_the_kernels();
+		#[cfg(test)]
+		let answers_hold = answers_hold || super::proc_read_fault::trusts_first(pgid);
+		let mut passed_over: Vec<i32> = Vec::new();
 		let mut complete = true;
 		for entry in entries {
 			let Ok(entry) = entry else {
@@ -571,34 +603,63 @@ mod platform {
 			else {
 				continue;
 			};
-			let stat = match read_stat(pid) {
-				Ok(stat) => stat,
-				Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+			if answers_hold {
+				// SAFETY: getpgid takes a scalar and reads no caller memory.
+				let group = unsafe { libc::getpgid(pid) };
+				// A process the kernel puts in another group is not a member. A
+				// refusal (`ESRCH` included) gives no group: the stat file then
+				// says whether the process is a member.
+				if group != pgid && group >= 0 {
+					passed_over.push(pid);
 					continue;
-				},
-				Err(_) => {
-					complete = false;
-					continue;
-				},
-			};
-			// The state and the group follow the command name, which may itself
-			// hold `)`.
-			let Some(end) = stat.rfind(')') else {
-				continue;
-			};
-			let mut fields = stat[end + 1..].split_whitespace();
-			let state = fields.next();
-			let group = fields.nth(1).and_then(|field| field.parse::<i32>().ok());
-			if group != Some(pgid) || matches!(state, Some("Z" | "X")) {
-				continue;
+				}
 			}
-			// SAFETY: kill with signal 0 takes scalars and only checks that the
-			// process exists and may be signalled.
-			if unsafe { libc::kill(pid, 0) } == 0 {
-				return Some(true);
+			match live_member(pid, pgid) {
+				Some(true) => return Some(true),
+				Some(false) => {},
+				None => complete = false,
+			}
+		}
+		// A filter or a tracer that came during the scan (a filter another
+		// thread put on this one with `SECCOMP_FILTER_FLAG_TSYNC`, say) could
+		// have put a value in place of an answer taken as given.
+		if !passed_over.is_empty() && !getpgid_answers_are_the_kernels() {
+			for pid in passed_over {
+				match live_member(pid, pgid) {
+					Some(true) => return Some(true),
+					Some(false) => {},
+					None => complete = false,
+				}
 			}
 		}
 		complete.then_some(false)
+	}
+
+	/// Whether `pid`'s stat file shows a process of group `pgid` that has not
+	/// ended and that this process may signal. `None` when the file could not
+	/// be read for a reason other than the process having ended.
+	fn live_member(pid: i32, pgid: i32) -> Option<bool> {
+		let stat = match read_stat(pid) {
+			Ok(stat) => stat,
+			Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+				return Some(false);
+			},
+			Err(_) => return None,
+		};
+		// The state and the group follow the command name, which may itself
+		// hold `)`.
+		let Some(end) = stat.rfind(')') else {
+			return Some(false);
+		};
+		let mut fields = stat[end + 1..].split_whitespace();
+		let state = fields.next();
+		let group = fields.nth(1).and_then(|field| field.parse::<i32>().ok());
+		if group != Some(pgid) || matches!(state, Some("Z" | "X")) {
+			return Some(false);
+		}
+		// SAFETY: kill with signal 0 takes scalars and only checks that the
+		// process exists and may be signalled.
+		Some(unsafe { libc::kill(pid, 0) } == 0)
 	}
 
 	/// `/proc/<pid>/stat`. A test can make the read fail for one process.
@@ -610,6 +671,38 @@ mod platform {
 		read_lossy(format!("/proc/{pid}/stat"))
 	}
 
+	/// Whether the `getpgid` answers on this thread are the kernel's own: the
+	/// thread has no seccomp filter and no tracer (`Seccomp: 0` and
+	/// `TracerPid: 0` in `/proc/thread-self/status`). `false` when that file
+	/// cannot be read or lacks either field.
+	///
+	/// A filter can make the call fail with any errno or return 0 in its
+	/// place (`SECCOMP_RET_ERRNO`). A filter that passes the call to a
+	/// supervisor (`SECCOMP_RET_USER_NOTIF`), and a tracer, can make it
+	/// return any value. A tracer that came and left between two reads of
+	/// this file shows in neither, and a tracer that has no pid in the pid
+	/// namespace of this `/proc` (one in an ancestor namespace) shows as
+	/// `TracerPid: 0`.
+	pub(super) fn getpgid_answers_are_the_kernels() -> bool {
+		read_lossy("/proc/thread-self/status").is_ok_and(|status| no_filter_and_no_tracer(&status))
+	}
+
+	/// Whether a status file's text says `Seccomp: 0` and `TracerPid: 0`.
+	/// The last line of each field is the kernel's, as for `traced`: gVisor
+	/// writes the thread's name, the first line, as it is, so a name that
+	/// holds a newline can write a field line of its own before the real one
+	/// (Linux escapes the newline).
+	pub(super) fn no_filter_and_no_tracer(status: &str) -> bool {
+		let field = |name: &str| {
+			status
+				.lines()
+				.rev()
+				.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+				.map(str::trim)
+		};
+		field("Seccomp") == Some("0") && field("TracerPid") == Some("0")
+	}
+
 	/// `path` read whole, with bytes that are not UTF-8 replaced. A process's
 	/// name (`comm`) may hold any bytes: the kernel cuts it at 15 bytes, inside
 	/// a character too, and writes it into `stat` and `status` unescaped. A
@@ -618,11 +711,16 @@ mod platform {
 		fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 	}
 
-	/// The entries of `/proc`. A test can make the listing fail for one group.
+	/// The entries of `/proc`. A test can make the listing fail for one group,
+	/// or each listing for one group slow.
 	fn list_proc(pgid: i32) -> std::io::Result<fs::ReadDir> {
 		#[cfg(test)]
 		if super::proc_read_fault::fails(pgid) {
 			return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+		}
+		#[cfg(test)]
+		if let Some(delay) = super::proc_read_fault::slow(pgid) {
+			std::thread::sleep(delay);
 		}
 		#[cfg(not(test))]
 		let _ = pgid;
@@ -1267,6 +1365,33 @@ impl Process {
 	/// that left the group (`setsid`, `setpgid`) is reached by neither; a
 	/// subreaper reaches it. Without `group`, a child forked during the grace
 	/// period by a process that then exited still outlives the termination.
+	///
+	/// Each wait ends at its bound by the clock, the time its checks take
+	/// counted: the call returns within `graceful_ms` and `timeout_ms`, plus
+	/// its walks, and past each bound up to one tick's checks, plus the
+	/// wait's first look when that alone outlasts the bound. It walks the
+	/// tree before each wave, and the hard wave also walks the tree of each
+	/// process the polite wave signalled that still runs and has left the
+	/// root's tree. In group mode a tick's checks are a scan of the process
+	/// table: one `getpgid` per process, and a stat read of each member and of
+	/// each process whose group `getpgid` does not give (0.18 s to 0.25 s for
+	/// 23,600 processes at a load of about 1,900 on 288 CPUs, and 0.05 s to
+	/// 0.07 s for 16,000 at a load of about 800, in a debug test build). On a
+	/// thread with a seccomp filter or a tracer, each kernel thread adds a
+	/// stat read (7.0 s to 8.9 s for 10,000 of them there). The scheduler can
+	/// add its own delay to any of these. The walks of a tree whose processes
+	/// stop at once took 0 ms to 13 ms at 23,600 processes; their own waits
+	/// are bounded as said above. Each wait with a positive bound looks at the
+	/// group at least once, and in the hard wave each look that
+	/// finds a live member sends the group the KILL again: a first look that
+	/// finds the tree ended does so at once (that look is a scan, which can
+	/// use up the whole timeout), and when the bound passes before any look at
+	/// the group, one last look runs after it. A zero `timeout_ms` only looks.
+	/// `false` means the hard wait's last look did not see the tree, and with
+	/// `group` the group, ended: a process still ran, or the group could not
+	/// be read. A member that dies of the KILL after that look returns `false`
+	/// too. `true` can come past the bound, when a look that ran late finds
+	/// them ended.
 	pub async fn terminate_tree(
 		&self,
 		group: bool,
@@ -2007,12 +2132,14 @@ mod wave_hook {
 }
 
 /// Lets a test make the listing of `/proc` fail for the group scan of one
-/// process group, or the read of one process's stat file fail.
+/// process group, make each group scan of one group slow, or make the read of
+/// one process's stat file fail.
 #[cfg(all(test, target_os = "linux"))]
 mod proc_read_fault {
 	use std::{
-		collections::HashSet,
+		collections::{HashMap, HashSet},
 		sync::{LazyLock, Mutex},
+		time::Duration,
 	};
 
 	static FAILING: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(Mutex::default);
@@ -2025,6 +2152,32 @@ mod proc_read_fault {
 		FAILING.lock().expect("faults").contains(&pgid)
 	}
 
+	static SLOW: LazyLock<Mutex<HashMap<i32, Duration>>> = LazyLock::new(Mutex::default);
+
+	/// Each group scan of `pgid` takes `delay` longer, as a scan of a large
+	/// process table on a loaded machine does (one that read every process's
+	/// stat file took 0.2 s to 3.0 s for about 24,000 processes at a load of
+	/// about 1,900 on 288 CPUs), until the returned guard is dropped: a later
+	/// test whose group gets the same id scans at full speed.
+	pub fn set_slow(pgid: i32, delay: Duration) -> Slow {
+		SLOW.lock().expect("faults").insert(pgid, delay);
+		Slow(pgid)
+	}
+
+	/// Keeps the scans of one group slow while it lives ([`set_slow`]).
+	#[must_use = "the scans are slow only while the guard lives"]
+	pub struct Slow(i32);
+
+	impl Drop for Slow {
+		fn drop(&mut self) {
+			SLOW.lock().expect("faults").remove(&self.0);
+		}
+	}
+
+	pub fn slow(pgid: i32) -> Option<Duration> {
+		SLOW.lock().expect("faults").get(&pgid).copied()
+	}
+
 	static STAT: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(Mutex::default);
 
 	pub fn set_stat(pid: i32) {
@@ -2033,6 +2186,31 @@ mod proc_read_fault {
 
 	pub fn stat_fails(pid: i32) -> bool {
 		STAT.lock().expect("faults").contains(&pid)
+	}
+
+	static TRUST_FIRST: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(Mutex::default);
+
+	/// The first status read of each group scan of `pgid` holds, whatever
+	/// filter the thread has, as if the filter came after it (as one another
+	/// thread puts on with `SECCOMP_FILTER_FLAG_TSYNC` can): the read after
+	/// the last process is the real one. Until the returned guard is dropped.
+	pub fn trust_first(pgid: i32) -> TrustFirst {
+		TRUST_FIRST.lock().expect("faults").insert(pgid);
+		TrustFirst(pgid)
+	}
+
+	/// Keeps [`trust_first`] for one group while it lives.
+	#[must_use = "the first read holds only while the guard lives"]
+	pub struct TrustFirst(i32);
+
+	impl Drop for TrustFirst {
+		fn drop(&mut self) {
+			TRUST_FIRST.lock().expect("faults").remove(&self.0);
+		}
+	}
+
+	pub fn trusts_first(pgid: i32) -> bool {
+		TRUST_FIRST.lock().expect("faults").contains(&pgid)
 	}
 }
 
@@ -2096,6 +2274,20 @@ fn tree_ended(root: &Process, descendants: &[Process]) -> bool {
 			.all(|process| process.status() != ProcessStatus::Running)
 }
 
+/// Waits until the root, the descendants and, with `group`, the group have
+/// ended: `Ok(true)` once they have, `Ok(false)` once `timeout` has passed.
+///
+/// The bound is kept by the clock, not by the sleeps: each tick's checks take
+/// time too, a scan of the process table for a group, and on a loaded machine
+/// with a large process table those scans took many times the sleeps (a 2 s
+/// bound held for 10 s to 57 s). The wait returns at most one tick's checks
+/// after its bound, plus its first look when that alone outlasts the bound.
+///
+/// With `group` and a positive (or no) timeout, the wait looks at the group
+/// at least once, and each look that finds a live member sends it `resend`:
+/// when the bound passes before any look at the group (a first look that
+/// took the whole bound, a slow scheduler), one last look runs after it. A
+/// zero timeout only looks, and only when the tree has ended.
 async fn wait_for_exit(
 	root: &Process,
 	descendants: &[Process],
@@ -2103,9 +2295,25 @@ async fn wait_for_exit(
 	timeout: Option<Duration>,
 	ct: CancelToken,
 ) -> Result<bool> {
+	// A bound past what the clock can hold is no bound.
+	let deadline = timeout.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+	let remaining =
+		|| deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+	let positive = timeout.is_none_or(|limit| !limit.is_zero());
+	// Whether a look at the group has run (each one with its resend).
+	let mut looked = false;
 	ct.heartbeat()?;
-	if tree_ended(root, descendants) && group.is_none_or(|group| !group_alive(group.pgid)) {
-		return Ok(true);
+	if tree_ended(root, descendants) {
+		looked = true;
+		let Some(GroupWait { pgid, resend }) = group.filter(|group| group_alive(group.pgid)) else {
+			return Ok(true);
+		};
+		// A member is left. Send its signal again now, as each tick does: on a
+		// large process table this scan can take the whole bound, and the loop
+		// below would then run no tick.
+		if let Some(signal) = resend.filter(|_| positive) {
+			let _ = kill_process_group(pgid, signal);
+		}
 	}
 
 	// A lone process is awaited through the OS exit notification. Polling woke
@@ -2113,24 +2321,27 @@ async fn wait_for_exit(
 	// their whole life. Trees and groups still poll: their membership changes.
 	if descendants.is_empty()
 		&& group.is_none()
-		&& let Some(result) = wait_for_root_exit(root, timeout, &ct).await
+		&& let Some(result) = wait_for_root_exit(root, remaining(), &ct).await
 	{
 		return result;
 	}
 
 	let poll_interval = Duration::from_millis(50);
-	let mut elapsed = Duration::ZERO;
-	while timeout.is_none_or(|limit| elapsed < limit) {
-		let sleep_for =
-			timeout.map_or(poll_interval, |limit| limit.saturating_sub(elapsed).min(poll_interval));
-		if sleep_for.is_zero() {
+	loop {
+		let sleep_for = remaining().map_or(poll_interval, |rest| rest.min(poll_interval));
+		// The bound has passed. A positive one still gets its look at the
+		// group, as at the base, where each timeout took at least one tick.
+		let last = sleep_for.is_zero();
+		if last && (!positive || looked || group.is_none()) {
 			break;
 		}
 		ct.heartbeat()?;
-		tokio::time::sleep(sleep_for).await;
-		elapsed += sleep_for;
+		if !last {
+			tokio::time::sleep(sleep_for).await;
+		}
 
 		let group_left = group.filter(|group| group_alive(group.pgid));
+		looked = true;
 		if tree_ended(root, descendants) && group_left.is_none() {
 			return Ok(true);
 		}
@@ -2138,6 +2349,9 @@ async fn wait_for_exit(
 		// can be reused.
 		if let Some(GroupWait { pgid, resend: Some(signal) }) = group_left {
 			let _ = kill_process_group(pgid, signal);
+		}
+		if last {
+			break;
 		}
 	}
 
@@ -2631,7 +2845,7 @@ mod tests {
 
 	/// `wait_for_exit` on a lone process resolves when it exits, reports a
 	/// timeout as `false`, and surfaces cancellation as an abort error.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn wait_for_exit_resolves_times_out_and_aborts() {
 		use std::{process::Command, task::Poll};
 
@@ -3206,7 +3420,7 @@ mod tests {
 	/// masks are shown (gVisor) the walk steps nothing, and this is a stated
 	/// limit.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_steps_a_process_that_blocks_the_signal() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -3230,7 +3444,7 @@ mod tests {
 	/// with it. The time it then waits for a CPU, however long a loaded
 	/// machine makes it, spends none.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_steps_a_process_through_a_sleep_before_its_fork() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -3258,7 +3472,7 @@ mod tests {
 	/// ends, which a loaded machine can put past the grace period, and a root
 	/// killed before its handler forked would leave nothing to test.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_child_a_term_handler_forks() {
 		use std::{
 			io::{BufRead, BufReader},
@@ -3320,7 +3534,7 @@ mod tests {
 	/// may run it only after the grace period, and a root killed before it
 	/// forked would leave nothing to test.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_child_forked_by_a_process_that_blocks_term() {
 		use std::os::fd::AsRawFd;
 
@@ -3357,7 +3571,7 @@ mod tests {
 	/// hook asks the root to fork in exactly that gap, then waits until it has
 	/// forked or reads stopped; no such child may be left running.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_leaves_no_child_forked_after_the_walk() {
 		use std::{
 			io::Write,
@@ -3421,7 +3635,7 @@ mod tests {
 	/// runs its handler at once, instead of waiting stopped for the hard
 	/// wave's kill.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_resumes_the_processes_it_stopped() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -3514,7 +3728,7 @@ mod tests {
 	/// member, the caller included, as another member is reaped. The hook
 	/// looks at the tree between the walk and the signal.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_stops_no_process_of_the_callers_group() {
 		use std::{
 			process::Command,
@@ -3571,7 +3785,7 @@ mod tests {
 	/// root that has not stopped only when the walk's wait on it ended at that
 	/// blocked bound, as the walk's counters at the signal show.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_waits_until_the_tree_has_stopped() {
 		use std::{
 			os::unix::process::CommandExt,
@@ -3631,7 +3845,7 @@ mod tests {
 	/// and leaves nothing stopped: the tree ends of the TERM, or of the KILL
 	/// that follows it at once.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_sends_the_polite_wave_when_already_cancelled() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3661,7 +3875,7 @@ mod tests {
 	/// wave's TERM, so the grace wait is the first to see it; the grace period
 	/// is 60 s, and the child must be gone within the 10 s the test waits.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_token_that_fires_in_the_grace_period_still_sends_the_kill() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3705,7 +3919,7 @@ mod tests {
 	/// call returns. Without the bound the polite walk never ended, and no
 	/// signal was sent.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_reads_a_process_that_never_stops_once_its_bound_has_passed() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -3755,7 +3969,7 @@ mod tests {
 	/// two ends it is a race, and the test asserts only that it is dead of
 	/// one of them.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_fired_token_ends_the_walks_waits_and_the_term_is_still_sent() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -3836,7 +4050,7 @@ mod tests {
 	/// blocked, and the hard wave's KILL ends it; the hard wave reads it as
 	/// it is.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_ends_the_steps_of_a_process_that_never_runs_at_their_bound() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -3870,7 +4084,7 @@ mod tests {
 	/// still runs. A child that ignores TERM outlives its parent's TERM and
 	/// moves to init, where no walk from the root reaches it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_term_ignoring_child_its_parent_left() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3904,7 +4118,7 @@ mod tests {
 	/// A child that was stopped before the walk, and ignores TERM, is neither
 	/// resumed by the walk nor left running: the hard wave kills it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_stopped_child_its_parent_left() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3957,7 +4171,7 @@ mod tests {
 	/// ended through the group: the grace wait lasts while the group holds a
 	/// live member, and the hard wave's group KILL reaches it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_a_member_that_left_the_tree() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4008,9 +4222,9 @@ mod tests {
 	/// was forked (seen under gVisor; Linux does not let a group signal miss
 	/// a concurrent fork).
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_a_member_that_joins_after_the_kill() {
-		ends_a_member_that_joins_after_the_kill(false).await;
+		ends_a_member_that_joins_after_the_kill(false, false).await;
 	}
 
 	/// The same with a member whose name is not UTF-8: the group wait's scan
@@ -4018,9 +4232,140 @@ mod tests {
 	/// read the group as empty, stop sending the KILL, and return `true`
 	/// while it runs.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_a_non_utf8_named_member_that_joins_after_the_kill() {
-		ends_a_member_that_joins_after_the_kill(true).await;
+		ends_a_member_that_joins_after_the_kill(true, false).await;
+	}
+
+	/// The same when the hard wait's first look finds the late member with a
+	/// scan that takes longer than the whole hard timeout (as one of a large
+	/// process table can): the KILL is still sent to the group again. The
+	/// root has ended before the wait, so that first look is a scan; with the
+	/// KILL sent again only on a tick after a sleep, a first look that used up
+	/// the bound left no tick, and the member ran on.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_in_group_mode_ends_a_late_member_its_hard_waits_first_slow_scan_finds() {
+		ends_a_member_that_joins_after_the_kill(false, true).await;
+	}
+
+	/// Spawns `sleep 1000` as the leader of a process group of its own and
+	/// pins it.
+	#[cfg(target_os = "linux")]
+	fn spawn_sleep_in_own_group() -> (std::process::Child, Process) {
+		use std::{os::unix::process::CommandExt, process::Command};
+
+		let child = Command::new("sleep")
+			.arg("1000")
+			.process_group(0)
+			.spawn()
+			.expect("spawn sleep");
+		let process =
+			Process::from_pid(i32::try_from(child.id()).expect("pid fits in i32")).expect("pin sleep");
+		(child, process)
+	}
+
+	/// Waits up to `patience` for `child` to end; its exit status, if it did.
+	#[cfg(target_os = "linux")]
+	fn ended_within(
+		child: &mut std::process::Child,
+		patience: std::time::Duration,
+	) -> Option<std::process::ExitStatus> {
+		let since = std::time::Instant::now();
+		loop {
+			if let Some(status) = child.try_wait().expect("poll the child") {
+				return Some(status);
+			}
+			if since.elapsed() >= patience {
+				return None;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	}
+
+	/// A hard wait with a positive timeout looks at the group at least once,
+	/// and sends the group its KILL again when a member is left, also when a
+	/// tracked process still reads as running at the first look and that
+	/// look uses the whole bound: here the root has ended, and the look reads
+	/// 100,000 ended handles before the one tracked process that still runs,
+	/// against a 1 ms bound, as a large tree or a stalled scheduler would. At
+	/// 9ae88b95 every positive timeout took one tick, and each tick looked at
+	/// the group; with only the deadline, a first look that used up the
+	/// bound ran no tick and never looked at the group, so an untracked
+	/// member that joined after the KILL ran on.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_positive_hard_wait_looks_at_the_group_when_its_first_look_uses_the_bound() {
+		use std::os::unix::process::ExitStatusExt;
+
+		let bound = std::time::Duration::from_millis(1);
+		let (mut root, root_process) = spawn_sleep_in_own_group();
+		let _root_group = GroupGuard(root_process.pid());
+		// SAFETY: kill takes scalars; the root is this process's own child.
+		unsafe { libc::kill(root_process.pid(), libc::SIGKILL) };
+		wait_until("the root ends", || thread_state(root_process.pid()) == Some('Z'));
+		let (mut tracked, tracked_process) = spawn_sleep_in_own_group();
+		let _tracked_group = GroupGuard(tracked_process.pid());
+		let (mut member, member_process) = spawn_sleep_in_own_group();
+		let _member_group = GroupGuard(member_process.pid());
+		let mut descendants = vec![root_process.clone(); 100_000];
+		descendants.push(tracked_process.clone());
+		let look = std::time::Instant::now();
+		let ended = tree_ended(&root_process, &descendants);
+		let look = look.elapsed();
+		assert!(!ended && look > bound, "the premise: a first look of {look:?} sees a running tree");
+
+		let exited = wait_for_exit(
+			&root_process,
+			&descendants,
+			Some(GroupWait { pgid: member_process.pid(), resend: Some(KILL_SIGNAL) }),
+			Some(bound),
+			CancelToken::default(),
+		)
+		.await
+		.expect("wait");
+		let member_status = ended_within(&mut member, std::time::Duration::from_secs(2));
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		let _ = tracked.kill();
+		let _ = reap(&mut tracked);
+		let _ = reap(&mut root);
+		assert!(!exited, "a tracked process still runs: the tree is not gone");
+		assert_eq!(
+			member_status.and_then(|status| status.signal()),
+			Some(libc::SIGKILL),
+			"the group's member got no KILL: the wait never looked at the group"
+		);
+	}
+
+	/// A hard wait with a zero timeout only looks: it sends the group no
+	/// signal, as at 9ae88b95, though a member is left.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_zero_hard_wait_sends_the_group_no_signal() {
+		let (mut root, root_process) = spawn_sleep_in_own_group();
+		let _root_group = GroupGuard(root_process.pid());
+		// SAFETY: kill takes scalars; the root is this process's own child.
+		unsafe { libc::kill(root_process.pid(), libc::SIGKILL) };
+		wait_until("the root ends", || thread_state(root_process.pid()) == Some('Z'));
+		let (mut member, member_process) = spawn_sleep_in_own_group();
+		let _member_group = GroupGuard(member_process.pid());
+
+		let exited = wait_for_exit(
+			&root_process,
+			&[],
+			Some(GroupWait { pgid: member_process.pid(), resend: Some(KILL_SIGNAL) }),
+			Some(std::time::Duration::ZERO),
+			CancelToken::default(),
+		)
+		.await
+		.expect("wait");
+		let member_status = ended_within(&mut member, std::time::Duration::from_millis(500));
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		let _ = reap(&mut root);
+		assert!(!exited, "the group holds a live member: it is not gone");
+		assert!(member_status.is_none(), "a zero timeout signalled the group: {member_status:?}");
 	}
 
 	/// The group scan counts a live member whose name is not UTF-8, here the
@@ -4037,10 +4382,671 @@ mod tests {
 		);
 	}
 
-	/// [`terminate_in_group_mode_ends_a_member_that_joins_after_the_kill`],
-	/// with the member named [`NON_UTF8_NAME`] when `non_utf8_name`.
+	/// A seccomp program that gives `getpgid` of `pid` the action `action` and
+	/// lets every other call through.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn getpgid_program(pid: i32, action: u32) -> [libc::sock_filter; 8] {
+		#[cfg(target_arch = "x86_64")]
+		const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+		#[cfg(target_arch = "aarch64")]
+		const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+		let statement = |code: u32, k: u32| libc::sock_filter {
+			code: u16::try_from(code).unwrap(),
+			jt: 0,
+			jf: 0,
+			k,
+		};
+		let load = |at: usize| {
+			statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, u32::try_from(at).unwrap())
+		};
+		// Equal to `k`: on to the next instruction. Anything else: over `skip`.
+		let unless = |k: u32, skip: u8| libc::sock_filter {
+			jf: skip,
+			..statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, k)
+		};
+		let low_word = if cfg!(target_endian = "big") { 4 } else { 0 };
+		[
+			load(std::mem::offset_of!(libc::seccomp_data, arch)),
+			unless(ARCH, 5),
+			load(std::mem::offset_of!(libc::seccomp_data, nr)),
+			unless(u32::try_from(libc::SYS_getpgid).unwrap(), 3),
+			load(std::mem::offset_of!(libc::seccomp_data, args) + low_word),
+			unless(u32::try_from(pid).unwrap(), 1),
+			statement(libc::BPF_RET | libc::BPF_K, action),
+			statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
+		]
+	}
+
+	/// Puts a seccomp filter on the calling thread, and on it alone, that
+	/// answers `getpgid` of `pid` with `errno` and lets every other call
+	/// through, as a sandbox's system call filter may answer for a process it
+	/// hides. An `errno` of 0 (`SECCOMP_RET_ERRNO | 0`) makes the call return
+	/// 0 in place of the group. The filter lasts as long as the thread, so the
+	/// caller runs this on a thread of its own. It then checks that the filter
+	/// took: `getpgid` of `pid` gives the filter's answer, and that of this
+	/// process still works.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn answer_getpgid_on_this_thread(pid: i32, errno: libc::c_int) {
+		let mut program =
+			getpgid_program(pid, libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap());
+		let filter = libc::sock_fprog {
+			len:    u16::try_from(program.len()).unwrap(),
+			filter: program.as_mut_ptr(),
+		};
+		// SAFETY: `no_new_privs` and a filter for this thread alone, from a
+		// program the kernel copies and that outlives the call.
+		unsafe {
+			assert_eq!(
+				libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+				0,
+				"no_new_privs: {}",
+				std::io::Error::last_os_error()
+			);
+			assert_eq!(
+				libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const filter),
+				0,
+				"the seccomp filter: {}",
+				std::io::Error::last_os_error()
+			);
+		}
+		// SAFETY: getpgid takes a scalar and reads no caller memory.
+		let answer = unsafe { libc::getpgid(pid) };
+		if errno == 0 {
+			assert_eq!(answer, 0, "the filter does not make getpgid of {pid} return 0");
+		} else {
+			assert_eq!(
+				(answer, std::io::Error::last_os_error().raw_os_error()),
+				(-1, Some(errno)),
+				"the filter does not refuse getpgid of {pid}"
+			);
+		}
+		// SAFETY: as above.
+		assert!(unsafe { libc::getpgid(0) } > 0, "the filter answers getpgid of this process too");
+	}
+
+	/// Whether this process runs under gVisor: the release uname(2) gives
+	/// ends in `-gvisor`, as pi-vfs's `on_gvisor` reads it.
 	#[cfg(target_os = "linux")]
-	async fn ends_a_member_that_joins_after_the_kill(non_utf8_name: bool) {
+	fn on_gvisor() -> bool {
+		let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+		// SAFETY: uname fills the struct it is handed, which outlives the call.
+		if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+			return false;
+		}
+		// SAFETY: uname succeeded, so it filled the struct.
+		let name = unsafe { name.assume_init() };
+		// SAFETY: uname's `release` is a NUL-terminated string in the struct.
+		let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+		release.to_bytes().ends_with(b"-gvisor")
+	}
+
+	/// Puts `program` on the calling thread, and on it alone, with
+	/// `SECCOMP_FILTER_FLAG_NEW_LISTENER`: the supervisor's descriptor, or
+	/// the errno of the refusal.
+	#[cfg(target_os = "linux")]
+	fn filter_with_a_listener(
+		program: &mut [libc::sock_filter],
+	) -> Result<std::os::fd::OwnedFd, libc::c_int> {
+		use std::os::fd::FromRawFd;
+
+		let filter = libc::sock_fprog {
+			len:    u16::try_from(program.len()).unwrap(),
+			filter: program.as_mut_ptr(),
+		};
+		// SAFETY: `no_new_privs` and a filter for this thread alone, from a
+		// program the kernel copies and that outlives the call.
+		unsafe {
+			assert_eq!(
+				libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+				0,
+				"no_new_privs: {}",
+				std::io::Error::last_os_error()
+			);
+			let fd = libc::syscall(
+				libc::SYS_seccomp,
+				libc::SECCOMP_SET_MODE_FILTER,
+				libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+				&raw const filter,
+			);
+			if fd < 0 {
+				return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+			}
+			// SAFETY: the call returned a new descriptor, owned from here on.
+			Ok(std::os::fd::OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()))
+		}
+	}
+
+	/// Whether a supervisor row can run here: this kernel accepts
+	/// `SECCOMP_FILTER_FLAG_NEW_LISTENER`, tried on a thread of its own.
+	/// gVisor refuses it with `EINVAL` (release 20261116.0, the gate's): there,
+	/// and only there, `test` writes the gate's skip line and does not run.
+	/// Any other refusal, and `EINVAL` where [`on_gvisor`] is false, fails the
+	/// test, so a skip cannot hide a kernel that lost the flag.
+	#[cfg(target_os = "linux")]
+	fn user_notification_runs_here(test: &str) -> bool {
+		let refused = std::thread::spawn(|| {
+			let mut program = [libc::sock_filter {
+				code: u16::try_from(libc::BPF_RET | libc::BPF_K).unwrap(),
+				jt:   0,
+				jf:   0,
+				k:    libc::SECCOMP_RET_ALLOW,
+			}];
+			filter_with_a_listener(&mut program).err()
+		})
+		.join()
+		.expect("the thread that tries the flag");
+		match refused {
+			None => true,
+			Some(libc::EINVAL) if on_gvisor() => {
+				use std::io::Write as _;
+				// Past libtest's capture, where the gate reads it.
+				let _ = writeln!(
+					std::io::stderr(),
+					"NOT-RUN {test}: gVisor refuses SECCOMP_FILTER_FLAG_NEW_LISTENER (EINVAL), so no \
+					 supervisor can answer a call"
+				);
+				false
+			},
+			Some(errno) => panic!(
+				"SECCOMP_FILTER_FLAG_NEW_LISTENER is refused off gVisor: {}",
+				std::io::Error::from_raw_os_error(errno)
+			),
+		}
+	}
+
+	/// Puts a seccomp filter on the calling thread, and on it alone, that
+	/// passes `getpgid` of `pid` to a supervisor (`SECCOMP_RET_USER_NOTIF`)
+	/// and lets every other call through. The supervisor answers each such
+	/// call with `group`, as a sandbox's supervisor may answer for a process
+	/// it maps. It is a thread started before the filter, so it does not
+	/// carry the filter: once the calling thread has ended, no thread has the
+	/// filter, the listener hangs up, and the supervisor ends and closes it.
+	/// The filter lasts as long as the thread, so the caller runs this on a
+	/// thread of its own, in a row that [`user_notification_runs_here`]
+	/// allows. It then checks that the filter took: `getpgid` of `pid` gives
+	/// `group`, and that of this process still works. Returns the
+	/// supervisor's thread.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn answer_getpgid_through_a_supervisor(pid: i32, group: i32) -> std::thread::JoinHandle<()> {
+		let (hand_over, handed) = std::sync::mpsc::channel::<std::os::fd::OwnedFd>();
+		let supervisor = std::thread::spawn(move || {
+			if let Ok(listener) = handed.recv() {
+				supervise(&listener, group);
+			}
+		});
+		let mut program = getpgid_program(pid, libc::SECCOMP_RET_USER_NOTIF);
+		let listener = filter_with_a_listener(&mut program).unwrap_or_else(|errno| {
+			panic!("the seccomp filter: {}", std::io::Error::from_raw_os_error(errno))
+		});
+		hand_over
+			.send(listener)
+			.expect("the supervisor waits for its descriptor");
+		// SAFETY: getpgid takes a scalar and reads no caller memory.
+		let answer = unsafe { libc::getpgid(pid) };
+		assert_eq!(answer, group, "the supervisor does not answer getpgid of {pid}");
+		// SAFETY: as above.
+		assert!(unsafe { libc::getpgid(0) } > 0, "the filter answers getpgid of this process too");
+		supervisor
+	}
+
+	/// The supervisor's loop: answers each call the filter passes to
+	/// `listener` with `group`, until the listener hangs up (no thread has
+	/// the filter any more). It also ends when it cannot receive or answer a
+	/// call for any reason but a signal or a caller that went away: its
+	/// thread then closes the listener, so the waiting call fails (`ENOSYS`)
+	/// and its row with it, in place of waiting for ever.
+	#[cfg(target_os = "linux")]
+	fn supervise(listener: &std::os::fd::OwnedFd, group: i32) {
+		use std::os::fd::AsRawFd;
+
+		let errno = || std::io::Error::last_os_error().raw_os_error();
+		loop {
+			let mut ready =
+				libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+			// SAFETY: one pollfd that outlives the call.
+			if unsafe { libc::poll(&raw mut ready, 1, -1) } < 0 {
+				if errno() == Some(libc::EINTR) {
+					continue;
+				}
+				return;
+			}
+			// POLLHUP alone: no thread has the filter any more.
+			if ready.revents & libc::POLLIN == 0 {
+				return;
+			}
+			// SAFETY: the kernel wants the request zeroed; all zeroes is a
+			// valid `seccomp_notif`.
+			let mut request: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+			// SAFETY: the request outlives the call.
+			if unsafe {
+				libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_RECV, &raw mut request)
+			} != 0
+			{
+				match errno() {
+					// The caller is gone, or a signal came: wait for the next
+					// call.
+					Some(libc::ENOENT | libc::EINTR) => continue,
+					// Any other refusal comes again at once: stop.
+					_ => return,
+				}
+			}
+			let mut response = libc::seccomp_notif_resp {
+				id:    request.id,
+				val:   i64::from(group),
+				error: 0,
+				flags: 0,
+			};
+			// SAFETY: the response outlives each call.
+			while unsafe {
+				libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_SEND, &raw mut response)
+			} != 0
+			{
+				match errno() {
+					// A signal interrupted the reply, and the caller still
+					// waits for it: send it again.
+					Some(libc::EINTR) => {},
+					// The caller went away in between: nothing waits.
+					Some(libc::ENOENT) => break,
+					// Any other refusal leaves the caller waiting: stop.
+					_ => return,
+				}
+			}
+		}
+	}
+
+	/// A positive group other than `pgid`: this test process's own.
+	fn another_group(pgid: i32) -> i32 {
+		// SAFETY: getpgid takes a scalar and reads no caller memory.
+		let own = unsafe { libc::getpgid(0) };
+		assert!(own > 0 && own != pgid, "this process's group {own} is not another positive group");
+		own
+	}
+
+	/// The group scan of a group whose one member, a live `sleep`, has its
+	/// `getpgid` answered by the filter that `answer` puts on the scanning
+	/// thread, given the member's pid. The member's stat file and signal 0
+	/// still reach it.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn scan_with_getpgid_answered(answer: impl FnOnce(i32) + Send + 'static) -> Option<bool> {
+		let (mut member, member_process) = spawn_sleep_in_own_group();
+		let _member_group = GroupGuard(member_process.pid());
+		let pgid = member_process.pid();
+		let counted = std::thread::spawn(move || {
+			answer(pgid);
+			platform::group_has_live_member(pgid)
+		})
+		.join()
+		.expect("the scanning thread");
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		counted
+	}
+
+	/// The group scan counts a live member whose `getpgid` a seccomp filter
+	/// answers with `ESRCH`, the answer for a process that has ended: the
+	/// stat file says the member runs. At 6da98ac6 the scan read `ESRCH` as
+	/// gone without reading the stat file, and found the group empty.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn the_group_scan_counts_a_live_member_whose_getpgid_answers_esrch() {
+		assert_eq!(
+			scan_with_getpgid_answered(|pid| answer_getpgid_on_this_thread(pid, libc::ESRCH)),
+			Some(true),
+			"a live member whose getpgid answers ESRCH did not count"
+		);
+	}
+
+	/// The group scan counts a live member whose `getpgid` a seccomp filter
+	/// makes return 0 (`SECCOMP_RET_ERRNO | 0`): no group, not another one.
+	/// At 6da98ac6, and with a fallback for refusals alone, the scan read the
+	/// 0 as another group, skipped the member, and found the group empty.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn the_group_scan_counts_a_live_member_whose_getpgid_answers_zero() {
+		assert_eq!(
+			scan_with_getpgid_answered(|pid| answer_getpgid_on_this_thread(pid, 0)),
+			Some(true),
+			"a live member whose getpgid returns 0 did not count"
+		);
+	}
+
+	/// [`the_group_scan_counts_a_live_member_whose_getpgid_answers_esrch`]'s
+	/// control: with `EPERM` the scan reads the stat file, as it did at
+	/// 6da98ac6 too, and counts the member.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn the_group_scan_counts_a_live_member_whose_getpgid_answers_eperm() {
+		assert_eq!(
+			scan_with_getpgid_answered(|pid| answer_getpgid_on_this_thread(pid, libc::EPERM)),
+			Some(true),
+			"a live member whose getpgid answers EPERM did not count"
+		);
+	}
+
+	/// The group scan counts a live member whose `getpgid` a supervisor
+	/// (`SECCOMP_RET_USER_NOTIF`) answers with another positive group: on a
+	/// thread with a filter no answer is taken as given. At 35a80edc the
+	/// scan passed over every positive answer, and found the group empty.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn the_group_scan_counts_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group() {
+		if !user_notification_runs_here(
+			"the_group_scan_counts_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group",
+		) {
+			return;
+		}
+		let mut other = 0;
+		let counted = scan_with_getpgid_answered(|pid| {
+			answer_getpgid_through_a_supervisor(pid, another_group(pid));
+		});
+		if counted != Some(true) {
+			other = another_group(0);
+		}
+		assert_eq!(
+			counted,
+			Some(true),
+			"a live member whose getpgid a supervisor answers with group {other} did not count"
+		);
+	}
+
+	/// A hard wait whose root has ended, and whose group's one member, a live
+	/// `sleep`, has its `getpgid` answered by the filter that `answer` puts
+	/// on the waiting thread: only the group scan can find the member. It
+	/// must send the KILL again, and confirm the exit once the member has
+	/// died of it. The wait's bound, 300 s, leaves room for its scans: with
+	/// the filter on the thread, each one reads every process's stat file
+	/// (4.5 s to 10.3 s for 20,900 to 22,600 processes at a load of 690 to
+	/// 730). At a bound of 10 s rows like these ran past it at a load of 900
+	/// to 1,200, and at 60 s at a load of 2,550 to 2,750, with the other
+	/// filter rows scanning beside them. A wait that finds the group gone
+	/// returns at once, so the bound costs a passing run nothing.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn a_hard_wait_kills_a_live_member_whose_getpgid_is_answered(
+		answer: impl FnOnce(i32) + Send + 'static,
+	) {
+		use std::os::unix::process::ExitStatusExt;
+
+		let (mut root, root_process) = spawn_sleep_in_own_group();
+		let _root_group = GroupGuard(root_process.pid());
+		// SAFETY: kill takes scalars; the root is this process's own child.
+		unsafe { libc::kill(root_process.pid(), libc::SIGKILL) };
+		wait_until("the root ends", || thread_state(root_process.pid()) == Some('Z'));
+		let (mut member, member_process) = spawn_sleep_in_own_group();
+		let _member_group = GroupGuard(member_process.pid());
+		let pgid = member_process.pid();
+		// The wait runs on a thread of its own, the only one the filter binds.
+		let exited = std::thread::spawn(move || {
+			answer(pgid);
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.build()
+				.expect("a runtime for the wait");
+			runtime.block_on(wait_for_exit(
+				&root_process,
+				&[],
+				Some(GroupWait { pgid, resend: Some(KILL_SIGNAL) }),
+				Some(std::time::Duration::from_secs(300)),
+				CancelToken::default(),
+			))
+		})
+		.join()
+		.expect("the waiting thread")
+		.expect("wait");
+		let member_status = ended_within(&mut member, std::time::Duration::from_secs(2));
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		let _ = reap(&mut root);
+		assert_eq!(
+			member_status.and_then(|status| status.signal()),
+			Some(libc::SIGKILL),
+			"the member got no KILL: the wait read it as gone"
+		);
+		assert!(exited, "the member died of the KILL, so the group is gone");
+	}
+
+	/// [`a_hard_wait_kills_a_live_member_whose_getpgid_is_answered`] with
+	/// `ESRCH`. At 6da98ac6 the scan read the member as gone: the wait
+	/// confirmed the exit at its first look, sent no KILL, and left the
+	/// member running.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_hard_wait_kills_a_live_member_whose_getpgid_answers_esrch() {
+		a_hard_wait_kills_a_live_member_whose_getpgid_is_answered(|pid| {
+			answer_getpgid_on_this_thread(pid, libc::ESRCH);
+		});
+	}
+
+	/// [`a_hard_wait_kills_a_live_member_whose_getpgid_is_answered`] with a 0
+	/// answer. At 6da98ac6, and with a fallback for refusals alone, the scan
+	/// read the member as in another group, and the wait left it running.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_hard_wait_kills_a_live_member_whose_getpgid_answers_zero() {
+		a_hard_wait_kills_a_live_member_whose_getpgid_is_answered(|pid| {
+			answer_getpgid_on_this_thread(pid, 0);
+		});
+	}
+
+	/// [`a_hard_wait_kills_a_live_member_whose_getpgid_is_answered`] with a
+	/// supervisor that answers with another positive group. At 35a80edc the
+	/// scan passed over the member, and the wait left it running.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_hard_wait_kills_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group() {
+		if !user_notification_runs_here(
+			"a_hard_wait_kills_a_live_member_whose_getpgid_a_supervisor_answers_with_another_group",
+		) {
+			return;
+		}
+		a_hard_wait_kills_a_live_member_whose_getpgid_is_answered(|pid| {
+			answer_getpgid_through_a_supervisor(pid, another_group(pid));
+		});
+	}
+
+	/// [`platform::getpgid_answers_are_the_kernels`] reads the calling
+	/// thread's own state: it holds on a thread with no seccomp filter and no
+	/// tracer, and fails once a seccomp filter is on the thread, so no
+	/// `getpgid` answer is then taken as given.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn getpgid_answers_are_taken_as_given_only_on_a_thread_with_no_filter() {
+		let (mut child, process) = spawn_sleep_in_own_group();
+		let _group = GroupGuard(process.pid());
+		let pid = process.pid();
+		let (unfiltered, before, after) = std::thread::spawn(move || {
+			// This thread's state, read apart from the code under test.
+			let status =
+				std::fs::read_to_string("/proc/thread-self/status").expect("/proc/thread-self/status");
+			let field = |name: &str| {
+				status
+					.lines()
+					.map(|line| line.split_once(':').unwrap_or((line, "")))
+					.find(|(key, _)| *key == name)
+					.map_or_else(
+						|| panic!("{name} in /proc/thread-self/status"),
+						|(_, value)| value.trim().to_owned(),
+					)
+			};
+			let unfiltered = field("Seccomp") == "0" && field("TracerPid") == "0";
+			let before = platform::getpgid_answers_are_the_kernels();
+			answer_getpgid_on_this_thread(pid, libc::ESRCH);
+			(unfiltered, before, platform::getpgid_answers_are_the_kernels())
+		})
+		.join()
+		.expect("the filtered thread");
+		let _ = child.kill();
+		let _ = reap(&mut child);
+		assert_eq!(before, unfiltered, "a thread with no filter and no tracer of its own");
+		assert!(!after, "a thread with a seccomp filter took the getpgid answers as given");
+	}
+
+	/// A seccomp filter that comes after the scan's first status read (here
+	/// [`proc_read_fault::trust_first`] stands for one that another thread puts
+	/// on with `SECCOMP_FILTER_FLAG_TSYNC`) has the scan read the stat file of
+	/// each process it passed over, here the member whose `getpgid` the
+	/// filter answers with `answer`: the read after the last process sees the
+	/// filter, so the member counts.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	fn a_filter_that_comes_during_the_scan_has_its_answers_read(
+		answer: impl FnOnce(i32) + Send + 'static,
+	) {
+		let (mut member, process) = spawn_sleep_in_own_group();
+		let _group = GroupGuard(process.pid());
+		let pgid = process.pid();
+		let _trust = proc_read_fault::trust_first(pgid);
+		let found = std::thread::spawn(move || {
+			answer(pgid);
+			platform::group_has_live_member(pgid)
+		})
+		.join()
+		.expect("the scanning thread");
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		assert_eq!(
+			found,
+			Some(true),
+			"an answer taken as given before the filter showed was not read again"
+		);
+	}
+
+	/// [`a_filter_that_comes_during_the_scan_has_its_answers_read`] with a 0
+	/// answer (`SECCOMP_RET_ERRNO | 0`).
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_filter_that_comes_during_the_scan_has_its_zero_answers_read() {
+		a_filter_that_comes_during_the_scan_has_its_answers_read(|pid| {
+			answer_getpgid_on_this_thread(pid, 0);
+		});
+	}
+
+	/// [`a_filter_that_comes_during_the_scan_has_its_answers_read`] with a
+	/// supervisor that answers with another positive group. At 35a80edc the
+	/// read after the last process rechecked only the 0 answers.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_filter_that_comes_during_the_scan_has_its_positive_answers_read() {
+		if !user_notification_runs_here(
+			"a_filter_that_comes_during_the_scan_has_its_positive_answers_read",
+		) {
+			return;
+		}
+		a_filter_that_comes_during_the_scan_has_its_answers_read(|pid| {
+			answer_getpgid_through_a_supervisor(pid, another_group(pid));
+		});
+	}
+
+	/// gVisor writes a thread's name into its status file as it is, so a name
+	/// that holds a newline can write a `Seccomp: 0` or `TracerPid: 0` line
+	/// before the kernel's own (Linux escapes the newline).
+	/// [`platform::no_filter_and_no_tracer`] reads the last line of each
+	/// field, the kernel's.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_field_line_that_a_thread_name_writes_is_not_taken_for_the_kernels() {
+		let status = |name: &str, tracer: &str, seccomp: &str| {
+			[
+				format!("Name:\t{name}"),
+				"Umask:\t0022".to_owned(),
+				"State:\tR (running)".to_owned(),
+				format!("TracerPid:\t{tracer}"),
+				"Uid:\t1000\t1000\t1000\t1000".to_owned(),
+				format!("Seccomp:\t{seccomp}"),
+				"Seccomp_filters:\t1".to_owned(),
+			]
+			.join("\n")
+		};
+		assert!(
+			platform::no_filter_and_no_tracer(&status("omp", "0", "0")),
+			"the control: a status with no filter and no tracer"
+		);
+		assert!(
+			!platform::no_filter_and_no_tracer(&status("x\nSeccomp:\t0", "0", "2")),
+			"a Seccomp line that the name wrote was taken for the kernel's, which says the thread \
+			 has a filter"
+		);
+		assert!(
+			!platform::no_filter_and_no_tracer(&status("x\nTracerPid:\t0", "4242", "0")),
+			"a TracerPid line that the name wrote was taken for the kernel's, which says the thread \
+			 has a tracer"
+		);
+	}
+
+	/// The same on a real thread: one with a seccomp filter, whose name
+	/// writes `Seccomp: 0` on a line of its own. Linux escapes the newline in
+	/// the name and gVisor does not, so this row can fail only on gVisor.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_filtered_thread_whose_name_writes_seccomp_0_has_its_filter_seen() {
+		let (mut child, process) = spawn_sleep_in_own_group();
+		let _group = GroupGuard(process.pid());
+		let pid = process.pid();
+		let (lines, trusted) = std::thread::spawn(move || {
+			answer_getpgid_on_this_thread(pid, 0);
+			// The kernel keeps at most 15 bytes of a name.
+			let name = c"x\nSeccomp:\t0";
+			// SAFETY: PR_SET_NAME reads a NUL-terminated string that outlives
+			// the call.
+			let named = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+			assert_eq!(named, 0, "PR_SET_NAME: {}", std::io::Error::last_os_error());
+			let status =
+				std::fs::read_to_string("/proc/thread-self/status").expect("/proc/thread-self/status");
+			let lines = status
+				.lines()
+				.filter(|line| line.starts_with("Seccomp:"))
+				.count();
+			(lines, platform::getpgid_answers_are_the_kernels())
+		})
+		.join()
+		.expect("the named thread");
+		let _ = child.kill();
+		let _ = reap(&mut child);
+		assert!(
+			!trusted,
+			"a thread with a filter took the getpgid answers as given: its name wrote `Seccomp: 0` \
+			 ({lines} Seccomp lines in its status)"
+		);
+	}
+
+	/// The supervisor of [`answer_getpgid_through_a_supervisor`] ends, and
+	/// closes its listener, once the thread with the filter has ended: it was
+	/// started before the filter, so it does not carry the filter itself.
+	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[test]
+	fn a_supervisor_ends_once_the_thread_it_answers_for_has_ended() {
+		if !user_notification_runs_here("a_supervisor_ends_once_the_thread_it_answers_for_has_ended")
+		{
+			return;
+		}
+		let (mut child, process) = spawn_sleep_in_own_group();
+		let _group = GroupGuard(process.pid());
+		let pid = process.pid();
+		let supervisor =
+			std::thread::spawn(move || answer_getpgid_through_a_supervisor(pid, another_group(pid)))
+				.join()
+				.expect("the filtered thread");
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while !supervisor.is_finished() && std::time::Instant::now() < deadline {
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		let ended = supervisor.is_finished();
+		let _ = child.kill();
+		let _ = reap(&mut child);
+		assert!(
+			ended,
+			"the supervisor still runs 10 s after the filtered thread ended: it carries the filter, \
+			 so its listener never hangs up"
+		);
+		supervisor.join().expect("the supervisor");
+	}
+
+	/// [`terminate_in_group_mode_ends_a_member_that_joins_after_the_kill`],
+	/// with the member named [`NON_UTF8_NAME`] when `non_utf8_name`. With
+	/// `slow_scan`, each group scan takes 1 s, the hard timeout is 500 ms, the
+	/// root has ended before the hard wait starts, and the call's result is
+	/// not asserted (its bound passes before a scan can find the group empty):
+	/// the member must die of the KILL within 2 s of the call's return.
+	#[cfg(target_os = "linux")]
+	async fn ends_a_member_that_joins_after_the_kill(non_utf8_name: bool, slow_scan: bool) {
 		use std::{os::unix::process::CommandExt, process::Command};
 
 		// The root ignores TERM, so the polite wave leaves it running and the
@@ -4085,17 +5091,37 @@ mod tests {
 					// child, has not exec'd, and the group is in this session.
 					let ok = unsafe { libc::setpgid(helper, root_pid) } == 0;
 					joined.store(ok, std::sync::atomic::Ordering::SeqCst);
+					if slow_scan {
+						// The root is this process's child and is not reaped
+						// before the call returns: it ends as a zombie.
+						wait_until("the root ends of the KILL", || thread_state(root_pid) == Some('Z'));
+					}
 				}),
 			);
 		}
 
+		let _slow =
+			slow_scan.then(|| proc_read_fault::set_slow(root_pid, std::time::Duration::from_secs(1)));
+		let timeout = if slow_scan { 500 } else { 3000 };
 		let exited = process
-			.terminate_tree(true, 100, 3000, CancelToken::default())
+			.terminate_tree(true, 100, timeout, CancelToken::default())
 			.await
 			.expect("terminate");
 		let mut status = 0;
-		// SAFETY: `status` is a valid out-pointer; WNOHANG returns at once.
-		let reaped = unsafe { libc::waitpid(helper, &raw mut status, libc::WNOHANG) } == helper;
+		// Without slow scans the wait has seen the group empty, so the member
+		// was reaped already; with them, its KILL may still be on its way.
+		let patience = std::time::Duration::from_secs(if slow_scan { 2 } else { 0 });
+		let since = std::time::Instant::now();
+		let reaped = loop {
+			// SAFETY: `status` is a valid out-pointer; WNOHANG returns at once.
+			if unsafe { libc::waitpid(helper, &raw mut status, libc::WNOHANG) } == helper {
+				break true;
+			}
+			if since.elapsed() >= patience {
+				break false;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		};
 		if !reaped {
 			// SAFETY: kill and waitpid take scalars and a valid out-pointer.
 			unsafe {
@@ -4108,7 +5134,7 @@ mod tests {
 			joined.load(std::sync::atomic::Ordering::SeqCst),
 			"the helper joined the group after the KILL"
 		);
-		assert!(exited, "the group must be gone");
+		assert!(slow_scan || exited, "the group must be gone");
 		assert!(
 			reaped && libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
 			"the member that joined after the group KILL outlived the termination",
@@ -4128,7 +5154,7 @@ mod tests {
 	/// forking, with fewer than `FORKS` children, or the test reads a tree
 	/// that no longer grows.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_leaves_no_child_of_a_forking_loop() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4193,7 +5219,7 @@ mod tests {
 	/// grace wait does not end early, and the hard wave's KILL reaches a
 	/// TERM-ignoring member that left the tree.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_kills_when_the_group_cannot_be_read() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4236,11 +5262,109 @@ mod tests {
 		);
 	}
 
+	/// How long each group scan takes in the two tests below, as a scan of a
+	/// large process table on a loaded machine does.
+	#[cfg(target_os = "linux")]
+	const SLOW_SCAN: std::time::Duration = std::time::Duration::from_millis(300);
+
+	/// How far past its grace period and its timeout a terminate call may
+	/// return: each of its two waits may end one group scan after its bound
+	/// ([`SLOW_SCAN`] here), and its two walks of a small idle tree take a few
+	/// milliseconds.
+	#[cfg(target_os = "linux")]
+	const TERMINATE_SLACK: std::time::Duration = std::time::Duration::from_millis(1000);
+
+	/// Spawns `script` under `/bin/sh` as the leader of a process group of
+	/// its own, and waits until its child runs `sleep`.
+	#[cfg(target_os = "linux")]
+	fn spawn_group_with_a_sleep(script: &str) -> (std::process::Child, Process) {
+		use std::{os::unix::process::CommandExt, process::Command};
+
+		let root = Command::new("/bin/sh")
+			.args(["-c", script])
+			.process_group(0)
+			.spawn()
+			.expect("spawn the root");
+		let process = Process::from_pid(i32::try_from(root.id()).expect("root pid fits in i32"))
+			.expect("pin the root");
+		wait_until("the child runs sleep", || {
+			process
+				.children()
+				.first()
+				.is_some_and(|child| comm(child.pid()) == "sleep")
+		});
+		(root, process)
+	}
+
+	/// In group mode, a call whose group ignores TERM returns within its
+	/// grace period and its timeout, and [`TERMINATE_SLACK`], however long
+	/// each scan of the group takes, and leaves no member running. The waits
+	/// counted only their 50 ms sleeps against their bounds, not the scan of
+	/// `/proc` after each: with 300 ms scans the 1 s grace period took 20
+	/// scans, 7 s, and on a loaded machine with about 24,000 processes a 2 s
+	/// grace period took 10 s to 57 s.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_in_group_mode_returns_within_its_bounds_while_scans_are_slow() {
+		let (mut root, process) = spawn_group_with_a_sleep("trap '' TERM; sleep 1000 & wait");
+		let _guard = GroupGuard(process.pid());
+		let _slow = proc_read_fault::set_slow(process.pid(), SLOW_SCAN);
+
+		let (graceful, timeout) = (1000_u16, 1000_u16);
+		let started = std::time::Instant::now();
+		let exited = process
+			.terminate_tree(true, graceful.into(), timeout.into(), CancelToken::default())
+			.await
+			.expect("terminate");
+		let took = started.elapsed();
+		let _ = reap(&mut root);
+		let left = live_group_members(process.pid());
+		assert!(exited, "the group must be gone");
+		assert!(left.is_empty(), "members of the group outlived the termination: {left:?}");
+		let bound = std::time::Duration::from_millis(u64::from(graceful) + u64::from(timeout))
+			+ TERMINATE_SLACK;
+		assert!(took < bound, "the call took {took:?}, past its bound {bound:?}");
+	}
+
+	/// The control: a group whose members die of TERM ends within the grace
+	/// period, with the same slow scans, and the call reports it. The root
+	/// must die of the polite wave's TERM: a KILL sent early ends the group
+	/// within the grace period too, and only the signal tells the two apart.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_in_group_mode_ends_within_the_grace_period_while_scans_are_slow() {
+		let (mut root, process) = spawn_group_with_a_sleep("sleep 1000 & wait");
+		let _guard = GroupGuard(process.pid());
+		let _slow = proc_read_fault::set_slow(process.pid(), SLOW_SCAN);
+
+		let graceful = 3000_u16;
+		let started = std::time::Instant::now();
+		let exited = process
+			.terminate_tree(true, graceful.into(), 1000, CancelToken::default())
+			.await
+			.expect("terminate");
+		let took = started.elapsed();
+		let status = reap(&mut root);
+		let left = live_group_members(process.pid());
+		assert!(exited, "the group must be gone");
+		assert!(left.is_empty(), "members of the group outlived the termination: {left:?}");
+		let bound = std::time::Duration::from_millis(graceful.into());
+		assert!(
+			took < bound,
+			"the group took {took:?} to end of TERM, past the grace period {bound:?}"
+		);
+		assert_eq!(
+			std::os::unix::process::ExitStatusExt::signal(&status),
+			Some(TERM_SIGNAL),
+			"the root did not die of the polite wave's TERM"
+		);
+	}
+
 	/// Without a grace period the polite wave steps no process: the signal
 	/// has no time to act before the KILL. With one, the same root is
 	/// stepped (the control).
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_steps_no_process_without_a_grace_period() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -4271,7 +5395,7 @@ mod tests {
 	/// a subshell that ignores TERM outlives its parent, moves to init, and
 	/// forks during the grace period; what it forked is ended with it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_what_a_survivor_forks_in_the_grace_period() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4307,7 +5431,7 @@ mod tests {
 	/// TERM stays pending, and the hard wave's KILL ends it. A walk that
 	/// resumed it would let it die of the TERM.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_leaves_a_process_stopped_before_the_walk_stopped() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -4447,7 +5571,7 @@ mod tests {
 	/// that never looked again would never let the vfork child go. No clock
 	/// decides the order: the walk itself lets the vfork child go.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_reads_a_child_made_before_the_stop_takes() {
 		use std::{
 			os::fd::AsRawFd,
@@ -4509,7 +5633,7 @@ mod tests {
 	/// grace wait does not end early, and the hard wave's KILL reaches the
 	/// TERM-ignoring member that left the tree.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_kills_when_a_member_cannot_be_read() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4656,7 +5780,7 @@ mod tests {
 	/// the call returns `true` well before its bound. The process is outside
 	/// the group.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_with_a_non_utf8_named_process_running() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4686,7 +5810,7 @@ mod tests {
 	/// ignores TERM and outlives its parent's TERM, so only a walk that pinned
 	/// it kills it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_non_utf8_named_child() {
 		// SAFETY: the child calls only raw system calls (setpgid, the helper's
 		// fork and its calls, pause) and is killed or ends of a signal.
@@ -4744,7 +5868,7 @@ mod tests {
 	/// reads as blocked, a stopped one reads as stopped, and where masks are
 	/// shown its blocked TERM reads as blocked.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn the_walk_reads_the_threads_of_a_non_utf8_named_process() {
 		let named = spawn_non_utf8_named(true, NonUtf8Term::Blocked);
 		let _named = ChildGuard(named);

@@ -129,7 +129,7 @@ function mysqlFake(): {
 					staged.map(([, content]) => ({ len: Buffer.byteLength(content) })),
 				);
 			}
-			if (sql.startsWith("UPDATE omp_session_files_parts SET path")) {
+			if (/^UPDATE omp_session_files_parts (?:FORCE INDEX \(PRIMARY\) )?SET path /.test(sql)) {
 				const [dst, src] = values as [string, string];
 				const moved = parts.get(src);
 				parts.delete(src);
@@ -177,7 +177,8 @@ function mysqlFake(): {
 				const unchanged = JSON.stringify(existing) === JSON.stringify(next);
 				return mysqlResult(unchanged ? 0 : 2);
 			}
-			if (sql.startsWith("DELETE FROM omp_session_files_parts")) {
+			// MySQL deletes parts through the parts key (`DELETE p FROM ... AS p FORCE INDEX (PRIMARY) WHERE p.path`).
+			if (/^DELETE (?:p )?FROM omp_session_files_parts /.test(sql)) {
 				parts.delete(values[0] as string);
 				return mysqlResult(1);
 			}

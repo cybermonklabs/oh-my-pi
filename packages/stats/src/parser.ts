@@ -682,7 +682,7 @@ interface DiscardMarker {
 }
 
 /**
- * What `entry` records, if it is the marker coding-agent's `discardEntryDurably()` appends: a `branch_summary` under
+ * What `entry` records, if it is the marker coding-agent's `discardEntry()` appends: a `branch_summary` under
  * the discarded entry's parent, whose details name it. The discarded entry stays in the transcript off the active
  * branch.
  */
@@ -724,8 +724,8 @@ interface ReplyChange {
  * message or a new request on the way ends that branch only; a sibling branch can still carry the reply.
  *
  * A discard marker that names the latest reply retracts its link: the user message awaits a reply again, and the
- * retry below the marker supplies it. Only the latest link can be retracted, because both callers of
- * `discardEntryDurably()` discard the turn that just ended, before a later turn is written.
+ * retry below the marker supplies it. Only the latest link can be retracted, because both callers of `discardEntry()`
+ * (one through `discardEntryDurably()`) discard the turn that just ended, before a later turn is written.
  */
 class ReplyTracker {
 	/** User messages still awaiting a reply and the non-message entries beneath them, each to its user message. */

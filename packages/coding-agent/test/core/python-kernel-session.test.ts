@@ -7,6 +7,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 
 class FakeKernel {
 	executeCalls = 0;
@@ -68,6 +69,7 @@ describe("executePython kernel reuse", () => {
 
 	it("creates and disposes per-call kernels", async () => {
 		using tempDir = TempDir.createSync("@python-kernel-session-");
+		using _settings = await useInMemorySettings(tempDir.path());
 		await executePython("print('one')", { cwd: tempDir.path(), kernelMode: "per-call" });
 		await executePython("print('two')", { cwd: tempDir.path(), kernelMode: "per-call" });
 

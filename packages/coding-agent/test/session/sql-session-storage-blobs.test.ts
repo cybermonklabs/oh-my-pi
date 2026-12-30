@@ -31,6 +31,7 @@ import {
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
+import { mysqlTestClient } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
 	gatedClient,
@@ -260,7 +261,10 @@ async function holdPurge(db: LeaseDb): Promise<() => Promise<void>> {
 	const holder = new SQL(db.dsn);
 	const opened = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
-	const held = holder.transaction(async transaction => {
+	// The read view this holder keeps across its statements is REPEATABLE READ's: it is taken at the SELECT below
+	// and held, so InnoDB purges no row a later delete marks. At READ COMMITTED the holder takes a new read view
+	// per statement, keeps none after that SELECT, and the delete-marked rows the calling cases need are purged.
+	const held = mysqlTestClient(holder, db.isolation).transaction(async transaction => {
 		await transaction.unsafe(`SELECT COUNT(*) AS n FROM ${db.table}`);
 		opened.resolve();
 		await release.promise;
@@ -859,7 +863,9 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.writeLinesAtomic(file, body.split(/(?<=\n)/));
 				await storage.drain();
 				// The staged swap ran: its rename of the staging parts is the only `UPDATE … SET path` here.
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+				expect(
+					queries.filter(query => /^UPDATE \S*_parts (?:FORCE INDEX \(PRIMARY\) )?SET path\b/.test(query)),
+				).toHaveLength(1);
 				expect((await db.row(file))?.content).toBe(body);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(named)]);
@@ -892,8 +898,12 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.drain();
 				expect((await db.row(file))?.content).toBe("");
 				// The swap ran (its look at the staged parts), and renamed nothing.
-				expect(queries.filter(query => /AS len FROM \S*_parts WHERE path = /.test(query))).toHaveLength(1);
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toEqual([]);
+				expect(
+					queries.filter(query => /AS len FROM \S*_parts (?:FORCE INDEX \(PRIMARY\) )?WHERE path = /.test(query)),
+				).toHaveLength(1);
+				expect(
+					queries.filter(query => /^UPDATE \S*_parts (?:FORCE INDEX \(PRIMARY\) )?SET path\b/.test(query)),
+				).toEqual([]);
 			});
 
 			// A copy (`copyTranscript`, as a session's subagent transcripts are copied to a fork) appends the source's
@@ -1575,7 +1585,10 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter !== "mysql")(
 				"creates again two dangling paths of one gap while the sweep runs and purge removes their rows, with no deadlock or retry",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// holdPurge() opens a separate holder whose first SELECT keeps a read view at REPEATABLE READ until it
+					// is released, so InnoDB cannot purge the rows this case deletes. At READ COMMITTED the holder keeps no
+					// view after that SELECT and the delete-marked rows this case needs can be purged.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					const storage = await db.open();
 					let gate: GatedClient | undefined;
 					const sweeper = await db.open({
@@ -1676,7 +1689,9 @@ describe("session blobs in the SQL session storage", () => {
 			// before the lock (of the blob rows or the session rows) would fix MySQL's snapshot before that write
 			// committed, and the sweep would drop the reference the write had just added.
 			it("keeps the reference of a write that creates a dangling path again while the sweep waits to lock the blob's row", async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
+				// The sweep must read the session rows after its lock, not from a snapshot taken before it: that is what
+				// REPEATABLE READ makes visible, so the case states it rather than taking the server's default.
+				await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 				const storage = await db.open();
 				let gate: GatedClient | undefined;
 				const sweeper = await db.open({
@@ -1729,7 +1744,10 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter !== "mysql")(
 				"renames a session onto a dangling path, delete-marked until purge, while the sweep runs, with no deadlock or retry",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// holdPurge() opens a separate holder whose first SELECT keeps a read view at REPEATABLE READ until it
+					// is released, so InnoDB cannot purge the rows this case deletes. At READ COMMITTED the holder keeps no
+					// view after that SELECT and the delete-marked rows this case needs can be purged.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					const deadlocks: string[] = [];
 					const storage = await db.open({ wrap: client => deadlockLog(client, deadlocks) });
 					let gate: GatedClient | undefined;
@@ -1906,7 +1924,11 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter !== "mysql")(
 				"deadlocks once, and runs the rolled-back side again, when a delete with artifacts locks the gap of a rename's destination under the directory",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// What this case reads is the gap and next-key locks REPEATABLE READ adds to the delete's range scan
+					// of the directory's keys. At READ COMMITTED that scan locks the rows it returns and no gap, so the
+					// rename's UPDATE into the gap is not blocked by it, there is no cycle and nothing deadlocks; the
+					// delete can still wait on the source row the rename holds.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					const deadlocks: string[] = [];
 					let gate: GatedClient | undefined;
 					const renamer = await db.open({
@@ -1973,7 +1995,8 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter !== "mysql")(
 				"lets a delete with artifacts commit without waiting for a rename that holds a source past the directory's range, with no deadlock, and the rename then lands in the gap after the directory",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// The range boundary this case reads is REPEATABLE READ's: pinned, as the cases around it are.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					const deadlocks: string[] = [];
 					let gate: GatedClient | undefined;
 					const renamer = await db.open({
@@ -2041,7 +2064,9 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter !== "mysql")(
 				"makes a rename into the gap after a deleted artifacts directory wait at its UPDATE until the delete commits: the delete's range lock takes the gap before the first row past the directory",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// The gap this rename needs is in the delete's range lock, which only REPEATABLE READ takes: at READ
+					// COMMITTED the delete's scan locks its rows alone and the UPDATE goes through before it commits.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					const deadlocks: string[] = [];
 					let gate: GatedClient | undefined;
 					let tracked: TrackedClient | undefined;
@@ -2057,7 +2082,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								deadlockLog(client, deadlocks),
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b WHERE path IN \\(.*FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path FROM \\S*\\b${db.table}\\b(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN \\(.*FOR UPDATE$`,
+								),
 								"after",
 							);
 							return gate.client;
@@ -2138,7 +2165,10 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter !== "mysql")(
 				"runs the rolled-back side again when a rename's source is the first row past a deleted artifacts directory on MariaDB, whose range lock takes that row; on MySQL, which takes only the gap before it, neither waits for the other",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// What this case counts is the deadlock MariaDB's REPEATABLE READ lock range makes with the rename's
+					// UPDATE into the gap. At READ COMMITTED the delete still takes a record lock on the first row past the
+					// directory and can wait for it, but holds no gap, so no cycle forms and nothing runs again.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					const deadlocks: string[] = [];
 					let gate: GatedClient | undefined;
 					const renamer = await db.open({
@@ -2276,7 +2306,10 @@ describe("session blobs in the SQL session storage", () => {
 				it.skipIf(adapter !== "mysql")(
 					`runs the rolled-back side again when a rename of a row inside a deleted artifacts directory moves it into the gap just before it, ${where}`,
 					async () => {
-						await using db = await openLeaseDb(adapter, url ?? "");
+						// The rename's destination gap is inside the delete's range lock, which only REPEATABLE READ
+						// takes: at READ COMMITTED nothing holds that gap, so no cycle forms and no side runs again
+						// (the delete can still wait on a row the rename holds).
+						await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 						const deadlocks: string[] = [];
 						let gate: GatedClient | undefined;
 						const renamer = await db.open({
@@ -2346,14 +2379,16 @@ describe("session blobs in the SQL session storage", () => {
 					// If this regresses, on MySQL and MariaDB a session delete with its artifacts locks every row and gap of
 					// the session table until it commits: every other session's append, full write and new session on that
 					// database waits for it.
-					await using db = await openLeaseDb(adapter, url ?? "");
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					let gate: GatedClient | undefined;
 					const deleter = await db.open({
 						claims: false,
 						wrap: client => {
 							gate = gatedClient(
 								client,
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table} WHERE path IN \\(.* FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path FROM \\S*\\b${db.table}(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN \\(.* FOR UPDATE$`,
+								),
 							);
 							return gate.client;
 						},
@@ -2425,7 +2460,9 @@ describe("session blobs in the SQL session storage", () => {
 			it.skipIf(adapter === "sqlite")(
 				"moves every reference of a source another client appends to while the rename waits to lock it",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// The rename's read of the source's references must be the one it takes after its lock: at READ
+					// COMMITTED an earlier read would be refreshed anyway and the case would pass without checking it.
+					await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 					let gate: GatedClient | undefined;
 					const renamer = await db.open({
 						claims: false,

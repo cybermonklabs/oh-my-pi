@@ -17,6 +17,7 @@
  * MIT License - Copyright (c) 2025 opentui
  */
 import { EventEmitter } from "events";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { isKittyProtocolActive } from "./keys";
 import { TSP_OSC_PREFIX } from "./native/encode";
 
@@ -781,7 +782,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 
 		// Keep paste-and-Enter on the same focus owner if the paste opens an overlay.
 		const enter = leadingEnter(remaining);
-		this.emit("paste", content, enter);
+		this.#notifyInputObservers("paste", content, enter);
 		const rest = enter === undefined ? remaining : remaining.slice(enter.length);
 		if (rest.length > 0) this.process(rest);
 	}
@@ -868,8 +869,8 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		}
 		const content = this.#takeRawPasteCandidate();
 		this.#pendingKittyPrintableCodepoint = undefined;
-		if (endsWithTypedEnter(content)) this.emit("paste", content.slice(0, -1), "\r");
-		else this.emit("paste", content);
+		if (endsWithTypedEnter(content)) this.#notifyInputObservers("paste", content.slice(0, -1), "\r");
+		else this.#notifyInputObservers("paste", content);
 	}
 
 	/** Replay an ambiguous raw candidate as the original per-key data events. */
@@ -897,7 +898,16 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		if (this.#pendingKittyPrintableCodepoint !== undefined) {
 			this.#pendingKittyPrintableAtMs = Date.now();
 		}
-		this.emit("data", sequence);
+		this.#notifyInputObservers("data", sequence);
+	}
+
+	#notifyInputObservers(event: "paste" | "data", ...args: [text: string, enter?: string]): void {
+		// The snapshot and bound once wrappers keep EventEmitter's delivery semantics.
+		notifyObservers(
+			this.rawListeners(event),
+			listener => Reflect.apply(listener, this, args),
+			"StdinBuffer input observer failed",
+		);
 	}
 
 	/**

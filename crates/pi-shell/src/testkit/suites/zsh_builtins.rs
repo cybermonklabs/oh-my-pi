@@ -42,6 +42,49 @@ fn read_keys_come_from_the_terminal() {
 	assert_eq!(out, "st=1 c=\nst=1\nst=0 c=xy\n");
 }
 
+/// `read -t` without a number polls: input that is there is read, and
+/// with none the read fails at once instead of waiting for it.
+#[test]
+fn read_zero_timeout_polls() {
+	let (out, err, _) = zsh_in(
+		"zmodload zsh/zselect; read -t c; print st=$? c=$c; read -t d < <(zselect -t 100; print \
+		 late); print st=$? d=$d",
+		b"x\n",
+	);
+	assert_eq!(err, "");
+	assert_eq!(out, "st=0 c=x\nst=1 d=\n");
+}
+
+/// `read -t` only waits for input to be there (zsh's `read_poll`): a line
+/// of 20 KiB that is all there is read whole, though the read gives the
+/// turn back on its way. Before, the turn given back ended the zero
+/// timeout, and the read kept the first 16 KiB with status 1.
+#[test]
+fn read_zero_timeout_takes_all_input_that_is_there() {
+	let line = [vec![b'a'; 20 << 10], b"\n".to_vec()].concat();
+	let (out, err, _) = zsh_in("read -t x; print st=$? len=${#x}", &line);
+	assert_eq!(err, "");
+	assert_eq!(out, "st=0 len=20480\n");
+}
+
+/// `read` ends at the end of input after an escaped newline, as zsh 5.9
+/// does: status 1, the line without the `\`. Before, the escaped newline
+/// kept the read from looking at the end of input, and it asked for one
+/// more empty part forever. The run is on a thread of its own, waited for
+/// at most 30 s.
+#[test]
+fn read_ends_at_the_end_of_input_after_an_escaped_newline() {
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = tx.send(zsh_in("read x; print -r -- st=$? x=$x", b"line\\\n"));
+	});
+	let (out, err, _) = rx
+		.recv_timeout(std::time::Duration::from_secs(30))
+		.expect("the read did not end in 30 s");
+	assert_eq!(err, "");
+	assert_eq!(out, "st=1 x=line\n");
+}
+
 /// A float keeps every digit (zsh keeps the `double`): arithmetic sees
 /// them all, a string read shows the parameter's style and precision.
 /// Stored as shown, `s=$EPOCHREALTIME` lost the fraction of a second.

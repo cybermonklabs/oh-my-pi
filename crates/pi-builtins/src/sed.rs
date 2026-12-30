@@ -917,67 +917,59 @@ fn compile_address_range(
 	if !line.eol() && is_address_char(line.current()) {
 		let addr1 = compile_address(lines, line, context)?;
 		is_line0 = matches!(addr1, Address::Line(0));
+		let is_line = matches!(addr1, Address::Line(_));
 		cmd.addr1 = Some(addr1);
 		if is_line0 && context.posix {
 			// 0 starting address is a GNU extension.
 			return compilation_error(lines, line, "address 0 is invalid in POSIX mode");
 		}
 		n_addr += 1;
+
+		// E.g. 0~2: Pick even-numbered lines. GNU takes `first~step` only after a
+		// line number, reads a missing step as 0, and reads `first~0` as `first`.
+		line.eat_spaces();
+		if is_line && !line.eol() && line.current() == '~' {
+			if context.posix {
+				return compilation_error(lines, line, "~step is invalid in POSIX mode");
+			}
+			line.advance();
+			line.eat_spaces();
+			let step = parse_number(lines, line, false)?.unwrap_or(0);
+			if step > 0 {
+				cmd.addr2 = Some(Address::StepMatch(step));
+				n_addr += 1;
+			}
+		}
 	}
 
 	line.eat_spaces();
-	if n_addr == 1 && !line.eol() && matches!(line.current(), ',' | '~') {
-		let is_step_match = line.current() == '~'; // E.g. 0~2: Pick even-numbered lines
+	if n_addr == 1 && !line.eol() && line.current() == ',' {
 		line.advance();
 		line.eat_spaces();
-		let is_step_end = if line.current() == '~' {
+		if !line.eol() && line.current() == '~' {
 			// E.g. /foo/,~10: Start at foo, include all lines until multiple of 10 is
-			// reached.
+			// reached. GNU reads a missing step as 0, which ends at the first line.
+			if context.posix {
+				return compilation_error(lines, line, "~step is invalid in POSIX mode");
+			}
 			line.advance();
 			line.eat_spaces();
-			true
-		} else {
-			false
-		};
-
-		if (is_step_match || is_step_end) && context.posix {
-			// ~ steps are a GNU extension.
-			return compilation_error(lines, line, "~step is invalid in POSIX mode");
-		}
-
-		// Look for second address.
-		if !line.eol() {
-			let addr2 = compile_address(lines, line, context)?;
-			// Set step_n to the number specified in the (required numeric) address.
-			let step_n = if is_step_match || is_step_end {
-				match addr2 {
-					Address::Line(n) => n,
-					_ => {
-						return compilation_error(
-							lines,
-							line,
-							"~step can only be specified on numeric addresses",
-						);
-					},
-				}
-			} else {
-				0 // dummy, not used
-			};
-
-			if is_line0 && !matches!(addr2, Address::Re(_)) && !is_step_match {
+			let step = parse_number(lines, line, false)?.unwrap_or(0);
+			if is_line0 {
 				return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
 			}
-
-			// If needed, transform Address::Line into Address::Step*.
-			cmd.addr2 = if is_step_match {
-				Some(Address::StepMatch(step_n))
-			} else if is_step_end {
-				Some(Address::StepEnd(step_n))
-			} else {
-				Some(addr2)
-			};
-			n_addr += 1;
+			cmd.addr2 = Some(Address::StepEnd(step));
+		} else {
+			if line.eol() || !(is_address_char(line.current()) || line.current() == '+') {
+				return compilation_error(lines, line, "unexpected `,'");
+			}
+			let addr2 = compile_address(lines, line, context)?;
+			if is_line0 && !matches!(addr2, Address::Re(_)) {
+				return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
+			}
+			cmd.addr2 = Some(addr2);
 		}
+		n_addr += 1;
 	}
 
 	// Zero-address read command check
@@ -1293,6 +1285,9 @@ fn compile_subst_command(
 	context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // move past 's'
+	if line.eol() {
+		return compilation_error(lines, line, "unterminated `s' command");
+	}
 
 	let delimiter = line.current();
 	if delimiter == '\0' || delimiter == '\\' {
@@ -1350,6 +1345,9 @@ fn compile_trans_command(
 	_context: &mut ProcessingContext,
 ) -> SedResult<CommandHandling> {
 	line.advance(); // move past 'y'
+	if line.eol() {
+		return compilation_error(lines, line, "unterminated `y' command");
+	}
 
 	let delimiter = line.current();
 	if delimiter == '\0' || delimiter == '\\' {
@@ -1850,11 +1848,8 @@ fn get_cmd_spec(
 		},
 		'z' if !posix => Ok(CommandSpec { n_addr: 2, handler: compile_empty_command }),
 		'l' => Ok(CommandSpec { n_addr: 2, handler: compile_number_command }),
-		'q' => {
-			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_number_command })
-		},
-		// Q is a GNU extension
-		'Q' => Ok(CommandSpec { n_addr: 1, handler: compile_number_command }),
+		// Q is a GNU extension. GNU takes at most one address for both.
+		'q' | 'Q' => Ok(CommandSpec { n_addr: 1, handler: compile_number_command }),
 		'r' => {
 			Ok(CommandSpec { n_addr: if posix { 1 } else { 2 }, handler: compile_read_file_command })
 		},
@@ -2391,6 +2386,99 @@ mod tests {
 		assert!(result.is_err());
 		let msg = result.unwrap_err().to_string();
 		assert!(msg.contains("unterminated regular expression"));
+	}
+
+	/// Failure mode: a range whose `,` has no address after it panicked the
+	/// native module, and the command printed only `sed: internal error`. At
+	/// the end of the script (`ADDR,`) the parser read past the line; before
+	/// any other character (`521,p` from an empty shell variable, `ADDR,-1p`)
+	/// it reached `invalid context address`. Seven of the scripts are those
+	/// that panicked omp sessions from 2026-12-25 to 2026-12-30. GNU sed
+	/// reports "unexpected `,'".
+	#[test]
+	fn range_without_an_end_address_reports_unexpected_comma() {
+		for script in [
+			"1190,",
+			"/^Route audit/,",
+			"/^export function toError/,",
+			"/^func declareLinuxStatusCopyPolicy/,",
+			"$,",
+			"1, ",
+			"521,p",
+			"/name = \"model_quint_home\"/,-6p",
+			"/Treat the time in the message/,-1p",
+		] {
+			let err = compile(vec![ScriptValue::StringVal(script.to_owned())], &mut ctx()).unwrap_err();
+			assert!(err.to_string().contains("unexpected `,'"), "{script:?}: {err}");
+		}
+	}
+
+	/// Failure mode: a `~` with no number after it (`1~` at the end of the
+	/// script, `2~p`, `1,~p`) panicked the same ways. GNU sed reads the
+	/// missing step as 0: `first~0` is the address `first` alone, while
+	/// `addr1,~0` stays a range of two addresses that ends at its first line.
+	#[test]
+	fn missing_step_reads_as_zero() {
+		for (script, first) in [("1~", 1), ("2~p", 2), ("2~ p", 2), ("2~0p", 2)] {
+			let (lines, mut chars) = make_providers(script);
+			let mut cmd = Rc::new(RefCell::new(Command::default()));
+			let n_addr = compile_address_range(&lines, &mut chars, &mut cmd, &ctx()).unwrap();
+
+			assert_eq!(n_addr, 1, "{script:?}");
+			assert!(matches!(cmd.borrow().addr1, Some(Address::Line(n)) if n == first), "{script:?}");
+			assert!(cmd.borrow().addr2.is_none(), "{script:?}");
+		}
+		for script in ["1,~", "1,~p"] {
+			let (lines, mut chars) = make_providers(script);
+			let mut cmd = Rc::new(RefCell::new(Command::default()));
+			let n_addr = compile_address_range(&lines, &mut chars, &mut cmd, &ctx()).unwrap();
+
+			assert_eq!(n_addr, 2, "{script:?}");
+			assert!(matches!(cmd.borrow().addr2, Some(Address::StepEnd(0))), "{script:?}");
+		}
+	}
+
+	/// Failure mode: `\c` at the end of a script line read past the line, and
+	/// `\uD800` or `\U00110000` (no Unicode scalar) reached
+	/// `panic!("Unable to decode numeric character escape.")`.
+	#[test]
+	fn escapes_at_line_end_or_past_unicode_do_not_panic() {
+		// GNU reports an unterminated regex or command; this line words it its own way.
+		for script in ["/\\c", "1,/\\c", "s/\\c", "s/a/\\c", "y/\\c"] {
+			let err = compile(vec![ScriptValue::StringVal(script.to_owned())], &mut ctx()).unwrap_err();
+			assert!(err.to_string().contains("unterminated"), "{script:?}: {err}");
+		}
+		// The escape stays as text (`\uD800` reads as `uD800`); compiling must not panic.
+		for script in ["/\\uD800/p", "s/a/\\U00110000/", "s/a/\\uDFFF/"] {
+			compile(vec![ScriptValue::StringVal(script.to_owned())], &mut ctx()).unwrap();
+		}
+	}
+
+	#[test]
+	fn invalid_unicode_escape_keeps_its_digits() {
+		let mut provider = ScriptCharProvider::new("uD800x");
+		assert_eq!(parse_char_escape(&mut provider), Some('u'));
+		assert_eq!(provider.current(), 'D');
+	}
+
+	/// Failure mode: `s` or `y` at the end of a script line (`sed s`, `p;s`,
+	/// `-e s -e p`, `/x/y`) read past the line for its delimiter and
+	/// panicked. GNU sed reports "unterminated `s' command".
+	#[test]
+	fn subst_or_trans_without_a_delimiter_reports_unterminated_command() {
+		for (scripts, command) in [
+			(&["s"][..], 's'),
+			(&["1,$s"][..], 's'),
+			(&["p;s"][..], 's'),
+			(&["s", "p"][..], 's'),
+			(&["y"][..], 'y'),
+			(&["/x/y"][..], 'y'),
+		] {
+			let scripts = scripts.iter().map(|s| ScriptValue::StringVal((*s).to_owned())).collect();
+			let err = compile(scripts, &mut ctx()).unwrap_err();
+			let expected = format!("unterminated `{command}' command");
+			assert!(err.to_string().contains(&expected), "{command}: {err}");
+		}
 	}
 
 	// compile_sequence
@@ -3632,14 +3720,14 @@ fn parse_numeric_escape(
 		return None;
 	}
 
-	let char_string: String = valid_chars.into_iter().collect();
-	match u32::from_str_radix(&char_string, radix)
+	// A surrogate or a value past U+10FFFF is not a char: keep the escape as text.
+	let decoded = u32::from_str_radix(&valid_chars.iter().collect::<String>(), radix)
 		.ok()
-		.and_then(char::from_u32)
-	{
-		Some(decoded) => Some(decoded),
-		None => panic!("Unable to decode numeric character escape."),
+		.and_then(char::from_u32);
+	if decoded.is_none() {
+		line.retreat(valid_chars.len());
 	}
+	decoded
 }
 
 /// Transforms the specified character into the corresponding ASCII
@@ -3698,6 +3786,9 @@ pub fn parse_char_escape(line: &mut ScriptCharProvider) -> Option<char> {
 		'c' => {
 			// Control character escape: \cC
 			line.advance(); // move past 'c'
+			if line.eol() {
+				return Some('c');
+			}
 			match create_control_char(line.current()) {
 				Some(decoded) => {
 					line.advance();
@@ -7925,7 +8016,8 @@ fn applies(
 					Address::Line(n) if linenum >= *n => {
 						context.last_address = true;
 					},
-					Address::RelLine(n) if *n == 0 => {
+					// `addr1,+0` and GNU's `addr1,~0` select the first line only.
+					Address::RelLine(0) | Address::StepEnd(0) => {
 						context.last_address = true;
 					},
 					_ => {
@@ -9491,6 +9583,74 @@ mod tests {
 			let err = capture.err();
 			assert_ne!(status, 0, "{err}");
 			assert!(err.contains(&format!("failed to execute shell command: {error}")), "{err}");
+		}
+	}
+
+	/// Failure mode: a range that ends in a bare `,` panicked, and the
+	/// command printed only `sed: internal error`, so the caller could not
+	/// tell what was wrong with its script.
+	#[test]
+	fn range_without_an_end_address_is_a_diagnostic() {
+		for script in ["1190,", "521,p", "/x/,-1p"] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-n", script], "a\nb\n", "/");
+			let err = capture.err();
+			assert_eq!(code, 1, "{script:?}: {err}");
+			assert!(err.contains("unexpected `,'"), "{script:?}: {err}");
+			assert!(!err.contains("internal error"), "{script:?}: {err}");
+			assert_eq!(capture.out(), "", "{script:?}");
+		}
+	}
+
+	/// A `~` with no number reads as a step of 0, as in GNU sed: `first~0` is
+	/// `first` alone, and `addr1,~0` ends at its first line.
+	#[test]
+	fn missing_step_matches_gnu() {
+		for (args, out) in [
+			(&["-n", "2~p"][..], "b\n"),
+			(&["-n", "2~ p"][..], "b\n"),
+			(&["-n", "1,~p"][..], "a\n"),
+			(&["-n", "/b/,~p"][..], "b\n"),
+			(&["-n", "1,~0p"][..], "a\n"),
+			(&["-n", "2,~0p"][..], "b\n"),
+			(&["-n", "0~2p"][..], "b\n"),
+			(&["-n", "1~,3p"][..], "a\nb\nc\n"),
+			(&["1~Q"][..], ""),
+			(&["1~q"][..], "a\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "a\nb\nc\n", "/");
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(0, out, ""),
+				"{args:?}"
+			);
+		}
+	}
+
+	/// Failure mode: GNU sed rejects each of these scripts. On c0944ab1 all but
+	/// `0~0p` and `1,3q` panicked, and those two ran. They must fail before any
+	/// input is read, so `-i` cannot replace a file with the output of a command
+	/// GNU never runs (`1,~Q` would empty it).
+	#[test]
+	fn scripts_gnu_rejects_fail_before_editing() {
+		for (script, expected) in [
+			("1,~Q", "expects up to 1 address"),
+			("1,~q", "expects up to 1 address"),
+			("1,3q", "expects up to 1 address"),
+			("/b/~d", "invalid command code `~'"),
+			("$~d", "invalid command code `~'"),
+			("1~~d", "invalid command code `~'"),
+			("0~p", "address 0 can only be used"),
+			("0~0p", "address 0 can only be used"),
+			("0,~r /dev/null", "address 0 can only be used"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("file.txt"), "a\nb\nc\n").unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(&["-i", script, "file.txt"], "", dir.path());
+			let err = capture.err();
+			assert_eq!(code, 1, "{script:?}: {err}");
+			assert!(err.contains(expected), "{script:?}: {err}");
+			assert!(!err.contains("internal error"), "{script:?}: {err}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("file.txt")).unwrap(), "a\nb\nc\n", "{script:?}");
 		}
 	}
 

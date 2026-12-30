@@ -74,6 +74,7 @@ import {
 	sameRuntimeIdentity,
 } from "../../session/runtime-identity";
 import type { NewSessionOptions } from "../../session/session-entries";
+import { NOTHING_TO_HAND_OFF } from "../../session/session-maintenance";
 import {
 	cleanSourceCheckoutIfConfigured,
 	createSessionWorktree,
@@ -2399,13 +2400,15 @@ export class CommandController {
 			return;
 		}
 
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return;
-
-		if (messageCount < 2) {
-			this.ctx.showWarning("Nothing to hand off (no messages yet)");
-			return;
+		// A loaded history is counted here. A cold one is read by `session.handoff()` under its claim, where Esc reaches
+		// the read (`abortCompaction()`), and the handoff refuses fewer than two messages itself.
+		const sessionManager = this.ctx.sessionManager;
+		if (sessionManager.isHistoryLoaded()) {
+			const messageCount = sessionManager.getEntries().filter(entry => entry.type === "message").length;
+			if (messageCount < 2) {
+				this.ctx.showWarning(NOTHING_TO_HAND_OFF);
+				return;
+			}
 		}
 
 		if (this.ctx.loadingAnimation) {
@@ -2459,6 +2462,8 @@ export class CommandController {
 			// as a real failure instead of a false "cancelled".
 			if (message === "Handoff cancelled") {
 				this.ctx.showError("Handoff cancelled");
+			} else if (message === NOTHING_TO_HAND_OFF) {
+				this.ctx.showWarning(NOTHING_TO_HAND_OFF);
 			} else {
 				// Persist the real failure so it is debuggable after the transient
 				// TUI error clears (#7993).
