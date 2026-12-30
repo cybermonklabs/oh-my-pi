@@ -12109,9 +12109,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const claim = this.#q.claimBlob;
 					if (!claim || (await run(transaction, claim, { sha256 })).length === 1) return false;
 					if (tries >= BLOB_CLAIM_TRIES) {
-						throw new StoreError(
-							`session image ${sha256} was deleted ${tries} times while this write landed it`,
-						);
+						throw new StoreError(`session image ${sha256} was deleted ${tries} times while this write landed it`);
 					}
 				}
 			};
@@ -12358,9 +12356,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep> {
 		if (!Number.isFinite(graceMs)) {
-			throw new StoreError(
-				`the blob sweep's grace must be a finite number of milliseconds, not ${graceMs}`,
-			);
+			throw new StoreError(`the blob sweep's grace must be a finite number of milliseconds, not ${graceMs}`);
 		}
 		await this.awaitOpening();
 		if (apply) {
@@ -12393,8 +12389,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const [clock] = (await this.#exclusive(() => this.#readOne("blob.sweep", this.#q.clockMs, {}))) as ClockRow[];
 		const readAt = performance.now();
 		const nowMs = clock ? rowTime(clock.now_ms, "blob.sweep.now_ms") : Number.NaN;
-		if (!Number.isFinite(nowMs))
-			throw new StoreError("could not read the database's clock to sweep blobs");
+		if (!Number.isFinite(nowMs)) throw new StoreError("could not read the database's clock to sweep blobs");
 		const sweepClock: SweepClock = { nowMs, graceMs, sentAt, readAt };
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("blob.sweep", this.#q.sweepCandidates, { before: nowMs - graceMs }),

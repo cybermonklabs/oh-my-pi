@@ -11870,7 +11870,11 @@ export class SessionManager {
 							// the working directory that go with it, and writes there: its caller reads these to learn
 							// where the session is, and a manager that named the source would write a journal nobody
 							// reads while the conversation sits in the one at the destination.
-							this.#nameMovedJournal(oldSessionFile, newSessionFile, { recordPrevious: true, keptBytes: true, recordLeft: false });
+							this.#nameMovedJournal(oldSessionFile, newSessionFile, {
+								recordPrevious: true,
+								keptBytes: true,
+								recordLeft: false,
+							});
 							this.#nameMovedWorkspace(resolvedCwd, nextSessionDir);
 							this.#rememberBreadcrumb(resolvedCwd, newSessionFile);
 							undoFailures.push(`Failed to move session file and rollback: ${describeThrown(rollbackErr)}`);
@@ -12778,10 +12782,10 @@ export class SessionManager {
 				return;
 			}
 			let failed = false;
-		// What this manager had said settled when this close began to hold its transcript. From then on the hold's
-		// end says it (see #heldSent, #dropHeld), and that end can come before this close returns: the 25P03 send
-		// below, or a send that another session's landed write starts while the drain below waits.
-		let settlesAtHold: number | undefined;
+			// What this manager had said settled when this close began to hold its transcript. From then on the hold's
+			// end says it (see #heldSent, #dropHeld), and that end can come before this close returns: the 25P03 send
+			// below, or a send that another session's landed write starts while the drain below waits.
+			let settlesAtHold: number | undefined;
 			try {
 				// The close's own work waits for this session's writes: the last publish, the writer's close, and the
 				// drain of the file it closes. A write the store never settles would hold it for ever, so it runs under
@@ -12805,7 +12809,7 @@ export class SessionManager {
 					!this.#exclusiveStop &&
 					this.#shouldHaveSessionFile()
 				) {
-				settlesAtHold = this.#journalSettles;
+					settlesAtHold = this.#journalSettles;
 					const held = await within(SESSION_WAIT.closeHold, this.#hold());
 					if (held !== "done") {
 						// The hold ran out of the close's bound. Reporting the original failure alone would hide which
@@ -12960,10 +12964,10 @@ export class SessionManager {
 				this.#forgetMoveOffs();
 				// The journal's last write (and its spend summary) has landed or failed: a reader may read its summary
 				// now. A held transcript settles when it is sent or dropped (see #heldSent, #dropHeld).
-			// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
-			// says so once: an end that came before this close returns already said it.
-			const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
-			if (!this.#heldBasis && !holdSettled && !this.#closeKeptClaim) this.#settleJournal(this.#sessionFile);
+				// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
+				// says so once: an end that came before this close returns already said it.
+				const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
+				if (!this.#heldBasis && !holdSettled && !this.#closeKeptClaim) this.#settleJournal(this.#sessionFile);
 			}
 			// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 			// Work a close gave up on still writes to them: they go when it settles (see #keepClaimUntilSettled).
