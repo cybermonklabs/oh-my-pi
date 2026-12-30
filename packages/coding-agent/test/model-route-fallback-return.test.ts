@@ -624,6 +624,71 @@ describe("retry.fallbackReturn", () => {
 		expect(await run("compaction")).toEqual(today);
 	});
 
+	it.each([
+		{ at: "before a prompt", later: "a later model", chain: [GPT_ROUTE, SONNET_ROUTE], want: [SONNET_ROUTE] },
+		{ at: "before a prompt", later: "no later model", chain: [GPT_ROUTE], want: [OPUS_ROUTE] },
+		{ at: "before a queued message", later: "a later model", chain: [GPT_ROUTE, SONNET_ROUTE], want: [SONNET_ROUTE] },
+		{ at: "before a queued message", later: "no later model", chain: [GPT_ROUTE], want: [OPUS_ROUTE] },
+		{ at: "in a run", later: "a later model", chain: [GPT_ROUTE, SONNET_ROUTE], want: [GPT_ROUTE, SONNET_ROUTE] },
+		{ at: "in a run", later: "no later model", chain: [GPT_ROUTE], want: [GPT_ROUTE, OPUS_ROUTE] },
+	])("compaction: a held fallback that reaches its usage reserve $at gives the turn to $later", async setup => {
+		let low = false;
+		const usage = vi
+			.spyOn(rows.authStorage.health, "model")
+			.mockImplementation(async provider =>
+				provider === "openai" && low
+					? { state: "reserve", accounts: [{ credentialId: 1, credentialType: "oauth", state: "reserve" }] }
+					: { state: "healthy", accounts: [] },
+			);
+		const spend: AgentTool = {
+			name: "spend",
+			label: "Spend",
+			description: "Brings GPT to its reserve",
+			parameters: type({}),
+			execute: async () => {
+				low = true;
+				return { content: [{ type: "text", text: "spent" }] };
+			},
+		};
+		const { live, requests } = detour(RATE_LIMITED, {
+			chains: { [OPUS_ROUTE]: setup.chain },
+			settings: { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "auto" },
+			tools: [spend],
+			answer: (model, attempt) => {
+				if (routeOf(model) === OPUS_ROUTE) return attempt === 2 ? RATE_LIMITED : { content: ["ok"] };
+				return setup.at === "in a run" && routeOf(model) === GPT_ROUTE && attempt === 2
+					? { content: [{ type: "toolCall", name: "spend", arguments: {} }] }
+					: { content: ["ok"] };
+			},
+		});
+		await fallBack(live);
+		low = setup.at !== "in a run";
+		const before = requests.length;
+		if (setup.at === "before a queued message") {
+			await live.followUp("third");
+			await live.waitForIdle();
+		} else await turn(live, "third");
+		usage.mockRestore();
+		expect(routesOf(requests.slice(before))).toEqual(setup.want);
+	});
+
+	it.each([
+		{ label: "over the limit: no move", prompt: `BIG ${"lorem ipsum dolor sit ".repeat(6_000)}`, moves: [] },
+		{ label: "within the limit: one return", prompt: "third", moves: [OPUS_ROUTE] },
+	])(
+		"retry.fallbackReturnMaxTokens: a prompt moves a held session at most once, $label",
+		async ({ prompt, moves }) => {
+			const { live, sessionManager } = detour(RATE_LIMITED, {
+				settings: { "retry.fallbackReturnMaxTokens": 20_000 },
+			});
+			await fallBack(live);
+			const before = sessionManager.getBranch().length;
+			await turn(live, prompt);
+			const changes = sessionManager.getBranch().slice(before);
+			expect(changes.flatMap(entry => (entry.type === "model_change" ? [entry.model] : []))).toEqual(moves);
+		},
+	);
+
 	it("under usage-aware fallback with fail-closed, a fallback at its reserve hands the turn back as without the hold", async () => {
 		const run = async (fallbackReturn: string) => {
 			const { live, requests } = detour(RATE_LIMITED, {

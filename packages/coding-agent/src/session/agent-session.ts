@@ -11678,6 +11678,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const fallbackCommitted = await this.#recovery.maybeApplyUsageAwareFallback(
 						controller.signal,
 						this.#usageFallbackConfirmer,
+						{ hold: this.#continuesFailedCall ? false : undefined },
 					);
 					if (fallbackCommitted) return true;
 					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
@@ -20580,7 +20581,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		else if (!options) return { moved: false, canServe: true };
 		const requested = this.requestedModel;
 		if (!requested) return { moved: false, canServe: true };
-		const request = this.#recovery.routeRequest(requested);
+		const request = this.#recovery.routeRequest(requested, undefined, { pending: "unknown" });
 		const excludes = options
 			? (candidate: RouteCandidate) =>
 					routedModelsAreEqual(candidate.model, options.withoutKey) || request.excludes?.(candidate) === true
@@ -20700,6 +20701,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#chooseFallibleRunRoute(signal, pending);
 	}
 
+	/**
+	 * Whether the run continues a failed call. It is routed as without the hold (`retry.fallbackReturn`), so the setting
+	 * does not change where the call is retried.
+	 */
+	get #continuesFailedCall(): boolean {
+		return [...(this.#activeAgentContinue?.coalescedSources ?? [])].some(source =>
+			FAILED_CALL_CONTINUE_SOURCES.has(source),
+		);
+	}
+
 	async #chooseFallibleRunRoute(signal: AbortSignal, pending?: readonly AgentMessage[]): Promise<AgentRouteChoice> {
 		if (
 			cfgRetryUsageAwareFallback.get(this.settings) &&
@@ -20713,11 +20724,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("Usage check before the route choice failed", { error: String(error) });
 			}
 		}
-		// A run that continues a failed call is routed as without the hold (`retry.fallbackReturn`), so the setting does
-		// not change where the call is retried.
-		const retriesFailedCall = [...(this.#activeAgentContinue?.coalescedSources ?? [])].some(source =>
-			FAILED_CALL_CONTINUE_SOURCES.has(source),
-		);
 		for (;;) {
 			this.#adoptHostModel();
 			const requested = this.#requestedModel;
@@ -20725,7 +20731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The run's input counts toward the early return of a session held on its fallback (`retry.fallbackReturn`).
 			const request = this.#recovery.routeRequest(requested, undefined, {
 				pending,
-				hold: retriesFailedCall ? false : undefined,
+				hold: this.#continuesFailedCall ? false : undefined,
 			});
 			const sole = this.#recovery.takeUsageFallback() ?? this.#router.soleServing(request);
 			const answer: RouteAnswer<RouteCandidate> = sole

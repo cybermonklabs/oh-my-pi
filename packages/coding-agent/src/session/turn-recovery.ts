@@ -534,6 +534,19 @@ function holdsFallback(cause: string, failure: string | undefined): boolean {
 	return HOLDING_COOLDOWN_KINDS.has(kind);
 }
 
+/** How {@link TurnRecovery.routeRequest} asks for a run. */
+export interface RouteRequestOptions {
+	/** `false` asks without the hold of `retry.fallbackReturn`. */
+	hold?: boolean;
+	/**
+	 * The run's input no entry records yet, which the hold's early return counts. `"unknown"` before the run has it all:
+	 * the early return then waits for the run's own choice, so a prompt too large for it does not move the session twice.
+	 */
+	pending?: readonly AgentMessage[] | "unknown";
+	/** The usage test to put in place of the one of a route choice. */
+	admitsUsage?: RouteRequest<RouteCandidate>["admits"];
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -1580,8 +1593,12 @@ export class TurnRecovery {
 	 * Applies model fallback policy from live usage health before a model call. True when the next run's route hook
 	 * must serve the turn on a fallback of the model in use.
 	 */
-	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
+	maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		options?: Pick<RouteRequestOptions, "hold">,
+	): Promise<boolean> {
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, options);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -3396,12 +3413,12 @@ export class TurnRecovery {
 	 * reserve. `retry.fallbackReturnMaxTokens` lets a session return while `requested`'s prompt cache still holds the
 	 * prompt it last answered ({@link #promptCacheLifeMs}), no history it read was rewritten since (a shake, a
 	 * tool-result prune, an image drop), and what was added since, `pending` (the run's input no entry records yet)
-	 * included, is at most that many tokens as `requested` counts them.
+	 * included, is at most that many tokens as `requested` counts them; with `pending` `"unknown"` it does not.
 	 */
 	#stayingOn(
 		requested: Model,
 		candidates: readonly RouteCandidate[],
-		pending: readonly AgentMessage[],
+		pending: readonly AgentMessage[] | "unknown",
 	): number | undefined {
 		const settings = this.#host.settings;
 		if (cfgRetryFallbackReturn.get(settings) !== "compaction" || !cfgCompactionEnabled.get(settings)) {
@@ -3519,7 +3536,7 @@ export class TurnRecovery {
 			if (moveTrigger && moveTrigger !== "request-error") return undefined;
 		}
 		const maxTokens = cfgRetryFallbackReturnMaxTokens.get(settings);
-		if (maxTokens <= 0 || answer === undefined || unreadable || rewritten) return staying;
+		if (pending === "unknown" || maxTokens <= 0 || answer === undefined || unreadable || rewritten) return staying;
 		const lifeMs = this.#promptCacheLifeMs(requested, answer);
 		if (lifeMs === undefined || Date.now() - answer.timestamp >= lifeMs) return staying;
 		// The prompt `requested` cached is gone once the history it read was rewritten (a prune, an image drop): a
@@ -3600,13 +3617,12 @@ export class TurnRecovery {
 	 * so a held candidate's own usage still decides first. The hold leaves a failed call alone, which the setting must
 	 * not change: nothing is held while a retry saga is open (`#retryAttempt`: the walk after a failure and the route
 	 * of each retried run), and `options.hold: false` asks without the hold (the run of a continuation of a failed call,
-	 * {@link FAILED_CALL_CONTINUE_SOURCES}). `options.pending` is the input of the run about to start, which the hold's
-	 * early return counts.
+	 * {@link FAILED_CALL_CONTINUE_SOURCES}).
 	 */
 	routeRequest(
 		requested: Model,
 		failed?: AssistantMessage,
-		options?: { hold?: boolean; pending?: readonly AgentMessage[] },
+		options?: RouteRequestOptions,
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const candidates = this.routeCandidates(requested);
 		const held =
@@ -3669,6 +3685,11 @@ export class TurnRecovery {
 			);
 			return anotherFits;
 		};
+		const admitsUsage =
+			options?.admitsUsage ??
+			(usageAware
+				? (candidate: RouteCandidate, signal: AbortSignal | undefined) => this.#admitsUsage(candidate, signal)
+				: undefined);
 		return {
 			candidates,
 			ceiling: model => (model ? this.#host.thinkingLevelCeiling(model) : undefined),
@@ -3676,9 +3697,9 @@ export class TurnRecovery {
 			// A candidate the hold puts back serves only when no candidate after it can, once its usage admits it, and
 			// the hold is the reason it was passed over.
 			admits:
-				usageAware || staying.size > 0
+				admitsUsage || staying.size > 0
 					? async (candidate, signal) => {
-							const admitted = usageAware ? await this.#admitsUsage(candidate, signal) : true;
+							const admitted = admitsUsage ? await admitsUsage(candidate, signal) : true;
 							if (admitted !== true || !staying.has(candidate)) return admitted;
 							return {
 								reserve: `${formatModelStringWithRouting(candidate.model)} waits for the next compaction (retry.fallbackReturn: compaction)`,
@@ -3869,7 +3890,11 @@ export class TurnRecovery {
 		return fallback;
 	}
 
-	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+	async #maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		options?: Pick<RouteRequestOptions, "hold">,
+	): Promise<boolean> {
 		this.#usageFallback = undefined;
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -3924,15 +3949,17 @@ export class TurnRecovery {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 
 		const currentRoute = formatModelStringWithRouting(currentModel);
-		const request = this.routeRequest(this.#host.requestedModel() ?? currentModel);
+		const request = this.routeRequest(this.#host.requestedModel() ?? currentModel, undefined, {
+			...options,
+			admitsUsage: async (candidate, candidateSignal) => {
+				const state = (await this.#readCandidateUsage(candidate.model, candidateSignal))?.state;
+				return state !== "depleted" && state !== "reserve";
+			},
+		});
 		const fallback = await this.#host.modelRouter().choose({
 			...request,
 			excludes: candidate =>
 				formatModelStringWithRouting(candidate.model) === currentRoute || request.excludes?.(candidate) === true,
-			admits: async (candidate, candidateSignal) => {
-				const state = (await this.#readCandidateUsage(candidate.model, candidateSignal))?.state;
-				return state !== "depleted" && state !== "reserve";
-			},
 			signal,
 		});
 		if (signal.aborted) return false;
