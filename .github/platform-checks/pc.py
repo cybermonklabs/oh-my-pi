@@ -14,7 +14,7 @@
                            control first and exits 2 when the scan misses its own canaries.
   pc.py brief JUNIT        one console line for one leg's JUnit report
   pc.py verdict DIR        the verdict of one leg's results (DIR: meta.env, list.json,
-                           junit.xml), then one line per test
+                           junit.xml), read with the known-unchecked list, then one line per test
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
                            OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
@@ -31,16 +31,25 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            list, a repeat with no JUnit report (build failed, crash, job ended), a selected
            test missing from a report or unable to start, a reported test the list did not
            select
-  UNKNOWN  a row that checked nothing said so: every attempt of it that failed ended with a panic
-           whose payload begins `UNKNOWN: <why>` on its FIRST line, or (with keep_success_output)
-           it passed and printed that line. Such a row never reads PASS, and never FAIL either: it
-           names what was not checked. One attempt that genuinely failed is the only evidence there
-           is, so the row reads FAIL: a marker on a later payload line, or on the output of an
-           attempt that failed, names nothing
+  UNKNOWN  a row that checked nothing said so (UNCHECKED) and the known-unchecked list
+           (.github/sami/known-unchecked.txt) does not name it for its platform and user: every
+           attempt of it that failed ended with a panic whose payload begins `UNKNOWN: <why>` on its
+           FIRST line, or (with keep_success_output) it passed and printed that line. Such a row
+           never reads PASS, and never FAIL either: it names what was not checked. One attempt that
+           genuinely failed is the only evidence there is, so the row reads FAIL: a marker on a later
+           payload line, or on the output of an attempt that failed, names nothing
   FLAKY    every selected test passed in every repeat, some only on a nextest retry; a retry that
            passed and said it checked nothing leaves the failure as the only evidence (FAIL)
+  KNOWN    every selected test passed on its first try in every repeat, or was UNCHECKED and the
+           known-unchecked list names it for this platform and user (each named with the list's
+           reason); it passes as PASS does
   PASS     every selected test passed on its first try in every repeat, at least one ran;
            #[ignore] tests are counted apart, never as a pass or a failure
+A known-unchecked entry whose test passed here is named after a KNOWN, PASS or FLAKY verdict as
+stale. The list is read through .github/sami/known_unchecked.py, which .github/sami-checks/sc.py
+loads too; a list that cannot be read stops the report (exit 2), naming it, before it writes a
+verdict. On the list, a platform row is the platform, its user `runner` for a leg's own user (root
+for an ubuntu leg as root), its unit the crate of the test's binary, its test <binary>::<test>.
 """
 
 import contextlib
@@ -87,6 +96,33 @@ OUTCOMES = _load_outcomes()
 # later payload line, a backtrace, another thread's panic and a failing test's output never say it.
 # A passing attempt says it in its own output, which the report holds only with keep_success_output.
 UNCHECKED_MARK = re.compile(r"^UNKNOWN:", re.M)
+# The known-unchecked list, read through its one reader, which .github/sami-checks/sc.py loads too.
+KNOWN_UNCHECKED_AT = Path(__file__).resolve().parent.parent / "sami" / "known_unchecked.py"
+KNOWN_UNCHECKED = Path(__file__).resolve().parent.parent / "sami" / "known-unchecked.txt"
+# A leg's user as the list names it: the runner's own user, or root.
+LIST_USER = {"user": "runner", "root": "root"}
+
+
+def _load_known_unchecked(path=KNOWN_UNCHECKED_AT):
+    spec = importlib.util.spec_from_file_location("known_unchecked", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+KU = _load_known_unchecked()
+
+
+def group_known(known, platform, who, keys):
+    """{(binary, test): reason} of the tests among KEYS that the known-unchecked list (KNOWN, as
+    KU.read gives it) names for this platform and leg user (who: user or root)."""
+    user = LIST_USER.get(who, who)
+    out = {}
+    for binary, test in keys:
+        why = KU.reason(known, platform, user, binary.split("::", 1)[0], f"{binary}::{test}")
+        if why is not None:
+            out[(binary, test)] = why
+    return out
 
 
 def unchecked_payload(tag, type_, text, test_names=()):
@@ -302,11 +338,13 @@ def list_sets(path):
     return runnable, ignored
 
 
-def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
+def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, known=None):
     """One group's verdict: one tree, platform and user over every repeat.
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
-    Returns (verdict line, {key: per-test row}).
+    known: {key: reason} of the known-unchecked list's entries for this platform and user
+    (group_known), or None when no list was read: then every UNCHECKED test reads UNKNOWN.
+    Returns (verdict line, {key: per-test row}). A test's own verdict stays UNCHECKED either way.
     """
     if not listed:
         return "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=?", {}
@@ -373,11 +411,23 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
         return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select: {unselected}) {tail}", tests
     if counts["UNKNOWN"]:
         return f"UNKNOWN ({counts['UNKNOWN']} tests missing from a report or not started: {named('UNKNOWN')}) {tail}", tests
-    if counts["UNCHECKED"]:
+    unchecked = sorted(k for k, t in tests.items() if t["verdict"] == "UNCHECKED")
+    if counts["UNCHECKED"] and known is None:
         return f"UNKNOWN ({counts['UNCHECKED']} checked nothing and said so: {named('UNCHECKED')}) {tail}", tests
+    unlisted = [k for k in unchecked if k not in (known or {})]
+    if unlisted:
+        return (f"UNKNOWN ({len(unlisted)} checked nothing and said so, and the known-unchecked list does not name "
+                f"them here: {', '.join(f'{b} {n}' for b, n in unlisted[:5])}) {tail}"), tests
+    # A listed test that passed here needs its entry no more: it is named, and changes no verdict.
+    stale = sorted(k for k in (known or {}) if tests.get(k, {}).get("verdict") == "PASS")
+    stale_note = (f" (stale known-unchecked entries, each test passed here: {', '.join(f'{b} {n}' for b, n in stale[:5])})"
+                  if stale else "")
     if counts["FLAKY"]:
-        return f"FLAKY ({counts['FLAKY']} passed only on a retry: {named('FLAKY')}) {tail}", tests
-    return f"PASS ({len(runnable)} passed in {repeat} of {repeat} repeats) {tail}", tests
+        return f"FLAKY ({counts['FLAKY']} passed only on a retry: {named('FLAKY')}) {tail}{stale_note}", tests
+    if unchecked:
+        return (f"KNOWN ({len(unchecked)} checked nothing, each on the known-unchecked list: "
+                + "; ".join(f"{b} {n} ({known[(b, n)]})" for b, n in unchecked[:5]) + f") {tail}{stale_note}"), tests
+    return f"PASS ({len(runnable)} passed in {repeat} of {repeat} repeats) {tail}{stale_note}", tests
 
 
 def brief(path):
@@ -470,13 +520,35 @@ def leg_results(d, offset, count, shapes=None):
     return runnable, ignored, reports, cut, note or meta.get("note", "")
 
 
-def verdict(d):
+class _RowsButPlatforms(tuple):
+    """The rows on which this reader accepts a `*` unit: every row but a platform's. A `*` entry is
+    sc.py's (its rows whose units are shards, ANY_UNIT_ROWS there); on a platform row a unit is a
+    crate, and a `*` there could name a test of another crate, so it is refused, naming the list."""
+
+    def __contains__(self, row):
+        return row not in RUNNERS
+
+
+def read_known_unchecked(path=None):
+    """The known-unchecked list (KNOWN_UNCHECKED unless PATH names another), as KU.read gives it.
+    Raises KU.Unreadable, naming the list, when it cannot be read."""
+    return KU.read(str(path or KNOWN_UNCHECKED), _RowsButPlatforms(("every row but " + ", ".join(RUNNERS),)))
+
+
+def verdict(d, known_path=None):
     d = Path(d)
     meta = read_kv(d / "meta.env")
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
+    try:
+        known = read_known_unchecked(known_path)
+    except KU.Unreadable as err:
+        # The same first line a reader of this command takes for a leg it could not read.
+        print(f"UNKNOWN ({err}) run=? ignored=?")
+        sys.exit(2)
     runnable, ignored, reports, cut, note = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
-                           count, runnable is not None, cut)
+                           count, runnable is not None, cut,
+                           group_known(known, meta.get("platform", ""), meta.get("who", ""), runnable or ()))
     # The same line the report writes for this leg: controls.sh reads the first line of this
     # command, so a shape the table cannot read must reach it here too.
     print(leg_line(line, [note] if note else []))
@@ -537,13 +609,21 @@ def group_results(results_dir, platform, tree, who, members, repeat, images, sha
     return runnable, ignored, reports, listed, cut, notes
 
 
-def report(results_dir, builds_dir, out_dir):
+def report(results_dir, builds_dir, out_dir, known_path=None):
     env = os.environ
     repeat = int(env["PC_REPEAT"])
     legs = json.loads(env["PC_LEGS_JSON"])
     builds = json.loads(env["PC_BUILDS_JSON"])
     flaky_passes = env.get("PC_FLAKY_PASSES") == "true"
-    passing = ("PASS", "FLAKY") if flaky_passes else ("PASS",)
+    # KNOWN: every test that checked nothing is on the known-unchecked list for its platform and user.
+    passing = ("PASS", "KNOWN", "FLAKY") if flaky_passes else ("PASS", "KNOWN")
+    # A list that cannot be read stops the report here, naming it, before it writes any verdict:
+    # without it no UNCHECKED test can be read as listed (the summary's rule, sc.py).
+    try:
+        known = read_known_unchecked(known_path)
+    except KU.Unreadable as err:
+        print(f"::error::{err}; the platform report stops before its verdicts", file=sys.stderr)
+        return 2
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     md = []
@@ -613,7 +693,7 @@ def report(results_dir, builds_dir, out_dir):
         shapes = []
         runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat,
                                                                       images, shapes)
-        line, tests = classify(runnable, ignored, reports, repeat, listed, cut)
+        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, group_known(known, platform, who, runnable))
         line = leg_line(line, notes)
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
@@ -1293,6 +1373,142 @@ def shapes_selftest():
     return int(bad)
 
 
+def known_unchecked_selftest():
+    """The known-unchecked list on the platform rows (.github/sami/known_unchecked.py, which sc.py
+    reads too): a listed UNCHECKED test reads KNOWN with its reason, an unlisted one UNKNOWN naming
+    it, a listed test that passed is named stale, FLAKY and a failure outrank KNOWN, the list's keys
+    are the platform, the leg's user, the crate and <binary>::<test>, and a list that cannot be read
+    stops `report` (exit 2, naming it, no verdict written) and `verdict`."""
+    rows = []
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+
+        def reports(cases):
+            f = d / "j.xml"
+            f.write_bytes(_junit([cases]))
+            return {1: junit_runs(f).get(0, {})}
+
+        two = {("pi-vfs", "a::x"), ("pi-vfs", "a::y")}
+        why = {("pi-vfs", "a::y"): "no leg has it"}
+        unchecked = reports([("pi-vfs", "a::x", "pass"), ("pi-vfs", "a::y", "unchecked")])
+        line, tests = classify(two, set(), unchecked, 1, known=why)
+        rows.append(("a listed UNCHECKED test reads KNOWN with its reason",
+                     "KNOWN (1 checked nothing, each on the known-unchecked list: pi-vfs a::y (no leg has it)) run=2 ignored=0", line))
+        rows.append(("  its own verdict stays UNCHECKED", "UNCHECKED 0/1",
+                     f"{tests[('pi-vfs', 'a::y')]['verdict']} {tests[('pi-vfs', 'a::y')]['passed']}/1"))
+        rows.append(("an UNCHECKED test the list does not name reads UNKNOWN, named",
+                     "UNKNOWN (1 checked nothing and said so, and the known-unchecked list does not name them here: "
+                     "pi-vfs a::y) run=2 ignored=0", classify(two, set(), unchecked, 1, known={})[0]))
+        rows.append(("  with no list read, the line before the list", "UNKNOWN (1 checked nothing and said so: pi-vfs a::y) run=2",
+                     classify(two, set(), unchecked, 1)[0]))
+        passed = reports([("pi-vfs", "a::x", "pass"), ("pi-vfs", "a::y", "pass")])
+        rows.append(("a listed test that passed is named stale after the PASS",
+                     "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0 (stale known-unchecked entries, each test passed here: "
+                     "pi-vfs a::y)", classify(two, set(), passed, 1, known=why)[0]))
+        plain = classify(two, set(), passed, 1, known={})[0]
+        rows.append(("  the control: with no entry, no stale note", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0|",
+                     plain + "|"))
+        rows.append(("FLAKY outranks KNOWN", "FLAKY (1 passed only on a retry: pi-vfs a::x) run=2 ignored=0",
+                     classify(two, set(), reports([("pi-vfs", "a::x", "flaky"), ("pi-vfs", "a::y", "unchecked")]), 1, known=why)[0]))
+        rows.append(("a failure outranks a listed UNCHECKED test", "FAIL (1 failed: pi-vfs a::x) run=2 ignored=0",
+                     classify(two, set(), reports([("pi-vfs", "a::x", "fail"), ("pi-vfs", "a::y", "unchecked")]), 1, known=why)[0]))
+        # The list's keys on a platform row: the platform, `runner` for the leg's own user (root for
+        # root), the crate of the test's binary, and <binary>::<test>.
+        known = {("windows", "runner", "pi-vfs", "pi-vfs::a::y"): "r1", ("ubuntu", "root", "pi-shell", "pi-shell::b::z"): "r2",
+                 ("windows", "runner", "pi-walker", "pi-walker::walk::c::w"): "r3"}
+        keys = {("pi-vfs", "a::y"), ("pi-vfs::other", "a::y"), ("pi-shell", "a::y"), ("pi-walker::walk", "c::w")}
+        rows.append(("the list's keys: platform, leg user, crate, binary::test",
+                     repr({("pi-vfs", "a::y"): "r1", ("pi-walker::walk", "c::w"): "r3"}),
+                     repr(dict(sorted(group_known(known, "windows", "user", keys).items())))))
+        rows.append(("  root's legs read root's entries, and the user's legs none of them",
+                     repr(({("pi-shell", "b::z"): "r2"}, {})),
+                     repr((group_known(known, "ubuntu", "root", {("pi-shell", "b::z")}),
+                           group_known(known, "ubuntu", "user", {("pi-shell", "b::z")})))))
+        # The list itself: the tree's own reads (the control), and each shape it cannot be read in
+        # stops its reader with the list named.
+        rows.append(("the tree's own list reads", "read",
+                     "read" if isinstance(read_known_unchecked(), dict) else "not read"))
+        bad_lists = {"missing": None, "symlink": None, "four fields": "windows\trunner\tpi-vfs\tpi-vfs::a\n",
+                     "duplicate": "windows\trunner\tpi-vfs\tpi-vfs::a\tr\nwindows\trunner\tpi-vfs\tpi-vfs::a\tr\n",
+                     "* on a platform row": "windows\trunner\t*\tpi-vfs::a\tr\n", "padded field": "windows\trunner \tpi-vfs\tt\tr\n"}
+        target = d / "good.txt"
+        target.write_text("# none\n", encoding="utf-8")
+        for label, text in bad_lists.items():
+            path = d / f"list-{label.replace(' ', '-').replace('*', 'star')}.txt"
+            if label == "symlink":
+                path.symlink_to(target)
+            elif text is not None:
+                path.write_text(text, encoding="utf-8")
+            try:
+                read_known_unchecked(path)
+                got = "read"
+            except KU.Unreadable as err:
+                got = "refused, named" if str(path) in str(err) else f"refused, not named: {err}"
+            rows.append((f"a list that cannot be read ({label}) is refused, named", "refused, named", got))
+        ws = d / "workspace-star.txt"
+        ws.write_text("workspace\trunner\t*\tx::y\tr\n", encoding="utf-8")
+        rows.append(("  the control: `*` on a row whose units are shards (sc.py's) reads",
+                     repr({("workspace", "runner", "*", "x::y"): "r"}), repr(read_known_unchecked(ws))))
+        # The report: a listed UNCHECKED test passes as KNOWN; unlisted it is UNKNOWN and fails the
+        # run; a list that cannot be read stops it before any verdict, naming the list.
+        leg = d / "res" / "pc-results-windows-head-user-1"
+        leg.mkdir(parents=True)
+        (leg / "meta.env").write_text("platform=windows\ntree=head\nwho=user\nleg=1\nlist_exit=0\n", encoding="utf-8")
+        (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-vfs": {"testcases": {
+            t: {"ignored": False, "filter-match": {"status": "matches"}} for t in ("a::x", "a::y")}}}}), encoding="utf-8")
+        (leg / "junit.xml").write_bytes(_junit([[("pi-vfs", "a::x", "pass"), ("pi-vfs", "a::y", "unchecked")]]))
+        env = {"PC_REPEAT": "1", "PC_BUILDS_JSON": "[]", "PC_LEGS": "1", "PC_HEAD": "0" * 40, "PC_CRATES": "pi-vfs",
+               "PC_FILTER": "all()", "PC_RETRIES": "1", "PC_FLAKY_PASSES": "false", "PC_TIMEOUT_MINUTES": "3",
+               "PC_AS_ROOT": "false", "PC_LEGS_JSON": json.dumps([{"platform": "windows", "tree": "head", "who": "user",
+                                                                   "leg": 1, "offset": 0, "count": 1}])}
+        listed = d / "listed.txt"
+        listed.write_text("windows\trunner\tpi-vfs\tpi-vfs::a::y\tWindows has no such call\n", encoding="utf-8")
+
+        def run_report(out, path):
+            kept = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    rc = report(d / "res", d / "builds", d / out, path)
+            finally:
+                for k, v in kept.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            verdicts = d / out / "verdicts.tsv"
+            return rc, (verdicts.read_text(encoding="utf-8") if verdicts.exists() else None), err.getvalue()
+
+        rc, verdicts, _ = run_report("out-listed", listed)
+        rows.append(("report: a listed UNCHECKED test passes as KNOWN, its reason named", "0 KNOWN Windows has no such call",
+                     f"{rc} {'KNOWN' if verdicts and chr(9) + 'KNOWN (' in verdicts else verdicts} "
+                     f"{'Windows has no such call' if verdicts and 'Windows has no such call' in verdicts else ''}"))
+        rc, verdicts, _ = run_report("out-unlisted", target)
+        rows.append(("report: the same test unlisted is UNKNOWN, named, and fails the run", "1 UNKNOWN named",
+                     f"{rc} {'UNKNOWN' if verdicts and chr(9) + 'UNKNOWN (' in verdicts else verdicts} "
+                     f"{'named' if verdicts and 'pi-vfs a::y' in verdicts else ''}"))
+        rc, verdicts, err = run_report("out-unreadable", d / "list-four-fields.txt")
+        rows.append(("report: a list that cannot be read stops it, exit 2, the list named, no verdict written",
+                     "2 named no-verdicts", f"{rc} {'named' if str(d / 'list-four-fields.txt') in err else repr(err)} "
+                                            f"{'no-verdicts' if verdicts is None else 'verdicts written'}"))
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed):
+                verdict(leg, d / "list-missing.txt")
+            code = 0
+        except SystemExit as e:
+            code = e.code
+        rows.append(("verdict: a list that cannot be read prints UNKNOWN naming it, exit 2", "2 UNKNOWN named",
+                     f"{code} {printed.getvalue().split(' ', 1)[0]} "
+                     f"{'named' if str(d / 'list-missing.txt') in printed.getvalue() else repr(printed.getvalue())}"))
+    bad = 0
+    for name, want, got in rows:
+        print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} known-unchecked: {name}: {got}")
+        bad |= not got.startswith(want)
+    return int(bad)
+
+
 def scope_selftest():
     """The plan's scope rows: a dispatch runs only from platform-checks; a call runs anywhere."""
     caller = "cybermonklabs/oh-my-pi/.github/workflows/sami-checks.yml"
@@ -1317,7 +1533,7 @@ def scope_selftest():
 
 
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest() | shapes_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | shapes_selftest() | known_unchecked_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")

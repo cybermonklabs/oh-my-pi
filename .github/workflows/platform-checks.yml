@@ -184,6 +184,10 @@ on:
       - .github/platform-checks/**
       # The outcome table pc.py reads: a change to it changes how every report is read.
       - .github/sami/nextest_outcomes.py
+      # The known-unchecked list and its one reader: a change to either changes which UNCHECKED
+      # test a report reads as KNOWN.
+      - .github/sami/known_unchecked.py
+      - .github/sami/known-unchecked.txt
 
 permissions:
   contents: read
