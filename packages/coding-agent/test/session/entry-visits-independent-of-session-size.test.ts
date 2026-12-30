@@ -234,6 +234,7 @@ const FIRST_TURN_WALKS: readonly { frame: string; site: Site }[] = [
 		frame: "recordedProviderFallbacks",
 		site: firstTurnWalk("provider fallbacks, the file back to the newest record"),
 	},
+	{ frame: "recordedImageDrops", site: firstTurnWalk("image drops, the whole file once per load") },
 	{
 		frame: "#recordModelCallSystemPrompt",
 		site: firstTurnWalk("session contract, the file back to the newest session_init"),

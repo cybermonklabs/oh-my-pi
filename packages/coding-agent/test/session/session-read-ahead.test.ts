@@ -26,7 +26,7 @@ const STUB_MODEL = buildModel({
 	provider: MODEL.provider,
 	baseUrl: "http://127.0.0.1:9/v1",
 	reasoning: false,
-	input: ["text", "image"],
+	input: ["text"],
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 128_000,
 	maxTokens: 4096,
@@ -118,7 +118,6 @@ describe("what a session reads ahead as it is created", () => {
 				customType: "system-prompt",
 				data: { digest: "stored", blocks: ["text"], journalOnly: true },
 			},
-			{ type: "custom", customType: "provider-image-drop", data: { version: 1, turn: "t", budget: 4, dropped: [] } },
 		]);
 		const read = new Set<string>();
 		const watch = (reader: string, holder: object | undefined, field: string): void => {
@@ -141,20 +140,17 @@ describe("what a session reads ahead as it is created", () => {
 		watch("stored messages", mention?.type === "message" ? mention.message : undefined, "timestamp");
 		const prompt = manager.getEntry("row4");
 		watch("prompt digests", prompt?.type === "custom" ? Object(prompt.data) : undefined, "blocks");
-		watch("image drops", manager.getEntry("row5"), "data");
 		const requests = captureFetchBodies();
 		try {
 			const session = await kit.start({ sessionManager: manager, model: STUB_MODEL });
-			expect([...read].sort()).toEqual(["image drops", "prompt cache", "prompt digests", "stored messages"]);
+			expect([...read].sort()).toEqual(["prompt cache", "prompt digests", "stored messages"]);
 			read.clear();
 			await session.prompt("the next turn");
 			await manager.flush();
 			expect(requests.at(-1)).toContain("the next turn");
 			// Only a prompt-bound model's turn asks for the prompt cache; a warming delay asks for it with every model.
 			session.promptCacheExpiresAt();
-			expect([...read].sort()).toEqual(
-				failing ? ["image drops", "prompt cache", "prompt digests", "stored messages"] : [],
-			);
+			expect([...read].sort()).toEqual(failing ? ["prompt cache", "prompt digests", "stored messages"] : []);
 		} finally {
 			await kit.disposeSessions();
 			await manager.close();

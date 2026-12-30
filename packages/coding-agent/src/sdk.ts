@@ -6165,8 +6165,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		const dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 		// Each forced drop is kept in the session, so a resumed process drops the same images.
-		const imageDropRecord = sessionImageDropRecord(sessionManager);
-		const mainImageClamp = new ProviderImageClamp(undefined, imageDropRecord);
+		const mainImageClamp = new ProviderImageClamp(undefined, sessionImageDropRecord(sessionManager));
 		const transformProviderContext = createTransformProviderContext(dateCwdReminder, mainImageClamp);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
@@ -8106,11 +8105,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
 		}
 
-		try {
-			imageDropRecord.drops();
-		} catch (error) {
-			logger.debug("Could not read the session ahead", { reader: "image drops", error: String(error) });
-		}
 		startupCleanup.move();
 		return {
 			session,

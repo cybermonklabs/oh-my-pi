@@ -91,7 +91,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
-- Opening a session yields between whole-text parsing and entry-intake batches; reloads and switches of an existing manager keep their synchronous intake. Existing prompt-cache, persistence-key, prompt-digest and image-drop readers prepare during session creation rather than the first request ([INFRA-7923](https://dispatch.tail12ec1c.ts.net/issues/INFRA-7923)).
+- Opening a session yields between whole-text parsing and entry-intake batches; reloads and switches of an existing manager keep their synchronous intake. Existing prompt-cache, persistence-key and prompt-digest readers prepare during session creation rather than the first request ([INFRA-7923](https://dispatch.tail12ec1c.ts.net/issues/INFRA-7923)).
 - SQL session deletes and replacing moves keep image blobs stored in the last five minutes for later garbage collection, preserving late uploads while another session's reference is still uncommitted.
 - A blob-reference completion mark from an older build no longer makes `omp gc --blobs --apply` delete an image uploaded after that build's backfill. It reads every transcript until `--backfill-refs` has run again with this build ([INFRA-7923](https://dispatch.tail12ec1c.ts.net/issues/INFRA-7923)).
 - On PostgreSQL, entries that a lock of the session's lease row kept out are sent again by themselves for 30 s, and the session reports that it could not save only after that. `flush()` and `close()` wait for those sends, and `appendEntriesAtomically()` waits for them before staging its batch. A refused batch is never sent again by itself. A close no longer reports a failure for entries it stored.
