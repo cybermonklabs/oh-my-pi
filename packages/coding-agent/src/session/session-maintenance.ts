@@ -1604,6 +1604,8 @@ export class SessionMaintenance {
 	 * the owning frame the moment the entry lands, so a late rejection (a
 	 * `session_compact` hook or `onComplete` throwing after the append) still
 	 * resumes the interrupted turn exactly as the direct path does.
+	 * @param afterFailedRequest Internal: an earlier method of this pass failed, so this method's summary is routed
+	 * without `retry.fallbackReturn`'s hold, as a failed call's retry is.
 	 */
 	async compact(
 		customInstructions?: string,
@@ -1612,6 +1614,7 @@ export class SessionMaintenance {
 		retryController?: AbortController,
 		onCommitted?: () => void,
 		visibleOnly = this.#requiresVisibleCompaction(),
+		afterFailedRequest = false,
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		if (
@@ -1800,6 +1803,7 @@ export class SessionMaintenance {
 						compactionAbortController,
 						markCommitted,
 						visibleOnly,
+						afterFailedRequest,
 					),
 				);
 			}
@@ -2010,6 +2014,7 @@ export class SessionMaintenance {
 							codexCompaction,
 						},
 						compactionCandidates,
+						afterFailedRequest,
 					);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
@@ -2092,6 +2097,7 @@ export class SessionMaintenance {
 							compactionAbortController,
 							markCommitted,
 							visibleOnly,
+							true,
 						),
 					);
 				} catch (fallbackError) {
@@ -2852,11 +2858,14 @@ export class SessionMaintenance {
 		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
 		if (!preparation) return clear();
 		const signal = run.controller.signal;
+		// `remote` was passed over because its native attempt failed for good this cycle: route as after a failed call.
+		const afterFailedRequest = method !== "remote" && this.#nativeSpeculationFailed(model);
 		let armed: ArmedSpeculation;
 		if (method === "handoff") {
 			const generated = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 				autoTriggered: true,
 				signal,
+				afterFailedRequest,
 			});
 			if (!generated) return clear();
 			const { summary, details } = handoffSummaryFromDocument(generated.document, preparation);
@@ -2907,6 +2916,7 @@ export class SessionMaintenance {
 					preferWebsockets: false,
 				},
 				candidates,
+				afterFailedRequest,
 			);
 			armed = {
 				result: {
@@ -4225,6 +4235,7 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		options?: SummaryOptions,
 		precomputedCandidates?: Model[],
+		afterFailedRequest = false,
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
@@ -4243,7 +4254,7 @@ export class SessionMaintenance {
 			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
 			let candidate: Model | undefined;
 			try {
-				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk);
+				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk, afterFailedRequest);
 			} catch (error) {
 				if (signal.aborted) throw error;
 				cooling = error;
@@ -5957,6 +5968,7 @@ export class SessionMaintenance {
 		const startIndex = options.methodIndex ?? 0;
 		let methodIndex = -1;
 		let method: CompactionMethod | undefined;
+		let skippedFailedNative = false;
 		for (let index = startIndex; index < methods.length; index++) {
 			const candidate = methods[index];
 			if (
@@ -5991,6 +6003,7 @@ export class SessionMaintenance {
 				logger.debug("Skipping native compaction after a failed speculative attempt", {
 					model: `${liveModel.provider}/${liveModel.id}`,
 				});
+				skippedFailedNative = true;
 				continue;
 			}
 			method = candidate;
@@ -6003,6 +6016,12 @@ export class SessionMaintenance {
 				? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
 				: COMPACTION_CHECK_NONE;
 		}
+		// The method after a failed request (an earlier method of this pass, or the native attempt skipped above)
+		// is routed without `retry.fallbackReturn`'s hold, as a failed call's retry is. The skipped attempt joins
+		// `options`, so a later method (after a shake, a blocked snapcompact or a summary that did not reduce the
+		// context) inherits it as it inherits an earlier method's failure.
+		if (skippedFailedNative) options = { ...options, afterFailedRequest: true };
+		const afterFailedRequest = options.afterFailedRequest === true;
 
 		// A speculative pass may have already produced this compaction's summary
 		// in the background. Claiming consumes the slot either way: an in-flight
@@ -6339,7 +6358,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					autoTriggered: true,
 					signal: autoCompactionSignal,
-					afterFailedRequest: options.afterFailedRequest,
+					afterFailedRequest,
 				});
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
@@ -6648,7 +6667,7 @@ export class SessionMaintenance {
 							autoCompactionSignal,
 							triedRoutes,
 							walk,
-							options.afterFailedRequest === true,
+							afterFailedRequest,
 						);
 					} catch (error) {
 						if (autoCompactionSignal.aborted) throw error;
