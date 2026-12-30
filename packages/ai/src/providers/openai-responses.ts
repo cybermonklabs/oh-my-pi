@@ -930,10 +930,18 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
+			// After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on
+			// the chain its build chose: a hook that attaches another response would send that response's reasoning and
+			// policy again under the new prompt.
+			const keepsBuiltChain = model.thinking?.prefixBinding === true && context.systemPromptReplacedAt !== undefined;
 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
+				const builtPreviousResponseId = requestParams.previous_response_id;
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				if (keepsBuiltChain && payload.previous_response_id !== builtPreviousResponseId) {
+					throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
+				}
 				applyReasoningEffortFallbackForRequest(payload);
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				capturePendingLiveRoot(payload);
