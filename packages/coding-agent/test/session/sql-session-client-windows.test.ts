@@ -61,7 +61,10 @@ const READ_SLICES = (query: string) =>
 const READ_RANGE = (query: string) =>
 	query.startsWith("SELECT kind, start_offset, want, bytes, size, path FROM (") ||
 	query.startsWith("SELECT want, bytes, size FROM (");
-const CHUNKS_START = (query: string) => query.startsWith("SELECT byte_len, ") && query.includes("AS content_len");
+// The start of a chunked read leads with the session's first bytes on the cut's page model (`lead_at`).
+const CHUNKS_START = (query: string) =>
+	(query.startsWith("SELECT byte_len, ") || query.startsWith("SELECT 0 AS lead_at, byte_len, ")) &&
+	query.includes("AS content_len");
 const CHUNKS_PAGE = (query: string) => query.startsWith("SELECT start_offset, ");
 
 /** A store that holds `base`, then `extra` appended: two parts, at 0 and at `baseLen`, none in the row. */
@@ -505,9 +508,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			["first-part-junk", "stored", `${NOT_A_COUNT}: readChunksStart.first_part`],
 			["content-len-dropped", "stored", `${NOT_A_COUNT}: readChunksStart.content_len`],
 			["head-past", "stored", `${PAST_ITS_BYTES}: readChunksStart.head`],
-			["part-not-text", "stored", `${WITHOUT_TEXT}: part.content`],
+			["part-not-text", "stored", `${WITHOUT_TEXT}: readParts.content`],
 			["part-twice", "stored", `${OVERLAP}: readParts.start_offset`],
-			["cut-short", "capped", `${SHORT_OF_BYTES}: readPartsTo.cut`],
+			["cut-short", "capped", `${SHORT_OF_BYTES}: readParts.bytes`],
 		] as const)(
 			"a chunked read whose rows are %s (%s view)",
 			async (shape, view, refusal) => {
@@ -537,16 +540,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					}
 					const [first] = rows;
 					if (!first) return 0;
-					if (shape === "part-not-text") {
-						if (typeof first.content !== "string") return 0;
-						first.content = 42;
-					} else if (shape === "part-twice") rows.splice(1, 0, { ...first });
+					// A page's rows are slices of parts: PostgreSQL answers a part the page holds whole as its text, and every
+					// other slice, and every slice elsewhere, as bytes.
+					if (shape === "part-not-text") first.content = 42;
+					else if (shape === "part-twice") rows.splice(1, 0, { ...first });
 					else {
-						const cutRow = rows.find(row => ArrayBuffer.isView(row.cut));
+						const cutRow = rows.find(
+							row => Number(row.start_offset) === baseLen && ArrayBuffer.isView(row.bytes),
+						);
 						if (!cutRow) return 0;
-						const cut = cutRow.cut as Uint8Array;
+						const cut = cutRow.bytes as Uint8Array;
 						if (cut.byteLength !== 5) throw new Error("the probe did not see the five bytes before the cut");
-						cutRow.cut = cut.subarray(0, 3);
+						cutRow.bytes = cut.subarray(0, 3);
 					}
 					return 1;
 				});

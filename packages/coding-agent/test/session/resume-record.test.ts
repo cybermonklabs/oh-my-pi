@@ -199,6 +199,27 @@ function appendEveryKind(session: SessionManager, round: number) {
 	});
 	ids.note = session.appendCustomMessageEntry(NOTE_TYPE, `note ${round}`, true);
 	session.appendCustomMessageEntry(UNRULED_TYPE, `unruled ${round}`, true);
+	// Vibe lifecycle records: a spawn and its turns, a settle of the previous round's worker, and a mode-exit tombstone
+	// that every third round revokes.
+	const vibe = (fields: object) =>
+		session.appendCustomEntry("vibe-session-lifecycle", {
+			version: 1,
+			ownerId: "Main",
+			parentSessionId: session.getSessionId(),
+			...fields,
+		});
+	vibe({
+		id: `W${round}`,
+		action: "spawn",
+		cli: "fast",
+		agent: "sonic",
+		childSessionFile: `W${round}.jsonl`,
+		createdAt: t,
+	});
+	vibe({ id: `W${round}`, action: "turn-started", turn: 1 });
+	vibe({ id: `W${round - 1}`, action: "turn-settled", turn: 1 });
+	vibe({ id: `W${round % 2}`, action: "tombstone", reason: "mode-exit" });
+	if (round % 3 === 0) vibe({ id: `W${round % 2}`, action: "tombstone-revoked", reason: "mode-exit" });
 	session.appendLabelChange(ids.user, `label ${round}`);
 	return ids;
 }

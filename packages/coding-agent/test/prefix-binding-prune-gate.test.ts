@@ -104,7 +104,7 @@ function newSession(model: Model): AgentSession {
 			"compaction.dropUseless": false,
 			"compaction.supersedeReads": true,
 		}),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: { find: () => undefined, getApiKey: async () => "test-key" } as never,
 	});
 	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 	return session;

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AgentIdentity } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { type ConfiguredThinkingLevel, modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
-import { logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isEnotdir, logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { ModelRegistry } from "../config/model-registry";
@@ -55,7 +55,7 @@ import {
 	PerCallModelUnavailableError,
 	parentModelGrantPattern,
 } from "./model-approval";
-import { type RestoredSeanceSession, restoreSeanceSession } from "./seance";
+import { type RestoredSeanceSession, restoreSeanceSession, SeanceModelUnavailableError } from "./seance";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxEffort, cfgTaskMaxRuntimeMs } from "./settings";
 import {
 	jsonValue,
@@ -363,6 +363,11 @@ export function createPersistedSubagentReviverFactory(
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
 		const storage = ctx.storage ?? defaultSessionStorage();
+		// The factory resolves only with an answer: a reviver, or `undefined` for a transcript it read and found no
+		// revivable session in. A step that came to no answer rejects, so the caller reports it (`ensureLive`) or
+		// keeps the ref (`reclaimDeadCorpse`) and never reads it as an agent that cannot be revived. A read that went
+		// through to no answer (SessionReadConflictError: refused by the store, or failed for a reason the peek does
+		// not read as an absent session) is one such step: the transcript may well hold a contract.
 		const peek = await SessionManager.peekSessionInit(sessionFile, storage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
@@ -378,11 +383,12 @@ export function createPersistedSubagentReviverFactory(
 					modelRegistry: ctx.modelRegistry,
 				});
 			} catch (error) {
-				logger.warn("Unable to restore persisted seance session", {
-					sessionFile,
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return undefined;
+				// A restore that failed came to no answer, and so did one whose saved model this process cannot
+				// resolve now: that error goes on as it is, so a revive can say to try again. Only a contract that
+				// is not a seance's (below) is an answer.
+				if (error instanceof SeanceModelUnavailableError) throw error;
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new Error(`Unable to restore persisted seance session ${sessionFile}: ${reason}`, { cause: error });
 			}
 			if (!restoredSeance) return undefined;
 		}
@@ -395,8 +401,10 @@ export function createPersistedSubagentReviverFactory(
 		if (init.isolated) return undefined;
 		try {
 			await fs.stat(restoredSeance?.cwd ?? peek.cwd);
-		} catch {
-			return undefined;
+		} catch (error) {
+			// The workspace is gone. A failure to look for it (permissions, I/O) says nothing of it: no answer.
+			if (isEnoent(error) || isEnotdir(error)) return undefined;
+			throw error;
 		}
 		// taskDepth drives real capability gating (task-spawn allowance, memory
 		// startup, …); derive it from the recorded parent chain, which keeps a

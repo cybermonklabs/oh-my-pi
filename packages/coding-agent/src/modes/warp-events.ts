@@ -4,7 +4,7 @@ import { writeTerminalSequence } from "@oh-my-pi/pi-tui/terminal";
 import { hasTerminalMultiplexerSession } from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import { wrapTmuxPassthrough } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import type { ExtensionContext, ExtensionFactory } from "../extensibility/extensions/types";
+import { type ExtensionContext, type ExtensionFactory, readsNoSessionHistory } from "../extensibility/extensions/types";
 import { isSilentAbort, isUserInterruptAbort, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 
 const WARP_CLI_AGENT_PROTOCOL_VERSION = 1;
@@ -161,9 +161,12 @@ function messageText(content: unknown): string {
 		.join("");
 }
 
-/** Internal event bridge installed only by the top-level interactive TUI runner. */
+/**
+ * Internal event bridge installed only by the top-level interactive TUI runner. Its handlers read the session's id and
+ * cwd and no entry, so a resume of a session read from its newest compaction on loads no history for them.
+ */
 export function createWarpEventBridgeExtension(): ExtensionFactory {
-	return api => {
+	return readsNoSessionHistory(api => {
 		let emitter: WarpEventEmitter | undefined;
 		let activePrompt: string | undefined;
 		let getCwd: (() => string) | undefined;
@@ -230,5 +233,5 @@ export function createWarpEventBridgeExtension(): ExtensionFactory {
 				...(stop.error_type !== undefined ? { error_type: stop.error_type } : {}),
 			});
 		});
-	};
+	});
 }

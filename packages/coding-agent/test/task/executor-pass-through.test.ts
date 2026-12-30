@@ -79,6 +79,7 @@ import {
 import { holdsReservation, recordReservations } from "../helpers/launch-reservation";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { spendSidecarPath } from "@oh-my-pi/pi-coding-agent/session/session-spend";
 
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -1400,11 +1401,19 @@ function recordTranscriptWrites(storage: SessionStorage, root: string): () => st
 	return () => [...asked];
 }
 
-/** `entries` without session `<id>.jsonl` and its artifacts directory `<id>/`: what deleting that session removes. */
+/**
+ * `entries` without session `<id>.jsonl`, its spend sidecar `<id>.jsonl.spend` (on file storage) and its artifacts
+ * directory `<id>/`: what deleting that session removes.
+ */
 function withoutSession<T>(entries: Record<string, T>, id: string): Record<string, T> {
+	const journal = `${id}.jsonl`;
 	return Object.fromEntries(
 		Object.entries(entries).filter(
-			([file]) => file !== `${id}.jsonl` && file !== id && !file.startsWith(`${id}${path.sep}`),
+			([file]) =>
+				file !== journal &&
+				file !== spendSidecarPath(journal) &&
+				file !== id &&
+				!file.startsWith(`${id}${path.sep}`),
 		),
 	);
 }

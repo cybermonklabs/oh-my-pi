@@ -175,6 +175,7 @@
 - An RPC `abort_and_restore_queue` sent while a direct `compact` or `handoff` runs now stops that pass, as `abort` already does, and the input queued meanwhile comes back in the response instead of being sent to the model by the stopped pass.
 - An ACP cancel now also stops a compaction or handoff that an extension or the SDK started while no prompt turn runs.
 - When Esc stops the turn that a finished `/compact` or `/handoff` started for the messages typed during it, and one of those messages is still waiting to be sent, a steer from the SDK, an RPC client or another agent no longer starts a turn: it waits until you send something, and goes after the waiting message.
+- `omp --resume` of a compacted session no longer crashes at startup with "Cannot walk a branch past the newest compaction's cut"; a session whose record an older version wrote is read whole until its next compaction.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - `/resume` and RPC `switch_session` no longer fail to open a compacted session whose newest compaction the current model cannot replay, such as an OpenAI-native compaction under an Anthropic model.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.

@@ -5,7 +5,13 @@ import {
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { loadSessionFile, probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import {
+	loadSessionFile,
+	probeSessionFile,
+	readSessionCut,
+	readSessionHead,
+	SESSION_TAIL_FIRST_WINDOW_BYTES,
+} from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -157,10 +163,9 @@ describe("probeSessionFile", () => {
 
 				expect({
 					probed: probed.header?.id,
-					head: probed.head?.header.id,
 					loaded: (loaded.entries[0] as SessionHeader).id,
 					title: probed.header?.title,
-				}).toEqual({ probed: "stored", head: "stored", loaded: "stored", title: "Shown" });
+				}).toEqual({ probed: "stored", loaded: "stored", title: "Shown" });
 				expect(probed.header).toEqual(loaded.entries[0] as SessionHeader);
 			} finally {
 				await client.end();
@@ -278,6 +283,67 @@ describe("SessionManager.open of a session it may read from its newest compactio
 			await manager.close();
 		}
 	});
+
+	// If this regresses, the head of a resume's cut read is judged by another parse than the load of the session runs,
+	// for a session with a malformed line after its header in the first 4 KiB. Judged by the size of the window read,
+	// a session of 8 MiB or more is read whole: the whole-text parse refuses that line, where its load streams it and
+	// skips the line. Judged by a size past the session's end, a session from about 4.3 MiB to 8 MiB takes a head that
+	// the probe of the same bytes refuses: the stream parse takes it, where its load parses the whole text. 2 MiB is the
+	// control: every size judges it by the whole-text parse.
+	for (const bytes of [2 * MiB, 6 * MiB, 9 * MiB]) {
+		it(`judges the head of its cut read as the load of the session does: ${bytes / MiB} MiB, a malformed line after the header`, async () => {
+			using dir = TempDir.createSync("@omp-probe-junk-head-");
+			let manager: SessionManager | undefined;
+			let full: SessionManager | undefined;
+			try {
+				const fixture = await generateSession(dir.path(), bytes, { lastBefore: 32 * 1024 });
+				const text = await Bun.file(fixture.file).text();
+				const after = text.indexOf("\n", text.indexOf('"type":"session"')) + 1;
+				await Bun.write(fixture.file, `${text.slice(0, after)}junk after the header\n${text.slice(after)}`);
+				const storage = new FileSessionStorage();
+				const size = storage.statSync(fixture.file).size;
+				const streamed = size >= STREAMED_BYTES;
+				// The first window of a resume's cut read, and the probe's read of the head of the same bytes.
+				const cut = await readSessionCut(fixture.file, storage, size - SESSION_TAIL_FIRST_WINDOW_BYTES, () => {});
+				const probed = await readSessionHead(fixture.file, storage, size);
+				const loads = { ...SessionManager.transcriptLoads };
+				manager = await SessionManager.open(fixture.file, undefined, new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				const opened = pathSince(loads);
+				full = await SessionManager.open(fixture.file, undefined, new FullReadStorage(), {
+					suppressBreadcrumb: true,
+				});
+				await manager.loadHistory();
+				expect({
+					junkInHead: after > 0 && after < 4096,
+					streamed,
+					probed: probed !== undefined,
+					cutSize: cut?.size,
+					cutHead: cut?.head?.header,
+					path: opened,
+					header: manager.getHeader(),
+					leaf: manager.getLeafId(),
+					malformed: manager.loadedMalformedRecords,
+				}).toEqual({
+					junkInHead: true,
+					streamed: bytes >= STREAMED_BYTES,
+					// The control: the stream parse takes the head, the whole-text parse refuses it.
+					probed: streamed,
+					cutSize: size,
+					cutHead: probed?.header,
+					path: streamed ? "partial" : "full",
+					header: full.getHeader(),
+					leaf: full.getLeafId(),
+					malformed: full.loadedMalformedRecords,
+				});
+				expect(full.loadedMalformedRecords).toBe(1);
+			} finally {
+				await manager?.close();
+				await full?.close();
+			}
+		}, 120_000);
+	}
 });
 
 /** A session header line of exactly `bytes` bytes, its newline included. */
