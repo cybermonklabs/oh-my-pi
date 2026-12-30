@@ -7,6 +7,7 @@
  * connection-bound: after a reconnect they are gone and `onReconnect` sinks
  * retake them.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -923,13 +924,7 @@ class DaemonConnection implements DaemonClient {
 			this.#publishSubscription();
 		}
 		if (this.#unitSinks.size > 0) this.#watch();
-		for (const sink of this.#reconnectSinks) {
-			try {
-				sink();
-			} catch (error) {
-				logger.warn("Daemon reconnect sink failed", { error: toError(error).message });
-			}
-		}
+		notifyObservers(this.#reconnectSinks, sink => sink(), "Daemon reconnect sink failed");
 	}
 
 	#watch(): void {
@@ -1084,13 +1079,13 @@ class DaemonConnection implements DaemonClient {
 				}
 				return;
 			case "unit":
-				for (const sink of this.#unitSinks) {
-					try {
-						sink(event);
-					} catch (error) {
-						logger.warn("Daemon unit sink failed", { unit: event.unit.id, error: toError(error).message });
-					}
-				}
+				notifyObservers(
+					this.#unitSinks,
+					sink => sink(event),
+					error => {
+						logger.warn("Daemon unit sink failed", { unit: event.unit.id, error });
+					},
+				);
 				return;
 			default:
 				// A newer daemon's event kind.

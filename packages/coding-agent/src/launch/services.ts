@@ -1,4 +1,5 @@
 /** Session-owned named services: `proc` units of the omp daemon in the session's project scope. */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
@@ -173,7 +174,7 @@ function trackUnownedLease(session: ToolSession, unit: UnitSnapshot): void {
 }
 
 function notifyListeners(session: ToolSession): void {
-	for (const listener of serviceState(session).listeners) listener();
+	notifyObservers(serviceState(session).listeners, listener => listener(), "Service state observer failed");
 }
 
 /** Give back a lease a reconnect retake must not keep. A missing lease is already gone. */

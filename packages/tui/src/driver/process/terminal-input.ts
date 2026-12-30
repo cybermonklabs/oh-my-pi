@@ -9,6 +9,7 @@
  * Sentinels form a FIFO matched to replies in send order; stray DA1 replies
  * are swallowed all the same.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as os from "node:os";
 import {
 	enableConsoleVtInput,
@@ -871,7 +872,11 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#disconnected(reason: string): void {
 		if (!this.#started) return;
-		for (const listener of this.#disconnectListeners) listener(reason);
+		notifyObservers(
+			this.#disconnectListeners,
+			listener => listener(reason),
+			"Process input disconnect observer failed",
+		);
 	}
 
 	readonly #onEnd = (): void => this.#disconnected("stdin ended");
@@ -981,7 +986,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		const next = { ...this.#capabilities, ...patch };
 		if (Bun.deepEquals(next, this.#capabilities)) return;
 		this.#capabilities = next;
-		for (const listener of this.#capabilityListeners) listener(next);
+		notifyObservers(this.#capabilityListeners, listener => listener(next), null);
 	}
 
 	#onInput(event: InputEvent): void {
@@ -1002,7 +1007,7 @@ export class ProcessTerminalInput implements TerminalInput {
 				// Not JSON: not a hello reply.
 			}
 		}
-		for (const listener of this.#inputListeners) listener(event);
+		notifyObservers(this.#inputListeners, listener => listener(event), "Process terminal input observer failed");
 	}
 
 	// ── Probes ────────────────────────────────────────────────────────────
@@ -1123,7 +1128,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Tern answers the `hello` ahead of DA1; tmux answers DA1 itself, so its DA1 says nothing.
 		if (this.#helloSent && this.#multiplexer !== "tmux") {
 			if (!this.#capabilities.tsp) this.#onHelloUnanswered();
-			for (const listener of this.#helloSettledListeners) listener();
+			notifyObservers(this.#helloSettledListeners, listener => listener(), "TSP hello observer failed");
 		}
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);

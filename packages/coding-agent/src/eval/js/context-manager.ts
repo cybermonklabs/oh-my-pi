@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -1168,7 +1169,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 function wrapBunWorker(worker: Worker, outbox: MessagePort): JsEvalWorkerHandle {
 	const handlers = new Set<(msg: WorkerOutbound) => void>();
 	const deliver = (data: unknown): void => {
-		for (const handler of handlers) handler(data as WorkerOutbound);
+		notifyObservers(handlers, handler => handler(data as WorkerOutbound), "JS eval worker message observer failed");
 	};
 	outbox.on("message", deliver);
 	// The Worker itself decides process lifetime; the port never adds to it.
