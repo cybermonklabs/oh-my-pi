@@ -662,18 +662,48 @@ export declare class PtySession {
  * run is in flight and take [`RunTrace::snapshot`] when it changed.
  */
 export declare class RunTrace {
-  /** A trace of `script`, the exact command text about to run. */
-  constructor(script: string)
+  /**
+   * A trace of `script`, the exact command text about to run. With
+   * `history`, the journal appends each event it evicts to that trace
+   * artifact before it drops it (`sealHistory` completes it).
+   */
+  constructor(script: string, history?: RunTraceHistory | undefined | null)
+  /**
+   * Complete the trace artifact: after the events the journal appended while
+   * the run went, the newest retained events that keep the artifact and its
+   * index within `maxBytes`, then the snapshot's other fields; close the
+   * artifact and index. Retained events it leaves out leave the journal and
+   * count under "artifactBytes". Returns the artifact's event count (decimal
+   * string), or null when nothing was configured or a write failed (logged
+   * and named by `historyError`; the events the artifact held count in
+   * historyDropped). Idempotent. Once it returns, the trace takes no more
+   * events: `snapshot()` is the sealed state, with the trailer's `seq`.
+   */
+  sealHistory(): string | null
+  /**
+   * The first write error of the trace artifact or its index, during the run
+   * or at the seal: "trace artifact: <OS error>" or "trace index: <OS
+   * error>"; null while every write succeeded or when none was configured.
+   */
+  historyError(): string | null
   /**
    * Revision of semantic events, assignments and visible output; unchanged
    * means `snapshot()` is unchanged, even when adjacent output coalesces.
+   * Sealing bumps it once.
    */
   version(): number
   /**
    * The `ShellTrace` JSON with byte-offset layout, current node states and
-   * ordered replay `history`. The newest 20,000 records retain at most
-   * 2 MiB visible output and 8 MiB payload; `historyTruncated` explicitly
-   * reports eviction. History timestamps are measured ns since `RunStart`;
+   * ordered replay `history`. The newest 20,000 records retain at most 2 MiB
+   * visible output and 8 MiB payload; `historyTruncated` reports that
+   * `history` starts after the run's first record (lost for good, or in the
+   * trace artifact), `historyDropped` counts the records lost for good per
+   * limit (on "artifactBytes", `after` counts the artifact's records before
+   * them), `historySpilled` the records the trace artifact holds before
+   * `history`, `lineageDropped` the processes and runs the trace's lineage
+   * tables dropped, and `lineageEventsDropped` the records of theirs it
+   * dropped with them, which a replay skips (decimal strings). History
+   * timestamps are measured ns since `RunStart`;
    * output identifies its real producer (`u`, `n`, `command`) when known.
    * Semantic entries carry their actual `vpid`; `rootVpid` distinguishes
    * root lifecycle from owned tool children even after journal trimming.
@@ -738,6 +768,123 @@ export declare class Shell {
    * running command.
    */
   pids(): Array<number>
+}
+
+/**
+ * A trace artifact (`RunTrace.sealHistory`) replayed through its seek
+ * index.
+ *
+ * Events and output are read one bounded page at a time, and the replay
+ * state at the last cursor is kept with a few checkpoints, so the whole
+ * history is never in memory.
+ */
+export declare class ShellHistoryReplay {
+  /**
+   * Open a sealed trace artifact through its index, on the calling
+   * thread. The trailer must start where the index's last record ends; it
+   * is read forward from there (an empty index never makes it read the
+   * events, and a second `history` field stops the read). Then every index
+   * record is checked (record 0 starts right after the prefix, each next
+   * one a byte, the comma, after the one before ends, `seq` never
+   * decreases), and their digest must equal the trailer's `indexDigest`,
+   * so a change to any field of the index is refused. Reads the index and
+   * bounded windows of the artifact, no event. Throws naming the damage.
+   */
+  constructor(historyPath: string, indexPath: string)
+  /**
+   * On a libuv worker, off the JS thread: as the constructor; when the
+   * index is absent (null, undefined or no file), empty or damaged, or the
+   * artifact was saved before seek indexes (one `ShellTrace` object,
+   * `history` at any key position), one streaming pass over the artifact
+   * rebuilds the index into an unlinked temporary file (bounded memory: a
+   * read buffer and one event, never the history) and collects the trace's
+   * other fields. Then, still off the JS thread, one pass reduces every
+   * event and takes the replay's checkpoints (`prepared`), so no later
+   * `present` (a first seek to the end included) reduces more than one
+   * checkpoint stride. Rejects only when the artifact is not one whole
+   * trace, naming the damage.
+   */
+  static open(historyPath: string, indexPath?: string | undefined | null): Promise<ShellHistoryReplay>
+  /** Events in the artifact. */
+  get length(): number
+  /**
+   * Why the index was rebuilt: `"absent"`, `"empty"`, the damage (e.g.
+   * `"record 2048 is 1 bytes long, ..."`), or `"pre-index artifact"`;
+   * null when the given index was used.
+   */
+  get indexRebuilt(): string | null
+  /**
+   * The trace as a `ShellTrace` JSON without `history` (script, seq,
+   * units, historyDropped, ...).
+   */
+  header(): string
+  /** Measured ns since `RunStart` of event `index`. */
+  tNs(index: number): number
+  /** The trace revision of event `index`. */
+  seq(index: number): number
+  /** How many events have seq <= `seq` (binary search over the index). */
+  countThroughSeq(seq: number): number
+  /**
+   * From `cursor`, the cursor past every following event whose `t_ns` <=
+   * `ns`; it seeks by the index, reading at most two pages of it.
+   */
+  advance(cursor: number, ns: number): number
+  /**
+   * As `ShellVisualization.present`; `cursor` counts events of the whole
+   * artifact. Reduces incrementally, reading events one page at a time: a
+   * forward move applies only the events it passes, from the current
+   * state or a later checkpoint; a backward one starts from the newest
+   * checkpoint at or before its cursor. Checkpoints are taken where the
+   * events' weight (their JSON bytes plus 64 each) crosses a multiple of
+   * 2 MiB, so a backward move reduces at most one stride. The stride
+   * doubles while the checkpoints take more than 32 MiB: they share the
+   * output and table records they hold in common, so it takes a run whose
+   * distinct output and records fill that, not merely a long run.
+   * The presentation's `output` is the newest 2 MiB
+   * (`HISTORY_OUTPUT_BYTES`).
+   */
+  present(options: ShellVizOptions): string
+  /**
+   * As `present`, of the newest checkpoint at or before the cursor
+   * `options` asks for (the state before the first event when there is
+   * none): it reduces nothing and leaves the replay where it stands, so a
+   * host reducing toward that cursor in slices (`reduceToward`) shows it
+   * meanwhile. Its `timeline.cursor` is the checkpoint's, not the one
+   * asked for.
+   */
+  presentCheckpoint(options: ShellVizOptions): string
+  /**
+   * Reduce toward `cursor` from where `present` at `cursor` would start,
+   * stopping once the events reduced weigh `maxWeight` (their JSON bytes
+   * plus 64 each) or number `maxEvents`, whichever comes first; one event
+   * at least. The state it reaches is the replay's, so the next call, or a
+   * `present` at `cursor`, goes on from it. Returns whether the replay now
+   * stands at `cursor`: a host that must not block for more than that
+   * calls this until it does, presenting the checkpoint before it
+   * (`presentCheckpoint`) meanwhile.
+   */
+  reduceToward(cursor: number, maxWeight: number, maxEvents: number): boolean
+  /**
+   * Events the last `present` or `reduceToward` reduced (applied to the
+   * replay state).
+   */
+  get reduced(): number
+  /** The checkpoints the replay holds now. */
+  get checkpoints(): ShellReplayCheckpoints
+  /**
+   * Whether `open()` took every checkpoint off the JS thread: then no
+   * `present` reduces more than one stride. False for the constructor.
+   */
+  get prepared(): boolean
+  /**
+   * The weight of the events `present` at `cursor` would reduce now,
+   * from the current state or the newest checkpoint at or before it: their
+   * JSON bytes plus 64 each, the measure checkpoints are spaced by. Reads
+   * two index records.
+   */
+  pendingWeight(cursor: number): number
+  /** Drop file handles and buffers; later calls throw. */
+  close(): void
 }
 
 /**
@@ -3798,6 +3945,25 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  */
 export declare function runShellMain(argv: Array<string>): number
 
+/** Where a run's trace journal appends the events it evicts. */
+export interface RunTraceHistory {
+  /** The trace artifact the journal appends evicted events to. */
+  historyPath: string
+  /** Its seek index. */
+  indexPath: string
+  /**
+   * Most bytes the trace artifact and its index take together, trailer
+   * included (`tools.artifactMaxBytes`); 0 = unbounded. The events the
+   * journal appends while the run goes (the head) take at most half of it;
+   * the evictions past that are dropped. `sealHistory` then appends the
+   * newest retained events that fit in the rest, at least one (a cap smaller
+   * than the trailer and one event is exceeded by them). The events between
+   * head and tail count once under limit "artifactBytes", whose `after` is
+   * the head's event count.
+   */
+  maxBytes?: number
+}
+
 /**
  * Search content for a pattern (one-shot, compiles pattern each time).
  * For repeated searches with the same pattern, use [`grep`] with file filters.
@@ -4201,6 +4367,19 @@ export interface ShellOptions {
   minimizer?: MinimizerOptions
   /** Filesystem backing every run of this session (native when absent). */
   filesystem?: ShellFilesystem
+}
+
+/** What a replay's checkpoints hold (`ShellHistoryReplay.checkpoints`). */
+export interface ShellReplayCheckpoints {
+  /** Checkpoints kept. */
+  count: number
+  /**
+   * Weight (event JSON bytes plus 64 each) between two of them: 2 MiB
+   * until they fill their 32 MiB budget, then doubled for each halving.
+   */
+  stride: number
+  /** Heap bytes they are measured at, each chunk they share counted once. */
+  bytes: number
 }
 
 /** Options for running a shell command. */

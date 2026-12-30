@@ -1423,6 +1423,7 @@ const CORE_NON_SENDS = groups({
 			"tokenizerCountingKey",
 			"tokenizerEncodingForModel",
 			"tokenizerRefusesForeignThinking",
+			"toolErrorDetails",
 			"toolExecutionOnChain",
 			"toolKeyForPrefix",
 			"toolSpecsFingerprint",
@@ -1432,6 +1433,7 @@ const CORE_NON_SENDS = groups({
 			"wireToolsFingerprint",
 			"withEventOrder",
 			"withModelRequest",
+			"withToolErrorDetails",
 		],
 	"compaction/: budgets, cut points, request builders, preserve data, summary messages and pruning; its requests are CORE_SENDS and CORE_SEND_OVERRIDES":
 		[

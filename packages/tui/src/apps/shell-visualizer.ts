@@ -1,4 +1,4 @@
-import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import type { ShellVizPreferences, ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { matchesKey } from "../keys";
 import { node } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
@@ -12,12 +12,22 @@ import { renderShellVisualization, shellVizText } from "../tools/shell-viz-rende
 /** Focused inspector host; state and replay timers remain owned by the transcript tool call. */
 export interface ShellVisualizerHost {
 	presentation(): ShellVizPresentation | undefined;
+	/**
+	 * The preferences the host's replay holds now: keys and native events change these. The presentation shown can
+	 * trail them (a move short of its cursor shows the checkpoint before it, and a move that waits for the prepared copy
+	 * shows the last presentation), so a key never reads the cursor or a toggle from it.
+	 */
+	preferences(): ShellVizPreferences;
+	/** The events the host's replay counts now, which a seek is clamped to; the presentation shown can trail it too. */
+	length(): number;
 	replayEpoch(): number;
 	liveOrigin(): boolean;
 	action(value: string): void;
 	close(): void;
 	requestRender(): void;
 	height(): number;
+	/** The inspector drew the presentation: the host's replay may do the next paint's work (see the card's budget). */
+	painted?(): void;
 }
 
 /** Keyboard and native inspector for the exact presentation shown in the transcript. */
@@ -33,7 +43,7 @@ export class ShellVisualizer implements Component {
 			return;
 		}
 		if (!presentation) return;
-		const prefs = presentation.preferences;
+		const prefs = this.host.preferences();
 		const view = Number(data) - 1;
 		if (data === "v") {
 			this.#scroll = 0;
@@ -49,13 +59,14 @@ export class ShellVisualizer implements Component {
 		else if (data === "s") this.host.action("split");
 		else if (data === " ") this.host.action(prefs.playing ? "pause" : "play");
 		else if (data === "." || matchesKey(data, "right")) this.host.action("step");
-		else if (matchesKey(data, "left")) this.host.action(`seek:${Math.max(0, presentation.timeline.cursor - 1)}`);
+		else if (matchesKey(data, "left"))
+			this.host.action(`seek:${Math.max(0, (prefs.cursor ?? this.host.length()) - 1)}`);
 		else if (data === "r") this.host.action("reset");
 		else if (data === "l") this.host.action("live");
 		else if (data === "+" || data === "=") this.host.action(`speed:${prefs.speed < 1 ? 1 : prefs.speed < 2 ? 2 : 4}`);
 		else if (data === "-") this.host.action(`speed:${prefs.speed > 2 ? 2 : prefs.speed > 1 ? 1 : 0.5}`);
 		else if (matchesKey(data, "home")) this.host.action("seek:0");
-		else if (matchesKey(data, "end")) this.host.action(`seek:${presentation.timeline.length}`);
+		else if (matchesKey(data, "end")) this.host.action(`seek:${this.host.length()}`);
 		else if (data === "[") this.#detailScroll = Math.max(0, this.#detailScroll - 1);
 		else if (data === "]") this.#detailScroll++;
 		else if (matchesKey(data, "pageDown")) this.#scroll += Math.max(1, this.host.height() - 8);
@@ -95,11 +106,12 @@ export class ShellVisualizer implements Component {
 			return;
 		}
 		const presentation = this.host.presentation();
-		const action = presentation && shellVizEventAction(event, presentation.preferences);
+		const action = presentation && shellVizEventAction(event, this.host.preferences());
 		if (action) this.host.action(action);
 	}
 	describe(cx: DescribeContext): NativeNode {
 		const presentation = this.host.presentation();
+		this.host.painted?.();
 		if (presentation && cx.supports("shell"))
 			return node("shell", {
 				presentation,
@@ -112,6 +124,7 @@ export class ShellVisualizer implements Component {
 	}
 	render(width: number): string[] {
 		const presentation = this.host.presentation();
+		this.host.painted?.();
 		if (!presentation) return ["No complete bash command available", "Escape closes"];
 		const prefs = presentation.preferences;
 		const headings = `v  Raw ↔ Pseudo  ·  ${prefs.view === "pseudo" ? "Pseudo" : "Raw"}`;

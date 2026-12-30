@@ -1,12 +1,14 @@
-import { RunTrace, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
+import { RunTrace, ShellHistoryReplay, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import type {
-	ShellTrace,
-	ShellVizPreferences,
-	ShellVizPresentation,
-	ShellVizRow,
-	ShellVizSegment,
-	ShellVizWatch,
+import {
+	isShellTrace,
+	type ShellTrace,
+	type ShellVizPreferences,
+	type ShellVizPresentation,
+	type ShellVizRow,
+	type ShellVizSegment,
+	type ShellVizWatch,
+	shellTraceReplayNotice,
 } from "@oh-my-pi/pi-wire";
 
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
@@ -17,6 +19,15 @@ const visualizations = new WeakMap<ShellTrace, ShellVisualizationSource | null>(
 /** Bind the immutable snapshot before publishing it; live paints borrow the actual run. */
 export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
 	visualizations.set(snapshot, trace);
+}
+
+/**
+ * Unbind `snapshot` from its run once the run settled: the run's native journal then dies with its `RunTrace`
+ * instead of living as long as the snapshot (a tool result keeps its snapshot for the conversation's life). A later
+ * paint restores the snapshot like any historical trace ({@link shellVisualization}).
+ */
+export function detachShellTrace(snapshot: ShellTrace): void {
+	visualizations.delete(snapshot);
 }
 
 /**
@@ -65,6 +76,166 @@ export function readShellPresentation(
 	};
 	const presentation = decodeShellPresentation(source.present(options));
 	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
+	return presentation;
+}
+
+/**
+ * A settled run's whole history, replayed from its sealed trace artifact through the artifact's seek index: the native
+ * source reads events and output from disk a page at a time, so no JS heap holds the history.
+ */
+export interface ShellHistory {
+	readonly source: ShellHistoryReplay;
+	/**
+	 * What the replay of the artifact leaves out ({@link shellTraceReplayNotice} of its header). A sealed artifact holds
+	 * the run from its first event (`fromStart`): it never starts mid-trace, and the events it dropped at its size limit
+	 * after its head read as a skip. A pre-index artifact (one JSON trace, saved before seek indexes, whose index was
+	 * rebuilt) is read as the trace it is, which may start mid-run.
+	 */
+	readonly notice: string | undefined;
+}
+
+/**
+ * Why the trace artifact cannot be replayed: its bytes do not read as a trace (`damaged`: the same bytes fail the same
+ * way on every read), or the system refused the read (`unreadable`: an OS error, such as no free file handles or no
+ * such file, which another open may not meet).
+ */
+export type ShellHistoryFault =
+	| { readonly kind: "damaged"; readonly damage: string }
+	| { readonly kind: "unreadable"; readonly error: string };
+
+/** What opening the trace artifact a stored preview names found. */
+export type ShellHistoryOpening =
+	/** It holds the run the preview shows. */
+	| { readonly kind: "opened"; readonly history: ShellHistory }
+	/** It holds another run (another script or last revision): the replay keeps the preview. */
+	| { readonly kind: "other-run" }
+	/** It or its index cannot be read, and why. */
+	| ShellHistoryFault;
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The native reader's error as a fault. Its message holds the OS error's own text when the system refused the read: a
+ * Rust `io::Error` from the OS prints as `<description> (os error <code>)`, and the reader writes no such text for
+ * bytes it cannot parse.
+ */
+export function shellHistoryFault(error: unknown): ShellHistoryFault {
+	const text = errorText(error);
+	return /\(os error -?[0-9]+\)/.test(text) ? { kind: "unreadable", error: text } : { kind: "damaged", damage: text };
+}
+
+/** `source` when its header is the run `stored` previews (same script, same last revision); closes it otherwise. */
+function checkedShellHistory(source: ShellHistoryReplay, stored: ShellTrace, historyPath: string): ShellHistoryOpening {
+	let header: unknown;
+	try {
+		header = JSON.parse(source.header());
+	} catch (error) {
+		source.close();
+		return { kind: "damaged", damage: `its trailer cannot be read: ${errorText(error)}` };
+	}
+	if (!isShellTrace(header)) {
+		source.close();
+		return { kind: "damaged", damage: "its trailer is not a shell trace" };
+	}
+	if (header.script === stored.script && header.seq === stored.seq) {
+		const preIndex = source.indexRebuilt?.startsWith("pre-index") === true;
+		const notice = shellTraceReplayNotice(header, preIndex ? undefined : { fromStart: true });
+		return { kind: "opened", history: { source, notice } };
+	}
+	logger.warn("Trace artifact holds another run; the replay keeps the preview", { historyPath });
+	source.close();
+	return { kind: "other-run" };
+}
+
+/**
+ * Open the sealed trace artifact at `historyPath` through its seek index at `indexPath`, on this thread: the native
+ * reader checks every index record and reads no event. A fault when either file is unreadable or malformed (an index
+ * {@link rebuildShellHistory} can rebuild, or an artifact that is not a whole trace).
+ */
+export function readShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistoryOpening {
+	let source: ShellHistoryReplay;
+	try {
+		source = new ShellHistoryReplay(historyPath, indexPath);
+	} catch (error) {
+		logger.debug("Trace artifact cannot be opened through its index", { historyPath, error: errorText(error) });
+		return shellHistoryFault(error);
+	}
+	return checkedShellHistory(source, stored, historyPath);
+}
+
+/**
+ * Open the trace artifact at `historyPath` off the JS thread: when its seek index is absent (`indexPath` null, as for
+ * a result saved before seek indexes), empty or damaged, or the artifact is a pre-index trace, one streaming pass over
+ * the artifact rebuilds the index. Never rejects: a fault names why the artifact cannot be replayed.
+ */
+export async function rebuildShellHistory(
+	historyPath: string,
+	indexPath: string | null,
+	stored: ShellTrace,
+): Promise<ShellHistoryOpening> {
+	let source: ShellHistoryReplay;
+	try {
+		source = await ShellHistoryReplay.open(historyPath, indexPath);
+	} catch (error) {
+		logger.warn("Trace artifact cannot be replayed", { historyPath, error: errorText(error) });
+		return shellHistoryFault(error);
+	}
+	return checkedShellHistory(source, stored, historyPath);
+}
+
+/**
+ * {@link readShellHistory}: the whole history when the artifact opens through its index and holds the run `stored`
+ * previews, else `undefined` (the replay then keeps the preview).
+ */
+export function openShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistory | undefined {
+	const opened = readShellHistory(historyPath, indexPath, stored);
+	return opened.kind === "opened" ? opened.history : undefined;
+}
+
+/**
+ * What a replay may still reduce before the host paints again: event weight (JSON bytes plus 64 each, as
+ * `pendingWeight` measures) and events. {@link readShellHistoryPresentation} takes what it reduces off it.
+ */
+export interface ShellReplayWork {
+	weight: number;
+	events: number;
+}
+
+/**
+ * Render a whole history's replay; the cursor counts the artifact's events. With no cursor `output` replaces the
+ * native output, as {@link readShellPresentation} does.
+ *
+ * `work` bounds what the call reduces, and the call takes what it reduced off it: the replay reduces toward the cursor
+ * (the end, with none) by at most what `work` has left, nothing once it is spent, and until it arrives this renders
+ * the checkpoint before it instead, whose `timeline.cursor` is the checkpoint's. A caller that must not block for a
+ * whole move passes the same `work` to every call until its next paint, gives it a new budget then, and calls this
+ * again until the presentation stands at the cursor it asked for. Without `work` one call reduces whatever the cursor
+ * needs.
+ */
+export function readShellHistoryPresentation(
+	source: ShellHistoryReplay,
+	preferences: ShellVizPreferences,
+	output?: string,
+	work?: ShellReplayWork,
+): ShellVizPresentation {
+	const cursor = preferences.cursor ?? source.length;
+	let arrived = true;
+	if (work) {
+		const before = source.pendingWeight(cursor);
+		if (before > 0 && (work.weight <= 0 || work.events <= 0)) arrived = false;
+		else if (before > 0) {
+			// `reduceToward` reduces one event at least, so the weight it takes can pass what was left by that event.
+			arrived = source.reduceToward(cursor, work.weight, work.events);
+			work.events -= source.reduced;
+			work.weight -= Math.max(before - source.pendingWeight(cursor), 0);
+		}
+	}
+	const presentation = decodeShellPresentation(
+		arrived ? source.present({ ...preferences }) : source.presentCheckpoint({ ...preferences, cursor }),
+	);
+	if (arrived && preferences.cursor === undefined && output !== undefined) presentation.output = output;
 	return presentation;
 }
 

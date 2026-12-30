@@ -134,7 +134,7 @@ export const cfgToolsArtifactMaxBytes = register({
 		group: "Output Limits",
 		label: "Artifact File Cap (MB)",
 		description:
-			"Maximum size of the artifact file saved for streaming tool output (bash, python, js eval). Larger output keeps its beginning (up to 3 MB) and its most recent remainder, with a truncation notice between them. 0 = unlimited.",
+			"Maximum size of the artifact file saved for streaming tool output (bash, python, js eval). Larger output keeps its beginning (up to 3 MB) and its most recent remainder, with a truncation notice between them. A bash run's trace artifact and its index together stay within it as well: they keep the run's start (up to half of it) and its end and count the events between; only when the trace's closing fields and its last event alone are larger do they keep just those. 0 = unlimited.",
 		options: [
 			{ value: "0", label: "Unlimited", description: "Save the complete output" },
 			{ value: "4", label: "4 MB" },
