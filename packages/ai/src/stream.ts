@@ -67,18 +67,21 @@ import {
 	streamOpenAIResponses,
 } from "./providers/register-builtins";
 import { getProviderDefinition } from "./registry";
-import type {
-	Api,
-	AssistantMessage,
-	AssistantMessageEvent,
-	Context,
-	FetchImpl,
-	Model,
-	OptionsForApi,
-	SimpleStreamOptions,
-	StreamOptions,
-	ThinkingBudgets,
-	ToolChoice,
+import {
+	type Api,
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type Context,
+	type FetchImpl,
+	LOCAL_MESSAGE_FIELDS,
+	type Message,
+	type Model,
+	type OptionsForApi,
+	type ProviderContext,
+	type SimpleStreamOptions,
+	type StreamOptions,
+	type ThinkingBudgets,
+	type ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
 import { dispatchWhenOpen } from "./utils/dispatch-hold";
@@ -972,19 +975,25 @@ function withResolvedModelHeaders<TApi extends Api>(
 }
 
 /**
- * `context` as an api receives it: each earlier reply that carries the held field (`heldByModelCallGuard`, omp's own
- * record of a call a guard held) is a copy without it, so no request an api builds can carry it. The caller's
- * messages are left as they are; `context` itself is returned when no reply carries the field.
+ * `context` as an api receives it: each message that carries a local field ({@link LOCAL_MESSAGE_FIELDS}: a held
+ * call's mark, the stamp from outside the runs, the run id, the agent loop's turn id) is a copy without it, so no
+ * request an api builds can carry one. It is the one maker of a {@link ProviderContext}: `stream` and `streamSimple`
+ * call it, and each step from them to an api takes that shape. The caller's messages are left as they are; `context`
+ * itself is returned when no message carries a local field.
  */
-function withoutHeldReplies(context: Context): Context {
-	let messages: Context["messages"] | undefined;
+export function toProviderContext(context: Context): ProviderContext {
+	const fields = Object.keys(LOCAL_MESSAGE_FIELDS);
+	let messages: Message[] | undefined;
 	for (let index = 0; index < context.messages.length; index++) {
 		const message = context.messages[index];
-		if (message.role !== "assistant" || message.heldByModelCallGuard === undefined) continue;
+		if (!fields.some(field => field in message)) continue;
+		const copy: Record<string, unknown> = { ...message };
+		for (const field of fields) delete copy[field];
 		messages ??= context.messages.slice();
-		messages[index] = AIError.withoutHeldModelCallMark(message);
+		messages[index] = copy as unknown as Message;
 	}
-	return messages ? { ...context, messages } : context;
+	// No message holds a local field now, which is what a ProviderContext states.
+	return (messages ? { ...context, messages } : context) as ProviderContext;
 }
 
 export function stream<TApi extends Api>(
@@ -993,13 +1002,13 @@ export function stream<TApi extends Api>(
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);
-	const sent = withoutHeldReplies(context);
+	const sent = toProviderContext(context);
 	return guardModelCall(model, () => streamUnguarded(model, sent, options));
 }
 
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	if (model.resolveHeaders) {
@@ -1027,7 +1036,7 @@ function streamUnguarded<TApi extends Api>(
 
 function streamDispatch<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
 ): AssistantMessageEventStream {
@@ -1352,13 +1361,13 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const sent = withoutHeldReplies(context);
+	const sent = toProviderContext(context);
 	return guardModelCall(model, () => streamSimpleUnguarded(model, sent, options));
 }
 
 function streamSimpleUnguarded<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	const sessionOptions = withInferenceSessionId(options);
@@ -1406,7 +1415,7 @@ function forwardBedrockUserAgent(
 
 function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);

@@ -3131,6 +3131,11 @@ export class SessionManager {
 	#heldChecks = 0;
 	/** The timer that says a hold is still open while no write lands to drive a send; ends with the hold. */
 	#heldEscalation: NodeJS.Timeout | undefined;
+	/**
+	 * How many times this manager has said that a journal of its settled (see {@link #settleJournal}). A close that
+	 * holds its transcript reads it to learn whether the hold's end already said so (see {@link close}).
+	 */
+	#journalSettles = 0;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -3147,6 +3152,13 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/**
+	 * Failures noted for this session file so far. A latched error does not tell one write from the next: an
+	 * indeterminate failure stays latched ({@link #noteDiskFailure}), so every refusal after it reports the error
+	 * that was already there. A caller that reads this before and after its own write learns whether a write
+	 * failed while it ran ({@link getPersistenceFailureCount}).
+	 */
+	#diskFailureCount = 0;
 	/** Set by {@link leaveFailureReportsToOwner}: the owner reports this writer's failures, which it does not log. */
 	#ownerReportsFailures = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -3511,6 +3523,7 @@ export class SessionManager {
 		// A queued write's conflict a recovery took over is no failure either (see #recoverQueuedConflict).
 		if (errorLike instanceof Error && this.#takenOverConflicts.has(errorLike)) return errorLike;
 		const error = toError(errorLike);
+		this.#diskFailureCount++;
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
 		// permission refusal, a conflict or any other failure of a live session
@@ -5299,6 +5312,7 @@ export class SessionManager {
 	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
 		this.#diskFailure = error;
+		this.#diskFailureCount++;
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
@@ -10467,6 +10481,10 @@ export class SessionManager {
 			return;
 		}
 		let failed = false;
+		// What this manager had said settled when this close began to hold its transcript. From then on the hold's
+		// end says it (see #heldSent, #dropHeld), and that end can come before this close returns: the 25P03 send
+		// below, or a send that another session's landed write starts while the drain below waits.
+		let settlesAtHold: number | undefined;
 		try {
 			await this.#closeLocked();
 		} catch (error) {
@@ -10481,6 +10499,7 @@ export class SessionManager {
 				!this.#exclusiveStop &&
 				this.#shouldHaveSessionFile()
 			) {
+				settlesAtHold = this.#journalSettles;
 				await this.#hold();
 				// SQLSTATE 25P03 is this process's own stall in an open transaction, not a store that refuses
 				// writes: a sealed session (a dispose's close, which an exit can follow at once) sends its held
@@ -10513,8 +10532,10 @@ export class SessionManager {
 			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
 			this.#forgetMoveOffs();
 			// The journal's last write (and its spend summary) has landed or failed: a reader may read its summary
-			// now. A held transcript settles when it is sent or dropped (see #heldSent, #dropHeld).
-			if (!this.#heldBasis) SessionManager.#journalSettled(this.#sessionFile);
+			// now. A transcript this close held settles when it is sent or dropped (see #heldSent, #dropHeld), and
+			// says so once: an end that came before this close returns already said it.
+			const holdSettled = settlesAtHold !== undefined && this.#journalSettles !== settlesAtHold;
+			if (!this.#heldBasis && !holdSettled) this.#settleJournal(this.#sessionFile);
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 		this.#releaseHeldPaths();
@@ -11097,7 +11118,7 @@ export class SessionManager {
 		this.#recordPublish(stamp, digest.bytes, oversizedLines, true, writeToken);
 		this.#materializeOwnFreshBreadcrumb();
 		this.#unhold("published");
-		SessionManager.#journalSettled(this.#sessionFile);
+		this.#settleJournal(this.#sessionFile);
 		return true;
 	}
 
@@ -11109,7 +11130,7 @@ export class SessionManager {
 	#dropHeld(sessionFile: string, detail: string): void {
 		logger.warn("Dropped a held session transcript", { ...this.#heldStatus("dropped"), sessionFile, detail });
 		this.#unhold("dropped");
-		SessionManager.#journalSettled(sessionFile);
+		this.#settleJournal(sessionFile);
 	}
 
 	static readonly #journalSettledListeners = new Set<(sessionFile: string) => void>();
@@ -11125,8 +11146,10 @@ export class SessionManager {
 		return () => SessionManager.#journalSettledListeners.delete(listener);
 	}
 
-	static #journalSettled(sessionFile: string | undefined): void {
+	/** Say that this manager stopped writing `sessionFile`'s journal (see {@link onJournalSettled}), and count it. */
+	#settleJournal(sessionFile: string | undefined): void {
 		if (!sessionFile) return;
+		this.#journalSettles++;
 		for (const listener of SessionManager.#journalSettledListeners) {
 			try {
 				listener(sessionFile);
@@ -12313,6 +12336,15 @@ export class SessionManager {
 	 */
 	getPersistenceFailure(): Error | undefined {
 		return this.#diskFailure;
+	}
+
+	/**
+	 * How many persistence failures this session file has had. The latched error cannot tell a write that did not
+	 * land from one that did, as an indeterminate failure stays latched over every refusal after it: a caller reads
+	 * this before and after its own write instead, and a count that moved is a write that did not land.
+	 */
+	getPersistenceFailureCount(): number {
+		return this.#diskFailureCount;
 	}
 
 	/**

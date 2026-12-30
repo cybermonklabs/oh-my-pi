@@ -11,7 +11,7 @@ import {
 	type SessionBlobTier,
 } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { ColdEntryStore, type ColdRecord } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
@@ -214,6 +214,23 @@ function coldStoreDescriptors(dir = COLD_DIR): Map<string, string> {
 		if (target.startsWith(`${dir}${path.sep}`)) found.set(fd, target);
 	}
 	return found;
+}
+
+/** The bytes of the one cold store file in `dir` this process holds open, read through its descriptor. */
+function storeFileBytes(dir: string): number {
+	const descriptors = [...coldStoreDescriptors(dir).keys()];
+	if (descriptors.length !== 1) throw new Error(`${descriptors.length} cold store files open in ${dir}, not one`);
+	return fs.fstatSync(Number(descriptors[0])).size;
+}
+
+/** Three records appended to `store` in one synchronous pass, and what `kept` reads before that pass ends. */
+function appendInOnePass(
+	store: ColdEntryStore,
+	kept: () => number,
+): { records: ColdRecord[]; bytes: number; inPass: number } {
+	const data = ["c1", "c2", "c3"].map(id => Buffer.from(JSON.stringify({ type: "custom", id, data: BODY })));
+	const records = data.map(record => store.append(record));
+	return { records, bytes: data.reduce((sum, record) => sum + record.length, 0), inPass: kept() };
 }
 
 /**
@@ -988,6 +1005,108 @@ describe("cold entry store", () => {
 			store.close();
 		}
 	});
+
+	// If this regresses, the records of the entries a compaction cools stay in memory as their bytes, each
+	// entry's text whole, until later records fill a batch: the turns before the cut stay held after it.
+	it.skipIf(!HAS_PROC_FD || process.getuid === undefined)(
+		"writes the records a pass gathered to the store's file once the pass ends",
+		async () => {
+			using tmp = TempDir.createSync("@omp-cold-pass-");
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+			const coldDir = coldDirIn(tmp.path());
+			const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+			try {
+				const { records, bytes, inPass } = appendInOnePass(store, () => storeFileBytes(coldDir));
+				await Bun.sleep(0);
+				expect({
+					inMemory: store.inMemory,
+					inPass,
+					afterPass: storeFileBytes(coldDir),
+					read: records.map(record => store.parse(record, false).id),
+				}).toEqual({ inMemory: false, inPass: 0, afterPass: bytes, read: ["c1", "c2", "c3"] });
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	// If this regresses, a store kept in memory holds the records of the entries a compaction cools as their
+	// bytes, uncompressed, until later records fill a block.
+	it("compresses the records a pass gathered into one block once the pass ends, when the store keeps them in memory", async () => {
+		using tmp = TempDir.createSync("@omp-cold-pass-");
+		withoutAccountId();
+		const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+		try {
+			const compress = vi.spyOn(Bun, "zstdCompressSync");
+			const { records, bytes, inPass } = appendInOnePass(store, () => compress.mock.calls.length);
+			await Bun.sleep(0);
+			expect({
+				inMemory: store.inMemory,
+				inPass,
+				blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+				read: records.map(record => store.parse(record, false).id),
+			}).toEqual({ inMemory: true, inPass: 0, blocks: [bytes], read: ["c1", "c2", "c3"] });
+		} finally {
+			store.close();
+		}
+	});
+
+	// If this regresses, a warning's sink that appends to a store while that store's write fails (a sink that
+	// keeps the warnings as session entries) gets its record indexed over the failed batch: the later cold entry
+	// reads as the earlier one, with no error; or the sink's record stays as bytes past the pass that made it.
+	// The control is the same sink appending to another store.
+	for (const target of ["same", "other"] as const) {
+		it.skipIf(process.getuid === undefined)(
+			`keeps a record a warning's sink appends during a failed write out of the failed batch, and writes it when its pass ends (sink appends to the ${target} store)`,
+			async () => {
+				using tmp = TempDir.createSync("@omp-cold-reenter-");
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+				const blobs = new BlobStore(tmp.join("blobs"));
+				const failing = ColdEntryStore.open(blobs);
+				const other = ColdEntryStore.open(blobs);
+				const appendTo = target === "same" ? failing : other;
+				const one = Buffer.from(JSON.stringify({ type: "custom", id: "one" }));
+				const two = Buffer.from(JSON.stringify({ type: "custom", id: "two" }));
+				const realWrite = fs.writeSync;
+				let refused = 0;
+				vi.spyOn(fs, "writeSync").mockImplementation(((...args: Parameters<typeof fs.writeSync>) => {
+					if (Buffer.isBuffer(args[1]) && args[1].equals(one)) {
+						refused++;
+						throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					}
+					return Reflect.apply(realWrite, fs, args);
+				}) as typeof fs.writeSync);
+				const compress = vi.spyOn(Bun, "zstdCompressSync");
+				let appended: ColdRecord | undefined;
+				const dropSink = logger.registerLogSink(event => {
+					if (event.message.includes("writing their store failed")) appended = appendTo.append(two);
+				});
+				try {
+					const first = failing.append(one);
+					await Bun.sleep(0);
+					if (!appended) throw new Error("The warning's sink appended no record");
+					expect({
+						refused,
+						inMemory: [failing.inMemory, other.inMemory],
+						offsets: [first.offset, appended.offset],
+						// The later record first: a lost earlier record cannot hide a wrong later one.
+						read: [appendTo.parse(appended, false).id, failing.parse(first, false).id],
+						blocks: compress.mock.calls.map(([data]) => Buffer.byteLength(data)),
+					}).toEqual({
+						refused: 1,
+						inMemory: [true, false],
+						offsets: [0, target === "same" ? one.length : 0],
+						read: ["two", "one"],
+						blocks: target === "same" ? [one.length, two.length] : [one.length],
+					});
+				} finally {
+					dropSink();
+					failing.close();
+					other.close();
+				}
+			},
+		);
+	}
 
 	describe("full rewrites of entries with images", () => {
 		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;

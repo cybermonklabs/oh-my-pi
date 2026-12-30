@@ -15,11 +15,26 @@
  * each holder's keys the snapshot before the compaction showed, and which it did not (it shows a live
  * string's text only while no other live string of its length hashes to the same 24 bits, and then only
  * for the first of the two it writes, so a key it does not show is one no reading can call unheld); at
- * each reading, which of the ones for messages before the cut are still reachable or held and which
- * markers of those messages the heap's large strings still hold; at the compaction, which of those
- * markers the Agent's messages and the append-only log still hold; after the next request, whether the
- * Agent's tokenizer still had an estimate for them. The parent runs this with the JIT
- * off and HOME and PI_CODING_AGENT_DIR under a temp dir.
+ * each reading, which of the ones for messages before the cut are still reachable or held, and which marks
+ * of those messages the heap's strings and byte stores still hold; at the compaction, which of those marks
+ * the Agent's messages and the append-only log still hold; after the next request, whether the Agent's
+ * tokenizer still had an estimate for them.
+ *
+ * Each body carries its mark at the start of every {@link MARK_INTERVAL} characters, and each reading reads
+ * the characters of every string (across each join of a rope), every property name an object's shape or
+ * property table keeps and the bytes of every byte store in the heap for those marks
+ * (test/helpers/heap-bytes.ts): a piece of a body as long as an interval and a mark holds a whole mark
+ * wherever it was cut, whatever form a program holds it in and whatever made or wrote that form. A reading
+ * names each string or store that holds a mark of a message before the cut, and what it could not read; the
+ * probe holds two witnesses of its own to the end, part of the first prompt as a string and in a buffer,
+ * which every reading must name. A message the request was given a copy of is read on its own, by the
+ * identity of that copy, as a holder of one may discard the body and keep the message.
+ *
+ * With a plant's name as its second argument (compaction-live-context-release-plants.ts), the probe has the
+ * plant hold the first prompt in one form from the moment that prompt is made (making it anew just before
+ * each reading, for a form something else could change), and checks after the last reading that the plant
+ * still held it: a reading that names no form of it read that form as released. The parent runs this with
+ * the JIT off and HOME and PI_CODING_AGENT_DIR under a temp dir.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -46,32 +61,105 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { type Encoding, type HeapHit, layout, readHeapBytes } from "../helpers/heap-bytes";
+import { beforePlantReading, plant, preparePlant, verifyPlant } from "./compaction-live-context-release-plants";
 
-const [root] = process.argv.slice(2);
-if (!root) throw new Error("usage: compaction-live-context-release-probe.ts <root>");
+const [root, plantName] = process.argv.slice(2);
+if (!root) throw new Error("usage: compaction-live-context-release-probe.ts <root> [plant]");
 
 /** Turns run before the compaction; the cut keeps none of them. */
 const TURNS = 4;
 /** Turns whose tool call steers the session while it runs. */
 const STEERED_TURNS = new Set([1, 2]);
-/** Bytes of random filler in each body: far past what a cold entry keeps in memory. */
-const BODY_BYTES = 32 * 1024;
-/** A heap string this large is a body or a copy of one. */
-const LARGE_STRING_BYTES = BODY_BYTES;
+/** Characters in each body: far past what a cold entry keeps in memory. */
+const BODY_BYTES = 64 * 1024;
+/**
+ * Each body carries its mark at the start of every interval of this many characters, so a piece of it as long
+ * as an interval and its mark holds a whole mark wherever it was cut. The longest mark is 12 characters.
+ */
+const MARK_INTERVAL = 512;
 /** How long a release reading polls for every expected value to be collected. */
 const RELEASE_DEADLINE_MS = 10_000;
 const MARKER = /\[\[([A-Z]+)-(\d+)\]\]/;
 const MARKERS = /\[\[([A-Z]+-\d+)\]\]/g;
 /** The first prompt, before the observed turns: it carries the date/cwd reminder. */
 const WARM_UP = "Warm-up turn.";
+/** The name of the mark each of the probe's witnesses carries before its part of the first prompt. */
+const WITNESS = "WITNESS";
+/** Characters of the first prompt each witness holds after its own mark. */
+const WITNESS_PROMPT_BYTES = 2_048;
 
 /**
- * A body starting with its marker, as one flat string. The filler is random hex: a repeated one reads as a
- * thinking loop when the model answers with it.
+ * The probe's witnesses, each written with its own mark and the first prompt's first characters and held to
+ * the end: a string (one flat string, sharing nothing with the prompt) and a buffer written through a view.
+ * Every reading must name both: a reading that names neither read no string or no store at all.
+ */
+let stringWitness: string | undefined;
+const bufferWitness = new DataView(new ArrayBuffer(WITNESS_PROMPT_BYTES + 16));
+
+/**
+ * A body: its mark at the start of every {@link MARK_INTERVAL} characters, random hex between (a repeated
+ * filler reads as a thinking loop when the model answers with it), as one flat string. The first prompt is
+ * written into the witnesses and given to the plant as it is made.
  */
 function body(kind: string, turn: number): string {
-	const filler = Buffer.from(crypto.getRandomValues(new Uint8Array(BODY_BYTES))).toString("hex");
-	return Buffer.from(`[[${kind}-${turn}]] ${filler}`, "latin1").toString("latin1");
+	const mark = `[[${kind}-${turn}]]`;
+	const filler = Buffer.from(crypto.getRandomValues(new Uint8Array(BODY_BYTES / 2))).toString("hex");
+	const parts: string[] = [];
+	for (let at = 0; at < BODY_BYTES; at += MARK_INTERVAL) {
+		parts.push(mark, filler.slice(at + mark.length, at + MARK_INTERVAL));
+	}
+	const text = Buffer.from(parts.join(""), "latin1").toString("latin1");
+	if (kind === "PROMPT" && turn === 0) {
+		const witness = `[[${WITNESS}]]${text.slice(0, WITNESS_PROMPT_BYTES)}`;
+		stringWitness = Buffer.from(witness, "latin1").toString("latin1");
+		for (let at = 0; at < witness.length; at++) bufferWitness.setUint8(at, witness.charCodeAt(at));
+		plant(text);
+	}
+	return text;
+}
+
+const OPEN = Buffer.from("[[", "latin1");
+const OPEN_WIDE = Buffer.from("[\0[\0", "latin1");
+const OPEN_BIG_ENDIAN = Buffer.from("\0[\0[", "latin1");
+
+/** Whether `code` is a character of a mark's name: a capital, a digit or `-`. */
+function isNameCode(code: number): boolean {
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39) || code === 0x2d;
+}
+
+/**
+ * The name of each mark in the first `length` bytes of `bytes`, written one byte a character or two (UTF-16),
+ * as `encoding` says: a store of bytes is read one byte a character and as UTF-16 in either byte order. A
+ * mark written any other way (compressed, base64, UTF-32) is not found.
+ */
+function* marksIn(bytes: Buffer, length: number, encoding: Encoding): Iterable<string> {
+	const run = bytes.subarray(0, length);
+	// Each form: how a mark opens, the bytes of a character, and which of them holds its code.
+	const forms: Array<[open: Buffer, width: number, lead: number]> =
+		encoding === "latin1"
+			? [[OPEN, 1, 0]]
+			: encoding === "utf16"
+				? [[OPEN_WIDE, 2, 0]]
+				: [
+						[OPEN, 1, 0],
+						[OPEN_WIDE, 2, 0],
+						[OPEN_BIG_ENDIAN, 2, 1],
+					];
+	for (const [open, width, lead] of forms) {
+		const code = (at: number): number => (at + width <= length ? run[at + lead]! : -1);
+		const narrow = (at: number): boolean => width === 1 || run[at + 1 - lead] === 0;
+		for (let at = run.indexOf(open); at >= 0; at = run.indexOf(open, at + 1)) {
+			let name = "";
+			let end = at + open.length;
+			while (name.length < 24 && isNameCode(code(end)) && narrow(end)) {
+				name += String.fromCharCode(code(end));
+				end += width;
+			}
+			const closes = code(end) === 0x5d && narrow(end) && code(end + width) === 0x5d && narrow(end + width);
+			if (name && closes) yield name;
+		}
+	}
 }
 
 /** The first marker in `value`'s JSON, as `KIND-turn`. */
@@ -184,6 +272,8 @@ const { session } = await createAgentSession({
 });
 liveSession = session;
 
+// The plant is made before the first turn, as a holder of the session would make its store.
+await preparePlant(plantName);
 // The date/cwd reminder rides on the first user turn: a short one of its own, whose copy with the reminder
 // the probe observes apart from the observed turns' values.
 await session.prompt(WARM_UP);
@@ -205,9 +295,22 @@ interface Observed {
 }
 
 const observed: Observed[] = [];
+/**
+ * The messages of the last request no holder of the session keeps: the copy without local fields a message
+ * carrying one reaches an api as (`toProviderContext`), and the fragments a turn with a tool call reaches it
+ * as (`convertToLlm`). Each is made for the one request, so none is held when the request is over and none
+ * is a value the precondition reads; a holder that keeps one past the cut keeps that message itself, with or
+ * without the body it was sent with, which the readings of {@link copiesHeld} find by identity.
+ */
+const requestCopies: Observed[] = [];
 
 function observe(holder: string, value: object, marker = markerOf(value)): void {
 	if (marker) observed.push({ holder, marker, ref: new WeakRef(value) });
+}
+
+function observeRequestCopy(value: object): void {
+	const marker = markerOf(value);
+	if (marker) requestCopies.push({ holder: "request copy", marker, ref: new WeakRef(value) });
 }
 
 /** A turn of a provider request as the date/cwd reminder injector keys it (`#keysOf` in date-cwd-reminder.ts). */
@@ -342,17 +445,30 @@ function observeLiveContext(): void {
 	});
 	const output = convertToLlm(messages);
 	for (const marker of markersIn(JSON.stringify(output))) observe("convertToLlm output array", output, marker);
+	const sessionHeld = new Set<object>(messages);
 	for (const fragment of session.agent.appendOnlyContext?.log.toMessages() ?? []) {
+		sessionHeld.add(fragment);
 		if (!entryMessages.has(fragment)) observe("append-only log entry", fragment);
 	}
 	const lastRequest = mock.calls.at(-1)?.context.messages ?? [];
-	for (const fragment of lastRequest) {
-		if (!entryMessages.has(fragment)) observe("last request message", fragment);
-	}
 	lastRequestTurns = providerTurns(lastRequest);
 	// Once its request is done, only the injector keeps this copy.
 	const injected = lastRequest.find(message => message.role === "user" && textOf(message).includes(WARM_UP));
-	if (injected && !entryMessages.has(injected)) firstTurnInjection = new WeakRef(injected);
+	if (injected && !entryMessages.has(injected)) {
+		sessionHeld.add(injected);
+		firstTurnInjection = new WeakRef(injected);
+	}
+	// Only a value of the request that a holder of the session keeps is one the precondition reads: its message
+	// list, the entries, the append-only log, the reminder injector's copy. A message that carries a local field
+	// reaches an api as a copy without it (`toProviderContext`), and a turn with a tool call as fragments of its
+	// own (`convertToLlm`); both are made for the one request and kept by nothing once it is over. What such a
+	// copy keeps alive while it lives is the body it shares, which the `body` holder observes; the copy itself is
+	// observed apart, as a holder of it past the cut keeps that message whether or not it still has the body.
+	for (const fragment of lastRequest) {
+		if (entryMessages.has(fragment)) continue;
+		if (sessionHeld.has(fragment)) observe("last request message", fragment);
+		else observeRequestCopy(fragment);
+	}
 	// The mock's own record of the requests is the probe's, not the session's.
 	mock.reset();
 }
@@ -362,6 +478,15 @@ function reachable(markers: ReadonlySet<string>): string[] {
 	return observed
 		.filter(({ marker, ref }) => markers.has(marker) && ref.deref() !== undefined)
 		.map(({ holder, marker }) => `${holder} ${marker}`);
+}
+
+/**
+ * The marker of each message of the last request, copied for it alone, that something still keeps: by its
+ * identity, so a holder that keeps the message and discards its body is one of these and holds no body.
+ */
+function copiesHeld(markers: ReadonlySet<string>): string[] {
+	const held = requestCopies.filter(({ marker, ref }) => markers.has(marker) && ref.deref() !== undefined);
+	return [...new Set(held.map(({ marker }) => marker))].sort();
 }
 
 /**
@@ -387,36 +512,63 @@ interface V8HeapSnapshot {
 }
 
 /**
- * One heap snapshot: the markers of `markers` that a large string in it contains, and the label of each key of
- * `keys` a string in it equals. `keys` runs after the snapshot, so the strings it builds are not in it.
+ * The label of each key of `keys` a string of one heap snapshot equals. `keys` runs after the snapshot, so the
+ * strings it builds are not in it.
  */
-function readHeap(
-	markers: ReadonlySet<string>,
-	keys: () => ReadonlyMap<string, string>,
-): { markers: string[]; keys: string[] } {
+function readKeys(keys: () => ReadonlyMap<string, string>): string[] {
 	const heap = JSON.parse(Bun.generateHeapSnapshot("v8")) as V8HeapSnapshot;
 	const wanted = keys();
 	const { node_fields: nodeFields, node_types: nodeTypes } = heap.snapshot.meta;
 	const typeOffset = nodeFields.indexOf("type");
 	const nameOffset = nodeFields.indexOf("name");
-	const sizeOffset = nodeFields.indexOf("self_size");
 	const typeNames = nodeTypes[typeOffset];
-	if (typeOffset < 0 || nameOffset < 0 || sizeOffset < 0 || !Array.isArray(typeNames)) {
+	if (typeOffset < 0 || nameOffset < 0 || !Array.isArray(typeNames)) {
 		throw new Error("Unexpected V8 heap snapshot schema");
 	}
-	const found = new Set<string>();
 	const held = new Set<string>();
 	for (let offset = 0; offset < heap.nodes.length; offset += nodeFields.length) {
 		if (typeNames[heap.nodes[offset + typeOffset]!] !== "string") continue;
-		const text = heap.strings[heap.nodes[offset + nameOffset]!] ?? "";
-		const label = wanted.get(text);
+		const label = wanted.get(heap.strings[heap.nodes[offset + nameOffset]!] ?? "");
 		if (label !== undefined) held.add(label);
-		if (heap.nodes[offset + sizeOffset]! < LARGE_STRING_BYTES) continue;
-		for (const marker of markersIn(text)) {
-			if (markers.has(marker)) found.add(marker);
-		}
 	}
-	return { markers: [...found].sort(), keys: [...held].sort() };
+	return [...held].sort();
+}
+
+/** One reading of every string and byte store of the heap for the marks of `markers`. */
+interface ByteReading {
+	/** `string length marks` of each string holding a mark of `markers`, the probe's witness left out. */
+	strings: string[];
+	/** `kind bytes marks` of each byte store holding a mark of `markers`, the probe's witness left out. */
+	buffers: string[];
+	/** The probe's own witnesses, named as the lists above name what they find. */
+	stringWitness: string[];
+	bufferWitness: string[];
+	/** What the reading could not read: a reading that could not read everything names it here. */
+	unread: string[];
+	stringsRead: number;
+	storesRead: number;
+}
+
+function readBytes(markers: ReadonlySet<string>): ByteReading {
+	beforePlantReading();
+	const reading = readHeapBytes(marksIn);
+	const named = (hits: readonly HeapHit[], witness: boolean): string[] =>
+		hits
+			.filter(hit => hit.found.includes(WITNESS) === witness)
+			.flatMap(hit => {
+				const held = hit.found.filter(marker => markers.has(marker));
+				return held.length > 0 ? [`${hit.kind} ${hit.length} ${held.join(",")}`] : [];
+			})
+			.sort();
+	return {
+		strings: named(reading.strings, false),
+		buffers: named(reading.stores, false),
+		stringWitness: named(reading.strings, true),
+		bufferWitness: named(reading.stores, true),
+		unread: reading.unread,
+		stringsRead: reading.stringsRead,
+		storesRead: reading.storesRead,
+	};
 }
 
 observeLiveContext();
@@ -429,12 +581,12 @@ if (!injectionReachable()) unheldBefore.push("date/cwd reminder injection");
 // The keys each holder kept before the compaction that the snapshot showed, by label. A target it did not
 // show is one no reading can judge ({@link seenOf}).
 const keysHeldBefore = new Set(
-	readHeap(new Set(), () =>
+	readKeys(() =>
 		heldKeyTargets(
 			sessionManager.getBranch().map(entry => entry.id),
 			lastRequestTurns,
 		),
-	).keys,
+	),
 );
 
 compacting = true;
@@ -461,10 +613,17 @@ const liveTurns = new Set(
 );
 const preCutTurns = lastRequestTurns.filter(turn => !liveTurns.has(turnId(turn)));
 
+// Every value of a message before the cut released: the live ones, the copies a request was sent as, and the
+// reminder's injection.
+const released = (): boolean =>
+	reachable(preCut).length === 0 && copiesHeld(preCut).length === 0 && !injectionReachable();
+
 // At the compaction itself, before any further request: an idle session after `/compact` may send none for a
-// long time.
-await collect(() => reachable(preCut).length === 0 && !injectionReachable());
+// long time. The heap's bytes are read first, before the probe makes anything of its own to read the rest.
+await collect(released);
+const bytesAtCompaction = readBytes(preCut);
 const reachableAtCompaction = reachable(preCut);
+const requestCopiesAtCompaction = copiesHeld(preCut);
 const dateCwdInjectionAtCompaction = injectionReachable();
 const agentMessagesAtCompaction = [...markersIn(JSON.stringify(session.agent.state.messages))]
 	.filter(marker => preCut.has(marker))
@@ -475,8 +634,7 @@ const appendOnlyLogAtCompaction = [
 ]
 	.filter(marker => preCut.has(marker))
 	.sort();
-const atCompaction = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
-const heapStringsAtCompaction = atCompaction.markers;
+const keysAtCompaction = readKeys(() => heldKeyTargets(preCutIds, preCutTurns));
 
 // A non-message entry moves the leaf, so the next request's persistence builds the persisted-message index
 // again rather than reading the one it had.
@@ -485,11 +643,13 @@ sessionManager.appendCustomEntry("compaction-live-context-release-probe");
 await session.prompt(body("PROMPT", TURNS));
 await session.waitForIdle();
 mock.reset();
-await collect(() => reachable(preCut).length === 0 && !injectionReachable());
+await collect(released);
+const bytesAfterNextRequest = readBytes(preCut);
 const reachableAfterNextRequest = reachable(preCut);
+const requestCopiesAfterNextRequest = copiesHeld(preCut);
 const dateCwdInjectionAfterNextRequest = injectionReachable();
-const afterNextRequest = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
-const heapStringsAfterNextRequest = afterNextRequest.markers;
+const keysAfterNextRequest = readKeys(() => heldKeyTargets(preCutIds, preCutTurns));
+const plantVerified = await verifyPlant(plantName);
 
 const preCutEntries = sessionManager
 	.getBranch()
@@ -535,21 +695,40 @@ process.stdout.write(
 		persistedKeysSeenBefore: seenOf(preCutKeys, PERSISTED_INDEX, keysHeldBefore),
 		dateCwdKeysSeenBefore: seenOf(preCutKeys, DATE_CWD_REMINDER, keysHeldBefore),
 		keysUnseenBefore,
+		requestCopiesObserved: requestCopies.filter(({ marker }) => preCut.has(marker)).length,
 		reachableAtCompaction,
+		requestCopiesAtCompaction,
 		agentMessagesAtCompaction,
 		appendOnlyLogAtCompaction,
-		heapStringsAtCompaction,
-		persistedKeysAtCompaction: ofHolder(atCompaction.keys, PERSISTED_INDEX),
-		dateCwdKeysAtCompaction: ofHolder(atCompaction.keys, DATE_CWD_REMINDER),
+		heapStringsAtCompaction: bytesAtCompaction.strings,
+		heapBuffersAtCompaction: bytesAtCompaction.buffers,
+		stringWitnessAtCompaction: bytesAtCompaction.stringWitness,
+		bufferWitnessAtCompaction: bytesAtCompaction.bufferWitness,
+		unreadAtCompaction: bytesAtCompaction.unread,
+		stringsReadAtCompaction: bytesAtCompaction.stringsRead,
+		storesReadAtCompaction: bytesAtCompaction.storesRead,
+		persistedKeysAtCompaction: ofHolder(keysAtCompaction, PERSISTED_INDEX),
+		dateCwdKeysAtCompaction: ofHolder(keysAtCompaction, DATE_CWD_REMINDER),
 		dateCwdInjectionAtCompaction,
 		reachableAfterNextRequest,
+		requestCopiesAfterNextRequest,
 		dateCwdInjectionAfterNextRequest,
-		heapStringsAfterNextRequest,
-		persistedKeysAfterNextRequest: ofHolder(afterNextRequest.keys, PERSISTED_INDEX),
-		dateCwdKeysAfterNextRequest: ofHolder(afterNextRequest.keys, DATE_CWD_REMINDER),
+		heapStringsAfterNextRequest: bytesAfterNextRequest.strings,
+		heapBuffersAfterNextRequest: bytesAfterNextRequest.buffers,
+		stringWitnessAfterNextRequest: bytesAfterNextRequest.stringWitness,
+		bufferWitnessAfterNextRequest: bytesAfterNextRequest.bufferWitness,
+		unreadAfterNextRequest: bytesAfterNextRequest.unread,
+		stringsReadAfterNextRequest: bytesAfterNextRequest.stringsRead,
+		storesReadAfterNextRequest: bytesAfterNextRequest.storesRead,
+		persistedKeysAfterNextRequest: ofHolder(keysAfterNextRequest, PERSISTED_INDEX),
+		dateCwdKeysAfterNextRequest: ofHolder(keysAfterNextRequest, DATE_CWD_REMINDER),
 		tokenizerChecked,
 		tokenizerKeptEstimates,
 		preCutEntriesWhole,
 		transcriptMissing,
+		layout: typeof layout === "string" ? layout : "measured",
+		witnessStringLength: stringWitness?.length ?? 0,
+		witnessBufferBytes: bufferWitness.byteLength,
+		plant: plantVerified ?? null,
 	})}\n`,
 );

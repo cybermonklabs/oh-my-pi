@@ -24,19 +24,13 @@ import {
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
-import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
 import { RETRY_NOTICE_SOURCE } from "../session/turn-recovery";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
-import {
-	disposalFailures,
-	formatPersistenceDurabilityFailure,
-	formatPersistenceFailure,
-	formatPersistenceNotice,
-} from "./persistence-failure";
+import { disposalFailureReport, formatPersistenceFailure, formatPersistenceNotice } from "./persistence-failure";
 import { initializeExtensions } from "./runtime-init";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
@@ -716,27 +710,21 @@ async function runPrintModeCore(
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
 	//
 	// A latched store failure rethrows from `dispose()`; report it as lost
-	// durability rather than letting it escape as a raw fatal dump. The latch
-	// holds the latest failure, which may not be the one the observer first heard.
-	// So does an `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved, whose
-	// stop line on stderr already names the reason.
+	// durability rather than letting it escape as a raw fatal dump. So does an
+	// `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved, whose stop line on
+	// stderr already names the reason. Either can come wrapped with the writes the
+	// disposal could not finish, and the report names every transcript that refused one.
 	let durabilityFailure = false;
 	try {
 		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 	} catch (error) {
-		// A disposal that also could not finish a transition's writes rejects with both failures in one error, so
-		// the question each check asks is asked of what that rejection holds (see `disposalFailures`).
-		const failures = disposalFailures(error);
-		if (failures.some(failure => failure instanceof SessionExclusiveStopError)) durabilityFailure = true;
-		else {
-			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || !failures.includes(latched)) throw error;
-			durabilityFailure = true;
-			// The store is still failing at teardown, so this is the moment the
-			// transcript stops being retryable and becomes lost.
-			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
-			await stderrTail;
-		}
+		// The latch holds the latest failure, which may not be the one the observer first heard.
+		const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+		const report = disposalFailureReport(error, latched);
+		if (!report) throw error;
+		durabilityFailure = true;
+		for (const line of report) writeStderrLine(line);
+		await stderrTail;
 	}
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
