@@ -12,12 +12,17 @@
  * `REDUCER_FIRST`/`REDUCER_LAST` pick the seeds; `REDUCER_REPORT` names a file the counts are written to.
  *
  * The comparison runs in a `bun test` process of its own (`runComparison`): this file again, with
- * `OMP_TEST_REDUCER_COMPARE_CHILD=1`. Each row here reads its own row of that process's JUnit report. That process's
- * RSS, read after every compaction, is bounded by `RSS_BUDGET` from the process's start: what its imports and setup
- * keep counts against it, and no file that ran before this one in the same `bun test` (sami-checks runs a whole ts-ca
- * shard in one) can spend it.
+ * `OMP_TEST_REDUCER_COMPARE_CHILD=1`. Each row here reads its own row of that process's JUnit report. Two bounds hold
+ * in that process, so that what its imports and setup keep counts, and no file that ran before this one in the same
+ * `bun test` (sami-checks runs a whole ts-ca shard in one) can spend them:
+ * - its RSS high-water mark (`maxRss`, read after every compaction and checked against its own `VmHWM`) stays within
+ *   `RSS_BUDGET`, so memory a compaction takes and gives back between two reads counts as well;
+ * - after a full collection at every 25th seed and after the last, the resume records still reachable
+ *   (`reachableRecords`) stay within `RETAINED_RECORD_LIMIT`: a session's records die with it, so a store that keeps
+ *   them fails however little memory they take.
  */
 import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
+import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import { placementOfEntry } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
@@ -43,8 +48,49 @@ import * as r2 from "./resume-record-generated-fixture";
 import { branchTimeReducer } from "./session-reducers-extension";
 import * as r3 from "./resume-record-sequence-fixture";
 
+/**
+ * This process's RSS high-water mark in bytes (`ru_maxrss`). Linux carries into it the high-water mark of the memory
+ * the process had before its exec, which `runComparison` keeps to a shell's few MiB.
+ */
+function maxRss(): number {
+	return process.resourceUsage().maxRSS * 1024;
+}
+
+/**
+ * `VmHWM` from /proc/self/status in bytes: the high-water mark of this process's memory since its exec, which no
+ * earlier process raises; `undefined` where the file has no such line (not Linux).
+ */
+function vmHwm(): number | undefined {
+	let status: string;
+	try {
+		status = readFileSync("/proc/self/status", "utf8");
+	} catch {
+		return undefined;
+	}
+	const kib = /^VmHWM:\s+(\d+) kB$/m.exec(status)?.[1];
+	return kib === undefined ? undefined : Number(kib) * 1024;
+}
+
 /** RSS once this file's imports have loaded: in the comparison process, what its setup holds before any case. */
 const rssAtLoad = process.memoryUsage.rss();
+/** Read in this order: a mark of this process's own reads at most the `VmHWM` read after it. */
+const maxRssAtLoad = maxRss();
+const vmHwmAtLoad = vmHwm();
+/**
+ * How far `maxRss()` may read above the `VmHWM` read after it while both are this process's own mark: both sum the
+ * kernel's per-CPU RSS counters, which each lag by up to 64 pages per CPU on a 32-CPU node (8 MiB). In 12 clean runs
+ * `maxRss()` read 1.7 to 4.3 MB below `VmHWM` at load and the same at each case's end; a process that bun started
+ * directly while bun held 1 GiB read 1,088,757,760 B above it.
+ */
+const OWN_PEAK_SLACK = 8 * 1024 * 1024;
+/**
+ * Why `maxRss()` is not this process's own mark, so that a reading over the budget could be another process's peak:
+ * `undefined` when it is, and where no `VmHWM` can say.
+ */
+const peakNotOwn =
+	vmHwmAtLoad !== undefined && maxRssAtLoad > vmHwmAtLoad + OWN_PEAK_SLACK
+		? `UNKNOWN: this process's maxRSS read ${maxRssAtLoad} B at load against its own VmHWM of ${vmHwmAtLoad} B: it holds the mark of the process that started it`
+		: undefined;
 /** Set in the process `runComparison` starts, which runs the comparison. */
 const COMPARISON_PROCESS_ENV = "OMP_TEST_REDUCER_COMPARE_CHILD";
 const inComparisonProcess = process.env[COMPARISON_PROCESS_ENV] === "1";
@@ -63,17 +109,53 @@ const fences = new Map<string, number>();
  */
 const callSites = { reads: 0, fenced: {} as Record<string, number>, nonEmpty: {} as Record<string, number> };
 let peakRss = 0;
-let rssReadCount = 0;
-/** RSS reads by generator, so that a row whose case read none says so. */
-const rssReads: Record<string, number> = {};
+let peakReadCount = 0;
 /**
- * The most RSS the comparison process may hold at any compaction, counted from the process's start. In 12 clean runs
- * on the cluster harness (32 CPUs) this process peaked at 380.0-393.0 MiB (252.4-259.4 MiB once its imports had
- * loaded), and a GitHub ubuntu-24.04 runner read 392.7 MiB in sami-checks' ts-ca shard 8; the budget adds a margin of
- * 119 MiB, 30% of the highest harness peak. A session manager that keeps the resume record of every second compaction
- * crosses it at about compaction 13,000 to 16,000 of the 49,625, and reaches 1,011 MiB by the end.
+ * A case's high-water mark reads, the resume records its sessions wrote, its full collections, and `maxRss()` and
+ * `VmHWM` read next to each other when it ended.
+ */
+interface CaseReading {
+	peakReads: number;
+	records: number;
+	collections: number;
+	maxRssAtEnd?: number;
+	vmHwmAtEnd?: number;
+}
+/** By generator, so that a row whose case read none says so. */
+const cases: Record<string, CaseReading> = {};
+/**
+ * The most RSS the comparison process may reach (its high-water mark), counted from the process's start. In 12 clean
+ * runs on the cluster harness (32 CPUs) its high-water mark read 381.5 to 390.9 MiB (254.2 to 259.6 MiB once its
+ * imports had loaded), and GitHub ubuntu-24.04 runners read up to 396.1 MiB, sampled at each compaction, in
+ * sami-checks' ts-ca shard 8. The budget is 121 MiB, 31%, over the highest harness reading. Without the retention
+ * check, a session manager that keeps the resume record of every second compaction reaches it at about compaction
+ * 13,100 of the 49,625.
  */
 const RSS_BUDGET = 512 * 1024 * 1024;
+/**
+ * Resume records registered as their sessions end, and those the registry has seen collected since. A record counts as
+ * reachable until its reducer states (`resume.reducers`) are collected: the record a compaction holds
+ * (`holdResumeRecord` sets `compaction.resume`) and the record the session built and handed to it share that one
+ * object, so a record kept through either stays counted.
+ */
+const records = { held: 0, collected: 0 };
+const recordCollection = new FinalizationRegistry<undefined>(() => {
+	records.collected++;
+});
+/** The resume records still reachable after the comparison's full collections: the most, and after the last. */
+const retention = { max: 0, last: 0 };
+/**
+ * The most resume records that may stay reachable after a full collection. In the same 12 runs at most 24 stayed
+ * reachable (13 in the r3 case, 8 to 10 after the last collection), of 35,172 written. A session manager that keeps
+ * every 32nd record fails at r3 seed 125, with 69 reachable.
+ */
+const RETAINED_RECORD_LIMIT = 64;
+/**
+ * How long the comparison process's `afterAll` waits at its end. bun test exits once its hooks end, so a timer the
+ * cases or the hook left behind would never run, and one that throws would fail nothing. A timer due within this
+ * window runs, and a throw from it fails the process, which fails both rows; one due later is not seen.
+ */
+const TIMER_DRAIN_MS = 1_000;
 
 if (inComparisonProcess) {
 	beforeAll(() => {
@@ -94,23 +176,60 @@ if (inComparisonProcess) {
 			readerComparisons: Object.fromEntries(readerComparisons),
 			fences: Object.fromEntries([...fences].sort(([a], [b]) => (a < b ? -1 : 1))),
 			rssAtLoad,
+			maxRssAtLoad,
+			vmHwmAtLoad: vmHwmAtLoad ?? "UNKNOWN: no VmHWM in /proc/self/status",
 			peakRss,
 			rssBudget: RSS_BUDGET,
-			rssReads,
+			records,
+			retention,
+			retainedRecordLimit: RETAINED_RECORD_LIMIT,
+			cases,
 		};
 		console.log(JSON.stringify(summary));
 		if (process.env.REDUCER_REPORT)
 			await Bun.write(process.env.REDUCER_REPORT, `${JSON.stringify(summary, null, 2)}\n`);
+		// The timers the comparison left behind run here (`TIMER_DRAIN_MS`); no condition to await can say when.
+		await Bun.sleep(TIMER_DRAIN_MS);
 	});
 }
 
+/** Reads the process's high-water mark after a compaction: over `RSS_BUDGET`, the case fails. */
 function observeMemory(): void {
-	const rss = process.memoryUsage.rss();
-	rssReadCount++;
-	peakRss = Math.max(peakRss, rss);
-	if (rss > RSS_BUDGET) {
+	const peak = maxRss();
+	peakReadCount++;
+	peakRss = Math.max(peakRss, peak);
+	if (peak > RSS_BUDGET) {
 		throw new Error(
-			`Reducer comparison process holds ${rss} B of RSS, over its budget of ${RSS_BUDGET} B (${rssAtLoad} B at load)`,
+			`Reducer comparison process reached ${peak} B of RSS (maxRSS; VmHWM ${vmHwm() ?? "unread"} B), over its budget of ${RSS_BUDGET} B (${rssAtLoad} B at load, ${process.memoryUsage.rss()} B now)`,
+		);
+	}
+}
+
+/**
+ * The resume records still reachable after a full collection: those registered less those the registry has seen
+ * collected. Its callbacks run on the turns after the collection, so this waits until two turns read the same count.
+ */
+async function reachableRecords(): Promise<number> {
+	Bun.gc(true);
+	let reachable = Number.NaN;
+	for (let turn = 0; turn < 10; turn++) {
+		await Bun.sleep(0);
+		const now = records.held - records.collected;
+		if (now === reachable) break;
+		reachable = now;
+	}
+	return reachable;
+}
+
+/** Collects fully and fails when more resume records than `RETAINED_RECORD_LIMIT` are still reachable. */
+async function checkRetention(own: CaseReading, name: string, seed: number): Promise<void> {
+	const reachable = await reachableRecords();
+	own.collections++;
+	retention.max = Math.max(retention.max, reachable);
+	retention.last = reachable;
+	if (reachable > RETAINED_RECORD_LIMIT) {
+		throw new Error(
+			`${reachable} of the ${records.held} resume records written so far are still reachable after a full collection at ${name} seed ${seed}, over the limit of ${RETAINED_RECORD_LIMIT}: something keeps records past their session`,
 		);
 	}
 }
@@ -169,8 +288,17 @@ interface Generator {
 	appendRandom(session: SessionManager, random: Rng, step: number, hidden: boolean): void;
 }
 
-function compareSeeds(generator: Generator, name: string): void {
-	const readsBefore = rssReadCount;
+async function compareSeeds(generator: Generator, name: string): Promise<void> {
+	if (peakNotOwn) throw new Error(peakNotOwn);
+	const peakBefore = maxRss();
+	if (peakBefore > RSS_BUDGET) {
+		throw new Error(
+			`UNKNOWN: this process's RSS high-water mark was ${peakBefore} B, over its budget of ${RSS_BUDGET} B, before the ${name} case began, so the case cannot read a peak of its own`,
+		);
+	}
+	const own: CaseReading = { peakReads: 0, records: 0, collections: 0 };
+	cases[name] = own;
+	const readsBefore = peakReadCount;
 	for (let seed = first; seed <= last; seed++) {
 		for (const hidden of [false, true]) {
 			const random = generator.seeded(seed);
@@ -193,54 +321,92 @@ function compareSeeds(generator: Generator, name: string): void {
 					compareCompaction(session, id, `${name} seed=${seed} hidden=${hidden} grown tail`);
 				}
 			});
+			for (const entry of session.getEntries()) {
+				if (entry.type !== "compaction" || !entry.resume) continue;
+				recordCollection.register(entry.resume.reducers, undefined);
+				records.held++;
+				own.records++;
+			}
 		}
-		if (seed % 25 === 0) Bun.gc(true);
+		if (seed % 25 === 0 || seed === last) await checkRetention(own, name, seed);
 	}
-	rssReads[name] = rssReadCount - readsBefore;
-	console.log(JSON.stringify({ generator: name, first, last, ...comparisons, peakRss }));
+	own.peakReads = peakReadCount - readsBefore;
+	if (own.records === 0) throw new Error(`UNKNOWN: the ${name} case's sessions wrote no resume record to count`);
+	own.maxRssAtEnd = maxRss();
+	own.vmHwmAtEnd = vmHwm();
+	if (own.vmHwmAtEnd !== undefined && Math.abs(own.maxRssAtEnd - own.vmHwmAtEnd) > OWN_PEAK_SLACK) {
+		throw new Error(
+			`UNKNOWN: this process's maxRSS (${own.maxRssAtEnd} B) and VmHWM (${own.vmHwmAtEnd} B) differ by more than ${OWN_PEAK_SLACK} B`,
+		);
+	}
+	console.log(JSON.stringify({ generator: name, first, last, ...comparisons, peakRss, records, retention, own }));
 }
 
 /**
- * What the comparison process left: its exit, its output, its JUnit rows by name (the failure, or `undefined` for a row
- * that passed) and the summary its `afterAll` printed.
+ * What the comparison process left: its exit, whether its deadline killed it, its output, its JUnit rows by name (the
+ * failure, or `undefined` for a row that passed) and the summary its `afterAll` printed.
  */
 interface ComparisonRun {
 	exitCode: number;
 	signalCode: string | null;
+	timedOut: boolean;
 	output: string;
 	rows: Map<string, string | undefined>;
-	summary: { rssReads?: Record<string, number> } | undefined;
+	summary: { cases?: Record<string, { peakReads?: number; records?: number; collections?: number }> } | undefined;
 }
 /** One comparison process for both rows, so its RSS covers both generators, as this file's one process did before. */
 let comparisonRun: Promise<ComparisonRun> | undefined;
 /** Below the rows' own timeout, so that a stuck comparison process is killed and its row says so. */
 const COMPARISON_DEADLINE_MS = 3_300_000;
+/**
+ * The shell script `runComparison` starts the comparison process with: the shell forks the process, so that it starts
+ * from the shell's memory and not from bun's, waits for it, and kills it on SIGTERM (the deadline), SIGINT or SIGHUP.
+ * The script exits as the process did.
+ */
+const FORK_AND_WAIT = 'trap \'kill -KILL "$child" 2>/dev/null; exit 137\' TERM INT HUP; "$@" & child=$!; wait "$child"';
 
 /**
  * Runs this file's cases in a `bun test` process of its own, from the package's directory so that its bunfig.toml
  * preload applies, with a JUnit report to read the rows from. Prints the comparison's summary lines, so that this
- * process's log holds its counts and RSS.
+ * process's log holds its counts and memory. A process that bun starts itself shares bun's memory until its exec, and
+ * Linux keeps the high-water mark of that memory in the new program's `ru_maxrss` (in sami-checks' ts-ca shard 8 it
+ * read the shard's 1,540,256 KiB), so `/bin/sh` forks the comparison process instead (`FORK_AND_WAIT`), and the mark
+ * it starts from is the shell's. `peakNotOwn` checks that.
  */
 async function runComparison(): Promise<ComparisonRun> {
 	using dir = TempDir.createSync("@omp-reducer-compare-");
 	const report = dir.join("comparison.junit.xml");
 	const child = Bun.spawn(
-		[process.execPath, "test", import.meta.path, "--reporter=junit", `--reporter-outfile=${report}`],
+		[
+			"/bin/sh",
+			"-c",
+			FORK_AND_WAIT,
+			"sh",
+			process.execPath,
+			"test",
+			import.meta.path,
+			"--reporter=junit",
+			`--reporter-outfile=${report}`,
+		],
 		{
 			cwd: dirname(dirname(import.meta.dir)),
 			env: { ...process.env, [COMPARISON_PROCESS_ENV]: "1" },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
-			timeout: COMPARISON_DEADLINE_MS,
-			killSignal: "SIGKILL",
 		},
 	);
+	let timedOut = false;
+	const deadline = setTimeout(() => {
+		timedOut = true;
+		child.kill("SIGTERM");
+	}, COMPARISON_DEADLINE_MS);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
 		child.exited,
 	]);
+	clearTimeout(deadline);
 	const output = `${stdout}\n${stderr}`;
 	const lines = output.split("\n");
 	for (const line of lines) if (line.startsWith('{"generator":') || line.startsWith('{"first":')) console.log(line);
@@ -251,7 +417,14 @@ async function runComparison(): Promise<ComparisonRun> {
 		const name = /\bname="([^"]*)"/.exec(attributes)?.[1];
 		if (name !== undefined) rows.set(name, junitFailure(body));
 	}
-	return { exitCode, signalCode: child.signalCode, output, rows, summary: summary ? JSON.parse(summary) : undefined };
+	return {
+		exitCode,
+		signalCode: child.signalCode,
+		timedOut,
+		output,
+		rows,
+		summary: summary ? JSON.parse(summary) : undefined,
+	};
 }
 
 /** The text of a JUnit testcase's failure or error, or `undefined` when the testcase holds neither. */
@@ -268,29 +441,37 @@ function junitFailure(body: string): string | undefined {
 }
 
 /**
- * Passes when the comparison process's row `row` passed and its case read the process's RSS. A row the report lacks,
- * or a case that read no RSS, is UNKNOWN and fails; so does an exit with no failed row (a hook, or an error outside any
- * case).
+ * Passes when the comparison process's row `row` passed, and its case read the process's high-water mark and counted
+ * its sessions' resume records after a full collection. A row the report lacks, or a case that read either none, is
+ * UNKNOWN and fails. A process that exits non-zero with neither named row failed fails both rows: bun writes a hook
+ * that throws, or an error outside any case, as a failed testcase of another name (`(unnamed)`).
  */
 async function expectComparisonRow(row: string, generator: string): Promise<void> {
 	comparisonRun ??= runComparison();
 	const run = await comparisonRun;
 	const tail = run.output.slice(-6000);
-	if (run.signalCode !== null) {
-		throw new Error(
-			`The comparison process ended on ${run.signalCode} (deadline ${COMPARISON_DEADLINE_MS} ms): ${tail}`,
-		);
+	if (run.timedOut || run.signalCode !== null) {
+		const end = run.timedOut ? `its deadline of ${COMPARISON_DEADLINE_MS} ms` : run.signalCode;
+		throw new Error(`The comparison process ended on ${end}: ${tail}`);
 	}
 	if (!run.rows.has(row)) {
 		throw new Error(`UNKNOWN: the comparison process's report holds no row "${row}" (exit ${run.exitCode}): ${tail}`);
 	}
 	const failure = run.rows.get(row);
 	if (failure !== undefined) throw new Error(`"${row}" failed in the comparison process: ${failure.slice(0, 4000)}`);
-	if (run.exitCode !== 0 && ![...run.rows.values()].some(other => other !== undefined)) {
-		throw new Error(`The comparison process exited ${run.exitCode} with no failed row: ${tail}`);
+	if (run.exitCode !== 0 && CASES.every(named => run.rows.get(named.row) === undefined)) {
+		const others = [...run.rows]
+			.filter(([name, text]) => text !== undefined && !CASES.some(named => named.row === name))
+			.map(([name, text]) => `"${name}": ${text?.slice(0, 2000)}`);
+		throw new Error(
+			`The comparison process exited ${run.exitCode} with neither named row failed (other failed rows: ${others.join("; ") || "none"}): ${tail}`,
+		);
 	}
-	if (!((run.summary?.rssReads?.[generator] ?? 0) > 0)) {
-		throw new Error(`UNKNOWN: the comparison process's summary shows no RSS read in the ${generator} case: ${tail}`);
+	const own = run.summary?.cases?.[generator];
+	if (!((own?.peakReads ?? 0) > 0 && (own?.records ?? 0) > 0 && (own?.collections ?? 0) > 0)) {
+		throw new Error(
+			`UNKNOWN: the comparison process's summary shows no high-water mark read, resume record or full collection in the ${generator} case: ${tail}`,
+		);
 	}
 }
 
