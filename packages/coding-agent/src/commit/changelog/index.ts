@@ -7,7 +7,7 @@ import { CHANGELOG_CATEGORIES } from "../../commit/types";
 import { renderStat } from "../utils";
 import { detectChangelogBoundaries } from "./detect";
 import { generateChangelogEntries } from "./generate";
-import { parseUnreleasedSection } from "./parse";
+import { parseUnreleasedSection, splitChangelogLines } from "./parse";
 
 const CHANGELOG_SECTIONS = CHANGELOG_CATEGORIES;
 
@@ -165,7 +165,8 @@ function applyChangelogEntries(
 	entries: Record<string, string[]>,
 	deletions?: Record<string, string[]>,
 ): string {
-	const lines = content.split("\n");
+	// The lines as parseUnreleasedSection numbered them, written back with the file's own line break.
+	const { lines, lineBreak } = splitChangelogLines(content);
 	const before = lines.slice(0, unreleased.startLine + 1);
 	const after = lines.slice(unreleased.endLine);
 
@@ -175,7 +176,7 @@ function applyChangelogEntries(
 	}
 	const merged = mergeEntries(base, entries);
 	const sectionLines = renderUnreleasedSections(merged);
-	return [...before, ...sectionLines, ...after].join("\n");
+	return [...before, ...sectionLines, ...after].join(lineBreak);
 }
 
 function applyDeletions(
