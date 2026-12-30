@@ -554,7 +554,10 @@ def cmd_shard(who, n, k, meta, weights_path):
 
 
 def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=0, failures=(), tests=(),
-           note="", self_skipped=(), partial=(), skip_lines=None, retries=None):
+           note="", self_skipped=(), partial=(), skip_lines=None, retries=None, ignored_tests=()):
+    # IGNORED_TESTS names the tests the attempt skipped (a JUnit <skipped/>, libtest's `ignored`):
+    # `ignored_tests`, only when there are any, so that a line for a test that failed only in a retry
+    # can say what the first attempt recorded for it (first_attempt_said).
     return {
         "row": row,
         "unit": unit,
@@ -576,7 +579,7 @@ def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=
         "failures": list(failures),
         "tests": [[n, round(t, 3)] for n, t in tests],
         "note": note,
-    }
+    } | ({"ignored_tests": list(ignored_tests)} if ignored_tests else {})
 
 
 def tree_list(rel):
@@ -840,6 +843,7 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
     `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later."""
     started, ended, slow, times, failures, skipped, partial, skip_lines, oks = set(), set(), set(), {}, [], [], [], {}, set()
     passed = failed = ignored = 0
+    ignored_names = []
     suite_end = None
     rules = partial_rules(partial_path)
     try:
@@ -871,6 +875,7 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
                         skip_lines[name] = k[0]
                 elif e == "ignored":
                     ignored += 1
+                    ignored_names.append(name)
                 else:
                     failed += 1
                     failures.append(name)
@@ -896,7 +901,7 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
 
     def r(status, note=""):
         return result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
-                      partial, skip_lines)
+                      partial, skip_lines, ignored_tests=ignored_names)
 
     note = exit_unfinished(exit_code, LIBTEST_EXITS[0], LIBTEST_EXITS[1], "binary", "the hang bound ended it")
     if note:
@@ -1047,7 +1052,7 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
 
     def r(s, note=""):
         return result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
-                      partial, skip_lines, retries)
+                      partial, skip_lines, retries, [c[0] for c in cases if c[1] == "skipped"])
 
     unfinished = exit_unfinished(exit_code, ok_exits, fail_exits, "run")
     if unfinished:
@@ -1071,49 +1076,117 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
     except OSError:
         text = ""
     res = parse_junit(junit, exit_code, secs, row, unit, "runner", RETRY_EXITS["bun"][0], RETRY_EXITS["bun"][1])
-    if res["status"] != "UNKNOWN":
-        why = bun_unfinished(text, res["passed"] + len(res["self_skipped"]), res["failed"])
-        if why:
-            res["status"] = "UNKNOWN"
-            res["note"] = why
+    # bun's own summary is read whatever the report made of the unit: a unit that is UNKNOWN only for
+    # a skip print can read KNOWN in the summary (its skip_only), so a summary that is not the run's
+    # own takes that away, and the unit stays UNKNOWN with both reasons. A report that cannot be read
+    # has nothing to compare the summary with (parse_junit has said why).
+    run = bun_report_run(junit)
+    why = bun_unfinished(text, run) if run is not None else None
+    if why:
+        res.pop("skip_only", None)
+        res["note"] = f"{res['note']}; {why}" if res["status"] == "UNKNOWN" and res["note"] else why
+        res["status"] = "UNKNOWN"
     return res
 
 
-def bun_unfinished(text, passed, failed):
-    """Why bun's own log says its run did not finish, or does not agree with its JUnit report, or
-    None. bun's footer ends its log: the count lines (`2 pass`, `1 skip`, `0 fail`, `4 expect()
-    calls`) just above its `Ran N tests across M files.` line, and nothing after that line. The
-    counts read are that footer's alone. No summary line means the files after its last output
-    never ran. Output after the last summary line means that line ends something else (a child
-    process's own run), so it does not stand for the run's end. A footer with no pass or no fail
-    count of its own has no counts to read. Its pass and fail counts are checked against the
-    report's (PASSED counts each case that passed, a skip print's too, as bun does). parse_bun reads
+def bun_report_run(path):
+    """The run a bun JUnit report holds, for bun_unfinished: (cases, files, seconds, passed,
+    failed). cases counts every <testcase> (a skipped or todo one too, as bun's `Ran N tests` does),
+    files the files its top-level suites name (bun can write one file twice, once by its path in the
+    run's directory and once by its absolute path, as run 52776527867's ts-ca shard 5/10 did: that is
+    one file, as bun's `across M files` counts it), seconds the root's time (None when it has none),
+    passed the cases that passed (a skip print's too, as bun counts it) and failed the cases that
+    failed. None when the report cannot be read."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    tops = root.findall("testsuite") if root.tag == "testsuites" else [root]
+    named = {s.get("file") or s.get("name") or "" for s in tops}
+    files = {f for f in named if not any(g != f and f.endswith("/" + g) for g in named)}
+    try:
+        seconds = float(root.get("time"))
+    except (TypeError, ValueError):
+        seconds = None
+    passed = failed = cases = 0
+    for case in root.iter("testcase"):
+        cases += 1
+        if case.find("skipped") is not None:
+            continue
+        if any(e.tag in ("failure", "error", "flakyFailure", "flakyError") for e in case):
+            failed += 1
+        else:
+            passed += 1
+    return cases, len(files), seconds, passed, failed
+
+
+# bun's summary line: `Ran N tests across M files. [T]`, T in whole milliseconds up to 1.5 s (`[780.00ms]`)
+# and in seconds to two places above it (`[712.08s]`).
+BUN_RAN = re.compile(r"^Ran (\d+) tests? across (\d+) files?\.(?: \[(\d+(?:\.\d+)?)(ms|s)\])?")
+# How far bun's summary time may be from its JUnit report's run time and still be that run's: bun
+# prints whole milliseconds (cut, not rounded), and in seconds to two places; the report's time is
+# the same run's to the nanosecond. 12 real CI logs (runs 52776527867: ts-ca, ts-small, their retries)
+# were within 1 ms and 6 ms of it.
+BUN_TIME_SLACK = {"ms": 0.002, "s": 0.011}
+
+
+def bun_unfinished(text, run):
+    """Why bun's own log says its run did not finish, or is not the run that wrote its JUnit report,
+    or does not agree with it, or None. RUN is that report's run (bun_report_run). bun's footer ends
+    its log: the count lines (`2 pass`, `1 skip`, `0 fail`, `4 expect() calls`) just above its `Ran N
+    tests across M files. [T]` line, and nothing after that line. The counts read are that footer's
+    alone. No summary line means the files after its last output never ran. Output after the last
+    summary line means that line is not the end of the run's output, whatever wrote it, so it is not
+    read as the run's end. A footer with no pass or no fail count of its own has no counts to read.
+    Its pass and fail counts are checked against the report's, and its N tests, M files and time T
+    against the report's cases, files and run time: a child process's run (a test that runs `bun
+    test` itself) ends with a whole footer of its own, and a log cut there can hold counts that match.
+    It took less time than the run that holds it; what this cannot tell apart is a child's run whose
+    test and file counts are the run's and whose time is within BUN_TIME_SLACK of it. parse_bun reads
     a first attempt by it, record_retry a retry."""
+    cases, files, seconds, passed, failed = run
     lines = text.splitlines()
-    ran = [i for i, line in enumerate(lines) if re.match(r"^Ran \d+ tests? across \d+ files?\.", line)]
+    ran = [(i, m) for i, line in enumerate(lines) if (m := BUN_RAN.match(line))]
     if not ran:
         return "bun ended without its summary line (`Ran N tests across M files.`), so the files after its last output never ran"
-    last = ran[-1]
+    last, m = ran[-1]
+    said = lines[last].strip()
     after = [line.strip() for line in lines[last + 1:] if line.strip()]
     if after:
-        return (f"bun printed {len(after)} line(s) after its last summary line (`{lines[last].strip()}`), the first "
-                f"`{after[0][:120]}`: that line ends something else (a child process's run), so the run's own summary "
-                "was not read")
+        return (f"bun printed {len(after)} line(s) after its last summary line (`{said}`), the first "
+                f"`{after[0][:120]}`: bun prints its summary last, so a summary line with output after it is not read as "
+                "the run's end (it may end a child process's run, or something wrote after bun's own)")
     start = last
     while start > 0 and re.match(r"^\s*\d+ \S", lines[start - 1]):
         start -= 1
     own = {}
     for line in lines[start:last]:
-        m = re.match(r"^\s*(\d+) (pass|fail)\s*$", line)
-        if m:
-            own[m.group(2)] = int(m.group(1))
+        c = re.match(r"^\s*(\d+) (pass|fail)\s*$", line)
+        if c:
+            own[c.group(2)] = int(c.group(1))
     if "pass" not in own or "fail" not in own:
-        return (f"bun's last summary line (`{lines[last].strip()}`) has no "
+        return (f"bun's last summary line (`{said}`) has no "
                 + " and no ".join(k for k in ("pass", "fail") if k not in own)
                 + " count just above it, so its run's own counts were not read")
     if (own["pass"], own["fail"]) != (passed, failed):
         return f"bun counts {own['pass']} pass and {own['fail']} fail, the JUnit report {passed} and {failed}"
+    if (int(m[1]), int(m[2])) != (cases, files):
+        return (f"bun's last summary line (`{said}`) counts {m[1]} test(s) across {m[2]} file(s), the JUnit report "
+                f"{cases} across {files}: it is not the summary of the run that wrote the report")
+    if m[3] is None or seconds is None:
+        return (f"bun's last summary line (`{said}`) cannot be tied to the run that wrote the JUnit report: "
+                + " and ".join(w for w, gone in (("the line gives no run time", m[3] is None),
+                                                 ("the report gives no run time", seconds is None)) if gone))
+    took = float(m[3]) / (1000 if m[4] == "ms" else 1)
+    if abs(took - seconds) > BUN_TIME_SLACK[m[4]]:
+        return (f"bun's last summary line (`{said}`) took {m[3]}{m[4]}, the run that wrote the JUnit report "
+                f"{seconds:.3f}s: it is the summary of another run (a child process's run ends with one too), so the "
+                "run's own summary was not read")
     return None
+
+
+# How many characters of a command's last lines parse_plain keeps in its failure (the end of them).
+PLAIN_TAIL = 600
 
 
 def parse_plain(exit_code, secs, row, unit, log):
@@ -1125,7 +1198,7 @@ def parse_plain(exit_code, secs, row, unit, log):
         return result(row, unit, "runner", "UNKNOWN", exit_code, secs, note=f"exit {exit_code}: the time bound or a signal ended it")
     ok = exit_code == "0"
     return result(row, unit, "runner", "PASS" if ok else "FAIL", exit_code, secs, int(ok), int(not ok),
-                  failures=[] if ok else [f"{unit}: exit {exit_code}: " + " / ".join(l.strip() for l in tail if l.strip())[-600:]])
+                  failures=[] if ok else [f"{unit}: exit {exit_code}: " + " / ".join(l.strip() for l in tail if l.strip())[-PLAIN_TAIL:]])
 
 
 # The clippy row applies the cut's rule (Cut7's kit: a crate fails only on findings beyond what the
@@ -2052,12 +2125,15 @@ def record_retry(result_path, test, report, shape, exit_code, kind, scope="whole
     Every retry is read by its exit as that runner's first attempt is (exit_unfinished,
     exit_disagrees), whatever its record says: a retry that wrote a whole passing record and then
     crashed is no pass. A report that cannot be read (not there, not XML, a case time that is no
-    number) or names no test, and a bun log with no summary line or other counts, are `unread` too.
+    number) or names no test, and a bun log whose summary is missing, not the run's own or other
+    in its counts (bun_unfinished), are `unread` too.
     Every other test the retry's record shows failed is kept as well: the entry's `also_failed`
     names them, and one that did not fail in the first attempt joins the unit's `failures`, with
-    `retry_only` saying which retry it failed in. The summary then reads it as it reads the same
-    failure in a first attempt (a NEW one fails the unit), and sc-report's results.json names it.
-    Returns the outcome."""
+    `retry_only` saying which retry run it failed in (one run read for two listed tests is named
+    once, as the retry of both: `retry_runs`), how many tests that run ran, and how many of the ones
+    the first attempt ran. The summary then reads it as it reads the same failure in a first attempt
+    (a NEW one fails the unit), says what the first attempt recorded for it (first_attempt_said),
+    and sc-report's results.json names it. Returns the outcome."""
     if scope not in ("whole-unit", "own-process"):
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
     if kind not in RETRY_EXITS:
@@ -2106,8 +2182,9 @@ def record_retry(result_path, test, report, shape, exit_code, kind, scope="whole
             except OSError as e:
                 incomplete = f"bun's log {os.path.basename(log)} could not be read ({e.strerror})"
             else:
-                incomplete = bun_unfinished(text, sum(1 for c in cases if c[1] == "ok"),
-                                            sum(1 for c in cases if c[1] in ("failed", "flaky")))
+                held = bun_report_run(report)
+                incomplete = (bun_unfinished(text, held) if held is not None
+                              else f"its report {os.path.basename(report)} could not be read again")
     else:
         try:
             lines = open(report, encoding="utf-8", errors="replace").read().splitlines()
@@ -2164,7 +2241,10 @@ def record_retry(result_path, test, report, shape, exit_code, kind, scope="whole
                                                                  else ("run",)))
               or exit_disagrees(exit_code, ok_exits, failed))
     r = json.load(open(result_path, encoding="utf-8"))
-    unit = {n for n, _ in r["tests"]} | set(r["failures"])
+    # The first attempt's tests: the ones it ran, and its failures (a test that failed only in an
+    # earlier retry is not one of them).
+    first = set(r["failures"]) - set(r.get("retry_only", {}))
+    unit = {n for n, _ in r["tests"]} | first
     of = len(unit)
     n = len(ran & unit)
     if outcome == "pass" and n < of and scope == "whole-unit":
@@ -2208,23 +2288,49 @@ def record_retry(result_path, test, report, shape, exit_code, kind, scope="whole
     # A test that failed in this retry and not in the first attempt is a failure of the unit, as the
     # same failure in the first attempt is: it joins `failures` (each reader of the result then sees
     # it), and `retry_only` says where it failed, for its line in the summary. One that the first
-    # attempt failed already has its own line and, when listed flaky, its own retries.
-    first = set(r["failures"]) - set(r.get("retry_only", {}))
-    where = (f"retry {len(tries)} of `{test}` ("
-             + ("in its own process again" if scope == "own-process" else "a rerun of the unit")
-             + f": {n} of {of} tests, {shape})")
+    # attempt failed already has its own line and, when listed flaky, its own retries. One run is the
+    # retry of every listed test it was read for (the scripts run the unit once per try and read that
+    # one report for each test): `retry_runs` keeps each run once, keyed by its report and try, so a
+    # failure seen only there names that run once, as the retry of each of those tests.
+    how = (("in its own process again" if scope == "own-process" else "a rerun of the unit")
+           + f": {len(ran)} test(s) ran, {n} of the {of} that ran in the first attempt, {shape}")
+    run = r.setdefault("retry_runs", {}).setdefault(f"{os.path.basename(report)}#{len(tries)}",
+                                                    {"retries": [], "how": how, "only": []})
+    run["retries"].append(f"retry {len(tries)} of `{test}`")
     for name in others:
-        if name in first:
+        if name in first or name in run["only"]:
             continue
-        r.setdefault("retry_only", {}).setdefault(name, []).append(where)
+        run["only"].append(name)
         if name not in r["failures"]:
             r["failures"].append(name)
+    only = {}
+    for each in r["retry_runs"].values():
+        for name in each["only"]:
+            only.setdefault(name, []).append(" and ".join(each["retries"]) + f" ({each['how']})")
+    if only:
+        r["retry_only"] = only
     if unknown:
         r["status"] = "UNKNOWN"
         r["note"] = "; ".join(([r["note"]] if r.get("note") else [])
                               + [f"retry of {test}: " + "; ".join(why)])
     json.dump(r, open(result_path, "w", encoding="utf-8"))
     return outcome
+
+
+def first_attempt_said(r, f):
+    """What the first attempt of result R recorded for F, a test that failed only in a retry
+    (record_retry's `retry_only`), as its summary line says it: passed, passed after a skip print
+    (so it checked nothing), passed in part (the partial-skip list), skipped (a JUnit <skipped/>,
+    libtest's `ignored`: `ignored_tests`), or no result at all (the test is not in that record)."""
+    if f in r.get("self_skipped", []):
+        return "the first attempt passed it after a skip print, so it checked nothing there"
+    if f in {p[0] for p in r.get("partial", [])}:
+        return "it passed in part in the first attempt (the partial-skip list)"
+    if f in {n for n, _ in r.get("tests", [])}:
+        return "it passed in the first attempt"
+    if f in r.get("ignored_tests", []):
+        return "the first attempt skipped it (its record marks it skipped)"
+    return "the first attempt has no result for it (it is not in that attempt's record)"
 
 
 # The summary's comparison with the previous cut ("First seen at this cut"). A failure's words hold
@@ -2236,6 +2342,24 @@ def record_retry(result_path, test, report, shape, exit_code, kind, scope="whole
 # cannot tell apart: a finding fixed at one place and made again, with the same words, at another
 # place of the same file in the same cut reads as one that moved. The clippy and docs rows print no
 # source line, so there the same words are a file, a lint (or a link) and a message.
+def checkts_words(rest):
+    """check:ts's last lines (parse_plain's `<last lines>`) without what moves from cut to cut while
+    no finding moves: each error's place (`(line,col)`, `:line:col`, a GitHub annotation's
+    `line=N,col=N,endLine=N,endColumn=N`), each time a tool printed (`(2ms)`, `[154.52ms]`, `in
+    1507ms`), the size of the tree a check read (`on 8001 files`, `checked 290 files`), and, where
+    parse_plain cut the lines to their last PLAIN_TAIL characters, the cut first line (where the cut
+    falls moves with the length of each line after it). What is left is the errors and the files they
+    name. What it cannot tell apart: last lines exactly PLAIN_TAIL characters long that were not cut
+    lose their first line too; and where the cut moves past a whole line (a time or a count grew by
+    more characters than the cut line had left), the two cuts keep a different first line, so the same
+    errors read first seen, not standing."""
+    if len(rest) >= PLAIN_TAIL:
+        rest = rest.split(" / ", 1)[1] if " / " in rest else ""
+    rest = re.sub(r"\(\d+,\d+\)|:\d+:\d+|\bline=\d+,col=\d+(?:,endLine=\d+,endColumn=\d+)?", "(#)", rest)
+    rest = re.sub(r"(?<![\w.])\d+(?:\.\d+)?m?s\b", "#ms", rest)
+    return re.sub(r"\b(on|checked) \d+ files\b", r"\1 # files", rest)
+
+
 FINDING_MOVES = (
     # A lint place, `path:line[:col]: ...` (cargo clippy, rustdoc, rustfmt): its line and column.
     (("clippy", "builtins-lint", "docs", "rustfmt"), re.compile(r"^([^\s:]+):\d+(?::\d+)?(?=: )"), r"\1"),
@@ -2251,9 +2375,10 @@ FINDING_MOVES = (
     # line and column, its assertion kept whole.
     (("membench",), re.compile(r"^([^:]+): .*\(target\b.*$"), r"\1"),
     (("membench",), re.compile(r"^(exit [^\s:]+: .*? panicked at [^\s:]+):\d+:\d+(?=:)"), r"\1"),
-    # A command's exit, `unit: exit N: <its last lines>` (check:ts): each error's place in its last
-    # lines (`(line,col)`, `:line:col`), so the same errors elsewhere are standing and another is not.
-    (("checkts",), re.compile(r"^(.*?: exit [^\s:]+: )(.*)$"), lambda m: m[1] + re.sub(r"\(\d+,\d+\)|:\d+:\d+", "(#)", m[2])),
+    # A command's exit, `unit: exit N: <its last lines>` (check:ts): what moves in its last lines with
+    # no finding moving (checkts_words), so the same errors elsewhere, or found in another time, are
+    # standing and another is not.
+    (("checkts",), re.compile(r"^(.*?: exit [^\s:]+: )(.*)$"), lambda m: m[1] + checkts_words(m[2])),
     # A platform test that did not pass: the verdict the platform checks add to it (` (TIMEOUT)`).
     (PLATFORMS, re.compile(r" \([A-Z_]+\)$"), ""),
     # A Rust row's finding (`<title>: <message>`, the annotation its job's script wrote): the sample
@@ -2835,14 +2960,16 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         or, where each test has a process of its own (nextest), that process again (record_retry's
         scope): a retry of a test alone from a shared process does not show the race of the full run.
         A test that failed only in a retry (record_retry's `retry_only`) reads as the same failure in
-        a first attempt does, and its line says which retry it failed in. A `flaky: ` entry does not
-        make it KNOWN: no retry of it followed."""
+        a first attempt does, and its line says what the first attempt recorded for it
+        (first_attempt_said) and which retry run it failed in. A `flaky: ` entry does not make it
+        KNOWN: such an entry stands only for a failure of the first attempt that a retry then passed."""
         only = r.get("retry_only", {}).get(f)
         if only:
-            said = "it passed in the first attempt and failed in " + "; ".join(only)
+            said = f"{first_attempt_said(r, f)}, and it failed in " + "; ".join(only)
             why = known_reason(known, row, r["who"], r["unit"], f)
             if why is not None and why.startswith("flaky: "):
-                return None, f"**NEW** (listed as `{why}`, but {said}, and no retry of it followed)"
+                return None, (f"**NEW** (listed as `{why}`, but {said}: a `flaky: ` entry stands only for a failure of the "
+                              "first attempt that a retry then passed)")
             reason, text = failure_reason_first(r, row, f)
             return reason, (text[:-1] + f"; {said})" if text.endswith(")") else f"{text} ({said})")
         return failure_reason_first(r, row, f)
@@ -2952,7 +3079,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  "it, with that entry's witness line in its output, passes and is listed as partial. A self-skip the "
                  "known-failure list names (`skips: `, for that row and user) reads KNOWN; a failure with a `flaky: ` "
                  "entry reads KNOWN only when a retry of the test in the same job passed. A test that failed only in a retry "
-                 "of its unit is a failure of the unit, read as the same failure in a first attempt is. The summary exits 0 when "
+                 "of its unit is a failure of the unit, read as the same failure in a first attempt is; its line says what the "
+                 "first attempt recorded for it. The summary exits 0 when "
                  "every row that ran passed, 1 when it found a fault (a row failed, a known-failure entry is to be "
                  "removed, or the run is planted), and 2 when a row is UNKNOWN and it found no fault: 2 says that "
                  "the run could not look, not that it found something.")
@@ -3353,15 +3481,13 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             "could not be read, so the exit is 1, not 2." if "UNKNOWN" in shown else "")
     elif "UNKNOWN" in shown:
         # A unit that could not be read can still hold a failure that reads NEW (a crashed retry beside
-        # it, a ts failure with no base report): the line names it, and never says "no fault" beside it.
+        # it, a ts failure with no base report): the line names each of them, and never says "no fault" beside them.
         new_unread = [f"`{f}` ({k}, `{r['unit']}`)" for k, (v, rs) in verdicts.items() if v == "UNKNOWN"
                       for r in rs for f in r["failures"] if failure_reason(r, k, f)[1].startswith("**NEW**")]
         if new_unread:
             said = (f"these rows could not be read and read UNKNOWN: {named('UNKNOWN')}. They hold {len(new_unread)} "
-                    f"failure(s) that read NEW: {', '.join(new_unread[:5])}"
-                    + (f", and {len(new_unread) - 5} more" if len(new_unread) > 5 else "")
-                    + ". A unit that could not be read is not judged, so no row reads FAIL; each NEW failure and each "
-                    "reason is in the list below. 2 is not the failure code.")
+                    f"failure(s) that read NEW: {', '.join(new_unread)}. A unit that could not be read is not judged, so no "
+                    "row reads FAIL; each NEW failure and each reason is in the list below. 2 is not the failure code.")
         else:
             said = (f"it found no fault, but these rows could not be read and read UNKNOWN: {named('UNKNOWN')}. This run did "
                     "not look at everything it was to check; each reason is in the list below. 2 is not the failure code.")
@@ -3596,11 +3722,22 @@ def selftest_body(d):
 
     ju = os.path.join(d, "j.xml")
     with open(ju, "w") as f:
-        f.write('<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t1" time="1.5"/>'
+        f.write('<testsuites time="2"><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t1" time="1.5"/>'
                 '<testcase classname="pi-builtins" name="t2" time="3"><failure message="x"/></testcase>'
                 '<testcase name="t3" time="0"><skipped/></testcase></testsuite></testsuites>')
     r = parse_junit(ju, "100", 1, "builtins", "u", "runner", (0,), (100,))
     check("nextest fail", (r["status"], r["passed"], r["failed"], r["ignored"]), ("FAIL", 1, 1, 1))
+    jnone = os.path.join(d, "no-skip.xml")
+    open(jnone, "w").write('<testsuites><testsuite name="p"><testcase classname="p" name="t1" time="1"/></testsuite></testsuites>')
+    lig = os.path.join(d, "ignored.log")
+    open(lig, "w").write("".join(json.dumps(e) + "\n" for e in (
+        {"type": "suite", "event": "started", "test_count": 2}, {"type": "test", "event": "started", "name": "a"},
+        {"type": "test", "event": "ok", "name": "a"}, {"type": "test", "event": "started", "name": "b"},
+        {"type": "test", "event": "ignored", "name": "b"}, {"type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 1})))
+    check("JUnit and libtest name the tests they skipped (ignored_tests), and a record with none has no such key",
+          (r.get("ignored_tests"), "ignored_tests" in parse_junit(jnone, "0", 1, "b", "u", "r", (0,), (100,)),
+           parse_libtest(lig, "0", 1, "b", "u", "r").get("ignored_tests")),
+          (["pi-builtins::t3"], False, ["b"]))
     check("nextest error exit", parse_junit(ju, "101", 1, "b", "u", "r", (0,), (100,))["status"], "UNKNOWN")
     check("nextest no junit", parse_junit(os.path.join(d, "no.xml"), "0", 1, "b", "u", "r", (0,), (100,))["status"], "UNKNOWN")
     js = os.path.join(d, "s.xml")
@@ -3637,6 +3774,109 @@ def selftest_body(d):
     with open(blog2, "w") as f:
         f.write(" 2 pass\n 1 fail\nRan 3 tests across 1 file. [2.00s]\n")
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
+    # bun's footer is the run's own only when it is tied to the run that wrote the JUnit report: its
+    # `Ran N tests across M files. [T]` counts the report's cases and files, and T is the report's run
+    # time. A test that runs `bun test` itself prints a child's whole footer first (Sol's round-14
+    # probe, real bun 1.4.5: the child's `[107.00ms]`, the run's `[780.00ms]`, the report's root time
+    # 0.780022686). A log cut at the child's footer holds counts that match the report's, and reads
+    # UNKNOWN by its time; `Ran 0 tests across 0 files.` reads UNKNOWN by its counts, and so do two
+    # files that the line counts as one; a line after the run's own footer reads UNKNOWN without
+    # calling that footer a child's, and with exit 139 keeps the exit's reason. A line or a report with
+    # no time cannot be tied. The controls: the whole log, one file the report names by two paths (run
+    # 52776527867's ts-ca shard 5/10 did), and a time in seconds within bun's two places (that run's
+    # shard 1/10: `[712.08s]` for 712.076491455).
+    nested_xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="bun test" tests="1" assertions="0" failures="0" '
+                  'skipped="0" time="0.780022686">\n  <testsuite name="outer.test.ts" file="outer.test.ts" tests="1" '
+                  'assertions="0" failures="0" skipped="0" time="0.665365376">\n    <testcase name="outer pass" classname="" '
+                  'time="0.661486" file="outer.test.ts" line="2" assertions="0" />\n  </testsuite>\n</testsuites>\n')
+    child_footer = "bun test v1.4.5 (a7733435c)\n\n 1 pass\n 0 fail\nRan 1 test across 1 file. [107.00ms]\n"
+    nested_log = child_footer + "\n 1 pass\n 0 fail\nRan 1 test across 1 file. [780.00ms]\n"
+    abs_path = "/home/runner/work/oh-my-pi/oh-my-pi/outer.test.ts"
+    two_paths = nested_xml.replace("</testsuites>", f'<testsuite name="{abs_path}" file="{abs_path}"><testcase name="outer '
+                                   'pass 2" classname="" time="0.1" /></testsuite></testsuites>')
+    two_log = nested_log.replace(" 1 pass\n 0 fail\nRan 1 test across 1 file. [780", " 2 pass\n 0 fail\nRan 2 tests across 1 file. [780")
+    late = "late output after the real parent footer\n"
+    in_seconds = nested_xml.replace('time="0.780022686"', 'time="712.076491455"')
+    tied = {}
+    for i, (case, xml, text, code) in enumerate((
+            ("the whole log (the control)", nested_xml, nested_log, "0"),
+            ("the log cut at the child's footer", nested_xml, child_footer, "0"),
+            ("`Ran 0 tests across 0 files.` with the run's counts and time", nested_xml,
+             nested_log.replace("Ran 1 test across 1 file. [780", "Ran 0 tests across 0 files. [780"), "0"),
+            ("a line after the run's own footer, exit 0", nested_xml, nested_log + late, "0"),
+            ("a line after the run's own footer, exit 139", nested_xml, nested_log + late, "139"),
+            ("one file by its path and by its absolute path (the control)", two_paths, two_log, "0"),
+            ("two files the line counts as one", two_paths.replace(abs_path, "other.test.ts"), two_log, "0"),
+            ("seconds within bun's two places (the control)", in_seconds, nested_log.replace("[780.00ms]", "[712.08s]"), "0"),
+            ("seconds 0.02 s from the report's", in_seconds, nested_log.replace("[780.00ms]", "[712.10s]"), "0"),
+            ("a summary line with no time", nested_xml, nested_log.replace(" [780.00ms]", ""), "0"),
+            ("a report with no run time", nested_xml.replace(' time="0.780022686"', ""), nested_log, "0"))):
+        xml_path, log_path = os.path.join(d, f"tied-{i}.xml"), os.path.join(d, f"tied-{i}.log")
+        open(xml_path, "w").write(xml)
+        open(log_path, "w").write(text)
+        r = parse_bun(xml_path, log_path, code, 1, "ts-ca", "shard 1/10")
+        tied[case] = (r["status"], r["passed"], r["note"])
+    late_said = ("bun printed 1 line(s) after its last summary line (`Ran 1 test across 1 file. [780.00ms]`), the first `late "
+                 "output after the real parent footer`: bun prints its summary last, so a summary line with output after it is "
+                 "not read as the run's end (it may end a child process's run, or something wrote after bun's own)")
+    check("bun's footer is tied to the run that wrote the JUnit report: its counts, files and time", tied,
+          {"the whole log (the control)": ("PASS", 1, ""),
+           "the log cut at the child's footer":
+               ("UNKNOWN", 1, "bun's last summary line (`Ran 1 test across 1 file. [107.00ms]`) took 107.00ms, the run that wrote "
+                              "the JUnit report 0.780s: it is the summary of another run (a child process's run ends with one "
+                              "too), so the run's own summary was not read"),
+           "`Ran 0 tests across 0 files.` with the run's counts and time":
+               ("UNKNOWN", 1, "bun's last summary line (`Ran 0 tests across 0 files. [780.00ms]`) counts 0 test(s) across 0 "
+                              "file(s), the JUnit report 1 across 1: it is not the summary of the run that wrote the report"),
+           "a line after the run's own footer, exit 0": ("UNKNOWN", 1, late_said),
+           "a line after the run's own footer, exit 139": ("UNKNOWN", 1, "exit 139: the run did not finish; " + late_said),
+           "one file by its path and by its absolute path (the control)": ("PASS", 2, ""),
+           "two files the line counts as one":
+               ("UNKNOWN", 2, "bun's last summary line (`Ran 2 tests across 1 file. [780.00ms]`) counts 2 test(s) across 1 "
+                              "file(s), the JUnit report 2 across 2: it is not the summary of the run that wrote the report"),
+           "seconds within bun's two places (the control)": ("PASS", 1, ""),
+           "seconds 0.02 s from the report's":
+               ("UNKNOWN", 1, "bun's last summary line (`Ran 1 test across 1 file. [712.10s]`) took 712.10s, the run that wrote "
+                              "the JUnit report 712.076s: it is the summary of another run (a child process's run ends with one "
+                              "too), so the run's own summary was not read"),
+           "a summary line with no time":
+               ("UNKNOWN", 1, "bun's last summary line (`Ran 1 test across 1 file.`) cannot be tied to the run that wrote the "
+                              "JUnit report: the line gives no run time"),
+           "a report with no run time":
+               ("UNKNOWN", 1, "bun's last summary line (`Ran 1 test across 1 file. [780.00ms]`) cannot be tied to the run that "
+                              "wrote the JUnit report: the report gives no run time")})
+    # A skip print does not stand in for bun's footer (Sol's round-14 probe): parse_bun reads the
+    # footer whatever the report made of the unit, so a unit UNKNOWN only for a skip print (skip_only,
+    # which the summary reads KNOWN by a `skips: ` entry) loses skip_only when its footer is not the
+    # run's own, and its note holds both reasons. The control is the whole footer. The summary's
+    # reading of the same records is below ("a listed self-skip reads KNOWN only beside ...").
+    skip_xml = os.path.join(d, "skip-print.xml")
+    open(skip_xml, "w").write('<testsuites name="bun test" time="0.081781278"><testsuite name="outer.test.ts" file="outer.test.ts">'
+                              '<testcase name="self skip" classname="" time="0.000144" file="outer.test.ts"><system-out>skipped: '
+                              'mw unavailable\n</system-out></testcase><testcase name="outer pass" classname="" time="0.000012" '
+                              'file="outer.test.ts" /></testsuite></testsuites>')
+    skip_log = "bun test v1.4.5 (a7733435c)\n\nouter.test.ts:\nskipped: mw unavailable\n"
+    skip_footer = "\n 2 pass\n 0 fail\nRan 2 tests across 1 file. [81.00ms]\n"
+    skip_late = "parent output after nested footer; own footer missing\n"
+    skip_logs = {"the whole footer (the control)": skip_log + skip_footer, "no footer": skip_log,
+                 "a line after its footer": skip_log + skip_footer + skip_late}
+    skip_print = {}
+    for i, (case, text) in enumerate(skip_logs.items()):
+        log_path = os.path.join(d, f"skip-print-{i}.log")
+        open(log_path, "w").write(text)
+        r = parse_bun(skip_xml, log_path, "0", 1, "ts-ca", "shard 1/10")
+        skip_print[case] = (r["status"], r.get("skip_only", False), r["note"])
+    skip_said = "1 passing test(s) printed a skip marker and checked nothing: outer.test.ts::self skip"
+    check("a skip print does not stand in for bun's footer: skip_only goes, and the note holds both reasons", skip_print,
+          {"the whole footer (the control)": ("UNKNOWN", True, skip_said),
+           "no footer": ("UNKNOWN", False, skip_said + "; bun ended without its summary line (`Ran N tests across M files.`), "
+                                                       "so the files after its last output never ran"),
+           "a line after its footer":
+               ("UNKNOWN", False, skip_said + "; bun printed 1 line(s) after its last summary line (`Ran 2 tests across 1 file. "
+                                              "[81.00ms]`), the first `parent output after nested footer; own footer missing`: "
+                                              "bun prints its summary last, so a summary line with output after it is not read "
+                                              "as the run's end (it may end a child process's run, or something wrote after "
+                                              "bun's own)")})
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -5879,7 +6119,7 @@ def selftest_body(d):
             put(w, rel, json.dumps(result("checkts", "check:ts", "runner", "FAIL", 1, 1, failed=1, failures=["selftest::flaky"])))
             put(w, "ok.log", json.dumps({"type": "test", "event": "ok", "name": "selftest::flaky", "stdout": ""}) + "\n"
                 + json.dumps({"type": "suite", "event": "ok", "passed": 1, "failed": 0}) + "\n")
-            put(w, "ok.xml", '<testsuites><testsuite name="selftest"><testcase classname="selftest" name="flaky" time="1"/>'
+            put(w, "ok.xml", '<testsuites time="1"><testsuite name="selftest"><testcase classname="selftest" name="flaky" time="1"/>'
                              "</testsuite></testsuites>")
             put(w, "ok-bun.log", "(pass) selftest > flaky\n\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00s]\n")
             env = dict(os.environ, tool=scripts_dir, SC=w, res=os.path.join(w, "guest"), safe="fixture", who="runner",
@@ -6037,6 +6277,33 @@ def selftest_body(d):
               open(os.path.join(res, "silent.json"), "w"))
     rc, out = summary()
     check("known failures and a self-skip root covered", ("| pi-shell set (runner) | **KNOWN** |" in out, rc), (True, 0))
+    # A listed self-skip reads KNOWN only beside the run's own footer (Sol's round-14 probe: a bun
+    # unit with a skip print the list names and an incomplete footer read KNOWN, exit 0). The control
+    # is the whole footer: KNOWN, exit 0.
+    ts_unit = ("ts-ca", "shard 1/10", "runner")
+    ts_kept = {}
+    for f in os.listdir(res):
+        r = json.load(open(os.path.join(res, f)))
+        if (r["row"], r["unit"], r["who"]) == ts_unit:
+            ts_kept[f] = r
+            os.remove(os.path.join(res, f))
+    ts_known = open(known_file).read()
+    open(known_file, "a").write("ts-ca\trunner\tshard 1/10\touter.test.ts::self skip\tskips: no mw on this host\t"
+                                "skipped: mw unavailable\n")
+    listed_skip = {}
+    for i, (case, text) in enumerate(skip_logs.items()):
+        log_path = os.path.join(d, f"skip-print-summary-{i}.log")
+        open(log_path, "w").write(text)
+        json.dump(parse_bun(skip_xml, log_path, "0", 1, "ts-ca", "shard 1/10"), open(os.path.join(res, "ts-skip.json"), "w"))
+        rc, out = summary()
+        listed_skip[case] = (next((s for s in ("KNOWN", "UNKNOWN", "FAIL", "PASS") if f"| coding-agent --isolate | **{s}** |" in out),
+                                  None), rc)
+    os.remove(os.path.join(res, "ts-skip.json"))
+    for f, r in ts_kept.items():
+        json.dump(r, open(os.path.join(res, f), "w"))
+    open(known_file, "w").write(ts_known)
+    check("a listed self-skip reads KNOWN only beside the run's own footer", listed_skip,
+          {"the whole footer (the control)": ("KNOWN", 0), "no footer": ("UNKNOWN", 2), "a line after its footer": ("UNKNOWN", 2)})
     json.dump(zle_runner, open(os.path.join(res, "zle-runner.json"), "w"))
     open(known_file, "a").write("set-runner\trunner\tpi-shell::zle_pty\tp\tfixed since\n")
     rc, out = summary()
@@ -6198,26 +6465,33 @@ def selftest_body(d):
            "a passing retry, then one with no suite end": ("UNKNOWN", True, "UNKNOWN", 2)})
     # A test that failed only in a retry is a failure of the unit, as the same failure in the first
     # attempt is (record_retry's `retry_only`). On no list it reads NEW, the row FAIL, and its line
-    # says which retry it failed in; with a reason on the list, KNOWN, as in a first attempt; listed
-    # `flaky: `, NEW, since no retry of it followed. Beside a retry that could not be read the unit is
-    # UNKNOWN and the failure still reads NEW: the exit line names it and does not say the run found
-    # no fault. The controls: the same failure of p in the first attempt (FAIL, NEW), and a retry that
-    # passed both tests (KNOWN).
+    # says what the first attempt recorded for it and which retry it failed in; with a reason on the
+    # list, KNOWN, as in a first attempt; listed `flaky: `, NEW, since such an entry stands only for a
+    # failure of the first attempt that a retry then passed. Beside a retry that could not be read the
+    # unit is UNKNOWN and the failure still reads NEW: the exit line names it and does not say the run
+    # found no fault. The controls: the same failure of p in the first attempt (FAIL, NEW), and a retry
+    # that passed both tests (KNOWN).
     kept_known = open(known_file).read()
     zle_p = zev("p", "failed") + zev("k") + zle_end.replace('"ok", "passed": 2, "failed": 0', '"failed", "passed": 1, "failed": 1')
-    p_where = "retry 1 of `k` (a rerun of the unit: 2 of 2 tests, the binary again, --test-threads=4)"
-    p_said = "it passed in the first attempt and failed in " + p_where
+    p_where = ("retry 1 of `k` (a rerun of the unit: 2 test(s) ran, 2 of the 2 that ran in the first attempt, the binary "
+               "again, --test-threads=4)")
+    p_said = "it passed in the first attempt, and it failed in " + p_where
     retry_only = {}
-    for case, first_p, text, code, extra in (
-            ("the retry passes k and fails p", False, zle_p, 101, ""),
-            ("the same failure of p in the first attempt (the control)", True, zle_p, 101, ""),
-            ("the retry passes both (the control)", False, zle_pass, 0, ""),
-            ("p is listed with a reason", False, zle_p, 101, "set-runner\trunner\tpi-shell::zle_pty\tp\tthe host\n"),
-            ("p is listed flaky", False, zle_p, 101, "set-runner\trunner\tpi-shell::zle_pty\tp\tflaky: another race\n"),
-            ("the retry fails p and exits 139", False, zle_p, 139, "")):
+    p_alone = ("retry 1 of `k` (a rerun of the unit: 2 test(s) ran, 1 of the 1 that ran in the first attempt, the binary "
+               "again, --test-threads=4)")
+    for case, first, text, code, extra in (
+            ("the retry passes k and fails p", {}, zle_p, 101, ""),
+            ("the same failure of p in the first attempt (the control)", {"failures": ["k", "p"], "failed": 2, "passed": 0},
+             zle_p, 101, ""),
+            ("the retry passes both (the control)", {}, zle_pass, 0, ""),
+            ("p is listed with a reason", {}, zle_p, 101, "set-runner\trunner\tpi-shell::zle_pty\tp\tthe host\n"),
+            ("p is listed flaky", {}, zle_p, 101, "set-runner\trunner\tpi-shell::zle_pty\tp\tflaky: another race\n"),
+            ("the retry fails p and exits 139", {}, zle_p, 139, ""),
+            ("the first attempt skipped p", {"tests": [["k", 1.0]], "passed": 0, "ignored": 1, "ignored_tests": ["p"]}, zle_p,
+             101, ""),
+            ("the first attempt has no result for p", {"tests": [["k", 1.0]], "passed": 0}, zle_p, 101, "")):
         open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tk\tflaky: a race\n" + extra)
-        json.dump(dict(zle_runner, failures=["k", "p"], failed=2, passed=0) if first_p else zle_runner,
-                  open(os.path.join(res, "zle-runner.json"), "w"))
+        json.dump(dict(zle_runner, **first), open(os.path.join(res, "zle-runner.json"), "w"))
         open(zle_log, "w").write(text)
         record_retry(os.path.join(res, "zle-runner.json"), "k", zle_log, "the binary again, --test-threads=4", code, "libtest")
         got = json.load(open(os.path.join(res, "zle-runner.json")))
@@ -6235,9 +6509,65 @@ def selftest_body(d):
            "the same failure of p in the first attempt (the control)": ("**NEW**", "FAIL", 1, ["k", "p"], None, "**Exit 1 (FAIL)**"),
            "the retry passes both (the control)": (None, "KNOWN", 0, ["k"], None, "**Exit 0 (PASS)**"),
            "p is listed with a reason": (f"KNOWN (the host; {p_said})", "KNOWN", 0, ["k", "p"], [p_where], "**Exit 0 (PASS)**"),
-           "p is listed flaky": (f"**NEW** (listed as `flaky: another race`, but {p_said}, and no retry of it followed)",
+           "p is listed flaky": (f"**NEW** (listed as `flaky: another race`, but {p_said}: a `flaky: ` entry stands only for "
+                                 "a failure of the first attempt that a retry then passed)",
                                  "FAIL", 1, ["k", "p"], [p_where], "**Exit 1 (FAIL)**"),
-           "the retry fails p and exits 139": (f"**NEW** ({p_said})", "UNKNOWN", 2, ["k", "p"], [p_where], "names p")})
+           "the retry fails p and exits 139": (f"**NEW** ({p_said})", "UNKNOWN", 2, ["k", "p"], [p_where], "names p"),
+           "the first attempt skipped p": (f"**NEW** (the first attempt skipped it (its record marks it skipped), and it failed in "
+                                           f"{p_alone})", "FAIL", 1, ["k", "p"], [p_alone], "**Exit 1 (FAIL)**"),
+           "the first attempt has no result for p": (f"**NEW** (the first attempt has no result for it (it is not in that "
+                                                     f"attempt's record), and it failed in {p_alone})", "FAIL", 1, ["k", "p"],
+                                                     [p_alone], "**Exit 1 (FAIL)**")})
+    # One retry run is the retry of each listed test it was read for (the scripts run the unit once a
+    # try and read its record for each listed failure): a test that failed only there names that run
+    # once, as the retry of both (Anthropic's round-14 note 1: k and k2 listed flaky, one retry passes
+    # both and fails p). The control, two runs each named, is "record_retry keeps every failure a
+    # retry shows" below (q fails in retry 1 and in retry 2 of k).
+    open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tk\tflaky: a race\n"
+                                "set-runner\trunner\tpi-shell::zle_pty\tk2\tflaky: a race\n")
+    json.dump(dict(zle_runner, failures=["k", "k2"], failed=2, passed=1, tests=[["k", 1.0], ["k2", 1.0], ["p", 1.0]]),
+              open(os.path.join(res, "zle-runner.json"), "w"))
+    open(zle_log, "w").write(zev("k") + zev("k2") + zev("p", "failed")
+                             + json.dumps({"type": "suite", "event": "failed", "passed": 2, "failed": 1}) + "\n")
+    for t in ("k", "k2"):
+        record_retry(os.path.join(res, "zle-runner.json"), t, zle_log, "the binary again, --test-threads=4", 101, "libtest")
+    got = json.load(open(os.path.join(res, "zle-runner.json")))
+    rc, out = summary()
+    p_lines = [ln for ln in out.splitlines() if "FAILED `p`: " in ln]
+    both = ("retry 1 of `k` and retry 1 of `k2` (a rerun of the unit: 3 test(s) ran, 3 of the 3 that ran in the first attempt, "
+            "the binary again, --test-threads=4)")
+    check("one retry run read for two listed tests is named once, as the retry of both",
+          (got.get("retry_only"), len(p_lines), [ln.count("retry 1 of") for ln in p_lines],
+           [f"FAILED `p`: **NEW** (it passed in the first attempt, and it failed in {both})" in ln for ln in p_lines], rc),
+          ({"p": [both]}, 1, [2], [True], 1))
+    # The exit line of a run that reads UNKNOWN names each NEW failure (Sol's round-14 probe: six NEW
+    # beside a listed test whose retry exited 139 named five, "and 1 more"). The listed test reads
+    # UNKNOWN (its retry could not be read), and the six NEW are each named.
+    open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tk\tflaky: a race\n")
+    six = [f"n{i}" for i in range(1, 7)]
+    json.dump(dict(zle_runner, failures=["k"] + six, failed=7, tests=zle_runner["tests"] + [[n, 1.0] for n in six]),
+              open(os.path.join(res, "zle-runner.json"), "w"))
+    open(zle_log, "w").write(zle_pass)
+    record_retry(os.path.join(res, "zle-runner.json"), "k", zle_log, "the binary again, --test-threads=4", 139, "libtest")
+    rc, out = summary()
+    said = next((ln for ln in out.splitlines() if ln.startswith("**Exit ")), "")
+    check("the exit line of an UNKNOWN run names each NEW failure",
+          (rc, "They hold 6 failure(s) that read NEW" in said,
+           [f"`{n}` (set-runner, `pi-shell::zle_pty`)" in said for n in six], "`k` (set-runner" in said, "more" in said),
+          (2, True, [True] * 6, False, False))
+    open(known_file, "w").write(kept_known)
+    check("first_attempt_said says what the first attempt recorded for a test",
+          {case: first_attempt_said(dict(zle_runner, **extra), "p") for case, extra in (
+              ("a pass", {}),
+              ("a pass after a skip print", {"self_skipped": ["p"]}),
+              ("a partial pass", {"partial": [["p", 2, "tmpfs rows"]]}),
+              ("a skip", {"tests": [["k", 1.0]], "ignored_tests": ["p"]}),
+              ("no result", {"tests": [["k", 1.0]]}))},
+          {"a pass": "it passed in the first attempt",
+           "a pass after a skip print": "the first attempt passed it after a skip print, so it checked nothing there",
+           "a partial pass": "it passed in part in the first attempt (the partial-skip list)",
+           "a skip": "the first attempt skipped it (its record marks it skipped)",
+           "no result": "the first attempt has no result for it (it is not in that attempt's record)"})
     json.dump(zle_runner, open(os.path.join(res, "zle-runner.json"), "w"))
     json.dump(dict(zle_runner, retries={"k": [rt("pass")]}), open(os.path.join(res, "zle-runner.json"), "w"))
     open(known_file, "a").write("set-runner\trunner\tpi-shell::zle_pty\tgone\tflaky: a race\n")
@@ -6425,7 +6755,7 @@ def selftest_body(d):
                     ("pass", False, "FAIL"), "unread"])
     # nextest's and bun's retries are JUnit reports of the whole unit.
     jb = os.path.join(d, "bun-retry.xml")
-    open(jb, "w").write('<testsuites><testsuite name="test/x.test.ts"><testsuite name="PDF pages"><testcase '
+    open(jb, "w").write('<testsuites time="1"><testsuite name="test/x.test.ts"><testsuite name="PDF pages"><testcase '
                         'name="paints (each) page." classname="PDF pages" file="test/x.test.ts"/></testsuite></testsuite></testsuites>')
     rjb = os.path.join(d, "retry-bun.json")
     json.dump(result("ts-ca", "shard 1/10", "runner", "FAIL", 1, 1, failed=1, failures=["PDF pages::paints (each) page."],
@@ -6567,13 +6897,15 @@ def selftest_body(d):
                                          "directory)", "UNKNOWN", False),
            "bun, a child's summary, then the run's own counts and no summary line":
                ("unread", "UNKNOWN", "bun printed 3 line(s) after its last summary line (`Ran 1 test across 1 file.`), the "
-                                     "first `(pass) PDF pages > paints (each) page.`: that line ends something else (a child "
-                                     "process's run), so the run's own summary was not read", "UNKNOWN", True),
+                                     "first `(pass) PDF pages > paints (each) page.`: bun prints its summary last, so a summary "
+                                     "line with output after it is not read as the run's end (it may end a child process's run, "
+                                     "or something wrote after bun's own)", "UNKNOWN", True),
            "bun, a child's summary, then the run's own whole footer (the control)": ("pass", "FAIL", "", "PASS", None),
            "bun, a line after its own footer":
                ("unread", "UNKNOWN", "bun printed 1 line(s) after its last summary line (`Ran 1 test across 1 file. [1.00s]`), "
-                                     "the first `error: a child wrote after the summary`: that line ends something else (a "
-                                     "child process's run), so the run's own summary was not read", "UNKNOWN", True),
+                                     "the first `error: a child wrote after the summary`: bun prints its summary last, so a "
+                                     "summary line with output after it is not read as the run's end (it may end a child "
+                                     "process's run, or something wrote after bun's own)", "UNKNOWN", True),
            "bun, a summary line with no counts above it":
                ("unread", "UNKNOWN", "bun's last summary line (`Ran 1 test across 1 file. [1.00s]`) has no pass and no fail count "
                                      "just above it, so its run's own counts were not read", "UNKNOWN", True),
@@ -6638,7 +6970,7 @@ def selftest_body(d):
     q_only = ev("a", "ok") + ev("k", "ok") + ev("q", "failed") + suite_ev("failed", passed=2, failed=1)
     k_only = ev("a", "ok") + ev("k", "failed") + ev("q", "ok") + suite_ev("failed", passed=2, failed=1)
     kq = ev("a", "ok") + ev("k", "failed") + ev("q", "failed") + suite_ev("failed", passed=1, failed=2)
-    q_where = "retry {} of `k` (a rerun of the unit: 3 of 3 tests, the unit)"
+    q_where = "retry {} of `k` (a rerun of the unit: 3 test(s) ran, 3 of the 3 that ran in the first attempt, the unit)"
 
     def jcase(name, inner=""):
         return f'<testcase classname="pi-builtins" name="{name}" time="1">{inner}</testcase>'
@@ -6649,7 +6981,7 @@ def selftest_body(d):
     bun_two = os.path.join(d, "bun-retry-other.log")
     open(bun_two, "w").write("(pass) PDF pages > paints (each) page.\n(fail) PDF pages > other\n\n 1 pass\n 1 fail\n"
                              "Ran 2 tests across 1 file. [1.00s]\n")
-    bun_other = ('<testsuites><testsuite name="PDF pages"><testcase classname="PDF pages" name="paints (each) page." '
+    bun_other = ('<testsuites time="1"><testsuite name="PDF pages"><testcase classname="PDF pages" name="paints (each) page." '
                  'time="1"/><testcase classname="PDF pages" name="other" time="1"><failure message="x"/></testcase>'
                  '</testsuite></testsuites>')
     keep = {
@@ -6664,7 +6996,8 @@ def selftest_body(d):
                                                  "nextest"),
         "bun: another case fails in the retry": kept("kept-7.json", ["PDF pages::paints (each) page."],
                                                     [(bun_other, 1, bun_two)], "bun")}
-    t1_where = "retry 1 of `pi-builtins::t2` (a rerun of the unit: 2 of 2 tests, the unit)"
+    t1_where = ("retry 1 of `pi-builtins::t2` (a rerun of the unit: 2 test(s) ran, 2 of the 2 that ran in the first attempt, "
+                "the unit)")
     check("record_retry keeps every failure a retry shows: also_failed, and retry_only for one the first attempt did not fail",
           keep,
           {"libtest: q fails only in the retry, twice": (["pass", "pass"], [["q"], ["q"]], ["k", "q"],
@@ -6679,7 +7012,8 @@ def selftest_body(d):
                                                  {"pi-builtins::t1": [t1_where]}),
            "bun: another case fails in the retry": (["pass"], [["PDF pages::other"]], ["PDF pages::paints (each) page.", "PDF pages::other"],
                                                     {"PDF pages::other": ["retry 1 of `PDF pages::paints (each) page.` (a rerun of the "
-                                                                          "unit: 2 of 2 tests, the unit)"]})})
+                                                                          "unit: 2 test(s) ran, 2 of the 2 that ran in the first "
+                                                                          "attempt, the unit)"]})})
     # `sc.py retried` needs the retry's exit and its kind: a script that drops the exit, or names a
     # kind its report is not, stops there by name (the step's retry then reads no pass), and a bun
     # retry, and only one, names bun's own log. The control is the full call.
@@ -7928,6 +8262,75 @@ def selftest_body(d):
            set(finding_keys("checkts", "check:ts: exit 2: a.ts(3,5): error TS2322: Type 'x' / Found 1 error."))
            < set(finding_keys("checkts", "check:ts: exit 2: a.ts(4,5): error TS2322: Type 'x' / c.ts(1,1): error TS2300: Type 'z' / Found 2 errors."))),
           ({"a.ts: error TS2322: Type 'x'": 1, "b.ts: error TS2345: Type 'y'": 1}, True))
+    # check:ts's failure holds the last lines of its output, and a format check prints times and the
+    # size of the tree it read: the same format findings at two cuts are standing (run 52778375884
+    # against 52741842512: `(0ms)` there `(2ms)`, `Finished in 1507ms on 8001 files` there `2971ms on
+    # 7997 files`, each cut to its last PLAIN_TAIL characters, inside a colour code), and so are the
+    # same findings where longer times and counts move parse_plain's cut (a log read by parse_plain
+    # itself). Another file among them, or another count of files with issues, is first seen; so is a
+    # type error (above). A type check's GitHub annotation is read the same way: round 14's control and
+    # plant (runs 52776236384 and 52776527867, one commit) printed the same error, `checked 290 files
+    # [154.52ms]` there `[231.32ms]`; the same error at another line of its file, in a tree of another
+    # size, is standing, and another error code is first seen.
+    ck_here = ("check:ts: exit 1: 191;117;1mpackages/coding-agent/test/agent-session-ask-stop-review.test.ts\x1b[0m (0ms) / "
+               "\x1b[38;2;244;191;117;1mpackages/coding-agent/test/agent-session-policy-before-end.test.ts\x1b[0m (0ms) / "
+               "\x1b[38;2;244;191;117;1mpackages/coding-agent/test/agent-session-retry-end-overlap.test.ts\x1b[0m (0ms) / "
+               "\x1b[38;2;244;191;117;1mpackages/coding-agent/test/agent-session-send-stop-review.test.ts\x1b[0m (0ms) / "
+               "Format issues found in above 7 files. Run without `--check` to fix. / Finished in 1507ms on 8001 files using 4 "
+               "threads. / error: script \"check:tools\" exited with code 1 / error: script \"check:ts\" exited with code 1")
+    ck_there = (ck_here.replace("overlap.test.ts\x1b[0m (0ms)", "overlap.test.ts\x1b[0m (2ms)")
+                .replace("1507ms on 8001 files", "2971ms on 7997 files"))
+    tc_here = ("check:ts: exit 1: h-my-pi/pi-utils:check:types                  |   Type 'string' is not assignable to type "
+               "'void'. / @oh-my-pi/pi-utils:check:types                  | ::error file=tree/packages/utils/test/logger-rotation-"
+               "continuity.test.ts,line=500,col=30,endLine=500,endColumn=71,title=TS2322::Type 'string' is not assignable to "
+               "type 'void'.%0A  Type 'string' is not assignable to type 'void'. / @oh-my-pi/pi-utils:check:types              "
+               "    | Found 1 error in 1 file, checked 290 files [154.52ms] / @oh-my-pi/pi-utils:check:types                  | "
+               "Exited with code 1 / error: script \"check:ts\" exited with code 1")
+    tc_there = tc_here.replace("[154.52ms]", "[231.32ms]")
+    tc_moved = tc_there.replace("line=500,col=30,endLine=500,endColumn=71", "line=503,col=30,endLine=503,endColumn=71").replace(
+        "checked 290 files", "checked 291 files")
+    ck_prev = os.path.join(d, "checkts-previous")
+    os.makedirs(ck_prev)
+
+    def ck_first_seen(here, there):
+        """row_first_seen of check:ts's failure HERE against a previous report whose failure is THERE."""
+        json.dump([result("checkts", "check:ts", "runner", "FAIL", 1, 1, failed=1, failures=[there])],
+                  open(os.path.join(ck_prev, "results.json"), "w"))
+        index = read_previous(ck_prev)[0]
+        return [e["previous"] for e in row_first_seen("checkts", [result("checkts", "check:ts", "runner", "FAIL", 1, 1, failed=1,
+                                                                         failures=[here])], index, lambda r, f: "NEW")]
+
+    def ck_cut(times, took, files, name="send"):
+        """parse_plain's failure for a format check's log: a line for each file with issues, at TIMES,
+        then the check's summary: TOOK ms over FILES files."""
+        path = os.path.join(d, "checkts-cut.log")
+        open(path, "w").write("".join(f"\x1b[38;2;244;191;117;1mpackages/coding-agent/test/agent-session-{name}-{i}.test.ts"
+                                      f"\x1b[0m ({t}ms)\n" for i, t in enumerate(times))
+                              + "Format issues found in above 7 files. Run without `--check` to fix.\n"
+                              + f"Finished in {took}ms on {files} files using 4 threads.\n"
+                              + 'error: script "check:tools" exited with code 1\nerror: script "check:ts" exited with code 1\n')
+        return parse_plain("1", 1, "checkts", "check:ts", path)["failures"][0]
+    cut_here, cut_there = ck_cut([0] * 7, 1507, 8001), ck_cut([0, 0, 0, 0, 0, 12, 0], 12971, 79970)
+    check("check:ts: the same format findings in other times and tree sizes are standing; another file or count is not",
+          {"the real pair, both 618 characters": (len(ck_here), len(ck_there), ck_first_seen(ck_here, ck_there)),
+           "the same text (the control)": ck_first_seen(ck_here, ck_here),
+           "another file among them": ck_first_seen(ck_here, ck_there.replace("send-stop-review", "send-other")),
+           "another count of files with issues": ck_first_seen(ck_here, ck_there.replace("above 7 files", "above 8 files")),
+           "parse_plain's cut moved 3 characters": (cut_here[:40] != cut_there[:40], ck_first_seen(cut_here, cut_there)),
+           "the same cut, another file among them":
+               ck_first_seen(cut_here, ck_cut([0, 0, 0, 0, 0, 12, 0], 12971, 79970).replace("send-5", "other-5")),
+           "the type check's real pair, both 618 characters": (len(tc_here), len(tc_there), ck_first_seen(tc_here, tc_there)),
+           "the same error at another line, in a tree of another size": ck_first_seen(tc_here, tc_moved),
+           "another error code": ck_first_seen(tc_here, tc_moved.replace("title=TS2322", "title=TS2345"))},
+          {"the real pair, both 618 characters": (618, 618, []),
+           "the same text (the control)": [],
+           "another file among them": ["its unit did not have it at the previous cut"],
+           "another count of files with issues": ["its unit did not have it at the previous cut"],
+           "parse_plain's cut moved 3 characters": (True, []),
+           "the same cut, another file among them": ["its unit did not have it at the previous cut"],
+           "the type check's real pair, both 618 characters": (618, 618, []),
+           "the same error at another line, in a tree of another size": [],
+           "another error code": ["its unit did not have it at the previous cut"]})
     check("finding_keys: a CHANGELOG counts each kind of rewrite it needs",
           finding_keys("changelog", clog3.format(2)), {"packages/y/CHANGELOG.md: removed empty heading(s)": 2,
                                                        "packages/y/CHANGELOG.md: collapsed release(s)": 3})
