@@ -372,6 +372,28 @@ it("keeps a background result once, without a turn, when its preparation throws"
 	expect(testResults(session)).toHaveLength(1);
 });
 
+it("rejects a background result's receipt when its preparation throws after the session is disposed", async () => {
+	let target: AgentSession | undefined;
+	const { session, systemPrompts } = createSession("base", async reason => {
+		if (reason === "wake") {
+			// The dispose marks the session disposed before its first await.
+			void target?.dispose();
+			throw new Error("hook failed after dispose");
+		}
+		return { systemPrompt: [OVERRIDE] };
+	});
+	target = session;
+	registerTestResult(session);
+	const delivered = session.yieldQueue.enqueueWithReceipt("test-result", "build passed");
+	// The session that would have kept the result is gone, so the receipt does not report it delivered.
+	await expect(withTimeout(delivered, 8_000, "No receipt")).rejects.toThrow(
+		"Session disposed before the records reached it",
+	);
+
+	expect(systemPrompts).toEqual([]);
+	expect(testResults(session)).toHaveLength(0);
+});
+
 it.each([
 	{
 		label: "its hook throws",
