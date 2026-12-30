@@ -3,7 +3,8 @@
  * Runs `swiftlint lint --reporter json` and converts violations to LSP diagnostics.
  */
 import type { Diagnostic, LinterClient, ServerConfig } from "../../lsp/types";
-import { type LinterCliLimits, linterBoundError, runLinterCli } from "./biome-client";
+import { linterBoundError, runLinterCli } from "./biome-client";
+import type { LinterCliLimits } from "./biome-process";
 
 /** Shape of a single violation from `swiftlint lint --reporter json`. */
 interface SwiftLintViolation {
