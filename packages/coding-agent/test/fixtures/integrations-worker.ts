@@ -80,6 +80,26 @@ export interface IntegrationsProbe {
 		rulesDigest: string;
 		moduleHash: string | undefined;
 	}>;
+	/**
+	 * Bind through the real codec, then record a session in this thread: two `customType` entries, a compaction whose
+	 * record holds their state, and one more after it.
+	 */
+	recordDeliveries(
+		prepared: PreparedExtension[],
+		cwd: string,
+		customType: string,
+	): Promise<{ entries: SessionEntry[]; sessionId: string }>;
+	/**
+	 * Bind through the real codec, then read reducer `reducerId` over every one of `entries` as a resumed session does:
+	 * from the session's record when this thread accepts it, else folded from each entry.
+	 */
+	readReducer(
+		prepared: PreparedExtension[],
+		cwd: string,
+		entries: SessionEntry[],
+		sessionId: string,
+		reducerId: string,
+	): Promise<{ accepted: boolean; count: number; moduleHash: string | undefined }>;
 	/** A main-thread tool loads a partial worker session before the worker reads its older entry. */
 	loadOlderFromTool(
 		tool: CustomTool,
@@ -145,6 +165,30 @@ function workerContext(
 		abort: onAbort,
 		localProtocolOptions: { getArtifactsDir: () => "/tmp/worker-artifacts", getSessionId: () => "worker-session" },
 	};
+}
+
+/**
+ * Bind `prepared` in this thread and return the reducer its binding registered under `id`. The binding imports the
+ * extension module afresh, so a reducer this file imports is another object, which owns no recorded state.
+ */
+async function bindAndFindReducer(
+	prepared: PreparedExtension[],
+	cwd: string,
+	id: string,
+): Promise<typeof threadCountReducer> {
+	const registration = spyOn(registry, "registerSessionReducer");
+	let bound: typeof threadCountReducer | undefined;
+	try {
+		const result = await bindPreparedExtensions(prepared, cwd);
+		if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
+		bound = registration.mock.calls.find(([reducer]) => reducer.id === id)?.[0] as
+			| typeof threadCountReducer
+			| undefined;
+	} finally {
+		registration.mockRestore();
+	}
+	if (!bound) throw new Error(`The worker's binding registered no ${id} reducer`);
+	return bound;
 }
 
 function buildProbe(): IntegrationsProbe {
@@ -234,20 +278,8 @@ function buildProbe(): IntegrationsProbe {
 			};
 		},
 		reuseRecord: async (prepared, cwd, tail, sessionId) => {
-			// The binding imports the extension module afresh, so the reducer this file imports is another object, which
-			// owns no recorded state. Read with the reducer this thread's binding registered, as the extension would.
-			const registration = spyOn(registry, "registerSessionReducer");
-			let bound: typeof threadCountReducer | undefined;
-			try {
-				const result = await bindPreparedExtensions(prepared, cwd);
-				if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
-				bound = registration.mock.calls.find(([reducer]) => reducer.id === threadCountReducer.id)?.[0] as
-					| typeof threadCountReducer
-					| undefined;
-			} finally {
-				registration.mockRestore();
-			}
-			if (!bound) throw new Error(`The worker's binding registered no ${threadCountReducer.id} reducer`);
+			// Read with the reducer this thread's binding registered, as the extension would.
+			const bound = await bindAndFindReducer(prepared, cwd, threadCountReducer.id);
 			const compaction = tail.find(entry => entry.type === "compaction") as CompactionEntry;
 			const accepted = readResumeRecord(compaction, sessionId) !== undefined;
 			const count = accepted
@@ -269,6 +301,36 @@ function buildProbe(): IntegrationsProbe {
 				reducerDigest: registry.sessionReducersDigest(),
 				rulesDigest: carryRulesDigest(),
 				moduleHash: registry.sessionReducerIdentities().find(item => item.id === threadCountReducer.id)?.moduleHash,
+			};
+		},
+		recordDeliveries: async (prepared, cwd, customType) => {
+			const result = await bindPreparedExtensions(prepared, cwd);
+			if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
+			const session = SessionManager.inMemory();
+			session.appendCustomEntry(customType, { body: "one" });
+			session.appendCustomEntry(customType, { body: "two" });
+			const keep = session.appendMessage({ role: "user", content: "tail", timestamp: Date.now() });
+			session.appendCompaction("summary", undefined, keep, 100);
+			session.appendCustomEntry(customType, { body: "three" });
+			return { entries: session.getEntries(), sessionId: session.getSessionId() };
+		},
+		readReducer: async (prepared, cwd, entries, sessionId, reducerId) => {
+			const bound = await bindAndFindReducer(prepared, cwd, reducerId);
+			const compaction = entries.find(entry => entry.type === "compaction") as CompactionEntry;
+			return {
+				accepted: readResumeRecord(compaction, sessionId) !== undefined,
+				count: new registry.SessionReducerReads().read(
+					bound,
+					entries,
+					entries,
+					"0",
+					Date.now(),
+					undefined,
+					true,
+					() => true,
+					sessionId,
+				),
+				moduleHash: registry.sessionReducerIdentities().find(item => item.id === reducerId)?.moduleHash,
 			};
 		},
 		loadOlderFromTool: async (tool, registry, file, dir, entryId, prepared) => {
