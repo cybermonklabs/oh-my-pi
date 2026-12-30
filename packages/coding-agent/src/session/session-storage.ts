@@ -254,6 +254,13 @@ export class SessionLeaseLostError extends Error {
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only
  * when someone changes the permission, which no write of another session shows: the session starts, and
  * only its own writes try again.
+ *
+ * A read-only SQL server follows one rule on MySQL and PostgreSQL alike. A read-only state that one
+ * connection can keep while the store's other connections write (a read-only transaction: MySQL's 1792,
+ * PostgreSQL's 25006) is a permission refusal: another session's landed write does not show that the
+ * connection can write now, so it sends nothing again. A server that is read-only as a whole (MySQL's
+ * `read_only`, `super_read_only` and `innodb_read_only`: 1290 and 1836) is an outage: the first write that
+ * lands after it ends sends the refused sessions again.
  */
 type StoreRefusal = "outage" | "permission";
 
@@ -331,13 +338,11 @@ export function isPostgresLeaseFenceTimeout(error: unknown): boolean {
 
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
- * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
- * (25P03), a full disk (53100), too many connections (53300), and a server that ends or refuses
- * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
- * server's SQLSTATE, except 57P03, for which they wait.
+ * transaction ended for idleness (25P03), a full disk (53100), too many connections (53300), and a server
+ * that ends or refuses connections (57P01-57P03). PgBouncer forwards a server's login error to its clients
+ * with the server's SQLSTATE, except 57P03, for which they wait.
  */
 const STORE_REFUSED_SQLSTATES: Record<string, true> = {
-	"25006": true,
 	"25P03": true,
 	"53100": true,
 	"53300": true,
@@ -345,6 +350,17 @@ const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 	"57P02": true,
 	"57P03": true,
 };
+/**
+ * PostgreSQL SQLSTATEs of a permission refusal (see {@link StoreRefusal}): a read-only transaction (25006,
+ * `read_only_sql_transaction`). Every write of the SQL store opens with `BEGIN ... READ WRITE`, which a
+ * read-only default does not override. On a hot standby that opening fails with 0A000 ("cannot set
+ * transaction read-write mode during recovery"), not 25006, and once the standby is promoted the same
+ * connection's next write lands: a failover never reaches the store as 25006. So 25006 comes from a
+ * backend that keeps a read-only state no transaction sets back (`cloudsql_session_read_only = locked`),
+ * which the store closes, but which a pooler can hand to the store again on its next connection while the
+ * pooler's other backends take the other sessions' writes.
+ */
+const STORE_PERMISSION_SQLSTATES: Record<string, true> = { "25006": true };
 /**
  * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
  * sends for a malformed message. These texts mean it cannot reach the server, has no room for the
@@ -439,7 +455,8 @@ function sqlStoreErrorIn(error: unknown, depth: number): boolean {
 /**
  * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
  * busy or read-only for now), so a later write that lands on the same store is the time to try again.
- * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
+ * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`, a read-only transaction: PostgreSQL's
+ * 25006, MySQL's 1792) is a refusal but not an outage.
  */
 export function isSessionStoreOutage(error: unknown): boolean {
 	return refusalOf(error, 0) === "outage";
@@ -457,16 +474,17 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	const { code } = error as { code?: unknown };
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
-	if (code === "ERR_POSTGRES_SERVER_ERROR") return pgSqlStateRefusal(error) ? "outage" : undefined;
+	if (code === "ERR_POSTGRES_SERVER_ERROR") return pgSqlStateRefusal(error);
 	return code === "ERR_MYSQL_SERVER_ERROR" ? mysqlErrnoRefusal(error) : undefined;
 }
 
-/** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
-function pgSqlStateRefusal(error: Error): boolean {
+/** The kind of refusal a PostgreSQL server error is, as Bun's client gives it (its SQLSTATE is `errno`), if it is one. */
+function pgSqlStateRefusal(error: Error): StoreRefusal | undefined {
 	const { errno } = error as { errno?: unknown };
-	if (typeof errno !== "string") return false;
-	if (errno === "08P01") return isPgBouncerRefusal(error.message);
-	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
+	if (typeof errno !== "string") return undefined;
+	if (errno === "08P01") return isPgBouncerRefusal(error.message) ? "outage" : undefined;
+	if (Object.hasOwn(STORE_REFUSED_SQLSTATES, errno)) return "outage";
+	return Object.hasOwn(STORE_PERMISSION_SQLSTATES, errno) ? "permission" : undefined;
 }
 
 /** The kind of refusal a MySQL server error is, as Bun's client gives it (its number is `errno`), if it is one. */

@@ -20,7 +20,9 @@
  * PostgreSQL, whose `COMMIT` is a round trip of its own. A read-back that fails refuses the send by name; its cause
  * says whether the session still waits for a landed write. A read-only server (1290) is an outage, sent again once
  * it takes writes. A read-only transaction (1792), which a connection keeps from when it opened while the others land
- * writes, is a permission refusal: no landed write sends it, and the session's own next write does.
+ * writes, is a permission refusal: no landed write sends it, and the session's own next write does. PostgreSQL's
+ * read-only transaction (25006), which a pooled backend keeps while the others take writes, is the same permission
+ * refusal: one rule for a read-only state a single connection can keep, on both dialects.
  *
  * An append the server's `max_allowed_packet` cannot hold, which the server would answer by closing the connection,
  * is refused before it is sent, at any size (an append under 64 KiB against a `max_allowed_packet` of 32 KiB too),
@@ -31,7 +33,7 @@
  * again fails on its own: the session whose write landed hears nothing of it.
  *
  * The server is the one `OMP_TEST_SQL_MYSQL_URL` names, MySQL 8 or MariaDB (MySQL 5.7 refuses a store that claims
- * sessions), and for the PostgreSQL row the one `OMP_TEST_SQL_POSTGRES_URL` names. MySQL 8's shutdown (1053) and
+ * sessions), and for the PostgreSQL rows the one `OMP_TEST_SQL_POSTGRES_URL` names. MySQL 8's shutdown (1053) and
  * idle-timeout (4031) errors, too many connections (1040, 1203), the other read-only error (1836), a full disk or
  * table (1021, 1114), and a connection that is not answered are unit cases (`session-store-write-refusal.test.ts`).
  */
@@ -313,6 +315,32 @@ function losingPgClient(client: SqlSessionStorageClient, plan: Plan): SqlSession
 	return {
 		options: client.options,
 		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	};
+}
+
+/**
+ * `client` on PostgreSQL. While {@link Plan.failPath} is set, each statement that names the refused file (in its text
+ * or a bound value) fails with it before it is sent, as on a pooled backend that keeps a read-only state no
+ * transaction sets back; the store closes that connection and tries a new one, which refuses too. Each refused
+ * statement counts in {@link Plan.pathTx}.
+ */
+function readOnlyPgClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionStorageClient {
+	const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			const file = plan.path;
+			if (plan.failPath && file !== undefined && (query.includes(file) || binds(values, value => value === file))) {
+				plan.pathTx++;
+				throw plan.failPath();
+			}
+			return connection.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => wrap(client).unsafe(query, values),
 		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
 		end: () => client.end?.() ?? Promise.resolve(),
 		...reserveWrapped(client, wrap),
@@ -1152,7 +1180,7 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 	}, 60_000);
 });
 
-describe.skipIf(!POSTGRES_URL)("a session a PostgreSQL store refused after its commit landed", () => {
+describe.skipIf(!POSTGRES_URL)("a session a PostgreSQL store refused", () => {
 	const url = POSTGRES_URL ?? "";
 
 	for (const before of ["no other writer", "another writer first"] as const) {
@@ -1162,4 +1190,65 @@ describe.skipIf(!POSTGRES_URL)("a session a PostgreSQL store refused after its c
 			);
 		}, 60_000);
 	}
+
+	it("refuses by name a write a read-only transaction refused (25006), a permission refusal that no other session's landed write sends, and its own next write stores it once", async () => {
+		await using db = await openLeaseDb("postgres", url);
+		const plan = newPlan();
+		const storage = await db.open({ wrap: client => readOnlyPgClient(client, plan), lease: STILL, claims: false });
+		const refused = await storedSession(db, storage, "refused");
+		const other = await storedSession(db, storage, "other");
+		const file = refused.getSessionFile() as string;
+		plan.path = file;
+		// Every statement that names the refused session's file fails before it is sent, in the shape Bun's client gives
+		// PostgreSQL's 25006, while the store takes the other session's writes.
+		plan.failPath = () =>
+			Object.assign(new Error("cannot execute INSERT in a read-only transaction"), {
+				name: "PostgresError",
+				code: "ERR_POSTGRES_SERVER_ERROR",
+				errno: "25006",
+				severity: "ERROR",
+			});
+		const failure = firstFailure(refused);
+		refused.appendMessage(userTurn(REFUSED));
+		await until(() => failure.error !== undefined, 15_000, { what: "the refused append's failure" });
+		await settled(storage);
+		const pathTx = plan.pathTx;
+		for (const n of [1, 2]) {
+			other.appendMessage(userTurn(`other: write ${n} that lands`));
+			await other.flush();
+			await settled(storage);
+		}
+		const otherText = await storedText(db, other.getSessionFile() as string);
+		const sentByLandedWrites = plan.pathTx - pathTx;
+		plan.failPath = undefined;
+		refused.appendMessage(userTurn(LATER));
+		const flushed = await refused.flush().then(
+			() => "flushed",
+			(error: unknown) => `rejected: ${error instanceof Error ? error.name : String(error)}`,
+		);
+		const text = await storedText(db, file);
+		failure.stop();
+		expect({
+			errno: errnosOf(failure.error)[0],
+			refusal: isSessionStoreWriteRefusal(failure.error),
+			outage: isSessionStoreOutage(failure.error),
+			otherLanded:
+				otherText.includes("other: write 1 that lands") && otherText.includes("other: write 2 that lands"),
+			sentByLandedWrites,
+			flushed,
+			copies: copies(text, REFUSED),
+			laterOnce: copies(text, LATER),
+		}).toEqual({
+			errno: "25006",
+			refusal: true,
+			outage: false,
+			otherLanded: true,
+			sentByLandedWrites: 0,
+			flushed: "flushed",
+			copies: 1,
+			laterOnce: 1,
+		});
+		await other.close();
+		await refused.close();
+	}, 60_000);
 });
