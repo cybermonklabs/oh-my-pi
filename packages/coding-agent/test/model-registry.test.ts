@@ -3,7 +3,14 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, te
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
+import {
+	Effort,
+	type FetchImpl,
+	type Model,
+	type OpenAICompat,
+	type ThinkingConfig,
+	toProviderContext,
+} from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -1133,9 +1140,12 @@ describe("ModelRegistry", () => {
 
 			const result = await streamOpenAICompletions(
 				openAIFlash,
-				{
-					messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }],
-				},
+				toProviderContext(
+					{
+						messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }],
+					},
+					openAIFlash,
+				),
 				{ apiKey: "TEST_KEY", fetch: fetchMock },
 			).result();
 

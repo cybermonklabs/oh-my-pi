@@ -31,6 +31,7 @@
  * events are forwarded verbatim.
  */
 
+import { logger } from "@oh-my-pi/pi-utils";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
@@ -130,7 +131,7 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 						break;
 					case "done": {
 						projector ??= new LeakedThinkingProjector(out, event.message);
-						const content = projector.finish(event.message);
+						const content = projector.finish(event.message, true);
 						out.push({ type: "done", reason: event.reason, message: { ...event.message, content } });
 						return;
 					}
@@ -146,7 +147,7 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 							return;
 						}
 						projector ??= new LeakedThinkingProjector(out, event.error);
-						const content = projector.finish(event.error);
+						const content = projector.finish(event.error, false);
 						out.push({ type: "error", reason: event.reason, error: { ...event.error, content } });
 						return;
 					}
@@ -159,7 +160,7 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 			if (!out.done) {
 				const result = await inner.result();
 				projector ??= new LeakedThinkingProjector(out, result);
-				const content = projector.finish(result);
+				const content = projector.finish(result, result.stopReason !== "error" && result.stopReason !== "aborted");
 				out.end({ ...result, content });
 			}
 		} catch (err) {
@@ -172,6 +173,93 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 type OpenBlock = { index: number } | undefined;
 type ProjectedContent = AssistantMessage["content"][number];
 type AnchoredContent = { block: ProjectedContent; sourceIndex: number; order: number };
+/**
+ * A tool call on one side of the settlement: the call, its content index, and for a streamed call whether its events
+ * stopped before its end (its arguments are incomplete).
+ */
+type SettlementCall = { call: ToolCall; position: number; open: boolean };
+/** An alignment's rank: the pairs it settles, then the pairs whose non-empty ids agree. */
+type AlignmentScore = readonly [settled: number, agreeingIds: number];
+
+const NO_ALIGNMENT: AlignmentScore = [0, 0];
+
+/** Two ids name different calls only when both name one: an empty id (`openai-completions` writes `""`) names none. */
+function idsContradict(left: string, right: string): boolean {
+	return left !== "" && right !== "" && left !== right;
+}
+
+/** The same call: the same name and arguments, and the same id when both carry one. */
+function isSameCall(left: ToolCall, right: ToolCall): boolean {
+	return (
+		left.name === right.name && !idsContradict(left.id, right.id) && Bun.deepEquals(left.arguments, right.arguments)
+	);
+}
+
+/**
+ * A streamed call may settle a terminal entry in order when both name the same tool and their ids do not contradict.
+ * Contradicting ids still settle when the arguments agree (a relay that renamed the call) or when the streamed call
+ * never ended, whose arguments are incomplete and so cannot disagree; two ended calls whose ids and arguments both
+ * differ are two calls.
+ */
+function maySettleInOrder(streamed: SettlementCall, terminal: SettlementCall): boolean {
+	if (streamed.call.name !== terminal.call.name) return false;
+	if (!idsContradict(streamed.call.id, terminal.call.id) || streamed.open) return true;
+	return Bun.deepEquals(streamed.call.arguments, terminal.call.arguments);
+}
+
+/** Compare two alignment ranks field by field, so no count of agreeing ids outranks one more settled pair. */
+function compareAlignments(left: AlignmentScore, right: AlignmentScore): number {
+	return left[0] - right[0] || left[1] - right[1];
+}
+
+/**
+ * The order-preserving pairing of `streamed` (in stream order) with `terminal` (in the terminal message's order)
+ * that settles the most pairs; of those, the one with the most pairs whose ids agree; of those, the one that pairs
+ * each streamed call with the earliest entry it can. Only the order of each side's calls counts, never a content
+ * index, because an eventless block shifts every index after it.
+ */
+function alignInOrder(
+	streamed: readonly SettlementCall[],
+	terminal: readonly SettlementCall[],
+): Array<[SettlementCall, SettlementCall]> {
+	const width = terminal.length + 1;
+	const table: AlignmentScore[] = new Array((streamed.length + 1) * width).fill(NO_ALIGNMENT);
+	// best(i, j): the rank of the best alignment of streamed[i…] with terminal[j…].
+	const best = (i: number, j: number): AlignmentScore => table[i * width + j] ?? NO_ALIGNMENT;
+	const paired = (i: number, j: number): AlignmentScore | undefined => {
+		const call = streamed[i];
+		const entry = terminal[j];
+		if (!call || !entry || !maySettleInOrder(call, entry)) return undefined;
+		const rest = best(i + 1, j + 1);
+		const agreeingId = call.call.id !== "" && call.call.id === entry.call.id ? 1 : 0;
+		return [rest[0] + 1, rest[1] + agreeingId];
+	};
+	for (let i = streamed.length - 1; i >= 0; i--) {
+		for (let j = terminal.length - 1; j >= 0; j--) {
+			let top = best(i + 1, j);
+			const skipEntry = best(i, j + 1);
+			if (compareAlignments(skipEntry, top) > 0) top = skipEntry;
+			const pair = paired(i, j);
+			if (pair && compareAlignments(pair, top) > 0) top = pair;
+			table[i * width + j] = top;
+		}
+	}
+	const pairs: Array<[SettlementCall, SettlementCall]> = [];
+	let i = 0;
+	let j = 0;
+	while (i < streamed.length && j < terminal.length) {
+		const call = streamed[i];
+		const entry = terminal[j];
+		const pair = paired(i, j);
+		if (call && entry && pair && compareAlignments(pair, best(i, j)) === 0) {
+			pairs.push([call, entry]);
+			i++;
+			j++;
+		} else if (compareAlignments(best(i + 1, j), best(i, j + 1)) >= 0) i++;
+		else j++;
+	}
+	return pairs;
+}
 
 /**
  * Re-projects an inner stream's events into `out`, healing leaked reasoning out
@@ -195,6 +283,8 @@ class LeakedThinkingProjector {
 	#textBlocksBySource = new Map<number, TextContent[]>();
 	/** Forwarded native tool calls, keyed by the inner stream's `contentIndex`. */
 	#toolBlocks = new Map<number, { index: number; block: StreamingToolCall }>();
+	/** Tool calls {@link finish} forwarded whole from the terminal message: no event streamed them. */
+	#finishForwarded = new Set<ProjectedContent>();
 	/** Projected native thinking blocks, keyed by the inner stream's `contentIndex`. */
 	#thinkingBlocks = new Map<number, number>();
 	/** Native thinking blocks whose projected `thinking_end` awaits the source end event. */
@@ -368,7 +458,11 @@ class LeakedThinkingProjector {
 			this.#toolBlocks.delete(srcIndex);
 			return;
 		}
-		// `end` without a matching `start` — release held text, then forward whole.
+		this.#forwardWhole(srcIndex, toolCall);
+	}
+
+	/** Forward a tool call with no matching `start` whole, releasing held text first; returns its projected block. */
+	#forwardWhole(srcIndex: number, toolCall: ToolCall): StreamingToolCall {
 		this.#flushHealer();
 		this.#closeText();
 		this.#closeThinking();
@@ -378,13 +472,23 @@ class LeakedThinkingProjector {
 		this.#anchor(index, srcIndex);
 		this.#out.push({ type: "toolcall_start", contentIndex: index, partial: this.#partial });
 		this.#out.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: this.#partial });
+		return block;
 	}
 
 	/**
 	 * Finalize: replay any un-streamed visible-text tail from `message.content`,
 	 * flush held-back fragments, close open blocks, and return the healed content.
+	 * With `forwardToolCalls` (a reply that completed), each tool call of the
+	 * terminal message is settled against the calls the inner stream's events
+	 * carried ({@link #settleToolCalls}): one whose events never reached their end
+	 * ends with the terminal message's arguments, and one no event carried — a
+	 * reply sent without per-block events, as a gateway may relay it in its
+	 * `done` frame alone — is forwarded whole at its source position; without
+	 * it the reply would end as a tool use with no call. A failed reply's
+	 * terminal-only calls stay out, and its open calls stay as they streamed:
+	 * they never completed.
 	 */
-	finish(message: AssistantMessage): AssistantMessage["content"] {
+	finish(message: AssistantMessage, forwardToolCalls: boolean): AssistantMessage["content"] {
 		for (const [srcIndex] of this.#thinkingBlocks) {
 			const block = message.content[srcIndex];
 			this.thinkingEnd(srcIndex, block?.type === "thinking" ? block : undefined);
@@ -399,8 +503,13 @@ class LeakedThinkingProjector {
 			if (this.#thinkingBlocks.has(srcIndex)) continue;
 			this.#projectSignedThinking(srcIndex, block);
 		}
+		const settled = forwardToolCalls ? this.#settleToolCalls(message) : undefined;
 		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
 			const block = message.content[srcIndex];
+			if (block?.type === "toolCall") {
+				if (settled) this.#finishToolCall(srcIndex, block, settled.get(srcIndex));
+				continue;
+			}
 			if (block?.type !== "text") continue;
 			this.textEnd(srcIndex, block.textSignature);
 			const fedLength = this.#fedTextLengths.get(srcIndex) ?? 0;
@@ -418,6 +527,97 @@ class LeakedThinkingProjector {
 		this.#closeText();
 		this.#closeThinking();
 		return this.#mergeEventlessBlocks(message);
+	}
+
+	/**
+	 * The streamed tool call each tool call of the terminal message settles against, keyed by its source index. Each
+	 * streamed call settles at most one entry and each entry at most one call, in two steps over the whole message.
+	 *
+	 * First each entry takes the streamed call that is the same call: the same name and arguments, and the same id
+	 * when both carry one. Its position does not count, because no position survives a relay: a stream this healer
+	 * already healed emits its calls in the order it projected them, which puts a call the terminal message alone
+	 * carried after the streamed calls, and emits positions that count only the blocks it projected, while its
+	 * terminal message carries the blocks no event streamed (redacted thinking, a fallback handoff marker, a
+	 * server-tool pair) back at their old positions. Equal calls settle in order.
+	 *
+	 * Then the calls left over — a call whose events stopped before its end, an ended call whose arguments the terminal
+	 * message changed, a call a relay renamed — are aligned in order ({@link alignInOrder}). An entry left over after
+	 * both steps is a call no event carried, and {@link #finishToolCall} forwards it whole; a streamed call left over
+	 * is one the terminal message leaves out, and it stays in the reply, logged by name and id, since its tool may
+	 * already have run.
+	 *
+	 * A settled pair whose ids contradict each other is a renamed call (the two agree on name and arguments, or the
+	 * streamed call never ended), and it is logged with both ids.
+	 */
+	#settleToolCalls(message: AssistantMessage): Map<number, ProjectedContent> {
+		const open = new Set<ProjectedContent>();
+		for (const entry of this.#toolBlocks.values()) open.add(entry.block);
+		const streamed: SettlementCall[] = [];
+		for (const [block, anchor] of this.#sourceAnchors) {
+			if (block.type !== "toolCall" || this.#finishForwarded.has(block)) continue;
+			streamed.push({ call: block, position: anchor, open: open.has(block) });
+		}
+		streamed.sort((left, right) => left.position - right.position);
+		const terminal: SettlementCall[] = [];
+		for (const [srcIndex, block] of message.content.entries()) {
+			if (block?.type === "toolCall") terminal.push({ call: block, position: srcIndex, open: false });
+		}
+		const matches = new Map<number, ProjectedContent>();
+		const settled = new Set<SettlementCall>();
+		const settle = (call: SettlementCall, entry: SettlementCall): void => {
+			settled.add(call);
+			matches.set(entry.position, call.call);
+			if (!idsContradict(call.call.id, entry.call.id)) return;
+			logger.warn("leaked thinking healer: the terminal message renames a streamed tool call", {
+				name: entry.call.name,
+				streamedId: call.call.id,
+				terminalId: entry.call.id,
+			});
+		};
+		for (const entry of terminal) {
+			const same = streamed.find(call => !settled.has(call) && isSameCall(call.call, entry.call));
+			if (same) settle(same, entry);
+		}
+		const leftStreamed = streamed.filter(call => !settled.has(call));
+		const leftTerminal = terminal.filter(entry => !matches.has(entry.position));
+		for (const [call, entry] of alignInOrder(leftStreamed, leftTerminal)) settle(call, entry);
+		for (const call of streamed) {
+			if (settled.has(call)) continue;
+			logger.warn("leaked thinking healer: streamed call missing from the terminal message", {
+				name: call.call.name,
+				id: call.call.id,
+			});
+		}
+		return matches;
+	}
+
+	/**
+	 * Settle the terminal message's tool call at `srcIndex` against the streamed call {@link #settleToolCalls} gave
+	 * it: a matched call whose events never reached their end ends now with the terminal call, whose arguments are
+	 * the completed ones, and one that already ended needs nothing. The settled call takes `srcIndex` as its source
+	 * position, since the terminal message's order is the reply's and the events' positions can count other blocks
+	 * ({@link #mergeEventlessBlocks} orders the healed content by it), so the healed content keeps the terminal
+	 * message's order however the events ordered the calls. An entry the settlement left over is named in the log and
+	 * forwarded whole — a reply sent without per-block events, as a gateway may relay it in its `done` frame alone,
+	 * keeps its calls that way; without it the reply would end as a tool use with no call. An entry is forwarded only
+	 * when every streamed call that is the same call already settled another entry: a terminal message that names
+	 * one call twice keeps both.
+	 */
+	#finishToolCall(srcIndex: number, call: ToolCall, match: ProjectedContent | undefined): void {
+		if (match === undefined) {
+			logger.debug("leaked thinking healer: forwarding a tool call the events did not carry", {
+				name: call.name,
+				id: call.id,
+			});
+			this.#finishForwarded.add(this.#forwardWhole(srcIndex, call));
+			return;
+		}
+		this.#sourceAnchors.set(match, srcIndex);
+		for (const [openIndex, entry] of this.#toolBlocks) {
+			if (entry.block !== match) continue;
+			this.toolEnd(openIndex, call);
+			return;
+		}
 	}
 
 	#apply(events: readonly InbandScanEvent[], signature: string | undefined, srcIndex: number): void {

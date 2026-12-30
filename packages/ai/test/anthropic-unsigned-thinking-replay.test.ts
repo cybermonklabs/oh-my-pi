@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Message,
@@ -105,9 +106,10 @@ describe("Anthropic-compatible unsigned thinking replay (#2005)", () => {
 
 	it("sends context_management for API-key Anthropic-compatible thinking requests", async () => {
 		const { promise, resolve } = Promise.withResolvers<unknown>();
+		const requestModel = makeModel();
 		streamAnthropic(
-			makeModel(),
-			{ systemPrompt: [], messages: [makeUser("continue")] },
+			requestModel,
+			toProviderContext({ systemPrompt: [], messages: [makeUser("continue")] }, requestModel),
 			{
 				apiKey: "sk-ant-api-test",
 				signal: AbortSignal.abort(),
@@ -213,9 +215,10 @@ describe("Anthropic-compatible unsigned thinking replay (#2005)", () => {
 			});
 		};
 
+		const requestModel = makeModel();
 		streamAnthropic(
-			makeModel(),
-			{ systemPrompt: [], messages: [makeUser("continue")] },
+			requestModel,
+			toProviderContext({ systemPrompt: [], messages: [makeUser("continue")] }, requestModel),
 			{
 				apiKey: "sk-ant-test",
 				signal: controller.signal,

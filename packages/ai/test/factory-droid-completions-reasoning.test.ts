@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
 import { encodeFactoryDroidCompletionsToolName } from "../src/providers/factory-droid/tool-names";
+import { toProviderContext } from "../src/stream";
 import type { Message, Model } from "../src/types";
 import {
 	assistantTurn,
@@ -35,9 +36,10 @@ function toolTurn(key: string, model: string): Message[] {
 describe("Factory Droid completions reasoning matrix", () => {
 	it("lets a caller override the pinned completions temperature", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = kimiK3();
 		await streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")),
@@ -79,9 +81,10 @@ describe("Factory Droid completions reasoning matrix", () => {
 			);
 			return new Response(partial, { status: 200, headers: { "Content-Type": "text/event-stream" } });
 		});
+		const requestModel = kimiK3();
 		const stream = streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: "workos-token",
 				streamIdleTimeoutMs: 50,
@@ -103,9 +106,10 @@ describe("Factory Droid completions reasoning matrix", () => {
 		"emits GLM reasoning_effort verbatim without template or history fields via %s",
 		async upstream => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = glm53(upstream);
 			await streamFactoryDroid(
-				glm53(upstream),
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				requestModel,
+				toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 				{
 					apiKey: "workos-token",
 					fetch: captureFetch(captured, completionsChunks("OK", "glm-5.3")),
@@ -129,9 +133,10 @@ describe("Factory Droid completions reasoning matrix", () => {
 		{ id: "deepseek-v4.1-flash", effort: "low" },
 	])("sends thinking off on $id's Baseten route as reasoning_effort $effort", async ({ id, effort }) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel(id, ["baseten"]);
 		await streamFactoryDroid(
-			factoryModel(id, ["baseten"]),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", id)),
@@ -168,20 +173,23 @@ describe("Factory Droid completions reasoning matrix", () => {
 		];
 		const first = await streamFactoryDroid(
 			routed,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, routed),
 			{ apiKey: "workos-token", fetch: captureFetch(captured, chunks), reasoning: Effort.High },
 		).result();
 		expect(first.content).toContainEqual(expect.objectContaining({ type: "thinking", thinking: "route-specific" }));
 		expect(first.content).toContainEqual(expect.objectContaining({ type: "text", text: "answer" }));
 		await streamFactoryDroid(
 			routed,
-			{
-				messages: [
-					{ role: "user", content: "hello", timestamp: 1 },
-					first,
-					{ role: "user", content: "continue", timestamp: 2 },
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "hello", timestamp: 1 },
+						first,
+						{ role: "user", content: "continue", timestamp: 2 },
+					],
+				},
+				routed,
+			),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", "glm-5.3")),
@@ -207,9 +215,10 @@ describe("Factory Droid completions reasoning matrix", () => {
 			}),
 			...completionsChunks("", "mistral-medium-3.5").slice(1),
 		];
+		const requestModel = mistralMedium35();
 		const result = await streamFactoryDroid(
-			mistralMedium35(),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{ apiKey: "workos-token", fetch: captureFetch(captured, chunks), reasoning: Effort.High },
 		).result();
 		expect(result.content).toContainEqual(expect.objectContaining({ type: "thinking", thinking: "reason" }));
@@ -217,11 +226,15 @@ describe("Factory Droid completions reasoning matrix", () => {
 	});
 
 	it("retains scalar reasoning beside typed text-only content", async () => {
+		const requestModel = mistralMedium35();
 		const result = await streamFactoryDroid(
-			mistralMedium35(),
-			{
-				messages: [{ role: "user", content: "answer", timestamp: 1 }],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [{ role: "user", content: "answer", timestamp: 1 }],
+				},
+				requestModel,
+			),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(
@@ -269,10 +282,13 @@ describe("Factory Droid completions reasoning matrix", () => {
 				};
 				const result = await streamFactoryDroid(
 					model,
-					{
-						messages,
-						tools: [{ name: "Read", description: "read", parameters: type({}) }],
-					},
+					toProviderContext(
+						{
+							messages,
+							tools: [{ name: "Read", description: "read", parameters: type({}) }],
+						},
+						model,
+					),
 					{
 						apiKey: "workos-token",
 						fetch: captureFetch(captured, [
@@ -357,11 +373,14 @@ describe("Factory Droid completions reasoning matrix", () => {
 		];
 		const first = await streamFactoryDroid(
 			model,
-			{
-				systemPrompt: ["Keep user policy"],
-				messages: [{ role: "user", content: "inspect", timestamp: 1 }],
-				tools: [{ name: "Read", description: "Read file", parameters: type({ path: "string" }) }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Keep user policy"],
+					messages: [{ role: "user", content: "inspect", timestamp: 1 }],
+					tools: [{ name: "Read", description: "Read file", parameters: type({ path: "string" }) }],
+				},
+				model,
+			),
 			{ apiKey: "workos-token", fetch: captureFetch(captured, chunks), reasoning: Effort.High },
 		).result();
 		expect(first.content.map(block => block.type)).toEqual(["thinking", "text", "toolCall"]);
@@ -374,23 +393,26 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 		await streamFactoryDroid(
 			model,
-			{
-				systemPrompt: ["Keep user policy"],
-				tools: [{ name: "Read", description: "Read file", parameters: type({ path: "string" }) }],
-				messages: [
-					{ role: "user", content: "inspect", timestamp: 1 },
-					first,
-					{
-						role: "toolResult",
-						toolCallId: "abcdefghi",
-						toolName: "Read",
-						content: [{ type: "text", text: "body" }],
-						isError: false,
-						timestamp: 3,
-					},
-					{ role: "user", content: "summarize", timestamp: 4 },
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Keep user policy"],
+					tools: [{ name: "Read", description: "Read file", parameters: type({ path: "string" }) }],
+					messages: [
+						{ role: "user", content: "inspect", timestamp: 1 },
+						first,
+						{
+							role: "toolResult",
+							toolCallId: "abcdefghi",
+							toolName: "Read",
+							content: [{ type: "text", text: "body" }],
+							isError: false,
+							timestamp: 3,
+						},
+						{ role: "user", content: "summarize", timestamp: 4 },
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", modelId)),
@@ -411,18 +433,22 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 	it("does not suppress reasoning when a named tool is forced (kimi)", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = kimiK3();
 		await streamFactoryDroid(
-			kimiK3(),
-			{
-				messages: [{ role: "user", content: "read the file", timestamp: 1 }],
-				tools: [
-					{
-						name: "Read",
-						description: "read a file",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [{ role: "user", content: "read the file", timestamp: 1 }],
+					tools: [
+						{
+							name: "Read",
+							description: "read a file",
+							parameters: { type: "object", properties: {}, additionalProperties: false },
+						},
+					],
+				},
+				requestModel,
+			),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")),
@@ -479,26 +505,30 @@ describe("Factory Droid completions reasoning matrix", () => {
 		it("sends a 73-character name capped to 64 and keeps its call and result in replayed history", async () => {
 			expect(LONG).toHaveLength(73);
 			const captured: CapturedRequest[] = [];
+			const requestModel = kimiK3();
 			const result = await streamFactoryDroid(
-				kimiK3(),
-				{
-					messages: [
-						{ role: "user", content: "go", timestamp: 1 },
-						assistantTurn(
-							[{ type: "toolCall", id: "call_long", name: LONG, arguments: { path: "a" } }],
-							"kimi-k3",
-						),
-						{
-							role: "toolResult",
-							toolCallId: "call_long",
-							toolName: LONG,
-							content: [{ type: "text", text: "long result" }],
-							isError: false,
-							timestamp: 3,
-						},
-					],
-					tools: [tool(LONG)],
-				},
+				requestModel,
+				toProviderContext(
+					{
+						messages: [
+							{ role: "user", content: "go", timestamp: 1 },
+							assistantTurn(
+								[{ type: "toolCall", id: "call_long", name: LONG, arguments: { path: "a" } }],
+								"kimi-k3",
+							),
+							{
+								role: "toolResult",
+								toolCallId: "call_long",
+								toolName: LONG,
+								content: [{ type: "text", text: "long result" }],
+								isError: false,
+								timestamp: 3,
+							},
+						],
+						tools: [tool(LONG)],
+					},
+					requestModel,
+				),
 				{ apiKey: "workos-token", fetch: captureFetch(captured, callChunks(LONG_WIRE)) },
 			).result();
 			const body = captured[0].body as Body;
@@ -512,12 +542,16 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 		it("declares names of 64 characters or fewer verbatim, dots included", async () => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = kimiK3();
 			await streamFactoryDroid(
-				kimiK3(),
-				{
-					messages: [{ role: "user", content: "go", timestamp: 1 }],
-					tools: [tool("mcp.server.tool"), tool("mcp_server_tool")],
-				},
+				requestModel,
+				toProviderContext(
+					{
+						messages: [{ role: "user", content: "go", timestamp: 1 }],
+						tools: [tool("mcp.server.tool"), tool("mcp_server_tool")],
+					},
+					requestModel,
+				),
 				{ apiKey: "workos-token", fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")) },
 			).result();
 			expect((captured[0].body as Body).tools.map(t => t.function.name)).toEqual([
@@ -531,9 +565,13 @@ describe("Factory Droid completions reasoning matrix", () => {
 			["function", { type: "function" as const, function: { name: LONG } }],
 		])("forces a long-named tool by its wire name (%s shape) and maps the call back", async (_shape, toolChoice) => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = kimiK3();
 			const result = await streamFactoryDroid(
-				kimiK3(),
-				{ messages: [{ role: "user", content: "go", timestamp: 1 }], tools: [tool(LONG)] },
+				requestModel,
+				toProviderContext(
+					{ messages: [{ role: "user", content: "go", timestamp: 1 }], tools: [tool(LONG)] },
+					requestModel,
+				),
 				{ apiKey: "workos-token", fetch: captureFetch(captured, callChunks(LONG_WIRE)), toolChoice },
 			).result();
 			expect((captured[0].body as Body).tool_choice).toEqual({ type: "function", function: { name: LONG_WIRE } });
@@ -542,9 +580,13 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 		it("maps parallel long and short calls back and names the caller's tool on every tool-call event", async () => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = kimiK3();
 			const stream = streamFactoryDroid(
-				kimiK3(),
-				{ messages: [{ role: "user", content: "go", timestamp: 1 }], tools: [tool(LONG), tool("Read")] },
+				requestModel,
+				toProviderContext(
+					{ messages: [{ role: "user", content: "go", timestamp: 1 }], tools: [tool(LONG), tool("Read")] },
+					requestModel,
+				),
 				{ apiKey: "workos-token", fetch: captureFetch(captured, callChunks(LONG_WIRE, "Read")) },
 			);
 			const eventNames: string[] = [];
@@ -567,12 +609,16 @@ describe("Factory Droid completions reasoning matrix", () => {
 		it("refuses two long names that encode to the same wire name before sending", async () => {
 			const captured: CapturedRequest[] = [];
 			const dotted = `mcp.${"long_server.".repeat(4)}${"t".repeat(17)}`;
+			const requestModel = kimiK3();
 			const result = await streamFactoryDroid(
-				kimiK3(),
-				{
-					messages: [{ role: "user", content: "go", timestamp: 1 }],
-					tools: [tool(dotted), tool(dotted.replaceAll(".", "_"))],
-				},
+				requestModel,
+				toProviderContext(
+					{
+						messages: [{ role: "user", content: "go", timestamp: 1 }],
+						tools: [tool(dotted), tool(dotted.replaceAll(".", "_"))],
+					},
+					requestModel,
+				),
 				{ apiKey: "workos-token", fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")) },
 			).result();
 			expect(result.stopReason).toBe("error");
@@ -603,9 +649,10 @@ describe("Factory Droid completions reasoning matrix", () => {
 			}),
 		];
 		const captured: CapturedRequest[] = [];
+		const requestModel = kimiK3();
 		const result = await streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, empty),
@@ -621,15 +668,19 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 	it("does not invent synthetic reasoning_content or content for kimi tool-call history", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = kimiK3();
 		await streamFactoryDroid(
-			kimiK3(),
-			{
-				messages: [
-					{ role: "user", content: "read the file", timestamp: 1 },
-					...toolTurn("k", "kimi-k3"),
-					{ role: "user", content: "now summarize", timestamp: 4 },
-				],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "read the file", timestamp: 1 },
+						...toolTurn("k", "kimi-k3"),
+						{ role: "user", content: "now summarize", timestamp: 4 },
+					],
+				},
+				requestModel,
+			),
 			{ apiKey: "workos-token", fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")) },
 		).result();
 
@@ -648,21 +699,25 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 	it("replays stored reasoning_content on assistant turns for glm-5.3", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = glm53();
 		await streamFactoryDroid(
-			glm53(),
-			{
-				messages: [
-					{ role: "user", content: "think hard", timestamp: 1 },
-					assistantTurn(
-						[
-							{ type: "thinking", thinking: "stored reasoning", thinkingSignature: "reasoning_content" },
-							{ type: "text", text: "the answer" },
-						],
-						"glm-5.3",
-					),
-					{ role: "user", content: "continue", timestamp: 3 },
-				],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "think hard", timestamp: 1 },
+						assistantTurn(
+							[
+								{ type: "thinking", thinking: "stored reasoning", thinkingSignature: "reasoning_content" },
+								{ type: "text", text: "the answer" },
+							],
+							"glm-5.3",
+						),
+						{ role: "user", content: "continue", timestamp: 3 },
+					],
+				},
+				requestModel,
+			),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", "glm-5.3")),
@@ -676,17 +731,21 @@ describe("Factory Droid completions reasoning matrix", () => {
 
 	it("forces a single-space reasoning_content only on deepseek tool-call turns", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = deepseekFlash();
 		await streamFactoryDroid(
-			deepseekFlash(),
-			{
-				messages: [
-					{ role: "user", content: "read the file", timestamp: 1 },
-					assistantTurn([{ type: "text", text: "answer with no reasoning" }], "deepseek-v4.1-flash"),
-					{ role: "user", content: "now call the tool", timestamp: 3 },
-					...toolTurn("d", "deepseek-v4.1-flash"),
-					{ role: "user", content: "summarize", timestamp: 6 },
-				],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "read the file", timestamp: 1 },
+						assistantTurn([{ type: "text", text: "answer with no reasoning" }], "deepseek-v4.1-flash"),
+						{ role: "user", content: "now call the tool", timestamp: 3 },
+						...toolTurn("d", "deepseek-v4.1-flash"),
+						{ role: "user", content: "summarize", timestamp: 6 },
+					],
+				},
+				requestModel,
+			),
 			{ apiKey: "workos-token", fetch: captureFetch(captured, completionsChunks("OK", "deepseek-v4.1-flash")) },
 		).result();
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildAnthropicClientOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, TJsonSchema, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -57,7 +58,7 @@ async function captureToolParams(
 	model: Model<"anthropic-messages">,
 ): Promise<{ tools?: Array<{ name: string; strict?: unknown }> }> {
 	const { promise, resolve } = Promise.withResolvers<{ tools?: Array<{ name: string; strict?: unknown }> }>();
-	void streamAnthropic(model, toolContext, {
+	void streamAnthropic(model, toProviderContext(toolContext, model), {
 		apiKey: "sk-ant-api-test",
 		isOAuth: false,
 		signal: abortedSignal(),

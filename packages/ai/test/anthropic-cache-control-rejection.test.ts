@@ -32,6 +32,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessagesClient, type AnthropicMessagesClientLike } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { CacheControlEphemeral, MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
@@ -229,7 +230,7 @@ function runPriorityTurn(
 	client: AnthropicMessagesClientLike,
 	states: Map<string, ProviderSessionState>,
 ): Promise<AssistantMessage> {
-	return streamAnthropic(MODEL, CONTEXT, {
+	return streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 		client,
 		serviceTier: "priority",
 		providerSessionState: states,
@@ -247,7 +248,7 @@ function runTurn(
 	states: Map<string, ProviderSessionState>,
 	model: Model<"anthropic-messages"> = MODEL,
 ): Promise<AssistantMessage> {
-	return streamAnthropic(model, CONTEXT, {
+	return streamAnthropic(model, toProviderContext(CONTEXT, model), {
 		apiKey: "sk-ant-api-test",
 		cacheRetention: "short",
 		providerSessionState: states,
@@ -261,7 +262,7 @@ function runTurn(
  * refusal here gets the retention rung before the field rung.
  */
 function runLongTurn(fetchImpl: FetchImpl, states: Map<string, ProviderSessionState>): Promise<AssistantMessage> {
-	return streamAnthropic(MODEL, CONTEXT, {
+	return streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 		apiKey: "sk-ant-api-test",
 		cacheRetention: "long",
 		providerSessionState: states,
@@ -302,7 +303,7 @@ function runOverrideTurn(
 	capture: Capture,
 	headers?: Record<string, string>,
 ): Promise<AssistantMessage> {
-	return streamAnthropic(model, CONTEXT, {
+	return streamAnthropic(model, toProviderContext(CONTEXT, model), {
 		apiKey: "sk-ant-oat-test",
 		isOAuth: true,
 		headers,
@@ -517,7 +518,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 
 	it("drops caller-supplied cache betas from the breakpoint-free retry", async () => {
 		const capture: Capture = { bodies: [], betaHeaders: [] };
-		const message = await streamAnthropic(MODEL, CONTEXT, {
+		const message = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-api-test",
 			betas: [EXTENDED_CACHE_TTL_BETA, PROMPT_CACHING_SCOPE_BETA],
 			providerSessionState: new Map<string, ProviderSessionState>(),
@@ -558,11 +559,11 @@ describe("Anthropic cache_control rejection fallback", () => {
 			const rejectingClient = shape.create("https://rejecting.example/v1", fetchImpl);
 			const otherClient = shape.create("https://caching.example/v1", fetchImpl);
 
-			const first = await streamAnthropic(MODEL, CONTEXT, {
+			const first = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 				client: rejectingClient,
 				providerSessionState: states,
 			}).result();
-			const other = await streamAnthropic(MODEL, CONTEXT, {
+			const other = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 				client: otherClient,
 				providerSessionState: states,
 			}).result();
@@ -581,7 +582,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const states = new Map<string, ProviderSessionState>();
 		const fetchImpl = createFetch(capture, ["reject", "ok", "ok"]);
 
-		const proxied = await streamAnthropic(MODEL, CONTEXT, {
+		const proxied = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			client: createOpaqueClient("https://opaque-proxy.example/v1", fetchImpl),
 			providerSessionState: states,
 		}).result();
@@ -604,8 +605,14 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const rejecting = createOpaqueClient("https://opaque-rejecting.example/v1", fetchImpl);
 		const caching = createOpaqueClient("https://opaque-caching.example/v1", fetchImpl);
 
-		await streamAnthropic(MODEL, CONTEXT, { client: rejecting, providerSessionState: states }).result();
-		const other = await streamAnthropic(MODEL, CONTEXT, { client: caching, providerSessionState: states }).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: rejecting,
+			providerSessionState: states,
+		}).result();
+		const other = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: caching,
+			providerSessionState: states,
+		}).result();
 
 		expect(other.stopReason).toBe("stop");
 		expect(capture.bodies).toHaveLength(3);
@@ -619,8 +626,14 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const fetchImpl = createFetch(capture, ["reject", "ok", "ok"]);
 		const client = createOpaqueClient("https://opaque-proxy.example/v1", fetchImpl);
 
-		await streamAnthropic(MODEL, CONTEXT, { client, providerSessionState: states }).result();
-		const second = await streamAnthropic(MODEL, CONTEXT, { client, providerSessionState: states }).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client,
+			providerSessionState: states,
+		}).result();
+		const second = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client,
+			providerSessionState: states,
+		}).result();
 
 		expect(second.stopReason).toBe("stop");
 		// Three requests, not four: the second turn's first attempt already
@@ -640,8 +653,14 @@ describe("Anthropic cache_control rejection fallback", () => {
 		// everything the first learned, with no way for its own map to say so.
 		const shared = createOpaqueClient("https://opaque-shared.example/v1", fetchImpl);
 
-		await streamAnthropic(MODEL, CONTEXT, { client: shared, providerSessionState: first }).result();
-		const other = await streamAnthropic(MODEL, CONTEXT, { client: shared, providerSessionState: second }).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: shared,
+			providerSessionState: first,
+		}).result();
+		const other = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: shared,
+			providerSessionState: second,
+		}).result();
 
 		expect(other.stopReason).toBe("stop");
 		// Two attempts per session, not one for the second: it had to take the
@@ -658,11 +677,20 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const fetchImpl = createBreakpointRejectingFetch(capture);
 		const shared = createOpaqueClient("https://opaque-shared.example/v1", fetchImpl);
 
-		await streamAnthropic(MODEL, CONTEXT, { client: shared, providerSessionState: first }).result();
-		await streamAnthropic(MODEL, CONTEXT, { client: shared, providerSessionState: second }).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: shared,
+			providerSessionState: first,
+		}).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: shared,
+			providerSessionState: second,
+		}).result();
 		// Back to the first session: separating the two sessions must not have cost
 		// either of them its own learning, which a per-request state would.
-		const again = await streamAnthropic(MODEL, CONTEXT, { client: shared, providerSessionState: first }).result();
+		const again = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client: shared,
+			providerSessionState: first,
+		}).result();
 
 		expect(again.stopReason).toBe("stop");
 		// Five attempts: two per session to learn, then one — already breakpoint
@@ -690,7 +718,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 			"https://opaque-b.example/v1",
 			"https://opaque-c.example/v1",
 		]) {
-			const message = await streamAnthropic(MODEL, CONTEXT, {
+			const message = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 				client: createOpaqueClient(baseURL, fetchImpl),
 				providerSessionState: states,
 			}).result();
@@ -710,13 +738,19 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const fetchImpl = createBreakpointRejectingFetch(capture);
 		const client = createOpaqueClient("https://opaque-proxy.example/v1", fetchImpl);
 
-		await streamAnthropic(MODEL, CONTEXT, { client, providerSessionState: states }).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client,
+			providerSessionState: states,
+		}).result();
 		// What `/new` does to a live session: close every provider state the map
 		// holds. The client object outlives that, so the sweep is the only thing
 		// that can return it to an unsuppressed first attempt.
 		for (const state of states.values()) state.close();
 
-		const after = await streamAnthropic(MODEL, CONTEXT, { client, providerSessionState: states }).result();
+		const after = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
+			client,
+			providerSessionState: states,
+		}).result();
 
 		expect(after.stopReason).toBe("stop");
 		// Four attempts, not three: the turn after the sweep took the rejection
@@ -734,7 +768,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const states = new Map<string, ProviderSessionState>();
 		const fetchImpl = createFetch(capture, ["ok", "ok"]);
 
-		const proxied = await streamAnthropic(MODEL, CONTEXT, {
+		const proxied = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			client: createOpaqueClient("https://opaque-proxy.example/v1", fetchImpl),
 			providerSessionState: states,
 		}).result();
@@ -758,8 +792,8 @@ describe("Anthropic cache_control rejection fallback", () => {
 		const fetchImpl = createBreakpointRejectingFetch(capture);
 		const client = createOpaqueClient("https://opaque-proxy.example/v1", fetchImpl);
 
-		await streamAnthropic(MODEL, CONTEXT, { client }).result();
-		const second = await streamAnthropic(MODEL, CONTEXT, { client }).result();
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), { client }).result();
+		const second = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), { client }).result();
 
 		expect(second.stopReason).toBe("stop");
 		// Four attempts: a caller with no map opted out of session state, and an
@@ -788,7 +822,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 		// OAuth injects the Claude Code identity system block, whose breakpoint
 		// defaults to `ephemeral` when no lifetime is passed — an undefined
 		// lifetime alone does not remove it.
-		const message = await streamAnthropic(MODEL, CONTEXT, {
+		const message = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			isOAuth: true,
 			providerSessionState: states,
@@ -871,7 +905,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 			defaultHeaders: { "anthropic-beta": CLIENT_DEFAULT_BETA },
 		});
 
-		const message = await streamAnthropic(model, CONTEXT, {
+		const message = await streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			client,
 			headers: { "anthropic-beta": `${EXTENDED_CACHE_TTL_BETA},${CUSTOM_BETA}` },
 			providerSessionState: new Map<string, ProviderSessionState>(),
@@ -893,7 +927,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 			fetch: fetchImpl,
 		});
 
-		const message = await streamAnthropic(MODEL, CONTEXT, {
+		const message = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			client,
 			headers: { "anthropic-beta": `${EXTENDED_CACHE_TTL_BETA},${CUSTOM_BETA}` },
 			providerSessionState: new Map<string, ProviderSessionState>(),
@@ -925,7 +959,7 @@ describe("Anthropic cache_control rejection fallback", () => {
 			defaultHeaders: { "anthropic-beta": `${CUSTOM_BETA},${EXTENDED_CACHE_TTL_BETA}` },
 		});
 
-		const message = await streamAnthropic(MODEL, CONTEXT, {
+		const message = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			client,
 			providerSessionState: new Map<string, ProviderSessionState>(),
 		}).result();

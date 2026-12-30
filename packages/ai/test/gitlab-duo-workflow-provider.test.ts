@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
@@ -641,7 +641,8 @@ describe("GitLab Duo Workflow per-account namespace cache", () => {
 			socket = makeSocket();
 			return socket;
 		};
-		const stream = streamGitLabDuoWorkflow({ ...model, baseUrl } as Model<"gitlab-duo-agent">, context, {
+		const requestModel = { ...model, baseUrl } as Model<"gitlab-duo-agent">;
+		const stream = streamGitLabDuoWorkflow(requestModel, toProviderContext(context, requestModel), {
 			apiKey,
 			fetch: fetchImpl,
 			providerSessionState,
@@ -901,7 +902,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "pat-token",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -953,7 +954,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return new Response("{}", { status: 404 });
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "pat-token",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -1045,7 +1046,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -1134,7 +1135,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -1216,7 +1217,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const result = await streamGitLabDuoWorkflow(model, context, {
+		const result = await streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -1269,7 +1270,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 				queueMicrotask(() => socket.onopen?.(new Event("open")));
 				return socket;
 			};
-			const result = streamGitLabDuoWorkflow(model, context, {
+			const result = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "[REDACTED]",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: fetchImpl,
@@ -1411,7 +1412,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		const outcome = await Promise.race([
-			streamGitLabDuoWorkflow(model, context, {
+			streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "[REDACTED]",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: transportFetch(model, base, hold),
@@ -1505,7 +1506,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 					queueMicrotask(() => socket.onopen?.(new Event("open")));
 					return socket;
 				};
-				const stream = streamGitLabDuoWorkflow(model, context, {
+				const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 					apiKey: "[REDACTED]",
 					rootNamespaceId: "gid://gitlab/Group/1",
 					fetch: transportFetch(model, base, hold, next => (input, init) => {
@@ -1913,7 +1914,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -1998,7 +1999,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		try {
-			const result = await streamGitLabDuoWorkflow(model, context, {
+			const result = await streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "not-a-secret",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: fetchImpl,
@@ -2085,7 +2086,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 		try {
-			const result = await streamGitLabDuoWorkflow(model, context, {
+			const result = await streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "not-a-secret",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: freshWorkflowFetch(stops),
@@ -2156,7 +2157,10 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			webSocketFactory,
 		};
 		try {
-			const firstStream = streamGitLabDuoWorkflow(model, context, { ...options, apiKey: "not-a-secret" });
+			const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
+				...options,
+				apiKey: "not-a-secret",
+			});
 			for (let attempt = 0; attempt < 50 && !socket; attempt++) await Bun.sleep(1);
 			socket?.onopen?.(new Event("open"));
 			socket?.onmessage?.(
@@ -2180,7 +2184,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			const secondContext: Context = { messages: [...context.messages, firstAssistant, toolResult] };
 			const secondStream =
 				refusedAt === "hold"
-					? streamGitLabDuoWorkflow(model, secondContext, {
+					? streamGitLabDuoWorkflow(model, toProviderContext(secondContext, model), {
 							...options,
 							apiKey: "not-a-secret",
 							beforeDispatch: async () => {
@@ -2264,7 +2268,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 		try {
-			const result = await streamGitLabDuoWorkflow(model, context, {
+			const result = await streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "not-a-secret",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: freshWorkflowFetch(stops),
@@ -2344,7 +2348,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -2411,7 +2415,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -2477,7 +2481,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, bigGoal, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(bigGoal, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -2552,7 +2556,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, jitterGoal, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(jitterGoal, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -2615,7 +2619,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			refuse: candidate => (held && candidate.id === model.id ? "held: cyber_policy" : undefined),
 		});
 		try {
-			const result = await streamGitLabDuoWorkflow(model, jitterGoal, {
+			const result = await streamGitLabDuoWorkflow(model, toProviderContext(jitterGoal, model), {
 				apiKey: "not-a-secret",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				// The hold begins during the setup calls, before the socket run reads the guards.
@@ -2661,7 +2665,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const result = await streamGitLabDuoWorkflow(model, jitterGoal, {
+		const result = await streamGitLabDuoWorkflow(model, toProviderContext(jitterGoal, model), {
 			apiKey: "not-a-secret",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: jitterZoneFetch(() => {}),
@@ -2727,7 +2731,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		try {
-			const response = streamGitLabDuoWorkflow(model, context, {
+			const response = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "not-a-secret",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: jitterZoneFetch(() => {}),
@@ -2802,7 +2806,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -2868,17 +2872,17 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		await streamGitLabDuoWorkflow(
-			{ ...model, baseUrl: "https://gitlab.settings-explicit.example.com" } as Model<"gitlab-duo-agent">,
-			context,
-			{
-				apiKey: "acct-explicit-settings-key",
-				rootNamespaceId: "gid://gitlab/Group/77",
-				fetch: fetchImpl,
-				webSocketFactory,
-				providerSessionState,
-			},
-		).result();
+		const requestModel = {
+			...model,
+			baseUrl: "https://gitlab.settings-explicit.example.com",
+		} as Model<"gitlab-duo-agent">;
+		await streamGitLabDuoWorkflow(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "acct-explicit-settings-key",
+			rootNamespaceId: "gid://gitlab/Group/77",
+			fetch: fetchImpl,
+			webSocketFactory,
+			providerSessionState,
+		}).result();
 
 		// First run issues exactly one settings PUT with the three required flags.
 		expect(settingsPuts).toHaveLength(1);
@@ -2891,17 +2895,17 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			},
 		});
 
-		await streamGitLabDuoWorkflow(
-			{ ...model, baseUrl: "https://gitlab.settings-explicit.example.com" } as Model<"gitlab-duo-agent">,
-			context,
-			{
-				apiKey: "acct-explicit-settings-key",
-				rootNamespaceId: "gid://gitlab/Group/77",
-				fetch: fetchImpl,
-				webSocketFactory,
-				providerSessionState,
-			},
-		).result();
+		const requestModel2 = {
+			...model,
+			baseUrl: "https://gitlab.settings-explicit.example.com",
+		} as Model<"gitlab-duo-agent">;
+		await streamGitLabDuoWorkflow(requestModel2, toProviderContext(context, requestModel2), {
+			apiKey: "acct-explicit-settings-key",
+			rootNamespaceId: "gid://gitlab/Group/77",
+			fetch: fetchImpl,
+			webSocketFactory,
+			providerSessionState,
+		}).result();
 
 		// Second turn for the same account does NOT re-issue the settings PUT.
 		expect(settingsPuts).toHaveLength(1);
@@ -2957,7 +2961,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const result = await streamGitLabDuoWorkflow(model, context, {
+		const result = await streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/77",
 			fetch: fetchImpl,
@@ -3019,7 +3023,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -3065,7 +3069,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return new Response("{}", { status: 404 });
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "oauth-token",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -3110,7 +3114,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		const controller = new AbortController();
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -3198,22 +3202,22 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		await streamGitLabDuoWorkflow(
-			// Fresh baseUrl + apiKey so the per-account settings cache in the provider does
-			// not skip the settings PUT (making the /api/v4/groups/ endpoint unobserved).
-			{ ...model, baseUrl: "https://gitlab.rest-signal-check.example.com" } as Model<"gitlab-duo-agent">,
-			context,
-			{
-				apiKey: "rest-signal-check-key",
-				// A namespace + project path forces the runtime through all three REST
-				// fetches beyond direct_access + create: settings PUT (groups), project GET
-				// (projects), available models (graphql).
-				rootNamespaceId: "gid://gitlab/Group/1",
-				projectPath: "group/project",
-				fetch: fetchImpl,
-				webSocketFactory,
-			},
-		).result();
+		// Fresh baseUrl + apiKey so the per-account settings cache in the provider does
+		// not skip the settings PUT (making the /api/v4/groups/ endpoint unobserved).
+		const requestModel = {
+			...model,
+			baseUrl: "https://gitlab.rest-signal-check.example.com",
+		} as Model<"gitlab-duo-agent">;
+		await streamGitLabDuoWorkflow(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "rest-signal-check-key",
+			// A namespace + project path forces the runtime through all three REST
+			// fetches beyond direct_access + create: settings PUT (groups), project GET
+			// (projects), available models (graphql).
+			rootNamespaceId: "gid://gitlab/Group/1",
+			projectPath: "group/project",
+			fetch: fetchImpl,
+			webSocketFactory,
+		}).result();
 
 		// Every setup fetch we exercised must carry a real AbortSignal. `undefined` would
 		// mean the timeout regression is back.
@@ -3251,7 +3255,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return new Response("{}", { status: 404 });
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			fetch: fetchImpl,
@@ -3314,7 +3318,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			delete Bun.env.GITLAB_DUO_NAMESPACE_ID;
 			delete Bun.env.GITLAB_DUO_PROJECT_ID;
 			delete Bun.env.GITLAB_DUO_PROJECT_PATH;
-			const stream = streamGitLabDuoWorkflow(model, context, {
+			const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 				apiKey: "pat-token",
 				fetch: fetchImpl,
 				cwd: "/",
@@ -3396,7 +3400,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "pat-token",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			projectId: "123",
@@ -3476,7 +3480,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "pat-token",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			projectPath: "group/project",
@@ -3558,7 +3562,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			projectId: "group/project",
@@ -3625,7 +3629,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow(model, context, {
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			rootNamespaceId: "gid://gitlab/Group/1",
 			projectPath: "group/project",
@@ -3695,7 +3699,8 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const stream = streamGitLabDuoWorkflow({ ...model, id: "user_selected_model" }, context, {
+		const requestModel = { ...model, id: "user_selected_model" };
+		const stream = streamGitLabDuoWorkflow(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "pat-token",
 			rootNamespaceId: "1",
 			fetch: fetchImpl,
@@ -5112,7 +5117,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const firstStream = streamGitLabDuoWorkflow(model, context, {
+		const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "redacted",
 			fetch: fetchImpl,
 			rootNamespaceId: "gid://gitlab/Group/root",
@@ -5166,7 +5171,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const secondStream = streamGitLabDuoWorkflow(
 			model,
-			{ messages: [...context.messages, firstAssistant, toolResult] },
+			toProviderContext({ messages: [...context.messages, firstAssistant, toolResult] }, model),
 			{
 				apiKey: "redacted",
 				fetch: fetchImpl,
@@ -5442,7 +5447,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		// Turn 1: first workflow streams a checkpoint (total 1) then a tool call.
-		const firstStream = streamGitLabDuoWorkflow(model, context, {
+		const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			fetch: fetchImpl,
 			rootNamespaceId: "gid://gitlab/Group/root",
@@ -5498,7 +5503,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const secondStream = streamGitLabDuoWorkflow(
 			model,
-			{ messages: [...context.messages, firstAssistant, toolResult] },
+			toProviderContext({ messages: [...context.messages, firstAssistant, toolResult] }, model),
 			{
 				apiKey: "[REDACTED]",
 				fetch: fetchImpl,
@@ -5614,7 +5619,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		const firstStream = streamGitLabDuoWorkflow(model, context, {
+		const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			fetch: fetchImpl,
 			rootNamespaceId: "gid://gitlab/Group/root",
@@ -5652,7 +5657,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const secondStream = streamGitLabDuoWorkflow(
 			model,
-			{ messages: [...context.messages, firstAssistant, toolResult, steerMessage] },
+			toProviderContext({ messages: [...context.messages, firstAssistant, toolResult, steerMessage] }, model),
 			{
 				apiKey: "[REDACTED]",
 				fetch: fetchImpl,
@@ -5738,7 +5743,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		const firstStream = streamGitLabDuoWorkflow(model, context, {
+		const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			fetch: fetchImpl,
 			rootNamespaceId: "gid://gitlab/Group/root",
@@ -5777,7 +5782,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const secondStream = streamGitLabDuoWorkflow(
 			model,
-			{ messages: [...context.messages, firstAssistant, mismatchedToolResult] },
+			toProviderContext({ messages: [...context.messages, firstAssistant, mismatchedToolResult] }, model),
 			{
 				apiKey: "[REDACTED]",
 				fetch: fetchImpl,
@@ -5914,17 +5919,13 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			{ role: "user", content: "Now summarize it.", timestamp: Date.now() },
 		];
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const stream = streamGitLabDuoWorkflow(
-			model,
-			{ messages },
-			{
-				apiKey: "[REDACTED]",
-				fetch: fetchImpl,
-				rootNamespaceId: "gid://gitlab/Group/root",
-				providerSessionState,
-				webSocketFactory,
-			},
-		);
+		const stream = streamGitLabDuoWorkflow(model, toProviderContext({ messages }, model), {
+			apiKey: "[REDACTED]",
+			fetch: fetchImpl,
+			rootNamespaceId: "gid://gitlab/Group/root",
+			providerSessionState,
+			webSocketFactory,
+		});
 		for (let attempt = 0; attempt < 20 && sent.length < 1; attempt++) {
 			await Bun.sleep(0);
 		}
@@ -5993,7 +5994,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const firstStream = streamGitLabDuoWorkflow(model, context, {
+		const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			fetch: fetchImpl,
 			rootNamespaceId: "gid://gitlab/Group/root",
@@ -6026,7 +6027,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const secondStream = streamGitLabDuoWorkflow(
 			model,
-			{ messages: [...context.messages, firstAssistant, toolResult] },
+			toProviderContext({ messages: [...context.messages, firstAssistant, toolResult] }, model),
 			{
 				apiKey: "[REDACTED]",
 				fetch: fetchImpl,
@@ -6091,7 +6092,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			return socket;
 		};
 
-		const firstStream = streamGitLabDuoWorkflow(model, context, {
+		const firstStream = streamGitLabDuoWorkflow(model, toProviderContext(context, model), {
 			apiKey: "[REDACTED]",
 			fetch: fetchImpl,
 			rootNamespaceId: "gid://gitlab/Group/root",
@@ -6129,7 +6130,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 		const secondStream = streamGitLabDuoWorkflow(
 			model,
-			{ messages: [...context.messages, firstAssistant, toolResult] },
+			toProviderContext({ messages: [...context.messages, firstAssistant, toolResult] }, model),
 			{
 				apiKey: "[REDACTED]",
 				fetch: fetchImpl,

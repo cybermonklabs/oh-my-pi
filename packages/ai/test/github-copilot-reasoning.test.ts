@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -17,7 +18,7 @@ function createAbortedSignal(): AbortSignal {
 
 function captureResponsesPayload(model: Model<"openai-responses">): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAIResponses(model, testContext, {
+	streamOpenAIResponses(model, toProviderContext(testContext, model), {
 		apiKey: "ghu_test_copilot_token",
 		reasoning: Effort.High,
 		signal: createAbortedSignal(),
@@ -28,7 +29,7 @@ function captureResponsesPayload(model: Model<"openai-responses">): Promise<unkn
 
 function captureAnthropicPayload(model: Model<"anthropic-messages">): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamAnthropic(model, testContext, {
+	streamAnthropic(model, toProviderContext(testContext, model), {
 		apiKey: "ghu_test_copilot_token",
 		isOAuth: false,
 		reasoning: Effort.High,

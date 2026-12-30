@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -36,7 +37,10 @@ function fetchFor(frames: readonly unknown[]): FetchImpl {
 }
 
 async function run(frames: readonly unknown[]) {
-	const msg = await streamOpenAICompletions(model, context, { apiKey: "k", fetch: fetchFor(frames) }).result();
+	const msg = await streamOpenAICompletions(model, toProviderContext(context, model), {
+		apiKey: "k",
+		fetch: fetchFor(frames),
+	}).result();
 	const text = msg.content.reduce((acc, block) => (block.type === "text" ? acc + block.text : acc), "");
 	return { stopReason: msg.stopReason, errorMessage: msg.errorMessage, text };
 }
@@ -72,7 +76,7 @@ describe("issue #9433 — [DONE]-terminated completions without finish_reason", 
 	}
 
 	it("promotes a [DONE]-terminated tool-call turn without finish_reason to toolUse", async () => {
-		const msg = await streamOpenAICompletions(model, context, {
+		const msg = await streamOpenAICompletions(model, toProviderContext(context, model), {
 			apiKey: "k",
 			fetch: fetchFor([
 				{

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
@@ -84,7 +85,7 @@ describe("openai-codex cyber access programs", () => {
 	it("requests Daybreak Blue only for eligible accounts and drops it for good after a rejection", async () => {
 		const sent: unknown[] = [];
 		const run = (accountId: string, statuses: number[]) =>
-			streamOpenAICodexResponses(model, context, {
+			streamOpenAICodexResponses(model, toProviderContext(context, model), {
 				apiKey: createCodexTestToken(accountId),
 				fetch: createFetchMock(statuses, sent),
 			}).result();
@@ -110,7 +111,7 @@ describe("openai-codex cyber access programs", () => {
 		});
 		const sent: unknown[] = [];
 		const run = () =>
-			streamOpenAICodexResponses(switchModel, context, {
+			streamOpenAICodexResponses(switchModel, toProviderContext(context, switchModel), {
 				apiKey: createCodexTestToken(accountId),
 				fetch: createFetchMock([200], sent),
 			}).result();
@@ -144,7 +145,11 @@ describe("openai-codex cyber access programs", () => {
 			),
 		};
 
-		const result = await streamOpenAICodexResponses(genericModel, context, options).result();
+		const result = await streamOpenAICodexResponses(
+			genericModel,
+			toProviderContext(context, genericModel),
+			options,
+		).result();
 		expect(result.stopReason).toBe(rejectsProgram ? "stop" : "error");
 		if (!rejectsProgram) expect(result.errorMessage).toContain(message);
 		expect(sent).toEqual(rejectsProgram ? [{ cyber: "daybreak_blue" }, undefined] : [{ cyber: "daybreak_blue" }]);
@@ -152,7 +157,7 @@ describe("openai-codex cyber access programs", () => {
 		sent.length = 0;
 		expect(
 			(
-				await streamOpenAICodexResponses(genericModel, context, {
+				await streamOpenAICodexResponses(genericModel, toProviderContext(context, genericModel), {
 					...options,
 					fetch: createFetchMock([200], sent),
 				}).result()
@@ -199,12 +204,19 @@ describe("openai-codex cyber access programs", () => {
 				: fetch,
 		};
 
-		const failed = await streamOpenAICodexResponses(policyModel, context, options).result();
+		const failed = await streamOpenAICodexResponses(
+			policyModel,
+			toProviderContext(context, policyModel),
+			options,
+		).result();
 		expect(failed.stopReason).toBe("error");
 		expect(failed.errorMessage).toContain("This content was flagged for possible cybersecurity risk.");
 		expect(sent).toEqual([{ cyber: "daybreak_blue" }]);
 
-		expect((await streamOpenAICodexResponses(policyModel, context, options).result()).stopReason).toBe("stop");
+		expect(
+			(await streamOpenAICodexResponses(policyModel, toProviderContext(context, policyModel), options).result())
+				.stopReason,
+		).toBe("stop");
 		expect(sent).toEqual([{ cyber: "daybreak_blue" }, { cyber: "daybreak_blue" }]);
 	});
 });

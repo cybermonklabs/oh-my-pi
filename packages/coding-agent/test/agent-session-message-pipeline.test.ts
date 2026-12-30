@@ -16,6 +16,7 @@ import {
 	type Message,
 	type Model,
 	type ModelSpec,
+	type ProviderContext,
 	registerCustomApi,
 	type SimpleStreamOptions,
 	type TextContent,
@@ -829,7 +830,7 @@ describe("AgentSession message pipeline", () => {
 	it("normalizes historical WebP on the main provider request path", async () => {
 		using tempDir = TempDir.createSync("@pi-stb-main-path-");
 		const api = "test-stb-main-path";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -920,7 +921,7 @@ describe("AgentSession message pipeline", () => {
 	it("continues a user turn when an attached WebP is undecodable by an STB model", async () => {
 		using tempDir = TempDir.createSync("@pi-stb-corrupt-attachment-");
 		const api = "test-stb-corrupt-attachment";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -1071,7 +1072,7 @@ describe("AgentSession message pipeline", () => {
 	it("lets an extension stream a context-aware side turn without persisting its exchange", async () => {
 		const api = "test-ephemeral-side-channel";
 		let capturedOptions: SimpleStreamOptions | undefined;
-		let capturedContext: Context | undefined;
+		let capturedContext: ProviderContext | undefined;
 		registerCustomApi(api, (_model, _context, options) => {
 			capturedOptions = options;
 			capturedContext = _context;
@@ -1964,7 +1965,7 @@ describe("AgentSession message pipeline", () => {
 		const conversionStarted = Promise.withResolvers<void>();
 		const continueConversion = Promise.withResolvers<void>();
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-		let capturedContext: Context | undefined;
+		let capturedContext: ProviderContext | undefined;
 		registerCustomApi(api, (_model, context, _options) => {
 			capturedContext = context;
 			const stream = new AssistantMessageEventStream();
@@ -2043,8 +2044,8 @@ describe("AgentSession message pipeline", () => {
 			const api = "test-ephemeral-obfuscated-prefix-parity";
 			const secret = "PREFIX_SECRET_TOKEN_12345";
 			let callCount = 0;
-			let mainContext: Context | undefined;
-			let sideContext: Context | undefined;
+			let mainContext: ProviderContext | undefined;
+			let sideContext: ProviderContext | undefined;
 			registerCustomApi(api, (_model, context, _options) => {
 				if (callCount === 0) {
 					mainContext = context;
@@ -2209,7 +2210,7 @@ describe("AgentSession message pipeline", () => {
 
 	it("keeps first-turn memory in the stable prompt on the next turn", async () => {
 		const api = "test-injected-memory-append-only-cache";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		let remembered = false;
 		const injected = "<memories>remember blue</memories>";
 		const fakeBackend: MemoryBackend = {
@@ -2288,7 +2289,7 @@ describe("AgentSession message pipeline", () => {
 
 	it("delivers a memory note after its user message, persisted once and replayed in the prefix", async () => {
 		const api = "test-memory-note-delivery";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		const notice = {
 			content: "<system-reminder>A recalled memory changed.</system-reminder>",
 			details: { scope: "test", memories: [{ id: "m1", text: "The deploy host is beta-9." }] },
@@ -2348,12 +2349,12 @@ describe("AgentSession message pipeline", () => {
 		await session.sendUserMessage("second");
 
 		expect(contexts).toHaveLength(2);
-		const [first, second] = contexts as [Context, Context];
+		const [first, second] = contexts as [ProviderContext, ProviderContext];
 		expect(first.messages).toMatchObject([
 			{ role: "user" },
 			{ role: "developer", content: [{ type: "text", text: notice.content }] },
 		]);
-		expect(second.messages.slice(0, first.messages.length)).toEqual(first.messages);
+		expect(second.messages.slice(0, first.messages.length)).toEqual([...first.messages]);
 		const notes = session.sessionManager
 			.getEntries()
 			.filter(entry => entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE);
@@ -2363,7 +2364,7 @@ describe("AgentSession message pipeline", () => {
 	it("preserves append-only prefixes in subagent sessions when context handlers rewrite prior turns", async () => {
 		using tempDir = TempDir.createSync("@pi-subagent-append-only-");
 		const api = "test-subagent-append-only-cache";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -2438,7 +2439,8 @@ describe("AgentSession message pipeline", () => {
 			expect(contexts).toHaveLength(2);
 			expect(contexts[0]!.messages).toHaveLength(1);
 			expect(contexts[1]!.messages).toHaveLength(3);
-			expect(contexts[1]!.messages[0]).toBe(contexts[0]!.messages[0]);
+			// Each request gets its own provider copy of a message (`toProviderContext`), so the kept prefix compares equal.
+			expect(contexts[1]!.messages[0]).toEqual(contexts[0]!.messages[0]);
 			expect((contexts[1]!.messages[1] as { content: unknown }).content).toEqual([
 				{ type: "text", text: "rewritten assistant" },
 			]);
@@ -2705,7 +2707,7 @@ describe("AgentSession message pipeline", () => {
 	it("delivers tool_call and tool_result additionalContext on the next provider request", async () => {
 		using tempDir = TempDir.createSync("@pi-tool-call-context-");
 		const api = "test-tool-call-context";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -2805,7 +2807,7 @@ describe("AgentSession message pipeline", () => {
 		// the agent loop and binds invokeTool to the native built-in of the same name.
 		using tempDir = TempDir.createSync("@pi-invoke-tool-");
 		const api = "test-invoke-tool";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		registerCustomApi(api, (_model, context) => {
 			contexts.push(context);
 			const stream = new AssistantMessageEventStream();
@@ -3022,7 +3024,7 @@ describe("AgentSession message pipeline", () => {
 		await nextSessionManager.flush();
 
 		const api = "test-injected-memory-switch-cache";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		let remembered = false;
 		let recallAvailable = true;
 		const injected = "<memories>session A only</memories>";
@@ -3124,7 +3126,7 @@ describe("AgentSession message pipeline", () => {
 
 	it("clears promoted memory from the base prompt when starting a new session", async () => {
 		const api = "test-injected-memory-new-session-cache";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		let remembered = false;
 		let recallAvailable = true;
 		const injected = "<memories>previous session only</memories>";
@@ -3223,7 +3225,7 @@ describe("AgentSession message pipeline", () => {
 		await sessionManager.flush();
 
 		const api = "test-injected-memory-fork-cache";
-		const contexts: Context[] = [];
+		const contexts: ProviderContext[] = [];
 		let remembered = false;
 		const injected = "<memories>forked recall</memories>";
 		const fakeBackend: MemoryBackend = {
@@ -3355,7 +3357,7 @@ describe("AgentSession message pipeline", () => {
 	it.each([undefined, false] as const)("ephemeral tool catalog with tools=%s", async tools => {
 		await withNativeDialectEnv(async () => {
 			const api = "test-ephemeral-tools-warm-cache";
-			let capturedContext: Context | undefined;
+			let capturedContext: ProviderContext | undefined;
 			let capturedOptions: SimpleStreamOptions | undefined;
 			registerCustomApi(api, (_model, context, options) => {
 				capturedContext = context;

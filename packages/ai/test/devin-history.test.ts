@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { gunzipSync } from "node:zlib";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, StreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -55,7 +56,11 @@ async function captureRequest(context: Context, onPayload?: StreamOptions["onPay
 		return new Response(new Uint8Array());
 	}) as typeof fetch;
 
-	await streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl, onPayload }).result();
+	await streamDevin(devinModel, toProviderContext(context, devinModel), {
+		apiKey: "token",
+		fetch: fetchImpl,
+		onPayload,
+	}).result();
 	if (!requestPayload) throw new Error("Devin chat request was not captured");
 	const length = new DataView(requestPayload.buffer, requestPayload.byteOffset, requestPayload.byteLength).getUint32(
 		1,

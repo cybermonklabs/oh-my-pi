@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cursorModelParameters } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -49,18 +50,22 @@ function collapsedSol(overrides?: Partial<Model<"cursor-agent">>): Model<"cursor
 
 function capture(model: Model<"cursor-agent">, wireModelId?: string): Promise<AgentRunRequest> {
 	const { promise, resolve, reject } = Promise.withResolvers<AgentRunRequest>();
-	streamCursor(model, { messages: [{ role: "user", content: "pong", timestamp: 0 }] } satisfies Context, {
-		apiKey: "test-token",
-		wireModelId,
-		onPayload: payload => {
-			if (payload && typeof payload === "object" && "$typeName" in payload) {
-				resolve(payload as AgentRunRequest);
-			} else {
-				reject(new Error("Cursor payload was not an AgentRunRequest"));
-			}
-			throw new Error("stop after capturing Cursor payload");
+	streamCursor(
+		model,
+		toProviderContext({ messages: [{ role: "user", content: "pong", timestamp: 0 }] } satisfies Context, model),
+		{
+			apiKey: "test-token",
+			wireModelId,
+			onPayload: payload => {
+				if (payload && typeof payload === "object" && "$typeName" in payload) {
+					resolve(payload as AgentRunRequest);
+				} else {
+					reject(new Error("Cursor payload was not an AgentRunRequest"));
+				}
+				throw new Error("stop after capturing Cursor payload");
+			},
 		},
-	});
+	);
 	return promise;
 }
 

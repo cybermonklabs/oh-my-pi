@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, VercelGatewayRouting } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withEnv } from "./helpers";
@@ -54,7 +55,7 @@ function captureChatPayload(
 	options: { cacheRetention?: "long" | "short" | "none" } = {},
 ): Promise<Payload> {
 	const { promise, resolve } = Promise.withResolvers<Payload>();
-	streamOpenAICompletions(model, context, {
+	streamOpenAICompletions(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: abortedSignal(),
 		...options,
@@ -68,7 +69,7 @@ function captureResponsesPayload(
 	options: { cacheRetention?: "long" | "short" | "none" } = {},
 ): Promise<Payload> {
 	const { promise, resolve } = Promise.withResolvers<Payload>();
-	streamOpenAIResponses(model, context, {
+	streamOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: abortedSignal(),
 		...options,

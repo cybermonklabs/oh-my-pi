@@ -7,6 +7,7 @@
 // ends in toolUse.
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -92,10 +93,14 @@ function createNoContentSseFetch(): FetchImpl {
 
 describe("openai-completions ttft stamping", () => {
 	it("stamps ttft on a pure tool-call stream (no text deltas)", async () => {
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: createToolCallSseFetch(),
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: createToolCallSseFetch(),
+			},
+		).result();
 
 		expect(result.stopReason).toBe("toolUse");
 		expect(result.content.some(block => block.type === "toolCall")).toBe(true);
@@ -107,10 +112,14 @@ describe("openai-completions ttft stamping", () => {
 	}, 10_000);
 
 	it("leaves ttft undefined when the stream carries no content at all", async () => {
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: createNoContentSseFetch(),
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: createNoContentSseFetch(),
+			},
+		).result();
 
 		// No first byte ever arrived; TTFT is unknown, not zero.
 		expect(result.ttft).toBeUndefined();

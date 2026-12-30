@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildAnthropicClientOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildAnthropicUrl } from "@oh-my-pi/pi-ai/utils/anthropic-auth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -85,7 +86,8 @@ describe("Anthropic Copilot auth config", () => {
 			});
 		});
 
-		const result = await streamAnthropic(makeOpenCodeGoQwen37Model(), testContext, {
+		const requestModel = makeOpenCodeGoQwen37Model();
+		const result = await streamAnthropic(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "opencode_test_key",
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -226,7 +228,7 @@ describe("Anthropic Copilot auth config", () => {
 		});
 
 		const model = makeCopilotClaudeModel();
-		const result = await streamAnthropic(model, testContext, {
+		const result = await streamAnthropic(model, toProviderContext(testContext, model), {
 			apiKey: "ghu_test_copilot_token",
 			fetch: fetchMock as unknown as typeof fetch,
 			initiatorOverride: "agent",
@@ -248,7 +250,8 @@ describe("Anthropic Copilot auth config", () => {
 			});
 		});
 
-		const result = await streamAnthropic(makeCopilotClaudeModel(), testContext, {
+		const requestModel = makeCopilotClaudeModel();
+		const result = await streamAnthropic(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: JSON.stringify({ token: "ghu_test_token_12345", enterpriseUrl: "ghe.example.com" }),
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();

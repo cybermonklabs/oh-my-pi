@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -24,7 +25,7 @@ const errorFrame = `${JSON.stringify({ error: errorMessage })}\n`;
 describe("Ollama in-band stream errors", () => {
 	it("surfaces an error-only response instead of retrying it as an empty completion", async () => {
 		let requests = 0;
-		const result = await streamOllama(model, context, {
+		const result = await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "ollama",
 			fetch: async () => {
 				requests++;
@@ -39,7 +40,7 @@ describe("Ollama in-band stream errors", () => {
 	});
 
 	it("reports a mid-stream failure rather than completing the partial answer", async () => {
-		const stream = streamOllama(model, context, {
+		const stream = streamOllama(model, toProviderContext(context, model), {
 			apiKey: "ollama",
 			fetch: async () =>
 				new Response(`${JSON.stringify({ message: { content: "The files are" }, done: false })}\n${errorFrame}`),
@@ -56,7 +57,7 @@ describe("Ollama in-band stream errors", () => {
 	});
 
 	it("does not promote tool calls from a failed stream to a successful tool-use turn", async () => {
-		const result = await streamOllama(model, context, {
+		const result = await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "ollama",
 			fetch: async () =>
 				new Response(

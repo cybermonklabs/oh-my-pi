@@ -5,6 +5,7 @@ import { GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-p
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { clearAwsCredentialCache } from "../src/providers/aws-credentials";
 import { streamFactoryDroidGemini } from "../src/providers/factory-droid/gemini";
+import { toProviderContext } from "../src/provider-context";
 import { pollOpenAIResponsesResultForCompletion } from "../src/providers/openai-responses";
 import { readOpenRouterGenerationError } from "../src/providers/openrouter-generation";
 import { stream } from "../src/stream";
@@ -354,7 +355,7 @@ describe("held time is excluded from every watchdog before the wire", () => {
 			pause.hold,
 		);
 		const tracked = track(
-			streamFactoryDroidGemini(model, context, {
+			streamFactoryDroidGemini(model, toProviderContext(context, model), {
 				baseUrl: "https://factory.example/api/llm/g/v1",
 				headers: {},
 				streamFirstEventTimeoutMs: BUDGET_MS,

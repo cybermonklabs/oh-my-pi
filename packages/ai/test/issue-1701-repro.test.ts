@@ -4,6 +4,7 @@ import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-open
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -116,7 +117,7 @@ function createCodexToken(accountId: string): string {
 
 function captureCompletionsPayload(context: Context): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamOpenAICompletions(completionsModel, context, {
+	streamOpenAICompletions(completionsModel, toProviderContext(context, completionsModel), {
 		apiKey: "test-key",
 		toolChoice: forcedTodoChoice,
 		signal: createAbortedSignal(),
@@ -127,7 +128,7 @@ function captureCompletionsPayload(context: Context): Promise<Record<string, unk
 
 function captureResponsesPayload(context: Context): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamOpenAIResponses(responsesModel, context, {
+	streamOpenAIResponses(responsesModel, toProviderContext(context, responsesModel), {
 		apiKey: "test-key",
 		toolChoice: forcedTodoChoice,
 		signal: createAbortedSignal(),
@@ -138,7 +139,7 @@ function captureResponsesPayload(context: Context): Promise<Record<string, unkno
 
 function captureAzurePayload(context: Context): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamAzureOpenAIResponses(azureModel, context, {
+	streamAzureOpenAIResponses(azureModel, toProviderContext(context, azureModel), {
 		apiKey: "test-key",
 		azureBaseUrl: azureModel.baseUrl,
 		azureApiVersion: "v1",
@@ -151,7 +152,7 @@ function captureAzurePayload(context: Context): Promise<Record<string, unknown>>
 
 function captureCodexPayload(context: Context): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamOpenAICodexResponses(codexModel, context, {
+	streamOpenAICodexResponses(codexModel, toProviderContext(context, codexModel), {
 		apiKey: createCodexToken("acct_test"),
 		toolChoice: forcedTodoChoice,
 		signal: createAbortedSignal(),

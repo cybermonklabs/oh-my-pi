@@ -14,6 +14,7 @@ import {
 	type AuthStorage,
 	type Context,
 	type FetchImpl,
+	toProviderContext,
 	type Usage,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
@@ -501,13 +502,13 @@ async function callPerplexityApi(
 		collectPerplexityMetadata(metadata, event.data);
 	};
 
-	// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here,
-	// as `stream`/`streamSimple` callers do there.
+	// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here, and the
+	// provider-only context (`toProviderContext`), as `stream`/`streamSimple` callers do there.
 	let events: AssistantMessageEventStream;
 	if (config.useResponses) {
 		const model = buildPerplexityResponsesModel(request);
 		events = guardModelCall(model, () =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: config.apiKey,
 				maxTokens: request.max_tokens ?? undefined,
 				temperature: request.temperature ?? undefined,
@@ -520,7 +521,7 @@ async function callPerplexityApi(
 	} else {
 		const model = buildPerplexityCompletionsModel(request);
 		events = guardModelCall(model, () =>
-			streamOpenAICompletions(model, context, {
+			streamOpenAICompletions(model, toProviderContext(context, model), {
 				apiKey: config.apiKey,
 				maxTokens: request.max_tokens ?? undefined,
 				temperature: request.temperature ?? undefined,

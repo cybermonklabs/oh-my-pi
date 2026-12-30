@@ -277,6 +277,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"toolCallId",
 		"call_id",
 		"responseId",
+		"turnId",
 		"firstKeptEntryId",
 		"providerReplayThroughEntryId",
 		"fromId",

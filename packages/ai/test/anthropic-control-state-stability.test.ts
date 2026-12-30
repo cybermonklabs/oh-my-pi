@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -76,12 +77,15 @@ async function capture(
 	controller.abort();
 	const message = await streamAnthropic(
 		MODEL,
-		{
-			systemPrompt: ["Stable system prompt."],
-			messages,
-			tools: options.tools ?? [tool("read")],
-			inactiveTools: options.inactiveTools,
-		},
+		toProviderContext(
+			{
+				systemPrompt: ["Stable system prompt."],
+				messages,
+				tools: options.tools ?? [tool("read")],
+				inactiveTools: options.inactiveTools,
+			},
+			MODEL,
+		),
 		{
 			apiKey: "sk-ant-oat-test",
 			isOAuth: true,

@@ -12,6 +12,7 @@ import type {
 	ToolSearchToolResultBlockParam,
 	WebSearchToolResultBlockParam,
 } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, Model, ModelSpec, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -430,7 +431,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createMockRequest(createTextSuccessEvents("hello", { duplicateMessageStart: true })) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -487,7 +488,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(umansModel, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(umansModel, toProviderContext(context, umansModel), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -547,7 +548,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(umansModel, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(umansModel, toProviderContext(context, umansModel), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -611,7 +612,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(umansModel, context, {
+		const stream = streamAnthropic(umansModel, toProviderContext(context, umansModel), {
 			apiKey: "sk-ant-test",
 			headers: { "X-Umans-Websearch-Provider": "exa" },
 		});
@@ -705,7 +706,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		for await (const _ of stream) {
 			// drain stream
 		}
@@ -826,7 +827,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		for await (const _ of stream) {
 			// drain stream
 		}
@@ -927,7 +928,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		for await (const _ of stream) {
 			// drain stream
 		}
@@ -952,16 +953,19 @@ describe("anthropic stream envelope handling", () => {
 
 		const stream = streamAnthropic(
 			umansModel,
-			{
-				...context,
-				tools: [
-					{
-						name: "web_search",
-						description: "Search the web",
-						parameters: queryObjectSchema,
-					},
-				],
-			},
+			toProviderContext(
+				{
+					...context,
+					tools: [
+						{
+							name: "web_search",
+							description: "Search the web",
+							parameters: queryObjectSchema,
+						},
+					],
+				},
+				umansModel,
+			),
 			{
 				client,
 				headers: { "X-Umans-Websearch-Provider": "exa" },
@@ -993,7 +997,7 @@ describe("anthropic stream envelope handling", () => {
 			},
 		};
 
-		const stream = streamAnthropic(model, context, {
+		const stream = streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			thinkingEnabled: true,
 		});
@@ -1014,7 +1018,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createMockRequest(createThinkingSuccessEvents(wrappedThinking)) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1058,7 +1062,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createMockRequest(createThinkingSuccessEvents(signedThinking)) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		for await (const _ of stream) {
 			// drain stream
 		}
@@ -1113,7 +1117,7 @@ describe("anthropic stream envelope handling", () => {
 		];
 		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => createMockRequest(events) as never);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const collected: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			collected.push(event);
@@ -1135,7 +1139,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createTextSuccessEventsWithPreamble("hello", [{ type: "ping" }])) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1161,7 +1165,7 @@ describe("anthropic stream envelope handling", () => {
 				) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1181,7 +1185,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createTextSuccessEvents("hello", { stopReason: "weird_new_reason" })) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1208,7 +1212,7 @@ describe("anthropic stream envelope handling", () => {
 		];
 		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => createMockRequest(events) as never);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const collected: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			collected.push(event);
@@ -1238,7 +1242,7 @@ describe("anthropic stream envelope handling", () => {
 		];
 		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => createMockRequest(events) as never);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const collected: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			collected.push(event);
@@ -1263,7 +1267,7 @@ describe("anthropic stream envelope handling", () => {
 			) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1323,7 +1327,7 @@ describe("anthropic stream envelope handling", () => {
 		];
 		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => createMockRequest(events) as never);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const observed: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			observed.push(event);
@@ -1347,7 +1351,7 @@ describe("anthropic stream envelope handling", () => {
 		});
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1387,7 +1391,10 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createTextSuccessEvents(attempt === 2 ? "recovered" : "later")) as never;
 		});
 
-		const stream = streamAnthropic(model, toolContext, { apiKey: "sk-ant-test", providerSessionState });
+		const stream = streamAnthropic(model, toProviderContext(toolContext, model), {
+			apiKey: "sk-ant-test",
+			providerSessionState,
+		});
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1402,7 +1409,10 @@ describe("anthropic stream envelope handling", () => {
 		expect(strictFlags).toEqual([[true], [false]]);
 		expect(anthropicStrictToolsDisabled(providerSessionState)).toBe(true);
 
-		const nextStream = streamAnthropic(model, toolContext, { apiKey: "sk-ant-test", providerSessionState });
+		const nextStream = streamAnthropic(model, toProviderContext(toolContext, model), {
+			apiKey: "sk-ant-test",
+			providerSessionState,
+		});
 		const nextEvents: AssistantMessageEvent[] = [];
 		for await (const event of nextStream) {
 			nextEvents.push(event);
@@ -1465,7 +1475,10 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createTextSuccessEvents("recovered")) as never;
 		});
 
-		const stream = streamAnthropic(model, toolContext, { apiKey: "sk-ant-test", providerSessionState });
+		const stream = streamAnthropic(model, toProviderContext(toolContext, model), {
+			apiKey: "sk-ant-test",
+			providerSessionState,
+		});
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1501,7 +1514,10 @@ describe("anthropic stream envelope handling", () => {
 			return createRejectedMockRequest(createOtherInvalidRequestError()) as never;
 		});
 
-		const stream = streamAnthropic(model, toolContext, { apiKey: "sk-ant-test", providerSessionState });
+		const stream = streamAnthropic(model, toProviderContext(toolContext, model), {
+			apiKey: "sk-ant-test",
+			providerSessionState,
+		});
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1524,7 +1540,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createMalformedToolUseEvents()) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1559,7 +1575,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createGenuinelyMalformedToolUseEvents()) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1585,7 +1601,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createUnterminatedToolUseSplicedReconnectEvents()) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1618,7 +1634,7 @@ describe("anthropic stream envelope handling", () => {
 				) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1636,7 +1652,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createNeverClosingRawSseRequest(createTextSuccessSseFrames("complete")) as never,
 		);
 
-		const stream = streamAnthropic(model, context, {
+		const stream = streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			signal: AbortSignal.timeout(500),
 		});
@@ -1660,7 +1676,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createRawSseRequest(incompleteFrames) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1700,7 +1716,7 @@ describe("anthropic stream envelope handling", () => {
 				return createRawSseRequest(frames) as never;
 			});
 
-			const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+			const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 			const events: AssistantMessageEvent[] = [];
 			for await (const event of stream) {
 				events.push(event);
@@ -1741,7 +1757,7 @@ describe("anthropic stream envelope handling", () => {
 			return createRawSseRequest(frames) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		for await (const _event of stream) {
 			// Drain.
 		}
@@ -1773,7 +1789,7 @@ describe("anthropic stream envelope handling", () => {
 		});
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			providerRetryWait,
 		}).result();
@@ -1815,7 +1831,7 @@ describe("anthropic stream envelope handling", () => {
 				) as never;
 			});
 
-			const retried = await streamAnthropic(model, context, {
+			const retried = await streamAnthropic(model, toProviderContext(context, model), {
 				apiKey: "sk-ant-test",
 				providerRetryWait: async () => {},
 			}).result();
@@ -1848,7 +1864,7 @@ describe("anthropic stream envelope handling", () => {
 				return createRawSseRequest(frames) as never;
 			});
 
-			const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+			const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 			const events: AssistantMessageEvent[] = [];
 			for await (const event of stream) {
 				events.push(event);
@@ -1887,7 +1903,7 @@ describe("anthropic stream envelope handling", () => {
 			return createRawSseRequest(frames) as never;
 		});
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1914,7 +1930,7 @@ describe("anthropic stream envelope handling", () => {
 				]) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -1959,7 +1975,7 @@ describe("anthropic stream envelope handling", () => {
 				() => sseResponse(createTextSuccessSseFrames("recovered")),
 			]);
 
-			const result = await streamAnthropic(umansModel, context, {
+			const result = await streamAnthropic(umansModel, toProviderContext(context, umansModel), {
 				apiKey: "sk-ant-test",
 				headers: { "X-Umans-Websearch-Provider": "exa" },
 				fetch: scripted.fetch,
@@ -2022,7 +2038,7 @@ describe("anthropic stream envelope handling", () => {
 				() => sseResponse(createTextSuccessSseFrames("recovered")),
 			]);
 
-			const result = await streamAnthropic(model, context, {
+			const result = await streamAnthropic(model, toProviderContext(context, model), {
 				apiKey: "sk-ant-test",
 				fetch: scripted.fetch,
 				providerRetryWait: async () => {},
@@ -2055,7 +2071,7 @@ describe("anthropic stream envelope handling", () => {
 				() => sseResponse(createTextSuccessSseFrames("recovered")),
 			]);
 			const waits: number[] = [];
-			const result = await streamAnthropic(model, context, {
+			const result = await streamAnthropic(model, toProviderContext(context, model), {
 				apiKey: "sk-ant-test",
 				fetch: scripted.fetch,
 				providerRetryWait: async delayMs => {
@@ -2069,7 +2085,7 @@ describe("anthropic stream envelope handling", () => {
 		}
 
 		const overCap = scriptedSseFetch([() => sseResponse([opened, overloadFrame], { "retry-after-ms": "4321" })]);
-		const refused = await streamAnthropic(model, context, {
+		const refused = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			fetch: overCap.fetch,
 			maxRetryDelayMs: 1_000,
@@ -2092,7 +2108,7 @@ describe("anthropic stream envelope handling", () => {
 		frames.push(sseFrame("error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }));
 		const scripted = scriptedSseFetch([() => sseResponse(frames, { "x-should-retry": "false" })]);
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			fetch: scripted.fetch,
 			providerRetryWait: async () => {},
@@ -2122,7 +2138,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createTextSuccessEvents("recovered")) as never;
 		});
 
-		const stream = streamAnthropic(model, context, {
+		const stream = streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			providerRetryWait: async () => {},
 		});
@@ -2149,7 +2165,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(truncatedEvents) as never;
 		});
 
-		const stream = streamAnthropic(model, context, {
+		const stream = streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			providerRetryWait: async () => {},
 		});
@@ -2215,7 +2231,7 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(truncatedEvents) as never;
 		});
 
-		const stream = streamAnthropic(model, context, {
+		const stream = streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			providerRetryWait: async () => {},
 		});
@@ -2253,7 +2269,7 @@ describe("anthropic stream envelope handling", () => {
 		];
 		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation(() => createRawSseRequest(frames) as never);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -2292,7 +2308,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createMockRequest(refusalEvents) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const events: AssistantMessageEvent[] = [];
 		for await (const event of stream) {
 			events.push(event);
@@ -2324,20 +2340,19 @@ describe("anthropic stream envelope handling", () => {
 			return createMockRequest(createTextSuccessEvents("ok")) as never;
 		});
 
-		const eagerStream = streamAnthropic(model, toolContext, { apiKey: "sk-ant-test" });
+		const eagerStream = streamAnthropic(model, toProviderContext(toolContext, model), { apiKey: "sk-ant-test" });
 		for await (const _ of eagerStream) {
 			// drain stream
 		}
 		await eagerStream.result();
 
-		const disabledStream = streamAnthropic(
-			buildModel({
-				...model,
-				compat: { ...model.compatConfig, supportsEagerToolInputStreaming: false },
-			} as ModelSpec<"anthropic-messages">),
-			toolContext,
-			{ apiKey: "sk-ant-test" },
-		);
+		const requestModel = buildModel({
+			...model,
+			compat: { ...model.compatConfig, supportsEagerToolInputStreaming: false },
+		} as ModelSpec<"anthropic-messages">);
+		const disabledStream = streamAnthropic(requestModel, toProviderContext(toolContext, requestModel), {
+			apiKey: "sk-ant-test",
+		});
 		for await (const _ of disabledStream) {
 			// drain stream
 		}
@@ -2368,7 +2383,7 @@ describe("anthropic stream envelope handling", () => {
 				compat: model.compatConfig,
 			} as ModelSpec<"anthropic-messages">),
 		]) {
-			const stream = streamAnthropic(testModel, context, {
+			const stream = streamAnthropic(testModel, toProviderContext(context, testModel), {
 				apiKey: "sk-ant-test",
 				cacheRetention: "long",
 			});
@@ -2403,7 +2418,7 @@ describe("anthropic stream envelope handling", () => {
 			compat: { ...model.compatConfig, supportsLongCacheRetention: false },
 		} as ModelSpec<"anthropic-messages">);
 		const drain = async (testModel: Model<"anthropic-messages">): Promise<void> => {
-			const stream = streamAnthropic(testModel, context, { apiKey: "sk-ant-test" });
+			const stream = streamAnthropic(testModel, toProviderContext(context, testModel), { apiKey: "sk-ant-test" });
 			for await (const _ of stream) {
 				// drain stream
 			}
@@ -2469,7 +2484,7 @@ describe("anthropic stream envelope handling", () => {
 			() => createMockRequest(refusalEvents) as never,
 		);
 
-		const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test" });
+		const stream = streamAnthropic(model, toProviderContext(context, model), { apiKey: "sk-ant-test" });
 		const result = await stream.result();
 
 		expect(result.stopReason).toBe("error");
@@ -2518,7 +2533,7 @@ describe("anthropic stream envelope handling", () => {
 			],
 		};
 		const sent: MessageCreateParams[] = [];
-		const refused = await streamAnthropic(model, deepContext, {
+		const refused = await streamAnthropic(model, toProviderContext(deepContext, model), {
 			client: recordingClient(sent, [
 				{
 					type: "message_start",
@@ -2561,7 +2576,8 @@ describe("anthropic stream envelope handling", () => {
 			bottom: { leaf: "bottom" },
 		});
 
-		const redeemed = await streamAnthropic({ ...model, id: "claude-opus-4-8" }, deepContext, {
+		const requestModel = { ...model, id: "claude-opus-4-8" };
+		const redeemed = await streamAnthropic(requestModel, toProviderContext(deepContext, requestModel), {
 			client: recordingClient(sent, [
 				{ type: "message_start", message: { id: "msg_redeemed", usage: { input_tokens: 10, output_tokens: 0 } } },
 				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -2595,7 +2611,7 @@ describe("anthropic stream envelope handling", () => {
 	// of stack (`structuredClone` near 40,000 levels) fails the redemption with that error.
 	it("redeems a refused turn whose server tool input nests 50,000 levels, echoing that input", async () => {
 		const sent: MessageCreateParams[] = [];
-		const refused = await streamAnthropic(model, context, {
+		const refused = await streamAnthropic(model, toProviderContext(context, model), {
 			client: recordingClient(sent, [
 				{
 					type: "message_start",
@@ -2632,7 +2648,8 @@ describe("anthropic stream envelope handling", () => {
 		}).result();
 		expect(refused.fallbackCreditHandle?.token, refused.errorMessage).toBe("fct_server");
 
-		const redeemed = await streamAnthropic({ ...model, id: "claude-opus-4-8" }, context, {
+		const requestModel = { ...model, id: "claude-opus-4-8" };
+		const redeemed = await streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 			client: recordingClient(sent, [
 				{ type: "message_start", message: { id: "msg_resumed", usage: { input_tokens: 10, output_tokens: 0 } } },
 				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -2671,7 +2688,7 @@ describe("anthropic stream envelope handling", () => {
 	// stream writes that input as the call's JSON to parse it, which `JSON.stringify` cannot past 40,000 levels: the
 	// turn failed with that error, and a refused one left no credit to redeem.
 	it("freezes a refused turn whose tool input arrives whole in content_block_start nested 50,000 levels", async () => {
-		const refused = await streamAnthropic(model, context, {
+		const refused = await streamAnthropic(model, toProviderContext(context, model), {
 			client: recordingClient(
 				[],
 				[
@@ -2749,7 +2766,7 @@ describe("anthropic stream envelope handling", () => {
 		}) as never);
 
 		const fallbackModel = { ...model, id: "claude-opus-4-8" };
-		const stream = streamAnthropic(fallbackModel, context, {
+		const stream = streamAnthropic(fallbackModel, toProviderContext(context, fallbackModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_test_456",
@@ -2825,7 +2842,7 @@ describe("anthropic stream envelope handling", () => {
 		}) as never);
 
 		const fallbackModel = { ...model, id: "claude-opus-4-8" };
-		const stream = streamAnthropic(fallbackModel, context, {
+		const stream = streamAnthropic(fallbackModel, toProviderContext(context, fallbackModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_test_789",
@@ -2900,7 +2917,7 @@ describe("anthropic stream envelope handling", () => {
 		}) as never);
 
 		const fallbackModel = { ...model, id: "claude-opus-4-8" };
-		const stream = streamAnthropic(fallbackModel, context, {
+		const stream = streamAnthropic(fallbackModel, toProviderContext(context, fallbackModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_expired",
@@ -2957,7 +2974,7 @@ describe("anthropic stream envelope handling", () => {
 		}) as never);
 
 		const fallbackModel = { ...model, id: "claude-opus-4-8" };
-		const stream = streamAnthropic(fallbackModel, context, {
+		const stream = streamAnthropic(fallbackModel, toProviderContext(context, fallbackModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_test_server_tool",
@@ -3036,7 +3053,7 @@ describe("anthropic stream envelope handling", () => {
 		}) as never);
 
 		const fallbackModel = { ...model, id: "claude-opus-4-8" };
-		const stream = streamAnthropic(fallbackModel, context, {
+		const stream = streamAnthropic(fallbackModel, toProviderContext(context, fallbackModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_transient_exhaust",
@@ -3077,7 +3094,7 @@ describe("anthropic stream envelope handling", () => {
 		});
 
 		const fallbackModel = { ...model, id: "claude-opus-4-8" };
-		const stream = streamAnthropic(fallbackModel, context, {
+		const stream = streamAnthropic(fallbackModel, toProviderContext(context, fallbackModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_token_server_tool",
@@ -3139,7 +3156,8 @@ describe("anthropic stream envelope handling", () => {
 			]) as never;
 		}) as never);
 
-		const stream = streamAnthropic({ ...model, id: "claude-opus-4-8" }, context, {
+		const requestModel = { ...model, id: "claude-opus-4-8" };
+		const stream = streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_strict",
@@ -3191,7 +3209,8 @@ describe("anthropic stream envelope handling", () => {
 			]) as never;
 		}) as never);
 
-		await streamAnthropic({ ...model, id: "claude-opus-4-8" }, context, {
+		const requestModel = { ...model, id: "claude-opus-4-8" };
+		await streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "sk-ant-test",
 			providerRetryWait: async () => {},
 			fallbackCreditRedemption: {
@@ -3237,7 +3256,8 @@ describe("anthropic stream envelope handling", () => {
 			]) as never;
 		}) as never);
 
-		await streamAnthropic({ ...model, id: "claude-opus-4-8" }, context, {
+		const requestModel = { ...model, id: "claude-opus-4-8" };
+		await streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "sk-ant-test",
 			fallbackCreditRedemption: {
 				token: "fct_newer_beta",

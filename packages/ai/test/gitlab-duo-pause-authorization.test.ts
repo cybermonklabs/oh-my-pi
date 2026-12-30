@@ -14,7 +14,7 @@ import {
 	type GitLabDuoWorkflowWebSocketLike,
 	streamGitLabDuoWorkflow,
 } from "@oh-my-pi/pi-ai/providers/gitlab-duo-workflow";
-import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { stream, streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ProbedGate, resumeUntilSettled } from "./helpers/probed-gate";
@@ -201,7 +201,7 @@ describe("GitLab Duo Workflow token under a dispatch hold", () => {
 		};
 
 		const result = await resumeAfter(
-			streamGitLabDuoWorkflow(workflowModel, context, {
+			streamGitLabDuoWorkflow(workflowModel, toProviderContext(context, workflowModel), {
 				apiKey: "gitlab-token",
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch,

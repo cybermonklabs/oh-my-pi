@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -66,7 +67,7 @@ it("replays only Bedrock-valid tool names and their paired results", async () =>
 	const controller = new AbortController();
 	controller.abort();
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	void streamBedrock(model, context, {
+	void streamBedrock(model, toProviderContext(context, model), {
 		bearerToken: "test-token",
 		signal: controller.signal,
 		onPayload: payload => resolve(payload),

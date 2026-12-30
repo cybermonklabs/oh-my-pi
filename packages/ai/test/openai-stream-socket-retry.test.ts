@@ -4,6 +4,7 @@ import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-open
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -171,7 +172,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 				: completedResponsesSse("responses recovered");
 		});
 
-		const result = await streamOpenAIResponses(responsesModel, context, {
+		const result = await streamOpenAIResponses(responsesModel, toProviderContext(context, responsesModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -193,7 +194,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 				: completedCompletionsSse("completions recovered");
 		});
 
-		const result = await streamOpenAICompletions(completionsModel, context, {
+		const result = await streamOpenAICompletions(completionsModel, toProviderContext(context, completionsModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
@@ -215,7 +216,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 				: completedResponsesSse("azure recovered");
 		});
 
-		const result = await streamAzureOpenAIResponses(azureModel, context, {
+		const result = await streamAzureOpenAIResponses(azureModel, toProviderContext(context, azureModel), {
 			apiKey: "test-key",
 			azureBaseUrl: azureModel.baseUrl,
 			azureApiVersion: "v1",
@@ -240,7 +241,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 				: completedCodexSse("codex recovered");
 		});
 
-		const result = await streamOpenAICodexResponses(codexModel, context, {
+		const result = await streamOpenAICodexResponses(codexModel, toProviderContext(context, codexModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -269,7 +270,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 		});
 
 		const events: string[] = [];
-		const stream = streamOpenAICodexResponses(codexModel, context, {
+		const stream = streamOpenAICodexResponses(codexModel, toProviderContext(context, codexModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		});
@@ -301,7 +302,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 			]);
 		});
 
-		const result = await streamOpenAICodexResponses(codexModel, context, {
+		const result = await streamOpenAICodexResponses(codexModel, toProviderContext(context, codexModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -328,7 +329,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 			]);
 		});
 
-		const result = await streamOpenAICodexResponses(codexModel, context, {
+		const result = await streamOpenAICodexResponses(codexModel, toProviderContext(context, codexModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -351,7 +352,7 @@ describe("OpenAI-family mid-stream socket-close retry", () => {
 			]);
 		});
 
-		const result = await streamOpenAICodexResponses(codexModel, context, {
+		const result = await streamOpenAICodexResponses(codexModel, toProviderContext(context, codexModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();

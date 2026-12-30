@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -77,7 +78,7 @@ async function capturePayload(
 	const controller = new AbortController();
 	controller.abort();
 	const { promise, resolve } = Promise.withResolvers<object>();
-	void streamBedrock(target, context, {
+	void streamBedrock(target, toProviderContext(context, target), {
 		bearerToken: "test-token",
 		signal: controller.signal,
 		onPayload: payload => resolve(objectValue(payload, "payload")),

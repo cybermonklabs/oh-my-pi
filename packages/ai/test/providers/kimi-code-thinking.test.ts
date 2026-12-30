@@ -13,7 +13,7 @@ import {
 	resolveOpenAICompatPolicy,
 } from "../../src/providers/openai-shared";
 import * as kimiOauth from "../../src/registry/oauth/kimi";
-import { streamSimple } from "../../src/stream";
+import { streamSimple, toProviderContext } from "../../src/stream";
 import type { Context, Model } from "../../src/types";
 
 const BASE_CHAT_COMPLETIONS_PARAMS: OpenAICompletionsParams = { messages: [], model: "unused", stream: true };
@@ -76,11 +76,14 @@ async function captureKimiPayload(
 	let payload: unknown;
 	const stream = streamKimi(
 		model,
-		{
-			systemPrompt: [],
-			messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
-			tools: [],
-		},
+		toProviderContext(
+			{
+				systemPrompt: [],
+				messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
+				tools: [],
+			},
+			model,
+		),
 		{
 			...(format ? { format } : {}),
 			apiKey: "test-key",
@@ -103,11 +106,14 @@ async function captureKimiCachePayload(
 	let payload: unknown;
 	const stream = streamKimi(
 		K3_MODEL,
-		{
-			systemPrompt: [],
-			messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
-			tools: [],
-		},
+		toProviderContext(
+			{
+				systemPrompt: [],
+				messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
+				tools: [],
+			},
+			K3_MODEL,
+		),
 		{
 			...options,
 			apiKey: "test-key",
@@ -148,7 +154,7 @@ describe("OpenAI/Anthropic compatibility shim cache affinity", () => {
 		let requestHeaders: Headers | undefined;
 		const stream = streamOpenAIAnthropicShim(
 			cacheModel,
-			TITLE_CONTEXT,
+			toProviderContext(TITLE_CONTEXT, cacheModel),
 			{
 				apiKey: "test-key",
 				format: "openai",
@@ -316,20 +322,16 @@ describe("Kimi K3 thinking transport", () => {
 			toolChoice: "required" | { type: "tool"; name: string },
 			tools = TITLE_CONTEXT.tools,
 		) => {
-			const stream = streamKimi(
-				model,
-				{ ...TITLE_CONTEXT, tools },
-				{
-					apiKey: "test-key",
-					format: "openai",
-					reasoning: Effort.Max,
-					toolChoice,
-					onPayload: body => {
-						payload = body;
-						throw new Error("stop after payload capture");
-					},
+			const stream = streamKimi(model, toProviderContext({ ...TITLE_CONTEXT, tools }, model), {
+				apiKey: "test-key",
+				format: "openai",
+				reasoning: Effort.Max,
+				toolChoice,
+				onPayload: body => {
+					payload = body;
+					throw new Error("stop after payload capture");
 				},
-			);
+			});
 			await stream.result();
 		};
 
@@ -384,7 +386,7 @@ describe("Kimi K3 thinking transport", () => {
 				expect(model.identity).toMatchObject({ class: "kimi", family: "k3" });
 				for (const format of ["openai", "anthropic"] as const) {
 					let payload: Record<string, unknown> | undefined;
-					const stream = streamKimi(model, TITLE_CONTEXT, {
+					const stream = streamKimi(model, toProviderContext(TITLE_CONTEXT, model), {
 						apiKey: "test-key",
 						format,
 						reasoning: Effort.Max,
@@ -431,7 +433,7 @@ describe("Kimi K3 thinking transport", () => {
 			let payload: MessageCreateParamsStreaming | undefined;
 			const stream = streamOpenAIAnthropicShim(
 				model,
-				TITLE_CONTEXT,
+				toProviderContext(TITLE_CONTEXT, model),
 				{
 					apiKey: "test-key",
 					reasoning: Effort.Max,
@@ -481,7 +483,7 @@ describe("Kimi K2.7 Code thinking policy", () => {
 		let payload: MessageCreateParamsStreaming | undefined;
 		const stream = streamOpenAIAnthropicShim(
 			model,
-			TITLE_CONTEXT,
+			toProviderContext(TITLE_CONTEXT, model),
 			{
 				apiKey: "test-key",
 				maxTokens: 1024,
@@ -519,7 +521,7 @@ describe("Kimi K2.7 Code thinking policy", () => {
 			let payload: MessageCreateParamsStreaming | undefined;
 			const stream = streamOpenAIAnthropicShim(
 				model,
-				TITLE_CONTEXT,
+				toProviderContext(TITLE_CONTEXT, model),
 				{
 					apiKey: "test-key",
 					maxTokens: 1024,
@@ -548,11 +550,14 @@ describe("Kimi K2.7 Code thinking policy", () => {
 		let requestedUrl: string | undefined;
 		const stream = streamKimi(
 			model,
-			{
-				systemPrompt: [],
-				messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
-				tools: [],
-			},
+			toProviderContext(
+				{
+					systemPrompt: [],
+					messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
+					tools: [],
+				},
+				model,
+			),
 			{
 				format: "anthropic",
 				apiKey: "gateway-key",

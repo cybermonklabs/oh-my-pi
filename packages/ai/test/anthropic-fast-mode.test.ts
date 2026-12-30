@@ -5,6 +5,7 @@ import {
 	isAnthropicFastModeFallbackDisabled,
 	streamAnthropic,
 } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ProviderSessionState, ServiceTier } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
@@ -42,7 +43,7 @@ type CaptureOptions = {
 
 function capturePayload(model: Model<"anthropic-messages">, opts: CaptureOptions): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamAnthropic(model, CONTEXT, {
+	streamAnthropic(model, toProviderContext(CONTEXT, model), {
 		apiKey: "sk-ant-oat-test",
 		isOAuth: true,
 		signal: abortedSignal(),

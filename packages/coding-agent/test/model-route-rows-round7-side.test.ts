@@ -6,7 +6,14 @@ import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, type Context, Effort, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	Effort,
+	type Model,
+	providerRequestContext,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -596,7 +603,8 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 		});
 		registerCustomApi(
 			VISION_API,
-			(model, context, options) => streamSimple(model.id === "eye" ? mockEye : mockText, context, options),
+			(model, context, options) =>
+				streamSimple(model.id === "eye" ? mockEye : mockText, providerRequestContext(context, model), options),
 			VISION_SOURCE,
 		);
 		rows.registry.registerProvider(VISION_PROVIDER, {
@@ -713,7 +721,8 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 		});
 		registerCustomApi(
 			VISION_API,
-			(model, context, options) => streamSimple(model.id === "eye" ? mockEye : mockGemini, context, options),
+			(model, context, options) =>
+				streamSimple(model.id === "eye" ? mockEye : mockGemini, providerRequestContext(context, model), options),
 			VISION_SOURCE,
 		);
 		rows.registry.registerProvider(VISION_PROVIDER, {

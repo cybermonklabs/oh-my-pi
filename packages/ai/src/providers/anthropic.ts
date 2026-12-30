@@ -58,6 +58,7 @@ import type {
 	ImageContent,
 	Message,
 	Model,
+	ProviderContext,
 	ProviderInputTransformation,
 	ProviderPayload,
 	ProviderSessionState,
@@ -241,6 +242,7 @@ import {
 	anthropicWireToolFields,
 } from "./anthropic-tool-schema";
 import { ANTHROPIC_FALLBACK_FLAGS, type AnthropicFallback, reportProviderFallback } from "./provider-fallbacks";
+import { providerRequestContext } from "../provider-context";
 
 export {
 	applyClaudeToolPrefix,
@@ -4123,10 +4125,12 @@ const streamAnthropicOnce = (
  * Public entry: retry benign empty completions before they reach the agent
  * loop. The inner attempt owns Anthropic provider-failure retries.
  */
-export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, context, options) =>
-	withReplaySafeStreamRetry(withoutDisabledExperimentalBetas(model), context, options, streamAnthropicOnce, {
+export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, providerContext, options) => {
+	const context = providerRequestContext(providerContext, model);
+	return withReplaySafeStreamRetry(withoutDisabledExperimentalBetas(model), context, options, streamAnthropicOnce, {
 		retryEmptyCompletion: true,
 	});
+};
 
 /**
  * Whether a request body carries a field the kill switch withholds. A frozen
@@ -6057,11 +6061,12 @@ function buildBedrockAnthropicEncoderModel(model: Model<"bedrock-converse-stream
 
 /**
  * Route Bedrock's on-demand Anthropic compaction through the shared Messages
- * stream consumer while keeping source-provider identity and pricing.
+ * stream consumer while keeping source-provider identity and pricing. Like every
+ * provider entry, it takes the provider-only context and projects it again here.
  */
 export function streamBedrockAnthropicCompaction(
 	sourceModel: Model<"bedrock-converse-stream">,
-	context: Context,
+	providerContext: ProviderContext,
 	options: AnthropicOptions,
 	prepareRequest: (
 		params: MessageCreateParamsStreaming,
@@ -6071,6 +6076,7 @@ export function streamBedrockAnthropicCompaction(
 	prepareOptions: (options: AnthropicOptions) => AnthropicOptions,
 	forceThinkingOffFields?: Record<string, unknown>,
 ): AssistantMessageEventStream {
+	const context = providerRequestContext(providerContext, sourceModel);
 	const anthropicModel = withoutDisabledExperimentalBetas(buildBedrockAnthropicEncoderModel(sourceModel));
 	const forceThinkingOff = options.reasoning === undefined;
 	const prefixMismatchBehavior =

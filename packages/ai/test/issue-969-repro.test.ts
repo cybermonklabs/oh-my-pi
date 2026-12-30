@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -65,7 +66,7 @@ describe("issue #969 — custom thinking metadata must preserve explicit xhigh",
 		);
 
 		expect(getSupportedEfforts(model)).toContain(Effort.XHigh);
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			reasoning: "xhigh",
 			fetch: fetchMock,

@@ -20,6 +20,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { convertMessages, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -93,7 +94,7 @@ async function captureRequestPayload(
 		},
 		{ preconnect: fetch.preconnect },
 	);
-	const result = await streamOpenAICompletions(model, capturedUserTurn, {
+	const result = await streamOpenAICompletions(model, toProviderContext(capturedUserTurn, model), {
 		apiKey: "test-key",
 		fetch: fetchMock,
 		...options,
@@ -199,7 +200,7 @@ describe("DeepInfra reasoning wire contract (oh-my-pi#9522)", () => {
 				]),
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamOpenAICompletions(model, capturedUserTurn, {
+		const result = await streamOpenAICompletions(model, toProviderContext(capturedUserTurn, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",

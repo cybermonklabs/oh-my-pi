@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -90,7 +91,7 @@ describe("anthropic stream after message_stop", () => {
 		for (let i = 0; i < 3; i++) {
 			// `waitForTerminalDrain` resolves the turn only after the bounded drain, so the
 			// next request starts once the previous connection is back in the pool.
-			const reply = await streamAnthropic(model, context, {
+			const reply = await streamAnthropic(model, toProviderContext(context, model), {
 				apiKey: "sk-test",
 				waitForTerminalDrain: true,
 			}).result();
@@ -109,7 +110,10 @@ describe("anthropic stream after message_stop", () => {
 			gate.resolve();
 			server.stop(true);
 		};
-		const reply = await streamAnthropic(modelAt(server.url.toString()), context, { apiKey: "sk-test" }).result();
+		const requestModel = modelAt(server.url.toString());
+		const reply = await streamAnthropic(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "sk-test",
+		}).result();
 		expect(reply.stopReason).toBe("stop");
 		// The body is still open: the turn did not wait for it, and nothing cancelled it yet.
 		expect(cancelled).toEqual([false]);

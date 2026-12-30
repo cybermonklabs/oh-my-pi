@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -83,7 +84,7 @@ test("Antigravity Flash fails over when headers arrive without a first SSE event
 		);
 	};
 
-	const stream = streamGoogleGeminiCli(antigravityModel, context, {
+	const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 		apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 		antigravityEndpointMode: "auto",
 		fetch: fetchMock,

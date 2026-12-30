@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -75,7 +76,13 @@ const vertexModel: Model<"google-vertex"> = buildModel({
 describe("Google service tier wire encoding", () => {
 	it("Gemini API sends the tier in the request body, not a header", async () => {
 		const { fetch, captured } = capturingFetch();
-		await drain(streamGoogle(geminiModel, context, { apiKey: "k", serviceTier: "priority", fetch }));
+		await drain(
+			streamGoogle(geminiModel, toProviderContext(context, geminiModel), {
+				apiKey: "k",
+				serviceTier: "priority",
+				fetch,
+			}),
+		);
 		const { headers, body } = captured();
 		expect(body.serviceTier).toBe("priority");
 		expect(headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBeNull();
@@ -84,7 +91,7 @@ describe("Google service tier wire encoding", () => {
 	it("Gemini API omits human-readable thought summaries when requested", async () => {
 		const { fetch, captured } = capturingFetch();
 		await drain(
-			streamGoogle(geminiModel, context, {
+			streamGoogle(geminiModel, toProviderContext(context, geminiModel), {
 				apiKey: "k",
 				fetch,
 				thinking: { enabled: true, level: "HIGH" },
@@ -100,7 +107,13 @@ describe("Google service tier wire encoding", () => {
 
 	it("Vertex sends priority via header and omits the body tier field", async () => {
 		const { fetch, captured } = capturingFetch();
-		await drain(streamGoogleVertex(vertexModel, context, { apiKey: "k", serviceTier: "priority", fetch }));
+		await drain(
+			streamGoogleVertex(vertexModel, toProviderContext(context, vertexModel), {
+				apiKey: "k",
+				serviceTier: "priority",
+				fetch,
+			}),
+		);
 		const { headers, body } = captured();
 		expect(headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("priority");
 		expect(body.serviceTier).toBeUndefined();
@@ -108,7 +121,13 @@ describe("Google service tier wire encoding", () => {
 
 	it("Vertex omits both header and body for flex (no documented control)", async () => {
 		const { fetch, captured } = capturingFetch();
-		await drain(streamGoogleVertex(vertexModel, context, { apiKey: "k", serviceTier: "flex", fetch }));
+		await drain(
+			streamGoogleVertex(vertexModel, toProviderContext(context, vertexModel), {
+				apiKey: "k",
+				serviceTier: "flex",
+				fetch,
+			}),
+		);
 		const { headers, body } = captured();
 		expect(headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBeNull();
 		expect(body.serviceTier).toBeUndefined();
@@ -116,7 +135,7 @@ describe("Google service tier wire encoding", () => {
 
 	it("omits the tier entirely when unset", async () => {
 		const { fetch, captured } = capturingFetch();
-		await drain(streamGoogle(geminiModel, context, { apiKey: "k", fetch }));
+		await drain(streamGoogle(geminiModel, toProviderContext(context, geminiModel), { apiKey: "k", fetch }));
 		expect(captured().body.serviceTier).toBeUndefined();
 	});
 });

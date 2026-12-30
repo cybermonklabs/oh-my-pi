@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -125,7 +126,7 @@ describe("parallel Responses tool-result images", () => {
 	it("encodes generic Responses images inside their tool outputs", () => {
 		const items = buildResponsesInput({
 			model: genericModel,
-			context: makeContext(genericModel),
+			context: toProviderContext(makeContext(genericModel), genericModel),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});

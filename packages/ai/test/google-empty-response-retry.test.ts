@@ -3,6 +3,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -135,7 +136,10 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 			return calls === 1 ? sse(genaiChunk("")) : sse(genaiChunk("Hello!"));
 		};
 
-		const stream = streamGoogle(genaiModel, context, { apiKey: "k", fetch: fetchMock });
+		const stream = streamGoogle(genaiModel, toProviderContext(context, genaiModel), {
+			apiKey: "k",
+			fetch: fetchMock,
+		});
 		const { events, starts } = await drain(stream);
 		const result = await stream.result();
 
@@ -153,7 +157,10 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 			return sse(genaiChunk(""));
 		};
 
-		const stream = streamGoogle(genaiModel, context, { apiKey: "k", fetch: fetchMock });
+		const stream = streamGoogle(genaiModel, toProviderContext(context, genaiModel), {
+			apiKey: "k",
+			fetch: fetchMock,
+		});
 		const result = await stream.result();
 
 		expect(calls).toBe(3); // MAX_EMPTY_STREAM_RETRIES (2) + 1 initial attempt
@@ -164,7 +171,10 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 	it("ends a MALFORMED_RESPONSE finish as a transient error that keeps the turn's usage", async () => {
 		const fetchMock: FetchImpl = async () => sse(malformedResponseChunk());
 
-		const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch: fetchMock }).result();
+		const result = await streamGoogle(genaiModel, toProviderContext(context, genaiModel), {
+			apiKey: "k",
+			fetch: fetchMock,
+		}).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.usage.input).toBe(10);
@@ -178,7 +188,7 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 			return sse(genaiChunk(""));
 		};
 
-		const stream = streamGoogle(genaiModel, context, {
+		const stream = streamGoogle(genaiModel, toProviderContext(context, genaiModel), {
 			apiKey: "k",
 			fetch: fetchMock,
 			acceptEmptyResponse: true,
@@ -208,7 +218,7 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 			return sse(...chunks);
 		};
 
-		const stream = streamGoogleVertex(vertexModel, context, {
+		const stream = streamGoogleVertex(vertexModel, toProviderContext(context, vertexModel), {
 			project: "project",
 			location: "location",
 			fetch: fetchMock,
@@ -265,7 +275,7 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 			return sse(...chunks);
 		};
 
-		const stream = streamGoogleVertex(vertexModel, context, {
+		const stream = streamGoogleVertex(vertexModel, toProviderContext(context, vertexModel), {
 			project: "project",
 			location: "location",
 			fetch: fetchMock,
@@ -307,7 +317,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return response;
 		};
 
-		const stream = streamGoogleGeminiCli(cliModel, context, {
+		const stream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		});
@@ -328,7 +338,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return response;
 		};
 
-		const result = await streamGoogleGeminiCli(cliModel, context, {
+		const result = await streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		}).result();
@@ -346,7 +356,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return response;
 		};
 
-		const stream = streamGoogleGeminiCli(cliModel, context, {
+		const stream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		});
@@ -371,7 +381,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return sse(ccaChunk(""));
 		};
 
-		const stream = streamGoogleGeminiCli(cliModel, context, {
+		const stream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 			acceptEmptyResponse: true,
@@ -406,7 +416,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return response;
 		};
 
-		const stream = streamGoogleGeminiCli(cliModel, context, {
+		const stream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 			acceptEmptyResponse: true,
@@ -436,7 +446,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return withResponseUrl(response, endpoint);
 		};
 
-		const stream = streamGoogleGeminiCli(antigravityModel, context, {
+		const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			antigravityEndpointMode: "auto",
 			fetch: fetchMock,
@@ -463,7 +473,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return withResponseUrl(sse(ccaChunk("")), endpoint);
 		};
 
-		const stream = streamGoogleGeminiCli(antigravityModel, context, {
+		const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			antigravityEndpointMode: "auto",
 			acceptEmptyResponse: true,
@@ -495,7 +505,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return withResponseUrl(response, endpoint);
 		};
 
-		const stream = streamGoogleGeminiCli(antigravityModel, context, {
+		const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			antigravityEndpointMode: "auto",
 			acceptEmptyResponse: true,
@@ -526,7 +536,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return withResponseUrl(response, endpoint);
 		};
 
-		const stream = streamGoogleGeminiCli(antigravityModel, context, {
+		const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			antigravityEndpointMode: "auto",
 			fetch: fetchMock,
@@ -561,7 +571,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 				return withResponseUrl(sse(ccaChunk("")), requestedEndpoint);
 			};
 
-			const stream = streamGoogleGeminiCli(antigravityModel, context, {
+			const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				antigravityEndpointMode: mode,
 				fetch: fetchMock,
@@ -606,7 +616,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 				return withResponseUrl(sse(chunk), endpoint);
 			};
 
-			const stream = streamGoogleGeminiCli(antigravityModel, context, {
+			const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				antigravityEndpointMode: "auto",
 				fetch: fetchMock,
@@ -642,7 +652,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			);
 		};
 
-		const stream = streamGoogleGeminiCli(antigravityModel, context, {
+		const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			antigravityEndpointMode: "auto",
 			fetch: fetchMock,
@@ -666,7 +676,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			);
 		};
 
-		const stream = streamGoogleGeminiCli(antigravityModel, context, {
+		const stream = streamGoogleGeminiCli(antigravityModel, toProviderContext(context, antigravityModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			antigravityEndpointMode: "auto",
 			fetch: fetchMock,
@@ -708,7 +718,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return response;
 		};
 
-		const stream = streamGoogleGeminiCli(cliModel, context, {
+		const stream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		});
@@ -739,7 +749,7 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 			return response;
 		};
 
-		const stream = streamGoogleGeminiCli(cliModel, context, {
+		const stream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		});

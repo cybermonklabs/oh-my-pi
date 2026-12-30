@@ -6,6 +6,7 @@ import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { convertMessages as convertGoogleMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { convertResponsesInputContent } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Message, Model, ProviderFileReference, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -172,7 +173,10 @@ describe("image url parts", () => {
 		}) as FetchImpl;
 
 		const context: Context = { messages: [userMessage] };
-		await streamOpenAICompletions(model, context, { apiKey: "test", fetch: fetchImpl }).result();
+		await streamOpenAICompletions(model, toProviderContext(context, model), {
+			apiKey: "test",
+			fetch: fetchImpl,
+		}).result();
 
 		const parts = captured?.messages?.[0]?.content as Array<{ type: string; image_url?: { url: string } }>;
 		const images = parts.filter(part => part.type === "image_url");

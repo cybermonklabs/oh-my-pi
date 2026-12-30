@@ -34,6 +34,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -94,7 +95,7 @@ async function capturePayload(
 	context: Context = basicContext(),
 ): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAICompletions(model, context, {
+	streamOpenAICompletions(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: abortedSignal(),
 		onPayload: payload => resolve(payload),

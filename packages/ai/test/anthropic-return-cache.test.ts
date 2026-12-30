@@ -6,6 +6,7 @@ import type {
 	Usage as AnthropicWireUsage,
 } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Message, ProviderSessionState, StreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withEnv } from "./helpers";
@@ -621,7 +622,7 @@ function startFixture(
 		const modelId = scope === "model" ? otherMessagesModelId : messagesModelId;
 		const model = messagesModel(modelId, scope === "route" ? "/mirror" : "");
 		const before = messageBodies.length;
-		const reply = await streamAnthropic(model, context(history), {
+		const reply = await streamAnthropic(model, toProviderContext(context(history), model), {
 			...options,
 			sessionId: scope === "session" ? "other-return-cache-session" : options.sessionId,
 		}).result();
@@ -649,10 +650,14 @@ function startFixture(
 		async detour(history: Message[], turns: number) {
 			for (let turn = 1; turn <= turns; turn++) {
 				history.push(user(`Other turn ${turn}`));
-				const reply = await streamOpenAIResponses(responsesModel, context(history), {
-					...options,
-					preferWebsockets: false,
-				}).result();
+				const reply = await streamOpenAIResponses(
+					responsesModel,
+					toProviderContext(context(history), responsesModel),
+					{
+						...options,
+						preferWebsockets: false,
+					},
+				).result();
 				expect(reply.stopReason).toBe("stop");
 				expect(reply.content).toMatchObject([{ type: "text", text: replyText }]);
 				history.push(reply);

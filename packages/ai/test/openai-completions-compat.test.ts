@@ -6,6 +6,7 @@ import {
 	parseChunkUsage,
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -124,7 +125,7 @@ async function captureOpenAICompletionsPayload(
 ): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
 	const fetchMock = createMockFetch(["[DONE]"]);
-	streamOpenAICompletions(model, context, {
+	streamOpenAICompletions(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		fetch: fetchMock,
 		signal: createAbortedSignal(),
@@ -605,7 +606,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -652,7 +653,10 @@ describe("openai-completions compatibility", () => {
 			);
 		};
 		try {
-			const stream = streamOpenAICompletions(model, baseContext(), { apiKey: "test-key", fetch: fetchMock });
+			const stream = streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+				apiKey: "test-key",
+				fetch: fetchMock,
+			});
 			let initialCost: number | undefined;
 			for await (const event of stream) {
 				if (event.type === "text_delta") {
@@ -665,7 +669,7 @@ describe("openai-completions compatibility", () => {
 			expect(initialCost).toBeCloseTo(0.42, 12);
 			expect(first.timestamp).toBe(peakStart);
 			expect(first.usage.cost.total).toBeCloseTo(0.54, 12);
-			const second = await streamOpenAICompletions(model, baseContext(), {
+			const second = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 			}).result();
@@ -692,7 +696,7 @@ describe("openai-completions compatibility", () => {
 			maxTokens: 8_192,
 		} satisfies ModelSpec<"openai-completions">);
 		const toolCallId = "call_abc||gateway_state||opaque";
-		const assistant = await streamOpenAICompletions(model, baseContext(), {
+		const assistant = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: createMockFetch([
 				{
@@ -784,7 +788,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -840,7 +844,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -992,17 +996,13 @@ describe("openai-completions compatibility", () => {
 		};
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(
-			model,
-			{ ...baseContext(), tools: [readTool] },
-			{
-				apiKey: "test-key",
-				reasoning: "max",
-				signal: createAbortedSignal(),
-				onPayload: payload => resolve(payload),
-				maxTokens: 65_536,
-			},
-		);
+		streamOpenAICompletions(model, toProviderContext({ ...baseContext(), tools: [readTool] }, model), {
+			apiKey: "test-key",
+			reasoning: "max",
+			signal: createAbortedSignal(),
+			onPayload: payload => resolve(payload),
+			maxTokens: 65_536,
+		});
 		const payload = await promise;
 		const thinking = getNestedObject(payload, "thinking");
 
@@ -1030,18 +1030,14 @@ describe("openai-completions compatibility", () => {
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const fetchMock = createMockFetch(["[DONE]"]);
-		streamOpenAICompletions(
-			model,
-			{ ...baseContext(), tools: [readTool] },
-			{
-				apiKey: "test-key",
-				fetch: fetchMock,
-				reasoning: "high",
-				toolChoice: { type: "tool", name: "read" },
-				signal: createAbortedSignal(),
-				onPayload: payload => resolve(payload),
-			},
-		);
+		streamOpenAICompletions(model, toProviderContext({ ...baseContext(), tools: [readTool] }, model), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+			reasoning: "high",
+			toolChoice: { type: "tool", name: "read" },
+			signal: createAbortedSignal(),
+			onPayload: payload => resolve(payload),
+		});
 		const payload = await promise;
 		const payloadObject = toObject(payload);
 
@@ -1077,7 +1073,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -1108,7 +1104,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const stream = streamOpenAICompletions(model, baseContext(), {
+		const stream = streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		});
@@ -1146,7 +1142,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const stream = streamOpenAICompletions(model, baseContext(), {
+		const stream = streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		});
@@ -1177,7 +1173,7 @@ describe("openai-completions compatibility", () => {
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const fetchMock = createMockFetch(["[DONE]"]);
-		streamOpenAICompletions(model, baseContext(), {
+		streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			signal: createAbortedSignal(),
@@ -1221,7 +1217,7 @@ describe("openai-completions compatibility", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -1529,20 +1525,23 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "call_abc123",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -1597,20 +1596,23 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "toolu_cross_api",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "toolu_cross_api",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -1663,20 +1665,23 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "call_abc123",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -1744,21 +1749,24 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "call_abc123",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-				tools: [readTool],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+					tools: [readTool],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -1838,21 +1846,24 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "call_abc123",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-				tools: [readTool],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+					tools: [readTool],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -1892,10 +1903,13 @@ describe("kimi model detection via detectCompat", () => {
 			const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
 			streamOpenAICompletions(
 				model,
-				{
-					messages: [{ role: "user", content: "do it", timestamp: Date.now() }],
-					tools: [todoTool],
-				},
+				toProviderContext(
+					{
+						messages: [{ role: "user", content: "do it", timestamp: Date.now() }],
+						tools: [todoTool],
+					},
+					model,
+				),
 				{
 					apiKey: "test-key",
 					fetch: createMockFetch(["[DONE]"]),
@@ -2008,20 +2022,23 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "call_abc123",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -2091,20 +2108,23 @@ describe("kimi model detection via detectCompat", () => {
 		const fetchMock = createMockFetch(["[DONE]"]);
 		streamOpenAICompletions(
 			model,
-			{
-				messages: [
-					{ role: "user", content: "Summarize the README", timestamp: Date.now() },
-					priorAssistant,
-					{
-						role: "toolResult",
-						toolCallId: "call_abc123",
-						toolName: "read",
-						content: [{ type: "text", text: "# Hello\n" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "Summarize the README", timestamp: Date.now() },
+						priorAssistant,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello\n" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -2520,7 +2540,7 @@ describe("NVIDIA NIM DeepSeek special-token stripping", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -2560,7 +2580,7 @@ describe("NVIDIA NIM DeepSeek special-token stripping", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -2593,7 +2613,7 @@ describe("NVIDIA NIM DeepSeek special-token stripping", () => {
 
 		// At end-of-stream we have no way to know whether the partial is a real token,
 		// so we emit it verbatim rather than swallow legitimate text forever.
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -2630,7 +2650,7 @@ describe("NVIDIA NIM DeepSeek special-token stripping", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -2771,7 +2791,7 @@ describe("openrouterVariant request integration", () => {
 		const model = getBundledModel("openrouter", "anthropic/claude-sonnet-4") as Model<"openai-completions">;
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const fetchMock = createMockFetch(["[DONE]"]);
-		streamOpenAICompletions(model, baseContext(), {
+		streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			signal: createAbortedSignal(),
@@ -2791,7 +2811,7 @@ describe("openrouterVariant request integration", () => {
 		} as ModelSpec<"openai-completions">);
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const fetchMock = createMockFetch(["[DONE]"]);
-		streamOpenAICompletions(model, baseContext(), {
+		streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			signal: createAbortedSignal(),
@@ -2809,7 +2829,7 @@ describe("openrouterVariant request integration", () => {
 		} as ModelSpec<"openai-completions">);
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const fetchMock = createMockFetch(["[DONE]"]);
-		streamOpenAICompletions(model, baseContext(), {
+		streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			signal: createAbortedSignal(),

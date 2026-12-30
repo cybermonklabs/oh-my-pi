@@ -51,6 +51,7 @@ import {
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
+	startAssistantTurn,
 	steeringQueueState,
 	unpairedToolCallTail,
 	withEventOrder,
@@ -3806,7 +3807,8 @@ export class Agent {
 			);
 			const retainedToolCallIds = new Set(completedToolCallIds);
 			for (const { toolCallId } of bufferedCursorResults) retainedToolCallIds.add(toolCallId);
-			const errorMsg: AssistantMessage =
+			// A turn the run ends on: the partial's turn when it had one, else a turn that starts here.
+			const errorMsg: AssistantMessage = startAssistantTurn(
 				shouldEmitVisibleError && assistantPartial
 					? {
 							...assistantPartial,
@@ -3837,7 +3839,8 @@ export class Agent {
 							errorId,
 							credentialUnavailable,
 							timestamp: Date.now(),
-						};
+						},
+			);
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {

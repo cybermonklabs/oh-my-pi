@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
@@ -52,7 +53,7 @@ async function runTrailer(error: Record<string, unknown>) {
 
 	return streamDevin(
 		devinModel,
-		{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+		toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, devinModel),
 		{ apiKey: "token", fetch: fetchImpl },
 	).result();
 }

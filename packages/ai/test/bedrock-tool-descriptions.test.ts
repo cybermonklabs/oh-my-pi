@@ -7,6 +7,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -53,7 +54,10 @@ async function captureSentBody(tools: Tool[]): Promise<SentBody> {
 	}) as unknown as typeof fetch;
 
 	const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }], tools };
-	const stream = streamBedrock(model, context, { bearerToken: "test-token", fetch: fetchMock });
+	const stream = streamBedrock(model, toProviderContext(context, model), {
+		bearerToken: "test-token",
+		fetch: fetchMock,
+	});
 	void (async () => {
 		try {
 			for await (const _ of stream) {

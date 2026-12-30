@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import http2 from "node:http2";
 import * as net from "node:net";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import * as proxy from "@oh-my-pi/pi-ai/utils/proxy";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -171,7 +172,7 @@ it(
 		try {
 			const model = makeModel(runSse.server.url.toString());
 			const turn = () =>
-				streamCursor(model, context, {
+				streamCursor(model, toProviderContext(context, model), {
 					apiKey: "test-token",
 					providerRetryWait: async () => {},
 				}).result();
@@ -203,7 +204,7 @@ it(
 		try {
 			const model = makeModel(runSse.server.url.toString());
 			const turn = () =>
-				streamCursor(model, context, {
+				streamCursor(model, toProviderContext(context, model), {
 					apiKey: "test-token",
 					providerRetryWait: async () => {},
 				}).result();
@@ -229,7 +230,8 @@ it(
 		const runSse = startRunSseServer();
 		const proxied = await interceptProxiedHttp2();
 		try {
-			const result = await streamCursor(makeModel(runSse.server.url.toString()), context, {
+			const requestModel = makeModel(runSse.server.url.toString());
+			const result = await streamCursor(requestModel, toProviderContext(context, requestModel), {
 				apiKey: "test-token",
 				providerRetryWait: async () => {},
 			}).result();

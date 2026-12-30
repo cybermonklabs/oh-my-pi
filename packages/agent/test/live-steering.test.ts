@@ -12,6 +12,7 @@ import type {
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
 import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -413,7 +414,7 @@ describe("agent loop live steering", () => {
 				},
 				streamFn: (_model, context, options) => {
 					const live = options?.liveSteering;
-					return streamOpenAICodexResponses(model, context, {
+					return streamOpenAICodexResponses(model, toProviderContext(context, model), {
 						...options,
 						apiKey: key,
 						liveSteering: live && {

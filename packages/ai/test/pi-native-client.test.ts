@@ -3,7 +3,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/pi-native-server";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -178,7 +178,8 @@ describe("streamPiNative request shape", () => {
 			return fakeResponse([{ type: "done", reason: "stop", message: final }]);
 		}) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "gw-bearer",
 			fetch: fetchImpl,
 			temperature: 0.7,
@@ -256,7 +257,11 @@ describe("streamPiNative request shape", () => {
 		expect({ reports, sends }).toEqual({ reports: 1, sends: 1 });
 		const removeGuard = addModelCallGuard({ refuse: () => "held for the test" });
 		try {
-			await streamSimple(fakeModel(), baseContext, { apiKey: "gw-bearer", fetch: fetchImpl, beforeDispatch }).result();
+			await streamSimple(fakeModel(), baseContext, {
+				apiKey: "gw-bearer",
+				fetch: fetchImpl,
+				beforeDispatch,
+			}).result();
 		} finally {
 			removeGuard();
 		}
@@ -314,7 +319,8 @@ describe("streamPiNative request shape", () => {
 		}) as FetchImpl;
 
 		const controller = new AbortController();
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "gw-bearer",
 			fetch: fetchImpl,
 			signal: controller.signal,
@@ -357,7 +363,8 @@ describe("streamPiNative request shape", () => {
 			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
 		}) as FetchImpl;
 
-		await streamPiNative(fakeModel({ baseUrl: "http://llm-gateway.internal:4000///" }), baseContext, {
+		const requestModel = fakeModel({ baseUrl: "http://llm-gateway.internal:4000///" });
+		await streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 		}).result();
@@ -371,11 +378,11 @@ describe("streamPiNative request shape", () => {
 			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
 		}) as FetchImpl;
 
-		await streamPiNative(
-			fakeModel({ headers: { "x-omp-slot": "robomp-1", Authorization: "Bearer model-wins" } }),
-			baseContext,
-			{ apiKey: "options-loses", fetch: fetchImpl },
-		).result();
+		const requestModel = fakeModel({ headers: { "x-omp-slot": "robomp-1", Authorization: "Bearer model-wins" } });
+		await streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+			apiKey: "options-loses",
+			fetch: fetchImpl,
+		}).result();
 
 		const headers = captured.init?.headers as Record<string, string>;
 		expect(headers["x-omp-slot"]).toBe("robomp-1");
@@ -385,7 +392,7 @@ describe("streamPiNative request shape", () => {
 	it("throws synchronously when `baseUrl` is missing", async () => {
 		const broken = fakeModel({ baseUrl: "" as unknown as string });
 		// The promise the iterator awaits surfaces the error via `.result()`.
-		const stream = streamPiNative(broken, baseContext, { apiKey: "k" });
+		const stream = streamPiNative(broken, toProviderContext(baseContext, broken), { apiKey: "k" });
 		await expect(stream.result()).rejects.toThrow(/baseUrl/);
 	});
 });
@@ -411,7 +418,11 @@ describe("streamPiNative event flow", () => {
 		];
 		const fetchImpl: FetchImpl = (async () => fakeResponse(events)) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+			apiKey: "k",
+			fetch: fetchImpl,
+		});
 		const seen = await collectEvents(stream);
 		const result = await stream.result();
 
@@ -426,13 +437,21 @@ describe("streamPiNative event flow", () => {
 				headers: { "Content-Type": "application/json" },
 			})) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+			apiKey: "k",
+			fetch: fetchImpl,
+		});
 		await expect(stream.result()).rejects.toThrow(/no credential/);
 	});
 
 	it("falls back to plain text on a non-JSON error body", async () => {
 		const fetchImpl: FetchImpl = (async () => new Response("bad gateway", { status: 502 })) as FetchImpl;
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+			apiKey: "k",
+			fetch: fetchImpl,
+		});
 		await expect(stream.result()).rejects.toThrow(/502/);
 	});
 
@@ -440,7 +459,8 @@ describe("streamPiNative event flow", () => {
 		const fetchImpl: FetchImpl = (async () =>
 			new Response(stalledBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } })) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 			streamFirstEventTimeoutMs: 20,
@@ -460,7 +480,11 @@ describe("streamPiNative event flow", () => {
 					headers: { "Content-Type": "text/event-stream" },
 				})) as FetchImpl;
 
-			const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+			const requestModel = fakeModel();
+			const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+				apiKey: "k",
+				fetch: fetchImpl,
+			});
 
 			await expect(stream.result()).rejects.toThrow(/first event/);
 		} finally {
@@ -484,7 +508,8 @@ describe("streamPiNative event flow", () => {
 				headers: { "Content-Type": "text/event-stream" },
 			})) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 			streamFirstEventTimeoutMs: 1_000,
@@ -508,7 +533,8 @@ describe("streamPiNative event flow", () => {
 				headers: { "Content-Type": "text/event-stream" },
 			})) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 			streamFirstEventTimeoutMs: 1000,
@@ -532,7 +558,11 @@ describe("streamPiNative event flow", () => {
 		const fetchImpl: FetchImpl = (async () =>
 			new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } })) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+			apiKey: "k",
+			fetch: fetchImpl,
+		});
 		const error = await stream.result().then(
 			() => null,
 			(error: unknown) => error,
@@ -555,7 +585,8 @@ describe("streamPiNative event flow", () => {
 			return promise;
 		}) as FetchImpl;
 
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 			streamFirstEventTimeoutMs: 20,
@@ -578,7 +609,11 @@ describe("streamPiNative event flow", () => {
 				headers: { "Content-Type": "text/event-stream" },
 			})) as FetchImpl;
 
-		const result = await streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl }).result();
+		const requestModel = fakeModel();
+		const result = await streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
+			apiKey: "k",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result).toMatchObject({
 			stopReason: "error",
@@ -593,7 +628,8 @@ describe("streamPiNative event flow", () => {
 		const controller = new AbortController();
 		controller.abort(new Error("pre-aborted"));
 
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 			signal: controller.signal,
@@ -611,7 +647,8 @@ describe("streamPiNative event flow", () => {
 			return new Response(stalledBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
 		}) as FetchImpl;
 		const controller = new AbortController();
-		const stream = streamPiNative(fakeModel(), baseContext, {
+		const requestModel = fakeModel();
+		const stream = streamPiNative(requestModel, toProviderContext(baseContext, requestModel), {
 			apiKey: "k",
 			fetch: fetchImpl,
 			signal: controller.signal,

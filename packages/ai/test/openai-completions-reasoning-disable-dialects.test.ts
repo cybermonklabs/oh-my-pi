@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -75,7 +76,7 @@ function reasoningDialectModel(
 
 async function captureForcedToolPayload(model: Model<"openai-completions">): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAICompletions(model, forcedToolContext(), {
+	streamOpenAICompletions(model, toProviderContext(forcedToolContext(), model), {
 		apiKey: "test-key",
 		fetch: createMockFetch(),
 		signal: createAbortedSignal(),
@@ -94,7 +95,10 @@ describe("Chat Completions reasoning-disable conflict policy (per dialect)", () 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Summarize the README", timestamp: Date.now() }] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Summarize the README", timestamp: Date.now() }] },
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: createMockFetch(),
@@ -144,7 +148,7 @@ describe("Chat Completions reasoning-disable conflict policy (per dialect)", () 
 	it("omits reasoning fields when a non-reasoning model disables reasoning for a forced tool", async () => {
 		const model = { ...reasoningDialectModel("openai"), reasoning: false, thinking: undefined };
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(model, forcedToolContext(), {
+		streamOpenAICompletions(model, toProviderContext(forcedToolContext(), model), {
 			apiKey: "test-key",
 			fetch: createMockFetch(),
 			signal: createAbortedSignal(),
@@ -163,7 +167,7 @@ describe("Chat Completions reasoning-disable conflict policy (per dialect)", () 
 			...reasoningDialectModel("openai"),
 			thinking: { mode: "effort", efforts: [] },
 		};
-		const stream = streamOpenAICompletions(model, forcedToolContext(), {
+		const stream = streamOpenAICompletions(model, toProviderContext(forcedToolContext(), model), {
 			apiKey: "test-key",
 			fetch: createMockFetch(),
 			disableReasoning: true,
@@ -186,7 +190,7 @@ describe("Chat Completions reasoning-disable conflict policy (per dialect)", () 
 			disableReasoningOnToolChoice: true,
 		});
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(model, forcedToolContext(), {
+		streamOpenAICompletions(model, toProviderContext(forcedToolContext(), model), {
 			apiKey: "test-key",
 			fetch: createMockFetch(),
 			signal: createAbortedSignal(),

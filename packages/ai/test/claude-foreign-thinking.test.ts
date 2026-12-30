@@ -4,6 +4,7 @@ import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
 	AssistantMessage,
@@ -418,7 +419,7 @@ async function devinRequest(model: Model<"devin-agent">, messages: Message[], ro
 		requestPayload = new Uint8Array(init?.body as ArrayBuffer);
 		return new Response(new Uint8Array());
 	}) as typeof fetch;
-	await streamDevin(model, { messages }, { apiKey: "token", fetch: fetchImpl }).result();
+	await streamDevin(model, toProviderContext({ messages }, model), { apiKey: "token", fetch: fetchImpl }).result();
 	if (!requestPayload) throw new Error("Devin chat request was not captured");
 	const view = new DataView(requestPayload.buffer, requestPayload.byteOffset, requestPayload.byteLength);
 	// Connect envelope: flag byte (bit 0 = gzip), u32 length, message.

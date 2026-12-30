@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
+import { completeSimple, streamSimple, toProviderContext } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as codexAttestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import {
@@ -391,9 +391,10 @@ describe("openai-codex streaming", () => {
 				events.push({ type: "response.output_item.done", output_index: 0, item: { ...item, arguments: raw } });
 			}
 			events.push({ type: "response.completed", response: { id: "resp_1", status: "completed" } });
+			const requestModel = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 			const output = await streamOpenAICodexResponses(
-				{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
-				createCodexTestContext(),
+				requestModel,
+				toProviderContext(createCodexTestContext(), requestModel),
 				{
 					apiKey: createCodexTestToken(),
 					fetch: async () =>
@@ -431,7 +432,7 @@ describe("openai-codex streaming", () => {
 			"https://chatgpt.com/backend-api/codex/responses",
 		]) {
 			const model = { ...createCodexTestModel(baseUrl), preferWebsockets: false };
-			const result = await streamOpenAICodexResponses(model, context, {
+			const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 				apiKey: token,
 				fetch: fetchMock as FetchImpl,
 			}).result();
@@ -476,7 +477,7 @@ describe("openai-codex streaming", () => {
 			});
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: "opaque-proxy-key",
 			fetch: fetchMock,
 		}).result();
@@ -508,7 +509,7 @@ describe("openai-codex streaming", () => {
 			});
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: createCodexResidencyToken("us"),
 			fetch: fetchMock,
 		}).result();
@@ -531,7 +532,7 @@ describe("openai-codex streaming", () => {
 			});
 		};
 
-		await streamOpenAICodexResponses(model, context, {
+		await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 		}).result();
@@ -554,7 +555,7 @@ describe("openai-codex streaming", () => {
 			});
 		};
 
-		await streamOpenAICodexResponses(model, context, {
+		await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: createCodexResidencyToken("us"),
 			headers: { "x-openai-internal-codex-residency": "eu" },
 			fetch: fetchMock,
@@ -598,7 +599,7 @@ describe("openai-codex streaming", () => {
 			maxTokens: 128000,
 		});
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: "opaque-proxy-key",
 			sessionId: "opaque-ws-session",
 			providerSessionState: new Map<string, ProviderSessionState>(),
@@ -633,11 +634,16 @@ describe("openai-codex streaming", () => {
 			value: ResidencyWebSocket,
 		});
 
-		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
-			apiKey: createCodexResidencyToken("us"),
-			sessionId: "residency-ws-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		}).result();
+		const requestModel = createCodexTestModel();
+		const result = await streamOpenAICodexResponses(
+			requestModel,
+			toProviderContext(createCodexTestContext(), requestModel),
+			{
+				apiKey: createCodexResidencyToken("us"),
+				sessionId: "residency-ws-session",
+				providerSessionState: new Map<string, ProviderSessionState>(),
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(capturedHeaders?.["x-openai-internal-codex-residency"]).toBe("us");
@@ -658,7 +664,7 @@ describe("openai-codex streaming", () => {
 			});
 		});
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as unknown as typeof fetch,
 			onPayload: async payload => ({
@@ -768,7 +774,7 @@ describe("openai-codex streaming", () => {
 		const textEndContents: string[] = [];
 		const eventTypes: string[] = [];
 
-		const stream = streamOpenAICodexResponses(model, context, {
+		const stream = streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock,
 		});
@@ -798,14 +804,19 @@ describe("openai-codex streaming", () => {
 		global.WebSocket = ReplyWebSocket as unknown as typeof WebSocket;
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		try {
-			return await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
-				apiKey: createCodexTestToken(),
-				sessionId: "websocket-event",
-				providerSessionState,
-				fetch: async () => {
-					throw new Error("websocket events must not fall back to HTTP");
+			const requestModel = createCodexTestModel();
+			return await streamOpenAICodexResponses(
+				requestModel,
+				toProviderContext(createCodexTestContext(), requestModel),
+				{
+					apiKey: createCodexTestToken(),
+					sessionId: "websocket-event",
+					providerSessionState,
+					fetch: async () => {
+						throw new Error("websocket events must not fall back to HTTP");
+					},
 				},
-			}).result();
+			).result();
 		} finally {
 			for (const state of providerSessionState.values()) state.close();
 		}
@@ -1586,7 +1597,7 @@ describe("openai-codex streaming", () => {
 		const fetchMock: FetchImpl = async () =>
 			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 		}).result();
@@ -1632,7 +1643,7 @@ describe("openai-codex streaming", () => {
 		const fetchMock: FetchImpl = async () =>
 			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 		}).result();
@@ -1671,7 +1682,7 @@ describe("openai-codex streaming", () => {
 				`data: ${JSON.stringify({ type: "response.completed", response: { ...completedResponse, end_turn: endTurn } })}`,
 			].join("\n\n")}\n\n`;
 		const streamWith = (sse: string) =>
-			streamOpenAICodexResponses(model, createCodexTestContext(), {
+			streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 				apiKey: token,
 				fetch: (async () =>
 					new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl,
@@ -1716,7 +1727,7 @@ describe("openai-codex streaming", () => {
 		);
 
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -1754,7 +1765,7 @@ describe("openai-codex streaming", () => {
 			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 } } } })}`,
 		].join("\n\n")}\n\n`;
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: (async () =>
 				new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl,
@@ -1812,9 +1823,10 @@ describe("openai-codex streaming", () => {
 				{ type: "response.output_item.done", item },
 				{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
 			);
+			const requestModel = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 			const output = await streamOpenAICodexResponses(
-				{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
-				createCodexTestContext(),
+				requestModel,
+				toProviderContext(createCodexTestContext(), requestModel),
 				{
 					apiKey: createCodexTestToken(),
 					fetch: async () =>
@@ -1845,7 +1857,7 @@ describe("openai-codex streaming", () => {
 		);
 
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -1945,7 +1957,10 @@ describe("openai-codex streaming", () => {
 
 		const toolcallEnds: Array<{ contentIndex: number; name: string; argumentsJson: string }> = [];
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const aem = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock });
+		const aem = streamOpenAICodexResponses(model, toProviderContext(context, model), {
+			apiKey: token,
+			fetch: fetchMock,
+		});
 		(async () => {
 			for await (const event of aem) {
 				if (event.type !== "toolcall_end") continue;
@@ -2018,7 +2033,10 @@ describe("openai-codex streaming", () => {
 			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
 		const toolcallEnds: Array<{ contentIndex: number; name: string }> = [];
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const aem = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock });
+		const aem = streamOpenAICodexResponses(model, toProviderContext(context, model), {
+			apiKey: token,
+			fetch: fetchMock,
+		});
 		(async () => {
 			for await (const event of aem) {
 				if (event.type !== "toolcall_end") continue;
@@ -2076,7 +2094,7 @@ describe("openai-codex streaming", () => {
 		const fetchMock: FetchImpl = (async () =>
 			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -2141,7 +2159,7 @@ describe("openai-codex streaming", () => {
 		const fetchMock: FetchImpl = (async () =>
 			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -2163,7 +2181,7 @@ describe("openai-codex streaming", () => {
 		setTimeout(() => controller.abort(), 30);
 
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			signal: controller.signal,
@@ -2194,7 +2212,7 @@ describe("openai-codex streaming", () => {
 		};
 
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			signal: controller.signal,
@@ -2221,12 +2239,17 @@ describe("openai-codex streaming", () => {
 		}
 		global.WebSocket = InterruptedWebSocket as unknown as typeof WebSocket;
 		try {
-			const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
-				apiKey: createCodexTestToken(),
-				signal: controller.signal,
-				sessionId: "interrupted-websocket",
-				providerSessionState,
-			}).result();
+			const requestModel = createCodexTestModel();
+			const result = await streamOpenAICodexResponses(
+				requestModel,
+				toProviderContext(createCodexTestContext(), requestModel),
+				{
+					apiKey: createCodexTestToken(),
+					signal: controller.signal,
+					sessionId: "interrupted-websocket",
+					providerSessionState,
+				},
+			).result();
 
 			expect(result.stopReason).toBe("aborted");
 			expect(result.errorMessage).toBe("Interrupted by user");
@@ -2279,9 +2302,10 @@ describe("openai-codex streaming", () => {
 		}
 
 		global.WebSocket = BinaryPayloadWebSocket as unknown as typeof WebSocket;
+		const requestModel = createCodexTestModel("https://chatgpt.com/backend-api");
 		const result = await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
+			requestModel,
+			toProviderContext(createCodexTestContext(), requestModel),
 			{
 				apiKey: token,
 				sessionId: "ws-binary-payload-session",
@@ -2310,9 +2334,10 @@ describe("openai-codex streaming", () => {
 		global.WebSocket = ObservedWebSocket as unknown as typeof WebSocket;
 
 		const observed: Array<{ event: string | null; data: string; raw: string[] }> = [];
+		const requestModel = createCodexTestModel("https://chatgpt.com/backend-api");
 		const result = await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
+			requestModel,
+			toProviderContext(createCodexTestContext(), requestModel),
 			{
 				apiKey: token,
 				sessionId: "ws-observer-session",
@@ -2383,7 +2408,7 @@ describe("openai-codex streaming", () => {
 			...createCodexTestModel("https://chatgpt.com/backend-api"),
 			cost: { input: 1000, output: 2000, cacheRead: 500, cacheWrite: 0 },
 		};
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			sessionId: "ws-orchestration-usage-session",
 			providerSessionState: new Map<string, ProviderSessionState>(),
@@ -2428,21 +2453,18 @@ describe("openai-codex streaming", () => {
 		}
 
 		global.WebSocket = HeaderCaptureWebSocket as unknown as typeof WebSocket;
-		await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
-			{
-				apiKey: token,
-				headers: {
-					accept: "application/json",
-					"content-type": "application/json",
-					"OpenAI-Beta": "responses=experimental",
-					"openai-beta": "responses=stale",
-				},
-				sessionId: "ws-header-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
+		const requestModel = createCodexTestModel("https://chatgpt.com/backend-api");
+		await streamOpenAICodexResponses(requestModel, toProviderContext(createCodexTestContext(), requestModel), {
+			apiKey: token,
+			headers: {
+				accept: "application/json",
+				"content-type": "application/json",
+				"OpenAI-Beta": "responses=experimental",
+				"openai-beta": "responses=stale",
 			},
-		).result();
+			sessionId: "ws-header-session",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		}).result();
 
 		expect(capturedHeaders?.accept).toBeUndefined();
 		expect(capturedHeaders?.["content-type"]).toBeUndefined();
@@ -2571,9 +2593,10 @@ describe("openai-codex streaming", () => {
 		}
 
 		global.WebSocket = LiteWebSocket as unknown as typeof WebSocket;
+		const requestModel = createCodexTestModel("https://chatgpt.com/backend-api");
 		const result = await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
+			requestModel,
+			toProviderContext(createCodexTestContext(), requestModel),
 			{
 				apiKey: token,
 				sessionId: "ws-lite-session",
@@ -2721,7 +2744,10 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const streamResult = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock as FetchImpl });
+		const streamResult = streamOpenAICodexResponses(model, toProviderContext(context, model), {
+			apiKey: token,
+			fetch: fetchMock as FetchImpl,
+		});
 		let sawTextDelta = false;
 		let sawTextStart = false;
 		let sawDone = false;
@@ -2795,7 +2821,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			serviceTier: "default",
@@ -2846,7 +2872,7 @@ describe("openai-codex streaming", () => {
 		// 2.5x Standard. gpt-5.1-codex priced Fast at 2x before that rule changed.
 		const generic = buildModel({ ...spec, id: "gpt-5.1-codex" });
 		expect(generic.serviceTierCost).toEqual({ flex: 0.5, priority: 2.5 });
-		const genericResult = await streamOpenAICodexResponses(generic, context, {
+		const genericResult = await streamOpenAICodexResponses(generic, toProviderContext(context, generic), {
 			fetch: fetchMock,
 			apiKey: token,
 			serviceTier: "priority",
@@ -2890,7 +2916,7 @@ describe("openai-codex streaming", () => {
 			maxTokens: 128000,
 		});
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock,
 			apiKey: token,
 			serviceTier: "scale",
@@ -2933,10 +2959,13 @@ describe("openai-codex streaming", () => {
 
 		const result = await streamOpenAICodexResponses(
 			astra,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+				},
+				astra,
+			),
 			{ fetch: fetchMock, apiKey: createCodexTestToken(), serviceTier: "ultrafast" },
 		).result();
 		// 5 input tokens at $10/MTok * 8, 3 output at $50/MTok * 8.
@@ -2968,10 +2997,13 @@ describe("openai-codex streaming", () => {
 			expect(model.serviceTierCost?.priority).toBe(2.5);
 			const result = await streamOpenAICodexResponses(
 				model,
-				{
-					systemPrompt: ["You are a helpful assistant."],
-					messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-				},
+				toProviderContext(
+					{
+						systemPrompt: ["You are a helpful assistant."],
+						messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+					},
+					model,
+				),
 				{
 					fetch: async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
 					apiKey: createCodexTestToken(),
@@ -3009,10 +3041,13 @@ describe("openai-codex streaming", () => {
 		});
 		const result = await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+				},
+				model,
+			),
 			{
 				fetch: async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
 				apiKey: createCodexTestToken(),
@@ -3083,7 +3118,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -3119,7 +3154,7 @@ describe("openai-codex streaming", () => {
 		});
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 		}).result();
@@ -3168,7 +3203,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -3226,7 +3261,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			fetch: fetchMock as FetchImpl,
 		}).result();
@@ -3431,7 +3466,7 @@ describe("openai-codex streaming", () => {
 		};
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 
-		const resultPromise = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const resultPromise = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 			streamFirstEventTimeoutMs: 10,
@@ -3465,7 +3500,7 @@ describe("openai-codex streaming", () => {
 			});
 		};
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			streamFirstEventTimeoutMs: 10,
@@ -3488,7 +3523,7 @@ describe("openai-codex streaming", () => {
 			return createStalledErrorResponse(200, signal);
 		};
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			streamFirstEventTimeoutMs: 10,
@@ -3518,7 +3553,7 @@ describe("openai-codex streaming", () => {
 			return createStalledErrorResponse(200, signal);
 		};
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			signal: callerAbort.signal,
@@ -3548,7 +3583,7 @@ describe("openai-codex streaming", () => {
 		};
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 
-		const resultPromise = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const resultPromise = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 			signal: callerAbort.signal,
@@ -3601,7 +3636,7 @@ describe("openai-codex streaming", () => {
 					"The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
 				);
 			};
-			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 				apiKey: token,
 				fetch: fetchMock,
 				codexSseMaxAttempts: value,
@@ -3622,7 +3657,7 @@ describe("openai-codex streaming", () => {
 			throw Object.assign(new TypeError("getaddrinfo ETIMEOUT chatgpt.com"), { code: "ETIMEOUT" });
 		};
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 			codexSseMaxAttempts: 1,
@@ -3654,7 +3689,7 @@ describe("openai-codex streaming", () => {
 		};
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 
-		const resultPromise = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const resultPromise = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: token,
 			fetch: fetchMock,
 			signal: controller.signal,
@@ -3764,7 +3799,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const streamResult = streamOpenAICodexResponses(model, context, {
+		const streamResult = streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: token,
 			sessionId,
 			fetch: fetchMock as FetchImpl,
@@ -3801,7 +3836,7 @@ describe("openai-codex streaming", () => {
 			return new Response("not found", { status: 404 });
 		});
 
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId,
@@ -3813,7 +3848,7 @@ describe("openai-codex streaming", () => {
 		expect(capturedHeaders?.get("x-client-request-id")).toBe(sessionId);
 		expect(capturedBody?.prompt_cache_key).toBe(promptCacheKey);
 
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId,
@@ -3841,7 +3876,7 @@ describe("openai-codex streaming", () => {
 			});
 		});
 
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: createCodexTestToken(),
 			sessionId: "main-session:side:1",
@@ -3858,11 +3893,11 @@ describe("openai-codex streaming", () => {
 	it("applies cache retention resolution to direct Codex request body construction", async () => {
 		const model = createCodexTestModel();
 		const context = createCodexTestContext();
-		const disabledPromptKey = await buildTransformedCodexRequestBody(model, context, {
+		const disabledPromptKey = await buildTransformedCodexRequestBody(model, toProviderContext(context, model), {
 			promptCacheKey: "disabled-cache",
 			cacheRetention: "none",
 		});
-		const disabledSession = await buildTransformedCodexRequestBody(model, context, {
+		const disabledSession = await buildTransformedCodexRequestBody(model, toProviderContext(context, model), {
 			sessionId: "disabled-session",
 			cacheRetention: "none",
 		});
@@ -3871,10 +3906,10 @@ describe("openai-codex streaming", () => {
 		expect(disabledSession.prompt_cache_key).toBeUndefined();
 
 		await withEnv({ PI_CACHE_RETENTION: "none" }, async () => {
-			const disabledEnvironment = await buildTransformedCodexRequestBody(model, context, {
+			const disabledEnvironment = await buildTransformedCodexRequestBody(model, toProviderContext(context, model), {
 				sessionId: "environment-session",
 			});
-			const explicitShort = await buildTransformedCodexRequestBody(model, context, {
+			const explicitShort = await buildTransformedCodexRequestBody(model, toProviderContext(context, model), {
 				promptCacheKey: "explicit-cache",
 				cacheRetention: "short",
 			});
@@ -3908,7 +3943,7 @@ describe("openai-codex streaming", () => {
 			return new Response("not found", { status: 404 });
 		});
 
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			temperature: 0.2,
@@ -4020,7 +4055,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const streamResult = streamOpenAICodexResponses(model, context, {
+		const streamResult = streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			reasoning: "minimal",
@@ -4112,7 +4147,10 @@ describe("openai-codex streaming", () => {
 		};
 
 		// No sessionId provided
-		const streamResult = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock as FetchImpl });
+		const streamResult = streamOpenAICodexResponses(model, toProviderContext(context, model), {
+			apiKey: token,
+			fetch: fetchMock as FetchImpl,
+		});
 		await streamResult.result();
 	});
 
@@ -4174,7 +4212,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const streamResult = streamOpenAICodexResponses(model, context, {
+		const streamResult = streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-session",
@@ -4350,7 +4388,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-fatal-fallback-session",
@@ -4359,7 +4397,7 @@ describe("openai-codex streaming", () => {
 		expect(result.role).toBe("assistant");
 		expect(constructorCount).toBe(1);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
-		const compacted = await streamOpenAICodexResponses(model, context, {
+		const compacted = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-fatal-fallback-session",
@@ -4485,20 +4523,24 @@ describe("openai-codex streaming", () => {
 			phase: "mid_turn",
 			strategy: "memento",
 		};
-		const first = await streamOpenAICodexResponses(websocketModel, context, {
+		const first = await streamOpenAICodexResponses(websocketModel, toProviderContext(context, websocketModel), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-handshake-session",
 			providerSessionState,
 		}).result();
 		expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
-		const isolatedSuccess = await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-handshake-session",
-			providerSessionState,
-			codexCompaction: midTurnCompaction,
-		}).result();
+		const isolatedSuccess = await streamOpenAICodexResponses(
+			websocketModel,
+			toProviderContext(createCodexTestContext(), websocketModel),
+			{
+				fetch: fetchMock as FetchImpl,
+				apiKey: token,
+				sessionId: "ws-handshake-session",
+				providerSessionState,
+				codexCompaction: midTurnCompaction,
+			},
+		).result();
 		expect(isolatedSuccess.stopReason).toBe("stop");
 		expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
 		expect(websocketInstances[1]?.readyState).toBe(MockWebSocket.CLOSED);
@@ -4509,20 +4551,24 @@ describe("openai-codex streaming", () => {
 			sessionId: "ws-handshake-session",
 			compaction: midTurnCompaction,
 		});
-		const isolatedFailure = await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-handshake-session",
-			providerSessionState,
-			codexCompaction: {
-				operationId: "isolated-failure",
-				trigger: "auto",
-				reason: "context_limit",
-				implementation: "responses",
-				phase: "mid_turn",
-				strategy: "memento",
+		const isolatedFailure = await streamOpenAICodexResponses(
+			websocketModel,
+			toProviderContext(createCodexTestContext(), websocketModel),
+			{
+				fetch: fetchMock as FetchImpl,
+				apiKey: token,
+				sessionId: "ws-handshake-session",
+				providerSessionState,
+				codexCompaction: {
+					operationId: "isolated-failure",
+					trigger: "auto",
+					reason: "context_limit",
+					implementation: "responses",
+					phase: "mid_turn",
+					strategy: "memento",
+				},
 			},
-		}).result();
+		).result();
 		expect(isolatedFailure.stopReason).toBe("error");
 		expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
 		expect(websocketInstances[2]?.readyState).toBe(MockWebSocket.CLOSED);
@@ -4560,7 +4606,7 @@ describe("openai-codex streaming", () => {
 				},
 			],
 		};
-		await streamOpenAICodexResponses(sseModel, followUp, {
+		await streamOpenAICodexResponses(sseModel, toProviderContext(followUp, sseModel), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-handshake-session",
@@ -4665,13 +4711,13 @@ describe("openai-codex streaming", () => {
 		};
 
 		try {
-			await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
+			await streamOpenAICodexResponses(websocketModel, toProviderContext(createCodexTestContext(), websocketModel), {
 				apiKey: token,
 				fetch: fetchMock as FetchImpl,
 				sessionId,
 				providerSessionState,
 			}).result();
-			await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
+			await streamOpenAICodexResponses(websocketModel, toProviderContext(createCodexTestContext(), websocketModel), {
 				apiKey: token,
 				fetch: fetchMock as FetchImpl,
 				sessionId,
@@ -4701,10 +4747,13 @@ describe("openai-codex streaming", () => {
 			});
 			await streamOpenAICodexResponses(
 				sseModel,
-				{
-					systemPrompt: ["You are a helpful assistant."],
-					messages: [{ role: "user", content: "Continue after compaction", timestamp: Date.now() }],
-				},
+				toProviderContext(
+					{
+						systemPrompt: ["You are a helpful assistant."],
+						messages: [{ role: "user", content: "Continue after compaction", timestamp: Date.now() }],
+					},
+					sseModel,
+				),
 				{
 					apiKey: token,
 					fetch: fetchMock as FetchImpl,
@@ -4787,7 +4836,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		};
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			serviceTier: "priority",
@@ -4860,10 +4909,13 @@ describe("openai-codex streaming", () => {
 		});
 		const result = await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+				},
+				model,
+			),
 			{
 				fetch: fetchMock as FetchImpl,
 				apiKey: createCodexTestToken(),
@@ -4937,7 +4989,11 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [{ role: "user", content: "First question", timestamp: startedAt }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, baseOptions).result();
+		const firstResponse = await streamOpenAICodexResponses(
+			model,
+			toProviderContext(firstContext, model),
+			baseOptions,
+		).result();
 		const secondContext: Context = {
 			systemPrompt: firstContext.systemPrompt,
 			messages: [
@@ -4946,7 +5002,7 @@ describe("openai-codex streaming", () => {
 				{ role: "user", content: "Second question", timestamp: startedAt + 1 },
 			],
 		};
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResponse = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			...baseOptions,
 			serviceTier: "priority",
 		}).result();
@@ -4958,7 +5014,7 @@ describe("openai-codex streaming", () => {
 				{ role: "user", content: "Third question", timestamp: startedAt + 2 },
 			],
 		};
-		await streamOpenAICodexResponses(model, thirdContext, baseOptions).result();
+		await streamOpenAICodexResponses(model, toProviderContext(thirdContext, model), baseOptions).result();
 
 		expect(fetchMock).not.toHaveBeenCalled();
 		expect(sentRequests).toHaveLength(3);
@@ -5050,7 +5106,7 @@ describe("openai-codex streaming", () => {
 					],
 				};
 			}
-			const response = await streamOpenAICodexResponses(model, context, {
+			const response = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 				...baseOptions,
 				...(serviceTier ? { serviceTier } : {}),
 			}).result();
@@ -5081,7 +5137,8 @@ describe("openai-codex streaming", () => {
 
 		// A Codex model that does not advertise the tier never receives it.
 		sentRequests.length = 0;
-		await streamOpenAICodexResponses(buildModel({ ...spec, serviceTiers: ["priority"] }), context, {
+		const requestModel = buildModel({ ...spec, serviceTiers: ["priority"] });
+		await streamOpenAICodexResponses(requestModel, toProviderContext(context, requestModel), {
 			...baseOptions,
 			sessionId: "ws-ultrafast-unadvertised",
 			serviceTier: "ultrafast",
@@ -5148,7 +5205,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant.", "Use concise answers."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
+		const firstResponse = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-delta-session",
@@ -5163,7 +5220,7 @@ describe("openai-codex streaming", () => {
 				{ role: "user", content: "Second question", timestamp: Date.now() },
 			],
 		};
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResponse = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-delta-session",
@@ -5371,15 +5428,18 @@ describe("openai-codex streaming", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
 		const firstResponse = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
+			toProviderContext({ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] }, model),
 			options,
 		).result();
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -5472,7 +5532,7 @@ describe("openai-codex streaming", () => {
 
 		const firstResponse = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
+			toProviderContext({ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] }, model),
 			options,
 		).result();
 		const toolCall = firstResponse.content.find(
@@ -5491,10 +5551,13 @@ describe("openai-codex streaming", () => {
 
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [firstUser, firstResponse, toolResult],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [firstUser, firstResponse, toolResult],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -5589,7 +5652,7 @@ describe("openai-codex streaming", () => {
 
 		const firstResponse = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
+			toProviderContext({ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] }, model),
 			options,
 		).result();
 		const toolCall = firstResponse.content.find(
@@ -5609,10 +5672,13 @@ describe("openai-codex streaming", () => {
 
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [firstUser, firstResponse, toolResult],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [firstUser, firstResponse, toolResult],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -5653,7 +5719,7 @@ describe("openai-codex streaming", () => {
 		global.WebSocket = NonReplayableResponseWebSocket as unknown as typeof WebSocket;
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: vi.fn(async () => {
 				throw new Error("SSE fallback should not be called");
@@ -5738,7 +5804,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const first = await streamOpenAICodexResponses(model, firstContext, {
+		const first = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-stale-frame-session",
@@ -5752,7 +5818,7 @@ describe("openai-codex streaming", () => {
 				{ role: "user", content: "Second question", timestamp: Date.now() },
 			],
 		};
-		const second = await streamOpenAICodexResponses(model, secondContext, {
+		const second = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-stale-frame-session",
@@ -5814,7 +5880,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
+		const firstResponse = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-hook-session",
@@ -5831,7 +5897,7 @@ describe("openai-codex streaming", () => {
 				{ role: "user", content: "Second question", timestamp: Date.now() },
 			],
 		};
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResponse = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-hook-session",
@@ -5861,7 +5927,7 @@ describe("openai-codex streaming", () => {
 				{ role: "user", content: "Third question", timestamp: Date.now() },
 			],
 		};
-		await streamOpenAICodexResponses(model, thirdContext, {
+		await streamOpenAICodexResponses(model, toProviderContext(thirdContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-hook-session",
@@ -5950,7 +6016,7 @@ describe("openai-codex streaming", () => {
 		};
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: ["Initial instructions"], messages: [firstUser] },
+			toProviderContext({ systemPrompt: ["Initial instructions"], messages: [firstUser] }, model),
 			options,
 		).result();
 		const toolCall = first.content.find(
@@ -5967,10 +6033,13 @@ describe("openai-codex streaming", () => {
 
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["Changed instructions force a full-context replay"],
-				messages: [firstUser, first, toolResult],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Changed instructions force a full-context replay"],
+					messages: [firstUser, first, toolResult],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -6052,7 +6121,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
+		const firstResponse = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-expired-previous-response-session",
@@ -6067,7 +6136,7 @@ describe("openai-codex streaming", () => {
 			],
 		};
 
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResponse = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-expired-previous-response-session",
@@ -6183,7 +6252,11 @@ describe("openai-codex streaming", () => {
 			sessionId: `ws-${code}-continuation-session`,
 			providerSessionState,
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, options).result();
+		const firstResponse = await streamOpenAICodexResponses(
+			model,
+			toProviderContext(firstContext, model),
+			options,
+		).result();
 		const secondContext: Context = {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [
@@ -6193,7 +6266,11 @@ describe("openai-codex streaming", () => {
 			],
 		};
 
-		const rejectedResponse = await streamOpenAICodexResponses(model, secondContext, options).result();
+		const rejectedResponse = await streamOpenAICodexResponses(
+			model,
+			toProviderContext(secondContext, model),
+			options,
+		).result();
 		expect(rejectedResponse.stopReason).toBe("error");
 		expect(rejectedResponse.errorMessage).toContain(code);
 		if (emitPartialResponse) {
@@ -6202,7 +6279,11 @@ describe("openai-codex streaming", () => {
 			expect(rejectedResponse.content).toHaveLength(0);
 		}
 
-		const retriedResponse = await streamOpenAICodexResponses(model, secondContext, options).result();
+		const retriedResponse = await streamOpenAICodexResponses(
+			model,
+			toProviderContext(secondContext, model),
+			options,
+		).result();
 		expect(retriedResponse.stopReason).toBe("stop");
 		expect(fetchMock).not.toHaveBeenCalled();
 		expect(sentRequests).toHaveLength(3);
@@ -6279,7 +6360,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
+		const firstResponse = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-proxy-stale-anchor-session",
@@ -6294,7 +6375,7 @@ describe("openai-codex streaming", () => {
 			],
 		};
 
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResponse = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-proxy-stale-anchor-session",
@@ -6395,7 +6476,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
+		const firstResponse = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-native-turn-inflight-session",
@@ -6410,7 +6491,7 @@ describe("openai-codex streaming", () => {
 			],
 		};
 
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResponse = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-native-turn-inflight-session",
@@ -6494,7 +6575,7 @@ describe("openai-codex streaming", () => {
 		});
 		const controller = new AbortController();
 		setTimeout(() => controller.abort(), 30);
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-idle-timeout-session",
@@ -6561,7 +6642,7 @@ describe("openai-codex streaming", () => {
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-no-progress-session",
@@ -6631,7 +6712,7 @@ describe("openai-codex streaming", () => {
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-whitespace-arguments-session",
@@ -6731,7 +6812,7 @@ describe("openai-codex streaming", () => {
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-whitespace-recovery-session",
@@ -6814,7 +6895,7 @@ describe("openai-codex streaming", () => {
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-whitespace-custom-input-session",
@@ -6858,7 +6939,7 @@ describe("openai-codex streaming", () => {
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-eager-close-session",
@@ -6908,7 +6989,7 @@ describe("openai-codex streaming", () => {
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-connection-limit-toolcall-session",
@@ -6980,7 +7061,7 @@ describe("openai-codex streaming", () => {
 			return joined;
 		});
 		try {
-			const streamResult = streamOpenAICodexResponses(model, createCodexTestContext(), {
+			const streamResult = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 				fetch: fetchMock as FetchImpl,
 				apiKey: token,
 				sessionId: "ws-join-session",
@@ -7051,7 +7132,7 @@ describe("openai-codex streaming", () => {
 		global.WebSocket = PostDoneWhitespaceWebSocket as unknown as typeof WebSocket;
 
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-post-done-whitespace-session",
@@ -7161,7 +7242,7 @@ describe("openai-codex streaming", () => {
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		const firstResult = await streamOpenAICodexResponses(model, firstContext, {
+		const firstResult = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-abort-reset-session",
@@ -7173,7 +7254,7 @@ describe("openai-codex streaming", () => {
 		const abortSecondRequest = () => {
 			secondAbortController.abort();
 		};
-		const secondResult = await streamOpenAICodexResponses(model, secondContext, {
+		const secondResult = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-abort-reset-session",
@@ -7182,7 +7263,7 @@ describe("openai-codex streaming", () => {
 		}).result();
 		expect(secondResult.stopReason).toBe("aborted");
 
-		const thirdResult = await streamOpenAICodexResponses(model, thirdContext, {
+		const thirdResult = await streamOpenAICodexResponses(model, toProviderContext(thirdContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-abort-reset-session",
@@ -7256,10 +7337,13 @@ describe("openai-codex streaming", () => {
 		});
 		const result = await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+				},
+				model,
+			),
 			{
 				fetch: fetchMock as FetchImpl,
 				apiKey: token,
@@ -7355,19 +7439,19 @@ describe("openai-codex streaming", () => {
 		};
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		await streamOpenAICodexResponses(websocketModel, firstContext, {
+		await streamOpenAICodexResponses(websocketModel, toProviderContext(firstContext, websocketModel), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-diverged-session",
 			providerSessionState,
 		}).result();
-		await streamOpenAICodexResponses(websocketModel, secondContext, {
+		await streamOpenAICodexResponses(websocketModel, toProviderContext(secondContext, websocketModel), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-diverged-session",
 			providerSessionState,
 		}).result();
-		await streamOpenAICodexResponses(sseModel, secondContext, {
+		await streamOpenAICodexResponses(sseModel, toProviderContext(secondContext, sseModel), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-diverged-session",
@@ -7455,13 +7539,13 @@ describe("openai-codex streaming", () => {
 			],
 		};
 
-		await streamOpenAICodexResponses(model, firstContext, {
+		await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-reuse-session",
 			providerSessionState,
 		}).result();
-		await streamOpenAICodexResponses(model, secondContext, {
+		await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-reuse-session",
@@ -7580,9 +7664,17 @@ describe("openai-codex streaming", () => {
 				providerSessionState,
 			};
 
-			const firstResult = streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+			const firstResult = streamOpenAICodexResponses(
+				model,
+				toProviderContext(createCodexTestContext(), model),
+				options,
+			).result();
 			if (start === "while the first streams") await firstSent.promise;
-			const secondResult = streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+			const secondResult = streamOpenAICodexResponses(
+				model,
+				toProviderContext(createCodexTestContext(), model),
+				options,
+			).result();
 			await firstSent.promise;
 			// The request that lost the socket finishes on its own; then let any close
 			// it triggered reach the socket before the held response completes.
@@ -7644,7 +7736,7 @@ describe("openai-codex streaming", () => {
 		global.WebSocket = StaleOpenWebSocket as unknown as typeof WebSocket;
 		const model = createCodexTestModel("https://chatgpt.com/backend-api");
 		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: createCodexTestToken(),
 			sessionId: "ws-close-error-session",
@@ -7723,7 +7815,11 @@ describe("openai-codex streaming", () => {
 			providerSessionState,
 		};
 
-		const first = await streamOpenAICodexResponses(model, { systemPrompt, messages: [firstUser] }, options).result();
+		const first = await streamOpenAICodexResponses(
+			model,
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
+			options,
+		).result();
 		const toolCall = first.content.find(
 			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
 		);
@@ -7738,7 +7834,7 @@ describe("openai-codex streaming", () => {
 		// Tool-loop follow-ups within the same turn replay the first captured turn state.
 		const second = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt, messages: [firstUser, first, toolResult] },
+			toProviderContext({ systemPrompt, messages: [firstUser, first, toolResult] }, model),
 			options,
 		).result();
 		const secondToolCall = second.content.find(
@@ -7754,24 +7850,27 @@ describe("openai-codex streaming", () => {
 		};
 		const third = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt, messages: [firstUser, first, toolResult, second, secondToolResult] },
+			toProviderContext({ systemPrompt, messages: [firstUser, first, toolResult, second, secondToolResult] }, model),
 			options,
 		).result();
 		// A new user turn starts without it, even though later responses returned other values.
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [
-					firstUser,
-					first,
-					toolResult,
-					second,
-					secondToolResult,
-					third,
-					{ role: "user" as const, content: "Next task", timestamp: Date.now() + 1 },
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [
+						firstUser,
+						first,
+						toolResult,
+						second,
+						secondToolResult,
+						third,
+						{ role: "user" as const, content: "Next task", timestamp: Date.now() + 1 },
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -7842,7 +7941,7 @@ describe("openai-codex streaming", () => {
 			const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
 			const first = await streamOpenAICodexResponses(
 				firstModel,
-				{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
+				toProviderContext({ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] }, firstModel),
 				{
 					apiKey: firstApiKey,
 					fetch: fetchMock as FetchImpl,
@@ -7856,21 +7955,24 @@ describe("openai-codex streaming", () => {
 			);
 			await streamOpenAICodexResponses(
 				variant.model,
-				{
-					systemPrompt: ["You are a helpful assistant."],
-					messages: [
-						firstUser,
-						first,
-						{
-							role: "toolResult",
-							toolCallId: toolCall!.id,
-							toolName: toolCall!.name,
-							content: [{ type: "text", text: "file contents" }],
-							isError: false,
-							timestamp: Date.now(),
-						},
-					],
-				},
+				toProviderContext(
+					{
+						systemPrompt: ["You are a helpful assistant."],
+						messages: [
+							firstUser,
+							first,
+							{
+								role: "toolResult",
+								toolCallId: toolCall!.id,
+								toolName: toolCall!.name,
+								content: [{ type: "text", text: "file contents" }],
+								isError: false,
+								timestamp: Date.now(),
+							},
+						],
+					},
+					variant.model,
+				),
 				{
 					apiKey: variant.apiKey,
 					fetch: fetchMock as FetchImpl,
@@ -7921,7 +8023,7 @@ describe("openai-codex streaming", () => {
 		};
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
+			toProviderContext({ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] }, model),
 			options,
 		).result();
 		const toolCall = first.content.find(
@@ -7935,7 +8037,7 @@ describe("openai-codex streaming", () => {
 			phase: "standalone_turn",
 			strategy: "memento",
 		};
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			...options,
 			codexCompaction: standalone,
 		}).result();
@@ -7946,21 +8048,24 @@ describe("openai-codex streaming", () => {
 		});
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [
-					firstUser,
-					first,
-					{
-						role: "toolResult",
-						toolCallId: toolCall!.id,
-						toolName: toolCall!.name,
-						content: [{ type: "text", text: "file contents" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [
+						firstUser,
+						first,
+						{
+							role: "toolResult",
+							toolCallId: toolCall!.id,
+							toolName: toolCall!.name,
+							content: [{ type: "text", text: "file contents" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -8000,7 +8105,7 @@ describe("openai-codex streaming", () => {
 		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
+			toProviderContext({ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] }, model),
 			options,
 		).result();
 		const toolCall = first.content.find(
@@ -8027,21 +8132,24 @@ describe("openai-codex streaming", () => {
 		// replay the previous turn's sticky token.
 		await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [
-					firstUser,
-					first,
-					{
-						role: "toolResult",
-						toolCallId: toolCall!.id,
-						toolName: toolCall!.name,
-						content: [{ type: "text", text: "file contents" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant."],
+					messages: [
+						firstUser,
+						first,
+						{
+							role: "toolResult",
+							toolCallId: toolCall!.id,
+							toolName: toolCall!.name,
+							content: [{ type: "text", text: "file contents" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 
@@ -8101,7 +8209,11 @@ describe("openai-codex streaming", () => {
 			providerSessionState,
 		};
 
-		const first = await streamOpenAICodexResponses(model, { systemPrompt, messages: [firstUser] }, options).result();
+		const first = await streamOpenAICodexResponses(
+			model,
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
+			options,
+		).result();
 		const toolCall = first.content.find(
 			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
 		);
@@ -8116,7 +8228,7 @@ describe("openai-codex streaming", () => {
 		// The within-turn follow-up replays the turn state captured from the event.
 		await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt, messages: [firstUser, first, toolResult] },
+			toProviderContext({ systemPrompt, messages: [firstUser, first, toolResult] }, model),
 			options,
 		).result();
 
@@ -8189,7 +8301,7 @@ describe("openai-codex streaming", () => {
 			],
 		};
 
-		const first = await streamOpenAICodexResponses(model, firstContext, {
+		const first = await streamOpenAICodexResponses(model, toProviderContext(firstContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-stale-frame-session",
@@ -8197,7 +8309,7 @@ describe("openai-codex streaming", () => {
 		}).result();
 		expect(first.stopReason).toBe("stop");
 
-		const second = await streamOpenAICodexResponses(model, secondContext, {
+		const second = await streamOpenAICodexResponses(model, toProviderContext(secondContext, model), {
 			fetch: fetchMock as FetchImpl,
 			apiKey: token,
 			sessionId: "ws-stale-frame-session",
@@ -8288,7 +8400,7 @@ describe("openai-codex streaming", () => {
 				messages: [{ role: "user", content: "Remember the original question", timestamp: Date.now() }],
 			};
 			try {
-				const first = await streamOpenAICodexResponses(model, context, options).result();
+				const first = await streamOpenAICodexResponses(model, toProviderContext(context, model), options).result();
 				expect(first.stopReason).toBe("stop");
 				context.messages.push(first, { role: "user", content: "Continue", timestamp: Date.now() + 1 });
 				if (mode === "closed") {
@@ -8299,7 +8411,7 @@ describe("openai-codex streaming", () => {
 					options.apiKey = options.apiKey.replace("aaa.", "refreshed.");
 				}
 				const observedPayloads: Array<Record<string, unknown>> = [];
-				const second = await streamOpenAICodexResponses(model, context, {
+				const second = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 					...options,
 					onPayload: payload => {
 						observedPayloads.push(structuredClone(payload as Record<string, unknown>));
@@ -8320,7 +8432,7 @@ describe("openai-codex streaming", () => {
 				expect(statsAfterReconnect?.lastTurn?.request.canAppendBeforeRequest).toBe(false);
 
 				context.messages.push(second, { role: "user", content: "Follow up", timestamp: Date.now() + 2 });
-				const third = await streamOpenAICodexResponses(model, context, options).result();
+				const third = await streamOpenAICodexResponses(model, toProviderContext(context, model), options).result();
 				expect(third.stopReason).toBe("stop");
 				expect(sockets).toHaveLength(2);
 				expect(sentRequests[2]?.previous_response_id).toBe("resp_2");
@@ -8369,9 +8481,9 @@ describe("openai-codex streaming", () => {
 				messages: [{ role: "user", content: "Turn one question", timestamp: Date.now() }],
 			};
 			try {
-				const first = await streamOpenAICodexResponses(model, context, options).result();
+				const first = await streamOpenAICodexResponses(model, toProviderContext(context, model), options).result();
 				context.messages.push(first, { role: "user", content: "Turn two question", timestamp: Date.now() + 1 });
-				const second = await streamOpenAICodexResponses(model, context, {
+				const second = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 					...options,
 					onPayload: payload => {
 						const next = { ...(payload as Record<string, unknown>) };
@@ -8450,7 +8562,7 @@ describe("openai-codex streaming", () => {
 			let prewarmedDuringOnPayload = false;
 			const turnPromise = streamOpenAICodexResponses(
 				model,
-				{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+				toProviderContext({ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] }, model),
 				{
 					apiKey: token,
 					sessionId: "ws-prewarm-routing-change",
@@ -8537,7 +8649,7 @@ describe("openai-codex streaming", () => {
 		try {
 			const turnPromise = streamOpenAICodexResponses(
 				model,
-				{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+				toProviderContext({ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] }, model),
 				options,
 			).result();
 			await constructed.promise;
@@ -8600,20 +8712,23 @@ describe("openai-codex SSE statelessness", () => {
 		const firstUser = { role: "user" as const, content: "First question", timestamp: Date.now() };
 		const firstResponse = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt, messages: [firstUser] },
+			toProviderContext({ systemPrompt, messages: [firstUser] }, model),
 			options,
 		).result();
 		expect(firstResponse.stopReason).toBe("stop");
 		const secondResponse = await streamOpenAICodexResponses(
 			model,
-			{
-				systemPrompt,
-				messages: [
-					firstUser,
-					firstResponse,
-					{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt,
+					messages: [
+						firstUser,
+						firstResponse,
+						{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
+					],
+				},
+				model,
+			),
 			options,
 		).result();
 		expect(secondResponse.stopReason).toBe("stop");

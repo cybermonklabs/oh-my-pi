@@ -10,6 +10,7 @@ import type {
 	GeminiNativeContentPayload,
 	Message,
 	Model,
+	ProviderContext,
 	StreamOptions,
 	Tool,
 	ToolCall,
@@ -24,6 +25,7 @@ import {
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
 import { dereferenceJsonSchema, normalizeSchemaForFactoryDroid, toolWireSchema } from "../../utils/schema";
+import { keepProviderTurnCredential, providerRequestContext } from "../../provider-context";
 import {
 	extractGoogleErrorMessage,
 	FunctionCallOrder,
@@ -206,9 +208,12 @@ export function adoptFactoryReplay(
 		: message.providerPayload?.type === "geminiNativeContent"
 			? undefined
 			: message.providerPayload;
-	return googleOrigin
+	const adopted = googleOrigin
 		? { ...message, content, providerPayload, api: model.api, provider: model.provider, model: model.id }
 		: { ...message, content, providerPayload };
+	// The projection keeps a turn's credential id beside it, not on it: the adopted copy keeps it beside itself too.
+	keepProviderTurnCredential(message, adopted);
+	return adopted;
 }
 
 /**
@@ -384,11 +389,16 @@ export interface FactoryDroidGeminiOptions extends StreamOptions {
 	requestPolicy?: Pick<RequestPolicy, "googleOmitSampling" | "googlePinMaxOutputTokens" | "googleNativeReplay">;
 }
 
+/**
+ * A Factory Droid request to a Gemini model. Like every provider entry, it takes the provider-only context and
+ * projects it again here.
+ */
 export function streamFactoryDroidGemini(
 	model: Model<"factory-droid-agent">,
-	context: Context,
+	providerContext: ProviderContext,
 	options: FactoryDroidGeminiOptions,
 ): AssistantMessageEventStream {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {

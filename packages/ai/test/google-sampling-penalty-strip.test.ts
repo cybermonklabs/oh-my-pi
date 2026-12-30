@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -65,7 +65,13 @@ describe("Google transports drop Gemini-unsupported sampling fields (#12784)", (
 			body = JSON.parse(String(init?.body ?? "{}"));
 			return sseStop();
 		};
-		await drain(streamGoogle(geminiModel, context, { apiKey: "k", fetch, ...sampling }));
+		await drain(
+			streamGoogle(geminiModel, toProviderContext(context, geminiModel), {
+				apiKey: "k",
+				fetch,
+				...sampling,
+			}),
+		);
 		const gen = body.generationConfig as Record<string, unknown>;
 		expect(gen.repetitionPenalty).toBeUndefined();
 		expect(gen.minP).toBeUndefined();

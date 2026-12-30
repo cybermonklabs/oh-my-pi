@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { Effort, type Context } from "@oh-my-pi/pi-ai";
+import { Effort, type Context, toProviderContext } from "@oh-my-pi/pi-ai";
 import {
 	clearGitLabDuoDirectAccessCache,
 	getGitLabDuoModels,
@@ -69,7 +69,7 @@ describe("GitLab Duo reasoning-off dispatch", () => {
 		let payload: { max_tokens?: number; thinking?: { type?: string } } | undefined;
 		const controller = new AbortController();
 
-		await streamGitLabDuo(model, context, {
+		await streamGitLabDuo(model, toProviderContext(context, model), {
 			apiKey: "gitlab-thinking-token",
 			maxTokens: 32,
 			reasoning: Effort.Medium,
@@ -115,7 +115,7 @@ describe("GitLab Duo reasoning-off dispatch", () => {
 		};
 
 		const completionsSpy = spyOn(registerBuiltins, "streamOpenAICompletions");
-		await streamGitLabDuo(completionsModel, context, {
+		await streamGitLabDuo(completionsModel, toProviderContext(context, completionsModel), {
 			apiKey: "gitlab-thinking-token",
 			reasoning: Effort.Medium,
 			disableReasoning: true,
@@ -131,7 +131,7 @@ describe("GitLab Duo reasoning-off dispatch", () => {
 
 		// forceReasoningOff has no completions-native field; the wrapper folds it.
 		const foldedSpy = spyOn(registerBuiltins, "streamOpenAICompletions");
-		await streamGitLabDuo(completionsModel, context, {
+		await streamGitLabDuo(completionsModel, toProviderContext(context, completionsModel), {
 			apiKey: "gitlab-thinking-token",
 			reasoning: Effort.Medium,
 			forceReasoningOff: true,
@@ -143,7 +143,7 @@ describe("GitLab Duo reasoning-off dispatch", () => {
 		foldedSpy.mockRestore();
 
 		const responsesSpy = spyOn(registerBuiltins, "streamOpenAIResponses");
-		await streamGitLabDuo(responsesModel, context, {
+		await streamGitLabDuo(responsesModel, toProviderContext(context, responsesModel), {
 			apiKey: "gitlab-thinking-token",
 			reasoning: Effort.Medium,
 			disableReasoning: true,
@@ -185,8 +185,8 @@ describe("GitLab Duo prompt cache affinity", () => {
 			},
 		};
 
-		await streamGitLabDuo(anthropicModel, context, options).result();
-		await streamGitLabDuo(completionsModel, context, options).result();
+		await streamGitLabDuo(anthropicModel, toProviderContext(context, anthropicModel), options).result();
+		await streamGitLabDuo(completionsModel, toProviderContext(context, completionsModel), options).result();
 
 		expect(anthropicSpy).toHaveBeenCalledTimes(1);
 		expect(anthropicSpy.mock.calls[0]?.[0]).toMatchObject({
@@ -206,7 +206,7 @@ describe("GitLab Duo prompt cache affinity", () => {
 		const cacheKey = "gitlab-duo-cache-key";
 		let payload: Record<string, unknown> | undefined;
 		const responsesSpy = spyOn(registerBuiltins, "streamOpenAIResponses");
-		const stream = streamGitLabDuo(model, context, {
+		const stream = streamGitLabDuo(model, toProviderContext(context, model), {
 			apiKey: "gitlab-access-token",
 			promptCacheKey: cacheKey,
 			statefulResponses: false,

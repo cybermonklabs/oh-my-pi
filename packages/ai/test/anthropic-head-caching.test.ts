@@ -15,6 +15,7 @@
 import { describe, expect, it } from "bun:test";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -67,7 +68,7 @@ async function captureWireBody(
 		);
 	}) as typeof fetch;
 
-	await streamAnthropic(model, context, {
+	await streamAnthropic(model, toProviderContext(context, model), {
 		apiKey: "sk-ant-api-test",
 		...(cacheRetention ? { cacheRetention } : {}),
 		fetch: fetchMock,
@@ -91,7 +92,7 @@ async function captureTurn(
 ): Promise<{ body: MessageCreateParams; message: AssistantMessage }> {
 	const controller = new AbortController();
 	let body: MessageCreateParams | undefined;
-	const message = await streamAnthropic(model, context, {
+	const message = await streamAnthropic(model, toProviderContext(context, model), {
 		apiKey: "sk-ant-api-test",
 		signal: controller.signal,
 		isOAuth: true,

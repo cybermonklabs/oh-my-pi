@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { createCodexModel } from "./helpers";
 
@@ -69,10 +70,17 @@ describe("provider routing session release", () => {
 		const sideSessionId = `side:${"long-session-id".repeat(8)}`;
 		const sideOptions = { ...options, sessionId: sideSessionId };
 		try {
-			const mainReply = await streamOpenAICodexResponses(model, context, mainOptions).result();
+			const mainReply = await streamOpenAICodexResponses(
+				model,
+				toProviderContext(context, model),
+				mainOptions,
+			).result();
 			expect(mainReply.stopReason).toBe("stop");
 			for (const variant of [sideOptions, { ...sideOptions, apiKey: token("account-b"), responsesLite: true }]) {
-				expect((await streamOpenAICodexResponses(model, context, variant).result()).stopReason).toBe("stop");
+				expect(
+					(await streamOpenAICodexResponses(model, toProviderContext(context, model), variant).result())
+						.stopReason,
+				).toBe("stop");
 			}
 			expect(opened).toBe(3);
 			expect(getOpenAICodexTransportDetails(model, sideOptions).hasSessionState).toBe(true);
@@ -87,7 +95,10 @@ describe("provider routing session release", () => {
 			expect(getOpenAICodexTransportDetails(model, mainOptions).websocketConnected).toBe(true);
 			const followup = await streamOpenAICodexResponses(
 				model,
-				{ ...context, messages: [...messages, mainReply, { role: "user", content: "Follow-up", timestamp: 2 }] },
+				toProviderContext(
+					{ ...context, messages: [...messages, mainReply, { role: "user", content: "Follow-up", timestamp: 2 }] },
+					model,
+				),
 				mainOptions,
 			).result();
 			expect(followup.stopReason).toBe("stop");

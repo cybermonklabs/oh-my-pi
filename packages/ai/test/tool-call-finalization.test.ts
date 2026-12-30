@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamAppleFoundationModels } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -28,7 +29,8 @@ describe("final JSON tool-call boundaries", () => {
 				: []),
 			...(finalizer !== "eof" ? [bedrockEvent("messageStop", JSON.stringify({ stopReason: "tool_use" }))] : []),
 		];
-		const result = await streamBedrock(bedrockTestModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel = bedrockTestModel();
+		const result = await streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 			bearerToken: "test-token",
 			fetch: async () =>
 				new Response(
@@ -66,7 +68,11 @@ describe("final JSON tool-call boundaries", () => {
 			maxTokens: 1024,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
-		const result = await streamAppleFoundationModels(model, BEDROCK_TEST_CONTEXT, {}).result();
+		const result = await streamAppleFoundationModels(
+			model,
+			toProviderContext(BEDROCK_TEST_CONTEXT, model),
+			{},
+		).result();
 		expect(result.stopReason).toBe("toolUse");
 		const call = result.content.find(block => block.type === "toolCall");
 		if (!call) throw new Error("Expected tool call");

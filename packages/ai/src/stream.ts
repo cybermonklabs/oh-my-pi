@@ -66,6 +66,7 @@ import {
 	streamOpenAICompletions,
 	streamOpenAIResponses,
 } from "./providers/register-builtins";
+import { toProviderContext } from "./provider-context";
 import { getProviderDefinition } from "./registry";
 import type {
 	Api,
@@ -75,6 +76,7 @@ import type {
 	FetchImpl,
 	Model,
 	OptionsForApi,
+	ProviderContext,
 	SimpleStreamOptions,
 	StreamOptions,
 	ThinkingBudgets,
@@ -971,21 +973,7 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
-/**
- * `context` as an api receives it: each earlier reply that carries the held field (`heldByModelCallGuard`, omp's own
- * record of a call a guard held) is a copy without it, so no request an api builds can carry it. The caller's
- * messages are left as they are; `context` itself is returned when no reply carries the field.
- */
-function withoutHeldReplies(context: Context): Context {
-	let messages: Context["messages"] | undefined;
-	for (let index = 0; index < context.messages.length; index++) {
-		const message = context.messages[index];
-		if (message.role !== "assistant" || message.heldByModelCallGuard === undefined) continue;
-		messages ??= context.messages.slice();
-		messages[index] = AIError.withoutHeldModelCallMark(message);
-	}
-	return messages ? { ...context, messages } : context;
-}
+export { providerRequestContext, toProviderContext } from "./provider-context";
 
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
@@ -993,13 +981,14 @@ export function stream<TApi extends Api>(
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);
-	const sent = withoutHeldReplies(context);
+	// The provider-only shape, built once here: a message the caller adds later is not sent.
+	const sent = toProviderContext(context, model);
 	return guardModelCall(model, () => streamUnguarded(model, sent, options));
 }
 
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	if (model.resolveHeaders) {
@@ -1027,7 +1016,7 @@ function streamUnguarded<TApi extends Api>(
 
 function streamDispatch<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
 ): AssistantMessageEventStream {
@@ -1352,13 +1341,14 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const sent = withoutHeldReplies(context);
+	// The provider-only shape, built once here: a message the caller adds later is not sent.
+	const sent = toProviderContext(context, model);
 	return guardModelCall(model, () => streamSimpleUnguarded(model, sent, options));
 }
 
 function streamSimpleUnguarded<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	const sessionOptions = withInferenceSessionId(options);
@@ -1406,7 +1396,7 @@ function forwardBedrockUserAgent(
 
 function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);

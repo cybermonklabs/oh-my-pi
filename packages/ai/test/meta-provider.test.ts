@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -21,7 +22,7 @@ function createAbortedSignal(): AbortSignal {
 function capturePayload(reasoning: Effort): Promise<Record<string, unknown>> {
 	const model = buildModel(seedModels<"openai-responses">("meta")[0]!);
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamOpenAIResponses(model, context, {
+	streamOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "meta-test-key",
 		reasoning,
 		signal: createAbortedSignal(),

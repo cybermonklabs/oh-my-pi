@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Api, Context, Model, ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Api, Model, ModelSpec, ProviderContext, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -33,7 +33,7 @@ describe("primary-agent provider settings changed mid-session", () => {
 		delete Bun.env.PI_DIALECT;
 		using tempDir = TempDir.createSync("@pi-live-provider-settings-");
 		const api = "test-live-provider-settings";
-		const requests: Array<{ context: Context; options: SimpleStreamOptions | undefined }> = [];
+		const requests: Array<{ context: ProviderContext; options: SimpleStreamOptions | undefined }> = [];
 		registerCustomApi(api, (_model, context, options) => {
 			requests.push({ context, options });
 			const stream = new AssistantMessageEventStream();

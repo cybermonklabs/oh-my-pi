@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -50,24 +51,20 @@ async function captureRequest(
 	tools?: Context["tools"],
 ): Promise<CapturedRequest> {
 	let captured: CapturedRequest | undefined;
-	await streamAnthropic(
-		model,
-		{ messages, tools },
-		{
-			apiKey: "sk-ant-api-test",
-			thinkingEnabled: true,
-			reasoning: Effort.High,
-			...extra,
-			fetch: async (url, init) => {
-				captured ??= {
-					url: String(url),
-					body: JSON.parse(String(init?.body)),
-					beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
-				};
-				return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
-			},
+	await streamAnthropic(model, toProviderContext({ messages, tools }, model), {
+		apiKey: "sk-ant-api-test",
+		thinkingEnabled: true,
+		reasoning: Effort.High,
+		...extra,
+		fetch: async (url, init) => {
+			captured ??= {
+				url: String(url),
+				body: JSON.parse(String(init?.body)),
+				beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+			};
+			return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
 		},
-	).result();
+	}).result();
 	if (!captured) throw new Error("expected a captured request");
 	return captured;
 }
@@ -155,9 +152,10 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 	it("strips the withheld betas from caller headers an injected client's per-request betas merge into", async () => {
 		await withEnv({ CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
 			let beta = "";
+			const requestModel = anthropicModel();
 			await streamAnthropic(
-				anthropicModel(),
-				{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+				requestModel,
+				toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 				{
 					apiKey: "sk-ant-api-test",
 					thinkingEnabled: true,

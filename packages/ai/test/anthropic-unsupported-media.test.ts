@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	DeveloperMessage,
@@ -175,7 +176,7 @@ describe("anthropic media Claude cannot read", () => {
 		let sent = false;
 		const message = await streamAnthropic(
 			MODEL,
-			{ messages: [withAttachment("video/mp4")] satisfies Message[] },
+			toProviderContext({ messages: [withAttachment("video/mp4")] satisfies Message[] }, MODEL),
 			{
 				apiKey: "sk-ant-api-test",
 				fetch: async () => {

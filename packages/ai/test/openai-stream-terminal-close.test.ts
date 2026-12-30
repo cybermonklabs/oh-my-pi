@@ -14,6 +14,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -74,10 +75,14 @@ describe("terminal frame without connection close", () => {
 		]);
 
 		const startedAt = Date.now();
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
@@ -128,10 +133,14 @@ describe("terminal frame without connection close", () => {
 			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 		}
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: mockFetch as typeof fetch,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: mockFetch as typeof fetch,
+			},
+		).result();
 		// The turn resolved on the usage chunk while `[DONE]` is still withheld.
 		expect(result.stopReason).toBe("stop");
 		expect(result.usage.input).toBe(10);
@@ -163,10 +172,14 @@ describe("terminal frame without connection close", () => {
 		]);
 
 		const startedAt = Date.now();
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
@@ -183,10 +196,14 @@ describe("terminal frame without connection close", () => {
 			completionChunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
 		]);
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
@@ -230,7 +247,7 @@ describe("terminal frame without connection close", () => {
 		]);
 
 		const startedAt = Date.now();
-		const result = await streamOpenAIResponses(responsesModel, baseContext(), {
+		const result = await streamOpenAIResponses(responsesModel, toProviderContext(baseContext(), responsesModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();

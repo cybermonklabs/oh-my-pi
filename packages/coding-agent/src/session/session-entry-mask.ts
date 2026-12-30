@@ -295,6 +295,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 						"provider",
 						"model",
 						"responseId",
+						"turnId",
 						"upstreamProvider",
 						"upstreamModel",
 						"serviceTier",

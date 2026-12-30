@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -47,7 +48,11 @@ async function captureChatEffort(model: Model<"openai-completions">, reasoning: 
 		body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
 		return chatSse();
 	});
-	for await (const event of streamOpenAICompletions(model, context, { apiKey: "k", fetch: fetchMock, reasoning })) {
+	for await (const event of streamOpenAICompletions(model, toProviderContext(context, model), {
+		apiKey: "k",
+		fetch: fetchMock,
+		reasoning,
+	})) {
 		if (event.type === "done" || event.type === "error") break;
 	}
 	if (!body) throw new Error("Expected captured chat-completions request");
@@ -63,7 +68,7 @@ async function captureResponsesEffort(model: Model<"openrouter">, reasoning: Eff
 	// OpenRouter is a pseudo-API driven through the Responses surface (stream.ts
 	// defaults `api: "openrouter"` to streamOpenAIResponses).
 	const responsesModel = model as unknown as Model<"openai-responses">;
-	for await (const event of streamOpenAIResponses(responsesModel, context, {
+	for await (const event of streamOpenAIResponses(responsesModel, toProviderContext(context, responsesModel), {
 		apiKey: "k",
 		fetch: fetchMock,
 		reasoning,

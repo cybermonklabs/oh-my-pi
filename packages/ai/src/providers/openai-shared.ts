@@ -45,7 +45,6 @@ import {
 	type CacheRetention,
 	type ComputerAction,
 	type ComputerToolCallMetadata,
-	type Context,
 	type ImageContent,
 	type Message,
 	type MessageAttribution,
@@ -53,6 +52,7 @@ import {
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
 	parseServiceTier,
+	type ProviderContext,
 	type ServiceTier,
 	type StopReason,
 	type StreamOptions,
@@ -140,6 +140,7 @@ import {
 } from "./inference-headers";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
+import { providerRequestContext } from "../provider-context";
 
 export interface OpenAIModelIdentity {
 	provider: string;
@@ -2063,7 +2064,8 @@ export function encodeResponsesToolName(name: string, naming: ResponsesToolNamin
 
 export interface BuildResponsesInputOptions<TApi extends Api> {
 	model: Model<TApi>;
-	context: Context;
+	/** The provider-only context (`toProviderContext`). */
+	context: ProviderContext;
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
 	systemRole?: "system" | "developer";
@@ -2282,8 +2284,9 @@ export function replaysNativeResponsesHistory(
 }
 
 export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInputOptions<TApi>): ResponseInput {
+	const context = providerRequestContext(options.context, options.model);
 	const messages: ResponseInput = [];
-	const systemPrompts = options.systemRole ? normalizeSystemPrompts(options.context.systemPrompt) : [];
+	const systemPrompts = options.systemRole ? normalizeSystemPrompts(context.systemPrompt) : [];
 	for (const systemPrompt of systemPrompts) {
 		messages.push({ role: options.systemRole as "system" | "developer", content: systemPrompt });
 	}
@@ -2294,9 +2297,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	// Freeform custom tools (`custom_tool_call`) only when the catalog says so;
 	// same gate as tool conversion (`applyPatchToolType === "freeform"`).
 	const supportsCustomToolCalls = options.model.applyPatchToolType === "freeform";
-	const customToolWireNameMap = supportsCustomToolCalls
-		? undefined
-		: buildCustomToolWireNameMap(options.context.tools);
+	const customToolWireNameMap = supportsCustomToolCalls ? undefined : buildCustomToolWireNameMap(context.tools);
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
@@ -2334,7 +2335,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		recordPushedCallIds(items);
 	};
 	const transformedMessages = transformMessages(
-		options.context.messages,
+		context.messages,
 		options.model,
 		normalizeResponsesToolCallIdForTransform,
 		undefined,

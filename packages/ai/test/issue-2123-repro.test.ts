@@ -21,6 +21,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -72,7 +73,7 @@ type CapturedPayload = {
 
 function capturePayload(toolChoice: "any" | { type: "tool"; name: string }): Promise<CapturedPayload> {
 	const { promise, resolve } = Promise.withResolvers<CapturedPayload>();
-	void streamAnthropic(OPUS_46_OAUTH, firstTurnContext, {
+	void streamAnthropic(OPUS_46_OAUTH, toProviderContext(firstTurnContext, OPUS_46_OAUTH), {
 		apiKey: "sk-ant-oat-test",
 		isOAuth: true,
 		signal: abortedSignal(),

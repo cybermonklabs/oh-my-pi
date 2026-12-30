@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -72,7 +73,7 @@ function captureBedrockPayload(
 	options: Parameters<typeof streamBedrock>[2] = {},
 ): Promise<ThinkingPayload> {
 	const { promise, resolve } = Promise.withResolvers<ThinkingPayload>();
-	void streamBedrock(model, baseContext, {
+	void streamBedrock(model, toProviderContext(baseContext, model), {
 		signal: abortedSignal(),
 		...options,
 		onPayload: payload => {

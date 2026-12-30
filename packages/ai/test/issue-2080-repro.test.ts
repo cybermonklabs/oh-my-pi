@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { minimaxTokenPlanOpenAIModel } from "./helpers";
 
@@ -91,7 +92,7 @@ describe("issue #2080 - MiniMax multi-chunk object tool arguments", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -115,7 +116,7 @@ describe("issue #2080 - MiniMax multi-chunk object tool arguments", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -159,7 +160,7 @@ describe("issue #2080 - MiniMax multi-chunk object tool arguments", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -204,7 +205,10 @@ describe("issue #2080 - MiniMax multi-chunk object tool arguments", () => {
 			"[DONE]",
 		]);
 
-		const s = streamOpenAICompletions(model, baseContext(), { apiKey: "test-key", fetch: fetchMock });
+		const s = streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		});
 		let accumulated = "";
 		let toolCallEndArgs: unknown;
 		for await (const event of s) {
@@ -233,7 +237,10 @@ describe("issue #2080 - MiniMax multi-chunk object tool arguments", () => {
 			"[DONE]",
 		]);
 
-		const s = streamOpenAICompletions(model, baseContext(), { apiKey: "test-key", fetch: fetchMock });
+		const s = streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		});
 		let accumulated = "";
 		for await (const event of s) {
 			if (event.type === "toolcall_delta") accumulated += event.delta;

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -36,7 +37,8 @@ async function capturePayload(systemPrompt: Context["systemPrompt"]): Promise<Pa
 		messages: [{ role: "user", content: "hi", timestamp: 0 }],
 	};
 	const { promise, resolve } = Promise.withResolvers<Payload | undefined>();
-	const stream = streamBedrock(model(), context, {
+	const requestModel = model();
+	const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 		bearerToken: "test-token",
 		signal: abortedSignal(),
 		onPayload: payload => {
