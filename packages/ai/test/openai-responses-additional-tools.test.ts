@@ -129,6 +129,25 @@ describe("OpenAI Responses append-only tool declaration (additional_tools)", () 
 		expect(rewritten.additional).toEqual([]);
 	});
 
+	// A session rebuilt from its journal omits empty error turns that the live session's history still holds.
+	it("builds the same request from the live history and from one rebuilt without an empty error turn", () => {
+		const first = request([user("one")], [read, bash]);
+		const asked: Message[] = [user("one"), first.reply, user("two")];
+		// The next request ended in an empty terminal error (an empty 429); the one after it adds grep.
+		const failed = request(asked, [read, bash]);
+		const emptyError: AssistantMessage = { ...failed.reply, content: [], stopReason: "error" };
+		const retried = [...asked, emptyError, user("retry")];
+		const answered = request(retried, [read, bash, grep]);
+		expect(answered.additional.map(entry => entry.names)).toEqual([["grep"]]);
+		const live = [...retried, answered.reply, user("three")];
+		const rebuilt = live.filter(message => message !== emptyError);
+
+		const fromLive = request(live, [read, bash, grep]);
+		const fromRebuilt = request(rebuilt, [read, bash, grep]);
+		expect(JSON.stringify(fromLive.input.slice(0, answered.input.length))).toBe(JSON.stringify(answered.input));
+		expect(fromRebuilt.built.params).toEqual(fromLive.built.params);
+	});
+
 	it.each([
 		["a proxy endpoint", proxied],
 		["a model before GPT-5.4", older],

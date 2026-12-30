@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
