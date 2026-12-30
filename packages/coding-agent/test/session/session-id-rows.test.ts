@@ -25,7 +25,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient, SQL } from "bun";
-import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
+import { openLeaseDb, postgresLogin, reserveWrapped } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const POSTGRES_ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL;
@@ -821,10 +821,9 @@ describe("session id rows", () => {
 			const admin = new SQL(POSTGRES_ADMIN_URL ?? "");
 			const role = `id_rows_agent_${process.pid}`;
 			const tables = [db.table, `${db.table}_parts`, `${db.table}_blobs`, `${db.table}_refs`, db.leaseTable];
-			await admin.unsafe(`CREATE ROLE ${role} LOGIN`);
-			const url = new URL(db.dsn);
-			url.username = role;
-			const client = new SQL(url.toString());
+			const login = postgresLogin(role, db.dsn);
+			await admin.unsafe(login.create);
+			const client = new SQL(login.url);
 			const sent: string[] = [];
 			try {
 				await admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${tables.join(", ")} TO ${role}`);

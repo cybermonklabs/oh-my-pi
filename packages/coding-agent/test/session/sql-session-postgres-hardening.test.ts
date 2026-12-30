@@ -30,6 +30,7 @@ import {
 	cliDatabase,
 	type LeaseDb,
 	openLeaseDb,
+	postgresLogin,
 	TcpProxy,
 	transcript,
 	until,
@@ -460,21 +461,16 @@ async function runAll(client: InstanceType<typeof SQL>, statements: readonly str
 	for (const statement of statements) await client.unsafe(statement);
 }
 
-/** A PostgreSQL URL for `role` on `db`'s server (trust authentication over the scratch socket). */
-function urlAs(db: LeaseDb, role: string): string {
-	const url = new URL(db.dsn);
-	url.username = role;
-	return url.toString();
-}
-
 /**
- * The statements that make login `role` and make the test's own login a member of it, so the test may act as
- * the role with SET ROLE and the clean-up may end the role's connections and drop what it owns: a login with
- * CREATEROLE and no superuser holds only ADMIN OPTION on a role it makes (PostgreSQL 16 and later), and SET
- * ROLE, pg_terminate_backend and DROP OWNED BY need membership in the role.
+ * Login `role` on the server `url` names: the statements that make it, with a password of its own, and make the
+ * test's own login a member of it, so the test may act as the role with SET ROLE and the clean-up may end the
+ * role's connections and drop what it owns (a login with CREATEROLE and no superuser holds only ADMIN OPTION on a
+ * role it makes, PostgreSQL 16 and later, and SET ROLE, pg_terminate_backend and DROP OWNED BY need membership in
+ * the role); and `url` with the role's name and password, to connect as it.
  */
-function createLogin(role: string): string[] {
-	return [`CREATE ROLE ${role} LOGIN`, `GRANT ${role} TO CURRENT_USER`];
+function createLogin(role: string, url: string): { statements: string[]; url: string } {
+	const login = postgresLogin(role, url);
+	return { statements: [login.create, `GRANT ${role} TO CURRENT_USER`], url: login.url };
 }
 
 /** Session {@link ID}'s path in `db`'s directory. */
@@ -508,13 +504,10 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	const agent = `nocreate_agent_${process.pid}_${n}`;
 	const admin = new SQL(pgUrl ?? "");
 	const dir = TempDir.createSync("@omp-sql-nocreate-");
-	const urlFor = (role: string): string => {
-		const url = new URL(pgUrl ?? "");
-		url.pathname = `/${database}`;
-		url.username = role;
-		return url.toString();
-	};
-	const owner = new SQL(urlFor(new URL(pgUrl ?? "").username));
+	const inDatabase = new URL(pgUrl ?? "");
+	inDatabase.pathname = `/${database}`;
+	const owner = new SQL(inDatabase.toString());
+	const agentLogin = createLogin(agent, inDatabase.toString());
 	const cleanUp = async () => {
 		await owner.end();
 		await admin.unsafe(
@@ -533,7 +526,7 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 			table => !without.includes(table),
 		);
 		for (const statement of [
-			...createLogin(agent),
+			...agentLogin.statements,
 			`GRANT CONNECT ON DATABASE ${database} TO ${agent}`,
 			`GRANT USAGE ON SCHEMA public TO ${agent}`,
 			`GRANT SELECT, INSERT, UPDATE, DELETE ON ${kept.join(", ")} TO ${agent}`,
@@ -548,10 +541,10 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 		throw err;
 	}
 	const dsnFile = dir.join("dsn");
-	await Bun.write(dsnFile, urlFor(agent));
+	await Bun.write(dsnFile, agentLogin.url);
 	return {
 		dir,
-		agentUrl: urlFor(agent),
+		agentUrl: agentLogin.url,
 		open: createTable =>
 			resolveSessionStorage({
 				settings: Settings.isolated(),
@@ -787,9 +780,10 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		const log = `public.shadow_log_${process.pid}`;
 		await db.sql(`CREATE TABLE ${log} (what TEXT)`);
 		await db.sql(`GRANT INSERT, SELECT ON ${log} TO PUBLIC`);
-		for (const statement of createLogin(attacker)) await db.sql(statement);
+		const attackerLogin = createLogin(attacker, db.dsn);
+		for (const statement of attackerLogin.statements) await db.sql(statement);
 		await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${attacker}`);
-		const planter = new SQL(urlAs(db, attacker));
+		const planter = new SQL(attackerLogin.url);
 		const record = (what: string) => `INSERT INTO ${log} VALUES ('${what}')`;
 		try {
 			// Each shadow is an exact match for argument types the store's statements use where
@@ -1026,7 +1020,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			statements: (db, log) => [
 				plantedLogger(log),
 				`GRANT EXECUTE ON FUNCTION public.planted_logged_${process.pid}(text) TO PUBLIC`,
-				...createLogin(planter),
+				...createLogin(planter, db.dsn).statements,
 				`GRANT USAGE, CREATE ON SCHEMA public TO ${planter}`,
 				`GRANT REFERENCES ON ${db.table} TO ${planter}`,
 				`SET ROLE ${planter}; CREATE TABLE public.planted_fkref_${process.pid} (path text REFERENCES ${db.table} (path) ON DELETE CASCADE); CREATE FUNCTION public.planted_fkref_trg_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM public.planted_logged_${process.pid}('referencing table trigger'); RETURN OLD; END $$; CREATE TRIGGER planted BEFORE DELETE ON public.planted_fkref_${process.pid} FOR EACH ROW EXECUTE FUNCTION public.planted_fkref_trg_${process.pid}(); RESET ROLE`,
@@ -1063,12 +1057,13 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				// The store made the tables as this login, which owns them, and plants as their owner.
 				await (await db.open()).drain();
 				for (const statement of plant.statements(db, log)) await db.sql(statement);
-				for (const statement of createLogin(storeRole)) await db.sql(statement);
+				const storeLogin = createLogin(storeRole, db.dsn);
+				for (const statement of storeLogin.statements) await db.sql(statement);
 				await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${storeRole}`);
 				await db.sql(
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
 				);
-				const client = new SQL(urlAs(db, storeRole));
+				const client = new SQL(storeLogin.url);
 				let outcome: string;
 				try {
 					outcome = await SqlSessionStorage.create({

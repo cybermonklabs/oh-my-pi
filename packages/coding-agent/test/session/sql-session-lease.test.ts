@@ -35,6 +35,7 @@ import {
 	MYSQL_ROT_URL,
 	openLeaseDb,
 	POSTGRES_TRANSACTION_POOLER,
+	postgresLogin,
 	ROW_LEASE_BACKENDS,
 	rejection,
 	reserveWrapped,
@@ -1417,6 +1418,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const parts = `${db.table}_parts`;
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
+				const login = postgresLogin(role, db.dsn);
 				// The owner makes the tables and the indexes from docs/session.md; the agent login
 				// gets CREATE on the schema and row DML on the five tables, nothing more.
 				for (const statement of [
@@ -1431,15 +1433,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					`CREATE TABLE ${db.leaseTable} (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, ` +
 						"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)",
 					`CREATE INDEX ${db.leaseTable}_holder ON ${db.leaseTable} (holder)`,
-					`CREATE ROLE ${role} LOGIN`,
+					login.create,
 					`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${parts}, ${blobs}, ${refs}, ${db.leaseTable} TO ${role}`,
 				]) {
 					await db.sql(statement);
 				}
-				const agentUrl = new URL(db.dsn);
-				agentUrl.username = role;
-				const client = new SQL(agentUrl.toString());
+				const client = new SQL(login.url);
 				try {
 					const storage = await SqlSessionStorage.create({
 						client,
