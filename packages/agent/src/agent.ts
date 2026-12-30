@@ -2048,19 +2048,6 @@ export class Agent {
 		return messages;
 	}
 
-	/** Whether an input already taken from a queue still awaits transcript acceptance. */
-	hasUndeliveredQueuedMessages(): boolean {
-		for (const { message } of this.#liveSteered) {
-			if (!this.hasEmittedRunInput(message)) return true;
-		}
-		for (const { messages, next } of this.#queuedMessageDeliveries) {
-			for (let i = next; i < messages.length; i++) {
-				if (!this.hasEmittedRunInput(messages[i])) return true;
-			}
-		}
-		return false;
-	}
-
 	/** Read-only batch views for a synchronous scan. Check each record against the emission boundary. */
 	peekUndeliveredQueuedBatches(): UndeliveredQueuedBatch[] {
 		const batches: UndeliveredQueuedBatch[] = [];
