@@ -588,6 +588,41 @@ describe("retry.fallbackReturn", () => {
 		expect(await run("compaction")).toEqual(today);
 	});
 
+	it("compaction: a move the usage check made before a turn holds nothing", async () => {
+		const run = async (fallbackReturn: string) => {
+			const { live, requests } = detour(RATE_LIMITED, {
+				answer: () => ({ content: ["ok"] }),
+				settings: {
+					"retry.fallbackReturn": fallbackReturn,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+				},
+			});
+			const resetsAt = Date.now() + 2 * HOUR_MS;
+			let spent = true;
+			// A return after a usage fallback waits for a healthy read of the requested model's usage.
+			const usage = vi.spyOn(rows.authStorage.health, "model").mockImplementation(async provider =>
+				provider === "anthropic" && spent
+					? {
+							state: "depleted",
+							accounts: [
+								{ credentialId: 1, credentialType: "oauth", state: "depleted", depletedBy: "usage", resetsAt },
+							],
+						}
+					: { state: "healthy", accounts: [] },
+			);
+			await turn(live, "first, Opus's usage is spent");
+			spent = false;
+			await turn(live, "second, Opus's usage recovered");
+			await turn(live, "third");
+			usage.mockRestore();
+			return routesOf(requests);
+		};
+		const today = await run("cooldown");
+		expect(today).toEqual([GPT_ROUTE, OPUS_ROUTE, OPUS_ROUTE]);
+		expect(await run("compaction")).toEqual(today);
+	});
+
 	it("under usage-aware fallback with fail-closed, a fallback at its reserve hands the turn back as without the hold", async () => {
 		const run = async (fallbackReturn: string) => {
 			const { live, requests } = detour(RATE_LIMITED, {

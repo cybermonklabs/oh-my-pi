@@ -3152,7 +3152,9 @@ export class TurnRecovery {
 	 * and since `requested` last answered there was no compaction `requested` reads, no `/clear` and no model
 	 * choice, or it failed again after it. The failure is the newest cooldown of `requested` recorded there
 	 * ({@link holdsFallback}); with none recorded there, another session's cooldown of `requested` moved this one,
-	 * and that holds too. The router's own records of its moves and returns ({@link isRouterModelChange}) are no
+	 * and that holds too, unless the router's newest move to a fallback there names another trigger than a failed or
+	 * cooling request (the usage check before a turn, a missing credential, the effort cap): those hold nothing. The
+	 * router's own records of its moves and returns ({@link isRouterModelChange}) are no
 	 * choice: they end nothing and are read past. A compaction `requested` cannot read (an OpenAI native one) would
 	 * hand it the messages before it, so it ends nothing, and the read goes on past it (the whole branch, not the
 	 * cut: such a compaction is the serving model's cut) with no early return after it: the next automatic compaction
@@ -3190,6 +3192,8 @@ export class TurnRecovery {
 		// The newest failed reply of `requested`: its whole error text, which the cooldown's record does not keep.
 		let failure: string | undefined;
 		let switchChecked = false;
+		// The trigger of the router's newest move to a fallback: `null` when that move records none.
+		let moveTrigger: string | null | undefined;
 		let answer: AssistantMessage | undefined;
 		let answerIndex = 0;
 		const added: AgentMessage[] = [];
@@ -3210,7 +3214,12 @@ export class TurnRecovery {
 			}
 			if (entry.type === "model_change") {
 				// The router's move to a fallback, or its return, is the route serving the session, not a choice.
-				if (isRouterModelChange(entry)) continue;
+				if (isRouterModelChange(entry)) {
+					if (entry.resolvedModelIsFallback === true && moveTrigger === undefined) {
+						moveTrigger = entry.fallback?.trigger ?? null;
+					}
+					continue;
+				}
 				if (entry.role === PREWALK_MODEL_CHANGE_ROLE || entry.role === EPHEMERAL_MODEL_CHANGE_ROLE) {
 					// Only the newest automatic switch before the newest reply chose the model that reply came from.
 					if (staying !== undefined && !switchChecked) {
@@ -3272,6 +3281,8 @@ export class TurnRecovery {
 		// A run compacts after its return gate, so the fallback may answer once more: only a new failure holds again.
 		if (staying === undefined || (released && cause === undefined)) return undefined;
 		if (cause !== undefined && !holdsFallback(cause, failure)) return undefined;
+		// No cooldown of `requested` is recorded: only a move after a failed or cooling request holds.
+		if (cause === undefined && moveTrigger && moveTrigger !== "request-error") return undefined;
 		const maxTokens = cfgRetryFallbackReturnMaxTokens.get(settings);
 		if (maxTokens <= 0 || answer === undefined || unreadable || rewritten) return staying;
 		const lifeMs = this.#promptCacheLifeMs(requested, answer);
