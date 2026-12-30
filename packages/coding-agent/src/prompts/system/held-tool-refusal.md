@@ -1,0 +1,1 @@
+`{{tool}}` is disabled{% if changes %} by a settings change ({% if several %}one of these changes, made together: {% endif %}{{changes}}){% endif %}. Its definition stays in your tool list until the prompt is rebuilt; do not call it.
