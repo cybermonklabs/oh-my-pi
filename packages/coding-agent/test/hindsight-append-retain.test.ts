@@ -402,6 +402,27 @@ describe("the append mode's settings and hindsight.recallReferenceKeys", () => {
 		},
 	};
 
+	it("knows the four settings a settings file gives the append mode, and reads each one", async () => {
+		const values = {
+			retainMetadata: { repo: "repository" },
+			retainEntityKeys: ["repo"],
+			retainExcludePatterns: ["TOKEN-[A-Za-z0-9]+"],
+			recallReferenceKeys: ["repo"],
+		};
+		for (const [key, value] of Object.entries(values)) {
+			expect(lookupSetting(`hindsight.${key}`)?.accepts(value)).toBe(true);
+		}
+		// Settings given directly name no unknown setting, so they load.
+		expect(() =>
+			Settings.isolated({ "hindsight.retainMode": "append", "hindsight.recallReferenceKeys": ["repo"] }),
+		).not.toThrow();
+		const settings = await loadedSettings(
+			{ ...operatorAppend, hindsight: { ...operatorAppend.hindsight, ...values } },
+			{},
+		);
+		expect(loadHindsightConfig(settings)).toMatchObject({ retainMode: "append", ...values });
+	});
+
 	it("hindsight.retainMetadata reads no env: source that a repository's settings name", async () => {
 		Bun.env.HS_APPEND_TEST_SECRET = "secret-from-env-5f2e9a";
 		const settings = await loadedSettings(operatorAppend, {
