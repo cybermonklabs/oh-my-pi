@@ -170,6 +170,24 @@ def unchecked_payload(tag, type_, text, test_names=(), output=""):
     return ""
 
 
+# The retry elements: each holds the output of its own attempt.
+RETRY_TAGS = ("rerunFailure", "rerunError", "flakyFailure", "flakyError")
+
+
+def attempt_output(case, element):
+    """The captured output of the attempt that the outcome ELEMENT of the <testcase> CASE stands for
+    (both are ElementTree elements), for unchecked_payload's OUTPUT. nextest writes the case's own
+    <system-out> and <system-err> for one attempt: the first one of a test that failed every
+    attempt, beside its <failure> or <error>, and the last one, which passed, of a flaky test. It
+    writes the output of each retry in that retry's element, as its own <system-out> and
+    <system-err> (as in the Windows leg's reports of sami-checks run 52716146905). A retry
+    element with no stream of its own is read with the case's streams."""
+    def streams(e):
+        return [s.text or "" for s in e if s.tag in ("system-out", "system-err")]
+    own = streams(element) if element.tag in RETRY_TAGS else []
+    return "\n".join(own or streams(case))
+
+
 def reads(tag, type_, unchecked=False):
     """How a case whose outcome is this one element reads, for every consumer: `timeout` (the test
     ran past its time bound), `fail`, `error` (nextest could not run it) or `unchecked` (it ran,

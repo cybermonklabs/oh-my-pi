@@ -894,13 +894,15 @@ def failed_attempt(tag, type_, text, test_names=(), output=""):
 def nextest_attempts(flaky, rerun, out, test_names=()):
     """The outcomes of nextest's own retries after a test's first attempt. `flaky` and `rerun` are
     the case's <flakyFailure>/<flakyError> and <rerunFailure>/<rerunError> elements as
-    (tag, type, text): for a flaky case (its failed attempts, then a last attempt whose output is
+    (tag, type, text, output), OUTPUT being that attempt's own captured output (the shared table's
+    attempt_output): for a flaky case (its failed attempts, then a last attempt whose output is
     the case's own), each flaky attempt after the first and then the last attempt, which passed or
     skipped; for a failed case, each retry that failed. An attempt that checked nothing reads
     `skip`, as a retry that passed after printing a skip marker does. OUT is the case's own output."""
     if flaky:
-        return [failed_attempt(*a, test_names, out) for a in flaky[1:]] + [passed_attempt(out)]
-    return [failed_attempt(*a, test_names, out) for a in rerun]
+        return [failed_attempt(tag, type_, text, test_names, output) for tag, type_, text, output in flaky[1:]] + [
+            passed_attempt(out)]
+    return [failed_attempt(tag, type_, text, test_names, output) for tag, type_, text, output in rerun]
 
 
 def own_retry(outcome, i, outcomes, of, first, unnamed=()):
@@ -956,11 +958,13 @@ def junit_cases(path, nextest=True):
         # and its unit reads UNKNOWN naming the shape, whatever the element's type.
         alone = case_problem(e.tag for e in case)
         own = (name, full)
-        attempts = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in failed + rerun]
-        # The test's own captured output, against which each attempt's word is read
-        # (unchecked_payload): nextest's element text is only its guess at the panic.
+        # Each attempt with its own captured output, against which its word is read
+        # (unchecked_payload): nextest's element text is only its guess at the panic, and a retry's
+        # output is inside its own element, not the case's (the shared table's attempt_output).
+        attempts = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "", OUTCOMES.attempt_output(case, e))
+                    for e in failed + rerun]
         captured = "\n".join((e.text or "") for e in case if e.tag in ("system-out", "system-err"))
-        marks = [unchecked_payload(tag, type_, text, own, captured) for tag, type_, text in attempts]
+        marks = [unchecked_payload(tag, type_, text, own, output) for tag, type_, text, output in attempts]
         if case.find("skipped") is not None:
             kind = "skipped"
         elif failed:
@@ -976,7 +980,8 @@ def junit_cases(path, nextest=True):
             lines = [l.strip() for l in (first.text or "").split("\n") if l.strip()]
             message = (first.get("message") or " ".join(lines[:2]))[:200]
         elements = len(flaky) or len(rerun)
-        tried = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in (flaky or rerun)]
+        tried = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "", OUTCOMES.attempt_output(case, e))
+                 for e in (flaky or rerun)]
         retries = nextest_attempts(tried if flaky else [], [] if flaky else tried, captured, own) if elements else []
         said = list(dict.fromkeys(marks)) if kind == "unchecked" else []
         # Shapes the shared table does not name, in every outcome element of this case (a retry
@@ -1501,15 +1506,20 @@ UNSELECTED = "tests the list did not select"
 UNPLACED = "the platform report's test list does not hold it"
 # How platform_results begins what it says of a listed pass its leg reads as no pass.
 DISAGREE = "tests.tsv reads PASS, but this reader reads its JUnit case as"
+# How platform_results begins what it says of a test the list reads UNCHECKED that its leg reads as a
+# failure (a failed or flaky case): the list and the leg read that test differently too.
+DISAGREE_UNCHECKED = "tests.tsv reads UNCHECKED, but this reader reads its JUnit case as"
 
 
 def unread_said(test, text):
     """How the summary names what a unit could not read of TEST (TEXT, its `unreadable` entry). A
     test the platform report's test list does not hold is one this reader cannot place, and a listed
-    pass its leg reads as no pass is one the list and the leg read differently: neither is a result
-    no row of the shared table names, unless TEXT starts with such a shape."""
+    pass its leg reads as no pass, or a listed UNCHECKED test its leg reads as a failure, is one the
+    list and the leg read differently: neither is a result no row of the shared table names, unless
+    TEXT starts with such a shape."""
     what = ("a test this reader cannot place in the platform report" if text.startswith(UNPLACED) else
-            "a test the platform report's test list and its leg read differently" if text.startswith(DISAGREE) else
+            "a test the platform report's test list and its leg read differently"
+            if text.startswith((DISAGREE, DISAGREE_UNCHECKED)) else
             "a result this reader has no row for")
     return f"{os.path.basename(__file__)}: {what}: {test}: {text}"
 
@@ -1779,9 +1789,16 @@ def platform_results(pc_dir, commit):
         passed_here = [f"{t.get('binary')}::{t.get('test')}" for t in mine if t.get("verdict") == "PASS"]
         contradicted = [n for n in dict.fromkeys(passed_here)
                         if n in unreadable or kinds.get(n, set()) & {"failed", "unchecked", "flaky", SAID_NO_CHECK}]
+        # So does a test tests.tsv reads UNCHECKED whose JUnit case this reader reads as a failure (a
+        # failed or flaky case) or with a shape no row names: it is no test that checked nothing, and
+        # no known-unchecked entry answers for it.
+        unchecked_here = [n for n in dict.fromkeys(unchecked) if n in unreadable or kinds.get(n, set()) & {"failed", "flaky"}]
+        unchecked = [n for n in unchecked if n not in unchecked_here]
+        said_tsv = dict.fromkeys(contradicted, "PASS") | dict.fromkeys(unchecked_here, "UNCHECKED")
+        contradicted += unchecked_here
         for n in contradicted:
             read = ", ".join(sorted(kinds.get(n, set()) - {"ok", "skipped"})) or "no pass"
-            said = f"{DISAGREE} {read}"
+            said = f"{DISAGREE if said_tsv[n] == 'PASS' else DISAGREE_UNCHECKED} {read}"
             unreadable[n] = "; ".join(dict.fromkeys(([unreadable[n]] if n in unreadable else []) + [said]))
             bad.append(n)
             named[n] = n
@@ -1791,8 +1808,13 @@ def platform_results(pc_dir, commit):
         # weighed as any unit beside a test this reader cannot read (the summary's rule (i)): a
         # NEW failure it can read fails it, else it reads UNKNOWN.
         if contradicted:
-            told = (f"{os.path.basename(__file__)}: the platform report's test list counts as passed what its "
-                    "JUnit report does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in contradicted))
+            as_passed = [n for n in contradicted if said_tsv[n] == "PASS"]
+            told = "; ".join(([
+                f"{os.path.basename(__file__)}: the platform report's test list counts as passed what its JUnit report "
+                "does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in as_passed)] if as_passed else []) + ([
+                f"{os.path.basename(__file__)}: the platform report's test list reads as checking nothing what its JUnit "
+                "report reads as a failure: " + "; ".join(f"{n}: {unreadable[n]}" for n in unchecked_here)]
+                if unchecked_here else []))
             kept = ([line] if status == "FAIL" else []) + ([note] if note else [])
             note = "; ".join(kept + [told])
             if status == "PASS":
@@ -1818,6 +1840,13 @@ def platform_results(pc_dir, commit):
                 "`unreadable` names each)"])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
+        # A test of a crate no unit below holds, that did not pass or checked nothing: no unit would
+        # read it, so each unit reads UNKNOWN naming it (a unit that fails already still fails). The
+        # platform checks build only these crates, so this needs a report of another revision.
+        orphans = list(dict.fromkeys([named[f] for f in bad if platform_crate(named[f]) not in PLATFORM_UNITS]
+                                     + [n for n in unchecked if platform_crate(n) not in PLATFORM_UNITS]))
+        orphan_note = (f"{os.path.basename(__file__)}: a test of a crate no platform unit holds ({', '.join(PLATFORM_UNITS)}) "
+                       "did not pass or checked nothing, and no unit reads it: " + "; ".join(orphans)) if orphans else ""
         for c in PLATFORM_UNITS:
             mine_c = [t for t in mine if platform_crate(t.get("binary") or "") == c]
             bad_c = [f for f in bad if platform_crate(named[f]) == c]
@@ -1854,6 +1883,9 @@ def platform_results(pc_dir, commit):
                         f"{os.path.basename(__file__)}: the platform report's test list holds no test of this platform, so "
                         f"this reader places none of the {counted_c} tests of {c} its leg's JUnit report reads as passed "
                         "(results.json's `unreadable` names each)"] if counted_c else []))
+            if orphans:
+                status_c = "UNKNOWN" if status_c == "PASS" else status_c
+                note_c = "; ".join(([note_c] if note_c else []) + [orphan_note])
             res = result(p, c, "runner", status_c, exit_code, secs, len(mine_c) - len(bad_c) + len(unplaced_failed_c) - len(unchecked_c),
                          len(bad_c),
                          len(ignored.get(c, ())), bad_c, [x for x in times if platform_crate(x[0]) == c], note_c,
@@ -3672,6 +3704,20 @@ def selftest():
         check("nextest a test whose element text is its child's UNKNOWN but whose own panic failed is a failure"
               if want[0] == "FAIL" else "  the control: its own panic says UNKNOWN: a self-skip",
               (r["status"], r["failures"], r["self_skipped"]), want)
+    # A retry's output is nested in its own element, and its word is read against that output (the
+    # shared table's attempt_output), not the first attempt's. A retry whose element text is its
+    # child's UNKNOWN and whose own output holds a real panic is a failure. Red before (the LL Sol
+    # review, finding 1): the row read UNCHECKED and its retry a skip. The control: a retry whose own
+    # output says UNKNOWN only checked nothing.
+    for first, want in (("assertion failed: the cleanup ran", ("FAIL", ["p::t1"], [], ["fail"])),
+                        ("UNKNOWN: not root; nothing was checked", ("UNKNOWN", [], ["p::t1"], ["skip"]))):
+        nested = (f'<rerunFailure message="the test panicked">{child}<system-err>\nthread \'p::t1\' (70) panicked at '
+                  f"crates/pi-vfs/src/dir_handle/mod.rs:1604:5:\n{first}\n{child}</system-err></rerunFailure>")
+        r = parse_junit(nx(f"nested-{want[0]}.xml", fe(mark), nested, f"<system-err>\n{mark}</system-err>"),
+                        "100", 1, "b", "u", "r", (0,), (100,))
+        check("nextest a retry whose element text is its child's UNKNOWN and whose own output holds a real panic"
+              if want[0] == "FAIL" else "  the control: the retry's own output says UNKNOWN only",
+              (r["status"], r["failures"], r["self_skipped"], [x["outcome"] for x in r["retries"]["p::t1"]]), want)
     # An error raised while rerunning is an attempt that failed: the row is a failure.
     r = parse_junit(nx("rerun-error.xml", fe(mark), fe("could not complete retry", "rerunError")),
                     "100", 1, "b", "u", "r", (0,), (100,))
@@ -6230,32 +6276,33 @@ def selftest():
     # failing every try (<rerunFailure>) reads NEW; a repeat that passed is not a retry and counts
     # for nothing; a test that passed only on its retry and has no entry reads NEW, as flaky.
     def platform_run(name, line, verdict, passed, cases, other=("PASS", "2/2", ""), shape=None, leg=True, extra=(),
-                     listed=True):
+                     listed=True, binary="pi-shell::zle_widgets_pty", unit="pi-shell"):
         """platform_results and the summary on one platform report: tests.tsv's rows for transposes
         (VERDICT, PASSED) and for other (OTHER: verdict, passed, its case in every repeat), with
         SHAPE as transposes' shape in a last `shape` column when it is given; and, with LEG, the
         leg's JUnit report, one repeat per case of CASES for transposes, each repeat also holding
         EXTRA's cases [(test, case)], tests tests.tsv does not list. Without LISTED, tests.tsv holds
-        no test (the report made no test list)."""
+        no test (the report made no test list). transposes is a test of BINARY; the result returned
+        is UNIT's."""
         os.makedirs(os.path.join(d, name, "pc-report"))
         write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
         write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
         last = ("", "") if shape is None else ("\tshape", "\t")
         write(f"{name}/pc-report/tests.tsv", f"platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run{last[0]}\n"
-              + (f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0{last[1]}{shape or ''}\n"
+              + (f"macos\thead\tuser\t{binary}\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0{last[1]}{shape or ''}\n"
                  f"macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\t{other[0]}\t{other[1]}\t0\t0\t0\t0{last[1]}\n"
                  if listed else ""))
         if leg:
             os.makedirs(os.path.join(d, name, "pc-results-macos-head-user-1"))
             write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
             suites = "".join(f'<testsuite name="pi-shell::zle_widgets_pty@stress-{i}">'
-                             f'<testcase classname="pi-shell::zle_widgets_pty" name="transposes" time="1">{c}</testcase>'
+                             f'<testcase classname="{binary}" name="transposes" time="1">{c}</testcase>'
                              f'<testcase classname="pi-shell::zle_widgets_pty" name="other" time="1">{other[2]}</testcase>'
                              + "".join(f'<testcase classname="pi-shell::zle_widgets_pty" name="{n}" time="1">{x}</testcase>'
                                        for n, x in extra) + '</testsuite>'
                              for i, c in enumerate(cases))
             write(f"{name}/pc-results-macos-head-user-1/junit.xml", f"<testsuites>{suites}</testsuites>")
-        r = {(x["row"], x["unit"]): x for x in platform_results(os.path.join(d, name), commit)}[("macos", "pi-shell")]
+        r = {(x["row"], x["unit"]): x for x in platform_results(os.path.join(d, name), commit)}[("macos", unit)]
         json.dump(r, open(os.path.join(res, "macos.json"), "w"))
         return r, summary()
 
@@ -6516,6 +6563,34 @@ def selftest():
               (r["status"], "this reader places none of the 2 tests of pi-shell its leg's JUnit report reads as passed" in r["note"],
                f"{tn}: the platform report's test list does not hold it" in r["note"],
                f"{ex}: the platform report's test list does not hold it" in r["note"], row_is(out), rc), want)
+    # A failure of a test whose crate no platform unit holds is read by no unit: each unit reads
+    # UNKNOWN naming it, never PASS. Red before (the LL Anthropic review, F7): pi-shell read PASS and
+    # the run exit 0. The control: the same failure in pi-shell reads FAIL, exit 1.
+    open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    for binary, want in (("pi-iso::x", ("UNKNOWN", True, "UNKNOWN", 2)), ("pi-shell::zle_widgets_pty", ("FAIL", False, "FAIL", 1))):
+        r, (rc, out) = platform_run(f"pcf-orphan-{binary.split(':')[0]}", counted, "FAIL", "0/1", [plain_fail], binary=binary)
+        check("a failure of a crate no platform unit holds: pi-shell reads UNKNOWN naming it, exit 2" if binary.startswith("pi-iso")
+              else "  the control: the same failure in pi-shell reads FAIL, exit 1",
+              (r["status"], "no platform unit holds" in r["note"] and "pi-iso::x::transposes" in r["note"], row_is(out), rc), want)
+    # A test tests.tsv reads UNCHECKED whose leg's JUnit case is a plain failure is a failure, and
+    # its known-unchecked entry does not answer for it: the unit reads UNKNOWN (two reports of it
+    # disagree). Red before (the LL Anthropic review, F8): KNOWN, exit 0. The control: a JUnit case
+    # whose own panic says UNKNOWN reads KNOWN, exit 0.
+    open(ku_file, "w").write(f"macos\trunner\tpi-shell\t{tn}\tthe host lacks a tool\n")
+    known_line = "KNOWN (1 checked nothing, each on the known-unchecked list: pi-shell transposes (the host lacks a tool)) run=2 ignored=0"
+    said_unknown = "<failure message=\"m\">thread 'transposes' panicked at src/a.rs:1:1:\nUNKNOWN: the host lacks a tool\n</failure>"
+    # The summary names such a test as one the list and its leg read differently, not as a result
+    # no row names.
+    for case, want in ((plain_fail, ("UNKNOWN", True, True, True, "UNKNOWN", 2)),
+                       (said_unknown, ("UNKNOWN", False, False, False, "KNOWN", 0))):
+        r, (rc, out) = platform_run(f"pcf-unchecked-tsv-{case == plain_fail}", known_line, "UNCHECKED", "0/1", [case])
+        check("tests.tsv UNCHECKED and a listed test whose JUnit case is a plain failure: UNKNOWN, exit 2"
+              if case == plain_fail else "  the control: its JUnit case says UNKNOWN: KNOWN, exit 0",
+              (r["status"], tn in r.get("contradicted", []),
+               "reads as checking nothing what its JUnit report reads as a failure" in r["note"],
+               f"a test the platform report's test list and its leg read differently: {tn}: {DISAGREE_UNCHECKED} failed" in out,
+               row_is(out), rc), want)
+    open(ku_file, "w").write("# none\n")
     # A test the report's line names as one its list did not select, that no leg report read here
     # holds (its leg's directory is not in this download, though the report is), is kept by that
     # name. One the reports read as failed is a failure of the unit that reads UNKNOWN whatever an

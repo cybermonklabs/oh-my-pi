@@ -125,6 +125,20 @@ def group_known(known, platform, who, keys):
     return out
 
 
+def group_gone(known, platform, who, runnable, ignored):
+    """The tests (<binary>::<test>) that the known-unchecked list (KNOWN, as KU.read gives it) names
+    for this platform and leg user, of a crate this leg's test list holds tests of, which that list
+    (RUNNABLE and IGNORED, (binary, test) pairs) no longer holds: each entry is stale. An entry of a
+    crate the leg holds no test of is not judged, as the summary judges no entry whose unit did not
+    report."""
+    user = LIST_USER.get(who, who)
+    keys = set(runnable or ()) | set(ignored or ())
+    present = {f"{b}::{n}" for b, n in keys}
+    crates = {b.split("::", 1)[0] for b, _ in keys}
+    return sorted(test for (row, u, unit, test) in (known or {})
+                  if row == platform and u == user and unit in crates and test not in present)
+
+
 def unchecked_payload(tag, type_, text, test_names=(), output=""):
     """The payload line by which this attempt says it checked nothing, else "" (the shared table),
     read against the test's own captured OUTPUT where the caller has it."""
@@ -279,18 +293,19 @@ def junit_runs(path, unnamed=None):
                 texts[child.tag].append(child.text or "")
             # Every attempt of the row that failed, the retries among them. nextest writes a retry
             # that failed as <rerunFailure> and one it could not run to its end as <rerunError>.
-            attempts = [(tag, t, text) for tag in ("failure", "rerunFailure", "rerunError")
-                        for t, text in zip(types.get(tag, []), texts[tag])]
-            # The test's own captured output, against which each attempt's word is read
-            # (unchecked_payload): nextest's element text is only its guess at the panic.
-            captured = "\n".join(texts["system-out"] + texts["system-err"])
-            how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own, captured)))
-                   for tag, t, text in attempts]
+            # Each comes with its own captured output, against which its word is read
+            # (unchecked_payload): nextest's element text is only its guess at the panic, and a
+            # retry's output is inside its own element, not the case's (attempt_output).
+            attempts = [(tag, child.get("type") or "", child.text or "", OUTCOMES.attempt_output(case, child))
+                        for tag in ("failure", "rerunFailure", "rerunError") for child in case if child.tag == tag]
+            how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own, output)))
+                   for tag, t, text, output in attempts]
             # Every outcome element of the case, the failed attempts of a flaky one among them:
             # a flaky case carries a type on each attempt it failed, and a pass on a retry counts
             # as a pass only where the table names what those attempts did.
-            shapes = [(tag, t) for tag, t, _ in attempts] + [
+            shapes = [(tag, t) for tag, t, _, _ in attempts] + [
                 (tag, t) for tag in ("error", "flakyFailure", "flakyError") for t in types.get(tag, [])]
+            flaky_attempts = "flakyFailure" in types or "flakyError" in types
             # A retry element with no <failure> or <error> beside it, which nextest never writes:
             # its type is read with the attempts above, and the case is a failure the leg cannot
             # read, whatever that type (the shared table's case_problem).
@@ -312,8 +327,11 @@ def junit_runs(path, unnamed=None):
             elif "failure" in types:
                 # Every attempt that failed must have checked nothing: one that genuinely failed,
                 # an error while rerunning among them, is the only evidence there is, and it stands.
-                status = ("TIMEOUT" if "timeout" in how else "UNCHECKED" if all(h == "unchecked" for h in how)
-                          else "FAIL")
+                # So does a flaky attempt beside the failure (nextest's flaky-fail, which counted
+                # the case failed): it is no attempt that checked nothing, as sc.py's junit_cases
+                # reads it too.
+                status = ("TIMEOUT" if "timeout" in how else
+                          "UNCHECKED" if all(h == "unchecked" for h in how) and not flaky_attempts else "FAIL")
             elif "flakyFailure" in types or "flakyError" in types:
                 # An attempt failed and the last one passed. When that last attempt checked nothing,
                 # the failure is again the only evidence: FLAKY would read as a pass. So is an
@@ -342,12 +360,14 @@ def list_sets(path):
     return runnable, ignored
 
 
-def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, known=None):
+def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, known=None, gone=()):
     """One group's verdict: one tree, platform and user over every repeat.
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
     known: {key: reason} of the known-unchecked list's entries for this platform and user
     (group_known), or None when no list was read: then every UNCHECKED test reads UNKNOWN.
+    gone: the tests (<binary>::<test>) of such entries that this leg's test list no longer holds
+    (group_gone); each is named stale, as a listed test that passed here is.
     Returns (verdict line, {key: per-test row}). A test's own verdict stays UNCHECKED either way.
     """
     if not listed:
@@ -373,16 +393,20 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, k
             rows[key]["MISSING" if status is None else status] += 1
     tests = {}
     for key, c in rows.items():
+        # A test that checked nothing in one repeat says nothing of another: a repeat that failed,
+        # could not run it (ERROR), left no result for it (MISSING) or passed it only on a retry
+        # (FLAKY) is read first, and a known-unchecked entry, which answers for UNCHECKED alone,
+        # never covers it.
         if c["TIMEOUT"]:
             v = "TIMEOUT"
         elif c["FAIL"]:
             v = "FAIL"
-        elif c["UNCHECKED"]:
-            v = "UNCHECKED"
         elif c["ERROR"] or c["MISSING"]:
             v = "UNKNOWN"
         elif c["FLAKY"]:
             v = "FLAKY"
+        elif c["UNCHECKED"]:
+            v = "UNCHECKED"
         else:
             v = "PASS"
         tests[key] = dict(c, verdict=v, passed=c["PASS"] + c["FLAKY"], of=repeat)
@@ -423,9 +447,13 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, k
         return (f"UNKNOWN ({len(unlisted)} checked nothing and said so, and the known-unchecked list does not name "
                 f"them here: {', '.join(f'{b} {n}' for b, n in unlisted[:5])}) {tail}"), tests
     # A listed test that passed here needs its entry no more: it is named, and changes no verdict.
+    # So does a listed test this leg's test list no longer holds (gone), named apart.
     stale = sorted(k for k in (known or {}) if tests.get(k, {}).get("verdict") == "PASS")
     stale_note = (f" (stale known-unchecked entries, each test passed here: {', '.join(f'{b} {n}' for b, n in stale[:5])})"
                   if stale else "")
+    gone = sorted(gone)
+    stale_note += (f" (stale known-unchecked entries, each test no longer in this leg's test list: {', '.join(gone[:5])}"
+                   + (f", and {len(gone) - 5} more" if len(gone) > 5 else "") + ")" if gone else "")
     if counts["FLAKY"]:
         return f"FLAKY ({counts['FLAKY']} passed only on a retry: {named('FLAKY')}) {tail}{stale_note}", tests
     if unchecked:
@@ -552,7 +580,8 @@ def verdict(d, known_path=None):
     runnable, ignored, reports, cut, note = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
                            count, runnable is not None, cut,
-                           group_known(known, meta.get("platform", ""), meta.get("who", ""), runnable or ()))
+                           group_known(known, meta.get("platform", ""), meta.get("who", ""), runnable or ()),
+                           group_gone(known, meta.get("platform", ""), meta.get("who", ""), runnable, ignored))
     # The same line the report writes for this leg: controls.sh reads the first line of this
     # command, so a shape the table cannot read must reach it here too.
     print(leg_line(line, [note] if note else []))
@@ -697,7 +726,8 @@ def report(results_dir, builds_dir, out_dir, known_path=None):
         shapes = []
         runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat,
                                                                       images, shapes)
-        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, group_known(known, platform, who, runnable))
+        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, group_known(known, platform, who, runnable),
+                               group_gone(known, platform, who, runnable, ignored))
         line = leg_line(line, notes)
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
@@ -918,7 +948,7 @@ def _junit(runs):
     """A JUnit report shaped like nextest's. runs: one list of (binary, name, kind) per sub-run;
     kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail|
     later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail|unchecked-then-error|
-    alone-failed|alone-unchecked.
+    alone-failed|alone-unchecked|retry-nested-failed|retry-nested-unchecked|unchecked-then-flaky.
     More than one sub-run
     names suites @stress-N. `unchecked` is a row whose panic payload starts with the UNKNOWN marker,
     `said-unchecked` one that printed it and passed (the report holds a passing row's output only
@@ -986,6 +1016,27 @@ def _junit(runs):
                 own = (f"{name} failed in a process of its own:\n\nrunning 1 test\n\n{child}" if kind == "alone-failed"
                        else f"UNKNOWN: not root; nothing was checked\n({name} said so in a process of its own)\n")
                 ET.SubElement(case, "system-err").text = f"\nthread '{name}' (70) panicked at src/mod.rs:1:1:\n{own}"
+            elif kind in ("retry-nested-failed", "retry-nested-unchecked"):
+                # A test that checked nothing on its first attempt and failed its retry. nextest
+                # writes each retry's output inside the retry's own element (the case's streams are
+                # the first attempt's). The retry's element text is its child's UNKNOWN panic, the
+                # last header nextest found; the retry's own output holds the test's own panic first:
+                # a real assertion (retry-nested-failed) or its own UNKNOWN (retry-nested-unchecked).
+                mark = f"{panic}:\nUNKNOWN: this row checked nothing\n"
+                ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic).text = mark
+                child = f"thread '{name}' (72) panicked at src/tests.rs:9:9:\nUNKNOWN: not root; nothing was checked\n"
+                retry = ET.SubElement(case, "rerunFailure", type="test failure with exit code 101", message=panic)
+                retry.text = child
+                first = "assertion failed: the cleanup ran" if kind == "retry-nested-failed" else "UNKNOWN: this row checked nothing"
+                ET.SubElement(retry, "system-err").text = f"\nthread '{name}' (70) panicked at src/mod.rs:1:1:\n{first}\n{child}"
+                ET.SubElement(case, "system-err").text = f"\n{mark}"
+            elif kind == "unchecked-then-flaky":
+                # nextest's flaky-fail: a <failure> whose panic says UNKNOWN beside a flaky attempt that
+                # genuinely failed.
+                ET.SubElement(case, "failure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\nUNKNOWN: this row checked nothing\n"
+                ET.SubElement(case, "flakyFailure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\nassertion failed\n"
     return ET.tostring(root)
 
 
@@ -1092,6 +1143,25 @@ def classifier_selftest():
         rows.append(("a row that checked nothing and whose retry could not run to its end",
                      "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-error")]), 1)))
+        # A retry's output is inside its own element (the shared table's attempt_output), and its
+        # word is read against that output, not the first attempt's. Red before (the LL Sol review,
+        # finding 1): the retry read as having checked nothing, and the row UNCHECKED. The control:
+        # a retry whose own output says UNKNOWN only checked nothing.
+        rows.append(("a retry whose element text is its child's UNKNOWN and whose own output holds a real panic",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "retry-nested-failed")]), 1)))
+        rows.append(("  the control: the retry's own output says UNKNOWN only",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "retry-nested-unchecked")]), 1)))
+        # A <failure> that says UNKNOWN beside a flaky attempt that failed (nextest's flaky-fail) is
+        # a failure, as sc.py's junit_cases reads it. Red before (the LL Anthropic review, F8):
+        # UNCHECKED. The control: the same <failure> alone checked nothing.
+        rows.append(("a row that checked nothing beside a flaky attempt that failed",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-flaky")]), 1)))
+        rows.append(("  the control: the same <failure> alone",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked")]), 1)))
         # One table for every consumer of a test result (.github/sami/nextest_outcomes.py). Each
         # shape in it, carried by a case whose panic payload says it checked nothing: this reader's
         # status must be what the table reads for that shape, so the three consumers agree.
@@ -1438,6 +1508,44 @@ def known_unchecked_selftest():
                      classify(two, set(), reports([("pi-vfs", "a::x", "flaky"), ("pi-vfs", "a::y", "unchecked")]), 1, known=why)[0]))
         rows.append(("a failure outranks a listed UNCHECKED test", "FAIL (1 failed: pi-vfs a::x) run=2 ignored=0",
                      classify(two, set(), reports([("pi-vfs", "a::x", "fail"), ("pi-vfs", "a::y", "unchecked")]), 1, known=why)[0]))
+        # A listed test that checked nothing in one repeat says nothing of another: an execution
+        # error, a missing result or a flaky attempt there is read first, never KNOWN. Red before
+        # (the LL Sol review, finding 2; the Anthropic review, F9): KNOWN. The control: UNCHECKED in
+        # both repeats reads KNOWN.
+        def repeats(*per_repeat):
+            out = {}
+            for i, cases in enumerate(per_repeat, 1):
+                f = d / f"r{i}.xml"
+                f.write_bytes(_junit([cases]))
+                out[i] = junit_runs(f).get(0, {})
+            return out
+
+        first = [("pi-vfs", "a::x", "pass"), ("pi-vfs", "a::y", "unchecked")]
+        for label, second, want in (
+                ("an execution error", [("pi-vfs", "a::x", "pass"), ("pi-vfs", "a::y", "error")],
+                 "UNKNOWN (1 tests missing from a report or not started: pi-vfs a::y) run=2"),
+                ("no result", [("pi-vfs", "a::x", "pass")], "UNKNOWN (1 tests missing from a report or not started: pi-vfs a::y) run=2"),
+                ("a flaky attempt", [("pi-vfs", "a::x", "pass"), ("pi-vfs", "a::y", "flaky")],
+                 "FLAKY (1 passed only on a retry: pi-vfs a::y) run=2")):
+            rows.append((f"a listed test UNCHECKED in one repeat and with {label} in the other is not KNOWN", want,
+                         classify(two, set(), repeats(first, second), 2, known=why)[0]))
+        rows.append(("  the control: UNCHECKED in both repeats reads KNOWN",
+                     "KNOWN (1 checked nothing, each on the known-unchecked list: pi-vfs a::y (no leg has it)) run=2",
+                     classify(two, set(), repeats(first, first), 2, known=why)[0]))
+        # A listed test this leg's test list no longer holds is named stale, as one that passed is;
+        # an entry of a crate the leg holds no test of, or of the other user, is not judged. Red
+        # before (the LL Sol review, finding 4): nothing named it. The control: an entry whose test
+        # the leg still holds (ignored) is not stale.
+        gone_list = {("windows", "runner", "pi-vfs", "pi-vfs::a::gone"): "r1", ("windows", "runner", "pi-vfs", "pi-vfs::a::y"): "r2",
+                     ("windows", "runner", "pi-walker", "pi-walker::b::w"): "r3", ("windows", "root", "pi-vfs", "pi-vfs::a::z"): "r4"}
+        rows.append(("group_gone: the entry of a test no longer in the leg's list, of a crate the leg holds",
+                     repr(["pi-vfs::a::gone"]), repr(group_gone(gone_list, "windows", "user", two, set()))))
+        rows.append(("  the control: an entry whose test the leg still holds (ignored) is not stale",
+                     repr([]), repr(group_gone(gone_list, "windows", "user", two, {("pi-vfs", "a::gone")}))))
+        rows.append(("a listed test no longer in the leg's list is named stale after the PASS",
+                     "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0 (stale known-unchecked entries, each test no longer "
+                     "in this leg's test list: pi-vfs::a::gone)",
+                     classify(two, set(), passed, 1, known={}, gone=group_gone(gone_list, "windows", "user", two, set()))[0]))
         # The list's keys on a platform row: the platform, `runner` for the leg's own user (root for
         # root), the crate of the test's binary, and <binary>::<test>.
         known = {("windows", "runner", "pi-vfs", "pi-vfs::a::y"): "r1", ("ubuntu", "root", "pi-shell", "pi-shell::b::z"): "r2",
@@ -1510,6 +1618,19 @@ def known_unchecked_selftest():
         rows.append(("report: a listed UNCHECKED test passes as KNOWN, its reason named", "0 KNOWN Windows has no such call",
                      f"{rc} {'KNOWN' if verdicts and chr(9) + 'KNOWN (' in verdicts else verdicts} "
                      f"{'Windows has no such call' if verdicts and 'Windows has no such call' in verdicts else ''}"))
+        listed_verdicts = verdicts
+        # The report names a listed test this leg's test list no longer holds as stale, and its exit
+        # stays. Red before (the LL Sol review, finding 4): the verdict said nothing of it. The
+        # control: the list above, with no such entry, names nothing stale.
+        gone_path = d / "gone.txt"
+        gone_path.write_text(listed.read_text(encoding="utf-8") + "windows\trunner\tpi-vfs\tpi-vfs::a::gone\ta test that left\n",
+                             encoding="utf-8")
+        rc, verdicts, _ = run_report("out-gone", gone_path)
+        rows.append(("report: a listed test the leg's list no longer holds is named stale, the exit unchanged", "0 KNOWN named",
+                     f"{rc} {'KNOWN' if verdicts and chr(9) + 'KNOWN (' in verdicts else verdicts} "
+                     f"{'named' if verdicts and 'no longer in this leg' in verdicts and 'pi-vfs::a::gone' in verdicts else ''}"))
+        rows.append(("  the control: with no such entry, nothing is named stale", "no stale note",
+                     "no stale note" if listed_verdicts and "stale" not in listed_verdicts else repr(listed_verdicts)))
         rc, verdicts, _ = run_report("out-unlisted", target)
         rows.append(("report: the same test unlisted is UNKNOWN, named, and fails the run", "1 UNKNOWN named",
                      f"{rc} {'UNKNOWN' if verdicts and chr(9) + 'UNKNOWN (' in verdicts else verdicts} "
