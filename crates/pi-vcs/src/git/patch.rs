@@ -11,11 +11,11 @@
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	fs,
-	path::{Component, Path, PathBuf},
+	path::{Component, Path},
 };
 
 use gix::{
-	bstr::{BStr, ByteSlice},
+	bstr::{BStr, BString, ByteSlice},
 	index::entry::{Flags, Mode, Stage, Stat},
 	merge::tree::TreatAsUnresolved,
 	objs::tree::EntryKind,
@@ -46,6 +46,10 @@ impl FileEntry {
 		Self { id, mode, intent_to_add: false }
 	}
 }
+
+/// Entries by repository-relative path, keyed by the bytes git stores: two
+/// names that render as the same text (`x\xfe` and `x\xff`) stay two keys.
+type PathMap = BTreeMap<BString, FileEntry>;
 
 #[derive(Clone, Debug)]
 struct FilePatch {
@@ -265,7 +269,7 @@ impl GitRepo {
 		}
 		let head_map = tree_map(&repo, head_tree.detach())?;
 		let merged = tree_map(&repo, merged_tree)?;
-		let changed: BTreeSet<String> = head_map
+		let changed: BTreeSet<BString> = head_map
 			.keys()
 			.chain(merged.keys())
 			.filter(|path| head_map.get(*path) != merged.get(*path))
@@ -286,19 +290,19 @@ impl GitRepo {
 				.map_err(|err| Error::backend("git cherry-pick edit tree", err))?;
 			for path in &unstaged {
 				let mode = head_map.get(path).map_or(Mode::FILE, |entry| entry.mode);
-				match read_worktree_entry(self, &mut filter, path, mode)? {
+				match read_worktree_entry(self, &mut filter, path.as_bstr(), mode)? {
 					Some((bytes, mode)) => {
 						let id = repo
 							.write_blob(bytes)
 							.map_err(|err| Error::backend("git hash worktree blob", err))?
 							.detach();
 						editor
-							.upsert(path.as_str(), entry_kind(mode), id)
+							.upsert(path, entry_kind(mode), id)
 							.map_err(|err| Error::backend("git cherry-pick edit tree", err))?;
 					},
 					None => {
 						editor
-							.remove(path.as_str())
+							.remove(path)
 							.map_err(|err| Error::backend("git cherry-pick edit tree", err))?;
 					},
 				}
@@ -402,7 +406,7 @@ impl GitRepo {
 		write_worktree_map(self, &repo, &mut filter, &tracked_worktree, &head_map)?;
 		write_index_map(&repo, &head_map)?;
 		for path in untracked.keys() {
-			remove_worktree_path(self, path)?;
+			remove_worktree_path(self, path.as_bstr())?;
 		}
 		Ok(true)
 	}
@@ -474,13 +478,18 @@ impl GitRepo {
 			BTreeMap::new()
 		};
 		for path in untracked.keys() {
-			if self.root().join(path).symlink_metadata().is_ok() {
+			if self
+				.root()
+				.join(path.to_path_lossy())
+				.symlink_metadata()
+				.is_ok()
+			{
 				return Ok(false);
 			}
 		}
 		write_worktree_map(self, &repo, &mut filter, &current_worktree, &merged_worktree)?;
 		for (path, entry) in &untracked {
-			write_worktree_entry(self, &repo, &mut filter, path, entry)?;
+			write_worktree_entry(self, &repo, &mut filter, path.as_bstr(), entry)?;
 		}
 		if let Some(merged_index) = merged_index {
 			write_index_map(&repo, &merged_index)?;
@@ -788,7 +797,7 @@ fn extract_file_header(raw: &str) -> &str {
 
 fn apply_patches_to_map(
 	repo: &gix::Repository,
-	state: &mut BTreeMap<String, FileEntry>,
+	state: &mut PathMap,
 	patches: &[FilePatch],
 	options: &ApplyOptions,
 ) -> Result<()> {
@@ -903,11 +912,13 @@ fn gitlink_id(patch: &FilePatch, kind: u8) -> Result<gix::ObjectId> {
 fn patch_sides(
 	patch: &FilePatch,
 	reverse: bool,
-) -> (Option<&str>, Option<&str>, Option<Mode>, Option<Mode>) {
+) -> (Option<&BStr>, Option<&BStr>, Option<Mode>, Option<Mode>) {
+	let old = patch.old_path.as_deref().map(BStr::new);
+	let new = patch.new_path.as_deref().map(BStr::new);
 	if reverse {
-		(patch.new_path.as_deref(), patch.old_path.as_deref(), patch.new_mode, patch.old_mode)
+		(new, old, patch.new_mode, patch.old_mode)
 	} else {
-		(patch.old_path.as_deref(), patch.new_path.as_deref(), patch.old_mode, patch.new_mode)
+		(old, new, patch.old_mode, patch.new_mode)
 	}
 }
 
@@ -1216,25 +1227,24 @@ fn merge_patch_bytes(
 		.write_blob(&theirs)
 		.map_err(|err| Error::backend("git apply 3-way theirs", err))?
 		.detach();
-	let path = patch
+	let text = patch
 		.new_path
 		.as_deref()
 		.or(patch.old_path.as_deref())
 		.unwrap_or("file");
+	let path = BString::from(text);
 	let base_tree =
-		write_tree_map(repo, &BTreeMap::from([(path.to_owned(), FileEntry::new(base_blob, mode))]))?;
+		write_tree_map(repo, &PathMap::from([(path.clone(), FileEntry::new(base_blob, mode))]))?;
 	let ours_tree =
-		write_tree_map(repo, &BTreeMap::from([(path.to_owned(), FileEntry::new(ours_blob, mode))]))?;
-	let theirs_tree = write_tree_map(
-		repo,
-		&BTreeMap::from([(path.to_owned(), FileEntry::new(theirs_blob, mode))]),
-	)?;
+		write_tree_map(repo, &PathMap::from([(path.clone(), FileEntry::new(ours_blob, mode))]))?;
+	let theirs_tree =
+		write_tree_map(repo, &PathMap::from([(path.clone(), FileEntry::new(theirs_blob, mode))]))?;
 	let Some(merged) = merge_tree_maps(repo, base_tree, ours_tree, theirs_tree)? else {
-		return Err(Error::Conflict { paths: vec![path.to_owned()] });
+		return Err(Error::Conflict { paths: vec![text.to_owned()] });
 	};
 	let entry = merged
-		.get(path)
-		.ok_or_else(|| Error::Conflict { paths: vec![path.to_owned()] })?;
+		.get(&path)
+		.ok_or_else(|| Error::Conflict { paths: vec![text.to_owned()] })?;
 	blob_bytes(repo, entry.id)
 }
 
@@ -1250,7 +1260,7 @@ fn merge_tree_maps(
 	base: gix::ObjectId,
 	ours: gix::ObjectId,
 	theirs: gix::ObjectId,
-) -> Result<Option<BTreeMap<String, FileEntry>>> {
+) -> Result<Option<PathMap>> {
 	let options = repo
 		.tree_merge_options()
 		.map_err(|err| Error::backend("git merge options", err))?;
@@ -1338,15 +1348,12 @@ fn blob_bytes(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<u8>> {
 		.map_err(|err| Error::backend("git read blob", err))
 }
 
-fn index_map(repo: &gix::Repository) -> Result<BTreeMap<String, FileEntry>> {
+fn index_map(repo: &gix::Repository) -> Result<PathMap> {
 	let index = load_index_or_head(repo, "git read index")?;
 	Ok(index_state_map(&index))
 }
 
-fn index_map_at(
-	repo: &gix::Repository,
-	index_path: Option<&Path>,
-) -> Result<BTreeMap<String, FileEntry>> {
+fn index_map_at(repo: &gix::Repository, index_path: Option<&Path>) -> Result<PathMap> {
 	Ok(load_index_at(repo, index_path)?.map_or_default(|index| index_state_map(&index)))
 }
 
@@ -1373,12 +1380,12 @@ fn load_index_at(
 	}
 }
 
-fn index_state_map(index: &gix::index::State) -> BTreeMap<String, FileEntry> {
+fn index_state_map(index: &gix::index::State) -> PathMap {
 	let mut map = BTreeMap::new();
 	for entry in index.entries() {
 		if entry.stage() == gix::index::entry::Stage::Unconflicted {
 			let path = entry.path(index);
-			map.insert(path.to_str_lossy().into_owned(), FileEntry {
+			map.insert(path.to_owned(), FileEntry {
 				id:            entry.id,
 				mode:          entry.mode,
 				intent_to_add: entry.flags.contains(Flags::INTENT_TO_ADD),
@@ -1388,14 +1395,14 @@ fn index_state_map(index: &gix::index::State) -> BTreeMap<String, FileEntry> {
 	map
 }
 
-fn tree_map(repo: &gix::Repository, tree: gix::ObjectId) -> Result<BTreeMap<String, FileEntry>> {
+fn tree_map(repo: &gix::Repository, tree: gix::ObjectId) -> Result<PathMap> {
 	let index = repo
 		.index_from_tree(&tree)
 		.map_err(|err| Error::backend("git read tree", err))?;
 	let mut map = BTreeMap::new();
 	for entry in index.entries() {
 		let path = entry.path(&index);
-		map.insert(path.to_str_lossy().into_owned(), FileEntry::new(entry.id, entry.mode));
+		map.insert(path.to_owned(), FileEntry::new(entry.id, entry.mode));
 	}
 	Ok(map)
 }
@@ -1412,7 +1419,7 @@ fn patch_worktree_map(
 	filter: &mut WorktreeFilter<'_>,
 	patches: &[FilePatch],
 	reverse: bool,
-) -> Result<BTreeMap<String, FileEntry>> {
+) -> Result<PathMap> {
 	let index = index_map(gix_repo)?;
 	let mut state = BTreeMap::new();
 	for patch in patches {
@@ -1424,7 +1431,8 @@ fn patch_worktree_map(
 			continue;
 		}
 		if source == Some(path)
-			&& fs::symlink_metadata(repo.root().join(path)).is_ok_and(|metadata| metadata.is_dir())
+			&& fs::symlink_metadata(repo.root().join(path.to_path_lossy()))
+				.is_ok_and(|metadata| metadata.is_dir())
 		{
 			// Worktree application never reads the commit (see
 			// `apply_patches_to_map`).
@@ -1462,7 +1470,7 @@ fn apply_filter<'repo>(
 		patches
 			.iter()
 			.filter(|patch| crlf_in_preimage(patch, reverse))
-			.filter_map(|patch| patch_sides(patch, reverse).0.map(str::to_owned))
+			.filter_map(|patch| patch_sides(patch, reverse).0.map(ToOwned::to_owned))
 			.collect(),
 	);
 	Ok(filter)
@@ -1481,11 +1489,11 @@ fn tracked_worktree_map(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
 	filter: &mut WorktreeFilter<'_>,
-	index: &BTreeMap<String, FileEntry>,
-) -> Result<BTreeMap<String, FileEntry>> {
+	index: &PathMap,
+) -> Result<PathMap> {
 	let mut map = BTreeMap::new();
 	for (path, entry) in index {
-		if let Some((bytes, mode)) = read_worktree_entry(repo, filter, path, entry.mode)? {
+		if let Some((bytes, mode)) = read_worktree_entry(repo, filter, path.as_bstr(), entry.mode)? {
 			let id = gix_repo
 				.write_blob(bytes)
 				.map_err(|err| Error::backend("git hash worktree blob", err))?
@@ -1500,8 +1508,8 @@ fn untracked_worktree_map(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
 	filter: &mut WorktreeFilter<'_>,
-	index: &BTreeMap<String, FileEntry>,
-) -> Result<BTreeMap<String, FileEntry>> {
+	index: &PathMap,
+) -> Result<PathMap> {
 	let mut walk_index = load_index_or_head(gix_repo, "git read index for untracked files")?;
 	for entry in walk_index.entries_mut() {
 		entry.flags.insert(Flags::UPTODATE);
@@ -1527,11 +1535,11 @@ fn untracked_worktree_map(
 			) {
 			continue;
 		}
-		let path = item.entry.rela_path.to_str_lossy().into_owned();
+		let path = item.entry.rela_path;
 		if index.contains_key(&path) {
 			continue;
 		}
-		if let Some((bytes, mode)) = read_worktree_entry(repo, filter, &path, Mode::FILE)? {
+		if let Some((bytes, mode)) = read_worktree_entry(repo, filter, path.as_bstr(), Mode::FILE)? {
 			let id = gix_repo
 				.write_blob(bytes)
 				.map_err(|err| Error::backend("git hash untracked blob", err))?
@@ -1547,10 +1555,10 @@ fn untracked_worktree_map(
 fn read_worktree_entry(
 	repo: &GitRepo,
 	filter: &mut WorktreeFilter<'_>,
-	rela_path: &str,
+	rela_path: &BStr,
 	index_mode: Mode,
 ) -> Result<Option<(Vec<u8>, Mode)>> {
-	let path = &repo.root().join(rela_path);
+	let path = &repo.root().join(rela_path.to_path_lossy());
 	let metadata = match fs::symlink_metadata(path) {
 		Ok(metadata) => metadata,
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1590,13 +1598,13 @@ fn worktree_file_mode(_metadata: &fs::Metadata, index_mode: Mode) -> Mode {
 	index_mode
 }
 
-fn write_index_map(repo: &gix::Repository, map: &BTreeMap<String, FileEntry>) -> Result<()> {
+fn write_index_map(repo: &gix::Repository, map: &PathMap) -> Result<()> {
 	write_index_map_at(repo, map, None)
 }
 
 fn write_index_map_at(
 	repo: &gix::Repository,
-	map: &BTreeMap<String, FileEntry>,
+	map: &PathMap,
 	index_path: Option<&Path>,
 ) -> Result<()> {
 	// Entries the map leaves as they were keep their stat data and flags:
@@ -1605,8 +1613,8 @@ fn write_index_map_at(
 	let previous = load_index_at(repo, index_path)?;
 	let mut state = gix::index::State::new(repo.object_hash());
 	for (path, entry) in map {
-		validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-		let rela_path = BStr::new(path.as_bytes());
+		validate_repo_path(path.as_bstr()).map_err(ApplyFailure::into_error)?;
+		let rela_path = path.as_bstr();
 		let unchanged = previous.as_ref().and_then(|index| {
 			let old = index
 				.entry_by_path_and_stage(rela_path, Stage::Unconflicted)
@@ -1646,18 +1654,15 @@ fn write_index_map_at(
 		.map_err(|err| Error::backend("git write index", err))
 }
 
-fn write_tree_map(
-	repo: &gix::Repository,
-	map: &BTreeMap<String, FileEntry>,
-) -> Result<gix::ObjectId> {
+fn write_tree_map(repo: &gix::Repository, map: &PathMap) -> Result<gix::ObjectId> {
 	let empty = repo.empty_tree();
 	let mut editor = empty
 		.edit()
 		.map_err(|err| Error::backend("git edit tree", err))?;
 	for (path, entry) in map {
-		validate_repo_path(path).map_err(ApplyFailure::into_error)?;
+		validate_repo_path(path.as_bstr()).map_err(ApplyFailure::into_error)?;
 		editor
-			.upsert(path.as_str(), entry_kind(entry.mode), entry.id)
+			.upsert(path, entry_kind(entry.mode), entry.id)
 			.map_err(|err| Error::backend("git edit tree", err))?;
 	}
 	editor
@@ -1684,7 +1689,7 @@ fn write_patch_worktree(
 	filter: &mut WorktreeFilter<'_>,
 	patches: &[FilePatch],
 	reverse: bool,
-	state: &BTreeMap<String, FileEntry>,
+	state: &PathMap,
 ) -> Result<()> {
 	for patch in patches {
 		let (source, target, ..) = patch_sides(patch, reverse);
@@ -1702,7 +1707,7 @@ fn write_patch_worktree(
 				// one is created empty, a checked-out submodule is left
 				// untouched.
 				validate_repo_path(target).map_err(ApplyFailure::into_error)?;
-				fs::create_dir_all(repo.root().join(target))?;
+				fs::create_dir_all(repo.root().join(target.to_path_lossy()))?;
 			} else {
 				write_worktree_entry(repo, gix_repo, filter, target, entry)?;
 			}
@@ -1715,26 +1720,26 @@ fn write_worktree_map(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
 	filter: &mut WorktreeFilter<'_>,
-	previous: &BTreeMap<String, FileEntry>,
-	next: &BTreeMap<String, FileEntry>,
+	previous: &PathMap,
+	next: &PathMap,
 ) -> Result<()> {
 	for path in previous.keys() {
 		if !next.contains_key(path) {
-			remove_worktree_path(repo, path)?;
+			remove_worktree_path(repo, path.as_bstr())?;
 		}
 	}
 	for (path, entry) in next {
-		if previous.get(path) != Some(entry) || !repo.root().join(path).exists() {
-			write_worktree_entry(repo, gix_repo, filter, path, entry)?;
+		if previous.get(path) != Some(entry) || !repo.root().join(path.to_path_lossy()).exists() {
+			write_worktree_entry(repo, gix_repo, filter, path.as_bstr(), entry)?;
 		}
 	}
 	Ok(())
 }
 
-fn overwrite_error(paths: &BTreeSet<String>) -> Error {
+fn overwrite_error(paths: &BTreeSet<BString>) -> Error {
 	let list = paths
 		.iter()
-		.map(String::as_str)
+		.map(|path| path.to_str_lossy())
 		.collect::<Vec<_>>()
 		.join("\n\t");
 	Error::backend(
@@ -1754,9 +1759,9 @@ fn overwrite_error(paths: &BTreeSet<String>) -> Error {
 /// status, which honors the index stat cache and clean filters (LFS).
 fn unstaged_changed_paths(
 	repo: &gix::Repository,
-	head: &BTreeMap<String, FileEntry>,
-	changed: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+	head: &PathMap,
+	changed: &BTreeSet<BString>,
+) -> Result<BTreeSet<BString>> {
 	let index = load_index_or_head(repo, "git cherry-pick index")?;
 	if index
 		.entries()
@@ -1766,7 +1771,7 @@ fn unstaged_changed_paths(
 		return Err(Error::backend("git cherry-pick", "the index has unmerged entries"));
 	}
 	let staged = index_state_map(&index);
-	let mut blocked: BTreeSet<String> = changed
+	let mut blocked: BTreeSet<BString> = changed
 		.iter()
 		.filter(|path| staged.get(*path) != head.get(*path))
 		.cloned()
@@ -1775,7 +1780,11 @@ fn unstaged_changed_paths(
 	let patterns: Vec<gix::bstr::BString> = changed
 		.iter()
 		.filter(|path| !blocked.contains(*path))
-		.map(|path| format!(":(literal){path}").into())
+		.map(|path| {
+			let mut pattern = BString::from(":(literal)");
+			pattern.extend_from_slice(path);
+			pattern
+		})
 		.collect();
 	if !patterns.is_empty() {
 		let iter = status_with_index(repo, "git cherry-pick status", index)?
@@ -1805,7 +1814,6 @@ fn unstaged_changed_paths(
 				index_worktree::Item::Rewrite { dirwalk_entry, .. } => (dirwalk_entry.rela_path, false),
 				_ => continue,
 			};
-			let path = path.to_str_lossy().into_owned();
 			if !changed.contains(&path) {
 				continue;
 			}
@@ -1831,21 +1839,21 @@ fn checkout_changed_paths(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
 	filter: &mut WorktreeFilter<'_>,
-	merged: &BTreeMap<String, FileEntry>,
-	worktree: &BTreeMap<String, FileEntry>,
-	changed: &BTreeSet<String>,
-	unstaged: &BTreeSet<String>,
+	merged: &PathMap,
+	worktree: &PathMap,
+	changed: &BTreeSet<BString>,
+	unstaged: &BTreeSet<BString>,
 ) -> Result<()> {
 	for path in changed {
 		// A gitlink changes the index, not the initialized submodule directory.
 		match worktree.get(path) {
 			Some(entry) if entry.mode == Mode::COMMIT => {},
-			Some(entry) => write_worktree_entry(repo, gix_repo, filter, path, entry)?,
-			None => remove_worktree_path(repo, path)?,
+			Some(entry) => write_worktree_entry(repo, gix_repo, filter, path.as_bstr(), entry)?,
+			None => remove_worktree_path(repo, path.as_bstr())?,
 		}
 	}
 	let mut index = load_index_or_head(gix_repo, "git cherry-pick index")?;
-	index.remove_entries(|_, path, _| changed.contains(path.to_str_lossy().as_ref()));
+	index.remove_entries(|_, path, _| changed.contains(path));
 	for path in changed {
 		let Some(entry) = merged.get(path) else {
 			continue;
@@ -1853,16 +1861,11 @@ fn checkout_changed_paths(
 		let stat = if entry.mode == Mode::COMMIT || unstaged.contains(path) {
 			Stat::default()
 		} else {
-			let metadata = gix::index::fs::Metadata::from_path_no_follow(&repo.root().join(path))?;
+			let metadata =
+				gix::index::fs::Metadata::from_path_no_follow(&repo.root().join(path.to_path_lossy()))?;
 			Stat::from_fs(&metadata).map_err(|err| Error::backend("git cherry-pick index", err))?
 		};
-		index.dangerously_push_entry(
-			stat,
-			entry.id,
-			Flags::empty(),
-			entry.mode,
-			BStr::new(path.as_bytes()),
-		);
+		index.dangerously_push_entry(stat, entry.id, Flags::empty(), entry.mode, path.as_bstr());
 	}
 	index.sort_entries();
 	index.remove_tree();
@@ -1877,11 +1880,11 @@ fn write_worktree_entry(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
 	filter: &mut WorktreeFilter<'_>,
-	path: &str,
+	path: &BStr,
 	entry: &FileEntry,
 ) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
+	let absolute = repo.root().join(path.to_path_lossy());
 	if let Some(parent) = absolute.parent() {
 		fs::create_dir_all(parent)?;
 	}
@@ -1914,9 +1917,9 @@ fn write_worktree_entry(
 /// Remove `path` and the parent directories it leaves empty. A directory at
 /// `path` is a gitlink: like git, only an empty (uninitialized) one is
 /// removed, a checked-out submodule stays.
-fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
+fn remove_worktree_path(repo: &GitRepo, path: &BStr) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
+	let absolute = repo.root().join(path.to_path_lossy());
 	if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
 		if fs::remove_dir(&absolute).is_err() {
 			return Ok(());
@@ -1941,8 +1944,8 @@ fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	Ok(())
 }
 
-fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
-	let candidate = PathBuf::from(path);
+fn validate_repo_path(path: &BStr) -> std::result::Result<(), ApplyFailure> {
+	let candidate = path.to_path_lossy();
 	if candidate.is_absolute()
 		|| candidate.components().any(|component| {
 			matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))

@@ -5,7 +5,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use gix::bstr::ByteSlice;
+use gix::bstr::{BStr, BString, ByteSlice};
 
 use super::{
 	GitRepo,
@@ -423,11 +423,12 @@ impl GitRepo {
 		let mut iter = platform
 			.into_iter(options.pathspecs.iter().map(|path| path.as_bytes().into()))
 			.map_err(|err| Error::backend("git status", err))?;
-		let mut states: BTreeMap<String, (char, char, Option<String>)> = BTreeMap::new();
+		// Keyed by the bytes git stores, which is also git's sort order: two
+		// names that render as the same text stay two lines.
+		let mut states: PorcelainStates = BTreeMap::new();
 		// git emits tracked changes first, then untracked entries, each block
 		// sorted by path — not one merged sort.
-		let mut untracked_paths: std::collections::BTreeSet<String> =
-			std::collections::BTreeSet::new();
+		let mut untracked_paths: BTreeSet<BString> = BTreeSet::new();
 		for item in &mut iter {
 			let item = item.map_err(|err| Error::backend("git status", err))?;
 			use gix::status::{Item, index_worktree};
@@ -449,7 +450,7 @@ impl GitRepo {
 								&mut states,
 								&location,
 								if copy { 'C' } else { 'R' },
-								Some(bytes_to_path(&source_location)),
+								Some(BString::from(source_location.as_bytes())),
 							);
 						},
 					}
@@ -474,17 +475,17 @@ impl GitRepo {
 					index_worktree::Item::DirectoryContents { entry, .. }
 						if entry.status == gix::dir::entry::Status::Untracked =>
 					{
-						let mut path = bytes_to_path(entry.rela_path.as_bstr());
+						let mut path = entry.rela_path;
 						// A collapsed untracked directory renders with a
 						// trailing slash (`?? newdir/`).
 						if entry.disk_kind == Some(gix::dir::entry::Kind::Directory) {
 							// git only lists an untracked directory when at
 							// least one file exists beneath it; a tree of
 							// empty directories is invisible to status.
-							if !dir_contains_file(&self.info().repo_root.join(&path)) {
+							if !dir_contains_file(&self.info().repo_root.join(path.to_path_lossy())) {
 								continue;
 							}
-							path.push('/');
+							path.push(b'/');
 						}
 						untracked_paths.insert(path);
 					},
@@ -492,13 +493,13 @@ impl GitRepo {
 						let old = match source {
 							index_worktree::RewriteSource::RewriteFromIndex {
 								source_rela_path, ..
-							} => bytes_to_path(source_rela_path.as_bstr()),
+							} => source_rela_path,
 							index_worktree::RewriteSource::CopyFromDirectoryEntry {
 								source_dirwalk_entry,
 								..
-							} => bytes_to_path(source_dirwalk_entry.rela_path.as_bstr()),
+							} => source_dirwalk_entry.rela_path,
 						};
-						let new = bytes_to_path(dirwalk_entry.rela_path.as_bstr());
+						let new = dirwalk_entry.rela_path;
 						states.insert(new, (' ', if copy { 'C' } else { 'R' }, Some(old)));
 					},
 					_ => {},
@@ -517,10 +518,12 @@ impl GitRepo {
 			out.push(y);
 			out.push(' ');
 			if options.nul_terminated {
-				out.push_str(&path);
+				// The output is text, so a name that is not UTF-8 is written
+				// with U+FFFD here; the quoted form below keeps every byte.
+				out.push_str(&path.to_str_lossy());
 				out.push(separator);
 				if let Some(old) = old {
-					out.push_str(&old);
+					out.push_str(&old.to_str_lossy());
 					out.push(separator);
 				}
 			} else {
@@ -1225,27 +1228,21 @@ fn dir_contains_file(dir: &Path) -> bool {
 	}
 	false
 }
-fn set_index(
-	states: &mut BTreeMap<String, (char, char, Option<String>)>,
-	path: &gix::bstr::BStr,
-	code: char,
-	old: Option<String>,
-) {
+/// Porcelain status codes and rename source by path, as git stores the bytes.
+type PorcelainStates = BTreeMap<BString, (char, char, Option<BString>)>;
+
+fn set_index(states: &mut PorcelainStates, path: &BStr, code: char, old: Option<BString>) {
 	states
-		.entry(bytes_to_path(path))
+		.entry(path.to_owned())
 		.and_modify(|s| {
 			s.0 = code;
 			s.2.clone_from(&old);
 		})
 		.or_insert((code, ' ', old));
 }
-fn set_worktree(
-	states: &mut BTreeMap<String, (char, char, Option<String>)>,
-	path: &gix::bstr::BStr,
-	code: char,
-) {
+fn set_worktree(states: &mut PorcelainStates, path: &BStr, code: char) {
 	states
-		.entry(bytes_to_path(path))
+		.entry(path.to_owned())
 		.and_modify(|s| s.1 = code)
 		.or_insert((' ', code, None));
 }
@@ -1323,15 +1320,17 @@ fn cli_lines(cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
 		.collect())
 }
 
-fn quote_path(path: &str) -> String {
+/// git's `quote_c_style` with `core.quotePath` on: every byte outside
+/// printable ASCII is written as its octal escape.
+fn quote_path(path: &[u8]) -> String {
 	if path
-		.bytes()
-		.all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+		.iter()
+		.all(|&b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
 	{
-		return path.to_owned();
+		return path.to_str_lossy().into_owned();
 	}
 	let mut out = String::from("\"");
-	for byte in path.bytes() {
+	for &byte in path {
 		match byte {
 			b'\\' => out.push_str("\\\\"),
 			b'"' => out.push_str("\\\""),
@@ -1982,6 +1981,31 @@ mod tests {
 			unstaged:  2,
 			untracked: 2,
 		});
+		Ok(())
+	}
+
+	/// The in-process status keeps apart two names that differ only in
+	/// bytes that are not UTF-8 (`x\xfe` staged, `x\xff` changed in the
+	/// worktree), and quotes each name's bytes as git does, never the text
+	/// both render as.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn read_status_gix_keeps_names_that_render_alike_apart() -> TestResult {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+		let (dir, repo) = repo()?;
+		let fe = OsStr::from_bytes(b"x\xfe");
+		let ff = OsStr::from_bytes(b"x\xff");
+		fs::write(dir.path().join(fe), "one\n")?;
+		fs::write(dir.path().join(ff), "one\n")?;
+		git(dir.path(), &["add", "-A"])?;
+		git(dir.path(), &["commit", "-qm", "base"])?;
+		fs::write(dir.path().join(fe), "staged\n")?;
+		git(dir.path(), &["add", "-A"])?;
+		fs::write(dir.path().join(ff), "unstaged\n")?;
+		let expected = git(dir.path(), &["status", "--porcelain", "--untracked-files=normal"])?;
+		assert_eq!(expected.lines().count(), 2, "the control: git lists both names: {expected}");
+		let fallback = repo.status_porcelain_gix(&StatusOptions::default())?;
+		assert_eq!(fallback, expected, "the in-process status is not git's");
 		Ok(())
 	}
 

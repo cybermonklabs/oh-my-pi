@@ -8,7 +8,7 @@ use std::{
 	process::{Command, Stdio},
 };
 
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice};
 
 use super::{
 	GitRepo,
@@ -110,23 +110,22 @@ impl GitRepo {
 		}
 		let mut selected = collect_stage_paths(self, &requested, all)?;
 		for entry in index.entries() {
-			let path = entry.path(&index).to_str_lossy().into_owned();
+			let path = entry.path(&index);
 			if (all
 				|| requested
 					.iter()
-					.any(|wanted| stage_path_matches(&path, wanted)))
-				&& fs::symlink_metadata(self.root().join(&path)).is_ok()
+					.any(|wanted| stage_path_matches(path, wanted)))
+				&& fs::symlink_metadata(self.root().join(path.to_path_lossy())).is_ok()
 			{
-				selected.insert(path);
+				selected.insert(path.to_owned());
 			}
 		}
 		index.remove_entries(|_, path, _| {
-			let path = path.to_str_lossy();
 			(all
 				|| requested
 					.iter()
-					.any(|wanted| stage_path_matches(&path, wanted)))
-				&& !selected.contains(path.as_ref())
+					.any(|wanted| stage_path_matches(path, wanted)))
+				&& !selected.contains(path)
 		});
 		let (mut filter, filter_index) = repo
 			.filter_pipeline(None)
@@ -136,13 +135,14 @@ impl GitRepo {
 		let mut replaced = std::collections::HashSet::<BString>::new();
 		let mut staged = Vec::new();
 		for path in selected {
-			match stage_one(self.root(), &mut filter, &filter_index, &path, staging_started)? {
+			match stage_one(self.root(), &mut filter, &filter_index, path.as_bstr(), staging_started)?
+			{
 				Staged::Entry(entry) => {
-					replaced.insert(path.into());
+					replaced.insert(path);
 					staged.push(entry);
 				},
 				Staged::Removed => {
-					replaced.insert(path.into());
+					replaced.insert(path);
 				},
 				Staged::Kept => {},
 			}
@@ -557,7 +557,7 @@ impl GitRepo {
 			if !wanted {
 				continue;
 			}
-			let full = self.root().join(entry.rela_path.to_str_lossy().as_ref());
+			let full = self.root().join(entry.rela_path.to_path_lossy());
 			remove_existing(&full)?;
 			prune_empty_parents(self.root(), full.parent(), &paths)?;
 		}
@@ -1052,7 +1052,7 @@ impl GitRepo {
 			.string("core.hooksPath")
 			.map_or_else(
 				|| self.info().common_dir.join("hooks"),
-				|value| self.root().join(value.to_str_lossy().as_ref()),
+				|value| self.root().join(value.to_path_lossy()),
 			);
 		let hook = dir.join(name);
 		Ok(hook_is_executable(&hook).then_some(hook))
@@ -1501,13 +1501,13 @@ fn collect_stage_paths(
 	repo: &GitRepo,
 	requested: &BTreeSet<String>,
 	all: bool,
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeSet<BString>> {
 	let untracked = if all || requested.contains("") {
 		repo.ls_files(true, true)?
 	} else {
 		repo.ls_files_at_paths(true, true, requested)?
 	};
-	Ok(untracked.into_iter().collect())
+	Ok(untracked.into_iter().map(BString::from).collect())
 }
 
 fn normalize_stage_path(path: &str) -> String {
@@ -1523,7 +1523,7 @@ fn normalize_stage_path(path: &str) -> String {
 	}
 }
 
-fn stage_path_matches(path: &str, wanted: &str) -> bool {
+fn stage_path_matches(path: &BStr, wanted: &str) -> bool {
 	wanted.is_empty() || path_matches(path, wanted)
 }
 
@@ -1639,17 +1639,16 @@ fn stage_one(
 	root: &Path,
 	filter: &mut gix::filter::Pipeline<'_>,
 	filter_index: &gix::index::State,
-	path: &str,
+	rela_path: &BStr,
 	staging_started: u64,
 ) -> Result<Staged> {
 	use gix::objs::tree::EntryKind;
-	let rela_path = path.as_bytes().as_bstr();
 	// Stat before reading, as `git add` does, so the entry keeps a valid stat
 	// cache: a write landing after the stat changes the file's stat and later
 	// status calls re-hash it. A file last changed in the second staging
 	// began could change again within that second and keep its stat, so its
 	// stat is not recorded and the next status compares contents instead.
-	let stat = gix::index::fs::Metadata::from_path_no_follow(&root.join(path))
+	let stat = gix::index::fs::Metadata::from_path_no_follow(&root.join(rela_path.to_path_lossy()))
 		.ok()
 		.and_then(|metadata| gix::index::entry::Stat::from_fs(&metadata).ok())
 		.filter(|stat| u64::from(stat.mtime.secs) < staging_started)
@@ -1672,18 +1671,10 @@ fn stage_one(
 
 fn copy_index_paths(dest: &mut gix::index::File, source: &gix::index::File, files: &[String]) {
 	let all = files.is_empty();
-	dest.remove_entries(|_, path, _| {
-		all || files
-			.iter()
-			.any(|wanted| path_matches(&path.to_str_lossy(), wanted))
-	});
+	dest.remove_entries(|_, path, _| all || files.iter().any(|wanted| path_matches(path, wanted)));
 	for entry in source.entries() {
 		let path = entry.path(source);
-		if all
-			|| files
-				.iter()
-				.any(|wanted| path_matches(&path.to_str_lossy(), wanted))
-		{
+		if all || files.iter().any(|wanted| path_matches(path, wanted)) {
 			dest.dangerously_push_entry(entry.stat, entry.id, entry.flags, entry.mode, path);
 		}
 	}
@@ -1774,25 +1765,25 @@ fn checkout_tree(
 	}
 	let mut collisions = Vec::new();
 	for entry in target.entries() {
-		let path = entry.path(&target).to_str_lossy().into_owned();
-		if current.entry_by_path(path.as_bytes().as_bstr()).is_none()
-			&& fs::symlink_metadata(owner.root().join(&path)).is_ok()
+		let path = entry.path(&target);
+		if current.entry_by_path(path).is_none()
+			&& fs::symlink_metadata(owner.root().join(path.to_path_lossy())).is_ok()
 		{
-			collisions.push(path);
+			collisions.push(path.to_str_lossy().into_owned());
 		}
 	}
 	if !collisions.is_empty() {
 		return Err(Error::Conflict { paths: collisions });
 	}
-	let target_paths: BTreeSet<String> = target
+	let target_paths: BTreeSet<BString> = target
 		.entries()
 		.iter()
-		.map(|e| e.path(&target).to_str_lossy().into_owned())
+		.map(|e| e.path(&target).to_owned())
 		.collect();
 	for entry in current.entries() {
-		let path = entry.path(&current).to_str_lossy();
-		if !target_paths.contains(path.as_ref()) {
-			let full = owner.root().join(path.as_ref());
+		let path = entry.path(&current);
+		if !target_paths.contains(path) {
+			let full = owner.root().join(path.to_path_lossy());
 			if full.is_file() || fs::symlink_metadata(&full).is_ok() {
 				fs::remove_file(full)?;
 			}
@@ -1832,13 +1823,13 @@ fn checkout_conflicts(
 	let mut conflicts = Vec::new();
 	let mut filter = WorktreeFilter::staging(repo, "git checkout")?;
 	for entry in current.entries() {
-		let path = entry.path(current).to_str_lossy().into_owned();
-		let target_entry = target.entry_by_path(path.as_bytes().as_bstr());
+		let path = entry.path(current);
+		let target_entry = target.entry_by_path(path);
 		if target_entry.is_some_and(|e| e.id == entry.id && e.mode == entry.mode) {
 			continue;
 		}
-		if worktree_id(repo, &mut filter, root, &path, entry.mode)? != Some(entry.id) {
-			conflicts.push(path);
+		if worktree_id(repo, &mut filter, root, path, entry.mode)? != Some(entry.id) {
+			conflicts.push(path.to_str_lossy().into_owned());
 		}
 	}
 	conflicts.sort();
@@ -1853,18 +1844,15 @@ fn worktree_id(
 	repo: &gix::Repository,
 	filter: &mut WorktreeFilter<'_>,
 	root: &Path,
-	path: &str,
+	path: &BStr,
 	mode: gix::index::entry::Mode,
 ) -> Result<Option<gix::hash::ObjectId>> {
-	let absolute = root.join(path);
+	let absolute = root.join(path.to_path_lossy());
 	if !absolute.exists() && fs::symlink_metadata(&absolute).is_err() {
 		return Ok(None);
 	}
 	let data = if mode == gix::index::entry::Mode::SYMLINK {
-		fs::read_link(&absolute)?
-			.to_string_lossy()
-			.into_owned()
-			.into_bytes()
+		link_target_bytes(&fs::read_link(&absolute)?)
 	} else {
 		filter.worktree_to_git(path, fs::read(&absolute)?)?
 	};
@@ -1872,6 +1860,19 @@ fn worktree_id(
 		gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &data)
 			.map_err(|e| Error::backend("git checkout", e))?,
 	))
+}
+
+/// The bytes git stores for a symbolic link: its target as written. A
+/// Windows target is UTF-16, so it is read as text there.
+#[cfg(unix)]
+fn link_target_bytes(target: &Path) -> Vec<u8> {
+	use std::os::unix::ffi::OsStrExt;
+	target.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn link_target_bytes(target: &Path) -> Vec<u8> {
+	target.to_string_lossy().into_owned().into_bytes()
 }
 
 fn write_head(path: &Path, symbolic: Option<&str>, id: gix::hash::ObjectId) -> Result<()> {
@@ -1908,30 +1909,32 @@ fn restore_index_paths(
 ) -> Result<()> {
 	let mut filter = WorktreeFilter::staging(repo, "git restore")?;
 	for entry in index.entries() {
-		let path = entry.path(index).to_str_lossy();
-		if files.is_empty() || files.iter().any(|wanted| path_matches(&path, wanted)) {
+		let path = entry.path(index);
+		if files.is_empty() || files.iter().any(|wanted| path_matches(path, wanted)) {
 			let object = repo
 				.find_object(entry.id)
 				.map_err(|e| Error::backend("git restore", e))?;
 			let mut blob = object
 				.try_into_blob()
 				.map_err(|e| Error::backend("git restore", e))?;
-			let full = root.join(path.as_ref());
+			let full = root.join(path.to_path_lossy());
 			if let Some(parent) = full.parent() {
 				fs::create_dir_all(parent)?;
 			}
-			fs::write(full, filter.git_to_worktree(&path, blob.take_data())?)?;
+			fs::write(full, filter.git_to_worktree(path, blob.take_data())?)?;
 		}
 	}
 	Ok(())
 }
 
-fn path_matches(path: &str, wanted: &str) -> bool {
-	let wanted = wanted.trim_end_matches('/');
-	path == wanted
+/// Whether the index path `path` is `wanted` or lies under it, compared as
+/// bytes: a name that is not UTF-8 matches only a request for its own bytes.
+fn path_matches(path: &BStr, wanted: &str) -> bool {
+	let wanted = wanted.trim_end_matches('/').as_bytes();
+	path.as_bytes() == wanted
 		|| path
 			.strip_prefix(wanted)
-			.is_some_and(|r| r.starts_with('/'))
+			.is_some_and(|rest| rest.starts_with(b"/"))
 }
 
 fn set_config_file(path: &Path, key: &str, value: &str) -> Result<()> {
@@ -3380,8 +3383,8 @@ fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
 	let index = load_index_or_head(&gix, "git worktree remove")?;
 	let mut filter = WorktreeFilter::staging(&gix, "git worktree remove")?;
 	for entry in index.entries() {
-		let path = entry.path(&index).to_str_lossy();
-		if worktree_id(&gix, &mut filter, repo.root(), &path, entry.mode)? != Some(entry.id) {
+		let path = entry.path(&index);
+		if worktree_id(&gix, &mut filter, repo.root(), path, entry.mode)? != Some(entry.id) {
 			return Ok(true);
 		}
 	}

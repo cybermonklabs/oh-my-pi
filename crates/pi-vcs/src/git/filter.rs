@@ -6,10 +6,10 @@
 //! checkout under `core.autocrlf=true` — the Git for Windows default — read as
 //! modified and makes LF patches fail to apply.
 
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{collections::BTreeSet, io::Read};
 
 use gix::{
-	bstr::ByteSlice,
+	bstr::{BStr, BString, ByteSlice},
 	filter::plumbing::{
 		driver::apply::Delay,
 		pipeline::convert::{ToGitOutcome, ToWorktreeOutcome, to_worktree},
@@ -27,7 +27,7 @@ pub(crate) struct WorktreeFilter<'repo> {
 	index:    gix::index::State,
 	/// Paths read verbatim, as `git apply` does (`CONV_EOL_KEEP_CRLF`) when a
 	/// patch's preimage itself carries CRLF line endings.
-	verbatim: BTreeSet<String>,
+	verbatim: BTreeSet<BString>,
 	op:       &'static str,
 }
 
@@ -57,18 +57,18 @@ impl<'repo> WorktreeFilter<'repo> {
 	}
 
 	/// Read `paths` without clean conversion.
-	pub(crate) fn keep_verbatim(&mut self, paths: BTreeSet<String>) {
+	pub(crate) fn keep_verbatim(&mut self, paths: BTreeSet<BString>) {
 		self.verbatim = paths;
 	}
 
 	/// Convert worktree `bytes` found at repo-relative `path` to blob content.
-	pub(crate) fn worktree_to_git(&mut self, path: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+	pub(crate) fn worktree_to_git(&mut self, path: &BStr, bytes: Vec<u8>) -> Result<Vec<u8>> {
 		if self.verbatim.contains(path) {
 			return Ok(bytes);
 		}
 		let converted = match self
 			.pipeline
-			.convert_to_git(bytes.as_slice(), Path::new(path), &self.index)
+			.convert_to_git(bytes.as_slice(), &path.to_path_lossy(), &self.index)
 			.map_err(|err| Error::backend(self.op, err))?
 		{
 			ToGitOutcome::Unchanged(_) => None,
@@ -84,10 +84,10 @@ impl<'repo> WorktreeFilter<'repo> {
 
 	/// Convert blob `bytes` destined for repo-relative `path` to worktree
 	/// content.
-	pub(crate) fn git_to_worktree(&mut self, path: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+	pub(crate) fn git_to_worktree(&mut self, path: &BStr, bytes: Vec<u8>) -> Result<Vec<u8>> {
 		let converted = match self
 			.pipeline
-			.convert_to_worktree(&bytes, path.as_bytes().as_bstr(), to_worktree::Options {
+			.convert_to_worktree(&bytes, path, to_worktree::Options {
 				can_delay:        Delay::Forbid,
 				// gix otherwise writes the bytes unconverted with only a trace
 				// warning; surface the failure instead.
