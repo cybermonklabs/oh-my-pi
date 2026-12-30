@@ -7,6 +7,7 @@ import type {
 	SessionsApi,
 	UsageProvider,
 } from "@oh-my-pi/pi-ai";
+import { readOncePerDecision } from "@oh-my-pi/pi-ai";
 import { resolvedApiKeyBearer } from "@oh-my-pi/pi-ai/auth-retry";
 import {
 	type AuthApiKeyOptions,
@@ -4410,8 +4411,14 @@ export class ModelRegistry {
 	 * Get available models of one catalog kind.
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
+	 * Built once per decision ({@link readOncePerDecision}): a route walk asks about twenty times. Every caller
+	 * gets its own copy of the list.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
+		return readOncePerDecision(this, `available:${kind}`, () => this.#readAvailable(kind)).slice();
+	}
+
+	#readAvailable(kind: ModelKind | "all"): Model<Api>[] {
 		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
 	}
 
