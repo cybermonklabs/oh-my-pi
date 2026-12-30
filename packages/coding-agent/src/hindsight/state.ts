@@ -446,6 +446,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	// or silently retaining nothing forever. Hashing is orders of magnitude
 	// cheaper than the re-formatting this cache avoids.
 	#lastRetainedPrefixKey: string = "";
+	/**
+	 * Bumped by each change of the transcript the retention tracking follows: a session id set and a conversation
+	 * reset. A retain sent under an earlier value records neither the transcript cache nor the retain position
+	 * (`lastRetainedTurn`) when it returns: those belong to the transcript the change set up.
+	 */
+	#retentionGeneration = 0;
 	/** In-flight transcript retain run; see {@link #requestRetain}. */
 	#retainRun?: Promise<void>;
 	/** Retain requested while {@link #retainRun} is in flight; the strongest request wins. */
@@ -513,6 +519,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	setSessionId(sessionId: string): void {
 		if (this.sessionId !== sessionId) this.#recallGeneration++;
 		this.sessionId = sessionId;
+		this.#retentionGeneration++;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
@@ -520,6 +527,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	resetConversationTracking(): void {
 		this.#recallGeneration++;
+		this.#retentionGeneration++;
 		this.lastRetainedTurn = 0;
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
@@ -610,7 +618,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * document, so a shutdown deadline cannot drop it. `full-session` keeps its one
 	 * session document, and every delivered send drops any pending snapshot of it;
 	 * `last-turn` keys the document by the turns it covers, so a replay cannot
-	 * overwrite a snapshot of a different turn range.
+	 * overwrite a snapshot of a different turn range. A session id set or conversation
+	 * reset while it is sent leaves the transcript cache as that change set it.
 	 */
 	async retainSession(
 		messages: HindsightMessage[],
@@ -620,6 +629,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			persist?: { firstTurn: number; lastTurn: number };
 		} = {},
 	): Promise<void> {
+		const generation = this.#retentionGeneration;
 		const retainedAt = new Date();
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
 		const retainFullWindow = this.config.retainMode === "full-session";
@@ -726,7 +736,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// nor start before the discard; until then its drains defer.
 		if (retainFullWindow) await this.retainQueue.deliverExclusively(send);
 		else await send();
-		if (nextCachedTranscript !== undefined) {
+		if (nextCachedTranscript !== undefined && generation === this.#retentionGeneration) {
 			this.#cachedTranscript = nextCachedTranscript;
 			// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
 			this.#lastRetainedPrefixKey = extendRetentionPrefixKey(prefixKey, messages, hashedThrough, messages.length);
@@ -784,6 +794,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
 		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
+		const generation = this.#retentionGeneration;
 
 		try {
 			await this.retainSession(
@@ -796,7 +807,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						}
 					: undefined,
 			);
-			this.lastRetainedTurn = userTurns;
+			// A session id set or conversation reset while it was sent keeps the retain position it set.
+			if (generation === this.#retentionGeneration) this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
 					providerSessionId: this.sessionId,
@@ -848,9 +860,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+		const generation = this.#retentionGeneration;
 		try {
 			await this.retainSession(messages);
-			this.lastRetainedTurn = messages.filter(m => m.role === "user").length;
+			// A session id set or conversation reset while it was sent keeps the retain position it set.
+			if (generation === this.#retentionGeneration) {
+				this.lastRetainedTurn = messages.filter(m => m.role === "user").length;
+			}
 		} catch (err) {
 			logger.warn("Hindsight: forced retain failed", {
 				providerSessionId: this.sessionId,
