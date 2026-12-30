@@ -1441,6 +1441,21 @@ LEG_COUNTED = " over the counted verdict: "
 SAID_NO_CHECK = "a pass that said it checked nothing"
 # pc.py classify's words for the tests a leg's reports hold that the leg's list did not select.
 UNSELECTED = "tests the list did not select"
+# How platform_results begins what it says of a test the platform report's test list does not hold.
+UNPLACED = "the platform report's test list does not hold it"
+# How platform_results begins what it says of a listed pass its leg reads as no pass.
+DISAGREE = "tests.tsv reads PASS, but this reader reads its JUnit case as"
+
+
+def unread_said(test, text):
+    """How the summary names what a unit could not read of TEST (TEXT, its `unreadable` entry). A
+    test the platform report's test list does not hold is one this reader cannot place, and a listed
+    pass its leg reads as no pass is one the list and the leg read differently: neither is a result
+    no row of the shared table names, unless TEXT starts with such a shape."""
+    what = ("a test this reader cannot place in the platform report" if text.startswith(UNPLACED) else
+            "a test the platform report's test list and its leg read differently" if text.startswith(DISAGREE) else
+            "a result this reader has no row for")
+    return f"{os.path.basename(__file__)}: {what}: {test}: {text}"
 
 
 def platform_results(pc_dir, commit):
@@ -1571,11 +1586,34 @@ def platform_results(pc_dir, commit):
         for n in unplaced:
             if n in unreadable:
                 unplaced_unnamed.append(n)
-            said = (f"the platform report's test list does not hold it, and its leg's JUnit report reads it as "
-                    + ", ".join(sorted(kinds[n] - {"skipped"})))
+            said = f"{UNPLACED}, and its leg's JUnit report reads it as " + ", ".join(sorted(kinds[n] - {"skipped"}))
             unreadable[n] = "; ".join(([unreadable[n]] if n in unreadable else []) + [said])
             if n in unplaced_unnamed or kinds[n] - {"ok", "skipped"}:
                 unplaced_failed.append(n)
+                bad.append(n)
+                named[n] = n
+        # The report's line names each test its list did not select, with what the reports read of
+        # it (pc.py classify). One that no leg report read here holds (its leg's directory is not in
+        # this download, though the report is) is kept by that name: no other leg read here answers
+        # for it. One the reports read as anything but a pass is a failure of the unit that reads
+        # UNKNOWN whatever an entry says (`contradicted`: this reader cannot read its case), so no
+        # known failure beside it makes the unit KNOWN; one they read as passed reads UNKNOWN by name.
+        # A line whose names this reader cannot all read reads UNKNOWN.
+        said_unselected, unread_names = {}, ""
+        m = re.search(r"the reports hold (\d+) tests the list did not select: ", line)
+        if m:
+            said_unselected = {f"{b}::{n}": s for b, n, s in
+                               re.findall(r"(\S+) (\S+) \(([A-Z]+(?:/[A-Z]+)*)\)", line[m.end():])[:int(m.group(1))]}
+            if len(said_unselected) != int(m.group(1)):
+                unread_names = (f"the report's line says it names {m.group(1)} tests its list did not select, and this "
+                                f"reader reads {len(said_unselected)} names there")
+        unaccounted = [n for n in said_unselected if n not in kinds]
+        unaccounted_failed = []
+        for n in unaccounted:
+            unreadable[n] = (f"{UNPLACED}, the report's line reads it as {said_unselected[n]}, and no leg report read here "
+                             "holds it")
+            if set(said_unselected[n].split("/")) - {"PASS"}:
+                unaccounted_failed.append(n)
                 bad.append(n)
                 named[n] = n
         secs = max((int(kv.get("run_seconds") or 0) for kv, _ in legs.get(p, ())), default=0)
@@ -1598,10 +1636,15 @@ def platform_results(pc_dir, commit):
                                        "not select, and " + (f"{unread_legs} of its {len(legs[p])} leg reports were not read"
                                                              if legs.get(p) else "no leg report of it was found")
                                        + " here, so this reader cannot place them")
-        if unplaced and status == "PASS":
+        if (unplaced or unaccounted) and status == "PASS":
             status = "UNKNOWN"
+        if unread_names:
+            status, note = "UNKNOWN", "; ".join([note or line, f"{os.path.basename(__file__)}: {unread_names}"])
+        # What the report said of the platform (an UNKNOWN line's reason: a leg with no results, no
+        # test list) stays in the note beside what this reader adds to it.
         if unrecorded:
-            status, note = "UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
+            status, note = "UNKNOWN", "; ".join(([note] if note else []) + [
+                "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])])
         # The table is closed on this path too: each test of the platform whose outcome no row names
         # is named, with the reader and the type, with no cap. The unit reads UNKNOWN for them unless
         # a failure of it can be read: that failure outranks them, and the unit reads FAIL naming them.
@@ -1610,7 +1653,7 @@ def platform_results(pc_dir, commit):
             if status == "FAIL" and [f for f in bad if not unreadable.get(named[f])]:
                 note = said
             else:
-                status, note = "UNKNOWN", said
+                status, note = "UNKNOWN", "; ".join(([note] if note else []) + [said])
         # Where this reader's own read of the leg contradicts the report's test list, the leg wins:
         # a test tests.tsv counts as passed whose JUnit case this reader reads as no pass (a
         # failure, an attempt that checked nothing, a flaky case, a pass that said it checked
@@ -1623,7 +1666,7 @@ def platform_results(pc_dir, commit):
                         if n in unreadable or kinds.get(n, set()) & {"failed", "unchecked", "flaky", SAID_NO_CHECK}]
         for n in contradicted:
             read = ", ".join(sorted(kinds.get(n, set()) - {"ok", "skipped"})) or "no pass"
-            said = f"tests.tsv reads PASS, but this reader reads its JUnit case as {read}"
+            said = f"{DISAGREE} {read}"
             unreadable[n] = "; ".join(dict.fromkeys(([unreadable[n]] if n in unreadable else []) + [said]))
             bad.append(n)
             named[n] = n
@@ -1644,6 +1687,10 @@ def platform_results(pc_dir, commit):
             note = "; ".join(([note] if note else []) + [
                 f"{os.path.basename(__file__)}: the leg's JUnit report holds tests the platform report's test list does "
                 "not: " + "; ".join(f"{n}: {unreadable[n]}" for n in shown)])
+        if unaccounted:
+            note = "; ".join(([note] if note else []) + [
+                f"{os.path.basename(__file__)}: the report's line names tests its list did not select that no leg report "
+                "read here holds: " + "; ".join(f"{n}: {unreadable[n]}" for n in unaccounted)])
         if counted_only:
             note = "; ".join(([note] if note else []) + [
                 f"{os.path.basename(__file__)}: the platform report's test list holds no test of this platform, so this "
@@ -1651,13 +1698,15 @@ def platform_results(pc_dir, commit):
                 "`unreadable` names each)"])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
-        res = result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad) + len(unplaced_failed), len(bad),
-                     int(ign.group(1)) if ign else 0, bad, times, note,
+        # The passed column counts every test a leg's JUnit report read as passed, placed or not
+        # (the note counts the ones it does not name); a test no leg read here holds is in none.
+        res = result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad) + len(unplaced) + len(unaccounted_failed),
+                     len(bad), int(ign.group(1)) if ign else 0, bad, times, note,
                      retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
                      unreadable=dict({f: unreadable[named[f]] for f in bad if unreadable.get(named[f])},
-                                     **{n: unreadable[n] for n in unplaced if n not in unplaced_failed}))
-        if contradicted or unplaced_unnamed:
-            res["contradicted"] = contradicted + unplaced_unnamed
+                                     **{n: unreadable[n] for n in unplaced + unaccounted if n not in bad}))
+        if contradicted or unplaced_unnamed or unaccounted_failed:
+            res["contradicted"] = contradicted + unplaced_unnamed + unaccounted_failed
         out.append(res)
     return out
 
@@ -2583,7 +2632,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         # says the same of itself; this says it of the test, wherever a reading is published.
         shape = unreadable_shape(r, f)
         if shape:
-            said = f"{os.path.basename(__file__)}: a result this reader has no row for: {f}: {shape}"
+            said = unread_said(f, shape)
             if unread_reading(r, row, f) == "UNKNOWN":
                 return None, f"UNKNOWN ({said})"
             return None, f"**NEW** (no known-failure entry names it, so no retry could make it KNOWN; {said})"
@@ -2724,8 +2773,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             # tests it cannot. A known failure is no fault, so with no failure NEW the unit reads
             # UNKNOWN, naming each such test; it never reads KNOWN.
             if r["status"] == "FAIL" and r.get("unreadable") and "NEW" not in [finding_reading(r, key, f) for f in r["failures"]]:
-                r = dict(r, status="UNKNOWN", note="no failure of it reads NEW, and a result of these tests has no row in this reader: "
-                                                   + "; ".join(f"{n}: {s}" for n, s in r["unreadable"].items()))
+                r = dict(r, status="UNKNOWN", note="no failure of it reads NEW, beside what this reader could not read: "
+                                                   + "; ".join(unread_said(n, s) for n, s in r["unreadable"].items()))
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
             # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
@@ -2772,8 +2821,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 # no FAILED line below names (a test that passed, of a whole-unit retry's report).
                 for n, shape in (r.get("unreadable") or {}).items():
                     if n not in r["failures"]:
-                        details.append(f"- **{title}** `{r['unit']}` ({r['who']}): `{n}`: UNKNOWN ({os.path.basename(__file__)}: "
-                                       f"a result this reader has no row for: {n}: {shape})")
+                        details.append(f"- **{title}** `{r['unit']}` ({r['who']}): `{n}`: UNKNOWN ({unread_said(n, shape)})")
             # A unit that counts its findings (breakdown: the builtins-lint row, thousands of them)
             # lists the first of each kind here; its section below counts them all by lint and file.
             cap = LISTED_PER_KIND if "breakdown" in r else None
@@ -2950,14 +2998,16 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # listed when its test ran without skipping itself, or printed no skip line that starts so.
     # "Passed" is read of the test itself: a test the unit could not read (its `unreadable`: a shape
     # no row names, or a test the platform report's list does not hold) did not pass, so its entry
-    # stays, whatever else the unit read.
+    # stays, whatever else the unit read; nor did a test a failure names with its verdict after the
+    # name (a timeout: `binary::test (TIMEOUT)`), which is that test's own failure.
     def entry_results(row, who, unit):
         if unit == "*":
             return [got.get(e) for e in exp if e[0] == row and e[2] == who], "its row"
         return [got.get((row, unit, who))], "its unit"
 
     def not_passed(r, test):
-        return test in r["failures"] or test in (r.get("unreadable") or {})
+        return (test in {re.sub(r" \([A-Z_]+\)$", "", f) for f in r["failures"]}
+                or test in (r.get("unreadable") or {}))
 
     stale = []
     for (row, who, unit, test), why in sorted(known.items()):
@@ -5326,8 +5376,8 @@ def selftest():
                                  "the binary again"))
         check(f"summary: {label}",
               (next((v for v in ("UNKNOWN", "FAIL", "KNOWN", "PASS") if f"| pi-shell set (runner) | **{v}** |" in out), None),
-               "`pi-shell::zle_pty` (runner): UNKNOWN: no failure of it reads NEW, and a result of these tests has no row in "
-               "this reader: pi-builtins::p: nextest_outcomes.py:" in out,
+               "`pi-shell::zle_pty` (runner): UNKNOWN: no failure of it reads NEW, beside what this reader could not read: "
+               f"{os.path.basename(__file__)}: a result this reader has no row for: pi-builtins::p: nextest_outcomes.py:" in out,
                "FAILED `pi-builtins::k`: KNOWN (flaky: a race; it passed on retry 1 of 1" in out,
                f"`pi-shell::zle_pty` (runner): `pi-builtins::p`: UNKNOWN ({os.path.basename(__file__)}: a result this reader "
                "has no row for: pi-builtins::p: nextest_outcomes.py:" in out, rc),
@@ -5877,6 +5927,77 @@ def selftest():
                f"{ex}: the platform report's test list does not hold it" in r["note"],
                other_n in (r.get("unreadable") or {}) if not listed else ex in (r.get("unreadable") or {}),
                f"FAILED `{tn}`: " in out, row_is(out), rc), want)
+    # A test the report's line names as one its list did not select, that no leg report read here
+    # holds (its leg's directory is not in this download, though the report is), is kept by that
+    # name. One the reports read as failed is a failure of the unit that reads UNKNOWN whatever an
+    # entry says, so the known failure beside it makes the row UNKNOWN (exit 2), never KNOWN; one
+    # they read as passed reads UNKNOWN by name, and the passed column does not count it. Red
+    # before: the name was lost, and the row read KNOWN with exit 0. The controls: the same line
+    # beside a leg that holds the failing test reads FAIL, the test NEW, exit 1; a line whose count
+    # of names this reader cannot match reads UNKNOWN.
+    said_ex = lambda n, s: f"{counted} (and the reports hold {n} {UNSELECTED}: pi-shell::zle_widgets_pty unlisted ({s}))"
+    open(known_file, "w").write(known_tn)
+    for held, said, want in ((False, "FAIL", ("FAIL", True, True, True, False, "UNKNOWN", 2)),
+                             (True, "FAIL", ("FAIL", True, False, False, True, "FAIL", 1))):
+        r, (rc, out) = platform_run(f"pcf-said-unselected-{held}", said_ex(1, said), "FAIL", "0/1", [plain_fail],
+                                    extra=[("unlisted", plain_fail)] if held else ())
+        check("a failure the report's line names as unselected, held by no leg read here: kept by name, UNKNOWN, exit 2"
+              if not held else "  the control: the same line beside the leg that holds it: FAIL, the test NEW, exit 1",
+              (r["status"], ex in r["failures"], ex in r.get("contradicted", []), f"FAILED `{ex}`: UNKNOWN (" in out,
+               f"FAILED `{ex}`: **NEW**" in out, row_is(out), rc), want)
+    r, (rc, out) = platform_run("pcf-said-unselected-pass", said_ex(1, "PASS"), "FAIL", "0/1", [plain_fail])
+    check("a pass the report's line names as unselected, held by no leg read here: UNKNOWN by name, not counted as passed",
+          (ex in r["failures"], f"beside what this reader could not read: {os.path.basename(__file__)}: a test this reader cannot "
+           f"place in the platform report: {ex}: {UNPLACED}, the report's line reads it as PASS, and no leg report read here "
+           "holds it" in out,
+           r["passed"], row_is(out), rc),
+          (False, True, 1, "UNKNOWN", 2))
+    r, (rc, out) = platform_run("pcf-said-unselected-count", said_ex(2, "FAIL"), "FAIL", "0/1", [plain_fail],
+                                extra=[("unlisted", plain_fail)])
+    check("  a line that says it names 2 unselected tests and names 1 reads UNKNOWN, exit 2",
+          (r["status"], "this reader reads 1 names there" in r["note"], row_is(out), rc), ("UNKNOWN", True, "UNKNOWN", 2))
+    # A listed test that timed out did not pass: its known-failure entry is never listed as passed,
+    # though the failure is shown as `binary::test (TIMEOUT)`. Red before: "passed" was listed, from
+    # the bare name in the unit's tests. The control: the same entry of the test that passed is listed.
+    for timed, want in ((True, (False, False, 1)), (False, (True, True, 1))):
+        r, (rc, out) = platform_run(f"pcf-timeout-entry-{timed}", "TIMEOUT (1 past the time bound: x) run=2 ignored=0" if timed
+                                    else "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0", "TIMEOUT" if timed else "PASS",
+                                    "0/1" if timed else "1/1", ['<failure type="test timeout" message="no end"/>' if timed else ""])
+        check("a listed test that timed out: its known-failure entry is not listed as passed" if timed
+              else "  the control: the same entry of the test that passed is listed for removal",
+              (f"{t}: passed (listed for: the host lacks a tool)" in out, "Known-failure entries to remove" in out, rc), want)
+    # How the summary names what it could not read of a test says why: a test the platform report's
+    # list does not hold is one this reader cannot place, and a listed pass its leg reads as failed is
+    # one the two read differently; only a shape no row names is "a result this reader has no row
+    # for". Red before: all three read "a result this reader has no row for". The control in the same
+    # run: a test of a shape no row names keeps those words.
+    r, (rc, out) = platform_run("pcf-words-unplaced", counted, "FAIL", "0/1", [plain_fail], extra=[("unlisted", plain_fail)])
+    r2, (rc2, out2) = platform_run("pcf-words-disagree", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0", "PASS", "1/1",
+                                   [plain_fail])
+    r3, (rc3, out3) = platform_run("pcf-words-shape", over + "FAIL (1 failed: x) run=2 ignored=0", "FAIL", "0/1", [unnamed_retry])
+    check("the summary names an unplaced test, and a listed pass the leg reads as failed, by what it could not read",
+          (f"{os.path.basename(__file__)}: a test this reader cannot place in the platform report: {ex}: {UNPLACED}" in out,
+           f"a result this reader has no row for: {ex}" in out,
+           f"{os.path.basename(__file__)}: a test the platform report's test list and its leg read differently: {tn}: "
+           f"{DISAGREE} failed" in out2, f"a result this reader has no row for: {tn}" in out2,
+           f"{os.path.basename(__file__)}: a result this reader has no row for: {tn}: {wat_retry}" in out3),
+          (True, False, True, False, True))
+    # With no test list, what the report said of the platform (its reason: a leg with no results)
+    # stays in the unit's note beside a test of a shape no row names. Red before: the note held
+    # this reader's words alone. The control: a line with no such reason has none in the note.
+    for reason, want in ((True, (True, True, "UNKNOWN")), (False, (False, True, "UNKNOWN"))):
+        r, (rc, out) = platform_run(f"pcf-no-list-reason-{reason}", no_list if reason else no_list.split(" (leg 2:")[0],
+                                    "FAIL", "0/1", ['<flakyFailure type="test future scheduler result" message="m"/>'],
+                                    listed=False)
+        check("with no test list, a test of a shape no row names keeps the report's reason in the note" if reason
+              else "  the control: a line with no such reason has none in the note",
+              ("leg 2: no results" in r["note"], f"a result this reader has no row for: {tn}" in r["note"], r["status"]), want)
+    # The passed column counts the tests a leg read as passed where the list holds none of them
+    # (the note counts them too). Red before: 0. The failing test is not counted.
+    r, (rc, out) = platform_run("pcf-no-list-passed", no_list, "FAIL", "0/1", [plain_fail], extra=[("unlisted", "")],
+                                listed=False)
+    check("with no test list, the passed column counts the leg's passes", (r["passed"], r["failed"],
+          "| macOS: pi-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 | 2 / 1 / 0 / 0 |" in out), (2, 1, True))
     # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
     # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
