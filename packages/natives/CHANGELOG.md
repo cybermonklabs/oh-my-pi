@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `listProcessesWithEnvPrefixAsync()`, `processInfoAsync()`, and `killProcessFamilyAsync()`. They read the process table on a worker thread and return a promise, so a slow `/proc` read does not block the JavaScript thread.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

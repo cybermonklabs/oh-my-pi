@@ -56,6 +56,7 @@
 
 ### Fixed
 
+- The terminal no longer freezes while omp checks for leftover background processes when the agent finishes a turn, at session end, or before a project move. On a busy host, one check held the interface for more than 20 seconds.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.

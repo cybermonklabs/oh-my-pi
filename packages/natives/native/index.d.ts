@@ -3959,8 +3959,16 @@ export declare enum KeyEventType {
  *
  * One process-table snapshot, the ppid walk plus every group/session a
  * member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
+ * Prefer [`kill_process_family_async`] unless the caller cannot wait: the
+ * snapshot blocks the JS thread.
  */
 export declare function killProcessFamily(pids: Array<number>): number
+
+/**
+ * Same as [`kill_process_family`], but the snapshot and the signals run on the
+ * native blocking pool, so they never stall the JavaScript event loop.
+ */
+export declare function killProcessFamilyAsync(pids: Array<number>): Promise<number>
 
 /**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
@@ -4003,8 +4011,19 @@ export declare function listAudioDevices(): AudioDevices
  * also withholds the environment of Apple platform binaries (`/bin/sh`,
  * `/bin/sleep`, …) even from the same user, so those never match there.
  * Empty on platforms without a readable process environment (Windows).
+ *
+ * The scan reads files of every process on the host, and on Linux a read can
+ * wait on the kernel for a long time (on a host with thousands of workqueue
+ * threads, for one). Prefer [`list_processes_with_env_prefix_async`] unless
+ * the caller cannot wait: this one blocks the JS thread.
  */
 export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
+
+/**
+ * Same result as [`list_processes_with_env_prefix`], but the scan runs on the
+ * native blocking pool, so it never stalls the JavaScript event loop.
+ */
+export declare function listProcessesWithEnvPrefixAsync(name: string, prefix: string): Promise<Array<TaggedProcess>>
 
 /**
  * Walk the workspace once and return tree entries plus AGENTS.md candidates.
@@ -4874,8 +4893,17 @@ export interface PredictedWord {
 /**
  * The record of each of `pids` that is alive (zombies and unknown pids
  * skipped), from one process-table scan. Empty on Windows.
+ *
+ * Prefer [`process_info_async`] unless the caller cannot wait: the scan blocks
+ * the JS thread.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
+
+/**
+ * Same result as [`process_info`], but the scan runs on the native blocking
+ * pool, so it never stalls the JavaScript event loop.
+ */
+export declare function processInfoAsync(pids: Array<number>): Promise<Array<TaggedProcess>>
 
 /**
  * Regular files a process's stdout/stderr (fd 1/2) point at; a field is
