@@ -1669,11 +1669,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/**
 	 * Whether a claim that holds for good is on `job`'s own result: by its id while the row is live, else on the result
-	 * a delivery kept when an eviction took the row ({@link #claimOf}).
+	 * a delivery kept when an eviction took the row ({@link #claimOf}). The claim a session's injection takes as it
+	 * builds the message (`delivered`) holds for good only once the result is in the transcript, which its attempt
+	 * learns when the sink returns: while an attempt of `job`'s own delivery is in flight, that claim is not yet held.
+	 * A dispose then hands the notice on, and the attempt decides: a sink that took it keeps the claim, and one that
+	 * refused it hands the claim back and sends the notice on along the new route.
 	 */
 	#isResultConsumed(job: AsyncJob): boolean {
 		const held = this.#claimOf({ id: job.id, registration: job.registration });
-		return held !== undefined && held.holder !== "reporting";
+		if (held === undefined || held.holder === "reporting") return false;
+		if (held.holder !== "delivered") return true;
+		return !this.#inFlightDeliveries.some(delivery => this.#isDeliveryOf(delivery, job));
 	}
 
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
