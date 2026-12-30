@@ -59,14 +59,8 @@ import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
-<<<<<<< HEAD
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-||||||| 571236a1085b
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-=======
-import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
->>>>>>> 899836acd5f0
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
@@ -122,27 +116,17 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
-import type { CustomEntry, ModelFallbackOf, SessionEntry } from "../session/session-entries";
+import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
-<<<<<<< HEAD
 import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
-||||||| 571236a1085b
-=======
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import { sessionMessagePersistenceKey } from "../session/turn-persistence";
->>>>>>> 899836acd5f0
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-<<<<<<< HEAD
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
 import { RawSseMirror } from "../debug/raw-sse-buffer";
 import { RequestMonitor, type RequestTraceState } from "../session/request-trace";
-||||||| 571236a1085b
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
-=======
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
->>>>>>> 899836acd5f0
 import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -159,13 +143,9 @@ import {
 	type SessionViewState,
 	applyWirePatch,
 	meteredDelta,
-<<<<<<< HEAD
 	rebuildToolUpdate,
-||||||| 571236a1085b
-=======
 	settingsFromSource,
 	settingsSourceBase,
->>>>>>> 899836acd5f0
 	type TokenRateUpdate,
 	toWireData,
 	type WireSessionEvent,
@@ -299,14 +279,9 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
-<<<<<<< HEAD
 	/** Main agent registry the worker session uses for wake decisions. */
 	readonly agentRegistry?: AgentRegistryApi | null;
 	/** Hold the home worker alive for one awaited command; returns an idempotent release. */
-||||||| 571236a1085b
-=======
-	/** Retain the home worker for a pending command, even after the mirror closes. */
->>>>>>> 899836acd5f0
 	readonly retainHome?: () => () => void;
 }
 
@@ -432,16 +407,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
 	readonly #retainHome: (() => () => void) | undefined;
-<<<<<<< HEAD
 	/** Releases of the home-worker holds of commands in flight. */
 	readonly #holds = new Set<() => void>();
 	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
 	readonly #abandonOn = new Set<AbortSignal>();
-||||||| 571236a1085b
-=======
-	readonly #holds = new Set<() => void>();
-	#abandonOn: AbortSignal | undefined;
->>>>>>> 899836acd5f0
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	readonly #agentRegistry: AgentRegistryApi | undefined;
@@ -463,15 +432,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
-<<<<<<< HEAD
-	/** Streaming assistant message the last forwarded event carried; the next delta patches it. */
-||||||| 571236a1085b
-	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
-=======
 	/** The calls of {@link #activeUpdates} whose newest update is no background job's last frame. */
 	readonly #unsettledUpdates = new Set<string>();
-	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
->>>>>>> 899836acd5f0
+	/** Streaming assistant message the last forwarded event carried; the next delta patches it. */
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
@@ -809,12 +772,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
-<<<<<<< HEAD
 			includeLiveTranscript: options?.includeLiveTranscript,
-||||||| 571236a1085b
-=======
 			transcriptFromEntryId: options?.transcriptFromEntryId,
->>>>>>> 899836acd5f0
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -875,13 +834,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-<<<<<<< HEAD
 		options?: TemporaryModelOptions,
-||||||| 571236a1085b
-		options?: { ephemeral?: boolean },
-=======
-		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
->>>>>>> 899836acd5f0
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -1178,7 +1131,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-<<<<<<< HEAD
 	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
 	}
@@ -1191,15 +1143,6 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
 	 * aborts, every command in flight here (this dispose included, also once the home closed the
 	 * session) stops holding the home worker: their answer may never come.
-||||||| 571236a1085b
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#closed !== undefined) return;
-=======
-	/**
-	 * Dispose on the home worker. When the lifecycle stops waiting, release the holds for this
-	 * dispose and any other pending commands, even if the mirror has already closed.
->>>>>>> 899836acd5f0
 	 */
 	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
 		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
@@ -1217,7 +1160,6 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#dropHolds();
 			return;
 		}
-<<<<<<< HEAD
 		if (this.#holds.size === 0 || this.#abandonOn.has(wait)) return;
 		this.#abandonOn.add(wait);
 		wait.addEventListener("abort", this.#dropHolds, { once: true });
@@ -1233,20 +1175,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		for (const wait of this.#abandonOn) wait.removeEventListener("abort", this.#dropHolds);
 		this.#abandonOn.clear();
 	}
-||||||| 571236a1085b
-=======
-		if (this.#holds.size === 0 || this.#abandonOn) return;
-		this.#abandonOn = wait;
-		wait.addEventListener("abort", this.#dropHolds, { once: true });
-	}
-
-	readonly #dropHolds = (): void => {
-		for (const release of this.#holds) release();
-		this.#holds.clear();
-		this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
-		this.#abandonOn = undefined;
-	};
->>>>>>> 899836acd5f0
 
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<PublishedSessionState>): void {
@@ -1632,14 +1560,9 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
-<<<<<<< HEAD
 		// The bridge's hold on the home worker ends when the session's dispose begins, so a `dispose`
 		// reply always comes after it: without a hold of its own, the last session's dispose leaves
 		// the worker unref'd and the process exits with the call pending.
-||||||| 571236a1085b
-=======
-		// The home sends `closed` before its dispose reply, so the open-session hold can end while this awaits.
->>>>>>> 899836acd5f0
 		const release = this.#retainHome?.();
 		if (release) this.#holds.add(release);
 		try {
@@ -1651,15 +1574,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			if (release) {
 				this.#holds.delete(release);
 				release();
-<<<<<<< HEAD
 				if (this.#holds.size === 0) this.#unwatchAbandon();
-||||||| 571236a1085b
-=======
-				if (this.#holds.size === 0) {
-					this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
-					this.#abandonOn = undefined;
-				}
->>>>>>> 899836acd5f0
 			}
 		}
 	}

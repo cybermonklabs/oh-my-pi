@@ -9,26 +9,13 @@
  *   a worker opens are tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
-<<<<<<< HEAD
- *   and retains the worker while any is open or a command main awaits on one
- *   is in flight, until the agent lifecycle stops waiting at its teardown
- *   deadline), and the worker's peer handles
+ *   and retains the worker while an open session or a pending command needs it, until the
+ *   agent lifecycle stops waiting at its teardown deadline), and the worker's peer handles
  *   read and command sessions homed elsewhere through it.
- * - on worker death: adoptions carrying that worker's revivers are dropped
- *   (the next `ensureLive` cold-revives through the persisted factory), the
-||||||| 571236a1085b
- *   and retains the worker while any is open), and the worker's peer handles
- *   read and command sessions homed elsewhere through it.
- * - on worker death: adoptions carrying that worker's revivers are dropped
- *   (the next `ensureLive` cold-revives through the persisted factory), the
-=======
- *   and retains the worker while an open session or a pending command needs it), and
- *   the worker's peer handles read and command sessions homed elsewhere through it.
  * - keeps worker-homed adoptions as plain data naming the worker and its
  *   token-keyed revive-table entry; shared functions revive and drop entries.
  * - on worker death: every adoption that names that worker drops its warm
  *   revive (the next `ensureLive` cold-revives through the persisted factory), the
->>>>>>> 899836acd5f0
  *   launch reservations it took are released, every registry ref holding a
  *   session homed there is detached and turns `parked` (session file on disk)
  *   or `aborted`, and the mirrors close, so in-flight commands reject with an
@@ -63,13 +50,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-<<<<<<< HEAD
 import { isRpcProxy, registerRpcError, type RpcServe, rpcSync } from "../rpc";
-||||||| 571236a1085b
-import { registerRpcError, type RpcServe } from "../rpc";
-=======
-import { isRpcProxy, registerRpcError, type RpcServe } from "../rpc";
->>>>>>> 899836acd5f0
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	holdRemoteSession,
@@ -108,17 +89,11 @@ export interface AgentsThreadGlobals {
 	readonly bridge: MainSessionBridge;
 }
 
-<<<<<<< HEAD
 /**
  * Run `call`, holding `peer`'s worker (and its idle shutdown off) until it settles, or until
  * `wait` aborts: the caller stopped waiting, and the answer may never come.
  */
 async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?: AbortSignal): Promise<R> {
-||||||| 571236a1085b
-=======
-/** Retain a worker for a lifecycle call until its reply or the lifecycle's deadline. */
-async function holdingWorker<T>(peer: WorkerPeer, call: () => Promise<T>, wait?: AbortSignal): Promise<T> {
->>>>>>> 899836acd5f0
 	const release = peer.retain?.();
 	if (release && wait) {
 		if (wait.aborted) release();
@@ -226,13 +201,8 @@ export class MainSessionBridge {
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
-<<<<<<< HEAD
 			agentRegistry: opened.agentRegistry,
 			retainHome: () => this.#peer.retain?.() ?? (() => {}),
-||||||| 571236a1085b
-=======
-			retainHome: this.#peer.retain?.bind(this.#peer),
->>>>>>> 899836acd5f0
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
@@ -297,67 +267,6 @@ export class MainSessionBridge {
 		return { ...held, revive };
 	}
 
-<<<<<<< HEAD
-	/**
-	 * Record a reviver this worker handed to `lifecycle` for `id`; returns the adopt options
-	 * to pass on, whose reviver, and release hook when it runs on the worker, hold the worker
-	 * (and its idle shutdown off) while they run: main awaits the release hook after the agent's
-	 * session closed and gave up its own hold. A hook of main's own that came back through the
-	 * link runs here and needs no hold. The record is dropped when the adoption lets go of the reviver.
-	 */
-	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
-		const peer = this.#peer;
-		const onRelease = opts.onRelease;
-		const held =
-			onRelease && isRpcProxy(onRelease)
-				? { ...opts, onRelease: (wait?: AbortSignal) => holdingWorker(peer, () => onRelease(wait), wait) }
-				: opts;
-		const revive = held.revive;
-		if (!revive) return held;
-		const heldRevive: AgentReviver = (expected, wait) => holdingWorker(peer, () => revive(expected, wait), wait);
-		const entry = { lifecycle, id, revive: heldRevive };
-		this.#revivers.add(entry);
-		const revivers = this.#revivers;
-		const onReviverDropped = opts.onReviverDropped;
-		return {
-			...held,
-			revive: heldRevive,
-			onReviverDropped: () => {
-				revivers.delete(entry);
-				onReviverDropped?.();
-			},
-		};
-||||||| 571236a1085b
-	/**
-	 * Record a reviver this worker handed to `lifecycle` for `id`; returns the adopt options
-	 * to pass on, whose reviver holds the worker (and its idle shutdown off) while a revive
-	 * runs there. The record is dropped when the adoption lets go of the reviver.
-	 */
-	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
-		const revive = opts.revive;
-		if (!revive) return opts;
-		const peer = this.#peer;
-		const held: AgentReviver = async expected => {
-			const release = peer.retain?.();
-			try {
-				return await revive(expected);
-			} finally {
-				release?.();
-			}
-		};
-		const entry = { lifecycle, id, revive: held };
-		this.#revivers.add(entry);
-		const revivers = this.#revivers;
-		const onReviverDropped = opts.onReviverDropped;
-		return {
-			...opts,
-			revive: held,
-			onReviverDropped: () => {
-				revivers.delete(entry);
-				onReviverDropped?.();
-			},
-		};
-=======
 	/** Keep the worker alive while its table revives the named adoption. */
 	async revive(expected: AgentRef, adoption: WorkerAdoption, wait?: AbortSignal): Promise<AgentSessionHandle> {
 		const revive = this.#reviveParked;
@@ -372,7 +281,6 @@ export class MainSessionBridge {
 		Promise.resolve(drop(adoption)).catch(error => {
 			logger.debug("Dropping a worker's revive table entry failed", { error: String(error) });
 		});
->>>>>>> 899836acd5f0
 	}
 
 	/**
@@ -553,12 +461,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 		ensureLive: (lifecycle, id, coldRevive) => lifecycle.ensureLive(id, coldRevive),
 		ensureLiveTarget: (lifecycle, id, coldRevive) => lifecycle.ensureLiveTarget(id, coldRevive),
 		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
-<<<<<<< HEAD
-		releaseDescendants: (lifecycle, rootId) => lifecycle.releaseDescendants(rootId),
-||||||| 571236a1085b
-=======
 		releaseUnder: (lifecycle, ancestorId, options) => lifecycle.releaseUnder(ancestorId, options),
->>>>>>> 899836acd5f0
 	};
 }
 
@@ -585,7 +488,6 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		park: (bus, msg) => bus.park(msg),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to) => bus.recordReply(from, to),
-<<<<<<< HEAD
 		// A dead worker's receiver must not keep refusing (or swallowing) its agent's messages, and the agent its
 		// extension drove there must not stay `running` or `idle` with nothing left to run, end or answer it.
 		attachReceiver: (bus, agentId, receive) => {
@@ -606,12 +508,9 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		},
 		hasReceiver: (bus, agentId) => bus.hasReceiver(agentId),
 		handToReceiver: (bus, agentId, message) => bus.handToReceiver(agentId, message),
-||||||| 571236a1085b
-=======
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
 		// A hold a dead worker took must not keep its agent's marks for the rest of the session.
 		holdSentMarks: (bus, agentId) => bridge.track(bus.holdSentMarks(agentId)),
->>>>>>> 899836acd5f0
 	};
 }
 

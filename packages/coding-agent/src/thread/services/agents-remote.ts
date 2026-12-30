@@ -243,7 +243,6 @@ export class RemoteAgentLifecycle
 		ensureLive: "call",
 		ensureLiveTarget: "call",
 		release: "call",
-		releaseDescendants: "call",
 	})
 	implements AgentLifecycleApi
 {
@@ -303,14 +302,10 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
-<<<<<<< HEAD
 		attachReceiver: "callSync",
 		hasReceiver: "callSync",
 		handToReceiver: "call",
-||||||| 571236a1085b
-=======
 		forgetAgent: "notify",
 		holdSentMarks: "callSync",
->>>>>>> 899836acd5f0
 	})
 	implements IrcBusApi {}

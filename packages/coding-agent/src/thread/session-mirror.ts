@@ -54,12 +54,8 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
-<<<<<<< HEAD
 	HeadReload,
-||||||| 571236a1085b
-=======
 	QueuedMessageTarget,
->>>>>>> 899836acd5f0
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
@@ -71,22 +67,10 @@ import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
-<<<<<<< HEAD
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type { ModelUsageRecord, SessionSpend, UsageStatistics, WritableEntry } from "../session/session-entries";
 import type { TranscriptViewOptions } from "../session/transcript-view";
-||||||| 571236a1085b
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
-=======
-import type {
-	ModelFallbackOf,
-	ModelUsageRecord,
-	SessionSpend,
-	UsageStatistics,
-	WritableEntry,
-} from "../session/session-entries";
 import type { SubagentParentInputs } from "../task/persisted-revive";
->>>>>>> 899836acd5f0
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { TokenRateSnapshot } from "../utils/token-rate";
@@ -521,17 +505,7 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-<<<<<<< HEAD
 		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: TemporaryModelOptions],
-||||||| 571236a1085b
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
-=======
-		[
-			model: Model,
-			thinkingLevel?: ConfiguredThinkingLevel,
-			options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
-		],
->>>>>>> 899836acd5f0
 		void
 	>;
 	cycleRoleModels: RpcMethod<
@@ -544,7 +518,6 @@ export type SessionHostProtocol = {
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;
 	refreshIdleMaintenance: RpcMethod<[], void>;
-<<<<<<< HEAD
 	/** Fail the session's live request as a stream stall (the mirror's F5 / Abort & retry). */
 	restartRequest: RpcMethod<[], void>;
 	/** Forward the session's raw SSE capture to `sink` until the returned callable stops it. */
@@ -553,8 +526,6 @@ export type SessionHostProtocol = {
 	rawSseText: RpcMethod<[], string>;
 	/** Render the session's full branch transcript on its home thread. */
 	renderTranscript: RpcMethod<[options: TranscriptViewOptions], string>;
-||||||| 571236a1085b
-=======
 	/**
 	 * A cold revive of subagent `id`, a child of this live session: the inputs it takes from this
 	 * session, with the tools of `descriptors` this session's kernels define now; null when the session
@@ -564,7 +535,6 @@ export type SessionHostProtocol = {
 		[id: string, descriptors: readonly EvalToolDescriptor[]],
 		SubagentParentInputs | null
 	>;
->>>>>>> 899836acd5f0
 };
 
 /** One event and the meter update to apply before exposing it to main's subscribers. */

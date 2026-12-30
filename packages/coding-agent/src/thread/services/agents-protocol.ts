@@ -3,13 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
-<<<<<<< HEAD
-import type { IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
-||||||| 571236a1085b
-import type { IrcWaitFilter, UnansweredSend } from "../../irc/bus";
-=======
-import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
->>>>>>> 899836acd5f0
+import type { IrcReceiver, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type {
 	AdoptOptions,
@@ -101,12 +95,7 @@ export type AgentLifecycleProtocol = {
 	ensureLive: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], AgentSessionHandle>;
 	ensureLiveTarget: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], LiveAgentTarget>;
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
-<<<<<<< HEAD
-	releaseDescendants: RpcMethod<[rootId: string], void>;
-||||||| 571236a1085b
-=======
 	releaseUnder: RpcMethod<[ancestorId: string, options?: AgentLifecycleDisposeOptions], void>;
->>>>>>> 899836acd5f0
 };
 
 /** `IrcBusApi` over the link. */
@@ -135,14 +124,10 @@ export type IrcBusProtocol = {
 	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;
-<<<<<<< HEAD
 	attachReceiver: RpcMethod<[agentId: string, receive: IrcReceiver], () => void>;
 	hasReceiver: RpcMethod<[agentId: string], boolean>;
 	handToReceiver: RpcMethod<[agentId: string, message: Pick<IrcMessage, "from" | "body">], void>;
-||||||| 571236a1085b
-=======
 	forgetAgent: RpcMethod<[agentId: string], void>;
 	/** Returns a sync release, which main also runs if the worker dies first. */
 	holdSentMarks: RpcMethod<[agentId: string], () => void>;
->>>>>>> 899836acd5f0
 };
