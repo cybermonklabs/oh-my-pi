@@ -4252,7 +4252,7 @@ class CodexWebSocketConnection {
 	}
 
 	/** Submit steering on the current socket, even between response readers. */
-	steer(previousResponseId: string, input: InputItem[]): Promise<CodexSteerAck> {
+	steer(previousResponseId: string, input: InputItem[], onSent?: () => void): Promise<CodexSteerAck> {
 		if (!this.#channel.isOpen()) {
 			return Promise.reject(new CodexWebSocketTransportError("websocket connection is unavailable"));
 		}
@@ -4260,7 +4260,7 @@ class CodexWebSocketConnection {
 		const waiter: CodexSteerWaiter = { previousResponseId, resolve, reject };
 		this.#steerWaiters.push(waiter);
 		try {
-			this.#channel.sendControl({ type: "response.steer", previous_response_id: previousResponseId, input });
+			this.#channel.sendControl({ type: "response.steer", previous_response_id: previousResponseId, input }, onSent);
 		} catch (error) {
 			const index = this.#steerWaiters.indexOf(waiter);
 			if (index >= 0) this.#steerWaiters.splice(index, 1);

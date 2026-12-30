@@ -1468,6 +1468,11 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	/** Tells the host the input is committed, then emits it. */
+	const emitInputs = (messages: readonly AgentMessage[]): void => {
+		if (messages.length > 0) config.onInputMessagesEmitted?.(messages);
+		emitInputMessages(stream, messages);
+	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
@@ -1478,10 +1483,7 @@ async function runLoopBody(
 			}
 		}
 		if (!turnOpen) stream.push({ type: "turn_start" });
-		emitInputMessages(
-			stream,
-			messages.filter(message => !undelivered.has(message)),
-		);
+		emitInputs(messages.filter(message => !undelivered.has(message)));
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
 		await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
@@ -1491,7 +1493,7 @@ async function runLoopBody(
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
-			emitInputMessages(stream, messagesToEmit);
+			emitInputs(messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 			return;
 		}
@@ -1504,7 +1506,7 @@ async function runLoopBody(
 		} catch (error) {
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 			stream.push({ type: "turn_start" });
-			emitInputMessages(stream, messagesToEmit);
+			emitInputs(messagesToEmit);
 			throw error;
 		}
 		let harmonyRetryAttempt = 0;
@@ -1533,7 +1535,7 @@ async function runLoopBody(
 		const resumeTail = unpairedToolCallTail(currentContext.messages);
 		if (resumeTail) {
 			stream.push({ type: "turn_start" });
-			emitInputMessages(stream, messagesToEmit);
+			emitInputs(messagesToEmit);
 			messagesToEmit = [];
 			turnOpen = true;
 			const executionResult = await executeToolCalls(
@@ -1578,7 +1580,7 @@ async function runLoopBody(
 			// Inner loop: process tool calls and steering messages
 			while (hasMoreToolCalls || pendingMessages.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
-					emitInputMessages(stream, messagesToEmit);
+					emitInputs(messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
 				}
@@ -1613,8 +1615,7 @@ async function runLoopBody(
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
 				const emitTurnInputs = () => {
-					emitInputMessages(
-						stream,
+					emitInputs(
 						signal?.aborted
 							? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
 							: turnMessages,
@@ -1683,12 +1684,12 @@ async function runLoopBody(
 							config.onToolChoiceRejected?.();
 						} catch (error) {
 							stream.push({ type: "turn_start" });
-							emitInputMessages(stream, turnMessages);
+							emitInputs(turnMessages);
 							turnOpen = true;
 							throw error;
 						}
 					}
-					emitInputMessages(stream, turnMessages);
+					emitInputs(turnMessages);
 					if (turnOpen) {
 						const stopMessage = createGateStopMessage(preparedProviderCall.model, gateResult.reason);
 						currentContext.messages.push(stopMessage);
@@ -2280,6 +2281,7 @@ function openLiveSteering(
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
 			return messages;
 		},
+		onSent: config.onLiveSteeringSent,
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))

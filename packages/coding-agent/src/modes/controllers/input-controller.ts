@@ -2659,7 +2659,14 @@ export class InputController {
 	handleDequeue(): void {
 		const popped = this.#popLastQueuedMessage();
 		if (!popped) {
-			this.ctx.showStatus("No queued messages to restore");
+			// Chips still listed (beyond live-steered ones) are tagged extension input, which the
+			// dequeue steps over so its tag is never lost.
+			const { steering, followUp, liveSteered } = this.ctx.viewSession.getQueuedMessages();
+			this.ctx.showStatus(
+				steering.length + followUp.length > liveSteered
+					? "Queued extension input keeps its tag and cannot be edited"
+					: "No queued messages to restore",
+			);
 			return;
 		}
 		// Drop only the popped message's local-submission signature; the messages
@@ -3162,6 +3169,8 @@ export class InputController {
 		});
 		if (options?.abort) {
 			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: queued > 0 });
+			// Abort synchronously withdrew tagged input still shown as queue chips.
+			this.ctx.updatePendingMessagesDisplay();
 		}
 		return queued;
 	}

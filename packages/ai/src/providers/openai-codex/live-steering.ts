@@ -25,8 +25,11 @@ export type CodexSteerAck = { accepted: true; id: string } | { accepted: false; 
 
 /** Socket surface the pump submits through. */
 export interface CodexSteerSocket {
-	/** Sends `response.steer`; resolves on the matching acknowledgement, rejects when the socket closes first. */
-	steer(previousResponseId: string, input: InputItem[]): Promise<CodexSteerAck>;
+	/**
+	 * Sends `response.steer`; resolves on the matching acknowledgement, rejects when the socket closes first.
+	 * Calls `onSent` synchronously after a successful send.
+	 */
+	steer(previousResponseId: string, input: InputItem[], onSent?: () => void): Promise<CodexSteerAck>;
 }
 
 /** Steering the server accepted, with the exact input items it queued. */
@@ -126,7 +129,17 @@ export class CodexSteerPump {
 				let ack: CodexSteerAck | undefined;
 				this.#submitted = true;
 				try {
-					ack = await withTimeout(this.#socket.steer(responseId, input), STEER_ACK_TIMEOUT_MS);
+					ack = await withTimeout(
+						this.#socket.steer(responseId, input, () => {
+							try {
+								claim.markSent?.();
+							} catch {
+								// A notification cannot turn a successful wire send into a rejection.
+								logger.warn("Codex steering send notification failed", { responseId });
+							}
+						}),
+						STEER_ACK_TIMEOUT_MS,
+					);
 				} catch (error) {
 					logger.debug("Codex steering acknowledgement missing", {
 						responseId,

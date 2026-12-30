@@ -25,6 +25,7 @@ function makeCtx(
 		focusedQueue?: DequeuedMessage[];
 		compaction?: CompactionQueuedMessage[];
 		draft?: string;
+		taggedChips?: string[];
 	} = {},
 ) {
 	const queue = [...(opts.queue ?? [])];
@@ -33,11 +34,21 @@ function makeCtx(
 	// clearQueue is spied so the test proves the dequeue path never drains the whole queue.
 	const session = {
 		popLastQueuedMessage: () => queue.pop(),
+		getQueuedMessages: () => ({
+			steering: [...queue.filter(m => m.queue === "steering").map(m => m.text), ...(opts.taggedChips ?? [])],
+			followUp: queue.filter(m => m.queue === "followUp").map(m => m.text),
+			liveSteered: 0,
+		}),
 		clearQueue: vi.fn(() => ({ steering: [], followUp: queue.splice(0) })),
 	};
 	const ctx = {
 		session,
-		viewSession: opts.focusedQueue ? { popLastQueuedMessage: () => focusedQueue.pop() } : session,
+		viewSession: opts.focusedQueue
+			? {
+					popLastQueuedMessage: () => focusedQueue.pop(),
+					getQueuedMessages: () => ({ steering: focusedQueue.map(m => m.text), followUp: [], liveSteered: 0 }),
+				}
+			: session,
 		focusedAgentId: opts.focusedQueue ? "worker" : undefined,
 		compactionQueuedMessages: [...(opts.compaction ?? [])],
 		composer,
@@ -116,6 +127,13 @@ describe("InputController.handleDequeue (Alt+Up)", () => {
 		const t = makeCtx({ queue: follow(queued), draft });
 		t.dequeue();
 		expect(t.getText()).toBe(expected);
+	});
+
+	test("says why a queued tagged extension message cannot be restored", () => {
+		const t = makeCtx({ taggedChips: ["forwarded message"] });
+		t.dequeue();
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("Queued extension input keeps its tag and cannot be edited");
+		expect(t.getText()).toBe("");
 	});
 
 	test("falls back to the compaction queue and restores only its last entry with its secret atom", () => {

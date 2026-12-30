@@ -111,7 +111,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
-import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
+import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
@@ -662,6 +662,11 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+	/**
+	 * `"outside"` when the compaction relays a person's request; unset for a compaction an extension or the
+	 * session starts itself.
+	 */
+	origin?: InputOrigin;
 }
 
 /**
@@ -1011,6 +1016,22 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface WithdrawnQueuedInput {
+	readonly tag: string;
+	readonly queue: "steering" | "followUp" | "aside";
+	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
+	/** Absent when the input was still being admitted. */
+	readonly message?: AgentMessage;
+	readonly companions: readonly AgentMessage[];
+}
+
+export interface WithdrawQueuedResult {
+	/** Removed inputs in queue order. */
+	readonly withdrawn: readonly WithdrawnQueuedInput[];
+	/** Matching tags held by a run. Opening inputs and live steering already sent are taken with either option. */
+	readonly taken: readonly string[];
+}
+
 export interface ExtensionContext {
 	/** Effective session mode (ACP reports `always-ask` for the implicit `yolo` default), not a decision for a particular call; `undefined` without a session. */
 	getApprovalMode(): ApprovalMode | undefined;
@@ -1051,6 +1072,8 @@ export interface ExtensionContext {
 	abort(): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
+	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
+	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -1710,7 +1733,10 @@ export interface UserPythonEvent {
 // Input Events
 // ============================================================================
 
-/** Fired when the user submits input (interactive mode only). */
+/**
+ * Fired when input is submitted: typed into the interactive TUI (`interactive`), sent as an RPC prompt
+ * (`rpc`), or run by an extension through `sendUserInput` (`extension`).
+ */
 export interface InputEvent {
 	type: "input";
 	text: string;
@@ -2543,17 +2569,36 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
+	 *
+	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
+	 * harness on their behalf). Unset, the message counts as made inside the session.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+			origin?: InputOrigin;
+		},
 	): void;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
+	 *  `origin: "outside"` marks input relayed from outside the session (see {@link sendMessage}).
 	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap). */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
+
+	/**
+	 * Run text as typed input, the way the RPC and ACP modes run a prompt: extension `input` handlers see it
+	 * first (with `source: "extension"`), then `/skill:<name>`, built-in slash commands that run headless,
+	 * extension and custom commands, file slash commands and prompt templates are handled as commands; anything
+	 * else is sent as a user prompt. Resolves once the input is handled or submitted, with how it was handled.
+	 * `tag` is recorded on the message the input submits, so a bridge can match it on
+	 * `message_start`/`message_end`. See {@link SendUserInputResult}.
+	 * Rejects with `PromptDroppedError` when the prompt was not admitted.
+	 */
+	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult>;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
@@ -2829,7 +2874,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2838,6 +2883,43 @@ export type SendUserMessageHandler = (
 	content: string | (TextContent | ImageContent)[],
 	options?: SendUserMessageOptions,
 ) => Promise<void>;
+
+/** Options for {@link ExtensionAPI.sendUserInput}. */
+export interface SendUserInputOptions {
+	/** How input that submits a message queues while the agent is streaming (default: steer, like Enter). An idle session starts a turn either way. */
+	deliverAs?: "steer" | "followUp" | "aside";
+	/** Caller correlation id recorded as `tag` on the message the input submits. */
+	tag?: string;
+	/**
+	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
+	 * the extension's own input leaves it unset. The prompt, skill or command the text submits carries it.
+	 * This records the origin of the input.
+	 */
+	origin?: InputOrigin;
+}
+
+/**
+ * How {@link ExtensionAPI.sendUserInput} handled text:
+ * - `prompt`: submitted as a user message (plain text, including slash text that names no command, or a
+ *   template, file slash command, custom command or built-in that produced prompt text); the message carries
+ *   the caller's `tag`.
+ * - `command`: handled locally and submitted nothing itself: a command ran (`output` is what a built-in
+ *   printed), an extension `input` handler consumed the text, or no text was left to send.
+ * - `skill`: `/skill:<name>` was submitted as the user's skill prompt message, carrying the caller's `tag`.
+ * - `withdrawn`: the host withdrew the tagged input while it was being prepared for a queue.
+ * - `terminal-only`: a built-in only the interactive terminal runs (e.g. `/new`, `/resume`); nothing was sent.
+ * - `unavailable`: the host mode does not wire `sendUserInput`, or the interactive session is joined to a collab
+ *   session as a guest, where extension-initiated turns are host-only; nothing was sent or run.
+ */
+export interface SendUserInputResult {
+	handled: "prompt" | "command" | "skill" | "terminal-only" | "unavailable" | "withdrawn";
+	/** Text a built-in command printed, when it printed any. */
+	output?: string;
+	/** True when a `command` started an agent turn without submitting a message, as `/retry` does. */
+	agentInvoked?: boolean;
+}
+
+export type SendUserInputHandler = (text: string, options?: SendUserInputOptions) => Promise<SendUserInputResult>;
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
@@ -2876,6 +2958,8 @@ export interface ExtensionRuntimeState {
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
+	/** Optional so SDK embedders that build their own actions keep compiling; unwired, the API answers `unavailable`. */
+	sendUserInput?: SendUserInputHandler;
 	appendEntry: AppendEntryHandler;
 	setLabel: (targetId: string, label: string | undefined) => void;
 	getActiveTools: GetActiveToolsHandler;
@@ -2897,6 +2981,7 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	withdrawQueued?: ExtensionContext["withdrawQueued"];
 	shutdown: () => void;
 	resolvePlanReview?: (
 		reviewId: string,
@@ -2933,8 +3018,9 @@ export interface ExtensionCommandContextActions {
 	reload: () => Promise<void>;
 }
 
-/** Full runtime = state + actions, including host-compatible service-tier fallbacks. */
+/** Full runtime = state + actions, including host-compatible fallbacks for optional actions. */
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
+	sendUserInput: SendUserInputHandler;
 	getServiceTiers: GetServiceTiersHandler;
 	setServiceTier: SetServiceTierHandler;
 }
