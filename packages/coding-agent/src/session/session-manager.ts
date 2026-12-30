@@ -2715,6 +2715,11 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 /**
  * A committed transition left a transcript that refused a pending write. The current transcript can still accept
  * writes, so observers of {@link SessionManager.onPersistenceError} handle this separately.
+ *
+ * `timing` says which write: one the transition made while it ran (`"transition"`) or for events pending when the
+ * session left (`"deferred"`), which nothing retries; or the results of Bash commands still running at a session
+ * switch, which the left transcript's own writer holds and its close retries (`"retried"`). For `"retried"`,
+ * `unwritten` counts the results that transcript lacks when the error is made, not the ones one write failed.
  */
 export class LeftTranscriptWriteError extends Error {
 	constructor(
@@ -2723,10 +2728,12 @@ export class LeftTranscriptWriteError extends Error {
 		/** How many events it lacks: the ones the failed write had still to write. */
 		readonly unwritten: number,
 		cause: Error,
-		timing: "transition" | "deferred" = "transition",
+		readonly timing: "transition" | "deferred" | "retried" = "transition",
 	) {
 		super(
-			`${unwritten} event(s) ${timing === "transition" ? "emitted while a session transition ran" : "pending when the session left"} were not written to ${sessionFile}, the transcript the session left: ${cause.message}`,
+			timing === "retried"
+				? `${unwritten} Bash result(s) of commands still running when the session left are not yet written to ${sessionFile}, the transcript the session left, and its close retries them: ${cause.message}`
+				: `${unwritten} event(s) ${timing === "transition" ? "emitted while a session transition ran" : "pending when the session left"} were not written to ${sessionFile}, the transcript the session left: ${cause.message}`,
 			{ cause },
 		);
 		this.name = "LeftTranscriptWriteError";
@@ -12356,7 +12363,7 @@ export class SessionManager {
 	 * Report a failed write this manager did not make: a session transition's write to the transcript it left, which a
 	 * writer of its own makes ({@link leaveFailureReportsToOwner}). It is logged once and its observers hear it as a
 	 * persistence error of that kind; nothing is latched, so this manager's own flush() and close() still report only
-	 * its own writes, and nothing retries it.
+	 * its own writes. Nothing here retries it; the other writer's close retries a `"retried"` one.
 	 */
 	reportPersistenceError(error: LeftTranscriptWriteError): void {
 		logger.error("Session persistence error.", {

@@ -4292,7 +4292,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
-			reportLostBashResult: lost => this.emitNotice("error", describeLostBashResult(lost), "bash"),
+			reportLostBashResult: lost => this.#tellLostBashResult(this.#eventListeners, lost),
 		};
 		this.#bash = new BashRunner(bashHost);
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
@@ -7176,6 +7176,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		}
+	}
+
+	/**
+	 * Names a Bash result the session did not save to `listeners`, in an error notice from the source "bash", which
+	 * the terminal, an RPC client and an ACP client show. With no listener left (a disposed session's are gone, and a
+	 * command that ran past a switch and the dispose can still lose its result then), standard error gets it instead;
+	 * the error log has it either way.
+	 */
+	#tellLostBashResult(listeners: readonly AgentSessionEventListener[], lost: LostBashResult): void {
+		const message = describeLostBashResult(lost);
+		if (listeners.length === 0) {
+			process.stderr.write(`${message}\n`);
+			return;
+		}
+		this.#emitTo(listeners, { type: "notice", level: "error", message, source: "bash" });
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
@@ -12589,15 +12604,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Bash results still queued (one the store refused once, and the ones after it) go to the journal before it
 		// closes, in order, as an explicit flush writes them. A result the flush cannot write is named at once; one the
 		// journal took is named only when the journal's close below rejects and its storage still lacks it. Both are
-		// error notices to the listeners attached now, which the terminal, an RPC client and an ACP client show.
-		const lostBashNotice = (lost: LostBashResult): AgentSessionEvent => ({
-			type: "notice",
-			level: "error",
-			message: describeLostBashResult(lost),
-			source: "bash",
-		});
+		// named to the listeners attached now (see #tellLostBashResult).
 		const writtenBashResults = await this.#bash
-			.flushPendingForClose(lost => this.#emit(lostBashNotice(lost)))
+			.flushPendingForClose(lost => this.#tellLostBashResult(this.#eventListeners, lost))
 			.catch((error): WrittenBashResult[] => {
 				logger.error("Session dispose: flushing queued Bash results failed", { error: String(error) });
 				return [];
@@ -12689,7 +12698,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (closeError) {
 			nameUnstoredBashResults(writtenBashResults, closeError.error, lost =>
-				this.#emitTo(listenersAtClose, lostBashNotice(lost)),
+				this.#tellLostBashResult(listenersAtClose, lost),
 			);
 		}
 
@@ -18426,21 +18435,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Tell the agent that a transcript a committed transition left lacks what it could not write there: not the
-	 * generic persistence warning, which says this session's own saving failed.
+	 * generic persistence warning, which says this session's own saving failed. A `"retried"` failure (Bash results a
+	 * session switch left running, which that transcript's close retries) says so, and counts what it lacks now.
 	 */
 	#queueLeftTranscriptWriteMessage(error: LeftTranscriptWriteError): void {
-		// One pending notice per transcript, as the generic warning is one: a second failure for it adds its count.
+		const retried = error.timing === "retried";
+		// One pending notice per transcript and kind, as the generic warning is one: a second failure for it adds its
+		// count, and a "retried" one, which counts everything the transcript lacks, replaces it.
 		const render = (count: number) =>
-			prompt.render(sessionLeftTranscriptWriteErrorPrompt, { count: String(count), sessionFile: error.sessionFile });
+			prompt.render(sessionLeftTranscriptWriteErrorPrompt, {
+				count: String(count),
+				sessionFile: error.sessionFile,
+				retried,
+			});
 		const pending = this.#logicalPendingNextTurnMessages().find(
 			message =>
 				message.customType === "session-left-transcript-write-error" &&
 				isRecord(message.details) &&
-				message.details.sessionFile === error.sessionFile,
+				message.details.sessionFile === error.sessionFile &&
+				(message.details.retried === true) === retried,
 		);
 		const counted = pending && isRecord(pending.details) ? pending.details.unwritten : undefined;
 		if (pending && isRecord(pending.details) && typeof counted === "number") {
-			const unwritten = counted + error.unwritten;
+			const unwritten = retried ? error.unwritten : counted + error.unwritten;
 			pending.details.unwritten = unwritten;
 			pending.content = render(unwritten);
 			return;
@@ -18451,7 +18468,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				customType: "session-left-transcript-write-error",
 				content: render(error.unwritten),
 				display: false,
-				details: { sessionFile: error.sessionFile, unwritten: error.unwritten },
+				details: { sessionFile: error.sessionFile, unwritten: error.unwritten, ...(retried ? { retried } : {}) },
 				attribution: "agent",
 				timestamp: Date.now(),
 			},

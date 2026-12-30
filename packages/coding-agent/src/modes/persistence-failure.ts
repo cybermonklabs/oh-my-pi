@@ -35,12 +35,17 @@ export function formatPersistenceFailure(failure: Error | string): string {
 /**
  * A {@link LeftTranscriptWriteError}: a committed session transition could not write what the session emitted
  * meanwhile to the transcript it left. Says what is lost and where, and promises no retry: nothing retries it, and
- * the session's current transcript keeps saving.
+ * the session's current transcript keeps saving. A `"retried"` one says how many Bash results of commands that ran
+ * across a session switch that transcript lacks now, and that its close retries them and names each it still cannot
+ * store.
  */
 export function formatLeftTranscriptWriteFailure(error: LeftTranscriptWriteError): string {
 	const cause = error.cause instanceof Error ? error.cause.message : String(error.cause);
 	const detail = truncateToWidth(replaceTabs(sanitizeText(cause)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
-	const message = `Session transcript ${shortenPath(error.sessionFile)} lacks ${error.unwritten} event(s) a session transition could not write there (${detail}). Nothing retries them; the current session keeps saving.`;
+	const message =
+		error.timing === "retried"
+			? `Session transcript ${shortenPath(error.sessionFile)} lacks ${error.unwritten} Bash result(s) of commands that ran across a session switch (${detail}). Its close retries them and names each one it still cannot store; the current session keeps saving.`
+			: `Session transcript ${shortenPath(error.sessionFile)} lacks ${error.unwritten} event(s) a session transition could not write there (${detail}). Nothing retries them; the current session keeps saving.`;
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }
 

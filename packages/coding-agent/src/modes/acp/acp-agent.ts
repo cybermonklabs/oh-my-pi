@@ -1059,6 +1059,11 @@ export class AcpAgent implements Agent {
 	#initialSession: AgentSession | undefined;
 	#createSession: CreateAcpSession;
 	#sessions = new Map<string, ManagedSessionRecord>();
+	/**
+	 * The close in flight for each session id, which has left {@link #sessions}: a later close of that session waits
+	 * for it and answers as it does (see {@link #closeManagedSession}).
+	 */
+	readonly #closingSessions = new Map<string, { record: ManagedSessionRecord; close: Promise<void> }>();
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
@@ -1219,7 +1224,9 @@ export class AcpAgent implements Agent {
 	}
 
 	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-		const record = this.#sessions.get(params.sessionId);
+		// A close already under way (a session/close that came first, or a cancel whose cleanup timed out) answers this
+		// one too: the client may drop the connection on the first answer, so none comes before the close has ended.
+		const record = this.#sessions.get(params.sessionId) ?? this.#closingSessions.get(params.sessionId)?.record;
 		if (!record) {
 			return {};
 		}
@@ -3706,11 +3713,22 @@ export class AcpAgent implements Agent {
 		return mapped;
 	}
 
-	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
-		record.closedError ??= RequestError.resourceNotFound(sessionId);
-		this.#sessions.delete(sessionId);
-		await this.#cancelPromptForClose(record);
-		await this.#disposeSessionRecord(record, ACP_SESSION_DROP_DISPOSE);
+	/** Closes `record`, once: a close of it already in flight is the one this answers with. */
+	#closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
+		const inFlight = this.#closingSessions.get(sessionId);
+		if (inFlight?.record === record) return inFlight.close;
+		const close = (async () => {
+			record.closedError ??= RequestError.resourceNotFound(sessionId);
+			this.#sessions.delete(sessionId);
+			await this.#cancelPromptForClose(record);
+			await this.#disposeSessionRecord(record, ACP_SESSION_DROP_DISPOSE);
+		})();
+		this.#closingSessions.set(sessionId, { record, close });
+		const settled = () => {
+			if (this.#closingSessions.get(sessionId)?.close === close) this.#closingSessions.delete(sessionId);
+		};
+		void close.then(settled, settled);
+		return close;
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord): Promise<void> {
@@ -3770,6 +3788,8 @@ export class AcpAgent implements Agent {
 		this.#disposePromise = (async () => {
 			const records = Array.from(this.#sessions.entries());
 			this.#sessions.clear();
+			// A close already in flight is part of this teardown too.
+			const closing = Array.from(this.#closingSessions.values(), ({ close }) => close.catch(() => undefined));
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
 					try {
@@ -3781,6 +3801,7 @@ export class AcpAgent implements Agent {
 					}
 				}),
 			);
+			await Promise.all(closing);
 
 			const initialSession = this.#initialSession;
 			this.#initialSession = undefined;

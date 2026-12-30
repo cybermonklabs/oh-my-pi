@@ -2,8 +2,10 @@
  * An ACP client hears what the session's journal could not store, also outside a prompt turn: a write its storage
  * failed under an aborted navigation's Bash append (the journal's persistence-failure observer, as the terminal and
  * an RPC client hear it), and a queued Bash result an explicit `session/close` could not store (the session's error
- * notice, sent before the close answers). The ACP agent, the session, its Bash queue and its file-backed journal are
- * real; only the storage's failed write is injected, and the client is a recorder.
+ * notice, sent before the close answers). A second `session/close` of a session whose close is still writing answers
+ * only when that close has ended, as it does: a client may drop the connection on the first answer. The ACP agent, the
+ * session, its Bash queue and its journal are real; only the storage's failed or held write is injected, and the
+ * client is a recorder.
  */
 import { expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -15,12 +17,14 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMsg, userMsg } from "./utilities";
+import { MemoryBackend } from "./helpers/memory-session-backend";
+import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 const COMMAND = "queued Bash command of the ACP session";
 const WRITE_ERROR = "No space left on device (injected ACP journal write failure)";
@@ -196,4 +200,156 @@ it("names to the ACP client, before the close answers, a queued Bash result the 
 	const named = row.record.findIndex(text => text.includes(`\`${COMMAND}\``) && text.includes(WRITE_ERROR));
 	expect(named, JSON.stringify(row.record)).toBeGreaterThanOrEqual(0);
 	expect(named, JSON.stringify(row.record)).toBeLessThan(row.record.indexOf("answer"));
+});
+
+/** Lets every queued job run and a timer turn pass: an answer that is not waiting for anything comes by then. */
+const settle = () => Bun.sleep(20);
+
+/**
+ * Queues a Bash result on an ACP session whose storage holds each write of it until the test lets it go, sends
+ * `session/close` and, while the close's write is held, a second `session/close` of the same session. With
+ * `failing`, the released write fails. The client drops its connection on the first answer it gets, and holds the
+ * delivery of a notice that names the command until the test lets it go. Reads the client's traffic before the
+ * write was let go and before the notice was let go, the whole traffic, the notices that name the command, both
+ * answers, and whether the journal holds the result.
+ */
+async function closeTwiceWhileTheWriteIsHeld(failing: boolean) {
+	const dir = TempDir.createSync("@pi-acp-overlapping-close-");
+	const backend = new MemoryBackend();
+	const storage = new IndexedSessionStorage(backend);
+	await storage.initialize();
+	const manager = SessionManager.create(dir.path(), "/acp-overlapping-close/proj", storage);
+	const fixture = await createTestSession({ sessionManager: manager });
+	const { session } = fixture;
+	const connection = new AbortController();
+	const held = Promise.withResolvers<void>();
+	const writing = Promise.withResolvers<void>();
+	const delivery = Promise.withResolvers<void>();
+	const delivering = Promise.withResolvers<void>();
+	const traffic: string[] = [];
+	const notices: string[] = [];
+	const client = {
+		signal: connection.signal,
+		closed: Promise.withResolvers<void>().promise,
+		extNotification: async () => undefined,
+		sessionUpdate: async ({ update }: { update: { content?: { text?: string } } }) => {
+			const text = update.content?.text ?? "";
+			if (!text.includes(`\`${COMMAND}\``)) return;
+			notices.push(text);
+			traffic.push("notice started");
+			delivering.resolve();
+			await delivery.promise;
+			traffic.push("notice delivered");
+		},
+	} as unknown as AgentSideConnection;
+	const acp = new AcpAgent(client, async () => session);
+	try {
+		manager.appendMessage(userMsg("seed request"));
+		manager.appendMessage(assistantMsg("seed answer"));
+		await session.flushToDisk();
+		const file = manager.getSessionFile();
+		if (!file || backend.sessions.get(file) === undefined) throw new Error("UNKNOWN: the backend has no journal");
+		let writes = 0;
+		const hold = async (text: string) => {
+			if (!text.includes(COMMAND)) return;
+			writes++;
+			writing.resolve();
+			await held.promise;
+			if (failing) throw Object.assign(new Error(WRITE_ERROR), { code: "ENOSPC" });
+		};
+		const append = backend.append.bind(backend);
+		vi.spyOn(backend, "append").mockImplementation(async (path, line) => {
+			await hold(line);
+			await append(path, line);
+		});
+		const writeFull = backend.writeFull.bind(backend);
+		vi.spyOn(backend, "writeFull").mockImplementation(async (path, text) => {
+			await hold(text);
+			await writeFull(path, text);
+		});
+		const { sessionId } = await acp.newSession({ cwd: dir.path(), mcpServers: [] });
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		try {
+			session.recordBashResult(COMMAND, {
+				output: "done",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: 4,
+				outputLines: 1,
+				outputBytes: 4,
+			});
+		} finally {
+			Reflect.deleteProperty(session, "isStreaming");
+		}
+		expect(session.hasPendingBashMessages, "UNKNOWN: the Bash result was not queued").toBe(true);
+		const close = (which: "first" | "second") =>
+			acp.closeSession({ sessionId }).then(
+				answer => {
+					traffic.push(`${which} close answered`);
+					connection.abort();
+					return answer;
+				},
+				(error: unknown) => {
+					traffic.push(`${which} close failed`);
+					connection.abort();
+					return { error: String(error) };
+				},
+			);
+		const first = close("first");
+		await writing.promise;
+		const second = close("second");
+		await settle();
+		const beforeTheWriteEnded = [...traffic];
+		held.resolve();
+		await Promise.race([delivering.promise, Promise.all([first, second])]);
+		await settle();
+		const beforeTheNoticeWasDelivered = [...traffic];
+		delivery.resolve();
+		const answers = await Promise.all([first, second]);
+		expect(writes, "UNKNOWN: the storage was not asked to write the Bash result").toBeGreaterThan(0);
+		const journal = backend.sessions.get(file) ?? "";
+		expect(journal, "UNKNOWN: the journal read holds no seeded entry").toContain("seed answer");
+		return {
+			answers,
+			beforeTheWriteEnded,
+			beforeTheNoticeWasDelivered,
+			traffic,
+			notices,
+			saved: journal.includes(COMMAND),
+		};
+	} finally {
+		held.resolve();
+		delivery.resolve();
+		connection.abort();
+		await acp.dispose();
+		vi.restoreAllMocks();
+		await fixture.cleanup().catch(() => {});
+		dir.removeSync();
+	}
+}
+
+it("control: two overlapping ACP closes of a session whose storage holds the result both answer, naming no loss", async () => {
+	const row = await closeTwiceWhileTheWriteIsHeld(false);
+	expect(row).toMatchObject({ saved: true, answers: [{}, {}], notices: [] });
+	expect([...row.traffic].sort()).toEqual(["first close answered", "second close answered"]);
+});
+
+it("answers a second ACP close of a healthy session only when the first close has stored the result", async () => {
+	const row = await closeTwiceWhileTheWriteIsHeld(false);
+	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.saved).toBe(true);
+});
+
+it("answers no overlapping ACP close before the result the first close could not store is named", async () => {
+	const row = await closeTwiceWhileTheWriteIsHeld(true);
+	expect(row.saved).toBe(false);
+	expect(row.beforeTheWriteEnded, JSON.stringify(row)).toEqual([]);
+	expect(row.beforeTheNoticeWasDelivered, JSON.stringify(row)).toEqual(["notice started"]);
+	expect(row.traffic.slice(0, 2), JSON.stringify(row)).toEqual(["notice started", "notice delivered"]);
+	expect(row.traffic.slice(2).sort()).toEqual(["first close answered", "second close answered"]);
+	expect(row.answers).toEqual([{}, {}]);
+	expect(row.notices).toHaveLength(1);
+	expect(row.notices[0]).toContain(WRITE_ERROR);
 });

@@ -2954,7 +2954,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// all of which can reach setSessionName during init.
 		this.#eventBusUnsubscribers.push(
 			this.sessionManager.onPersistenceError(error => {
-				// A transcript a transition left lacks what it could not write: nothing retries it, and this session saves.
+				// A transcript a transition left lacks what it could not write (its own close retries a "retried" one), and
+				// this session saves.
 				if (error instanceof LeftTranscriptWriteError) {
 					this.showWarning(formatLeftTranscriptWriteFailure(error));
 					return;

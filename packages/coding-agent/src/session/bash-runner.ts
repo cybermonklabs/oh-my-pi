@@ -31,6 +31,8 @@ export interface BashSessionTarget {
 	pending?: Promise<BashAppendDestination>;
 	/** The results appended to a detached destination: its close checks each against its storage. */
 	detachedEntries?: WrittenBashResult[];
+	/** Reports how many of those results its storage lacks, when its write failure stands and that number grew. */
+	reportUnstored?: () => void;
 	/** Stops handing the detached destination's own write failures to the live session. */
 	stopReports?: () => void;
 }
@@ -478,23 +480,37 @@ export class BashRunner {
 	/**
 	 * While commands that started before a session switch still run, their results go to a detached journal (the
 	 * transcript the switch left). A write its storage fails is the live session's to report: the detached journal
-	 * logs none itself, and the live journal's persistence observers (the terminal, an RPC or ACP client) hear it as
-	 * events a session transition left unwritten. Ends when the detached journal's close settles.
+	 * logs none itself, and the live journal's persistence observers (the terminal, an RPC or ACP client) hear how many
+	 * of those results the transcript lacks and that its close retries them (a `"retried"`
+	 * {@link LeftTranscriptWriteError}). The journal tells its observers once per failure, and a result appended while
+	 * the failure stands fails without a report of its own, so each append reports again while it stands, when the
+	 * number the transcript lacks has grown. Ends when the detached journal's close settles; that close names each
+	 * result it still cannot store (see {@link #closeDetached}).
 	 */
 	#reportDetachedFailures(target: BashSessionTarget, detached: SessionManager): void {
 		const sessionFile = detached.getSessionFile();
 		if (!sessionFile) return;
 		const live = this.#host.sessionManager;
+		let reported = 0;
+		const report = (cause: Error) => {
+			const unstored = (target.detachedEntries ?? []).filter(entry => !detached.isEntryStored(entry.entryId)).length;
+			if (unstored <= reported) return;
+			reported = unstored;
+			live.reportPersistenceError(new LeftTranscriptWriteError(sessionFile, unstored, cause, "retried"));
+		};
 		detached.leaveFailureReportsToOwner();
-		target.stopReports = detached.onPersistenceError(error => {
-			// A write can fail inside the append, before the entry it holds is in `detachedEntries`.
-			queueMicrotask(() => {
-				const unstored = (target.detachedEntries ?? []).filter(entry => !detached.isEntryStored(entry.entryId));
-				live.reportPersistenceError(
-					new LeftTranscriptWriteError(sessionFile, Math.max(1, unstored.length), error, "deferred"),
-				);
-			});
-		});
+		// A write can fail inside the append, before the entry it holds is in `detachedEntries`.
+		const unsubscribe = detached.onPersistenceError(error => queueMicrotask(() => report(error)));
+		target.reportUnstored = () => {
+			const failure = detached.getPersistenceFailure();
+			// A failure that cleared stored what it held: a later one counts from nothing again.
+			if (failure) report(failure);
+			else reported = 0;
+		};
+		target.stopReports = () => {
+			unsubscribe();
+			target.reportUnstored = undefined;
+		};
 	}
 
 	/**
@@ -550,6 +566,7 @@ export class BashRunner {
 		const appended = this.#appendMessage(destination, message);
 		if (destination.kind !== "detached") return appended;
 		(target.detachedEntries ??= []).push({ command: message.command, ...appended });
+		target.reportUnstored?.();
 		return undefined;
 	}
 

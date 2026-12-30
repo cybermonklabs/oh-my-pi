@@ -1,22 +1,25 @@
 /**
  * Bash commands still running when the session switches write their results to the transcript the switch left (a
  * detached journal). When that journal's storage cannot hold a result, each lost result is told: once the detached
- * journal's close has failed, an error notice names every result its storage lacks (a command that answered success
- * before learns of it only there), the last command's caller gets the close's error, and while the journal lives the
- * live session's persistence observers hear of each failed write. A close that stores the results names none. The
- * session, its Bash runner, the switch and the file-backed journals are real; only each command's completion (a
- * user_bash hook) and the storage's failed writes are injected.
+ * journal's close has failed, an error notice names every result its storage lacks and none it holds (a command that
+ * answered success before learns of it only there), and the last command's caller gets the close's error. While the
+ * journal lives, the live session's persistence observers hear how many results it lacks and that its close retries
+ * them. A close that stores the results names none. A session disposed before the commands end has no listener left:
+ * standard error and the error log name what it lost. The session, its Bash runner, the switch and the file-backed
+ * journals are real; only each command's completion (a user_bash hook) and the storage's failed writes are injected.
  */
 import { expect, it, vi } from "bun:test";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { formatPersistenceFailure } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
+import { LeftTranscriptWriteError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 const FIRST = "first command across the switch";
 const SECOND = "second command across the switch";
+const THIRD = "third command across the switch";
 const WRITE_ERROR = "No space left on device (injected detached journal write failure)";
 
 function bashResult(command: string): BashResult {
@@ -32,19 +35,25 @@ function bashResult(command: string): BashResult {
 	};
 }
 
+interface SwitchOptions {
+	/** Runs before each command is finished, in order. */
+	beforeFinishing?: (command: string) => void;
+	/** Disposes the session after the switch, before any command finishes. */
+	disposeFirst?: boolean;
+}
+
 /**
- * Starts both commands (each held open by the user_bash hook), switches to a new session, has the storage fail each
- * write that holds a command `fails` picks (each time it is tried), finishes the commands in order (`beforeSecond`
- * runs between them), and reads each caller's outcome, the left journal's Bash results, the session's Bash error
- * notices and the live journal's persistence failures.
+ * Starts `commands` (each held open by the user_bash hook), switches to a new session, has the storage fail each write
+ * that holds a command `fails` picks (each time it is tried), finishes the commands in order, and reads each caller's
+ * outcome, the left journal's Bash results, the session's Bash error notices, the live journal's persistence failures
+ * (raw, as the terminal, RPC and ACP format them, and the count of each "retried" one), what went to standard error,
+ * and the error log.
  */
-async function runAcrossASwitch(fails: (command: string) => boolean, beforeSecond?: () => void) {
+async function runAcrossASwitch(commands: string[], fails: (command: string) => boolean, options: SwitchOptions = {}) {
 	const dir = TempDir.createSync("@pi-bash-detached-journal-");
 	const storage = new FileSessionStorage();
 	const sessionManager = SessionManager.create(dir.path(), dir.path(), storage);
-	const completions = new Map(
-		[FIRST, SECOND].map(command => [command, Promise.withResolvers<{ result: BashResult }>()]),
-	);
+	const completions = new Map(commands.map(command => [command, Promise.withResolvers<{ result: BashResult }>()]));
 	const extensionRunner = {
 		hasHandlers: (kind: string) => kind === "user_bash",
 		emitUserBash: vi.fn((event: { command: string }) => completions.get(event.command)!.promise),
@@ -55,9 +64,9 @@ async function runAcrossASwitch(fails: (command: string) => boolean, beforeSecon
 	const { session } = fixture;
 	const tried = new Set<string>();
 	const write = (text: string) => {
-		const commands = [FIRST, SECOND].filter(command => text.includes(command));
-		for (const command of commands) tried.add(command);
-		if (commands.some(fails)) throw Object.assign(new Error(WRITE_ERROR), { code: "ENOSPC" });
+		const held = commands.filter(command => text.includes(command));
+		for (const command of held) tried.add(command);
+		if (held.some(fails)) throw Object.assign(new Error(WRITE_ERROR), { code: "ENOSPC" });
 	};
 	try {
 		sessionManager.appendMessage(userMsg("seed"));
@@ -97,10 +106,16 @@ async function runAcrossASwitch(fails: (command: string) => boolean, beforeSecon
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "error" && event.source === "bash") named.push(event.message);
 		});
-		const persistence: string[] = [];
-		sessionManager.onPersistenceError(error => persistence.push(error.message));
+		const failures: Error[] = [];
+		sessionManager.onPersistenceError(error => failures.push(error));
+		const stderr: string[] = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			stderr.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		const errors = vi.spyOn(logger, "error");
 		const leftSessionId = session.sessionId;
-		const running = [FIRST, SECOND].map(command =>
+		const running = commands.map(command =>
 			session.executeBash(command).then(
 				() => "resolved",
 				(error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
@@ -108,17 +123,19 @@ async function runAcrossASwitch(fails: (command: string) => boolean, beforeSecon
 		);
 		expect(
 			extensionRunner.emitUserBash,
-			"UNKNOWN: both commands did not start before the switch",
-		).toHaveBeenCalledTimes(2);
+			"UNKNOWN: the commands did not all start before the switch",
+		).toHaveBeenCalledTimes(commands.length);
 		await session.newSession();
 		expect(session.sessionId, "UNKNOWN: the switch did not leave the session").not.toBe(leftSessionId);
-		completions.get(FIRST)!.resolve({ result: bashResult(FIRST) });
-		const first = await running[0]!;
-		beforeSecond?.();
-		completions.get(SECOND)!.resolve({ result: bashResult(SECOND) });
-		const second = await running[1]!;
-		expect([...tried].sort(), "UNKNOWN: the storage was not asked to write both commands").toEqual(
-			[FIRST, SECOND].sort(),
+		if (options.disposeFirst) await session.dispose();
+		const outcomes: Record<string, string> = {};
+		for (const [index, command] of commands.entries()) {
+			options.beforeFinishing?.(command);
+			completions.get(command)!.resolve({ result: bashResult(command) });
+			outcomes[command] = await running[index]!;
+		}
+		expect([...tried].sort(), "UNKNOWN: the storage was not asked to write every command").toEqual(
+			[...commands].sort(),
 		);
 		const journal = (await Bun.file(leftFile).text())
 			.trim()
@@ -131,7 +148,19 @@ async function runAcrossASwitch(fails: (command: string) => boolean, beforeSecon
 		const saved = journal.flatMap(entry =>
 			entry.type === "message" && entry.message?.role === "bashExecution" ? [entry.message.command] : [],
 		);
-		return { outcomes: { [FIRST]: first, [SECOND]: second }, saved, named, persistence, leftFile };
+		return {
+			outcomes,
+			saved,
+			named,
+			persistence: failures.map(error => error.message),
+			shown: failures.map(error => formatPersistenceFailure(error)),
+			retriedCounts: failures.flatMap(error =>
+				error instanceof LeftTranscriptWriteError && error.timing === "retried" ? [error.unwritten] : [],
+			),
+			stderr: stderr.filter(text => text.includes("The Bash result of")),
+			logged: errors.mock.calls.map(call => JSON.stringify(call)),
+			leftFile,
+		};
 	} finally {
 		vi.restoreAllMocks();
 		await fixture.cleanup().catch(() => {});
@@ -139,28 +168,29 @@ async function runAcrossASwitch(fails: (command: string) => boolean, beforeSecon
 	}
 }
 
-/** The commands a row's notices name. */
-function namedCommands(named: string[]): string[] {
-	return [FIRST, SECOND].filter(command => named.some(message => message.includes(`\`${command}\``)));
+/** The commands of `commands` that `messages` name. */
+function namedCommands(messages: string[], commands: string[]): string[] {
+	return commands.filter(command => messages.some(message => message.includes(`\`${command}\``)));
 }
 
 it("control: a left journal whose storage holds both results saves them, and nobody is told of a loss", async () => {
-	const row = await runAcrossASwitch(() => false);
+	const row = await runAcrossASwitch([FIRST, SECOND], () => false);
 	expect(row).toMatchObject({
 		outcomes: { [FIRST]: "resolved", [SECOND]: "resolved" },
 		saved: [FIRST, SECOND],
 		named: [],
 		persistence: [],
+		stderr: [],
 	});
 });
 
 it("names each result the left journal could not store, also to a caller that was answered success", async () => {
-	const row = await runAcrossASwitch(() => true);
+	const row = await runAcrossASwitch([FIRST, SECOND], () => true);
 	expect(row.saved).toEqual([]);
 	expect(row.outcomes[FIRST]).toBe("resolved");
 	expect(row.outcomes[SECOND]).toStartWith("rejected");
 	expect(row.outcomes[SECOND]).toContain(WRITE_ERROR);
-	expect(namedCommands(row.named)).toEqual([FIRST, SECOND]);
+	expect(namedCommands(row.named, [FIRST, SECOND])).toEqual([FIRST, SECOND]);
 	for (const message of row.named) expect(message).toContain(WRITE_ERROR);
 	expect(
 		row.persistence.some(message => message.includes(row.leftFile) && message.includes(WRITE_ERROR)),
@@ -168,24 +198,44 @@ it("names each result the left journal could not store, also to a caller that wa
 	).toBe(true);
 });
 
-it("names only the result the left journal could not store, and its storage error, not the one it stored", async () => {
-	const row = await runAcrossASwitch(command => command === FIRST);
-	expect(row.saved).not.toContain(FIRST);
-	expect(namedCommands(row.named)).toEqual([FIRST, SECOND].filter(command => !row.saved.includes(command)));
-	expect(row.named[0]).toContain(WRITE_ERROR);
+it("names only the result the left journal could not store, not the first one it stored", async () => {
+	const row = await runAcrossASwitch([FIRST, SECOND], command => command === SECOND);
+	expect(row.saved, "UNKNOWN: the first result is not in the left journal").toEqual([FIRST]);
+	expect(row.outcomes[FIRST]).toBe("resolved");
 	expect(row.outcomes[SECOND]).toContain(WRITE_ERROR);
+	expect(namedCommands(row.named, [FIRST, SECOND]), JSON.stringify(row.named)).toEqual([SECOND]);
+	expect(row.named).toHaveLength(1);
+	expect(row.named[0]).toContain(WRITE_ERROR);
 });
 
-it("names nothing when the left journal's storage recovers before its close stores both results", async () => {
+it("tells the live session's observers how many results the left journal lacks, and that its close retries them", async () => {
+	const row = await runAcrossASwitch([FIRST, SECOND, THIRD], command => command === SECOND);
+	expect(row.saved, "UNKNOWN: the first result is not in the left journal").toEqual([FIRST]);
+	const unsaved = [FIRST, SECOND, THIRD].filter(command => !row.saved.includes(command));
+	expect(unsaved, "UNKNOWN: the storage lost fewer than two results").toEqual([SECOND, THIRD]);
+	expect(namedCommands(row.named, [FIRST, SECOND, THIRD])).toEqual(unsaved);
+	expect(row.shown.length, "the live session's observers heard of no failed write").toBeGreaterThan(0);
+	for (const message of row.shown) {
+		expect(message, JSON.stringify(row.shown)).toContain("Its close retries them");
+		expect(message, JSON.stringify(row.shown)).not.toContain("Nothing retries");
+	}
+	expect(row.retriedCounts.at(-1), JSON.stringify(row.retriedCounts)).toBe(unsaved.length);
+	expect(row.shown.at(-1)).toContain(`lacks ${unsaved.length} Bash result(s)`);
+});
+
+it("names nothing, and promises no loss, when the left journal's storage recovers before its close stores both", async () => {
 	let fail = true;
 	let refused = 0;
 	const row = await runAcrossASwitch(
+		[FIRST, SECOND],
 		() => {
 			if (fail) refused++;
 			return fail;
 		},
-		() => {
-			fail = false;
+		{
+			beforeFinishing: command => {
+				if (command === SECOND) fail = false;
+			},
 		},
 	);
 	expect(refused, "UNKNOWN: the storage failed no write before the recovery").toBeGreaterThan(0);
@@ -193,5 +243,22 @@ it("names nothing when the left journal's storage recovers before its close stor
 		outcomes: { [FIRST]: "resolved", [SECOND]: "resolved" },
 		saved: [FIRST, SECOND],
 		named: [],
+		stderr: [],
 	});
+	expect(row.shown.filter(message => message.includes("Nothing retries"))).toEqual([]);
+});
+
+it("names on standard error and in the error log each result lost after the session was disposed", async () => {
+	const row = await runAcrossASwitch([FIRST, SECOND], () => true, { disposeFirst: true });
+	expect(row.saved).toEqual([]);
+	expect(row.outcomes[FIRST]).toBe("resolved");
+	expect(row.named, "UNKNOWN: a listener of the disposed session still heard a notice").toEqual([]);
+	expect(namedCommands(row.stderr, [FIRST, SECOND]), JSON.stringify(row.stderr)).toEqual([FIRST, SECOND]);
+	for (const text of row.stderr) expect(text).toContain(WRITE_ERROR);
+	for (const command of [FIRST, SECOND]) {
+		expect(
+			row.logged.some(call => call.includes(command) && call.includes(WRITE_ERROR)),
+			`the error log does not name ${command}`,
+		).toBe(true);
+	}
 });
