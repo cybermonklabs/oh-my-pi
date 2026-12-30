@@ -315,19 +315,25 @@ mod sys {
 			let cd = guard.0;
 			// SAFETY: null buffers reset the conversion state.
 			unsafe {
-				iconv(cd, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+				iconv(
+					cd,
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+				);
 			}
 			let mut out: Vec<u8> = vec![0; input.len() * 2 + 16];
-			let mut in_ptr = input.as_ptr() as *mut c_char;
+			let mut in_ptr = input.as_ptr().cast_mut().cast::<c_char>();
 			let mut in_left = input.len();
 			let mut done = 0usize;
 			let mut failure = None;
 			while in_left > 0 {
 				let mut out_ptr = out[done..].as_mut_ptr() as *mut c_char;
 				let mut out_left = out.len() - done;
-				// SAFETY: in_ptr/in_left describe the unread rest of `input` (iconv only
-				// reads through it despite the mut cast); out_ptr/out_left describe the
-				// unused tail of `out`, which outlives the call.
+				// SAFETY: in_ptr/in_left describe the unread rest of `input` (iconv
+				// only reads through it despite the mut cast); out_ptr/out_left
+				// describe the unused tail of `out`, which outlives the call.
 				let rc = unsafe { iconv(cd, &mut in_ptr, &mut in_left, &mut out_ptr, &mut out_left) };
 				done = out.len() - out_left;
 				if rc == usize::MAX {
@@ -348,7 +354,8 @@ mod sys {
 			while flush && failure.is_none() {
 				let mut out_ptr = out[done..].as_mut_ptr() as *mut c_char;
 				let mut out_left = out.len() - done;
-				// SAFETY: a null input flushes; the output range is the unused tail of `out`.
+				// SAFETY: a null input flushes; the output range is the unused tail
+				// of `out`.
 				let rc = unsafe {
 					iconv(cd, std::ptr::null_mut(), std::ptr::null_mut(), &mut out_ptr, &mut out_left)
 				};

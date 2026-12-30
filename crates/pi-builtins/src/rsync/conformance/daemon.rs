@@ -84,6 +84,8 @@ impl Daemon {
 	/// binds it) or a slow start retries on a fresh port; after [`ATTEMPTS`]
 	/// failures this panics with the daemon log.
 	pub(in crate::rsync) fn serve(reference: &Path, dir: &Path, config: &Path) -> Self {
+		use std::fmt::Write as _;
+
 		let log = dir.join("log");
 		let mut history = String::new();
 		for attempt in 1..=ATTEMPTS {
@@ -91,7 +93,11 @@ impl Daemon {
 			// to start; a fresh log keeps each attempt's report separate.
 			let _ = fs::remove_file(dir.join("pid"));
 			let _ = fs::remove_file(&log);
-			let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+			let port = TcpListener::bind("127.0.0.1:0")
+				.unwrap()
+				.local_addr()
+				.unwrap()
+				.port();
 			let mut child = Command::new(reference)
 				.arg("--daemon")
 				.arg("--no-detach")
@@ -114,7 +120,7 @@ impl Daemon {
 				Failure::NotReady => format!("did not greet within {READY_DEADLINE:?}"),
 			};
 			let log_text = fs::read_to_string(&log).unwrap_or_else(|e| format!("<no log: {e}>"));
-			history.push_str(&format!("attempt {attempt}, port {port}: {why}; log:\n{log_text}\n"));
+			let _ = writeln!(history, "attempt {attempt}, port {port}: {why}; log:\n{log_text}");
 		}
 		panic!("reference daemon failed to start after {ATTEMPTS} attempts:\n{history}");
 	}
