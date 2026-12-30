@@ -377,9 +377,9 @@ describe("print mode extension startup with a real session", () => {
 		expect(session.sessionName).toBeUndefined();
 	}, 60_000);
 
-	test("P7: a deadline already past does not cut a startup that left nothing running", async () => {
+	test("P7: a deadline already past cuts the startup of a session with extensions, also when no handler sends", async () => {
 		let started = false;
-		const { mock, stderr, stdout, run } = await realRun(
+		const { mock, stderr, run } = await realRun(
 			() => ({ content: ["answered"] }),
 			pi => {
 				pi.on("session_start", async () => {
@@ -389,11 +389,10 @@ describe("print mode extension startup with a real session", () => {
 			},
 		);
 		const exitCode = await run({ messages: ["first prompt"], deadline: Date.now() - 1 });
+		const outcome = { exitCode, timeout: stderr.join("").includes("made at startup"), modelCalls: mock.calls.length };
+		expect(outcome).toEqual({ exitCode: 1, timeout: true, modelCalls: 0 });
+		// Initialization goes on unobserved past the cut; the handler still ran before teardown.
 		expect(started).toBe(true);
-		expect(stderr.join("")).not.toContain("made at startup");
-		// The command-line prompt meets --max-time as it does without extensions.
-		expect(mock.calls).toHaveLength(1);
-		expect({ exitCode, stdout: stdout.join("") }).toEqual({ exitCode: 0, stdout: "answered\n" });
 	}, 60_000);
 
 	test("P8: a deadline already past stops a startup send and fails the run", async () => {
@@ -410,5 +409,192 @@ describe("print mode extension startup with a real session", () => {
 		expect(stderr.join("")).toContain("--max-time reached before the extension sends made at startup ended");
 		expect(((await sent) as Error).message).toBe(STOPPED);
 		expect(mock.calls).toHaveLength(0);
+	}, 60_000);
+
+	test("P9: --max-time that passes while a busy session_start handler sends nothing fails the run", async () => {
+		let deadline = 0;
+		const { mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", () => {
+					while (Date.now() <= deadline + 5) {}
+				});
+			},
+		);
+		deadline = Date.now() + 100;
+		const exitCode = await run({ messages: ["first prompt"], deadline });
+		const outcome = { exitCode, timeout: stderr.join("").includes("made at startup"), modelCalls: mock.calls.length };
+		expect(outcome).toEqual({ exitCode: 1, timeout: true, modelCalls: 0 });
+	}, 60_000);
+
+	test("P10: a startup send stopped at --max-time keeps the command-line prompt out when the clock later reads earlier", async () => {
+		let deadline = 0;
+		let stoppedWith: unknown;
+		const { mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", async () => {
+					while (Date.now() <= deadline + 5) {}
+					stoppedWith = await pi.sendUserInput("startup task").catch((error: unknown) => error);
+					const now = Date.now;
+					vi.spyOn(Date, "now").mockImplementation(() => now() - 20_000);
+				});
+			},
+		);
+		deadline = Date.now() + 100;
+		const exitCode = await run({ messages: ["first prompt"], deadline });
+		expect((stoppedWith as Error).message).toBe(STOPPED);
+		const outcome = { exitCode, timeout: stderr.join("").includes("made at startup"), modelCalls: mock.calls.length };
+		expect(outcome).toEqual({ exitCode: 1, timeout: true, modelCalls: 0 });
+	}, 60_000);
+
+	test("P11: --max-time that fires while an async session_start handler still runs fails the run", async () => {
+		let deadline = 0;
+		const { mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", async () => {
+					// Real timers on purpose: print mode's own --max-time timer must fire while this handler still waits.
+					const release = Bun.sleep(Math.max(1, deadline + 10 - Date.now()));
+					while (Date.now() <= deadline + 30) {}
+					await release;
+				});
+			},
+		);
+		deadline = Date.now() + 100;
+		const exitCode = await run({ messages: ["first prompt"], deadline });
+		const outcome = { exitCode, timeout: stderr.join("").includes("made at startup"), modelCalls: mock.calls.length };
+		expect(outcome).toEqual({ exitCode: 1, timeout: true, modelCalls: 0 });
+	}, 60_000);
+
+	test("P12: a deadline already past fails the run when extension initialization rejects", async () => {
+		const { session, mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			() => {},
+		);
+		vi.spyOn(session.extensionRunner!, "initialize").mockImplementationOnce(() => {
+			throw new Error("fixture init failure");
+		});
+		const exitCode = await run({ messages: ["first prompt"], deadline: Date.now() - 1 });
+		const outcome = { exitCode, timeout: stderr.join("").includes("made at startup"), modelCalls: mock.calls.length };
+		expect(outcome).toEqual({ exitCode: 1, timeout: true, modelCalls: 0 });
+	}, 60_000);
+
+	test("P13: a held startup send an input hook releases just after --max-time still stops", async () => {
+		let deadline = 0;
+		let sent: Promise<unknown> | undefined;
+		const { session, mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("input", async () => {
+					// Real timers on purpose: print mode's own --max-time timer must fire while this hook still holds the send.
+					const release = Bun.sleep(Math.max(1, deadline + 10 - Date.now()));
+					while (Date.now() <= deadline + 30) {}
+					await release;
+					const now = Date.now;
+					vi.spyOn(Date, "now").mockImplementation(() => now() - 20_000);
+					return undefined;
+				});
+				pi.on("session_start", () => {
+					sent = pi.sendUserInput("/rename renamed just after the deadline").catch((error: unknown) => error);
+				});
+			},
+		);
+		deadline = Date.now() + 100;
+		const exitCode = await run({ messages: ["first prompt"], deadline });
+		const result = await sent;
+		expect({
+			exitCode,
+			timeout: stderr.join("").includes("made at startup"),
+			modelCalls: mock.calls.length,
+			sendStop: result instanceof Error ? result.message : result,
+			name: session.sessionName,
+		}).toEqual({ exitCode: 1, timeout: true, modelCalls: 0, sendStop: STOPPED, name: undefined });
+	}, 60_000);
+
+	test("P14: a send a session_start handler defers to the next tick stops on a deadline already past", async () => {
+		const sent = Promise.withResolvers<unknown>();
+		const { session, mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", () => {
+					setImmediate(() => {
+						pi.sendUserInput("/rename renamed on the next tick").then(sent.resolve, sent.resolve);
+					});
+				});
+			},
+		);
+		const exitCode = await run({ messages: ["first prompt"], deadline: Date.now() - 1 });
+		expect(((await sent.promise) as Error).message).toBe(STOPPED);
+		expect({
+			exitCode,
+			timeout: stderr.join("").includes("made at startup"),
+			modelCalls: mock.calls.length,
+			name: session.sessionName,
+		}).toEqual({ exitCode: 1, timeout: true, modelCalls: 0, name: undefined });
+	}, 60_000);
+
+	test("P15: input a command-line turn sends after startup is not a startup send", async () => {
+		let sent: Promise<unknown> | undefined;
+		const { session, mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("agent_start", async () => {
+					sent = pi.sendUserInput(" ").catch((error: unknown) => error);
+					await sent;
+				});
+			},
+		);
+		const exitCode = await run({ messages: ["first prompt"] });
+		expect(await sent).toMatchObject({ handled: "command" });
+		expect({
+			exitCode,
+			timeout: stderr.join("").includes("made at startup"),
+			modelCalls: mock.calls.length,
+			name: session.sessionName,
+		}).toEqual({ exitCode: 0, timeout: false, modelCalls: 1, name: undefined });
+	}, 60_000);
+
+	test("P16: no command-line prompt goes in when the agent deadline stops a running startup turn", async () => {
+		const deadline = Date.now() + 600;
+		const { session, mock, stderr, run } = await realRun(
+			heldTurn,
+			pi => {
+				pi.on("session_start", () => {
+					void pi.sendUserInput("startup task").catch(() => {});
+				});
+			},
+			{ agentDeadline: deadline },
+		);
+		const prompt = vi.spyOn(session, "prompt");
+		const exitCode = await run({ messages: ["first prompt"], deadline });
+		const prompts = prompt.mock.calls.map(([text]) => text);
+		expect({
+			exitCode,
+			timeout: stderr.join("").includes("made at startup"),
+			modelCalls: mock.calls.length,
+			prompts,
+		}).toEqual({ exitCode: 1, timeout: true, modelCalls: 1, prompts: ["startup task"] });
+	}, 60_000);
+
+	test("P17: a stopped startup send keeps the command-line prompt from the model when the agent has the deadline too", async () => {
+		let stoppedWith: unknown;
+		const deadline = Date.now() + 600;
+		const { mock, stderr, run } = await realRun(
+			() => ({ content: ["answered"] }),
+			pi => {
+				pi.on("session_start", async () => {
+					while (Date.now() <= deadline + 5) {}
+					stoppedWith = await pi.sendUserInput("startup task").catch((error: unknown) => error);
+					const now = Date.now;
+					vi.spyOn(Date, "now").mockImplementation(() => now() - 20_000);
+				});
+			},
+			{ agentDeadline: deadline },
+		);
+		const exitCode = await run({ messages: ["first prompt"], deadline });
+		expect((stoppedWith as Error).message).toBe(STOPPED);
+		const outcome = { exitCode, timeout: stderr.join("").includes("made at startup"), modelCalls: mock.calls.length };
+		expect(outcome).toEqual({ exitCode: 1, timeout: true, modelCalls: 0 });
 	}, 60_000);
 });

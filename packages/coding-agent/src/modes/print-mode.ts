@@ -526,15 +526,15 @@ async function runPrintModeCore(
 
 	// Extensions start only now: a turn a `session_start` handler's send starts reports through the subscription above.
 	// Its sends are awaited before the first prompt, as subagents do: a send that starts a turn would otherwise race
-	// that prompt, which then fails as busy. `--max-time` bounds extension startup and that wait: when it cuts startup
-	// (it stops a send, or passes while startup or a send still runs) the run fails, and a send still pending (held by
-	// an `input` handler, say) stops before it dispatches. A startup that left nothing running is not cut: the
-	// command-line inputs then meet `--max-time` as they do without extensions.
+	// that prompt, which then fails as busy. `--max-time` bounds extension startup and that wait: past it the run
+	// fails, and a send still pending (held by an `input` handler, say) stops before it dispatches.
 	// The clock decides, not only the timer: a handler that holds the event loop past the deadline goes on
 	// before the timer can fire. Once seen, the stop holds, whatever the clock reads later.
+	// A session with no extension runner has no extension startup, so none to cut: its command-line inputs meet
+	// `--max-time` as print mode's own. Every session `createAgentSession` builds has a runner.
+	const extensionStartup = session.extensionRunner !== undefined;
 	const startupDeadline = untilDeadline(options.deadline);
 	const startupStopped = new Error("--max-time reached before the extension input was sent.");
-	// Set when a startup send asks past the deadline (and so is stopped), or once startup is cut.
 	let startupStop: Error | undefined;
 	// Closed once startup ends in time: input a command-line turn sends later is not startup input.
 	let startupOpen = true;
@@ -543,11 +543,6 @@ async function runPrintModeCore(
 		return startupStop;
 	};
 	let startupSends: Promise<unknown>[] | undefined = [];
-	// Initialization and each startup send that has not settled.
-	let startupPending = 1;
-	const settleStartupWork = (): void => {
-		startupPending--;
-	};
 	// Set up extensions for print mode (no UI, no command context)
 	const initialized = initializeExtensions(session, {
 		mode: mode === "json" ? "json" : "print",
@@ -561,34 +556,21 @@ async function runPrintModeCore(
 		},
 		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
 		trackExtensionSend: task => {
-			if (!startupSends) return;
-			startupPending++;
-			startupSends.push(task.catch(() => {}).finally(settleStartupWork));
+			startupSends?.push(task.catch(() => {}));
 		},
 		sendUserInputStop: stopStartupInput,
-	})
-		.finally(settleStartupWork)
-		.then(() => false);
+	}).then(() => false);
 	// Past the deadline, initialization goes on unobserved until teardown disposes the session.
 	initialized.catch(() => {});
-	/** Waits for `work` or the deadline. Startup is cut when the deadline stopped a send or came while work still ran. */
-	const startupCut = async (work: Promise<boolean>): Promise<boolean> => {
-		const deadlineSeen =
-			(await Promise.race([work, startupDeadline.reached])) ||
-			(options.deadline !== undefined && Date.now() >= options.deadline);
-		if (!deadlineSeen) return false;
-		// Work that waits on nothing (no extensions, handlers that await nothing) is not cut by a deadline that had
-		// already passed: let it settle before judging.
-		const settled = Promise.withResolvers<void>();
-		setImmediate(settled.resolve);
-		await settled.promise;
-		return startupStop !== undefined || startupPending > 0;
-	};
 	let startupExpired = false;
 	try {
-		startupExpired = await startupCut(initialized);
-		while (startupSends.length > 0 && !startupExpired) {
-			startupExpired = await startupCut(Promise.all(startupSends.splice(0)).then(() => false));
+		if (extensionStartup) {
+			startupExpired =
+				(await Promise.race([initialized, startupDeadline.reached])) || stopStartupInput() !== undefined;
+			while (startupSends.length > 0 && !startupExpired) {
+				const sends = Promise.all(startupSends.splice(0)).then(() => false);
+				startupExpired = (await Promise.race([sends, startupDeadline.reached])) || stopStartupInput() !== undefined;
+			}
 		}
 	} finally {
 		startupDeadline.cancel();
@@ -714,8 +696,8 @@ async function runPrintModeCore(
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
-	// (see dispatchCliMessage): it always prompts the model with its text. A run already past
-	// --max-time runs none of them.
+	// (see dispatchCliMessage): it always prompts the model with its text. A run whose extension
+	// startup --max-time cut runs none of them.
 	if (initialMessage !== undefined && !startupExpired) {
 		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
 	}
