@@ -7,7 +7,9 @@
  *   longer than a page, in slices. PostgreSQL and MySQL answer with the server's digests alone.
  * - No page of SQLite's check returns more than 12 MiB and 4 KiB in all, every column of every row counted (its
  *   bytes, the path it is stored under and its start), whatever length the path has and however many parts the page
- *   spans: a page stops at that bound, and the next one starts where it stopped.
+ *   spans: a page stops at that bound, and the next one starts where it stopped. Nor does a slice of a session row's
+ *   own content, which a row an older store wrote can hold more than a page of: the check reads it in slices that
+ *   stay within that bound with the path.
  * - The digest of a part SQLite reads in slices is the one a chunked read computes of the whole part, also where a
  *   slice ends inside a character or inside bytes that are not UTF-8, so the check holds for the read that covered
  *   the session while the store holds what that read read.
@@ -348,6 +350,52 @@ describe("SQL session cover check pages, every byte counted (sqlite)", () => {
 				answer: expect.any(Number),
 				whole: true,
 			});
+		},
+		TIMEOUT,
+	);
+
+	// A store older than parts kept a session's bytes in its row's own content, so such a row can hold more than a
+	// page. The check reads that content in slices, each within the bound with the path, as it reads a long part.
+	it(
+		"a session row an older store wrote, 13 MiB of its own content under an 8 KiB path: no statement of the check returns more than 12 MiB and 4 KiB in all, as for the same bytes in parts, and the check holds",
+		async () => {
+			await using db = await openLeaseDb("sqlite", "sqlite");
+			const writer = await db.open({ claims: false });
+			const dir = `/cover-own/${"workdir/".repeat(1024)}`;
+			const [inParts, inRow] = [`${dir}parts.jsonl`, `${dir}old-row.jsonl`];
+			const [header, line] = [sessionHeader("cover-own"), customLine("own", "o".repeat(13 * MiB))];
+			const size = Buffer.byteLength(header + line);
+			// The control: this release's store, whose rows keep none of the session's bytes in their own content.
+			await writer.writeText(inParts, header);
+			await appendLines(writer, inParts, [line]);
+			// The row an older store wrote: every byte of the session in its own content, and no part.
+			await db.sql(`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) VALUES (@1, @2, @3, @4)`, [
+				inRow,
+				header + line,
+				1,
+				size,
+			]);
+			const observed: unknown[] = [];
+			for (const file of [inParts, inRow]) {
+				const [row] = await db.sql(`SELECT length(cast(content AS blob)) AS own FROM ${db.table} WHERE path = @1`, [
+					file,
+				]);
+				const parts = (await storedParts(db, file)).length;
+				for (const [from, head] of [
+					[0, 0],
+					[500, 4096],
+				] as const) {
+					const { holds, answer, whole } = await measuredCheck(db, file, from, head);
+					observed.push({ own: Number(row?.own), parts, from, holds, answer, whole });
+				}
+			}
+			const held = { holds: true, answer: expect.any(Number), whole: true };
+			expect(observed).toEqual([
+				{ own: 0, parts: 2, from: 0, ...held },
+				{ own: 0, parts: 2, from: 500, ...held },
+				{ own: size, parts: 0, from: 0, ...held },
+				{ own: size, parts: 0, from: 500, ...held },
+			]);
 		},
 		TIMEOUT,
 	);

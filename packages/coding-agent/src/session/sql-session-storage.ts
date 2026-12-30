@@ -589,6 +589,8 @@ interface DialectQueries {
 	 * the session whole for (MySQL's GROUP_CONCAT stops at `group_concat_max_len`). On SQLite the statement has no
 	 * rows of whole parts, which would hand the whole session over in one answer: the session row's `o` is the start
 	 * of the part the read starts at (-1 for none), and {@link readCoverParts} reads the parts from there in pages.
+	 * Nor does its `'r'` row of the row's own content hold those bytes (its `d` is NULL), which a row an older store
+	 * wrote can hold more than a page of: {@link readCoverRow} reads them in slices.
 	 * Every row says the path it is stored under (`path`, {@link PathRow}), and an item is read only beside the
 	 * session row. On PostgreSQL and MySQL every row also says its place in the check's order (`ord`): the items 1
 	 * and 2 the head's (the row's own content, then its parts), 3 and 4 the rest's, each in `o` order; the session
@@ -597,7 +599,7 @@ interface DialectQueries {
 	 * session row and `limit - 1` items, whose rows are all {@link COVER_ITEM_BYTES} long beside their path:
 	 * the read picks `limit` so that they stay within {@link COVER_PAGE_BYTES}, and reads the items past them
 	 * with {@link readCoverItems}. On SQLite `limit` is not used: the items there are the head's and the row's
-	 * own content, and the parts come from {@link readCoverParts}.
+	 * own content, whose bytes come from {@link readCoverRow}, and the parts come from {@link readCoverParts}.
 	 */
 	readCover(limit: number): Statement;
 	/**
@@ -621,6 +623,16 @@ interface DialectQueries {
 	 * answers with digests alone.
 	 */
 	readCoverParts: Statement | undefined;
+	/**
+	 * SQLite only: a slice of the session row's own content for {@link readCover}'s `'r'` row of it, `@len` bytes
+	 * from the position `@from` as a blob (`content`), with the path (`path`, {@link PathRow}). The read takes that
+	 * content from the read's offset (`@row_from`, `@take`) in slices of at most {@link PAGE_SPAN_BYTES}, and less
+	 * where the path is long, so that each answer stays within {@link COVER_PAGE_BYTES}, until a slice comes back
+	 * shorter than asked: one digest of them all, as a chunked read takes the content whole. A row this release's
+	 * store writes holds no content of its own; a row an older store wrote can hold the whole session. Undefined on
+	 * PostgreSQL and MySQL, whose `readCover` digests that content on the server.
+	 */
+	readCoverRow: Statement | undefined;
 	/**
 	 * SQLite only: the first rowid a full write's parts take, as decimal text
 	 * (a rowid can reach 2^63 - 1, which a JavaScript number holds exactly only
@@ -1412,6 +1424,11 @@ interface CoverSliceRow extends PathRow {
 	content: Uint8Array | null;
 }
 
+/** `readCoverRow` row (SQLite): a slice of the session row's own content. */
+interface CoverOwnSliceRow extends PathRow {
+	content: Uint8Array | null;
+}
+
 /** `partRowids.next` row: the rowid in decimal, or null when SQLite is to pick it (see `DialectQueries.partRowids`). */
 interface RowidRow {
 	next_rowid: string | null;
@@ -1899,10 +1916,13 @@ const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
  * A page whose rows would return more stops at the row before the one that
  * would pass this bound, and the next page starts where it stopped, so the
  * bound holds whatever length the path has and however many parts a page
- * spans. On PostgreSQL and MySQL, whose check returns digests and no byte of
- * the session, each statement of it (`DialectQueries.readCover`,
- * `DialectQueries.readCoverItems`) holds at most as many items as fit this
- * bound ({@link COVER_ITEM_BYTES}), however many parts the session has.
+ * spans. A slice of the session row's own content
+ * (`DialectQueries.readCoverRow`) holds at most this bound less the path's
+ * bytes, so it stays within it too. On PostgreSQL and MySQL, whose check
+ * returns digests and no byte of the session, each statement of it
+ * (`DialectQueries.readCover`, `DialectQueries.readCoverItems`) holds at most
+ * as many items as fit this bound ({@link COVER_ITEM_BYTES}), however many
+ * parts the session has.
  */
 const COVER_PAGE_BYTES = PAGE_SPAN_BYTES + 4 * 1024;
 /**
@@ -3733,8 +3753,9 @@ function buildQueries(
 						`${coverDigestOf("l.start_offset", `substr(${bytesOf("l.content")}, 1, ${position(leadLeft)})`)}, l.path ` +
 						`FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} ` +
 						`AND l.start_offset >= ${sessionRowOf(byteLengthOf("s.content"))} ` +
-						`UNION ALL SELECT 'r', ${offsetInt}, NULL, NULL, NULL, NULL, NULL, ` +
-						`${coverDigestOf(offsetInt, `substr(${contentBytes}, ${position("@row_from")}, ${position("@take")})`)}, path ` +
+						// The row's own content from `@offset`, when that is inside it: its start alone, its bytes in
+						// slices of readCoverRow.
+						`UNION ALL SELECT 'r', ${offsetInt}, NULL, NULL, NULL, NULL, NULL, NULL, path ` +
 						`FROM ${table} WHERE path = @path AND ${bigint("@offset")} < ${contentByteLength}`,
 				);
 				return () => first;
@@ -3782,6 +3803,10 @@ function buildQueries(
 							"AND start_offset >= @first AND start_offset < @end)) WHERE page_bytes <= @most " +
 							"ORDER BY start_offset",
 					)
+				: undefined,
+		readCoverRow:
+			adapter === "sqlite"
+				? sql(`SELECT substr(${contentBytes}, @from, @len) AS content, path FROM ${table} WHERE path = @path`)
 				: undefined,
 		readParts: sql(pageOfParts),
 		// The halves of each item's SHA-256 in hex, read as unsigned 64-bit integers, XORed and printed in hex
@@ -10383,7 +10408,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * (a line appended alone is one part of its own length): a longer part comes back in slices, which go to one
 	 * digest of it whole. No page returns more than {@link COVER_PAGE_BYTES} in all, the paths and starts of its
 	 * rows counted: a page stops at the row before the one that would pass that bound, and the next one starts
-	 * where it stopped.
+	 * where it stopped. The session row's own content from the read's offset, which a row an older store wrote can
+	 * hold more than a page of, comes before the parts in slices of `DialectQueries.readCoverRow`, each within the
+	 * same bound, which go to one digest of it.
 	 */
 	async readCover(
 		path: string,
@@ -10392,6 +10419,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<(SessionStoredCover & { mtimeMs: number }) | null> {
 		const { row_from, take } = readFromBounds(fromByte, undefined);
 		const pages = this.#q.readCoverParts;
+		const ownSlices = this.#q.readCoverRow;
 		const itemPages = this.#q.readCoverItems;
 		// PostgreSQL and MySQL: how many items the first statement holds beside the session row, and a page, so that
 		// each stays within COVER_PAGE_BYTES: every item's row is COVER_ITEM_BYTES and the path long.
@@ -10436,6 +10464,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			};
 			let sessionOrd = 0;
 			let firstHeld = 0;
+			// SQLite: where the read takes the row's own content from, whose bytes come after this statement.
+			let ownAt: number | undefined;
 			for (const row of rows) {
 				rowOfPath(row.path, path, "readCover.path");
 				if (row.k === "s") {
@@ -10444,16 +10474,46 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					continue;
 				}
 				if (itemPages) passes(rowCount(row.ord, "readCover.ord"), rowCount(row.o, "readCover.o"), "readCover.ord");
+				if (ownSlices && row.k === "r") {
+					ownAt = rowCount(row.o, "readCover.o");
+					continue;
+				}
 				add(row.k === "h" ? "h" : "r", row.o, row.d);
 				firstHeld++;
 			}
 			// The statement reads every item only beside the session row: items without it are the client's answer,
 			// refused rather than read as a file that is not there ({@link refuseOrphanParts}).
 			if (!session) {
-				refuseOrphanParts(items.length, path, "readCover.k");
+				refuseOrphanParts(items.length + (ownAt === undefined ? 0 : 1), path, "readCover.k");
 				return null;
 			}
 			const size = this.#measured(path, session.byte_len, "readCover.byte_len");
+			// SQLite: the row's own content from the read's offset (`row_from`, at most `take` bytes), as a chunked read
+			// takes it, in slices of at most PAGE_SPAN_BYTES, and less where the path is long, so that each answer, the
+			// slice and its path, stays within COVER_PAGE_BYTES; a slice shorter than asked is the content's end.
+			if (ownSlices && ownAt !== undefined) {
+				const slice = Math.min(PAGE_SPAN_BYTES, COVER_PAGE_BYTES - pathBytes);
+				if (slice < 1) {
+					throw new StoreError(
+						`SqlSessionStorage: a path of ${pathBytes} bytes leaves no room for the session's bytes in a ` +
+							`cover statement of ${COVER_PAGE_BYTES} bytes`,
+					);
+				}
+				const digest = partHasher(ownAt);
+				for (let got = 0; got < take;) {
+					const len = Math.min(slice, take - got);
+					const [own] = (await query(ownSlices, { path, from: row_from + got, len })) as CoverOwnSliceRow[];
+					// The session row this statement read is in the same read transaction: an answer without it is the
+					// client's.
+					if (!own) columnRefused(CLIENT_ROW_SESSION_MISSING, "readCoverRow.path", `path ${JSON.stringify(path)}`);
+					rowOfPath(own.path, path, "readCoverRow.path");
+					const bytes = own.content ?? new Uint8Array(0);
+					digest.update(bytes);
+					got += bytes.byteLength;
+					if (bytes.byteLength < len) break;
+				}
+				items.push({ kind: "r", at: ownAt, digest: digest.digest("hex") });
+			}
 			// SQLite: the parts from the one the read starts at (the session row's `o`) to the size, page by page; each
 			// page from the part that holds its first byte (`first`). The slices of a part go to one digest of its
 			// bytes, as a chunked read's slices of it do.
