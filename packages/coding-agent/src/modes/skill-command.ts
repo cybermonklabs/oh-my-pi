@@ -142,7 +142,8 @@ export async function buildSkillCommandPrompt(
 /**
  * Send a CLI prompt (positional or `-p`): a registered `/skill:<name>` in the positional text, which starts at
  * `commandStart`, runs that skill with the stdin/`@file` text before it as context. Only positional text selects a
- * skill; anything else is sent as a plain prompt.
+ * skill; anything else is sent as a plain prompt. With `throwOnDrop`, either one the session drops rejects with
+ * `PromptDroppedError`.
  */
 export async function submitCliPrompt(
 	ctx: Pick<SkillCommandHost, "skillCommands"> & {
@@ -154,6 +155,7 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+		throwOnDrop?: boolean;
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
@@ -164,8 +166,11 @@ export async function submitCliPrompt(
 		options.images,
 		text.slice(0, commandStart),
 	);
-	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
-	else await ctx.session.prompt(text, promptOptions);
+	if (built) {
+		await ctx.session.promptCustomMessage(built.message, { ...built.options, throwOnDrop: options.throwOnDrop });
+	} else {
+		await ctx.session.prompt(text, promptOptions);
+	}
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */

@@ -14,7 +14,12 @@ import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
-import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+} from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
@@ -344,6 +349,9 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
+	// The drop of an input the session handed back unserved (it was disposing, say): no earlier answer is printed as
+	// that input's, and the run fails unless a signal's teardown owns its exit.
+	let droppedInput: PromptDroppedError | undefined;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
@@ -619,7 +627,19 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+		try {
+			await logger.time("print:prompt", () =>
+				submitCliPrompt(cliPromptHost, text, { images, audios, commandStart, throwOnDrop: true }),
+			);
+		} catch (error) {
+			if (!(error instanceof PromptDroppedError)) throw error;
+			// The session handed the input back with no turn. A cost-cap refusal reports itself below. Any other drop
+			// leaves this input unserved, so no earlier answer is printed as its result; a signal's teardown still owns
+			// the error report and the exit status then.
+			if (session.costCapRefusal !== costCapRefusalBeforeTurn) return;
+			droppedInput = error;
+			if (!signalTeardownActive()) writeStderrLine(`Error: ${error.message}`);
+		}
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -630,7 +650,7 @@ async function runPrintModeCore(
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
-		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
+		if (strictMCPFailure || invalidYieldLoop !== undefined || droppedInput) break;
 		if (await dispatchCliMessage(message)) {
 			readinessDirty = true;
 			continue;
@@ -657,7 +677,7 @@ async function runPrintModeCore(
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
 	// ends the wait.
 	let asyncWaitExpired = false;
-	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
+	const printWake = admittedAgentTurn && !strictMCPFailure && !droppedInput && cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
 		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for.
 		if (invalidYieldLoop !== undefined) return;
@@ -698,7 +718,7 @@ async function runPrintModeCore(
 
 	// A model that ends without the yield an --output-schema run needs gets the subagent reminders. Each
 	// reminder is another turn of this run: `--max-time` aborts it, and the background wait follows it.
-	if (schemaRun && admittedAgentTurn && !strictMCPFailure) {
+	if (schemaRun && admittedAgentTurn && !strictMCPFailure && !droppedInput) {
 		await remindUntilYield({
 			session,
 			structured: true,
@@ -729,7 +749,8 @@ async function runPrintModeCore(
 	// refusal is pruned from active context at settle, and an aborted turn
 	// can trail synthetic tool results — both would hide the terminal
 	// assistant message (and its error) from a last-element read.
-	const assistantMsg = admittedAgentTurn ? session.getLastAssistantMessage() : undefined;
+	// After a dropped input the last assistant message answers an earlier input, not that one: it is not the result.
+	const assistantMsg = admittedAgentTurn && !droppedInput ? session.getLastAssistantMessage() : undefined;
 	// A request refused during the last admitted turn ends the run short of an
 	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
 	// stream) is the outcome, with its own exit code.
@@ -747,7 +768,7 @@ async function runPrintModeCore(
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
-	const answered = !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped;
+	const answered = !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped && !droppedInput;
 
 	// An --output-schema run reports its yield, never the assistant's prose.
 	let schemaResult: string | undefined;
@@ -833,7 +854,7 @@ async function runPrintModeCore(
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
 		await session.waitForAdvisorCatchup(
-			terminalFailure || costCapped
+			terminalFailure || costCapped || droppedInput
 				? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS
 				: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 			{ waitThroughRecovery: true, strictWithoutDeadline: true },
@@ -883,6 +904,17 @@ async function runPrintModeCore(
 	// A run without a valid result exits 4, even when a command was refused or persistence failed: the schema
 	// check runs only when no turn failed, no wait expired and strict MCP held, so it outranks only those two.
 	if (schemaFailed) return OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
+	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
+	if (
+		terminalFailure ||
+		durabilityFailure ||
+		strictMCPFailure ||
+		builtinFailed ||
+		asyncWaitExpired ||
+		droppedFailure
+	) {
+		return 1;
+	}
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }
