@@ -1283,6 +1283,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			clearTimeout(adopted.timer);
 			this.#adopted.delete(event.ref.id);
 			dropReviver(adopted);
+			// The registry removed the agent without a release (its session's own dispose unregisters it): no
+			// release will run the hook now, so what it holds (a temporary transcript, a retained worktree) goes
+			// with the agent instead of outliving it for the life of the process.
+			const onRelease = adopted.onRelease;
+			if (onRelease) {
+				// A park of this ref may still be disposing its session, which writes what the hook frees: the hook
+				// runs once that park has finished.
+				const park = this.#parks.get(event.ref.id);
+				const runHook = (): Promise<void> => onRelease(this.#teardown.signal);
+				const release = park?.ref === event.ref ? park.promise.then(runHook, runHook) : runHook();
+				trackLateCleanup(release, { id: event.ref.id, resource: "adopted-agent" });
+			}
 			return;
 		}
 		if (event.type !== "status_changed") return;
