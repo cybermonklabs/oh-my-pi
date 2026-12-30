@@ -559,6 +559,28 @@ export class RunRetiredError extends Error {
 	}
 }
 
+/** Where a thrown tool error keeps the details of the result it stands for ({@link withToolErrorDetails}). */
+const TOOL_ERROR_DETAILS: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/tool-error-details");
+
+/**
+ * `error` carrying `details`: the loop gives them to the call's error result instead of none
+ * ({@link toolErrorDetails}), so the result of a call that threw keeps what the call made before it stopped (a stopped
+ * bash run's sealed trace artifact). A wrapper that throws a new error for one it caught carries them over the same
+ * way. Not enumerable: a logged error does not print them. Returns `error`.
+ */
+export function withToolErrorDetails<E extends Error>(error: E, details: unknown): E {
+	if (details !== undefined) {
+		Object.defineProperty(error, TOOL_ERROR_DETAILS, { value: details, enumerable: false, configurable: true });
+	}
+	return error;
+}
+
+/** The result details a thrown tool error carries ({@link withToolErrorDetails}); undefined for any other value. */
+export function toolErrorDetails(error: unknown): unknown {
+	if (typeof error !== "object" || error === null || !(TOOL_ERROR_DETAILS in error)) return undefined;
+	return error[TOOL_ERROR_DETAILS];
+}
+
 /** Whether the provider's own message carries output: a non-empty text, thinking or tool-call block. */
 function carriesProviderOutput(message: AssistantMessage): boolean {
 	return message.content.some(
@@ -2530,6 +2552,10 @@ async function runLoopBody(
 						withModelRequest({ type: "message_end", message: snapshotAssistantMessage(message) }, request),
 					);
 				}
+				// Take the calls the stream prepared off the reply now, before any branch below: the session keeps
+				// the reply, so an entry left on it (a reply a hook aborted, calls skipped, a throw) would stay as long.
+				const streamedDispatch = preparedDispatchByMessage.get(message);
+				preparedDispatchByMessage.delete(message);
 				newMessages.push(message);
 				answeredInRun = true;
 				continuesTurn = false;
@@ -2679,6 +2705,7 @@ async function runLoopBody(
 						invokeAgentSpan,
 						[...liveAccepted, ...liveDeferred],
 						preparedProviderCall.liveSteering?.accepted,
+						streamedDispatch,
 					);
 					toolResults.push(...executionResult.toolResults);
 					// A call that began executing is progress; one a hook blocked or that failed to prepare is not.
@@ -2747,7 +2774,6 @@ async function runLoopBody(
 						if (turnToolChoice === "none") directiveResolvedForTurn = true;
 					}
 				}
-				// Every call of this reply has its result.
 				settleArgStreams();
 
 				// A tool hook may mark its completed result as terminal (e.g. subagent yield).
@@ -3569,9 +3595,6 @@ async function streamAssistantResponse(
 						const preparedDispatch = finalToolCallsCanDispatch
 							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
 							: undefined;
-						if (preparedDispatch?.size) {
-							preparedDispatchByMessage.set(finalMessage, preparedDispatch);
-						}
 						if (speculationCoordinator) {
 							if (!finalToolCallsCanDispatch || !preparedDispatch) {
 								await speculationCoordinator.discardAll(
@@ -3609,6 +3632,8 @@ async function streamAssistantResponse(
 						await finishChat(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
+						// Handed to the caller, which takes it as soon as this returns.
+						if (preparedDispatch?.size) preparedDispatchByMessage.set(finalMessage, preparedDispatch);
 						return finalMessage;
 					}
 					if (requestSignal?.aborted) {
@@ -3857,9 +3882,6 @@ async function streamAssistantResponse(
 				const preparedDispatch = finalToolCallsCanDispatch
 					? await prepareToolCallDispatch(trailing, context, config, requestSignal)
 					: undefined;
-				if (preparedDispatch?.size) {
-					preparedDispatchByMessage.set(trailing, preparedDispatch);
-				}
 				if (speculationCoordinator) {
 					if (!finalToolCallsCanDispatch || !preparedDispatch) {
 						await speculationCoordinator.discardAll(
@@ -3892,6 +3914,8 @@ async function streamAssistantResponse(
 				await finishChat(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
+				// Handed to the caller, which takes it as soon as this returns.
+				if (preparedDispatch?.size) preparedDispatchByMessage.set(trailing, preparedDispatch);
 				return trailing;
 			} catch (error) {
 				if (!speculationSettled) {
@@ -4129,9 +4153,12 @@ const dsmlLeakMessages = new WeakSet<AssistantMessage>();
 /**
  * Prepare results computed in the stream-done branch (before `message_start`/
  * `message_end`) so a `beforeToolCall` args revision is baked into the message
- * every consumer snapshots. `executeToolCalls` consumes them; a message that
- * bypassed the streamed path (e.g. Harmony-recovered) is prepared at dispatch
- * time instead.
+ * every consumer snapshots. `streamAssistantResponse` sets an entry as its last
+ * step, and the agent loop takes it off as soon as the call returns, before it
+ * decides whether the calls run, and hands it to `executeToolCalls`: the session
+ * keeps every message, so an entry left on one would stay as long. A message
+ * that bypassed the streamed path (Harmony-recovered, or a resumed tail) is
+ * prepared at dispatch time instead.
  */
 const preparedDispatchByMessage = new WeakMap<AssistantMessage, Map<string, PreparedToolCall>>();
 
@@ -4330,7 +4357,10 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
  * tool schema and written back to `toolCall.arguments`; run before
  * `message_start`/`message_end` (the streamed path) that makes the revision the
  * single source of truth — history, execution events, persistence, provider
- * replay, concurrency scheduling, and `tool.execute` all agree. Id repair in
+ * replay, concurrency scheduling, and `tool.execute` all agree. The model's
+ * arguments move to `toolCall.originalArguments`, and a call prepared again (a
+ * retry, in process or read back from storage) starts from them, so the hook
+ * sees what the model sent and its revision applies once. Id repair in
  * {@link ensureUniqueToolCallIds} follows the same rule. Failures are recorded
  * per call and surfaced by `executeToolCalls` at the record's scheduled slot.
  */
@@ -4348,6 +4378,10 @@ async function prepareToolCallDispatch(
 	for (const toolCall of assistantMessage.content) {
 		if (toolCall.type !== "toolCall") continue;
 		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
+		if (toolCall.originalArguments !== undefined) {
+			toolCall.arguments = toolCall.originalArguments;
+			delete toolCall.originalArguments;
+		}
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
 		// A host fallback accepts aliases (`xd://recall`, a mis-separated MCP
 		// name) that providers reject when replayed as a function-call name.
@@ -4426,7 +4460,8 @@ async function prepareToolCallDispatch(
 			if (revised === undefined) continue;
 			// Bake the revision into the message itself. On the streamed path this
 			// precedes every consumer snapshot, so there is exactly one version of
-			// the call anywhere downstream.
+			// the call anywhere downstream; the model's own stays beside it.
+			toolCall.originalArguments = toolCall.arguments;
 			toolCall.arguments = beforeResult.args;
 			entry.args = revised;
 		}
@@ -4524,6 +4559,8 @@ async function executeToolCalls(
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
 	acceptedSteering?: readonly AgentMessage[],
+	// The calls the reply's stream already prepared (validation + `beforeToolCall`), taken off the reply by the loop.
+	streamedDispatch?: Map<string, PreparedToolCall>,
 ): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string; executionStarted: boolean }> {
 	const tools = currentContext.tools;
 	const {
@@ -4578,8 +4615,7 @@ async function executeToolCalls(
 	// `message_end`, so hook revisions are already part of the message; anything
 	// that bypassed the streamed path is prepared here instead.
 	const preparedDispatch =
-		preparedDispatchByMessage.get(assistantMessage) ??
-		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
+		streamedDispatch ?? (await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
 
 	const records = toolCalls.map(toolCall => {
@@ -4993,7 +5029,8 @@ async function executeToolCalls(
 				caughtError = e;
 				result = {
 					content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
-					details: {},
+					// A tool that stopped (a cancel, a missing exit status) may say what it kept: its result shows it.
+					details: toolErrorDetails(e) ?? {},
 				};
 				isError = true;
 			}

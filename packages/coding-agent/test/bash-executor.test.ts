@@ -14,6 +14,7 @@ import {
 	isPersistentShellCdCommand,
 	OUTPUT_DROPPED_NOTICE,
 	releaseShellSessions,
+	SETTLED_TRACE_HISTORY_BYTES,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -28,7 +29,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import {
 	BELOW_TOOL_NICE,
 	BELOW_TOOL_SCORE,
@@ -133,7 +134,7 @@ describe("executeBash", () => {
 		}
 	});
 
-	it("publishes the same live native owner before each trace callback", async () => {
+	it("publishes the same live native owner before each trace callback and settles to a trace no run holds", async () => {
 		const snapshots: piNatives.RunTrace[] = [];
 		const result = await executeBash("printf 'attached-native\\n'", {
 			cwd: tempDir,
@@ -149,7 +150,115 @@ describe("executeBash", () => {
 		expect(new Set(snapshots).size).toBe(1);
 		expect(result.trace).toBeDefined();
 		if (!result.trace) throw new Error("Expected final native trace");
-		expect(shellVisualization(result.trace)).toBe(snapshots[0]);
+		// The settled trace outlives the run in its tool result: it restores its own owner, not the run's journal.
+		const settled = shellVisualization(result.trace);
+		expect(settled).toBeInstanceOf(piNatives.ShellVisualization);
+		if (!settled) throw new Error("Expected the settled trace to restore");
+		const replay = { ...defaultShellVizPreferences(), cursor: result.trace.history?.length ?? 0 };
+		expect(readShellPresentation(settled, replay, result.trace).output).toBe("attached-native\n");
+	});
+
+	it("settles a long run to its newest history within the settled budget, and it replays", async () => {
+		let live: ShellTrace | undefined;
+		const filler = "x".repeat(64);
+		const result = await executeBash(
+			`i=0; while [ $i -lt 2000 ]; do printf 'line-%04d-%s\\n' "$i" '${filler}'; i=$((i+1)); done`,
+			{
+				cwd: tempDir,
+				timeout: 30_000,
+				onTrace: trace => {
+					live = trace;
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		const settled = result.trace;
+		if (!settled?.history || !live?.history) throw new Error("Expected live and settled native traces");
+		expect(settled.historyTruncated).toBe(true);
+		expect(live.history.length).toBeGreaterThan(settled.history.length);
+		expect(settled.history).toEqual(live.history.slice(-settled.history.length));
+		const kept = settled.history.reduce((bytes, entry) => bytes + JSON.stringify(entry).length, 0);
+		expect(kept).toBeLessThanOrEqual(SETTLED_TRACE_HISTORY_BYTES);
+		const next = JSON.stringify(live.history[live.history.length - settled.history.length - 1]).length;
+		expect(kept + next).toBeGreaterThan(SETTLED_TRACE_HISTORY_BYTES);
+		// With no trace artifact, nothing is sealed: the copy counts what it left out beside the journal's own drops.
+		expect(settled.historyCut).toBe(String(live.history.length - settled.history.length));
+		expect(settled.historyDropped).toEqual(live.historyDropped);
+		expect(settled.historySpilled).toBeUndefined();
+		// A persisted copy restores and replays the newest output; the evicted start is gone.
+		const restored: unknown = JSON.parse(JSON.stringify(settled));
+		if (!isShellTrace(restored)) throw new Error("Expected the bounded trace to validate");
+		const source = shellVisualization(restored);
+		if (!source) throw new Error("Expected the bounded trace to restore");
+		const replay = { ...defaultShellVizPreferences(), cursor: restored.history?.length ?? 0 };
+		const output = readShellPresentation(source, replay, restored).output;
+		expect(output).toContain(`line-1999-${filler}\n`);
+		expect(output).not.toContain("line-0000-");
+	});
+
+	it("seals a long run's trace artifact from its first event beside the bounded trace, and nothing for a run that fits", async () => {
+		const traceHistory = {
+			historyPath: path.join(tempDir, "trace.json"),
+			indexPath: path.join(tempDir, "trace.index"),
+			maxBytes: 0,
+		};
+		let live: ShellTrace | undefined;
+		const sealed: string[] = [];
+		const result = await executeBash(
+			`i=0; while [ $i -lt 2000 ]; do printf 'line-%04d-%s\\n' "$i" '${"x".repeat(64)}'; i=$((i+1)); done`,
+			{
+				cwd: tempDir,
+				timeout: 30_000,
+				onTrace: trace => {
+					live = trace;
+				},
+				traceHistory,
+				onTraceSealed: events => sealed.push(events),
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		const body = fs.readFileSync(traceHistory.historyPath);
+		expect(body.subarray(0, 12).toString()).toBe('{"history":[');
+		const whole: unknown = JSON.parse(body.toString("utf8"));
+		if (!isShellTrace(whole) || !whole.history || !live?.history || !result.trace?.history)
+			throw new Error("Expected the sealed, live and settled native traces");
+		// The artifact holds every event from the run's first; the live journal kept only its newest.
+		expect(sealed).toEqual([String(whole.history.length)]);
+		expect(whole.historyDropped).toBeUndefined();
+		expect(whole.historySpilled).toBeUndefined();
+		const first = whole.history.find(event => event.kind === "Output");
+		expect(typeof first?.text === "string" && first.text.startsWith("line-0000-")).toBe(true);
+		expect(whole.history.slice(-live.history.length)).toEqual(live.history);
+		expect(live.historySpilled).toBe(String(whole.history.length - live.history.length));
+		// The result keeps its newest history and counts every event before it, none of them dropped.
+		expect(result.trace.historyTruncated).toBe(true);
+		expect(result.trace.historySpilled).toBeUndefined();
+		expect(result.trace.historyDropped).toBeUndefined();
+		expect(result.trace.history).toEqual(whole.history.slice(-result.trace.history.length));
+		expect(result.trace.historyCut).toBe(String(whole.history.length - result.trace.history.length));
+		// The seek index has a 32-byte record per event: the offset and length of its JSON in the artifact.
+		const index = fs.readFileSync(traceHistory.indexPath);
+		expect(index.length).toBe(whole.history.length * 32);
+		for (const at of [0, whole.history.length - 1]) {
+			const offset = Number(index.readBigUInt64LE(at * 32));
+			const length = Number(index.readBigUInt64LE(at * 32 + 8));
+			expect(JSON.parse(body.subarray(offset, offset + length).toString("utf8"))).toEqual(whole.history[at]);
+		}
+
+		const short = await executeBash("printf 'fits\\n'", {
+			cwd: tempDir,
+			timeout: 5000,
+			onTrace: () => {},
+			onTraceSealed: events => sealed.push(events),
+			traceHistory: {
+				historyPath: path.join(tempDir, "short.json"),
+				indexPath: path.join(tempDir, "short.index"),
+				maxBytes: 0,
+			},
+		});
+		expect(short.trace?.historyTruncated).toBeUndefined();
+		expect(short.trace?.historyCut).toBeUndefined();
+		expect(sealed).toHaveLength(1);
 	});
 
 	/** How long a PTY user shell of these tests may run before its spawner kills it. */

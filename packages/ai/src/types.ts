@@ -1258,6 +1258,11 @@ export interface ToolCall {
 	id: string;
 	name: string;
 	arguments: Record<string, unknown>;
+	/**
+	 * Harness-level: the arguments the model sent, kept when a `beforeToolCall` hook revised `arguments` before the
+	 * call ran. A retry prepares the call from these, so the hook sees what the model sent. Never sent to a provider.
+	 */
+	originalArguments?: Record<string, unknown>;
 	[kStreamingPartialJson]?: string;
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	intent?: string; // Harness-level intent metadata extracted from traced tool arguments

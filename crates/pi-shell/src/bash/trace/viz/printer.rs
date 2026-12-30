@@ -35,6 +35,11 @@ use crate::bash::{
 	},
 };
 
+/// The frame a unit cut at the trace's limit on unit bytes draws instead of
+/// its code ([`crate::bash::trace::Unit::cut`]).
+pub(crate) const CUT_UNIT: &str = "built at runtime · dropped at the trace's limit on unit bytes, \
+                                   so its commands draw without source";
+
 pub(super) fn raw_static(
 	source: &impl VizSource,
 	analysis: &Analysis,
@@ -255,8 +260,16 @@ pub fn render(source: &impl VizSource, runtime: &Runtime<'_>, options: &Options)
 			let Some(unit) = source.unit(index) else {
 				continue;
 			};
+			if unit.callout {
+				continue;
+			}
+			// A unit cut at the trace's limit kept no code to draw: it says so,
+			// and its commands draw without source.
+			if unit.cut {
+				p.frame(unit.index, 0, CUT_UNIT, None, None);
+				continue;
+			}
 			if unit.at.is_some()
-				|| unit.callout
 				|| p.children.contains(&unit.index)
 				|| unit.syntax.and_then(|s| s.parent.as_ref()).is_some()
 			{

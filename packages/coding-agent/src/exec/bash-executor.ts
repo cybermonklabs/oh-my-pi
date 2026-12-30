@@ -10,6 +10,7 @@ import {
 	type PipeStreams,
 	PtySession,
 	RunTrace,
+	type RunTraceHistory,
 	Shell,
 	type ShellFilesystem,
 	type ShellRunResult,
@@ -22,7 +23,7 @@ import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { attachShellTrace } from "@oh-my-pi/pi-tui/tools/shell-viz";
+import { attachShellTrace, detachShellTrace } from "@oh-my-pi/pi-tui/tools/shell-viz";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -86,6 +87,26 @@ export interface BashExecutorOptions {
 	 * once more after the run settles. The PTY path never calls it.
 	 */
 	onTrace?: (trace: ShellTrace) => void;
+	/**
+	 * The session artifact the run's trace journal appends each event it evicts to, its seek index, and the most bytes
+	 * of event JSON it takes. Without it the journal drops what it evicts and counts it (`historyDropped`). When the
+	 * settled result's trace starts mid-run, the executor seals the artifact ({@link onTraceSealed}): it then holds the
+	 * whole run from its first event. Used only with {@link onTrace}.
+	 */
+	traceHistory?: RunTraceHistory;
+	/**
+	 * Called once the run sealed the trace artifact {@link traceHistory} names (`RunTrace.sealHistory`), before the
+	 * result returns, with the artifact's event count (decimal): the result's trace starts mid-run, and the artifact
+	 * holds the whole run. Not called for a trace kept whole, or one whose artifact could not be saved
+	 * ({@link onTraceArtifactError}).
+	 */
+	onTraceSealed?: (events: string) => void;
+	/**
+	 * Called instead of {@link onTraceSealed}, before the result returns, when the trace artifact {@link traceHistory}
+	 * names could not be saved, with why: its first failed write (`RunTrace.historyError`: `trace artifact: <error>` or
+	 * `trace index: <error>`), or a seal that threw. The result's trace counts the events the artifact lost as dropped.
+	 */
+	onTraceArtifactError?: (error: string) => void;
 	/**
 	 * Invoked once the embedded shell starts the command, with a probe of the
 	 * live pids it spawned (empty once the run ends). Not called on the
@@ -169,7 +190,7 @@ export interface BashResult extends OutputSummary {
 	 * `stop_unconfirmed` error code of RPC `abort_bash`.
 	 */
 	stopUnconfirmed?: boolean;
-	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
+	/** The final trace snapshot of an embedded-shell run started with `onTrace`, bounded ({@link settleRunTrace}). */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
 	minimized?: MinimizedMeta;
@@ -190,8 +211,130 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const TRACE_POLL_MS = 80;
 
 /**
+ * Most UTF-8 bytes of JSON of replay history a settled trace keeps: about the output a bash result keeps inline. The
+ * native journal keeps up to 20,000 entries, 2 MiB of output and 8 MiB in all per run, and a settled trace rides in
+ * its tool result for the whole conversation, so keeping that whole would let each call hold megabytes the model
+ * never sees.
+ */
+export const SETTLED_TRACE_HISTORY_BYTES = 64 * 1024;
+
+/**
+ * Most UTF-8 bytes of JSON of compiled units a settled trace keeps, the first ones first (the script's own units come
+ * before those an `eval` compiles later). The native trace keeps at most 8 MiB of them; a settled trace rides in its
+ * tool result for the whole conversation, so it keeps less, and counts the rest in `unitsDropped`.
+ */
+export const SETTLED_TRACE_UNIT_BYTES = 1024 * 1024;
+
+/** The largest count a trace carries (2^64 - 1); a sum past it saturates there, as the native journal's do. */
+const MAX_TRACE_COUNT = (1n << 64n) - 1n;
+
+/** `count`, saturated at {@link MAX_TRACE_COUNT}, as a decimal string. */
+function traceCount(count: bigint): string {
+	return (count > MAX_TRACE_COUNT ? MAX_TRACE_COUNT : count).toString();
+}
+
+/**
+ * `trace` with only its first units whose JSON array fits {@link SETTLED_TRACE_UNIT_BYTES} as UTF-8 (a unit of CJK
+ * source takes three bytes for each character the string length counts once); the units it leaves out add to
+ * `unitsDropped`. It keeps or leaves out whole units, so it never splits a character. A history event of a unit left
+ * out draws without source, as one the native trace dropped.
+ */
+function boundSettledUnits(trace: ShellTrace): ShellTrace {
+	const units = trace.units;
+	// The array's brackets, then each unit with the comma before it (none before the first).
+	let bytes = 2;
+	let keep = 0;
+	while (keep < units.length) {
+		bytes += Buffer.byteLength(JSON.stringify(units[keep])) + (keep === 0 ? 0 : 1);
+		if (bytes > SETTLED_TRACE_UNIT_BYTES) break;
+		keep++;
+	}
+	if (keep === units.length) return trace;
+	const unitsDropped = traceCount(BigInt(trace.unitsDropped ?? 0) + BigInt(units.length - keep));
+	return { ...trace, units: units.slice(0, keep), unitsDropped };
+}
+
+/**
+ * A copy of `trace` with only the newest whole history entries whose JSON fits {@link SETTLED_TRACE_HISTORY_BYTES} as
+ * UTF-8, marked `historyTruncated` as the native journal marks its own evictions (oldest first). Its `historyCut`
+ * counts every event before its first one that the journal did not drop (`historyDropped` still counts those): the
+ * input's own `historyCut`, the events a live journal saved to the trace artifact (`historySpilled`, which the copy
+ * never carries) and the entries this copy leaves out. Drops plus cut are exactly the events before its first. Its
+ * units are bounded too ({@link SETTLED_TRACE_UNIT_BYTES}). Always a new object, so no copy is the key a live run is
+ * bound under (`attachShellTrace`).
+ */
+export function boundSettledTrace(trace: ShellTrace): ShellTrace {
+	const { historySpilled, ...whole } = trace;
+	const copy = boundSettledUnits(whole);
+	const history = copy.history ?? [];
+	let bytes = 0;
+	let keep = history.length;
+	while (keep > 0) {
+		const size = Buffer.byteLength(JSON.stringify(history[keep - 1]));
+		if (bytes + size > SETTLED_TRACE_HISTORY_BYTES) break;
+		bytes += size;
+		keep--;
+	}
+	const cut = BigInt(copy.historyCut ?? 0) + BigInt(historySpilled ?? 0) + BigInt(keep);
+	if (cut === 0n) return copy;
+	return { ...copy, history: history.slice(keep), historyTruncated: true, historyCut: traceCount(cut) };
+}
+
+/** What a settled run keeps of its trace ({@link settleRunTrace}): nothing for a run with no trace. */
+export interface SettledRunTrace {
+	/** The bounded trace the result carries. */
+	trace?: ShellTrace;
+	/** The sealed trace artifact's event count (decimal), when the run sealed it. */
+	traceHistoryEvents?: string;
+	/** Why the seal threw (`trace artifact: <error>`), when it did. */
+	sealError?: string;
+}
+
+/**
+ * What a settled run's result keeps of its trace `snapshot`: its newest history within
+ * {@link SETTLED_TRACE_HISTORY_BYTES} ({@link boundSettledTrace}). When that starts mid-run (it leaves entries out, or
+ * the journal saved earlier ones to the trace artifact), the run's journal seals the artifact first (`seal`, which
+ * returns its event count or null), so a replay reads the whole run from it. A trace kept whole seals nothing.
+ *
+ * The seal settles the trace: it takes no event after it, the events a failed seal lost count as the journal's drops,
+ * and a capped artifact's gap counts as its own. `sealed` takes the snapshot again after the seal, and the preview is
+ * built from that one, so the preview's counts and its last revision are the sealed artifact's (a run stopped while
+ * its events still arrive included). Without `sealed`, or when it returns nothing, the preview comes from `snapshot`.
+ */
+export function settleRunTrace(
+	snapshot: ShellTrace | undefined,
+	seal: (() => string | null) | undefined,
+	sealed?: () => ShellTrace | undefined,
+): SettledRunTrace {
+	if (!snapshot) return {};
+	const preview = boundSettledTrace(snapshot);
+	// A preview that keeps every event and every unit replays whole without an artifact.
+	if (!seal || (preview.historyCut === snapshot.historyCut && preview.unitsDropped === snapshot.unitsDropped))
+		return { trace: preview };
+	let events: string | null = null;
+	let sealError: string | undefined;
+	try {
+		events = seal();
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		// The native seal names the file it failed on ("trace artifact: ..." or "trace index: ...").
+		sealError = /^trace (artifact|index): /.test(message) ? message : `trace artifact: ${message}`;
+		logger.warn("A shell trace's artifact could not be sealed; its result keeps the newest history only", {
+			error: sealError,
+		});
+	}
+	const after = sealed?.();
+	return {
+		trace: after ? boundSettledTrace(after) : preview,
+		...(events === null ? {} : { traceHistoryEvents: events }),
+		...(sealError === undefined ? {} : { sealError }),
+	};
+}
+
+/**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
- * forwards each changed snapshot; `stop()` takes the final one.
+ * forwards each changed snapshot; `stop()` takes the final one, whole and
+ * unbound from the run ({@link settleRunTrace} bounds what a result keeps).
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -220,9 +363,28 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 		stop: () => {
 			clearInterval(timer);
 			poll();
+			// Settled: the snapshot outlives the run in its tool result, the run's native journal does not.
+			if (latest) detachShellTrace(latest);
 			return latest;
 		},
 	};
+}
+
+/**
+ * `trace`'s snapshot now, unbound from the run: after its seal, the sealed state ({@link settleRunTrace}). Undefined,
+ * logged, when the native side returned an invalid one.
+ */
+function readRunTrace(trace: RunTrace): ShellTrace | undefined {
+	try {
+		const snapshot: unknown = JSON.parse(trace.snapshot());
+		if (isShellTrace(snapshot)) return snapshot;
+		logger.warn("Native shell returned an invalid execution trace after its seal");
+	} catch (error) {
+		logger.warn("Native shell's execution trace could not be read after its seal", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	return undefined;
 }
 
 export interface DirenvPreflightOptions {
@@ -983,15 +1145,32 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let resetSession = false;
 	// Set when the command returns before its native run settled.
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
-	const runTrace = options?.onTrace ? new RunTrace(finalCommand) : undefined;
+	const traceHistory = options?.onTrace ? options.traceHistory : undefined;
+	const runTrace = options?.onTrace ? new RunTrace(finalCommand, traceHistory) : undefined;
 	const tracePoll = runTrace && options?.onTrace ? pollRunTrace(runTrace, options.onTrace) : undefined;
-	// The last snapshot once the run settled (any outcome); `stop()` is idempotent past the first call.
+	// The last snapshot once the run settled (any outcome), whole; `stop()` is idempotent past the first call.
 	let finalTrace: ShellTrace | undefined;
-	const settleTrace = (): { trace: ShellTrace } | Record<string, never> => {
-		if (tracePoll) {
-			finalTrace ??= tracePoll.stop();
+	const stopTrace = (): ShellTrace | undefined => {
+		if (tracePoll) finalTrace ??= tracePoll.stop();
+		return finalTrace;
+	};
+	// What the result keeps of it, bounded, its trace artifact sealed once when that starts mid-run (`settleRunTrace`).
+	// Every way the run ends settles it the same way, a stop (abort, JS timeout) while events still arrive included:
+	// the seal comes first and freezes the trace, and the preview is the sealed state's, matching the artifact's header.
+	let settled: SettledRunTrace | undefined;
+	const settleTrace = (): Pick<BashResult, "trace"> => {
+		if (!settled) {
+			settled = settleRunTrace(
+				stopTrace(),
+				runTrace && traceHistory ? () => runTrace.sealHistory() : undefined,
+				runTrace ? () => readRunTrace(runTrace) : undefined,
+			);
+			// A failed write of the artifact or its index, mid-run or at the seal: the result names no artifact, and why.
+			const traceArtifactError = (traceHistory ? runTrace?.historyError() : undefined) ?? settled.sealError;
+			if (traceArtifactError) options?.onTraceArtifactError?.(traceArtifactError);
+			else if (settled.traceHistoryEvents !== undefined) options?.onTraceSealed?.(settled.traceHistoryEvents);
 		}
-		return finalTrace ? { trace: finalTrace } : {};
+		return settled.trace ? { trace: settled.trace } : {};
 	};
 
 	try {
@@ -1160,7 +1339,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		resetSession = true;
 		throw err;
 	} finally {
-		settleTrace();
+		// A run that threw still stops its poll and lets its journal go; its trace is not kept.
+		stopTrace();
 		await sink.dispose();
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
