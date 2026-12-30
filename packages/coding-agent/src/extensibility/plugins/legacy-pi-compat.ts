@@ -1169,7 +1169,7 @@ async function rewriteLegacyExtensionSource(
 		if (reference.kind !== "import") continue;
 
 		const specifier = reference.specifier;
-		let replacement: string | null = null;
+		let replacement: string | null = trackedFsSpecifier(specifier, importerPath);
 		const remappedSpecifier = remapLegacyPiSpecifier(specifier);
 		if (remappedSpecifier) {
 			try {
@@ -1989,6 +1989,8 @@ async function resolveExtensionCommonJsRequire(
 	importerPath: string,
 	sources?: ExtensionGraphSources,
 ): Promise<string | null> {
+	const trackedFs = trackedFsSpecifier(specifier, importerPath);
+	if (trackedFs) return trackedFs;
 	if (specifier.startsWith(".")) {
 		return sources
 			? sources.resolveRelativeRequire(specifier, importerPath)
@@ -2044,7 +2046,9 @@ async function collectExtensionSpecifierReplacements(
 		if (reference.kind === "require") {
 			resolved = await resolveExtensionCommonJsRequire(reference.specifier, importerPath, sources);
 		} else if (rewriteImports) {
-			if (reference.specifier.startsWith(".")) {
+			if (builtinFsFlavor(reference.specifier)) {
+				resolved = trackedFsSpecifier(reference.specifier, importerPath);
+			} else if (reference.specifier.startsWith(".")) {
 				const candidate = Bun.resolveSync(reference.specifier, path.dirname(importerPath));
 				resolved = hasSourceModuleExtension(candidate) ? await realpathOrSelf(candidate) : null;
 			} else if (reference.specifier.startsWith("#")) {
@@ -2222,6 +2226,8 @@ function executeGraphCommonJs(modulePath: string, definition: GraphCommonJsDefin
 	commonJsModuleCache.set(modulePath, module);
 	const graphRequire: NodeJS.Require = Object.assign(
 		(specifier: string) => {
+			const trackedFs = trackedFsRequire(specifier, modulePath);
+			if (trackedFs) return trackedFs;
 			if (isBundledVirtualSpecifier(specifier)) {
 				const moduleKey = specifier.slice(BUNDLED_VIRTUAL_SCHEME.length);
 				const bundledModule = loadedBundledModules[moduleKey];
@@ -2237,7 +2243,10 @@ function executeGraphCommonJs(modulePath: string, definition: GraphCommonJsDefin
 			} catch {
 				// Builtins and virtual modules have no filesystem realpath.
 			}
-			return commonJsGraphModulePaths.has(graphPath) ? evaluateGraphCommonJs(graphPath) : nativeRequire(specifier);
+			if (commonJsGraphModulePaths.has(graphPath)) return evaluateGraphCommonJs(graphPath);
+			if (path.isAbsolute(resolved))
+				seeGraphRequire(modulePath, specifier, [resolved, graphPath], nativeRequire.cache);
+			return nativeRequire(specifier);
 		},
 		{
 			resolve: nativeRequire.resolve,
@@ -2811,6 +2820,7 @@ async function ensureExtensionGraphHook(
 	graph: ExtensionModuleGraph,
 	loadTag: string | null,
 ): Promise<{ entry: TaggedEntry | undefined; clear(): void }> {
+	installTrackedFsPlugin();
 	const {
 		modules: currentModules,
 		entryBytes,
@@ -2919,14 +2929,477 @@ async function ensureExtensionGraphHook(
 	};
 }
 
+/** The scheme of the fs module a graph module imports or requires for built-in fs: {@link trackedFsSpecifier}. */
+const TRACKED_FS_SCHEME = "omp-legacy-pi-fs:";
+const TRACKED_FS_NAMESPACE = "omp-legacy-pi-fs";
+
+type TrackedFsFlavor = "fs" | "promises";
+
+type FsFunction = (...args: unknown[]) => unknown;
+
+/** The fs module built-in `specifier` names (`fs` or `fs/promises`, with or without `node:`); `null` for any other. */
+function builtinFsFlavor(specifier: string): TrackedFsFlavor | null {
+	const name = specifier.startsWith("node:") ? specifier.slice("node:".length) : specifier;
+	return name === "fs" ? "fs" : name === "fs/promises" ? "promises" : null;
+}
+
 /**
- * The last load of each entry with `reload` (by its real path): the fingerprint of the module graph it evaluated and
- * the namespace it gave, with the entry bytes it ran. Bun keeps every module it evaluates for the life of the process,
- * a `?mtime=` import being a module of its own, and nothing unloads one. So a load whose graph is unchanged returns
- * this load: evaluating it again for each session that loads the extension (an isolated subagent's, a revived one's
- * in another directory) would keep one more copy of every module of the graph, and of its state, each time.
+ * What graph module `importerPath` imports or requires for built-in fs specifier `specifier`: its own fs module
+ * ({@link trackedFsModules}), which {@link installTrackedFsPlugin} serves. `null` for any other specifier.
  */
-const reloadedExtensionGraphs = new Map<string, { fingerprint: string; load: Promise<ReloadedLegacyPiModule> }>();
+function trackedFsSpecifier(specifier: string, importerPath: string): string | null {
+	const flavor = builtinFsFlavor(specifier);
+	return flavor && `${TRACKED_FS_SCHEME}${flavor}:${encodeURIComponent(importerPath)}`;
+}
+
+/** The fs module graph CommonJS module `modulePath` gets for `specifier`: a built-in fs name or its tracked one. */
+function trackedFsRequire(specifier: string, modulePath: string): object | null {
+	const flavor = specifier.startsWith(TRACKED_FS_SCHEME)
+		? (specifier.slice(TRACKED_FS_SCHEME.length, specifier.indexOf(":", TRACKED_FS_SCHEME.length)) as TrackedFsFlavor)
+		: builtinFsFlavor(specifier);
+	return flavor && trackedFsModules(modulePath)[flavor];
+}
+
+/** The `node:fs` object `require("fs")` gives, mutable: a graph module's fs is this one, as without tracking. */
+const nodeFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+
+/**
+ * The fs functions that read a file, a directory listing or a file's status, each with the synchronous function that
+ * reads the same again: {@link ExtensionGraphReads} sees a read through one as that call and the digest of its result.
+ */
+const FS_READS: Readonly<Record<TrackedFsFlavor, Readonly<Record<string, string>>>> = {
+	fs: {
+		readFileSync: "readFileSync",
+		readFile: "readFileSync",
+		existsSync: "existsSync",
+		exists: "existsSync",
+		statSync: "statSync",
+		stat: "statSync",
+		lstatSync: "lstatSync",
+		lstat: "lstatSync",
+		readdirSync: "readdirSync",
+		readdir: "readdirSync",
+		accessSync: "accessSync",
+		access: "accessSync",
+		realpathSync: "realpathSync",
+		realpath: "realpathSync",
+		readlinkSync: "readlinkSync",
+		readlink: "readlinkSync",
+	},
+	promises: {
+		readFile: "readFileSync",
+		stat: "statSync",
+		lstat: "lstatSync",
+		readdir: "readdirSync",
+		access: "accessSync",
+		realpath: "realpathSync",
+		readlink: "readlinkSync",
+	},
+};
+
+/** The fs functions that read through a descriptor, a stream or a directory handle: no later call repeats the read. */
+const FS_UNSEEN_READS: Readonly<Record<TrackedFsFlavor, ReadonlySet<string>>> = {
+	fs: new Set([
+		"open",
+		"openSync",
+		"openAsBlob",
+		"createReadStream",
+		"read",
+		"readSync",
+		"readv",
+		"readvSync",
+		"opendir",
+		"opendirSync",
+	]),
+	promises: new Set(["open", "opendir"]),
+};
+
+/** One read as a later call repeats it: `key` names the call, `again` makes it now and gives its digest. */
+interface FsRead {
+	readonly key: string;
+	readonly again: () => string | undefined;
+}
+
+/** `value` hashed with SHA-256, labelled text or bytes. */
+function contentDigest(value: string | ArrayBufferView): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	hasher.update(typeof value === "string" ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+	return `${typeof value === "string" ? "text" : "bytes"} ${hasher.digest("hex")}`;
+}
+
+/** A failed read as its digest: the error's code, or its message. */
+function fsFailureDigest(error: unknown): string {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return `failed ${typeof code === "string" ? code : error instanceof Error ? error.message : String(error)}`;
+}
+
+/** One entry of a directory listing (a name, a `Buffer` name, a `Dirent`) as text; `undefined` for another shape. */
+function fsListingEntry(entry: unknown): string | undefined {
+	if (typeof entry === "string") return entry;
+	if (entry instanceof Uint8Array) return Buffer.from(entry).toString("hex");
+	const dirent = entry as fs.Dirent | null;
+	if (typeof dirent?.isFile !== "function") return undefined;
+	const parent = String(Reflect.get(dirent, "parentPath") ?? "");
+	return `${parent}/${dirent.name} ${dirent.isFile()} ${dirent.isDirectory()} ${dirent.isSymbolicLink()}`;
+}
+
+/**
+ * What a read gave as its digest: content as its hash, a listing as the hash of its entries, a status as the fields an
+ * edit changes. `undefined` for a result of no shape a read gives, which no digest repeats.
+ */
+function fsReadDigest(value: unknown): string | undefined {
+	if (value === undefined || typeof value === "boolean") return String(value);
+	if (typeof value === "string" || ArrayBuffer.isView(value)) return contentDigest(value);
+	if (Array.isArray(value)) {
+		const entries = value.map(fsListingEntry);
+		return entries.includes(undefined) ? undefined : contentDigest(entries.join("\0"));
+	}
+	const status = value as fs.Stats | null;
+	if (typeof status?.isFile !== "function") return undefined;
+	return `status ${status.isFile()} ${status.isDirectory()} ${status.isSymbolicLink()} ${status.size} ${status.mtimeMs} ${status.ino}`;
+}
+
+/**
+ * The read synchronous fs function `syncName` makes with `args` (a path, then options), as a call that repeats it.
+ * `null` when the read names no path a later call can name again (a descriptor).
+ */
+function fsRead(syncName: string, args: readonly unknown[]): FsRead | null {
+	const [target, ...options] = args;
+	let file: string;
+	if (typeof target === "string") file = target;
+	else if (target instanceof URL && target.protocol === "file:") file = url.fileURLToPath(target);
+	else if (target instanceof Uint8Array) file = Buffer.from(target).toString();
+	else return null;
+	let optionsKey: string;
+	try {
+		optionsKey = JSON.stringify(options);
+	} catch {
+		return null;
+	}
+	return {
+		key: `${syncName}\0${file}\0${optionsKey}`,
+		again: () => {
+			try {
+				return fsReadDigest(Reflect.apply(Reflect.get(nodeFs, syncName) as FsFunction, nodeFs, [file, ...options]));
+			} catch (error) {
+				return fsFailureDigest(error);
+			}
+		},
+	};
+}
+
+/** Each graph module's fs modules, by the module's path: see {@link trackedFsModules}. */
+const trackedFsByModule = new Map<string, Readonly<Record<TrackedFsFlavor, object>>>();
+
+/**
+ * The `node:fs` and `node:fs/promises` of graph module `modulePath`: the process's own, but a read through one is a
+ * read of each reloading load whose graph has the module ({@link ExtensionGraphReads}). A property a module sets on
+ * one, as `graceful-fs` does, is set on the process's own.
+ */
+function trackedFsModules(modulePath: string): Readonly<Record<TrackedFsFlavor, object>> {
+	let modules = trackedFsByModule.get(modulePath);
+	if (!modules) {
+		const promises = trackedFsObject(nodeFs.promises, "promises", modulePath);
+		modules = { fs: trackedFsObject(nodeFs, "fs", modulePath, promises), promises };
+		trackedFsByModule.set(modulePath, modules);
+	}
+	return modules;
+}
+
+function trackedFsObject(real: object, flavor: TrackedFsFlavor, modulePath: string, promises?: object): object {
+	const wrappers = new Map<string, unknown>();
+	const get = (key: PropertyKey): unknown => {
+		if (key === "promises" && promises) return promises;
+		const value: unknown = Reflect.get(real, key);
+		if (typeof key !== "string" || typeof value !== "function") return value;
+		if (!Object.hasOwn(FS_READS[flavor], key) && !FS_UNSEEN_READS[flavor].has(key)) return value;
+		let wrapper = wrappers.get(key);
+		if (!wrapper) {
+			wrapper = trackedFsFunction(real, flavor, key, modulePath, value as FsFunction);
+			wrappers.set(key, wrapper);
+		}
+		return wrapper;
+	};
+	// A target of its own: the proxy reports each property of `real` as configurable, which only an object without
+	// that property may.
+	return new Proxy(Object.create(null) as object, {
+		get: (_target, key) => get(key),
+		set: (_target, key, value) => Reflect.set(real, key, value),
+		has: (_target, key) => Reflect.has(real, key),
+		ownKeys: () => Reflect.ownKeys(real),
+		getOwnPropertyDescriptor: (_target, key) => {
+			const descriptor = Reflect.getOwnPropertyDescriptor(real, key);
+			return (
+				descriptor && { configurable: true, enumerable: descriptor.enumerable, writable: true, value: get(key) }
+			);
+		},
+		defineProperty: (_target, key, descriptor) => Reflect.defineProperty(real, key, descriptor),
+		deleteProperty: (_target, key) => Reflect.deleteProperty(real, key),
+		getPrototypeOf: () => Reflect.getPrototypeOf(real),
+	});
+}
+
+/** `name` of `real`, called as itself, with each read it makes seen by the loads whose graph has `modulePath`. */
+function trackedFsFunction(
+	real: object,
+	flavor: TrackedFsFlavor,
+	name: string,
+	modulePath: string,
+	original: FsFunction,
+): FsFunction {
+	const syncName = FS_READS[flavor][name];
+	const takesCallback = flavor === "fs" && !name.endsWith("Sync");
+	function trackedRead(...args: unknown[]): unknown {
+		const call = (callArgs: unknown[]): unknown =>
+			Reflect.apply(Reflect.get(real, name) as FsFunction, real, callArgs);
+		const readers = graphReadsByModule.get(modulePath);
+		if (!readers) return call(args);
+		const callback = takesCallback ? args.at(-1) : undefined;
+		const read = syncName && fsRead(syncName, typeof callback === "function" ? args.slice(0, -1) : args);
+		if (!read) {
+			for (const reads of readers) reads.untrack();
+			return call(args);
+		}
+		const done = beginReads(readers);
+		if (typeof callback === "function") {
+			return call([
+				...args.slice(0, -1),
+				function (this: unknown, ...results: unknown[]): unknown {
+					// `exists` calls back with its answer alone; the others with an error or their result.
+					const [first, value] = results;
+					done(
+						read,
+						name === "exists" ? fsReadDigest(first) : first ? fsFailureDigest(first) : fsReadDigest(value),
+					);
+					return Reflect.apply(callback as FsFunction, this, results);
+				},
+			]);
+		}
+		let result: unknown;
+		try {
+			result = call(args);
+		} catch (error) {
+			done(read, fsFailureDigest(error));
+			throw error;
+		}
+		if (flavor === "fs") {
+			done(read, fsReadDigest(result));
+			return result;
+		}
+		return (result as Promise<unknown>).then(
+			value => {
+				done(read, fsReadDigest(value));
+				return value;
+			},
+			(error: unknown) => {
+				done(read, fsFailureDigest(error));
+				throw error;
+			},
+		);
+	}
+	// What else the function carries (`realpathSync.native`, `util.promisify.custom`) stays the process's own.
+	for (const key of Reflect.ownKeys(original)) {
+		const descriptor = Reflect.getOwnPropertyDescriptor(original, key);
+		if (descriptor && key !== "length" && key !== "name" && key !== "prototype") {
+			Reflect.defineProperty(trackedRead, key, descriptor);
+		}
+	}
+	return trackedRead;
+}
+
+/** The ESM namespace of tracked fs `module`: each property as a named export, and `module` as the default. */
+function trackedFsNamespace(module: object): Record<string, unknown> {
+	const namespace: Record<string, unknown> = Object.create(null);
+	for (const key of Object.getOwnPropertyNames(module)) {
+		if (key !== "default") namespace[key] = Reflect.get(module, key);
+	}
+	namespace.default = module;
+	return namespace;
+}
+
+let isTrackedFsPluginInstalled = false;
+
+/** Serves each {@link trackedFsSpecifier} as its graph module's fs, to an `import` and a `require()` alike. */
+function installTrackedFsPlugin(): void {
+	if (isTrackedFsPluginInstalled) return;
+	isTrackedFsPluginInstalled = true;
+	Bun.plugin({
+		name: "omp:legacy-pi-fs",
+		setup(build) {
+			build.onResolve({ filter: /^omp-legacy-pi-fs:/, namespace: "file" }, args => ({
+				path: args.path.slice(TRACKED_FS_SCHEME.length),
+				namespace: TRACKED_FS_NAMESPACE,
+			}));
+			build.onLoad({ filter: /.*/, namespace: TRACKED_FS_NAMESPACE }, args => {
+				const separator = args.path.indexOf(":");
+				const flavor = args.path.slice(0, separator) as TrackedFsFlavor;
+				const module = trackedFsModules(decodeURIComponent(args.path.slice(separator + 1)))[flavor];
+				return { exports: trackedFsNamespace(module), loader: "object" };
+			});
+		},
+	});
+}
+
+/** The records of the loads whose graph has each module, by the module's path: a read the module makes is theirs. */
+const graphReadsByModule = new Map<string, Set<ExtensionGraphReads>>();
+
+/** Starts a read for each of `readers`: the result ends it with what it read. */
+function beginReads(readers: ReadonlySet<ExtensionGraphReads>): (read: FsRead, digest: string | undefined) => void {
+	const ends = [...readers].map(reads => reads.begin());
+	return (read, digest) => {
+		for (const end of ends) end(read, digest);
+	};
+}
+
+/**
+ * Graph CommonJS module `modulePath` requires `files[0]` (`files`: its resolved and real paths), which is no module of
+ * the graph, through `specifier`. For each reloading load whose graph has the module, the file is a read of its bytes,
+ * and the load's first `require()` of it reads it afresh, since the require cache keeps a file by path whichever load
+ * parsed it. A source module the walk did not resolve the require to (one a computed path names) runs outside the
+ * graph, where no read it makes is seen; one it did resolve it to is the host's, which stays. A native addon stays
+ * too: a process cannot unload one.
+ */
+function seeGraphRequire(
+	modulePath: string,
+	specifier: string,
+	files: readonly string[],
+	cache: NodeJS.Dict<NodeJS.Module>,
+): void {
+	const readers = graphReadsByModule.get(modulePath);
+	const file = files[0];
+	if (!readers || file === undefined || path.extname(file).toLowerCase() === NATIVE_ADDON_EXTENSION) return;
+	if (hasSourceModuleExtension(file)) {
+		const walked = extensionSynchronousSpecifierTargets.get(modulePath);
+		if ([...(walked?.values() ?? [])].includes(specifier)) return;
+		for (const reads of readers) reads.untrack();
+	}
+	const read: FsRead = {
+		key: `require\0${file}`,
+		again: () => {
+			try {
+				return contentDigest(nodeFs.readFileSync(file));
+			} catch (error) {
+				return fsFailureDigest(error);
+			}
+		},
+	};
+	const first = [...readers].some(reads => !reads.has(read.key));
+	beginReads(readers)(read, read.again());
+	if (first) for (const required of files) delete cache[required];
+}
+
+/** Source text naming a way to read files that no tracked fs sees: see {@link readsFilesUnseen}. */
+const UNSEEN_READ_API_SOURCE = /\bBun\s*\.\s*(?:file|mmap)\b|["']bun["']|\bcreateRequire\b|\bgetBuiltinModule\b/;
+/** A `require(` or `import(` whose argument is no lone string literal (nor a first one): a computed path. */
+const COMPUTED_SPECIFIER_SOURCE =
+	/\b(require|import)\s*\(\s*(?!(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`$\\]*`)\s*[,)])/g;
+
+/**
+ * Whether a module of `graph` reads files where no fs of the graph sees it: through Bun's own file API (`Bun.file`,
+ * `Bun.mmap`, the `bun` module), through an fs reached another way (`createRequire`, `process.getBuiltinModule`), or
+ * in a module loaded by an `import()` of a computed path, or by an ES module's `require()` of one, which the walk
+ * does not find (a graph CommonJS module's `require()` is the graph's own: {@link seeGraphRequire}). Read off the
+ * source text, so a mention in a comment counts too.
+ */
+function readsFilesUnseen(graph: ExtensionModuleGraph): boolean {
+	for (const [modulePath, source] of graph.modules) {
+		if (UNSEEN_READ_API_SOURCE.test(source)) return true;
+		for (const [, call] of source.matchAll(COMPUTED_SPECIFIER_SOURCE)) {
+			if (call === "import" || !graph.commonJsPaths.has(modulePath)) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * What one reloading load's graph read, for a later load of the same graph to decide whether it may reuse the load:
+ * each read a module of the graph made while the load ran, through its fs ({@link trackedFsModules}) or by a
+ * `require()` of a data file ({@link seeGraphRequire}), as a call that repeats it and the digest of what it gave. A
+ * read no call repeats (through a descriptor, a stream, a directory handle), a read starting after the load settled,
+ * and a graph that reads files where no fs sees it ({@link readsFilesUnseen}) leave the load unseen: no load reuses
+ * it. A read by code outside the graph (a host API the extension calls, a native addon, a child process) is not seen.
+ */
+class ExtensionGraphReads {
+	readonly #modules: readonly string[];
+	readonly #reads = new Map<string, { readonly again: () => string | undefined; readonly digest: string }>();
+	#running = 0;
+	#settled = false;
+	#unseen: boolean;
+
+	constructor(modules: Iterable<string>, unseen: boolean) {
+		this.#modules = [...modules];
+		this.#unseen = unseen;
+		for (const modulePath of this.#modules) {
+			let readers = graphReadsByModule.get(modulePath);
+			if (!readers) {
+				readers = new Set();
+				graphReadsByModule.set(modulePath, readers);
+			}
+			readers.add(this);
+		}
+	}
+
+	/** Starts a read: the result ends it with what it read. A read starting after the load settled is unseen. */
+	begin(): (read: FsRead, digest: string | undefined) => void {
+		if (this.#settled) {
+			this.#unseen = true;
+			return () => {};
+		}
+		this.#running++;
+		return (read, digest) => {
+			this.#running--;
+			const seen = this.#reads.get(read.key);
+			if (digest === undefined || (seen !== undefined && seen.digest !== digest)) this.#unseen = true;
+			else this.#reads.set(read.key, { again: read.again, digest });
+		};
+	}
+
+	/** Whether the load read what `key` names. */
+	has(key: string): boolean {
+		return this.#reads.has(key);
+	}
+
+	/** The load read what no later call repeats. */
+	untrack(): void {
+		this.#unseen = true;
+	}
+
+	/** The load settled: a read starting later is unseen. */
+	settle(): void {
+		this.#settled = true;
+	}
+
+	/** The load is no longer the one a later load may reuse: reads stop reaching this record. */
+	close(): void {
+		for (const modulePath of this.#modules) {
+			const readers = graphReadsByModule.get(modulePath);
+			readers?.delete(this);
+			if (readers?.size === 0) graphReadsByModule.delete(modulePath);
+		}
+	}
+
+	/** Whether a load of the same graph may reuse this one: every read was seen, has ended, and reads the same now. */
+	get current(): boolean {
+		if (this.#unseen || this.#running > 0) return false;
+		for (const { again, digest } of this.#reads.values()) {
+			if (again() !== digest) return false;
+		}
+		return true;
+	}
+}
+
+/**
+ * The last load of each entry with `reload` (by its real path): the fingerprint of the module graph it evaluated, the
+ * namespace it gave with the entry bytes it ran, and what its graph read. Bun keeps every module it evaluates for the
+ * life of the process, a `?mtime=` import being a module of its own, and nothing unloads one. So a load whose graph is
+ * unchanged, and finds every file that load read as it read it ({@link ExtensionGraphReads}), returns this load:
+ * evaluating it again for each session that loads the extension (an isolated subagent's, a revived one's in another
+ * directory) would keep one more copy of every module of the graph, and of its state, each time.
+ */
+const reloadedExtensionGraphs = new Map<
+	string,
+	{ fingerprint: string; load: Promise<ReloadedLegacyPiModule>; reads: ExtensionGraphReads }
+>();
 
 /**
  * What a load of `graph` evaluates, hashed: equal exactly when a load would run the same code on the same data.
@@ -3029,20 +3502,18 @@ async function extensionGraphFingerprint(graph: {
 	return { digest: hasher.digest("hex"), requiredDataFiles: [...requiredDataFiles].sort() };
 }
 
-/** Data files Bun's `require()` parses and caches by path. A native addon is not one: it is never loaded twice. */
-const REQUIRED_DATA_EXTENSIONS = [".json", ".jsonc", ".json5", ".toml", ".yaml", ".yml"] as const;
-
 /**
- * Drops `files`, data files the graph requires, from the process's `require` cache, so a load that evaluates the graph
- * again reads each of them afresh. An `import` carries the load's reload tag and so is a module of its own each load,
- * but a `require()` is keyed by the file's path alone: without this, a graph evaluated again for an edited settings
- * file it requires gets the settings it read first. A holder of the old value keeps it, as after a Node reload.
+ * Drops `files`, the files the graph requires that are no module of it, from the process's `require` cache, so a load
+ * that evaluates the graph again reads each of them afresh: a `require()` caches whatever it loads by the file's path
+ * alone (JSON, TOML, YAML, text, Markdown, any other file), where an `import` carries the load's reload tag and so is
+ * a module of its own each load. Without this, a graph evaluated again for an edited file it requires gets what it
+ * read first. A holder of the old value keeps it, as after a Node reload. A native addon (`.node`) stays: a process
+ * cannot unload one, so its first load is the one every later `require()` gets.
  */
 function forgetRequiredDataFiles(entryRealPath: string, files: readonly string[]): void {
 	const cache = createRequire(entryRealPath).cache;
 	for (const file of files) {
-		const extension = path.extname(file).toLowerCase();
-		if ((REQUIRED_DATA_EXTENSIONS as readonly string[]).includes(extension)) delete cache[file];
+		if (path.extname(file).toLowerCase() !== ".node") delete cache[file];
 	}
 }
 
@@ -3057,8 +3528,9 @@ function forgetRequiredDataFiles(entryRealPath: string, files: readonly string[]
  *
  * With `reload` (the default, through {@link reloadLegacyPiModule}), a call
  * evaluates the module graph again when a module of it, the target one of its
- * imports resolves to, or a data file it imports changed since the entry's
- * last load, so an edited extension is picked up; an unchanged graph gives the
+ * imports resolves to, a data file it imports, or a file its last load read
+ * changed since the entry's last load, so an edited extension (or asset) is
+ * picked up; an unchanged graph gives the
  * namespace of that load, so a process keeps one evaluation of each version of
  * an extension however many sessions load it. With `reload: false`
  * the entry and its relative imports keep their plain paths, so Bun evaluates
@@ -3089,8 +3561,9 @@ export interface ReloadedLegacyPiModule {
 /**
  * Load a legacy Pi extension module with `reload` (see {@link loadLegacyPiModule}) and return the entry bytes it ran,
  * so a caller can hash exactly the entry code that ran without reading the file a second time. The graph is
- * evaluated again only when what it evaluates changed since the entry's last load ({@link extensionGraphFingerprint});
- * otherwise this returns that load.
+ * evaluated again only when what it evaluates changed since the entry's last load ({@link extensionGraphFingerprint}),
+ * or a file that load read reads otherwise now or was read unseen ({@link ExtensionGraphReads}); otherwise this
+ * returns that load.
  *
  * @throws When the entry was not loaded from the bytes this load read, which no graph hook should allow.
  */
@@ -3101,18 +3574,30 @@ export async function reloadLegacyPiModule(resolvedPath: string): Promise<Reload
 	if (!graph.modules.has(entryRealPath)) return importReloadedGraph(entryRealPath, graph);
 	const { digest: fingerprint, requiredDataFiles } = await extensionGraphFingerprint(graph);
 	const last = reloadedExtensionGraphs.get(entryRealPath);
-	if (last?.fingerprint === fingerprint) return last.load;
+	if (last?.fingerprint === fingerprint && last.reads.current) return last.load;
 	forgetRequiredDataFiles(entryRealPath, requiredDataFiles);
+	last?.reads.close();
+	// Watching before the import starts, so every read the evaluation makes is the load's. A module the graph requires
+	// outside it (a CommonJS file an ES module requires) runs where no read is seen.
+	const reads = new ExtensionGraphReads(
+		graph.modules.keys(),
+		requiredDataFiles.some(hasSourceModuleExtension) || readsFilesUnseen(graph),
+	);
 	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents
 	// starting together) share this one evaluation.
 	const load = importReloadedGraph(entryRealPath, graph);
-	reloadedExtensionGraphs.set(entryRealPath, { fingerprint, load });
-	// A failed load is not kept, so the next load imports the graph again.
-	load.catch(() => {
-		if (reloadedExtensionGraphs.get(entryRealPath)?.load === load) {
-			reloadedExtensionGraphs.delete(entryRealPath);
-		}
-	});
+	reloadedExtensionGraphs.set(entryRealPath, { fingerprint, load, reads });
+	load.then(
+		() => reads.settle(),
+		() => {
+			reads.settle();
+			// A failed load is not kept, so the next load imports the graph again.
+			if (reloadedExtensionGraphs.get(entryRealPath)?.load === load) {
+				reads.close();
+				reloadedExtensionGraphs.delete(entryRealPath);
+			}
+		},
+	);
 	return load;
 }
 
