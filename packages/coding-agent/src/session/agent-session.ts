@@ -454,6 +454,8 @@ import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice"
 import { installModelCooldownGuard } from "./model-cooldown-guard";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
+	type CoolingRoute,
+	describeCooldownWait,
 	keylessServing,
 	ModelCooldownError,
 	ModelRouter,
@@ -1483,6 +1485,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * end; a run that starts takes them at its own polls.
 	 */
 	#routeStopped = false;
+	/**
+	 * The cooldown (route and end) a wait notice last named ({@link #noticeRouteWait}), and the run that named it, by
+	 * the run's abort signal (held weakly): another run names the cooldown it waits for again.
+	 */
+	#routeWaitNamed: { cooling: string; run: WeakRef<AbortSignal> } | undefined;
 	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
 	#routeFromEditMode: EditModeSetting | undefined;
 	/** Why the run's hook passed over the routes before the one it chose: the route change's reason. */
@@ -5609,6 +5616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#routePassReason = answer.passedOver;
 					return this.#routeChoice(answer.candidate, serving);
 				case "wait":
+					this.#noticeRouteWait(answer.cooling, signal);
 					return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
 				case "blocked":
 					return this.#blockRun(this.#router.stopFor(answer.cooling));
@@ -5637,6 +5645,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#blockRun(stop: AgentRouteStop): AgentRouteChoice {
 		this.emitNotice("error", stop.reason, "model-router");
 		return { blocked: stop };
+	}
+
+	/**
+	 * The route hook's answer that makes the run of `signal` wait for `cooling`: the `model-router` warning and a warn
+	 * line name the route, the cause and the end, once for each cooldown the run waits for. The agent loop asks the
+	 * hook again after each sleep, so a look that finds the same cooldown (the wall clock behind the monotonic one)
+	 * says nothing, and a cooldown another failure renewed or replaced is named again with its own end.
+	 */
+	#noticeRouteWait(cooling: CoolingRoute, signal: AbortSignal): void {
+		const named = `${cooling.route}@${cooling.untilMs}`;
+		const last = this.#routeWaitNamed;
+		if (last?.cooling === named && last.run.deref() === signal) return;
+		this.#routeWaitNamed = { cooling: named, run: new WeakRef(signal) };
+		this.emitNotice("warning", describeCooldownWait(cooling), "model-router");
+		logger.warn("Run waits for a cooling model route", {
+			sessionId: this.sessionManager.getSessionId(),
+			route: cooling.route,
+			cause: cooling.cause,
+			until: new Date(cooling.untilMs).toISOString(),
+			waitMs: Math.max(0, cooling.untilMs - Date.now()),
+		});
 	}
 
 	/**

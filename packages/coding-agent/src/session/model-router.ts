@@ -165,6 +165,15 @@ export function describeCooldown(cooling: CoolingRoute, boundMs: number): string
 }
 
 /**
+ * The text a run that waits for `cooling` shows while it waits: it names that cooldown, its cause and its end, and
+ * says that input sent meanwhile waits with the turn.
+ */
+export function describeCooldownWait(cooling: CoolingRoute): string {
+	const cause = cooling.cause ? ` (${cooling.cause})` : "";
+	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, so the turn waits and sends its request then. Messages sent to this session meanwhile wait with it.`;
+}
+
+/**
  * The stop of a turn no route may serve and none cooling ({@link AgentRouteStop} `no_route`): not retryable, naming
  * `requested`, the model the turn asked for. The run's route hook ends a run with it when every candidate is above
  * the effort cap or held back by the turn's own tests, and when the usage check before the run refused it under the
