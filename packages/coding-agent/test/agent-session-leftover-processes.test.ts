@@ -122,10 +122,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 			extensionRunner?: ExtensionRunner;
 			asyncJobManager?: AsyncJobManager;
+			settings?: Readonly<Record<string, unknown>>;
 		} = {},
 	) {
 		const manager = SessionManager.inMemory(harness.cwd);
-		const settings = Settings.isolated({ "todo.enabled": false });
+		const settings = Settings.isolated({ "todo.enabled": false, ...options.settings });
 		const toolSession: ToolSession = {
 			cwd: harness.cwd,
 			settings,
@@ -266,6 +267,41 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			await session.dispose();
 			expect(scan).not.toHaveBeenCalled();
 			expect(Object.values(leftovers).every(alive)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it.each([undefined, "sub"] as const)(
+		"never scans, reminds or reaps on an interactive host with bash.reapBackground off (%s)",
+		async agentKind => {
+			const session = createSession({ agentKind, settings: { "bash.reapBackground": false } });
+			const leftovers = await spawnLeftovers();
+			const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync");
+
+			expect(await stopTurn(session)).toEqual([]);
+			await session.dispose();
+			expect(scan).not.toHaveBeenCalled();
+			expect(Object.values(leftovers).every(alive)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it.each([undefined, true])(
+		"scans, reminds and reaps with bash.reapBackground %p",
+		async reapBackground => {
+			const session = createSession(
+				reapBackground === undefined ? {} : { settings: { "bash.reapBackground": reapBackground } },
+			);
+			await runTagged("/bin/sleep 307 >/dev/null 2>&1 &");
+			const leftover = await pidOf("/bin/sleep 307");
+			const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync");
+
+			const [reminder, ...rest] = await stopTurn(session);
+			expect(rest).toEqual([]);
+			expect(reminder).toContain(`pid ${leftover} (&,`);
+			await session.dispose();
+			expect(scan).toHaveBeenCalled();
+			await waitFor(() => !alive(leftover), "the unregistered leftover to die");
 		},
 		SLOW_ROW_TIMEOUT_MS,
 	);

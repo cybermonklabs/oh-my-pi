@@ -141,6 +141,19 @@ export const cfgBashAllowCompoundCommands = register({
 	},
 });
 
+export const cfgBashReapBackground = register({
+	id: "bash.reapBackground",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Reap Background Processes",
+		description:
+			"On an interactive host, remind the agent about processes its bash calls left running (`cmd &`, `nohup`) when it stops, and kill those not registered as services at session end. Off: no process scan, reminder or kill",
+	},
+});
+
 export const cfgBashGitGuard = register({
 	id: "bash.gitGuard",
 	type: "boolean",
