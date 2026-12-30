@@ -554,6 +554,18 @@ describe("AgentSession retry delay cap", () => {
 			delay: 30_000,
 		},
 		{
+			// No provider asked for this wait, so it must not end the turn as a stated one over the cap does.
+			name: "retry.maxDelayMs for a rate limit whose guessed backoff is longer",
+			error: () => "429 Rate limit exceeded, too many requests",
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 10_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			delay: 10_000,
+		},
+		{
 			name: "the 45-75s backoff for a hintless Google MODEL_CAPACITY_EXHAUSTED 429",
 			error: () =>
 				`429 ${JSON.stringify({
