@@ -7,7 +7,8 @@ Writes one line: "reaches <path>: sha256 <digest> (run by <route>), <n> features
 
 What runs must be what was hashed. The file is opened once, without following a link (O_NOFOLLOW)
 and without waiting for a writer (O_NONBLOCK), and fstat must call it a regular file with an
-execute bit for this user's class, as the kernel decides for an exec of the path (may_run).
+execute permission for this user, as the kernel answers it for the path: access(X_OK), on a mount
+without noexec.
 Its bytes are copied into a memfd that is then sealed against writes, growth,
 shrinking and further seals (F_SEAL_WRITE, F_SEAL_GROW, F_SEAL_SHRINK, F_SEAL_SEAL). The digest is
 taken from the sealed bytes, and the program run is that memfd, by execveat(AT_EMPTY_PATH), else
@@ -49,7 +50,6 @@ import time
 # hold each of these: a list of two words, one of them the marker, is no obash feature list.
 MARKERS = ("trap", "kill", "job-control")
 BOUND = 20
-SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 
 
 def run_it(program, fd):
@@ -149,7 +149,10 @@ def digest_of(fd):
 def sealed_copy(fd):
     """A memfd holding the bytes of fd, sealed against writes, growth, shrinking and further seals.
     It is not close-on-exec, so a script's interpreter can read it as /dev/fd/N. Raises OSError where
-    the kernel has no memfd or no seals."""
+    the kernel, or this Python, has no memfd or no seals: the caller then takes the fallback route."""
+    if not hasattr(os, "memfd_create") or not hasattr(fcntl, "F_ADD_SEALS"):
+        raise OSError(38, "this Python has no memfd_create or no file seals")
+    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
     m = os.memfd_create("obash", os.MFD_ALLOW_SEALING)
     try:
         off = 0
@@ -161,8 +164,8 @@ def sealed_copy(fd):
             while view:
                 view = view[os.write(m, view):]
             off += len(block)
-        fcntl.fcntl(m, fcntl.F_ADD_SEALS, SEALS)
-        if fcntl.fcntl(m, fcntl.F_GET_SEALS) & SEALS != SEALS:
+        fcntl.fcntl(m, fcntl.F_ADD_SEALS, seals)
+        if fcntl.fcntl(m, fcntl.F_GET_SEALS) & seals != seals:
             raise OSError(0, "the seals did not hold")
     except OSError:
         os.close(m)
@@ -187,7 +190,9 @@ def may_run(st, uid, gid, groups, overflow=(65534, 65534)):
     unmapped id reads as the overflow id); anyone else, and root over an unmapped file, is judged by the
     one class the kernel picks: the owner's when the caller owns the file, else the group's when the
     caller is in the file's group, else other's. That class must hold an execute bit. The sealed copy
-    has a mode of its own, so this keeps its reading to what a direct exec of the path may run."""
+    has a mode of its own. The probe credits by the kernel's own answer (access(X_OK) and the mount's
+    ST_NOEXEC, in reading_fd); this is the model of that answer, and the selftest checks the two agree
+    on every mode a test directory can make."""
     mode = st.st_mode
     if uid == 0 and st.st_uid != overflow[0] and st.st_gid != overflow[1]:
         return bool(mode & 0o111)
@@ -239,24 +244,36 @@ def reading(path, want):
     except OSError as e:
         return f"the kernel refused it: {e}"
     try:
-        return reading_fd(fd, want)
+        return reading_fd(fd, want, path)
     finally:
         os.close(fd)
 
 
-def reading_fd(fd, want):
+def reading_fd(fd, want, path):
     first = os.fstat(fd)  # the first sample, before any byte is read
     if not stat_is_regular(first.st_mode):
         # Before any read: open() on a directory succeeds, and reading one raises instead of
         # giving a reading, so the kind is read from the descriptor itself first.
         return f"it is no regular file (mode {oct(first.st_mode)})"
+    # Both routes: neither the sealed copy nor the file's descriptor is a reading of a path this user
+    # may not exec. The kernel answers that: access(X_OK) as this user (its class rule, capabilities
+    # and namespace mapping; may_run is the model of it the selftest checks), and the mount of the
+    # opened file must not be noexec. The path must still name the opened file after the question.
     uid, gid = os.geteuid(), os.getegid()
-    if not may_run(first, uid, gid, set(os.getgroups()), overflow_ids()):
-        # Both routes: neither the sealed copy nor the file's descriptor is a reading of a path
-        # this user may not exec (a mode-0655 file is refused to its owner, EACCES).
+    try:
+        allowed = os.access(path, os.X_OK, effective_ids=os.access in os.supports_effective_ids)
+        now = os.stat(path, follow_symlinks=False)
+        noexec = bool(os.fstatvfs(fd).f_flag & os.ST_NOEXEC)
+    except OSError as e:
+        return f"this user's exec of the path could not be checked: {e}"
+    if (now.st_dev, now.st_ino) != (first.st_dev, first.st_ino):
+        return (f"the path no longer holds the file that was opened: device {now.st_dev} inode {now.st_ino}, "
+                f"the opened file is device {first.st_dev} inode {first.st_ino}")
+    if noexec:
+        return "it is on a noexec mount: the kernel refuses an exec of the path, so no copy of it is a reading"
+    if not allowed:
         return (f"this user may not run it: mode {oct(first.st_mode & 0o7777)}, owner {first.st_uid}:{first.st_gid}, "
-                f"and this process is {uid}:{gid}; the kernel refuses a direct exec of the path, so no copy of it "
-                f"is a reading")
+                f"and this process is {uid}:{gid}; access(X_OK) refuses the path, so no copy of it is a reading")
     if not want:
         # An empty expected digest used to skip the comparison, so a leg whose sha256sum failed
         # read "reaches" for any file at that path and pc.py credited a PASS.
@@ -309,9 +326,10 @@ def stat_is_regular(mode):
 def selftest():
     """The probe's own rows, on stand-in obash scripts (REAL and EVIL, the same size, each naming
     itself as its last feature) in a directory of its own. Each row has its control."""
-    global run_fd, run_it, identity, sealed_copy, BOUND
-    real = {"run_fd": run_fd, "run_it": run_it, "identity": identity, "sealed_copy": sealed_copy, "BOUND": BOUND}
-    real_fstat = os.fstat
+    global run_fd, run_it, identity, sealed_copy, BOUND, digest_of
+    real = {"run_fd": run_fd, "run_it": run_it, "identity": identity, "sealed_copy": sealed_copy, "BOUND": BOUND,
+            "digest_of": digest_of}
+    real_fstat, real_fstatvfs, real_memfd = os.fstat, os.fstatvfs, getattr(os, "memfd_create", None)
 
     def stand_in(name):
         return ("#!/bin/sh\n"
@@ -367,6 +385,48 @@ def selftest():
                 put(good)
             return st
 
+        tick = {"ctime": 0, "edited": False}
+
+        class Ticked:
+            """A stat whose ctime is the tick of the last write in a two-tick model: the first sample
+            reads tick 0, and the edit and its revert both land in tick 1."""
+            def __init__(self, st):
+                self.st_dev, self.st_ino, self.st_size, self.st_mode = st.st_dev, st.st_ino, st.st_size, st.st_mode
+                self.st_uid, self.st_gid, self.st_ctime_ns = st.st_uid, st.st_gid, tick["ctime"]
+
+        def fstat_ticks(fd):
+            return Ticked(real_fstat(fd))
+
+        def digest_then_edit(fd):
+            # The two-tick case: EVIL lands just after the first hash and is put back after the run,
+            # before the second hash, both inside tick 1. A baseline taken after the first hash sees
+            # tick 1 both times; the first sample, before the hash, read tick 0.
+            got_ = real["digest_of"](fd)
+            if tick["arm"] and not tick["edited"]:
+                put(bad_text)
+                tick["ctime"], tick["edited"] = 1, True
+            return got_
+
+        def run_it_then_revert(program, fd):
+            try:
+                return real["run_it"](program, fd)
+            finally:
+                if tick["edited"]:
+                    put(good)
+
+        def run_fd_then_revert(fd):
+            # The same revert on the execveat route, so the row reads one model whichever route runs.
+            try:
+                return real["run_fd"](fd)
+            finally:
+                if tick["edited"]:
+                    put(good)
+
+        def noexec_mount(fd):
+            class V:
+                f_flag = os.ST_NOEXEC
+            return V()
+
         cases = (
             ("the sealed copy reaches the stand-in (the control)", {}, {}, "reaches (run by sealed copy by execveat) real"),
             ("with neither descriptor route the name route gives no reading, and the line names it",
@@ -390,12 +450,32 @@ def selftest():
              {"mode": 0o655}, {}, "this user may not run it: mode 0o655"),
             ("  its control: mode 0755 reaches", {"mode": 0o755}, {}, "reaches (run by sealed copy by execveat) real"),
             ("  its control: mode 0644 is refused", {"mode": 0o644}, {}, "refused"),
+            ("a noexec mount: the kernel refuses an exec of the path, so the sealed copy is no reading",
+             {"fstatvfs": noexec_mount}, {}, "it is on a noexec mount"),
+            ("two ticks, no sealed copy: an edit after the first hash put back before the second, in one tick, is no reach of EVIL",
+             {"sealed_copy": no_seal, "ticks": True, "arm": True, "digest_of": digest_then_edit, "run_it": run_it_then_revert,
+              "run_fd": run_fd_then_revert}, {},
+             "the file changed while it ran"),
+            ("  its control: the same two-tick model and no edit reaches",
+             {"sealed_copy": no_seal, "ticks": True, "arm": False, "digest_of": digest_then_edit, "run_it": run_it_then_revert,
+              "run_fd": run_fd_then_revert}, {},
+             "reaches (run by descriptor by /proc; no sealed copy: [Errno 22] no seals for this row) real"),
+            ("a Python with no memfd_create takes the file's descriptor, and says why",
+             {"no_memfd": True}, {}, "reaches (run by descriptor by /proc; no sealed copy: [Errno 38] this Python has no memfd_create"),
         )
         for name, patch, env, want in cases:
             put(good)
             os.chmod(prog, patch.get("mode", 0o755))
             run_fd = swapped(real["run_fd"]) if patch.get("run_fd") == "swap" else patch.get("run_fd", real["run_fd"])
             run_it = swapped(real["run_it"]) if patch.get("run_it") == "swap" else patch.get("run_it", real["run_it"])
+            digest_of = patch.get("digest_of", real["digest_of"])
+            tick.update(ctime=0, edited=False, arm=patch.get("arm", False))
+            if patch.get("ticks"):
+                os.fstat = fstat_ticks
+            if "fstatvfs" in patch:
+                os.fstatvfs = patch["fstatvfs"]
+            if patch.get("no_memfd") and real_memfd is not None:
+                del os.memfd_create
             identity = patch.get("identity", real["identity"])
             sealed_copy = patch.get("sealed_copy", real["sealed_copy"])
             BOUND = patch.get("BOUND", real["BOUND"])
@@ -406,11 +486,16 @@ def selftest():
             started = time.monotonic()
             try:
                 got = reading(prog, digest)
+            except Exception as e:  # noqa: BLE001 - a probe that raises is a red row, never a stopped selftest
+                got = f"raised {type(e).__name__}: {e}"
             finally:
-                os.fstat = real_fstat
+                os.fstat, os.fstatvfs = real_fstat, real_fstatvfs
+                if real_memfd is not None:
+                    os.memfd_create = real_memfd
                 for k in env:
                     os.environ.pop(k, None)
-                run_fd, run_it, identity, sealed_copy, BOUND = (real[k] for k in ("run_fd", "run_it", "identity", "sealed_copy", "BOUND"))
+                run_fd, run_it, identity, sealed_copy, BOUND, digest_of = (
+                    real[k] for k in ("run_fd", "run_it", "identity", "sealed_copy", "BOUND", "digest_of"))
             took = time.monotonic() - started
             text = got if isinstance(got, str) else f"reaches (run by {got[3]}) {got[2][-1]}"
             ok = (isinstance(got, str) if want == "refused" else text.startswith(want)) and took < 8  # the stalled child sleeps 10 s
@@ -437,6 +522,37 @@ def selftest():
     print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: the exec rule picks one class (owner, else group, else other), and "
           f"root needs any execute bit over a mapped owner: {rule}")
     rows.append(ok)
+    # may_run with the mount's noexec against access(X_OK), on files of this user in the test directory and,
+    # where this host has one this user can write, on a noexec mount.
+    dirs = [tempfile.gettempdir()]
+    for line in open("/proc/mounts"):
+        f = line.split()
+        if len(f) > 3 and f[2] == "tmpfs" and "noexec" in f[3].split(",") and os.access(f[1], os.W_OK | os.X_OK):
+            dirs.append(f[1])
+            break
+    disagree, seen = [], 0
+    for base in dirs:
+        with tempfile.TemporaryDirectory(dir=base) as tmp2:
+            f = os.path.join(tmp2, "x")
+            open(f, "w").close()
+            fd = os.open(f, os.O_RDONLY)
+            try:
+                for mode in (0o755, 0o655, 0o644, 0o711, 0o700, 0o100, 0o010, 0o001, 0o610, 0o501):
+                    os.chmod(f, mode)
+                    model = may_run(os.fstat(fd), os.geteuid(), os.getegid(), set(os.getgroups()), overflow_ids()) and \
+                        not os.fstatvfs(fd).f_flag & os.ST_NOEXEC
+                    seen += 1
+                    if model != os.access(f, os.X_OK):
+                        disagree.append((base, oct(mode), model))
+            finally:
+                os.close(fd)
+    ok = not disagree and seen > 0
+    where = (f"and a noexec mount, {dirs[1]}" if len(dirs) > 1 else
+             "and no noexec mount: none here this user can write (the noexec row above reads the refusal)")
+    print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: may_run, with the mount's noexec, agrees with access(X_OK) on "
+          f"{seen} files in {dirs[0]} {where}: disagreements {disagree}")
+    rows.append(ok)
+    return 0 if all(rows) else 1
     return 0 if all(rows) else 1
 
 

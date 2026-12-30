@@ -45,10 +45,13 @@ mkdir -p "$home" "$tmp"
 # only in a user namespace where the file's owner is mapped, so root in a namespace of its own
 # (`unshare --user --map-root-user`, where process_shell and zsh_mod_watch start their shells)
 # could not search /home/runner, and its exec of a test binary failed with "Permission denied"
-# (run 52430404607). The REACH line names each directory above obash, its mode and its owner, and
-# whether WHO, as root of a user namespace of its own, runs obash there. The probe runs obash
-# from the bytes it hashed (below) under a bound of its own (20 s, held until the child is
-# reaped: one that stays alive is killed at the bound), and reads
+# (run 52430404607). The REACH line names each directory above obash, its mode and its owner.
+# It then reads whether WHO, as root of a user namespace of its own, may exec obash there (the
+# kernel's access(X_OK) for the path, on a mount without noexec), and what obash answers. What runs
+# is not the path: it is a sealed copy of the bytes the probe hashed (below), or, where the kernel
+# or Python has no seals, the file's own descriptor between two hashes. It runs under a bound of
+# its own (20 s, held until the child is reaped: one that stays alive is killed at the bound). The
+# probe reads
 # "reaches" only when it exits 0 and prints the feature list obash answers `--supported` with
 # (its own flag, which no other shell has; a JSON array holding "job-control"). A version line
 # proved too little: a GNU bash placed at this path answers `--version` with one, so the reading

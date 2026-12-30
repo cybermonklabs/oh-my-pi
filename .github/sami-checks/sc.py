@@ -4524,9 +4524,9 @@ def selftest():
     # with its control.
     probe_rows = subprocess.run([sys.executable, os.path.join(os.path.dirname(sc_self), "reach-probe.py"), "--selftest"],
                                 capture_output=True, text=True, timeout=300)
-    check("reach-probe.py --selftest: fourteen rows, none red",
+    check("reach-probe.py --selftest: nineteen rows, none red",
           (probe_rows.returncode, probe_rows.stdout.count(" reach-probe: "), "MISMATCH" in probe_rows.stdout),
-          (0, 14, False))
+          (0, 19, False))
     # gvisor-run.sh's digest, end to end: the set part of one gVisor job as root, from the REACH
     # probe to the unit records, run here outside a sandbox (SC_GV_ROOT holds its /sc and
     # /scratch). Four runs: no build.env in /sc/meta, an empty obash_sha256, another file's digest,
