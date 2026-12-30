@@ -828,6 +828,14 @@ class CodexStreamRuntime {
 	 * call items omit `id`; these still carry `output_index` on deltas/done.
 	 */
 	openItemsByOutputIndex = new Map<number, CodexOpenItem>();
+	/** Item ids and call ids of tool calls that closed: an item that names one binds to no other call. */
+	closedToolCallKeys = new Set<string>();
+	/**
+	 * Set when routing cannot tell which call a tool call's item belongs to: its ids name two open calls, or
+	 * name no call at the output index of a call that owns an id. Then no call of the turn runs: it ends at
+	 * `length`.
+	 */
+	keysDisagree = false;
 	/**
 	 * Most recently added open item for events that omit both `item_id` and
 	 * `output_index`. Always tracks the latest `output_item.added`, including
@@ -878,6 +886,8 @@ class CodexStreamRuntime {
 		this.nativeOutputItems.length = 0;
 		this.nativeOutputEntries.length = 0;
 		this.pendingSummaryDeltas.clear();
+		this.closedToolCallKeys.clear();
+		this.keysDisagree = false;
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -911,6 +921,19 @@ class CodexStreamRuntime {
 		if (outputIndex !== undefined) return this.openItemsByOutputIndex.get(outputIndex) ?? null;
 		return this.currentEntry;
 	}
+	/** Whether an open tool call owns an id: its item opened with an item id or a call id. */
+	ownsAnId(entry: CodexOpenItem): boolean {
+		return (
+			!!entry.itemId || ("call_id" in entry.item && typeof entry.item.call_id === "string" && !!entry.item.call_id)
+		);
+	}
+	/** The open tool call whose item carries `callId`. */
+	openToolCallByCallId(callId: string): CodexOpenItem | undefined {
+		for (const entry of new Set([...this.openItems.values(), ...this.openItemsByOutputIndex.values()])) {
+			if (entry.block?.type === "toolCall" && "call_id" in entry.item && entry.item.call_id === callId) return entry;
+		}
+		return undefined;
+	}
 	queueSummaryDelta(entry: CodexOpenItem | null | undefined, delta: string): void {
 		if (entry?.block?.type !== "thinking" || delta.length === 0) return;
 		const pending = this.pendingSummaryDeltas.get(entry) ?? [];
@@ -927,6 +950,12 @@ class CodexStreamRuntime {
 
 	closeOpenItem(entry: CodexOpenItem | null | undefined): void {
 		if (!entry) return;
+		if (entry.block?.type === "toolCall") {
+			if (entry.itemId) this.closedToolCallKeys.add(entry.itemId);
+			if ("call_id" in entry.item && typeof entry.item.call_id === "string" && entry.item.call_id) {
+				this.closedToolCallKeys.add(entry.item.call_id);
+			}
+		}
 		if (entry.itemId) this.openItems.delete(entry.itemId);
 		if (entry.outputIndex !== undefined) this.openItemsByOutputIndex.delete(entry.outputIndex);
 		if (this.currentEntry === entry) {
@@ -2664,8 +2693,46 @@ class CodexStreamProcessor {
 		// most-recently-added block may belong to a sibling (#2619). Some Codex
 		// function/custom tool items omit `id`; in that case `output_index` still
 		// routes `output_item.done` to the block that received `output_item.added`.
+		// A tool call's item binds to the call its id or call id names, whatever its
+		// output index says. Ids that name only a closed call, two open calls, or no
+		// call at the output index of a call that owns an id bind to none: no other
+		// call takes the item, no second call starts, and native history keeps no
+		// second item with the call's ids. In the last two cases routing cannot tell
+		// which call the item belongs to, so no call of the turn runs.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
-		const entry = (itemId ? runtime.openItems.get(itemId) : null) ?? runtime.openItemForEvent(rawEvent);
+		const callId = "call_id" in item && typeof item.call_id === "string" ? item.call_id : "";
+		const byId = itemId ? runtime.openItems.get(itemId) : undefined;
+		const byCallId = callId ? runtime.openToolCallByCallId(callId) : undefined;
+		if (byId && byCallId && byId !== byCallId) {
+			runtime.keysDisagree = true;
+			logger.warn(
+				"[codex] a tool call item's ids name two open calls; no tool call of the turn runs, and the turn ends at length",
+				{ itemId, callId },
+			);
+			return;
+		}
+		if (!byId && !byCallId) {
+			if (runtime.closedToolCallKeys.has(itemId) || runtime.closedToolCallKeys.has(callId)) return;
+			const outputIndex =
+				typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
+					? Math.trunc(rawEvent.output_index)
+					: undefined;
+			const holder = outputIndex === undefined ? undefined : runtime.openItemsByOutputIndex.get(outputIndex);
+			if (
+				"call_id" in item &&
+				(itemId || callId) &&
+				holder?.block?.type === "toolCall" &&
+				runtime.ownsAnId(holder)
+			) {
+				runtime.keysDisagree = true;
+				logger.warn(
+					"[codex] a tool call item's ids name no call, at the output index of a call that owns an id; no tool call of the turn runs, and the turn ends at length",
+					{ itemId, callId, outputIndex },
+				);
+				return;
+			}
+		}
+		const entry = byId ?? byCallId ?? runtime.openItemForEvent(rawEvent);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
 		else runtime.nativeOutputItems.push(nativeOutputItem);
@@ -2718,6 +2785,7 @@ class CodexStreamProcessor {
 		 */
 		const endToolCall = (toolCall: ToolCall, index: number): void => {
 			runtime.closeOpenItem(entry);
+			for (const key of [itemId, callId]) if (key) runtime.closedToolCallKeys.add(key);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
 		};
@@ -2925,6 +2993,7 @@ class CodexStreamProcessor {
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
 			shouldPromoteIncompleteToolUse,
+			runtime.keysDisagree,
 		);
 	}
 

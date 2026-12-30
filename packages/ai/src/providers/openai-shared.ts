@@ -4181,6 +4181,12 @@ export async function processResponsesStream<TApi extends Api>(
 	const openItemsByOutputIndex = new Map<number, StreamingItem>();
 	const openItemsByItemId = new Map<string, StreamingItem>();
 	const openItemsByPrefixedCallId = new Map<string, StreamingItem>();
+	// The keys (item id, call id, `fc_` and call id) of tool calls that closed: an event or item that names
+	// one belongs to a call that already ended, and binds to no other call.
+	const closedToolCallKeys = new Set<string>();
+	// Set when routing cannot tell which call an event or item belongs to: its ids name two calls, or name no
+	// call at the output index of a call that owns an id. Then no call of the turn runs: it ends at `length`.
+	let keysDisagree = false;
 	let lastOpenItem: StreamingItem | null = null;
 	const openItemsInOrder: StreamingItem[] = [];
 
@@ -4275,31 +4281,93 @@ export async function processResponsesStream<TApi extends Api>(
 	};
 
 	let identifierlessFunctionDeltaTarget: StreamingItem | undefined;
+	// Calls whose arguments `.done` named no item while two or more calls were open.
+	const keylessArgumentsDone = new Set<StreamingToolCallBlock>();
 
+	/** Whether an open item owns an id: an item id, a call id, or `fc_` and a call id it was registered by. */
+	const ownsAnId = (entry: StreamingItem): boolean => {
+		for (const keyed of [openItemsByItemId, openItemsByPrefixedCallId]) {
+			for (const open of keyed.values()) if (open === entry) return true;
+		}
+		return false;
+	};
+	/**
+	 * Binds a tool-call argument event to the open call its `item_id` names (an item id, a call id, or `fc_`
+	 * and a call id), whatever its `output_index` says; an `item_id` that names a closed call binds to none.
+	 * Only an event whose `item_id` names no call, or that has none, routes by `output_index`.
+	 */
 	const lookupOpenToolCallAlias = (
 		event: { output_index?: number; item_id?: string },
 		type: "function_call" | "custom_tool_call",
 	): StreamingItem | undefined => {
-		if (typeof event.output_index === "number") {
-			const byOutputIndex = openItemsByOutputIndex.get(event.output_index);
-			if (byOutputIndex) return byOutputIndex;
-			// A lossy host (llama.cpp/Ollama, issue #2015) can omit `output_index` on
-			// `output_item.added` while still stamping the spec-required field on the
-			// delta. The index was never registered, so fall through to the prefixed
-			// alias / exact item-id maps instead of dropping to `lastOpenItem`.
-		}
 		if (event.item_id) {
 			// Prefixed call-id aliases share the same wire namespace as real call ids.
 			// Argument/input events can use the prefixed form, while final
 			// output_item.done events below use exact call ids; keep aliases in a
 			// separate map so a real `call_id: "fc_x"` cannot overwrite the alias
-			// for `call_id: "x"`.
-			const alias = openItemsByPrefixedCallId.get(event.item_id);
-			if (alias?.item.type === type) return alias;
+			// for `call_id: "x"`. When one call has the id as its own id and another
+			// as its alias, the call at the event's output index takes it; with
+			// neither there, the alias does.
 			const exact = openItemsByItemId.get(event.item_id);
-			if (exact) return exact;
+			const alias = openItemsByPrefixedCallId.get(event.item_id);
+			const aliased = alias?.item.type === type ? alias : undefined;
+			const atIndex =
+				typeof event.output_index === "number" ? openItemsByOutputIndex.get(event.output_index) : undefined;
+			const named = exact && aliased && exact !== aliased && atIndex === exact ? exact : (aliased ?? exact);
+			if (named) return named;
+			if (closedToolCallKeys.has(event.item_id)) return undefined;
 		}
 		return lookupOpenItem(event);
+	};
+	/** Routing cannot tell which call a tool call item belongs to: no call of the turn runs, and the turn ends at `length`. */
+	const routingDisagrees = (
+		why: string,
+		ids: readonly (string | null | undefined)[],
+		itemKey: { output_index?: number },
+	): null => {
+		keysDisagree = true;
+		logger.warn(`${output.provider}: ${why}; no tool call of the turn runs, and the turn ends at length`, {
+			ids: ids.filter(id => id),
+			outputIndex: itemKey.output_index,
+		});
+		return null;
+	};
+	/**
+	 * The open call a tool call's output item binds to: the call its `id` or `call_id` names (literally, or as
+	 * `fc_` and a call id), whatever its `output_index` says. `null` when no call takes the item, and no second
+	 * call starts: its ids name only a closed call, name two open calls, or name no call at the output index
+	 * of a call that owns an id (a call the host never added, or a call whose ids changed). In the last two
+	 * cases routing cannot tell which call the item belongs to, so no call of the turn runs. An item whose ids
+	 * name no call reaches, by `itemKey`, only a call that owns no id, or starts a call (a lossy host that
+	 * dropped `output_item.added`).
+	 */
+	const lookupToolCallItem = (
+		ids: readonly (string | null | undefined)[],
+		itemKey: { output_index?: number; item_id?: string },
+	): StreamingItem | null | undefined => {
+		let named: StreamingItem | undefined;
+		for (const id of ids) {
+			if (!id) continue;
+			const literal = openItemsByItemId.get(id);
+			const open = literal?.block.type === "toolCall" ? literal : openItemsByPrefixedCallId.get(id);
+			if (open?.block.type !== "toolCall") continue;
+			if (named && named !== open) {
+				return routingDisagrees("a tool call item's ids name two open calls", ids, itemKey);
+			}
+			named = open;
+		}
+		if (named) return named;
+		if (ids.some(id => id && closedToolCallKeys.has(id))) return null;
+		const holder =
+			typeof itemKey.output_index === "number" ? openItemsByOutputIndex.get(itemKey.output_index) : undefined;
+		if (ids.some(id => id) && holder?.block.type === "toolCall" && ownsAnId(holder)) {
+			return routingDisagrees(
+				"a tool call item's ids name no call, at the output index of a call that owns an id",
+				ids,
+				itemKey,
+			);
+		}
+		return lookupOpenItem(itemKey);
 	};
 	const lookupOpenFunctionCallItem = (event: {
 		output_index?: number;
@@ -4342,30 +4410,41 @@ export async function processResponsesStream<TApi extends Api>(
 		if (skippedStartedCandidate && startsJsonObjectDelta(event.delta)) return undefined;
 		return lastOpenItem?.item.type === "function_call" ? lastOpenItem : undefined;
 	};
-	const closeOpenItem = (
-		outputIndex: number | undefined,
-		itemId: string | undefined,
+	/**
+	 * Closes `entry` under each key it was registered by, never under another item's: an item can bind by its
+	 * ids at another call's output index. A tool call's keys, and `itemKeys` (the ids of the item that ended
+	 * it), then name a closed call.
+	 */
+	const closeOpenItem = (entry: StreamingItem | undefined, itemKeys: readonly (string | undefined)[] = []): void => {
+		for (const key of itemKeys) if (key) closedToolCallKeys.add(key);
+		if (!entry) return;
+		const toolCall = entry.block.type === "toolCall";
+		for (const [key, open] of openItemsByOutputIndex) if (open === entry) openItemsByOutputIndex.delete(key);
+		for (const keyed of [openItemsByItemId, openItemsByPrefixedCallId]) {
+			for (const [key, open] of keyed) {
+				if (open !== entry) continue;
+				keyed.delete(key);
+				if (toolCall) closedToolCallKeys.add(key);
+			}
+		}
+		const index = openItemsInOrder.indexOf(entry);
+		if (index >= 0) openItemsInOrder.splice(index, 1);
+		if (identifierlessFunctionDeltaTarget === entry) identifierlessFunctionDeltaTarget = undefined;
+		if (lastOpenItem === entry) lastOpenItem = null;
+	};
+	/**
+	 * The open item a reasoning or message item ends: the item at its output index when that item is of its
+	 * kind, else the open item of its kind its id names. A tool call at its output index is never it: closing
+	 * the call there would drop the call's own item later as a closed call's repeat.
+	 */
+	const openItemOfKind = (
 		entry: StreamingItem | undefined,
-		alternateItemKey?: string,
-		prefixedAlternateItemKey?: string,
-	): void => {
-		if (typeof outputIndex === "number") openItemsByOutputIndex.delete(outputIndex);
-		if (itemId) openItemsByItemId.delete(itemId);
-		if (alternateItemKey && alternateItemKey !== itemId) openItemsByItemId.delete(alternateItemKey);
-		if (
-			prefixedAlternateItemKey &&
-			prefixedAlternateItemKey !== itemId &&
-			prefixedAlternateItemKey !== alternateItemKey &&
-			openItemsByPrefixedCallId.get(prefixedAlternateItemKey) === entry
-		) {
-			openItemsByPrefixedCallId.delete(prefixedAlternateItemKey);
-		}
-		if (entry) {
-			const index = openItemsInOrder.indexOf(entry);
-			if (index >= 0) openItemsInOrder.splice(index, 1);
-		}
-		if (entry && identifierlessFunctionDeltaTarget === entry) identifierlessFunctionDeltaTarget = undefined;
-		if (entry && lastOpenItem === entry) lastOpenItem = null;
+		kind: "thinking" | "text",
+		itemId: string | undefined,
+	): StreamingItem | undefined => {
+		if (entry?.block.type === kind) return entry;
+		const named = itemId ? openItemsByItemId.get(itemId) : undefined;
+		return named?.block.type === kind ? named : undefined;
 	};
 	// Content blocks are append-only for the lifetime of the stream, so each
 	// block's index is stable once pushed. Map block → index to keep the
@@ -4401,16 +4480,14 @@ export async function processResponsesStream<TApi extends Api>(
 	 * Emits `toolcall_end` for a finished call on its streamed block (partial input
 	 * cleared) or, when `output_item.added` never arrived (lossy proxy), on a
 	 * synthesized block so the final message carries the call the consumer was
-	 * told completed; then closes its open item.
+	 * told completed; then closes its open item. `itemKeys` are the ids of the item
+	 * that ended the call.
 	 */
 	const endToolCall = (
 		block: StreamingToolCallBlock | undefined,
 		toolCall: ToolCall,
 		entry: StreamingItem | undefined,
-		outputIndex: number | undefined,
-		itemId: string | undefined,
-		alternateItemKey?: string,
-		prefixedAlternateItemKey?: string,
+		itemKeys: readonly (string | undefined)[],
 	): void => {
 		let contentIndex: number;
 		if (block) {
@@ -4420,7 +4497,7 @@ export async function processResponsesStream<TApi extends Api>(
 			pushContentBlock(toolCall);
 			contentIndex = output.content.length - 1;
 		}
-		closeOpenItem(outputIndex, itemId, entry, alternateItemKey, prefixedAlternateItemKey);
+		closeOpenItem(entry, itemKeys);
 		stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
 	};
 
@@ -4582,6 +4659,13 @@ export async function processResponsesStream<TApi extends Api>(
 			const entry = lookupOpenFunctionCallItem(event);
 			const args = optionalResponsesText(event.arguments, "function call arguments");
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall" && args !== undefined) {
+				// A `.done` that names no item, while two or more calls are open, may belong to another call:
+				// the call's own item then wins over it.
+				if (!hasOpenItemKey(event) && openItemsInOrder.filter(open => open.block.type === "toolCall").length > 1) {
+					keylessArgumentsDone.add(entry.block);
+				} else {
+					keylessArgumentsDone.delete(entry.block);
+				}
 				finalizeToolCallArgumentsDone(entry.block, args);
 				entry.block[kStreamingArgumentsDone] = true;
 			}
@@ -4606,17 +4690,32 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.output_item.done") {
 			const item = cloneJsonTree(event.item);
+			const itemKey = {
+				output_index: event.output_index,
+				item_id:
+					item.type === "function_call" || item.type === "custom_tool_call"
+						? (item.id ?? item.call_id)
+						: (item.id ?? undefined),
+			};
 			const entry =
-				item.type === "function_call" || item.type === "custom_tool_call"
-					? lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? item.call_id })
-					: lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? undefined });
+				item.type === "function_call" ||
+				item.type === "custom_tool_call" ||
+				item.type === "computer_call" ||
+				item.type === "video_metadata_call" ||
+				item.type === "video_read_call"
+					? lookupToolCallItem([item.id, item.call_id], itemKey)
+					: lookupOpenItem(itemKey);
+			// Its ids name a closed call, two open calls, or no call at the output index of a call that owns an
+			// id: no call takes the item, and native history keeps no second item with a call's ids.
+			if (entry === null) continue;
 			if (item.type === "reasoning") {
+				const own = openItemOfKind(entry, "thinking", item.id);
 				// Prefer the routed entry; the bare itemId find misroutes when ids are
 				// absent (`undefined === undefined` matches the FIRST thinking block) and
 				// misses entirely when the done-event id drifts from the added-event id.
 				const reasoningBlock =
-					entry?.block.type === "thinking"
-						? entry.block
+					own?.block.type === "thinking"
+						? own.block
 						: (output.content.find(b => b.type === "thinking" && (b as ThinkingContent).itemId === item.id) as
 								| ThinkingContent
 								| undefined);
@@ -4632,9 +4731,10 @@ export async function processResponsesStream<TApi extends Api>(
 						partial: output,
 					});
 				}
-				closeOpenItem(event.output_index, item.id, entry);
+				closeOpenItem(own);
 			} else if (item.type === "message") {
-				const block = entry?.block.type === "text" ? entry.block : undefined;
+				const own = openItemOfKind(entry, "text", item.id);
+				const block = own?.block.type === "text" ? own.block : undefined;
 				const text = finalizeMessageText(item, block?.text ?? "");
 				const textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
 				let contentIndex: number;
@@ -4650,12 +4750,15 @@ export async function processResponsesStream<TApi extends Api>(
 					contentIndex = output.content.length - 1;
 				}
 				stream.push({ type: "text_end", contentIndex, content: text, partial: output });
-				closeOpenItem(event.output_index, item.id, entry);
+				closeOpenItem(own);
 			} else if (item.type === "function_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
-				// A blank `.done` leaves the delta buffer in place, so the item's own arguments still win.
+				// A blank `.done` leaves the delta buffer in place, so the item's own arguments still win; so do
+				// they over a `.done` that named no item while two or more calls were open.
 				const args =
-					block?.[kStreamingArgumentsDone] && block[kStreamingPartialJson] === undefined
+					block?.[kStreamingArgumentsDone] &&
+					block[kStreamingPartialJson] === undefined &&
+					!(item.arguments && keylessArgumentsDone.has(block))
 						? block.arguments
 						: item.arguments
 							? parseToolCallArguments(item.arguments)
@@ -4676,15 +4779,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = args;
 					if (item.namespace) block.namespace = item.namespace;
 				}
-				endToolCall(
-					block,
-					toolCall,
-					entry,
-					event.output_index,
-					item.id,
-					item.call_id,
-					prefixedFunctionCallItemKey(item.call_id),
-				);
+				endToolCall(block, toolCall, entry, [item.id, item.call_id, prefixedFunctionCallItemKey(item.call_id)]);
 			} else if (item.type === "computer_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4698,7 +4793,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.id = toolCall.id;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
-				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+				endToolCall(block, toolCall, entry, [item.id, item.call_id]);
 			} else if (item.type === "video_metadata_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4713,7 +4808,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = toolCall.arguments;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
-				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+				endToolCall(block, toolCall, entry, [item.id, item.call_id]);
 			} else if (item.type === "video_read_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4728,7 +4823,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = toolCall.arguments;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
-				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+				endToolCall(block, toolCall, entry, [item.id, item.call_id]);
 			} else if (item.type === "custom_tool_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				// A supplied null/non-string terminal input is malformed; an empty or
@@ -4763,15 +4858,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = { input };
 					if (item.namespace) block.namespace = item.namespace;
 				}
-				endToolCall(
-					block,
-					toolCall,
-					entry,
-					event.output_index,
-					item.id,
-					item.call_id,
-					prefixedFunctionCallItemKey(item.call_id),
-				);
+				endToolCall(block, toolCall, entry, [item.id, item.call_id, prefixedFunctionCallItemKey(item.call_id)]);
 			} else if (item.type === "web_search_call" && (item.status === undefined || item.status === "completed")) {
 				// A completed provider-hosted web search is progress evidence even when
 				// the model never surfaced an answer; the agent loop continues from it.
@@ -4834,6 +4921,7 @@ export async function processResponsesStream<TApi extends Api>(
 				output,
 				(response as { end_turn?: boolean } | undefined)?.end_turn,
 				shouldPromoteIncompleteToolUse,
+				keysDisagree,
 			);
 			// A completed provider-hosted web search that yielded no visible answer
 			// (no text, image, or client tool call) is progress, not a dead end:
@@ -4944,21 +5032,24 @@ export function finalizePendingResponsesToolCalls(output: AssistantMessage): voi
 
 /**
  * Apply the Responses terminal stop-reason invariants shared by the chat-Responses
- * and Codex decoders: a turn that produced tool calls becomes `toolUse`, and a
- * Codex-lineage `end_turn: false` marker pauses the turn so the agent loop
- * re-samples instead of ending. Callers set `output.stopReason` from the wire
- * status first via {@link mapOpenAIResponsesStopReason}.
+ * and Codex decoders: a turn that produced tool calls becomes `toolUse`, or
+ * `length` when `keysDisagree` (routing could not tell which call an event or
+ * item belonged to, so no call may run), and a Codex-lineage `end_turn: false`
+ * marker pauses the turn so the agent loop re-samples instead of ending. Callers
+ * set `output.stopReason` from the wire status first via
+ * {@link mapOpenAIResponsesStopReason}.
  */
 export function promoteResponsesToolUseStopReason(
 	output: AssistantMessage,
 	endTurn: boolean | undefined,
 	promoteIncompleteToolUse = false,
+	keysDisagree = false,
 ): void {
-	if (
-		output.content.some(block => block.type === "toolCall") &&
-		(output.stopReason === "stop" || (promoteIncompleteToolUse && output.stopReason === "length"))
-	) {
-		output.stopReason = "toolUse";
+	if (output.content.some(block => block.type === "toolCall")) {
+		if (keysDisagree) output.stopReason = "length";
+		else if (output.stopReason === "stop" || (promoteIncompleteToolUse && output.stopReason === "length")) {
+			output.stopReason = "toolUse";
+		}
 	}
 	if (endTurn === false && output.stopReason === "stop") {
 		output.stopDetails = { type: "pause_turn" };

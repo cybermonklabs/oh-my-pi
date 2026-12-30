@@ -7,11 +7,12 @@
 // block, so all calls but the last dispatched with `{}`. Each
 // `function_call_arguments.{delta,done}` and `output_item.done` event must be
 // routed by `output_index`/`item_id`, not by arrival order.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const model = buildModel({
 	api: "openai-responses",
@@ -50,11 +51,23 @@ const argsDone = (args: string, key: Key = {}) => ({
 	...key,
 	arguments: args,
 });
+const completed = () => ({ type: "response.completed", response: { status: "completed" } });
+const reasoning = (id: string) => ({ type: "reasoning", id, summary: [] });
+const message = (id: string, text: string) => ({
+	type: "message",
+	id,
+	role: "assistant",
+	status: "completed",
+	content: [{ type: "output_text", text, annotations: [] }],
+});
 
 interface RunResult {
 	blocks: unknown[];
 	ends: unknown[];
 	deltas: unknown[];
+	/** The ids of the output items native history keeps, in order. */
+	natives: unknown[];
+	stopReason: AssistantMessage["stopReason"];
 }
 
 async function run(events: object[]): Promise<RunResult> {
@@ -80,7 +93,10 @@ async function run(events: object[]): Promise<RunResult> {
 	async function* source(): AsyncIterable<ResponseStreamEvent> {
 		for (const event of events) yield event as ResponseStreamEvent;
 	}
-	await processResponsesStream(source(), output, stream, model);
+	const natives: unknown[] = [];
+	await processResponsesStream(source(), output, stream, model, {
+		onOutputItemDone: item => natives.push("id" in item ? item.id : undefined),
+	});
 	const blocks = output.content.map(block =>
 		block.type === "toolCall" ? { id: block.id.split("|")[0], arguments: block.arguments } : { type: block.type },
 	);
@@ -96,7 +112,7 @@ async function run(events: object[]): Promise<RunResult> {
 	const deltas = emitted
 		.filter(e => e.type === "toolcall_delta")
 		.map(e => ({ delta: e.delta, contentIndex: e.contentIndex }));
-	return { blocks, ends, deltas };
+	return { blocks, ends, deltas, natives, stopReason: output.stopReason };
 }
 
 /** Each call id finalizes with its own arguments, in its own content slot, in both the message and `toolcall_end`. */
@@ -245,5 +261,296 @@ describe("processResponsesStream: parallel function_call items", () => {
 			...callIds.map((call_id, i) => done(fc({ call_id, arguments: argsOnDone ? args[i] : "" }))),
 		]);
 		expectCalls(result, Object.fromEntries(callIds.map((id, i) => [id, { path: `${i}.txt` }])));
+	});
+});
+
+// A tool call's argument event binds to the call its `item_id` names, and its output item to the call its
+// `id` and `call_id` name, whatever `output_index` says. A host whose output indexes disagree with the ids
+// must not put one call's arguments into another call.
+describe("processResponsesStream: a tool call's ids bind its events and its item", () => {
+	const a = JSON.stringify({ path: "a.txt" });
+	const b = JSON.stringify({ path: "b.txt" });
+
+	test("an argument event that names one call at the other call's output index reaches the call it names", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			delta(b, { output_index: 0, item_id: "fc_b" }),
+			delta(a, { output_index: 1, item_id: "fc_a" }),
+			argsDone(b, { output_index: 0, item_id: "fc_b" }),
+			argsDone(a, { output_index: 1, item_id: "fc_a" }),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+		expect(result.deltas).toEqual([
+			{ delta: b, contentIndex: 1 },
+			{ delta: a, contentIndex: 0 },
+		]);
+	});
+
+	test("an item at the other call's output index binds to the call its ids name", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			done(call("b", b), 0),
+			done(call("a", a), 1),
+		]);
+		expect(result.blocks).toEqual([
+			{ id: "call_a", arguments: { path: "a.txt" } },
+			{ id: "call_b", arguments: { path: "b.txt" } },
+		]);
+		expect(result.ends).toEqual([
+			{ id: "call_b", arguments: { path: "b.txt" }, contentIndex: 1 },
+			{ id: "call_a", arguments: { path: "a.txt" }, contentIndex: 0 },
+		]);
+	});
+
+	test("a call keeps its output index after the other call's item closed there", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			done(call("b", b), 0),
+			delta(a, { output_index: 0 }),
+			done(call("a"), 0),
+		]);
+		expect(result.blocks).toEqual([
+			{ id: "call_a", arguments: { path: "a.txt" } },
+			{ id: "call_b", arguments: { path: "b.txt" } },
+		]);
+	});
+
+	test("a closed call's item that comes again starts no second call", async () => {
+		const result = await run([added(call("a"), 0), done(call("a", a), 0), done(call("a", b), 0)]);
+		expectCalls(result, { call_a: { path: "a.txt" } });
+	});
+
+	test("an argument event that names a closed call reaches no call that opened later at its output index", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			done(call("a", a), 0),
+			added(call("b"), 0),
+			delta('{"late":true}', { output_index: 0, item_id: "fc_a" }),
+			delta(b, { output_index: 0, item_id: "fc_b" }),
+			done(call("b"), 0),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+	});
+
+	test("each call's own item wins over argument done events that named no item while both calls were open", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			argsDone(b),
+			argsDone(a),
+			done(call("a", a), 0),
+			done(call("b", b), 1),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+	});
+
+	test("an item whose id and call id name two calls binds to neither, and no call of the turn runs", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			delta(a, { output_index: 0, item_id: "fc_a" }),
+			delta(b, { output_index: 1, item_id: "fc_b" }),
+			done(fc({ id: "fc_b", call_id: "call_a", arguments: '{"path":"mixed"}' }), 0),
+			done(call("a"), 0),
+			done(call("b"), 1),
+			completed(),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+		expect(result.stopReason).toBe("length");
+	});
+
+	test("a call whose only item names two calls does not run with empty arguments", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			delta(a, { output_index: 0, item_id: "fc_a" }),
+			delta(b, { output_index: 1, item_id: "fc_b" }),
+			done(fc({ id: "fc_b", call_id: "call_a", arguments: a }), 0),
+			done(call("b", b), 1),
+			completed(),
+		]);
+		expect(result.stopReason).toBe("length");
+	});
+
+	test("an argument event whose item_id is one call's id and another call's fc_ alias reaches the call at its output index", async () => {
+		const result = await run([
+			added(fc({ call_id: "call_a" }), 0),
+			added(fc({ id: "fc_call_a", call_id: "call_b" }), 1),
+			delta(a, { output_index: 0, item_id: "call_a" }),
+			argsDone(b, { output_index: 1, item_id: "fc_call_a" }),
+			done(fc({ call_id: "call_a" }), 0),
+			done(fc({ id: "fc_call_a", call_id: "call_b" }), 1),
+			completed(),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("a call's keyed arguments done wins over an earlier one that named no item", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			argsDone(b),
+			argsDone(a, { output_index: 0, item_id: "fc_a" }),
+			done(call("a", "{}"), 0),
+			done(call("b", b), 1),
+			completed(),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("an item whose ids name no call, at the output index of a call that owns an id, binds to no call", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			done(call("a", a), 0),
+			added(call("b"), 0),
+			done(fc({ id: "fc_stranger", call_id: "call_stranger", arguments: '{"path":"stranger.txt"}' }), 0),
+			done(call("b", b), 0),
+			completed(),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+		expect(result.stopReason).toBe("length");
+	});
+
+	test("control: an item whose ids name no call binds by output index to a call that owns no id", async () => {
+		const result = await run([
+			added(fc({ call_id: "" }), 0),
+			delta(a, { output_index: 0 }),
+			done(fc({ id: "fc_late", call_id: "call_late", arguments: a }), 0),
+			completed(),
+		]);
+		expect(result.ends).toEqual([{ id: "call_late", arguments: { path: "a.txt" }, contentIndex: 0 }]);
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("control: the gateway's signed calls, streamed under their added ids and done under their signatures, bind to their own calls", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			delta(a, { output_index: 0, item_id: "fc_a" }),
+			delta(b, { output_index: 1, item_id: "fc_b" }),
+			argsDone(a, { output_index: 0, item_id: "sig_a" }),
+			done(fc({ id: "sig_a", call_id: "call_a", arguments: a }), 0),
+			argsDone(b, { output_index: 1, item_id: "sig_b" }),
+			done(fc({ id: "sig_b", call_id: "call_b", arguments: b }), 1),
+			completed(),
+		]);
+		expectCalls(result, { call_a: { path: "a.txt" }, call_b: { path: "b.txt" } });
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("control: an item with a new call id at the output index of a closed call that had no ids still runs", async () => {
+		const result = await run([
+			added(fc({ call_id: "" }), 0),
+			delta(a, { output_index: 0 }),
+			done(fc({ call_id: "", arguments: a }), 0),
+			done(fc({ call_id: "call_new", arguments: b }), 0),
+			completed(),
+		]);
+		expectCalls(result, { "": { path: "a.txt" }, call_new: { path: "b.txt" } });
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("a reasoning item at a call's output index leaves the call to its own item", async () => {
+		const result = await run([
+			added(reasoning("rs_1"), 0),
+			added(call("a"), 0),
+			done(reasoning("rs_1"), 0),
+			done(call("a", a), 0),
+			completed(),
+		]);
+		expect(result.blocks).toEqual([{ type: "thinking" }, { id: "call_a", arguments: { path: "a.txt" } }]);
+		expect(result.ends).toEqual([{ id: "call_a", arguments: { path: "a.txt" }, contentIndex: 1 }]);
+		expect(result.natives).toEqual(["rs_1", "fc_a"]);
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("a message item at a call's output index leaves the call to its own item", async () => {
+		const result = await run([
+			added(call("a"), 0),
+			done(message("msg_1", "Reading."), 0),
+			done(call("a", a), 0),
+			completed(),
+		]);
+		expect(result.blocks).toEqual([{ id: "call_a", arguments: { path: "a.txt" } }, { type: "text" }]);
+		expect(result.ends).toEqual([{ id: "call_a", arguments: { path: "a.txt" }, contentIndex: 0 }]);
+		expect(result.natives).toEqual(["msg_1", "fc_a"]);
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("a message item at a call's output index ends the open message its id names", async () => {
+		const result = await run([
+			added(message("msg_1", ""), 0),
+			added(call("a"), 0),
+			done(message("msg_1", "Reading."), 0),
+			done(call("a", a), 0),
+			completed(),
+		]);
+		expect(result.blocks).toEqual([{ type: "text" }, { id: "call_a", arguments: { path: "a.txt" } }]);
+		expect(result.ends).toEqual([{ id: "call_a", arguments: { path: "a.txt" }, contentIndex: 1 }]);
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("control: a reasoning item at its own output index ends its block, and the call at the next index runs", async () => {
+		const result = await run([
+			added(reasoning("rs_1"), 0),
+			added(call("a"), 1),
+			done(reasoning("rs_1"), 0),
+			done(call("a", a), 1),
+			completed(),
+		]);
+		expect(result.blocks).toEqual([{ type: "thinking" }, { id: "call_a", arguments: { path: "a.txt" } }]);
+		expect(result.ends).toEqual([{ id: "call_a", arguments: { path: "a.txt" }, contentIndex: 1 }]);
+		expect(result.natives).toEqual(["rs_1", "fc_a"]);
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("a turn that ends at length because routing disagrees logs the ids it could not bind", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			await run([
+				added(call("a"), 0),
+				added(call("b"), 1),
+				done(fc({ id: "fc_b", call_id: "call_a", arguments: '{"path":"mixed"}' }), 0),
+				done(call("a", a), 0),
+				done(call("b", b), 1),
+				completed(),
+			]);
+			await run([
+				added(call("a"), 0),
+				done(call("a", a), 0),
+				added(call("b"), 0),
+				done(fc({ id: "fc_stranger", call_id: "call_stranger", arguments: '{"path":"stranger.txt"}' }), 0),
+				done(call("b", b), 0),
+				completed(),
+			]);
+			// Control: an item whose ids name no call, at the output index of a call that owns no id, binds there.
+			await run([
+				added(fc({ call_id: "" }), 0),
+				done(fc({ id: "fc_late", call_id: "call_late", arguments: a }), 0),
+				completed(),
+			]);
+			const disagreements = warn.mock.calls.filter(
+				([text]) => typeof text === "string" && text.includes("no tool call of the turn runs"),
+			);
+			expect(disagreements).toEqual([
+				[
+					"llama.cpp: a tool call item's ids name two open calls; no tool call of the turn runs, and the turn ends at length",
+					{ ids: ["fc_b", "call_a"], outputIndex: 0 },
+				],
+				[
+					"llama.cpp: a tool call item's ids name no call, at the output index of a call that owns an id; no tool call of the turn runs, and the turn ends at length",
+					{ ids: ["fc_stranger", "call_stranger"], outputIndex: 0 },
+				],
+			]);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
