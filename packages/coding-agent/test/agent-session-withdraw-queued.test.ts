@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { setImmediate } from "node:timers/promises";
+import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
 	type AgentMessage,
@@ -9,12 +11,20 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
-import type { InputEventResult, SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	InputEventResult,
+	SendUserInputResult,
+	WithdrawQueuedResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
+import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -27,8 +37,11 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
@@ -45,6 +58,7 @@ import {
 	type Queue,
 	queueInput,
 	queueTarget,
+	sendCard,
 	TAG,
 	tagOf,
 	TARGET,
@@ -110,11 +124,13 @@ describe("AgentSession tagged queue withdrawal", () => {
 			transformProviderContext?: AgentOptions["transformProviderContext"];
 			transformContext?: AgentOptions["transformContext"];
 			beforeCompact?: () => Promise<void>;
+			onAgentStart?: (prompt: string) => void | Promise<void>;
 			advisorStreamFn?: StreamFn;
 			tools?: AgentTool[];
 			nativeJudge?: boolean;
 			/** Further `input` handlers, registered after `onInput` in this order. */
 			inputHandlers?: Array<(text: string) => Promise<InputEventResult | undefined>>;
+			jobs?: AsyncJobManager;
 		},
 	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
@@ -143,7 +159,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 		let extensionRunner: ExtensionRunner | undefined;
 		const beforeCompact = options?.beforeCompact;
 		const inputHandlers = options?.inputHandlers ?? [];
-		if (onInput || beforeCompact || inputHandlers.length > 0) {
+		const onAgentStart = options?.onAgentStart;
+		if (onInput || beforeCompact || onAgentStart || inputHandlers.length > 0) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
@@ -154,6 +171,12 @@ describe("AgentSession tagged queue withdrawal", () => {
 						});
 					}
 					for (const handler of inputHandlers) pi.on("input", event => handler(event.text));
+					if (onAgentStart) {
+						pi.on("before_agent_start", async event => {
+							await onAgentStart(event.prompt);
+							return undefined;
+						});
+					}
 					if (beforeCompact) {
 						pi.on("session_before_compact", async ({ preparation }) => {
 							await beforeCompact();
@@ -197,6 +220,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				toolRegistry: new Map(options.tools.map(tool => [tool.name, tool])),
 				builtInToolNames: options.tools.map(tool => tool.name),
 			}),
+			...(options?.jobs && { agentId: MAIN_AGENT_ID, ownedAsyncJobManager: options.jobs }),
 			thinkingLevel: options?.thinkingLevel,
 			providerPromptCacheKeySource: options?.inheritedCacheKey ? "fork" : undefined,
 			...(options?.advisorStreamFn && {
@@ -284,7 +308,32 @@ describe("AgentSession tagged queue withdrawal", () => {
 			queue: "aside",
 			skill: true,
 		},
-	] satisfies readonly { name: string; delivery: Delivery; queue: Queue; skill?: boolean; companion?: boolean }[];
+		{
+			name: "C1: withdraws a tagged card queued as a steer",
+			delivery: "steer",
+			queue: "steering",
+			card: true,
+		},
+		{
+			name: "C2: withdraws a tagged card queued as a follow-up",
+			delivery: "followUp",
+			queue: "followUp",
+			card: true,
+		},
+		{
+			name: "C3: withdraws a tagged card queued as an aside",
+			delivery: "aside",
+			queue: "aside",
+			card: true,
+		},
+	] satisfies readonly {
+		name: string;
+		delivery: Delivery;
+		queue: Queue;
+		skill?: boolean;
+		companion?: boolean;
+		card?: boolean;
+	}[];
 
 	for (const row of queuedRows) {
 		for (const survivors of row.delivery === "aside" ? (["steer", "aside"] as const) : [row.delivery]) {
@@ -1656,4 +1705,731 @@ describe("AgentSession tagged queue withdrawal", () => {
 			expect(session.agent.state.messages.filter(isAgentNotice)).toHaveLength(1);
 		});
 	});
+
+	const cardTexts = [TARGET, OTHER, TYPED];
+
+	function cardRows(manager: SessionManager) {
+		return persistedTranscript(manager).filter(({ text }) => cardTexts.includes(text));
+	}
+
+	function cardCounts(mock: MockModel, call: number): number[] {
+		const request = JSON.stringify(mock.calls.at(call)?.context.messages ?? []);
+		return cardTexts.map(text => request.split(text).length - 1);
+	}
+
+	function withdrawnCard(queue: Queue): WithdrawQueuedResult {
+		const message = expect.objectContaining({ role: "custom", content: TARGET, tag: TAG });
+		return { withdrawn: [{ tag: TAG, queue, state: "queued", message, companions: [] }], taken: [] };
+	}
+
+	function admittingCard(queue: Queue): WithdrawQueuedResult {
+		return { withdrawn: [{ tag: TAG, queue, state: "admitting", companions: [] }], taken: [] };
+	}
+
+	it("C4: a Stop that withdraws a person's returned card leaves the others for the next prompt, each once", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			await sendCard(session, "aside", TARGET, TAG);
+			await sendCard(session, "aside", OTHER, OTHER_TAG);
+			await sendCard(session, "aside", TYPED);
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			await session.abort(interrupt);
+			await running;
+			await session.waitForIdle();
+
+			expect(cardRows(manager)).toEqual([
+				{ text: OTHER, tag: OTHER_TAG },
+				{ text: TYPED, tag: undefined },
+			]);
+			expect(mock.calls).toHaveLength(1);
+			await session.prompt("one more prompt");
+			expect(mock.calls).toHaveLength(2);
+			expect(cardCounts(mock, 1)).toEqual([0, 1, 1]);
+			expect(result).toEqual(withdrawnCard("aside"));
+			expect(withdraw(session, [OTHER_TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
+			expect(cardRows(manager)).toHaveLength(2);
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("C6: withdraws a card that a failed session switch has put back in the queue", async () => {
+		const { session, manager, mock, temp, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+			throw new Error("forced switch failure");
+		});
+		try {
+			await streamStarted;
+			await sendCard(session, "aside", TARGET, TAG);
+			await sendCard(session, "aside", OTHER, OTHER_TAG);
+			await expect(session.switchSession(temp.join("target.jsonl"))).rejects.toThrow("forced switch failure");
+			const result = withdraw(session, [TAG]);
+			await running;
+			await session.prompt("one more prompt");
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+			expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
+			expect(result).toEqual(withdrawnCard("aside"));
+		} finally {
+			setSessionFile.mockRestore();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it.each([
+		{ deliverAs: "steer", queue: "steering", busy: true },
+		{ deliverAs: "aside", queue: "aside", busy: false },
+	] as const)(
+		"C7: withdraws a $deliverAs card while its picture is prepared (another run active: $busy)",
+		async ({ deliverAs, queue, busy }) => {
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const normalize = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+				if (!images?.length) return images;
+				preparing.resolve();
+				await release.promise;
+				return images;
+			});
+			const parked = busy ? await createParkedSession() : undefined;
+			const { session, manager, mock } = parked ?? (await createSession([]));
+			const running = parked && session.prompt("first task");
+			let sending: Promise<boolean> | undefined;
+			try {
+				await parked?.streamStarted;
+				sending = session.sendCustomMessage(
+					{
+						customType: "bridge-card",
+						content: [
+							{ type: "text", text: TARGET },
+							{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+						],
+						display: true,
+						tag: TAG,
+					},
+					{ deliverAs, triggerTurn: true },
+				);
+				await preparing.promise;
+				const result = withdraw(session, [TAG], { forInterrupt: true });
+				const aborting = session.abort(interrupt);
+				release.resolve();
+				await aborting;
+				await running;
+				expect(await sending).toBe(false);
+				await session.waitForIdle();
+				expect(cardRows(manager)).toEqual([]);
+				expect(mock.calls).toHaveLength(busy ? 1 : 0);
+				expect(result).toEqual(admittingCard(queue));
+			} finally {
+				release.resolve();
+				normalize.mockRestore();
+				await sending;
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
+			}
+		},
+	);
+
+	it("C8: withdraws a card held for the next turn", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			await sendCard(session, "nextTurn", TARGET, TAG);
+			await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
+			const result = withdraw(session, [TAG]);
+			await session.abort(interrupt);
+			await running;
+			await session.waitForIdle();
+			await session.prompt("one more prompt");
+			expect(mock.calls).toHaveLength(2);
+			expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+			expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
+			expect(result).toEqual(withdrawnCard("nextTurn"));
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("C9: withdraws an aside card an idle ACP session holds for its client's next turn", async () => {
+		const { session, manager, mock } = await createSession([]);
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		await sendCard(session, "aside", TARGET, TAG);
+		await sendCard(session, "aside", OTHER, OTHER_TAG);
+		expect(mock.calls).toHaveLength(0);
+		const result = withdraw(session, [TAG]);
+		await session.prompt("one more prompt");
+		await session.waitForIdle();
+		expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+		expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
+		expect(result).toEqual(withdrawnCard("nextTurn"));
+	});
+
+	it("C10: a next-turn card withdrawn during a session switch stays out when the switch rolls back", async () => {
+		const { session, manager, mock, temp, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+			reached.resolve();
+			await release.promise;
+			throw new Error("forced switch failure");
+		});
+		let switching: Promise<boolean> | undefined;
+		try {
+			await streamStarted;
+			await sendCard(session, "nextTurn", TARGET, TAG);
+			await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
+			switching = session.switchSession(temp.join("target.jsonl"));
+			await reached.promise;
+			const result = withdraw(session, [TAG]);
+			release.resolve();
+			await expect(switching).rejects.toThrow("forced switch failure");
+			await running;
+			await session.waitForIdle();
+			await session.prompt("one more prompt");
+			expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+			expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
+			expect(result).toEqual(withdrawnCard("nextTurn"));
+		} finally {
+			release.resolve();
+			await switching?.catch(() => {});
+			setSessionFile.mockRestore();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("C11: a card appended to an idle session keeps its tag in the session file and is not withdrawn", async () => {
+		const { session, manager, mock } = await createSession([]);
+		await session.sendCustomMessage({ customType: "bridge-card", content: TARGET, display: true, tag: TAG });
+		await session.waitForIdle();
+		expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
+		expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("C12: a card is taken once its own run has started, and is recorded once with its tag", async () => {
+		const { session, manager, mock } = await createSession([]);
+		const resolving = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string>();
+		session.agent.getApiKey = () => () => {
+			resolving.resolve();
+			return credential.promise;
+		};
+		const sending = sendCard(session, "aside", TARGET, TAG);
+		try {
+			await withTimeout(resolving.promise, 2_000, "the card's own run did not reach credential resolution");
+			expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [TAG] });
+			credential.resolve("test-key");
+			await sending;
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+			expect(mock.calls).toHaveLength(1);
+			expect(cardCounts(mock, 0)).toEqual([1, 0, 0]);
+			expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
+		} finally {
+			credential.resolve("test-key");
+			await sending;
+		}
+	});
+
+	it("C13: a card a Stop withdraws while it waits for a compaction gets no turn afterwards", async () => {
+		const { session, manager, mock } = await createSession([]);
+		const waiting = Promise.withResolvers<void>();
+		const compacted = Promise.withResolvers<void>();
+		const compaction = spyOn(SessionMaintenance.prototype, "waitForContextReplacement").mockImplementationOnce(() => {
+			waiting.resolve();
+			return compacted.promise;
+		});
+		const sending = sendCard(session, "aside", TARGET, TAG);
+		try {
+			await waiting.promise;
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			const aborting = session.abort(interrupt);
+			compacted.resolve();
+			await aborting;
+			await sending;
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([]);
+			expect(mock.calls).toHaveLength(0);
+			expect(result).toEqual(admittingCard("aside"));
+		} finally {
+			compacted.resolve();
+			compaction.mockRestore();
+			await sending;
+		}
+	});
+
+	function holdTurnSetup() {
+		const reached = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		const check = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(
+			async signal => {
+				reached.resolve(signal);
+				await release.promise;
+				return false;
+			},
+		);
+		return { reached: reached.promise, release: () => release.resolve(), restore: () => check.mockRestore() };
+	}
+
+	it.each([
+		{ deliverAs: "aside", queue: "aside", otherRun: true, abort: false },
+		{ deliverAs: "steer", queue: "steering", otherRun: true, abort: false },
+		{ deliverAs: "steer", queue: "steering", otherRun: false, abort: true },
+		{ deliverAs: "aside", queue: "aside", otherRun: false, abort: false },
+	] as const)(
+		"C14: withdraws a $deliverAs card while its own turn is prepared (another run starts: $otherRun, aborted: $abort)",
+		async ({ deliverAs, queue, otherRun, abort }) => {
+			const parked = otherRun ? await createParkedSession() : undefined;
+			const { session, manager, mock } = parked ?? (await createSession([]));
+			const setup = holdTurnSetup();
+			const sending = sendCard(session, deliverAs, TARGET, TAG);
+			let other: Promise<unknown> | undefined;
+			try {
+				await setup.reached;
+				if (parked) {
+					other = session.agent.prompt("other work");
+					await parked.streamStarted;
+				}
+				expect(withdraw(session, [TAG])).toEqual(admittingCard(queue));
+				const aborting = abort ? session.abort(interrupt) : undefined;
+				setup.release();
+				await aborting;
+				await sending;
+				if (other) await session.abort(interrupt);
+				await other;
+				await session.waitForIdle();
+				expect(cardRows(manager)).toEqual([]);
+				expect(mock.calls).toHaveLength(otherRun ? 1 : 0);
+			} finally {
+				setup.release();
+				setup.restore();
+				await sending.catch(() => {});
+				if (session.isStreaming) await session.abort(interrupt);
+				await other;
+			}
+		},
+	);
+
+	it("C15: withdraws a card whose turn a session switch cancelled, before the switch rolls back", async () => {
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, manager, mock, temp } = await createSession([], undefined, false, {
+			onAgentStart: () => {
+				preparing.resolve();
+				return release.promise;
+			},
+		});
+		const switchReached = Promise.withResolvers<void>();
+		const releaseSwitch = Promise.withResolvers<void>();
+		const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+			switchReached.resolve();
+			await releaseSwitch.promise;
+			throw new Error("forced switch failure");
+		});
+		const sending = sendCard(session, "aside", TARGET, TAG, "user");
+		let switching: Promise<boolean> | undefined;
+		try {
+			await preparing.promise;
+			switching = session.switchSession(temp.join("target.jsonl"));
+			await switchReached.promise;
+			release.resolve();
+			await setImmediate();
+			const result = withdraw(session, [TAG]);
+			releaseSwitch.resolve();
+			await expect(switching).rejects.toThrow("forced switch failure");
+			await sending;
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([]);
+			expect(mock.calls).toHaveLength(0);
+			expect(result).toEqual(admittingCard("aside"));
+		} finally {
+			release.resolve();
+			releaseSwitch.resolve();
+			await switching?.catch(() => {});
+			setSessionFile.mockRestore();
+			await sending;
+		}
+	});
+
+	it("C16: withdraws a card that a reload of the extensions holds, and sends the cards beside it once", async () => {
+		const { session, manager, mock } = await createSession([]);
+		const reloading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const reload = session.reloadAll(async () => {
+			reloading.resolve();
+			await release.promise;
+		}, true);
+		let sending: Promise<boolean>[] = [];
+		try {
+			await reloading.promise;
+			sending = [
+				sendCard(session, "aside", TARGET, TAG),
+				sendCard(session, "aside", OTHER, OTHER_TAG),
+				sendCard(session, "aside", TYPED),
+			];
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			await session.abort(interrupt);
+			release.resolve();
+			await reload;
+			await Promise.all(sending);
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([
+				{ text: OTHER, tag: OTHER_TAG },
+				{ text: TYPED, tag: undefined },
+			]);
+			expect(cardCounts(mock, -1)).toEqual([0, 1, 1]);
+			expect(result).toEqual(admittingCard("aside"));
+		} finally {
+			release.resolve();
+			await reload;
+			await Promise.allSettled(sending);
+		}
+	});
+
+	it.each([
+		{ first: TARGET, turns: 1 },
+		{ first: OTHER, turns: 0 },
+	])(
+		"C17: a card withdrawn from the turn that two next-turn cards wait for leaves the other $turns turns (sent first, without triggerTurn: $first)",
+		async ({ first, turns }) => {
+			const streaming = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession([
+				async () => {
+					streaming.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+			]);
+			const running = session.prompt("first task");
+			const parked = Promise.withResolvers<void>();
+			const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+			try {
+				await streaming.promise;
+				spyOn(session.agent, "waitForIdle").mockImplementation(() => {
+					parked.resolve();
+					return waitForIdle();
+				});
+				const cards = [
+					{ content: TARGET, tag: TAG },
+					{ content: OTHER, tag: OTHER_TAG },
+				];
+				if (first === OTHER) cards.reverse();
+				for (const [index, card] of cards.entries()) {
+					await session.sendCustomMessage(
+						{ customType: "bridge-card", display: true, ...card },
+						{ deliverAs: "nextTurn", triggerTurn: index === 1 },
+					);
+				}
+				await withTimeout(parked.promise, 10_000, "the cards' turn did not wait for the active run");
+				const result = withdraw(session, [TAG]);
+				release.resolve();
+				await running;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1 + turns);
+				await session.prompt("one more prompt");
+				expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+				expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
+				expect(result).toEqual(withdrawnCard("nextTurn"));
+			} finally {
+				release.resolve();
+				await running;
+			}
+		},
+	);
+
+	it.each(["not sent yet", "in flight", "failing"] as const)(
+		"C18: a withdrawal ends the preparation of a person's card whose memory recall is %s",
+		async recall => {
+			const agentStarts: string[] = [];
+			const { session, manager, mock } = await createSession([], undefined, false, {
+				onAgentStart: prompt => {
+					agentStarts.push(prompt);
+				},
+			});
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const recalls: { text: string; signal: AbortSignal | undefined }[] = [];
+			const backend: MemoryBackend = {
+				id: "mnemopi",
+				async start() {},
+				async buildDeveloperInstructions() {
+					return undefined;
+				},
+				async clear() {},
+				async enqueue() {},
+				async beforeAgentStartPrompt(_session, text, signal) {
+					recalls.push({ text, signal });
+					reached.resolve();
+					await release.promise;
+					return undefined;
+				},
+			};
+			const resolveBackend = spyOn(memoryBackend, "resolveMemoryBackend").mockImplementation(async () => {
+				if (recall === "in flight") return backend;
+				reached.resolve();
+				await release.promise;
+				if (recall === "failing") throw new Error("the memory backend did not load");
+				return backend;
+			});
+			const sending = session.sendCustomMessage(
+				{ customType: "bridge-card", content: TARGET, display: true, attribution: "user", tag: TAG },
+				{ triggerTurn: true },
+			);
+			try {
+				await reached.promise;
+				const result = withdraw(session, [TAG]);
+				release.resolve();
+				await expect(sending).resolves.toBe(false);
+				await session.waitForIdle();
+				expect(recalls.map(({ text, signal }) => [text, signal?.aborted])).toEqual(
+					recall === "in flight" ? [[TARGET, true]] : [],
+				);
+				expect(agentStarts).toEqual([]);
+				expect(cardRows(manager)).toEqual([]);
+				expect(mock.calls).toHaveLength(0);
+				expect(result).toEqual(admittingCard("steering"));
+			} finally {
+				release.resolve();
+				await sending.catch(() => {});
+				resolveBackend.mockRestore();
+			}
+		},
+	);
+
+	it.each([
+		{ deliverAs: "aside", busy: false, beside: false },
+		{ deliverAs: "nextTurn", busy: true, beside: false },
+		{ deliverAs: "nextTurn", busy: true, beside: true },
+	] as const)(
+		"C19: a withdrawal ends the usage check made for a card's turn ($deliverAs, sent during a run: $busy, another card asked for that turn: $beside)",
+		async ({ deliverAs, busy, beside }) => {
+			const streaming = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession([
+				async () => {
+					streaming.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+			]);
+			const running = busy ? session.prompt("first task") : undefined;
+			if (busy) await streaming.promise;
+			const setup = holdTurnSetup();
+			const sending = beside
+				? session.sendCustomMessage(
+						{ customType: "bridge-card", content: TARGET, display: true, tag: TAG },
+						{ deliverAs },
+					)
+				: sendCard(session, deliverAs, TARGET, TAG);
+			if (beside) await sendCard(session, deliverAs, OTHER, OTHER_TAG);
+			try {
+				release.resolve();
+				const signal = await setup.reached;
+				signal.addEventListener("abort", setup.release);
+				const result = withdraw(session, [TAG]);
+				expect(signal.aborted).toBe(true);
+				expect(await sending).toBe(false);
+				await running;
+				await session.waitForIdle();
+				expect(cardRows(manager)).toEqual(beside ? [{ text: OTHER, tag: OTHER_TAG }] : []);
+				expect(mock.calls).toHaveLength(beside ? 2 : busy ? 1 : 0);
+				expect(result).toEqual(busy ? withdrawnCard("nextTurn") : admittingCard("aside"));
+			} finally {
+				setup.release();
+				setup.restore();
+				await sending;
+				await running;
+			}
+		},
+	);
+
+	it.each([
+		{ deliverAs: "steer", queue: "steering" },
+		{ deliverAs: "aside", queue: "aside" },
+	] as const)(
+		"C20: a card that its turn's observer withdraws starts no turn ($deliverAs)",
+		async ({ deliverAs, queue }) => {
+			const { session, manager, mock } = await createSession([]);
+			const observed = Promise.withResolvers<void>();
+			let result: WithdrawQueuedResult | undefined;
+			session.setIrcWakeTurnObserver(() => {
+				result = withdraw(session, [TAG]);
+				return () => observed.resolve();
+			});
+			const claimed = await sendCard(session, deliverAs, TARGET, TAG);
+			session.setIrcWakeTurnObserver(undefined);
+			await session.waitForIdle();
+			expect(cardRows(manager)).toEqual([]);
+			expect(mock.calls).toHaveLength(0);
+			expect(claimed).toBe(false);
+			expect(result).toEqual(admittingCard(queue));
+			await observed.promise;
+		},
+	);
+
+	it("C21: a withdrawal takes back both copies of a card that wait in different queues", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			await sendCard(session, "steer", TARGET, TAG);
+			await sendCard(session, "nextTurn", TARGET, TAG);
+			const result = withdraw(session, [TAG]);
+			await session.abort(interrupt);
+			await running;
+			await session.waitForIdle();
+			await session.prompt("one more prompt");
+			expect(cardRows(manager)).toEqual([]);
+			expect(cardCounts(mock, -1)).toEqual([0, 0, 0]);
+			expect(result).toEqual({
+				withdrawn: [...withdrawnCard("steering").withdrawn, ...withdrawnCard("nextTurn").withdrawn],
+				taken: [],
+			});
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("C22: a card the model never sees keeps its tag in the session file and is not withdrawn", async () => {
+		const { session, manager, mock } = await createSession([]);
+		const sending = session.sendCustomMessage(
+			{ customType: "bridge-card", content: TARGET, display: true, excludeFromContext: true, tag: TAG },
+			{ triggerTurn: true },
+		);
+		expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
+		await sending;
+		await session.prompt("one more prompt");
+		expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+		expect(mock.calls).toHaveLength(1);
+		expect(cardCounts(mock, 0)).toEqual([0, 0, 0]);
+	});
+
+	it.each([{ own: false }, { own: true }])(
+		"C23: a withdrawal while a run waits out a rate limit (the card started that run: $own)",
+		async ({ own }) => {
+			const { session, manager, mock } = await createSession([
+				{ throw: "429 rate limit exceeded retry-after-ms=60000" },
+			]);
+			session.setAutoRetryEnabled(true);
+			const waiting = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "auto_retry_start") waiting.resolve();
+			});
+			const running = own ? sendCard(session, "aside", TARGET, TAG) : session.prompt("first task");
+			try {
+				await withTimeout(waiting.promise, 10_000, "the run did not wait for the rate limit");
+				if (!own) await sendCard(session, "aside", TARGET, TAG);
+				expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual(
+					own ? { withdrawn: [], taken: [] } : withdrawnCard("aside"),
+				);
+				await session.abort(interrupt);
+				await running;
+				await session.waitForIdle();
+				expect(cardRows(manager)).toEqual(own ? [{ text: TARGET, tag: TAG }] : []);
+				expect(mock.calls).toHaveLength(1);
+			} finally {
+				unsubscribe();
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
+			}
+		},
+	);
+
+	it("C24: an Esc starts no turn for a next-turn card that waits for the running one, and the next prompt carries it", async () => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		const running = session.prompt("first task");
+		const waiting = Promise.withResolvers<void>();
+		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+		try {
+			await streamStarted;
+			spyOn(session.agent, "waitForIdle").mockImplementation(() => {
+				waiting.resolve();
+				return waitForIdle();
+			});
+			await sendCard(session, "nextTurn", TARGET, TAG);
+			await withTimeout(waiting.promise, 10_000, "the card's turn did not wait for the active run");
+			await session.abort(interrupt);
+			await running;
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			await session.prompt("one more prompt");
+			expect(mock.calls).toHaveLength(2);
+			expect(cardCounts(mock, -1)).toEqual([1, 0, 0]);
+			expect(cardRows(manager)).toEqual([{ text: TARGET, tag: TAG }]);
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it.each(["an aside card", "a finished background job"] as const)(
+		"C25: a withdrawn next-turn card leaves the running turn its next request with %s",
+		async beside => {
+			const calling = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const jobs = new AsyncJobManager({});
+			const slow: AgentTool = {
+				name: "slow",
+				label: "Slow",
+				description: "Runs until released",
+				parameters: type({}),
+				execute: async () => {
+					calling.resolve();
+					await release.promise;
+					return { content: [{ type: "text", text: "slow work done" }] };
+				},
+			};
+			const { session, mock } = await createSession(
+				[{ content: [{ type: "toolCall", name: "slow", arguments: {} }] }],
+				undefined,
+				false,
+				{ jobs, tools: [slow] },
+			);
+			const running = session.prompt("first task");
+			const waiting = Promise.withResolvers<void>();
+			const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+			try {
+				await calling.promise;
+				if (beside === "an aside card") {
+					await sendCard(session, "aside", OTHER, OTHER_TAG);
+				} else {
+					const queued = Promise.withResolvers<void>();
+					const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+					spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+						const receipt = enqueue(kind, entry);
+						queued.resolve();
+						return receipt;
+					});
+					jobs.register("bash", "build", async () => OTHER, { ownerId: MAIN_AGENT_ID });
+					await withTimeout(queued.promise, 10_000, "the job's result did not reach the session");
+				}
+				spyOn(session.agent, "waitForIdle").mockImplementation(() => {
+					waiting.resolve();
+					return waitForIdle();
+				});
+				await sendCard(session, "nextTurn", TARGET, TAG);
+				await withTimeout(waiting.promise, 10_000, "the card's turn did not wait for the active run");
+				const result = withdraw(session, [TAG]);
+				release.resolve();
+				await running;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+				expect(cardCounts(mock, 1)).toEqual([0, 1, 0]);
+				expect(result).toEqual(withdrawnCard("nextTurn"));
+			} finally {
+				release.resolve();
+				await running;
+			}
+		},
+	);
 });

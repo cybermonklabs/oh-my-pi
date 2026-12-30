@@ -115,6 +115,36 @@ it("leaves an agent-attributed triggered wake unprepared", async () => {
 	expect(systemPrompts).toEqual([["base"]]);
 });
 
+it("keeps the override of a run that starts while a withdrawn message's preparation ends", async () => {
+	const preparing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let hooks = 0;
+	const { session, agent, systemPrompts } = createSession(REBUILT_BASE, async () => {
+		if (++hooks > 1) return { systemPrompt: [OVERRIDE] };
+		preparing.resolve();
+		await release.promise;
+		return undefined;
+	});
+	const sent = session.sendCustomMessage(
+		{ customType: "relayed-user", content: "withdrawn", display: true, attribution: "user", tag: "bridge-msg-1" },
+		{ triggerTurn: true },
+	);
+	await preparing.promise;
+	expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toHaveLength(1);
+	await session.abort();
+	// Runs right before the loop re-reads `state.systemPrompt` for the next prompt's request.
+	agent.addBeforeModelCallHook(async () => {
+		release.resolve();
+		await sent;
+		await session.proposeHeadRefresh();
+	});
+
+	await session.prompt("hello");
+	await session.waitForIdle();
+	expect(await sent).toBe(false);
+	expect(systemPrompts).toEqual([[OVERRIDE]]);
+});
+
 it("keeps a triggered message without a turn when abort cancels its preparation", async () => {
 	const hookEntered = Promise.withResolvers<void>();
 	const { session, systemPrompts } = createSession("base", async () => {

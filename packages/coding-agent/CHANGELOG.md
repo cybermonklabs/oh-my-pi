@@ -8,6 +8,7 @@
 - A `tag` given to `pi.sendUserInput` stays on the message the input submits, through the queue, an interrupt and a saved session, so a bridge can match it on `message_start`. Tagged input is never handed back as editor text: Esc records it in the transcript, and Alt+Up and RPC `remove_queued_message` step over it ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Extensions can take tagged input back while it waits with `ctx.withdrawQueued(tags, { forInterrupt? })`, which also reports the tags a run had already taken ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Custom messages and custom transcript entries keep the caller's optional `tag` when a session is reopened ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
+- Extensions can set `tag` on a `pi.sendMessage` card and take the card back with `ctx.withdrawQueued` while it waits, including cards held for the next turn or by a plugin reload.
 
 ## [19.9.0] - 2026-12-29
 

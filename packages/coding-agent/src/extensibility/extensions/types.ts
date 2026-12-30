@@ -1018,7 +1018,8 @@ export interface ExtensionLiveSession {
 
 export interface WithdrawnQueuedInput {
 	readonly tag: string;
-	readonly queue: "steering" | "followUp" | "aside";
+	/** `nextTurn` holds only `sendMessage` cards: those sent for the next turn and those an ACP session defers. */
+	readonly queue: "steering" | "followUp" | "aside" | "nextTurn";
 	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
 	/** Absent when the input was still being admitted. */
 	readonly message?: AgentMessage;
@@ -2572,6 +2573,9 @@ export interface ExtensionAPI {
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session.
+	 *
+	 * `message.tag` is recorded on the message and its session entry, and lets `ctx.withdrawQueued` take the
+	 * message back while it waits. A message with `excludeFromContext` keeps its tag but cannot be withdrawn.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,

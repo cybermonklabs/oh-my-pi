@@ -460,10 +460,14 @@ Tagged input waiting in the queue is never handed back as editable text, since t
 
 `ctx.withdrawQueued(tags, { forInterrupt })` takes tagged input back before the model gets it. It finds input that waits in the steering or follow-up queue or as an aside, that a session switch or an IRC wake holds, that waits for a plugin reload, and that a busy session is still preparing for a queue. The hidden notices queued with an input leave with it. The answer is synchronous:
 
-- `withdrawn` lists each removed input: its `tag`, its `queue` (`steering`, `followUp` or `aside`), the `state` it was in, its `message` (absent while it was still being prepared) and its `companions`. It will not reach the transcript, and no turn starts for it.
+- `withdrawn` lists each removed input: its `tag`, its `queue` (`steering`, `followUp`, `aside` or `nextTurn`), the `state` it was in, its `message` (absent while it was still being prepared) and its `companions`. It will not reach the transcript, and no turn starts for it.
 - `taken` lists the tags a run already holds: input that opened the run, and input the run took from a queue and has not recorded yet. Input the transcript already has is in neither list, like a tag that names nothing.
 
 With `forInterrupt: true`, input a run took from a queue but has not recorded is withdrawn too. Use it only when you call `ctx.abort()` in the same synchronous turn, since the running request may already carry that input. Input that opened the run, and live steering already sent to the provider, stay `taken`. A `pi.sendUserInput` call whose input is withdrawn while it is being prepared resolves with `{ handled: "withdrawn" }`. The member is absent when the host does not wire it.
+
+A tagged `pi.sendMessage` card can be withdrawn in the same way, and in two more cases. Its `state` is `admitting` from the send until it enters a queue, joins the transcript or its own run starts: while a plugin reload holds it, while its pictures or its turn are prepared, and while it waits for a compaction. So a card sent to an idle session can be withdrawn too, until its run starts. The `nextTurn` queue holds cards sent with `deliverAs: "nextTurn"` and cards an ACP client's session keeps for the client's next turn. A card sent with both `deliverAs: "nextTurn"` and `triggerTurn` during a run waits there for a turn of its own; when it is withdrawn, the other messages that waited for that turn stay queued, and still get the turn if one of them asked for it. Once another prompt has picked a next-turn card up, its tag is in `taken`. A card with `excludeFromContext` keeps its tag but is never withdrawn, because the model never receives it.
+
+While another prompt is being prepared, two waiting cards are out of reach. A card that this prompt took from the `nextTurn` queue is `taken`, and when the prompt ends before its run starts (on Esc, for example), the card can return to the queue and go with the next prompt. An aside that the prompt added to the transcript is in neither list, although no request holds it yet.
 
 A tagged input has its effects only when it reaches the transcript, or, when it opens a run itself, when that run starts. A withdrawn input, or one whose run never starts, leaves none. Then its turn budget (such as `+500k`) begins, it counts as the person's turn (it ends an interrupt's hold on automatic resumes and answers a refused plan), the model aliases it mentions (a skill's arguments included) are published, and the eval preludes it mentions are switched on. While it waits, its aliases are reserved under their names and announced with it. A reserved name is the next one free when the input arrives and does not change, so it can differ from the name the alias would get alone: an input that reserved `m2` while an earlier one held `m1` keeps `m2` when the earlier one is withdrawn. A budget from an earlier input that reaches the transcript later does not replace one that a later input already began. A tagged follow-up sent after an interrupt can still start a turn, and takes the older follow-ups the interrupt held with it. `chillax` is an exception: it applies when a queued input is taken for delivery, before it reaches the transcript, so it stays in effect when `forInterrupt` withdraws that input.
 
@@ -472,6 +476,11 @@ Payloads passed to `pi.sendMessage` are normalized before delivery
 re-exported by `session/messages.ts`): non-object payloads are coerced to string
 content under the default custom type, missing `customType`/`attribution` fields
 are defaulted, and invalid content collapses to an empty string.
+
+Set `tag` on the payload to match the message later. It is recorded on the
+message, so it appears on its `message_start`/`message_end` events and on its
+`custom_message` entry, and `ctx.withdrawQueued([tag])` takes the message back
+while it waits. Older versions of omp drop the field.
 
 Set `excludeFromContext: true` on the payload for a row that is drawn and saved
 but never sent to the model, like a `!!` bash run: per-turn stats or status
