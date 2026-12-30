@@ -41,6 +41,7 @@ import { getWorktreesDir, isEnoent, isFileLockHeld, tryAcquireFileLock } from "@
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import {
+	baselineOwnerLiveness,
 	captureSlot,
 	describeUnjudgedOwner,
 	describeSlotMarker,
@@ -74,8 +75,9 @@ export interface WorktreeEntry {
 	/** When set, the entry is unhealthy and `omp worktree clear` will remove it. */
 	orphanReason?: string;
 	/**
-	 * Why `omp worktree clear` keeps a task-isolation sandbox it cannot judge: its marker names a process in another
-	 * PID namespace, whose liveness this process cannot read.
+	 * Why `omp worktree clear` keeps a task-isolation sandbox or baseline it cannot judge: its marker or owner record
+	 * names a process in another PID namespace, or names none (an older build's) and was written since this host
+	 * booted, so this process cannot read whether that process runs.
 	 */
 	keptReason?: string;
 }
@@ -253,7 +255,7 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
 	const entries = await scanWorktrees();
 	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
-	// Kept because this process cannot tell whether the process their marker names runs (another PID namespace's).
+	// Kept because this process cannot tell whether the process their marker or record names runs.
 	const unjudged = entries.filter(entry => entry.keptReason !== undefined && !targets.includes(entry));
 	const livenessUnknown = unjudged.map(entry => ({ path: entry.path, reason: entry.keptReason }));
 	const printUnjudged = () => {
@@ -440,7 +442,7 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 	if (!isIsolation) return null;
 	const held = slotLeaseHeld(dir);
 	const live = held || (await hasLiveIsolationOwner(dir));
-	// A marker in another PID namespace keeps its sandbox as live; `clear` names why.
+	// A marker this process cannot judge keeps its sandbox as live; `clear` names why.
 	const marker = live && !held ? await isolationOwnerLiveness(dir) : undefined;
 	return {
 		path: dir,
@@ -560,12 +562,20 @@ async function removeIsolationContents(dir: string): Promise<void> {
 async function classifyBaseline(dir: string): Promise<WorktreeEntry | null> {
 	const slot = isolationBaselineSlot(dir);
 	if (slot === undefined || !(await holdsOnlyBaselineFiles(dir))) return null;
+	const live = await hasLiveBaselineOwner(dir, slot);
+	// A record this process cannot judge keeps its baseline as live; `clear` names why.
+	const record = live ? await baselineOwnerLiveness(dir) : undefined;
 	return {
 		path: dir,
 		kind: "task-baseline",
-		orphanReason: (await hasLiveBaselineOwner(dir, slot))
+		orphanReason: live
 			? undefined
 			: "task-isolation baseline leftover (the run that made it is gone or done with it)",
+		...(record?.liveness === "unknown"
+			? {
+					keptReason: `liveness unknown: ${await describeUnjudgedOwner(record.owner, "baseline")}; \`omp worktree clear --all\` removes it`,
+				}
+			: {}),
 	};
 }
 

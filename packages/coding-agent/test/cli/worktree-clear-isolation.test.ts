@@ -18,7 +18,7 @@ import {
 import { OVNFS_CHECKOUT_FILE } from "@oh-my-pi/pi-coding-agent/task/ovnfs";
 import { taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
-import { markerText } from "../helpers/isolation-marker";
+import { markerText, ownPidNamespace } from "../helpers/isolation-marker";
 import { type ForeignSlotLease, holdSlotLeaseElsewhere } from "../helpers/slot-lease";
 
 /**
@@ -226,6 +226,55 @@ describe("worktree clear task-isolation ownership", () => {
 			liveSandbox: true,
 		});
 	});
+
+	// If this regresses, `clear` lists a baseline whose owner record it cannot judge as live, with no reason: an older
+	// build's record, which names no PID namespace, written since this host booted, or a record of another PID
+	// namespace. It keeps such a baseline, and names it as liveness unknown with the reason.
+	for (const record of ["older-build-since-boot", "foreign-namespace"] as const) {
+		it.skipIf(process.platform !== "linux")(
+			`keeps by name a baseline whose owner record ${record === "foreign-namespace" ? "names another PID namespace" : "names no PID namespace, written since this host booted"}`,
+			async () => {
+				const own = await ownPidNamespace();
+				if (own === undefined) throw new Error("UNKNOWN: this process cannot read its PID namespace");
+				const sandbox = path.join(base, record === "foreign-namespace" ? "tforeign14" : "tolder0015");
+				const dir = await fs.mkdtemp(`${sandbox}.baseline-`);
+				await Bun.write(path.join(dir, "baseline.json"), "{}");
+				const owner = {
+					pid: await deadPid(),
+					id: path.basename(sandbox),
+					...(record === "foreign-namespace" ? { pidNamespace: own + 1 } : {}),
+				};
+				await Bun.write(path.join(dir, ISOLATION_BASELINE_OWNER_FILE), JSON.stringify(owner));
+
+				const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+
+				const report = JSON.parse(printed.at(-1) ?? "{}");
+				expect({
+					cleared,
+					kept: await Bun.file(path.join(dir, "baseline.json")).exists(),
+					livenessUnknown: report.livenessUnknown,
+				}).toEqual({
+					cleared: { removed: 0, failed: 0 },
+					kept: true,
+					livenessUnknown: [
+						{
+							path: dir,
+							reason: expect.stringContaining(
+								`liveness unknown: the baseline's owner record names the run of agent id "${owner.id}", pid ${owner.pid}`,
+							),
+						},
+					],
+				});
+				const reason: string = report.livenessUnknown[0].reason;
+				expect(reason).toContain(
+					record === "foreign-namespace"
+						? `in the PID namespace ${own + 1}, which is not this process's (${own})`
+						: "and names no PID namespace (an older build's record, written since this host booted)",
+				);
+				expect(reason).toContain("`omp worktree clear --all` removes it");
+			},
+		);
+	}
 
 	/** The ovnfs daemon `clear` asks, answering each removal with `remove`; the checkouts it was asked to remove. */
 	function mockOvnfs(remove: (checkout: string) => unknown): string[] {

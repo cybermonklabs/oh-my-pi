@@ -123,13 +123,19 @@ async function hostBootTime(): Promise<number | null> {
 	}
 }
 
-/** This host's boot time, read once: it does not change while this process runs. */
+/** This host's boot time, read once for this process. */
 let bootTime: Promise<number | null> | undefined;
 
 /**
  * Whether the record file `file` was last written before this host booted, so the process that wrote it is gone,
  * whatever its pid names now. `btime` is whole seconds, rounded down, so a record written in the second the host
  * booted does not pass. No boot time or no file: no proof.
+ *
+ * The limit of this proof: `btime` is the wall clock's time less the time since the boot, so a step of the wall clock
+ * moves it. A record written after the boot but before the wall clock's first step forward after the boot (an NTP
+ * sync soon after the boot) can carry an mtime before `btime` as a process reads it after that step, and its process
+ * then reads as gone while it may run. Only a record written in that window can be misjudged so. The proof sees this
+ * kernel's boot alone, too ({@link ownerLiveness}).
  */
 async function writtenBeforeBoot(file: string): Promise<boolean> {
 	bootTime ??= hostBootTime();
@@ -256,8 +262,9 @@ export type OwnerLiveness = "live" | "dead" | "unknown";
  * process behind another kernel that shares the slot's dir (a gVisor sandbox, a VM) names a namespace inode of that
  * kernel, which can equal one of this kernel's, and its pid then reads as this kernel's; the slot's lease, a lock of
  * this kernel, does not reach that process either. The boot proof reads this kernel's boot alone, and such a process
- * may have started before it and still run: so a record of another namespace, which such a process names, stays
- * `unknown` however old it is, and an older build's record, which names no namespace to tell it by, does not.
+ * may have started before it and still run. A record of another namespace, which such a process names, stays
+ * `unknown` however old it is. An older build's record names no namespace to tell such a process by: a writer behind
+ * another kernel or sandbox whose record predates this kernel's boot reads as `dead`, while it may still run.
  */
 export async function ownerLiveness(
 	owner: Pick<IsolationOwner, "pid" | "startToken" | "pidNamespace">,
@@ -318,14 +325,30 @@ export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
 }
 
 /**
- * The words for the run a slot's marker names whose liveness this process cannot judge ({@link ownerLiveness}
- * `unknown`): one in another PID namespace, or one an older build's marker names with no namespace. For a message to
- * quote.
+ * What the owner record of the baseline dir `dir` names ({@link writeBaselineOwner}), and what this process can tell
+ * of whether that process still runs ({@link ownerLiveness}); `undefined` for no record.
  */
-export async function describeUnjudgedOwner(owner: Pick<IsolationOwner, "id" | "pid" | "pidNamespace">) {
-	const run = `the slot's marker names the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}`;
+export async function baselineOwnerLiveness(
+	dir: string,
+): Promise<{ owner: IsolationOwner; liveness: OwnerLiveness } | undefined> {
+	const file = path.join(dir, ISOLATION_BASELINE_OWNER_FILE);
+	const owner = await readIsolationOwner(file);
+	return owner === undefined ? undefined : { owner, liveness: await ownerLiveness(owner, file) };
+}
+
+/**
+ * The words for the run a record names whose liveness this process cannot judge ({@link ownerLiveness} `unknown`):
+ * one in another PID namespace, or one an older build's record names with no namespace. `record` is what names it: a
+ * slot's marker, or a baseline's owner record. For a message to quote.
+ */
+export async function describeUnjudgedOwner(
+	owner: Pick<IsolationOwner, "id" | "pid" | "pidNamespace">,
+	record: "marker" | "baseline" = "marker",
+) {
+	const names = record === "marker" ? "the slot's marker names" : "the baseline's owner record names";
+	const run = `${names} the run of agent id ${JSON.stringify(owner.id)}, pid ${owner.pid}`;
 	if (owner.pidNamespace === undefined) {
-		return `${run}, and names no PID namespace (an older build's marker, written since this host booted), so this process cannot tell whether that run is alive`;
+		return `${run}, and names no PID namespace (an older build's ${record === "marker" ? "marker" : "record"}, written since this host booted), so this process cannot tell whether that run is alive`;
 	}
 	const own = (await ownProcess()).pidNamespace;
 	return `${run} in the PID namespace ${owner.pidNamespace}, which is not this process's (${own ?? "none it can read"}), so this process cannot tell whether that run is alive`;
@@ -727,15 +750,16 @@ export async function withdrawBaselineOwner(dir: string): Promise<void> {
 
 /**
  * Whether the run that made the baseline dir `dir`, beside the task-isolation dir `slot`, still holds it: its record
- * is there ({@link withdrawBaselineOwner} removes it once the run is done with it), its process is live, and that
- * process has not launched the slot again since. A process holds one launch of a slot at a time (the agent id must be
- * free before its workspace opens), so when the slot's marker names the record's process with another launch, the run
- * that made the baseline is over. Another process owning the slot changes nothing.
+ * is there ({@link withdrawBaselineOwner} removes it once the run is done with it), its process is live or this
+ * process cannot judge it ({@link baselineOwnerLiveness}), and that process has not launched the slot again since. A
+ * process holds one launch of a slot at a time (the agent id must be free before its workspace opens), so when the
+ * slot's marker names the record's process with another launch, the run that made the baseline is over. Another
+ * process owning the slot changes nothing.
  */
 export async function hasLiveBaselineOwner(dir: string, slot: string): Promise<boolean> {
-	const recordFile = path.join(dir, ISOLATION_BASELINE_OWNER_FILE);
-	const record = await readIsolationOwner(recordFile);
-	if (record === undefined || !(await isOwnerProcessLive(record, recordFile))) return false;
+	const baseline = await baselineOwnerLiveness(dir);
+	if (baseline === undefined || baseline.liveness === "dead") return false;
+	const record = baseline.owner;
 	if (record.launch === undefined) return true;
 	const marker = await readIsolationOwner(path.join(slot, ISOLATION_OWNER_FILE));
 	return !(marker?.launch !== undefined && sameProcess(marker, record) && marker.launch !== record.launch);
