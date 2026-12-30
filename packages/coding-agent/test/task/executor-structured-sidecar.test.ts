@@ -54,7 +54,7 @@ describe("structured output sidecar lifecycle", () => {
 
 		const originalWrite = Bun.write.bind(Bun);
 		vi.spyOn(Bun, "write").mockImplementation(((dest: unknown, ...rest: unknown[]) => {
-			if (typeof dest === "string" && dest.includes(`${id}.json.tmp-`)) {
+			if (typeof dest === "string" && path.basename(dest).startsWith(`${id}.json.tmp-`)) {
 				return Promise.reject(new Error("simulated disk failure"));
 			}
 			return (originalWrite as (...args: unknown[]) => unknown)(dest, ...rest);
