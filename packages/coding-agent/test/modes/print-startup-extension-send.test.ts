@@ -556,7 +556,9 @@ describe("print mode extension startup with a real session", () => {
 	}, 60_000);
 
 	test("P16: no command-line prompt goes in when the agent deadline stops a running startup turn", async () => {
-		const deadline = Date.now() + 600;
+		// The agent takes its deadline when the session is built. Set it far out, then move the clock on so the run
+		// starts 600 ms before it however long the build took: the deadline must stop a startup turn that runs.
+		const deadline = Date.now() + 60_000;
 		const { session, mock, stderr, run } = await realRun(
 			heldTurn,
 			pi => {
@@ -566,6 +568,9 @@ describe("print mode extension startup with a real session", () => {
 			},
 			{ agentDeadline: deadline },
 		);
+		const now = Date.now;
+		const offset = deadline - 600 - now();
+		vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
 		const prompt = vi.spyOn(session, "prompt");
 		const exitCode = await run({ messages: ["first prompt"], deadline });
 		const prompts = prompt.mock.calls.map(([text]) => text);
