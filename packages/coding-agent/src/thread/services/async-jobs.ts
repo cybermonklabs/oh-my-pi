@@ -7,8 +7,8 @@
  * manager; a worker-registered job's body runs in the worker (its `run`
  * function crosses), and main's cancellation aborts it through the run
  * context's signal. Delivery sinks, settle listeners and widget subscriptions a
- * worker registered are dropped when it exits, so owned deliveries dead-letter
- * exactly as for a disposed in-process session.
+ * worker registered are dropped when it exits: an offer to its sink goes back to
+ * custody, and so does a result it adopted and never confirmed.
  *
  * A worker job's `process` and `widgetInputs` arrive as a {@link WireJobFeed};
  * {@link JobFeedMirror} keeps the latest pids, brief and source text main
@@ -24,10 +24,11 @@ import {
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
 } from "../../async/job-manager";
+import type { ClaimToken } from "../../async/result-custody";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
 import { computeOwnerWake } from "../../session/owner-wake";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	ASYNC_JOB_MANAGER_KIND,
@@ -162,6 +163,9 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		progressText: job.progressText,
 		latestDetails: job.latestDetails,
 		ownerId: job.ownerId,
+		resultId: job.resultId,
+		jobIncarnation: job.jobIncarnation,
+		ownerBinding: job.ownerBinding,
 		agentId: job.agentId,
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
@@ -206,6 +210,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		id: options?.id,
 		slug: options?.slug,
 		ownerId: options?.ownerId,
+		ownerBinding: options?.ownerBinding,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
 		queued: options?.queued,
@@ -221,12 +226,35 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 let cleanups: PeerCleanups | undefined;
+/** Results a worker adopted and has not confirmed or abandoned: they go back to custody once it exits. */
+let claimCleanups: PeerCleanups | undefined;
 
 function serveManager(
 	peer: WorkerPeer,
 	subscriptions: PeerCleanups,
+	claimSubscriptions: PeerCleanups,
 ): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	const { threadId } = peer;
+	/** Offers main made to this worker's sinks and has not seen settle, by attempt. */
+	const offers = new Map<string, AsyncJobManager>();
+	const claimsByManager = new WeakMap<AsyncJobManager, Map<string, ClaimToken>>();
+
+	function trackClaim(manager: AsyncJobManager, claim: ClaimToken | undefined): ClaimToken | undefined {
+		if (!claim) return undefined;
+		let claims = claimsByManager.get(manager);
+		if (!claims) {
+			const registered = new Map<string, ClaimToken>();
+			claimSubscriptions.track(threadId, () => {
+				for (const token of registered.values()) manager.abandon(token);
+				registered.clear();
+			});
+			claimsByManager.set(manager, registered);
+			claims = registered;
+		}
+		claims.set(claim.attemptId, claim);
+		return claim;
+	}
+
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -331,19 +359,52 @@ function serveManager(
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
+		getResultCustodyState: (manager, identity) => manager.getResultCustodyState(identity),
+		getResultOwnerBinding: (manager, ownerId) => manager.getResultOwnerBinding(ownerId),
+		isDeliveryCurrent: (manager, receipt) =>
+			offers.get(receipt.attemptId) === manager && manager.isDeliveryCurrent(receipt),
+		adoptDelivery: (manager, receipt, receiver) =>
+			offers.get(receipt.attemptId) === manager
+				? trackClaim(manager, manager.adoptDelivery(receipt, receiver))
+				: undefined,
+		confirm: (manager, token) => {
+			const confirmed = manager.confirm(token);
+			if (confirmed) claimsByManager.get(manager)?.delete(token.attemptId);
+			return confirmed;
+		},
+		abandon: (manager, token) => {
+			const abandoned = manager.abandon(token);
+			if (abandoned) claimsByManager.get(manager)?.delete(token.attemptId);
+			return abandoned;
+		},
+		freezeResultOwner: (manager, owner) => rpcSync(subscriptions.track(threadId, manager.freezeResultOwner(owner))),
+		retireResultOwner: (manager, owner) => manager.retireResultOwner(owner),
+		beginResultTransfer: (manager, source, target) => manager.beginResultTransfer(source, target),
+		finishResultTransfer: (manager, transferId, outcome) => manager.finishResultTransfer(transferId, outcome),
+		getPendingResultTransfers: (manager, owner) => manager.getPendingResultTransfers(owner),
+		supplyResultWitness: (manager, binding) => manager.supplyResultWitness(binding),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		transferJobs: (manager, fromOwnerId, ownerId) => manager.transferJobs(fromOwnerId, ownerId),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink, notify) =>
+		registerDeliverySink: (manager, owner, sink, notify, proof, readProof) =>
 			subscriptions.track(
 				threadId,
 				manager.registerDeliverySink(
-					ownerId,
-					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
+					owner,
+					async (jobId, text, job, receipt) => {
+						offers.set(receipt.attemptId, manager);
+						try {
+							return await sink(jobId, text, toJobWire(job), receipt);
+						} finally {
+							offers.delete(receipt.attemptId);
+						}
+					},
 					notify ? batch => ignoreSettle(notify(batch)) : undefined,
+					proof,
+					readProof,
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
@@ -392,7 +453,11 @@ function installMain(peer: WorkerPeer): void {
 	peer.link.exportClass<AsyncJobManager, AsyncJobManagerProtocol>(
 		ASYNC_JOB_MANAGER_KIND,
 		(value): value is AsyncJobManager => value instanceof AsyncJobManager,
-		serveManager(peer, (cleanups ??= new PeerCleanups(ASYNC_JOB_MANAGER_KIND))),
+		serveManager(
+			peer,
+			(cleanups ??= new PeerCleanups(ASYNC_JOB_MANAGER_KIND)),
+			(claimCleanups ??= new PeerCleanups(ASYNC_JOB_MANAGER_KIND)),
+		),
 	);
 }
 
@@ -403,7 +468,11 @@ function installMain(peer: WorkerPeer): void {
 export const asyncJobsThreadService: ThreadService = {
 	name: ASYNC_JOB_MANAGER_KIND,
 	installMain,
-	onWorkerExit: peer => cleanups?.release(peer.threadId),
+	onWorkerExit: peer => {
+		// The sinks go first, so custody offers nothing more to the closed link; then the claims it left open.
+		cleanups?.release(peer.threadId);
+		claimCleanups?.release(peer.threadId);
+	},
 	installWorker(link) {
 		link.importClass<RemoteAsyncJobManager, AsyncJobManagerProtocol>(
 			ASYNC_JOB_MANAGER_KIND,

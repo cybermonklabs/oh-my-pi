@@ -1,5 +1,5 @@
 import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
-import { errorMessage, logger, toError } from "@oh-my-pi/pi-utils";
+import { errorText, logger, toError } from "@oh-my-pi/pi-utils";
 
 /** Rejection message for a queued entry whose dispatcher's `isStale` dropped it. */
 export function yieldQueueStaleMessage(kind: string): string {
@@ -7,12 +7,25 @@ export function yieldQueueStaleMessage(kind: string): string {
 }
 
 export interface YieldDispatcher<P> {
-	/** Drop entries already delivered through another path. Called per-entry at flush time. */
-	isStale?(entry: P): boolean;
+	/**
+	 * Drop entries already delivered through another path. Called per-entry at flush time. A string names why, and
+	 * the entry's rejected receipt carries it.
+	 */
+	isStale?(entry: P): boolean | string;
+	/**
+	 * Take custody of a surviving entry at the injection boundary. The settlement commits once its message is
+	 * delivered and discards when it is not. Undefined leaves the entry with its holder: the queue rejects it.
+	 */
+	adopt?(entry: P): YieldSettlement | undefined;
 	/** Produce one batched AgentMessage from non-stale entries. Return null to skip. */
 	build(survivors: P[]): AgentMessage | null;
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
+}
+
+export interface YieldSettlement {
+	commit(): void;
+	discard(): void;
 }
 
 export interface YieldQueueOptions {
@@ -25,13 +38,15 @@ export interface YieldQueueOptions {
 type YieldFlushMode = "streaming" | "idle";
 
 interface StoredDispatcher {
-	isStale?: (entry: unknown) => boolean;
+	isStale?: (entry: unknown) => boolean | string;
+	adopt?: (entry: unknown) => YieldSettlement | undefined;
 	build: (survivors: unknown[]) => AgentMessage | null;
 	skipIdleFlush?: boolean;
 }
 
 interface StoredEntry {
 	value: unknown;
+	settlement?: YieldSettlement;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
 }
@@ -67,6 +82,7 @@ export class YieldQueue {
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
 		const stored: StoredDispatcher = {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
+			...(dispatcher.adopt ? { adopt: entry => dispatcher.adopt?.(entry as P) } : {}),
 			build: survivors => dispatcher.build(survivors as P[]),
 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
 		};
@@ -156,7 +172,7 @@ export class YieldQueue {
 				delivery.commit();
 			} catch (error) {
 				delivery.discard(toError(error));
-				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });
+				logger.warn("Yield queue idle dispatch failed", { error: errorText(error) });
 			}
 			return;
 		}
@@ -172,7 +188,7 @@ export class YieldQueue {
 			} catch (error) {
 				const dispatchError = toError(error);
 				this.#rejectEntries(built.entries, dispatchError);
-				logger.warn("Yield queue streaming dispatch failed", { kind, error: errorMessage(error) });
+				logger.warn("Yield queue streaming dispatch failed", { kind, error: errorText(error) });
 			}
 		}
 	}
@@ -258,7 +274,7 @@ export class YieldQueue {
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;
-			logger.warn("Yield queue idle flush scheduling failed", { error: errorMessage(error) });
+			logger.warn("Yield queue idle flush scheduling failed", { error: errorText(error) });
 		}
 	}
 
@@ -273,17 +289,31 @@ export class YieldQueue {
 		const survivors: StoredEntry[] = [];
 		for (const entry of entries) {
 			if (dispatcher.isStale) {
-				let stale: boolean;
+				let stale: boolean | string;
 				try {
 					stale = dispatcher.isStale(entry.value);
 				} catch (error) {
 					const staleError = toError(error);
 					entry.reject?.(staleError);
-					logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
+					logger.warn("Yield queue stale check failed", { kind, error: errorText(error) });
 					continue;
 				}
 				if (stale) {
-					entry.reject?.(new Error(yieldQueueStaleMessage(kind)));
+					const reason = typeof stale === "string" ? ` (${stale})` : "";
+					entry.reject?.(new Error(`${yieldQueueStaleMessage(kind)}${reason}`));
+					continue;
+				}
+			}
+			if (dispatcher.adopt) {
+				try {
+					entry.settlement = dispatcher.adopt(entry.value);
+				} catch (error) {
+					entry.reject?.(toError(error));
+					logger.warn("Yield queue adoption failed", { kind, error: errorText(error) });
+					continue;
+				}
+				if (!entry.settlement) {
+					entry.reject?.(new Error(`Yield queue entry is no longer available: ${kind}`));
 					continue;
 				}
 			}
@@ -300,7 +330,7 @@ export class YieldQueue {
 		} catch (error) {
 			const buildError = toError(error);
 			this.#rejectEntries(survivors, buildError);
-			logger.warn("Yield queue build failed", { kind, error: errorMessage(error) });
+			logger.warn("Yield queue build failed", { kind, error: errorText(error) });
 			return null;
 		}
 	}
@@ -341,10 +371,22 @@ export class YieldQueue {
 	}
 
 	#resolveEntries(entries: StoredEntry[]): void {
-		for (const entry of entries) entry.resolve?.();
+		for (const entry of entries) {
+			try {
+				entry.settlement?.commit();
+			} finally {
+				entry.resolve?.();
+			}
+		}
 	}
 
 	#rejectEntries(entries: StoredEntry[], error: Error): void {
-		for (const entry of entries) entry.reject?.(error);
+		for (const entry of entries) {
+			try {
+				entry.settlement?.discard();
+			} finally {
+				entry.reject?.(error);
+			}
+		}
 	}
 }

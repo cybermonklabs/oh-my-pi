@@ -1196,6 +1196,8 @@ export interface CreateAgentSessionOptions {
 	 * else none; ignored for child sessions, like it.
 	 */
 	jobCaptionWriter?: JobCaptionWriter;
+	/** Reserved for the worker's throwaway startup session: its results end with its job manager. */
+	resultScope?: "worker-warm-up";
 	/**
 	 * Registry id of the spawning agent, recorded as this subagent's parent in
 	 * the agent registry. Distinct from `parentTaskPrefix`, which is this agent's
@@ -3020,6 +3022,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? new AsyncJobManager({
 					backgroundLifecycle: options.backgroundLifecycle,
 					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
+					resultScope: options.resultScope,
 				})
 			: undefined;
 	if (asyncJobManager) {
@@ -7329,6 +7332,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		// Results follow the process root that launched their jobs: a subagent's owner carries its nearest attached
+		// ancestor's root token. A revived agent receives them once its registry entry reads it idle again.
+		let resultRootToken: string | undefined;
+		for (
+			let ancestorId = registeredAgentRef.parentId, seen = new Set<string>();
+			ancestorId !== undefined && resultRootToken === undefined && !seen.has(ancestorId);
+			ancestorId = agentRegistry.get(ancestorId)?.parentId
+		) {
+			seen.add(ancestorId);
+			resultRootToken = scopedAsyncJobManager?.getResultOwnerBinding(ancestorId)?.owner.rootToken;
+		}
+		await session.attachResultDelivery(
+			registeredAgentRef.generation,
+			resultRootToken,
+			options.expectedAgentRef != null,
+		);
 		// A switch, `/new`, `/fork`, `/move` and a write that finds the file owned elsewhere give a live agent
 		// another transcript. The rest of the process reads which one from the ref's `sessionFile`: left at the
 		// file of construction, a guest of the new session could read the one it left.

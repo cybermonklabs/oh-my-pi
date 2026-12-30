@@ -54,6 +54,7 @@ export async function warmUpSubagentWorker({ cwd, settings, modelRegistry }: Sub
 			agentRegistry: new AgentRegistry(),
 			agentId: WARM_UP_AGENT_ID,
 			bindProcessState: false,
+			resultScope: "worker-warm-up",
 			taskDepth: 1,
 			disableExtensionDiscovery: true,
 			enableMCP: false,

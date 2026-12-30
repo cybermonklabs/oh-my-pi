@@ -205,6 +205,9 @@ describe("AsyncJobManager", () => {
 				images: [image],
 				details: {
 					jobId: "Foo-t1-2",
+					// The delivered result's custody identity rides with its job id.
+					resultId: expect.any(String),
+					jobIncarnation: expect.any(String),
 					type: "task",
 					status: "completed",
 					agentId: "Foo-t1",

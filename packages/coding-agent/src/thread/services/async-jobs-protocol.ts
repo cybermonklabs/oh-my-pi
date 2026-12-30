@@ -24,12 +24,27 @@ import {
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
+	type AsyncJobPublishOptions,
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
 	type AsyncJobType,
 	type EvictedJob,
 	type JobNotify,
 } from "../../async/job-manager";
+import type {
+	AttemptReceipt,
+	ClaimToken,
+	JobIncarnation,
+	PendingResultTransfer,
+	ResultCustodyState,
+	ResultDeliveryOutcome,
+	ResultId,
+	ResultIdentity,
+	ResultOwnerBinding,
+	ResultOwnerIdentity,
+	ResultWitnessProof,
+	ResultWitnessReader,
+} from "../../async/result-custody";
 import type { JobOutputLines, JobOutputReadRequest, JobOutputStreamInfo, JobResultTail } from "../../async/job-output";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
@@ -65,6 +80,10 @@ export interface AsyncJobWire {
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
+	/** The custody identity of the row's result, and the owner its result belongs to. */
+	readonly resultId?: ResultId;
+	readonly jobIncarnation?: JobIncarnation;
+	readonly ownerBinding?: ResultOwnerBinding;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
@@ -130,6 +149,7 @@ export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly slug?: string;
 	readonly ownerId?: string;
+	readonly ownerBinding?: ResultOwnerBinding;
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
@@ -154,8 +174,13 @@ export interface WireRunContext {
 /** A worker job body as main calls it. */
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
-/** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+/** A worker delivery sink as main calls it: the offer's receipt in, how the offer ended out. */
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job: AsyncJobWire,
+	receipt: AttemptReceipt,
+) => void | ResultDeliveryOutcome | Promise<void | ResultDeliveryOutcome>;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {
@@ -183,21 +208,11 @@ export type AsyncJobManagerProtocol = {
 		Pick<AsyncJob, "id" | "generation">
 	>;
 	publishCompleted: RpcMethod<
-		[
-			type: AsyncJobType,
-			label: string,
-			result: AsyncJobRunResult,
-			options: { id?: string; ownerId?: string; agentId?: string },
-		],
+		[type: AsyncJobType, label: string, result: AsyncJobRunResult, options: AsyncJobPublishOptions],
 		string
 	>;
 	publishFailed: RpcMethod<
-		[
-			type: AsyncJobType,
-			label: string,
-			errorText: string,
-			options: { id?: string; ownerId?: string; agentId?: string },
-		],
+		[type: AsyncJobType, label: string, errorText: string, options: AsyncJobPublishOptions],
 		string
 	>;
 	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], boolean>;
@@ -218,6 +233,20 @@ export type AsyncJobManagerProtocol = {
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
+	getResultCustodyState: RpcMethod<[identity: ResultIdentity], ResultCustodyState | undefined>;
+	getResultOwnerBinding: RpcMethod<[ownerId: string], ResultOwnerBinding | undefined>;
+	/** True only for an offer main made to this worker's sink that custody still holds open. */
+	isDeliveryCurrent: RpcMethod<[receipt: AttemptReceipt], boolean>;
+	adoptDelivery: RpcMethod<[receipt: AttemptReceipt, receiver: string], ClaimToken | undefined>;
+	confirm: RpcMethod<[token: ClaimToken], boolean>;
+	abandon: RpcMethod<[token: ClaimToken], boolean>;
+	/** The returned release ends the freeze; a worker's exit ends it too. */
+	freezeResultOwner: RpcMethod<[owner: ResultOwnerIdentity], WireUnsubscribe>;
+	retireResultOwner: RpcMethod<[owner: ResultOwnerIdentity], void>;
+	beginResultTransfer: RpcMethod<[source: ResultOwnerBinding, target: ResultOwnerBinding], string>;
+	finishResultTransfer: RpcMethod<[transferId: string, outcome: "source" | "destination"], boolean>;
+	getPendingResultTransfers: RpcMethod<[owner: ResultOwnerIdentity], PendingResultTransfer[]>;
+	supplyResultWitness: RpcMethod<[binding: ResultOwnerBinding], void>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
@@ -225,7 +254,13 @@ export type AsyncJobManagerProtocol = {
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;
 	registerDeliverySink: RpcMethod<
-		[ownerId: string, sink: WireDeliverySink, notify?: WireCallback<[JobNotify]>],
+		[
+			owner: string | ResultOwnerBinding,
+			sink: WireDeliverySink,
+			notify?: WireCallback<[JobNotify]>,
+			proof?: ResultWitnessProof,
+			readProof?: ResultWitnessReader,
+		],
 		WireUnsubscribe
 	>;
 	waitForOwnerJobs: RpcMethod<

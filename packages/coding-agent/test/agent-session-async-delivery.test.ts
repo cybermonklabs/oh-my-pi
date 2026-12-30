@@ -547,15 +547,15 @@ describe("AgentSession owner-routed async delivery", () => {
 		const { manager } = await startSession({ agentId: "Lead" });
 		const finish = Promise.withResolvers<string>();
 		manager.register("task", "watched", () => finish.promise, { ownerId: "Lead", deliveryGroup: "wave:1", id: "W" });
-		const getJob = manager.getJob.bind(manager);
+		const isDeliveryCurrent = manager.isDeliveryCurrent.bind(manager);
 		let armed = true;
-		vi.spyOn(manager, "getJob").mockImplementation(id => {
-			// The wait's watch lands after the sink's first suppression check, before the wave batch forms.
-			if (armed && id === "W") {
+		vi.spyOn(manager, "isDeliveryCurrent").mockImplementation(receipt => {
+			// The wait's watch lands after the sink's first check of its offer, before the wave batch forms.
+			if (armed && manager.getJob("W")?.resultId === receipt.resultId) {
 				armed = false;
 				queueMicrotask(() => manager.watchJobs(["W"]));
 			}
-			return getJob(id);
+			return isDeliveryCurrent(receipt);
 		});
 		finish.resolve("WATCHED-RESULT");
 		await manager.waitForOwnerJobs("Lead");

@@ -13,6 +13,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { unseenTerminalOutput } from "../async/wait-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
+import type { JobIncarnation, ResultId } from "../async/result-custody";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
@@ -59,6 +60,9 @@ export interface AsyncResultEntry {
 
 type AsyncResultJobDetails = {
 	jobId: string;
+	/** The delivered result's custody identity: the same job id can deliver several results. */
+	resultId?: ResultId;
+	jobIncarnation?: JobIncarnation;
 	type?: AsyncJobType;
 	status?: AsyncJob["status"];
 	agentId?: string;
@@ -213,6 +217,8 @@ export function buildAsyncResultBatchMessage(
 		const tail = entry.job && unseenTerminalOutput(entry.job, entry.job.ownerId ?? "", manager);
 		return {
 			jobId: entry.jobId,
+			resultId: entry.job?.resultId,
+			jobIncarnation: entry.job?.jobIncarnation,
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
@@ -241,6 +247,7 @@ export function buildAsyncResultBatchMessage(
 		meta: { source: { type: "report", value: "background job delivery" } },
 		jobs: jobs.map(job => ({
 			jobId: job.jobId,
+			...(job.resultId ? { resultId: job.resultId, jobIncarnation: job.jobIncarnation } : {}),
 			type: job.type,
 			status: job.status,
 			agentId: job.agentId,

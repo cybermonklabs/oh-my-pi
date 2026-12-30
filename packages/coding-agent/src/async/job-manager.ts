@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorText, isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -8,15 +8,32 @@ import { IrcBus } from "../irc/bus";
 import { deriveJobSlug, sanitizeJobSlug } from "./job-id";
 import type { JobOutputSet, JobResultTail } from "./job-output";
 import type { NotifyBatch } from "./notify";
+import {
+	type AttemptReceipt,
+	type ClaimToken,
+	decodeResultPayload,
+	type JobIncarnation,
+	type ManagedResultRecord,
+	newResultIdentity,
+	type PendingResultTransfer,
+	ResultCustody,
+	type ResultCustodyState,
+	type ResultDeliveryOutcome,
+	type ResultId,
+	type ResultIdentity,
+	type ResultOwnerBinding,
+	type ResultOwnerIdentity,
+	type ResultPayload,
+	type ResultWitnessProof,
+	type ResultWitnessReader,
+	sameResultOwner,
+} from "./result-custody";
 import { TailCursorStore } from "./wait-output";
 
 import type { HandedOffJob } from "../session/agent-session-types";
 import { yieldQueueStaleMessage } from "../session/yield-queue";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
-const DELIVERY_RETRY_BASE_MS = 500;
-const DELIVERY_RETRY_MAX_MS = 30_000;
-const DELIVERY_RETRY_JITTER_MS = 200;
 /**
  * How the session's async-result sink rejects a queued push that went stale because this manager
  * suppressed its delivery. Matched by message: the sink may sit behind the thread RPC boundary.
@@ -24,6 +41,8 @@ const DELIVERY_RETRY_JITTER_MS = 200;
 const STALE_ASYNC_RESULT_ERROR = yieldQueueStaleMessage("async-result");
 /** A passive run closed (or another transcript now owns the id). Never retry or mark consumed. */
 export const CLOSED_ASYNC_DELIVERY = "Async job delivery scope has closed";
+/** Receiver name of a claim the manager takes for a sink that settles by returning. */
+const RETURNING_SINK_RECEIVER = "returning delivery sink";
 const DEFAULT_RETENTION_MS = 5 * 60 * 1000;
 
 /** Maximum characters kept in a command-derived async job label. */
@@ -172,6 +191,12 @@ export interface EvictedJob {
 
 export interface AsyncJob {
 	readonly generation: number;
+	/** Names this incarnation of the job: a reused id gets a new one. Set on every row the manager creates. */
+	jobIncarnation?: JobIncarnation;
+	/** Names this job's one result in custody (see `result-custody.ts`). Set on every row the manager creates. */
+	resultId?: ResultId;
+	/** The result owner captured at launch: whose conversation the result belongs to. */
+	ownerBinding?: ResultOwnerBinding;
 	origin?: AsyncJobOrigin;
 	holdsRun?: boolean;
 	deadlineAt?: number;
@@ -315,18 +340,29 @@ export interface AsyncJobProcess {
 	trace?(): ShellTrace | undefined;
 }
 
-/** Delivery callback for a settled job's result text. */
-export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
+/**
+ * Delivery callback for a settled job's result text. `job` is the live row while it still names this result, else
+ * the result as custody accepted it; `receipt` names this delivery attempt. A sink registered by owner id settles by
+ * returning: resolving accepts the result, throwing retries it after a backoff. A sink registered with a
+ * {@link ResultOwnerBinding} may report a {@link ResultDeliveryOutcome} instead; returning nothing still accepts.
+ */
+export type AsyncJobDeliverySink = (
+	jobId: string,
+	text: string,
+	job: AsyncJob,
+	receipt: AttemptReceipt,
+) => void | ResultDeliveryOutcome | Promise<void | ResultDeliveryOutcome>;
 
 export interface AsyncJobManagerOptions {
 	backgroundLifecycle?: "interactive" | "externalHost";
+	/** A worker warm-up keeps its results in custody of its own, closed with the manager. */
+	resultScope?: "worker-warm-up";
 	/**
 	 * Delivery sink for UNOWNED completions (jobs registered without an
 	 * `ownerId`). Owned deliveries route exclusively through
 	 * {@link AsyncJobManager.registerDeliverySink}; when the owner has no live
-	 * sink they are dead-lettered (dropped with a warning; the job row keeps
-	 * the result text until retention eviction) — never routed here, which
-	 * would leak one agent's result into another session.
+	 * sink, custody holds the result until one registers — never routed here,
+	 * which would leak one agent's result into another session.
 	 */
 	onJobComplete?: AsyncJobDeliverySink;
 	/** Running-job cap; a function is re-read on every capacity check so a live setting resizes the cap. */
@@ -359,43 +395,6 @@ export interface AsyncJobManagerOptions {
 	 * Defaults to {@link defaultWaveHoldMs}.
 	 */
 	waveHoldMs?: (runMs: number) => number;
-}
-
-interface AsyncJobDelivery {
-	jobId: string;
-	text: string;
-	attempt: number;
-	nextAttemptAt: number;
-	lastError?: string;
-	ownerId?: string;
-	promise?: Promise<void>;
-	/**
-	 * Job-body metadata a sink needs to render the delivered result,
-	 * snapshotted at enqueue time. `#deliverDelivery` falls back to
-	 * reconstructing an `AsyncJob`-shaped record from this when the live job
-	 * row has already been evicted (retention elapsed while delivery kept
-	 * retrying) — without it, a recovered delivery would silently drop
-	 * `structured` even though `text` survives on the delivery itself.
-	 */
-	jobSnapshot?: Pick<
-		AsyncJob,
-		| "generation"
-		| "origin"
-		| "holdsRun"
-		| "deadlineAt"
-		| "resultTail"
-		| "type"
-		| "status"
-		| "startTime"
-		| "endTime"
-		| "label"
-		| "intent"
-		| "structured"
-		| "agentId"
-		| "agentOutputPublished"
-		| "latestDetails"
-		| "request"
-	>;
 }
 
 /**
@@ -437,6 +436,8 @@ export interface AsyncJobRegisterOptions {
 	slug?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
 	ownerId?: string;
+	/** The result owner to capture instead of the owner's live attachment; see {@link AsyncJob.ownerBinding}. */
+	ownerBinding?: ResultOwnerBinding;
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
@@ -479,6 +480,14 @@ export interface AsyncJobRunContext {
 
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
+
+/** Where {@link AsyncJobManagerApi.publishCompleted} and {@link AsyncJobManagerApi.publishFailed} file a result. */
+export interface AsyncJobPublishOptions {
+	id?: string;
+	ownerId?: string;
+	agentId?: string;
+	ownerBinding?: ResultOwnerBinding;
+}
 
 /** Options of {@link AsyncJobManagerApi.backgroundJob}; the manager that owns the row checks its condition. */
 export interface AsyncJobBackgroundOptions extends Pick<AsyncJob, "foregroundWindowSpent"> {
@@ -529,15 +538,10 @@ export interface AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: AsyncJobPublishOptions,
 	): string;
 	/** Deliver an already-failed result without consuming a running-job slot. */
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string;
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: AsyncJobPublishOptions): string;
 	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
 	cancel(id: string, filter?: AsyncJobFilter): boolean;
 	getJob(id: string): AsyncJob | undefined;
@@ -580,8 +584,20 @@ export interface AsyncJobManagerApi {
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[];
 	waitForAll(): Promise<void>;
-	/** Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void;
+	/**
+	 * Route completions of jobs owned by `owner` to `sink`; returns the unregister. An owner id routes every result
+	 * of that owner; a {@link ResultOwnerBinding} routes only the results whose launch conversation it proves.
+	 * `launchBinding` reads the binding a job launched now carries (the conversation's current entry as its
+	 * witness); without it, or when it reads none, a launch carries the attachment's own binding.
+	 */
+	registerDeliverySink(
+		owner: string | ResultOwnerBinding,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		proof?: ResultWitnessProof,
+		readProof?: ResultWitnessReader,
+		launchBinding?: () => ResultOwnerBinding | undefined,
+	): () => void;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
@@ -592,6 +608,37 @@ export interface AsyncJobManagerApi {
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
 	isDeliverySuperseded(jobId: string): boolean;
+	/** Custody state of one result; undefined for an identity custody never accepted. */
+	getResultCustodyState(identity: ResultIdentity): ResultCustodyState | undefined;
+	/** The binding a job `ownerId` launches now captures: its live attachment's, when it has one. */
+	getResultOwnerBinding(ownerId: string): ResultOwnerBinding | undefined;
+	/** True while `receipt` names the current offer of its result, not revoked by a detach, freeze or watch. */
+	isDeliveryCurrent(receipt: AttemptReceipt): boolean;
+	/** Adopt the current offer: from now on only `confirm` or `abandon` with the claim settles the result. */
+	adoptDelivery(receipt: AttemptReceipt, receiver: string): ClaimToken | undefined;
+	/** The adopted result is durably in its conversation: custody ends it as delivered. */
+	confirm(token: ClaimToken): boolean;
+	/** The adopted result did not land: custody holds it for the next offer. */
+	abandon(token: ClaimToken): boolean;
+	/** Stop offers to `owner` until the returned release; open offers are revoked. */
+	freezeResultOwner(owner: ResultOwnerIdentity): () => void;
+	/** Detach every attachment of `owner`: its generation was replaced or removed. */
+	retireResultOwner(owner: ResultOwnerIdentity): void;
+	/** Freeze `source` and `target` while a journal copy decides which conversation the results follow. */
+	beginResultTransfer(source: ResultOwnerBinding, target: ResultOwnerBinding): string;
+	finishResultTransfer(transferId: string, outcome: "source" | "destination"): boolean;
+	getPendingResultTransfers(owner: ResultOwnerIdentity): PendingResultTransfer[];
+	/** Supply the launch witness of an attachment that could not name one when its jobs launched. */
+	supplyResultWitness(binding: ResultOwnerBinding): void;
+}
+
+/** The message a thrown value carries; undefined when reading it throws (a revoked proxy, a hostile getter). */
+function failureMessage(error: unknown): string | undefined {
+	try {
+		return error instanceof Error ? error.message : errorText(error);
+	} catch {
+		return undefined;
+	}
 }
 
 /** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
@@ -648,26 +695,38 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #interactive: boolean;
 	readonly #retire = new Map<string, NonNullable<AsyncJobRegisterOptions["onRetire"]>>();
 	readonly #notifySinks = new Map<string, (batch: JobNotify) => void>();
-	readonly #deliveries: AsyncJobDelivery[] = [];
-	readonly #inFlightDeliveries: AsyncJobDelivery[] = [];
+	/** Names this manager's delivery scope in custody, and the root of its owners registered by id. */
+	readonly #scope = crypto.randomUUID();
+	readonly #custody: ResultCustody;
+	readonly #isolated: boolean;
+	readonly #unsubscribeCustody: () => void;
+	/** Bindings of the attachments sessions registered here, newest last. */
+	readonly #attachmentBindings = new Map<ResultOwnerBinding, (() => ResultOwnerBinding | undefined) | undefined>();
+	/** Results this manager handed to custody and custody has not ended: the job id and whether it holds its owner's run. */
+	readonly #results = new Map<ResultId, { jobId: string; holdsRun: boolean }>();
+	/** Results a sink was offered at least once, so their wave rows are no longer owed (see {@link #waveRowOwed}). */
+	readonly #offered = new Set<ResultId>();
+	/** Results this manager is ending itself: their end is not a push the owner received. */
+	readonly #withdrawing = new Set<ResultId>();
+	/** Open results whose rows were evicted, by job id, so id-based calls still reach them. */
+	readonly #retiredIdentities = new Map<string, ResultIdentity>();
 	readonly #suppressedDeliveries = new Set<string>();
 	/**
 	 * Settled jobs whose completion push a foreground snapshot superseded: the
 	 * snapshot consumed the result, so the push it raced will not reach the owner
 	 * even though it was queued or in flight when the snapshot read it. Kept apart
-	 * from {@link #deliveries} so the delivery line can say "superseded" instead of
+	 * from custody's states so the delivery line can say "superseded" instead of
 	 * promising a follow-up that cannot arrive (#16135 review).
 	 */
 	readonly #supersededDeliveries = new Set<string>();
-	readonly #watchedJobs = new Map<string, number>();
+	/** Watch counts by job id, and the result identity the watch holds in custody once one exists. */
+	readonly #watchedJobs = new Map<string, { count: number; identity?: ResultIdentity }>();
 	readonly #consumedJobResults = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
-	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
-	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
 	readonly #retentionMs: number;
 	readonly #retainedArtifactsCleanupGraceMs: number;
@@ -676,8 +735,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #waveHoldMs: (runMs: number) => number;
 	/** Release timer of each wave holding pushes, keyed by owner and wave key. */
 	readonly #waveTimers = new Map<string, NodeJS.Timeout>();
-	#deliveryLoop: Promise<void> | undefined;
-	#deliveryQueueChanged = Promise.withResolvers<void>();
 	#disposed = false;
 	/** Live widgets of this root's jobs; set by the root session when widgets are available. */
 	widgets: JobWidgetRegistry | undefined;
@@ -755,7 +812,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	constructor(options: AsyncJobManagerOptions) {
-		this.#onJobComplete = options.onJobComplete;
+		this.#isolated = options.resultScope === "worker-warm-up";
+		this.#custody = this.#isolated ? new ResultCustody() : ResultCustody.global();
+		if (options.onJobComplete) this.#attach(this.#unbound(), options.onJobComplete, true);
+		this.#unsubscribeCustody = this.#custody.subscribe((record, deliveryOwner) =>
+			this.#onCustodyChange(record, deliveryOwner),
+		);
 		this.#interactive = options.backgroundLifecycle === "interactive";
 		this.#maxRunningJobsOption = options.maxRunningJobs;
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
@@ -841,7 +903,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (options?.parentJob && parent?.generation !== options.parentJob.generation) {
 			throw new Error(RETIRED_SHELL_PARENT);
 		}
-		const ownerId = parent ? parent.ownerId : options?.ownerId;
+		// An explicit binding names its agent; an unbound one (no agent) leaves the plain owner id.
+		const ownerId = parent ? parent.ownerId : options?.ownerBinding?.owner.agentId || options?.ownerId;
+		const ownerBinding = parent?.ownerBinding ?? this.#captureBinding(ownerId, options?.ownerBinding);
 		if (this.#projectHolds.has(undefined) || this.#projectHolds.has(ownerId)) {
 			throw new Error("Cannot start a background job while its owner's project is frozen");
 		}
@@ -861,6 +925,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			id,
 			type,
 			generation: this.#nextGeneration++,
+			...newResultIdentity(),
+			ownerBinding,
 			status: "running",
 			startTime,
 			origin: options?.origin ?? (type === "bash" ? "command" : type === "eval" ? "eval" : undefined),
@@ -899,6 +965,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(id, job);
 		this.#evicted.delete(id);
+		this.#watchRow(job);
 		if (options?.onRetire) this.#retire.set(id, options.onRetire);
 		job.promise = (async () => {
 			try {
@@ -927,25 +994,29 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.resultText = text;
 					this.#recordAgentReply(job);
 					if (job.quietEligible && job.endTime - startTime <= QUIET_SUCCESS_MS) job.quiet = true;
-					else if (!job.deliveryGroup) this.#enqueueDelivery(id, text);
+					else if (!job.deliveryGroup) this.#acceptResult(job);
 				}
 			} catch (error) {
 				if (this.#jobs.get(id) !== job) return;
 				job.endTime ??= Date.now();
-				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
-				const errorText = error instanceof Error ? error.message : String(error);
-				job.errorText = errorText;
+				// A thrown proxy or getter can trap classification, the message, or the structured payload.
+				try {
+					const message = error instanceof Error ? error.message : undefined;
+					if (typeof message === "string") job.errorText = message;
+				} catch {}
+				try {
+					if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
+				} catch {}
+				job.errorText ??= errorText(error);
 				if (job.status !== "cancelled") {
 					job.status = "failed";
 					this.#recordAgentReply(job);
-					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
+					if (!job.deliveryGroup) this.#acceptResult(job);
 				}
 			}
 			// A cancelled job released its wave when it was cancelled.
 			if (job.deliveryGroup && job.status !== "cancelled") this.#holdWaveMember(job);
-			if (job.origin === "shellChild" && job.status === "cancelled") {
-				this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
-			}
+			if (job.origin === "shellChild" && job.status === "cancelled") this.#acceptResult(job);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {
@@ -973,49 +1044,39 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: AsyncJobPublishOptions,
 	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
-		return this.#publishSettled(
-			type,
-			label,
-			options,
-			{
-				status: "completed",
-				resultText: result.text,
-				structured: result.structured,
-				agentOutputPublished: result.agentOutputPublished,
-			},
-			result.text,
-		);
+		return this.#publishSettled(type, label, options, {
+			status: "completed",
+			resultText: result.text,
+			structured: result.structured,
+			agentOutputPublished: result.agentOutputPublished,
+		});
 	}
 
 	/**
 	 * Deliver an already-failed result through the normal owner-scoped job
 	 * queue without consuming a running-job slot.
 	 */
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string {
-		return this.#publishSettled(type, label, options, { status: "failed", errorText }, errorText);
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: AsyncJobPublishOptions): string {
+		return this.#publishSettled(type, label, options, { status: "failed", errorText });
 	}
 
 	/** Record an already-settled job outside the running slots, then queue its delivery and eviction. */
 	#publishSettled(
 		type: AsyncJobType,
 		label: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: AsyncJobPublishOptions,
 		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
-		deliveryText: string,
 	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
 		const now = Date.now();
 		const job: AsyncJob = {
 			id: this.#claimJobId({ preferredId: options.id, type, label }),
 			generation: this.#nextGeneration++,
+			...newResultIdentity(),
+			ownerBinding: this.#captureBinding(options.ownerId, options.ownerBinding),
 			type,
 			origin: type === "bash" ? "command" : type === "eval" ? "eval" : undefined,
 			startTime: now,
@@ -1023,14 +1084,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			label,
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			ownerId: options.ownerId,
+			ownerId: options.ownerBinding?.owner.agentId || options.ownerId,
 			agentId: options.agentId,
 			...settled,
 		};
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
+		this.#watchRow(job);
 		this.#recordAgentReply(job);
-		this.#enqueueDelivery(job.id, deliveryText);
+		this.#acceptResult(job);
 		this.#scheduleEviction(job.id);
 		this.#notifyJobsChanged(job.id);
 		return job.id;
@@ -1100,9 +1162,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.foreground = undefined;
 		this.#usedAutoIds.add(jobId);
 		this.#suppressedDeliveries.delete(jobId);
-		if (job.status === "completed" || job.status === "failed") {
-			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
-		}
+		if (job.status === "completed" || job.status === "failed") this.#acceptResult(job);
 		this.#notifyJobsChanged(jobId);
 		return true;
 	}
@@ -1120,18 +1180,29 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	getDeliveryState(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDeliveryState {
-		const deliveries = this.#filterDeliveries(filter, holdingOnly);
-		const inFlightDeliveries = this.#filterInFlightDeliveries(filter, holdingOnly);
-		const nextRetryAt = deliveries.reduce<number | undefined>((next, delivery) => {
-			if (next === undefined) return delivery.nextAttemptAt;
-			return Math.min(next, delivery.nextAttemptAt);
-		}, undefined);
-
+		// A held result waits for its owner's conversation to attach: it is in custody, not on its way.
+		const deliveries = this.#custody
+			.active(this.#scope)
+			.map(({ record }) => record)
+			.filter(
+				record =>
+					record.state.kind !== "held" &&
+					// An acknowledged attempt still on its way is no longer owed to its owner.
+					!this.#suppressedDeliveries.has(record.jobId) &&
+					(!filter || record.ownerId === filter.ownerId) &&
+					(!holdingOnly || this.#results.get(record.resultId)?.holdsRun !== false) &&
+					!this.#custody.isWatched(record),
+			);
+		let nextRetryAt: number | undefined;
+		for (const record of deliveries) {
+			if (record.state.kind !== "scheduled") continue;
+			nextRetryAt = Math.min(nextRetryAt ?? Number.POSITIVE_INFINITY, record.nextAttemptAt);
+		}
 		return {
-			queued: deliveries.length + inFlightDeliveries.length,
-			delivering: inFlightDeliveries.length > 0 || (this.#deliveryLoop !== undefined && deliveries.length > 0),
+			queued: deliveries.length,
+			delivering: deliveries.some(record => record.state.kind === "offered" || record.state.kind === "adopted"),
 			nextRetryAt,
-			pendingJobIds: deliveries.concat(inFlightDeliveries).map(delivery => delivery.jobId),
+			pendingJobIds: deliveries.map(record => record.jobId),
 		};
 	}
 
@@ -1142,45 +1213,32 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	watchJobs(jobIds: string[]): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
 		for (const jobId of uniqueJobIds) {
-			this.#watchedJobs.set(jobId, (this.#watchedJobs.get(jobId) ?? 0) + 1);
+			const watch = this.#watchedJobs.get(jobId) ?? { count: 0 };
+			watch.count += 1;
+			this.#watchedJobs.set(jobId, watch);
+			const identity = this.#identityOf(jobId);
+			if (watch.count === 1 && identity && this.#custody.watch(this.#scope, identity)) watch.identity = identity;
 			const job = this.#jobs.get(jobId);
 			if (job?.quietEligible) job.quietEligible = false;
 		}
-		this.#notifyDeliveryQueueChanged();
 		return uniqueJobIds.length;
 	}
 
 	/**
-	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched
-	 * and not consumed are re-enqueued.
+	 * Stop watching jobs. A settled result custody held back while watched is offered again unless it was consumed.
 	 */
 	unwatchJobs(jobIds: string[]): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
 		let removed = 0;
 		for (const jobId of uniqueJobIds) {
-			const watchers = this.#watchedJobs.get(jobId);
-			if (!watchers) continue;
-			if (watchers > 1) {
-				this.#watchedJobs.set(jobId, watchers - 1);
+			const watch = this.#watchedJobs.get(jobId);
+			if (!watch) continue;
+			if (watch.count > 1) {
+				watch.count -= 1;
 				continue;
 			}
-			this.#watchedJobs.delete(jobId);
+			this.#dropWatch(jobId);
 			removed += 1;
-			const job = this.#jobs.get(jobId);
-			if (
-				!job ||
-				job.quiet ||
-				job.endTime === undefined ||
-				(job.status === "cancelled" && job.origin !== "shellChild")
-			)
-				continue;
-			if (this.isDeliverySuppressed(jobId) || this.#consumedJobResults.has(jobId)) continue;
-			const queued =
-				this.#deliveries.some(delivery => delivery.jobId === jobId) ||
-				this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId);
-			if (!queued) {
-				this.#enqueueDelivery(jobId, job.errorText ?? job.resultText ?? "");
-			}
 		}
 		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
 		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
@@ -1190,37 +1248,32 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
 		if (uniqueJobIds.length === 0) return 0;
-
+		let dropped = 0;
 		for (const jobId of uniqueJobIds) {
 			this.#suppressedDeliveries.add(jobId);
+			const state = this.#stateOf(jobId);
+			if ((state?.kind === "scheduled" || state?.kind === "held") && this.#withdraw(jobId, "withdrawn")) dropped++;
+			else if (state?.kind === "offered") this.#withdraw(jobId, "withdrawn");
 		}
-
-		const before = this.#deliveries.length;
-		this.#deliveries.splice(
-			0,
-			this.#deliveries.length,
-			...this.#deliveries.filter(delivery => !this.isDeliverySuppressed(delivery.jobId)),
-		);
-		this.#notifyDeliveryQueueChanged();
 		this.#notifyDeliverySettled();
-		return before - this.#deliveries.length;
+		return dropped;
 	}
 
 	/**
 	 * Mark settled job results as recovered by a foreground snapshot.
 	 *
-	 * Suppresses queued delivery and marks retained bodies as consumed so later
+	 * Ends their custody so no push follows, and marks retained bodies as consumed so later
 	 * snapshots report execution state without replaying the same result.
 	 */
 	consumeJobResults(jobIds: string[]): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
-		// Record the superseded push BEFORE acknowledging: acknowledgement drops
-		// the queued entry, so `isDeliveryPending` is false by the time the
-		// per-job consume below runs, and the delivery line could no longer tell a
-		// push this snapshot superseded from one that was never queued (#16135
+		// Record the superseded push BEFORE custody ends it: `isDeliveryPending` is false once it ended, and the
+		// delivery line could no longer tell a push this snapshot superseded from one that was never queued (#16135
 		// review).
 		for (const jobId of uniqueJobIds) {
 			if (this.isDeliveryPending(jobId)) this.#supersededDeliveries.add(jobId);
+			const state = this.#stateOf(jobId);
+			if (state && state.kind !== "ended" && state.kind !== "adopted") this.#withdraw(jobId, "delivered");
 		}
 		this.acknowledgeDeliveries(uniqueJobIds);
 		let consumed = 0;
@@ -1259,8 +1312,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		for (const job of this.#jobs.values()) {
 			if (job.ownerId !== fromOwnerId || job.type !== "bash" || job.foreground || job.status !== "running") continue;
 			job.ownerId = ownerId;
+			job.ownerBinding = this.#captureBinding(ownerId);
 			job.quietEligible = false;
-			this.#watchedJobs.delete(job.id);
+			this.#dropWatch(job.id);
 			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
 		}
 		for (const job of moved) this.#notifyJobsChanged(job.id);
@@ -1281,8 +1335,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#closeJobs(filter: AsyncJobFilter | undefined, interactive: boolean, reason?: unknown): void {
 		for (const job of this.#jobs.values()) {
 			if (job.origin !== "shellChild" || (filter && job.ownerId !== filter.ownerId)) continue;
-			if (interactive) this.#suppressedDeliveries.add(job.id);
-			else this.retireShellJob(job.id, job.generation);
+			if (!interactive) {
+				this.retireShellJob(job.id, job.generation);
+				continue;
+			}
+			this.#suppressedDeliveries.add(job.id);
+			const state = this.#stateOf(job.id);
+			if (state && state.kind !== "ended" && state.kind !== "adopted") this.#withdraw(job.id, "withdrawn");
 		}
 		this.#cancelJobs(filter, reason);
 	}
@@ -1304,19 +1363,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/**
 	 * Immediately evict completed and failed jobs matching the filter instead of
-	 * waiting for retention expiry, dropping every queued delivery so a prior
-	 * session's result can never be injected into a later transcript. Returns the
-	 * number of jobs evicted.
+	 * waiting for retention expiry. Returns the number of jobs evicted.
 	 *
-	 * A delivery whose sink call is already in flight (or drained onto a caller's
-	 * yield queue) is guarded by the owner's delivery generation, not the per-id
-	 * suppression marker — that marker is cleared when the id is reused.
+	 * A result bound to its owner's conversation stays in custody: only that
+	 * conversation can receive it, so a prior session's result can never be
+	 * injected into a later transcript, and it reaches its own transcript when
+	 * that is loaded again. A result routed by owner id alone has no such
+	 * conversation, so its pending delivery is dropped with the row.
 	 */
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
-			this.acknowledgeDeliveries([job.id]);
+			if (!job.ownerBinding || this.#isUnbound(job.ownerBinding)) this.acknowledgeDeliveries([job.id]);
 			if (this.#evictJob(job.id, "cleared")) evicted += 1;
 		}
 		return evicted;
@@ -1338,24 +1397,379 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Route completions for jobs owned by `ownerId` to `sink`. Sessions register
-	 * their own sink at construction and unregister on dispose. Owned deliveries
-	 * with no live sink are dead-lettered — `onJobComplete` serves only unowned
-	 * deliveries.
+	 * Route completions to `sink`. An owner id routes every result of jobs that owner launched without a live
+	 * attachment of its own, and settles by returning. A {@link ResultOwnerBinding} (a session's attachment)
+	 * receives only the results whose launch conversation it proves, and reports how each offer ended.
 	 *
-	 * Last registration wins for an owner id; the returned unregister clears the
-	 * mapping only while it still points at `sink`, so a revived session's fresh
-	 * registration survives its parked predecessor's late cleanup.
+	 * Owned results with no live sink stay in custody until one attaches — `onJobComplete` serves only unowned
+	 * results. Last registration wins for an owner; the returned unregister clears only its own registration, so a
+	 * revived session's fresh registration survives its parked predecessor's late cleanup.
 	 */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
-		this.#deliverySinks.set(ownerId, sink);
+	registerDeliverySink(
+		owner: string | ResultOwnerBinding,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		proof?: ResultWitnessProof,
+		readProof?: ResultWitnessReader,
+		launchBinding?: () => ResultOwnerBinding | undefined,
+	): () => void {
+		if (this.#disposed) return () => {};
+		const returning = typeof owner === "string";
+		const binding = returning ? this.#unbound(owner) : structuredClone(owner);
+		const ownerId = binding.owner.agentId;
+		if (!returning) {
+			for (const previous of this.#attachmentBindings.keys()) {
+				if (sameResultOwner(previous.owner, binding.owner)) this.#attachmentBindings.delete(previous);
+			}
+			this.#attachmentBindings.set(binding, launchBinding);
+		}
 		if (notify) this.#notifySinks.set(ownerId, notify);
 		else this.#notifySinks.delete(ownerId);
+		const detach = this.#attach(binding, sink, returning, proof, readProof);
+		let registered = true;
 		return () => {
-			if (this.#deliverySinks.get(ownerId) !== sink) return;
-			this.#deliverySinks.delete(ownerId);
-			this.#notifySinks.delete(ownerId);
+			if (!registered) return;
+			registered = false;
+			this.#attachmentBindings.delete(binding);
+			detach();
+			if (notify && this.#notifySinks.get(ownerId) === notify) this.#notifySinks.delete(ownerId);
 		};
+	}
+
+	getResultOwnerBinding(ownerId: string): ResultOwnerBinding | undefined {
+		for (const binding of Array.from(this.#attachmentBindings.keys()).reverse()) {
+			if (binding.owner.agentId !== ownerId) continue;
+			const attachmentId = this.#custody.captureAttachment(binding.owner, this.#scope);
+			if (attachmentId) return { ...structuredClone(binding), attachmentId };
+		}
+		return undefined;
+	}
+
+	getResultCustodyState(identity: ResultIdentity): ResultCustodyState | undefined {
+		return this.#custody.state(identity);
+	}
+
+	isDeliveryCurrent(receipt: AttemptReceipt): boolean {
+		return this.#custody.isCurrentOffer(receipt);
+	}
+
+	adoptDelivery(receipt: AttemptReceipt, receiver: string): ClaimToken | undefined {
+		return this.#custody.adopt(receipt, receiver);
+	}
+
+	confirm(token: ClaimToken): boolean {
+		return this.#custody.confirm(token);
+	}
+
+	abandon(token: ClaimToken): boolean {
+		return this.#custody.abandon(token);
+	}
+
+	freezeResultOwner(owner: ResultOwnerIdentity): () => void {
+		return this.#custody.freeze(owner);
+	}
+
+	retireResultOwner(owner: ResultOwnerIdentity): void {
+		for (const binding of this.#attachmentBindings.keys()) {
+			if (sameResultOwner(binding.owner, owner)) this.#attachmentBindings.delete(binding);
+		}
+		this.#custody.retire(owner);
+	}
+
+	beginResultTransfer(source: ResultOwnerBinding, target: ResultOwnerBinding): string {
+		return this.#custody.beginTransfer(source, target);
+	}
+
+	finishResultTransfer(transferId: string, outcome: "source" | "destination"): boolean {
+		return this.#custody.finishTransfer(transferId, outcome);
+	}
+
+	getPendingResultTransfers(owner: ResultOwnerIdentity): PendingResultTransfer[] {
+		return this.#custody.pendingTransfers(owner);
+	}
+
+	supplyResultWitness(binding: ResultOwnerBinding): void {
+		this.#custody.supplyWitness(binding);
+	}
+
+	/** Offer custody's results for `binding` to `sink`; see {@link registerDeliverySink} for `returning`. */
+	#attach(
+		binding: ResultOwnerBinding,
+		sink: AsyncJobDeliverySink,
+		returning: boolean,
+		proof?: ResultWitnessProof,
+		readProof?: ResultWitnessReader,
+	): () => void {
+		return this.#custody.attach(
+			this.#scope,
+			binding,
+			(record, receipt) => this.#deliver(record, receipt, sink, returning),
+			proof,
+			readProof,
+		);
+	}
+
+	/**
+	 * One offer to one sink. A returning sink cannot adopt the offer itself, so the manager adopts it before the call:
+	 * a sink replaced while this attempt runs is not offered the same result again, and custody settles the attempt
+	 * by its outcome. A thrown error retries the result after a backoff, except a closed delivery scope, which
+	 * withdraws it.
+	 */
+	async #deliver(
+		record: ManagedResultRecord,
+		receipt: AttemptReceipt,
+		sink: AsyncJobDeliverySink,
+		returning: boolean,
+	): Promise<ResultDeliveryOutcome> {
+		const claim = returning ? this.#custody.adopt(receipt, RETURNING_SINK_RECEIVER) : undefined;
+		if (returning && !claim) return { kind: "declined", reason: "The offer was revoked before delivery" };
+		const payload = decodeResultPayload(record.payload);
+		const live = this.#jobs.get(record.jobId);
+		const current = live?.resultId === record.resultId ? live : undefined;
+		const job = current ?? this.#acceptedJob(record, payload);
+		// Custody holds a copy cut to its per-result bound; while the row lives, its owner gets the whole text.
+		const text = current && payload.lostBytes ? this.#resultPayload(current).text : payload.text;
+		this.#offered.add(record.resultId);
+		let outcome: void | ResultDeliveryOutcome;
+		try {
+			const settled = sink(record.jobId, text, job, { ...receipt });
+			// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
+			this.#armWaveEviction(record.jobId);
+			outcome = await settled;
+		} catch (error) {
+			const message = failureMessage(error);
+			const withdrawn =
+				message === CLOSED_ASYNC_DELIVERY ||
+				(message === STALE_ASYNC_RESULT_ERROR && this.isDeliverySuppressed(record.jobId));
+			// An acknowledged result, or a legacy one whose row is gone, is not retried; a watched one waits for its
+			// watch to end.
+			const row = this.#jobs.get(record.jobId);
+			const dropped =
+				this.#suppressedDeliveries.has(record.jobId) ||
+				(row?.resultId !== record.resultId && this.#isUnbound(record.binding));
+			outcome = withdrawn
+				? { kind: "withdrawn", reason: String(message) }
+				: dropped
+					? { kind: "failed", error, retry: "never" }
+					: this.#custody.isWatched(record)
+						? { kind: "failed", error, retry: "hold" }
+						: { kind: "failed", error };
+			if (withdrawn) {
+				logger.debug("Async job completion delivery superseded", { jobId: record.jobId, error: message });
+			}
+		}
+		// Returning nothing accepts the result. Any other outcome of an attempt the manager adopted settles in custody.
+		if (outcome === undefined || (claim && outcome.kind === "adopted")) {
+			const adopted = claim ?? this.#custody.adopt(receipt, RETURNING_SINK_RECEIVER);
+			if (adopted) this.#custody.confirm(adopted);
+			return { kind: "adopted" };
+		}
+		return outcome;
+	}
+
+	/** The job a sink receives once its row is gone: the result as custody accepted it. */
+	#acceptedJob(record: ManagedResultRecord, payload: ResultPayload): AsyncJob {
+		return {
+			id: record.jobId,
+			generation: payload.generation,
+			resultId: record.resultId,
+			jobIncarnation: record.jobIncarnation,
+			ownerId: record.ownerId,
+			ownerBinding: structuredClone(record.binding),
+			type: payload.type,
+			status: payload.status,
+			startTime: payload.startTime,
+			endTime: payload.endTime,
+			label: payload.label,
+			origin: payload.origin,
+			holdsRun: payload.holdsRun,
+			deadlineAt: payload.deadlineAt,
+			resultTail: payload.resultTail,
+			request: payload.request,
+			deliveryGroup: payload.deliveryGroup,
+			toolCallId: payload.toolCallId,
+			intent: payload.intent,
+			agentId: payload.agentId,
+			agentOutputPublished: payload.agentOutputPublished,
+			structured: payload.structured,
+			latestDetails: payload.latestDetails,
+			abortController: new AbortController(),
+			promise: Promise.resolve(),
+			process: payload.command === undefined ? undefined : { command: payload.command, cwd: "", pids: () => [] },
+			resultText: payload.status === "failed" ? undefined : payload.text,
+			errorText: payload.status === "failed" ? payload.text : undefined,
+		};
+	}
+
+	/**
+	 * The owner a job launched now by `ownerId` belongs to: `explicit`, else the owner's live session attachment,
+	 * else the owner id alone within this manager.
+	 */
+	#captureBinding(ownerId: string | undefined, explicit?: ResultOwnerBinding): ResultOwnerBinding {
+		if (explicit) return structuredClone(explicit);
+		if (ownerId === undefined) return this.#unbound(ownerId);
+		return this.#launchBinding(ownerId) ?? this.getResultOwnerBinding(ownerId) ?? this.#unbound(ownerId);
+	}
+
+	/**
+	 * The binding the owner's live session reads for a launch now: its current entry, not the entry it had when it
+	 * attached, so a result of a later turn waits for a branch that holds that turn.
+	 */
+	#launchBinding(ownerId: string): ResultOwnerBinding | undefined {
+		for (const [binding, read] of Array.from(this.#attachmentBindings).reverse()) {
+			if (binding.owner.agentId !== ownerId) continue;
+			if (!read || !this.#custody.captureAttachment(binding.owner, this.#scope)) return undefined;
+			const launch = read();
+			return launch?.attachmentId && launch.owner.agentId === ownerId ? structuredClone(launch) : undefined;
+		}
+		return undefined;
+	}
+
+	/** An owner known only by its id within this manager: its results follow the id, as without custody. */
+	#unbound(ownerId?: string): ResultOwnerBinding {
+		return {
+			owner: {
+				rootToken: this.#scope,
+				agentId: ownerId ?? "",
+				generation: -1,
+				conversation: { kind: "memory", memoryId: this.#scope, resetEntryId: null },
+			},
+			witness: { kind: "live" },
+		};
+	}
+
+	#isUnbound(binding: ResultOwnerBinding): boolean {
+		return binding.owner.rootToken === this.#scope && binding.owner.generation === -1;
+	}
+
+	#resultPayload(job: AsyncJob): ResultPayload {
+		const text =
+			job.status === "completed"
+				? job.resultText
+				: job.status === "failed"
+					? job.errorText
+					: (job.errorText ?? job.resultText ?? "cancelled");
+		return {
+			type: job.type,
+			status: job.status === "running" ? "completed" : job.status,
+			text: text ?? "",
+			startTime: job.startTime,
+			endTime: job.endTime,
+			label: job.label,
+			generation: job.generation,
+			origin: job.origin,
+			holdsRun: job.holdsRun,
+			deadlineAt: job.deadlineAt,
+			resultTail: job.resultTail,
+			request: job.request,
+			deliveryGroup: job.deliveryGroup,
+			toolCallId: job.toolCallId,
+			intent: job.intent,
+			agentId: job.agentId,
+			agentOutputPublished: job.agentOutputPublished,
+			structured: job.structured,
+			latestDetails: job.latestDetails,
+			command: job.process?.command,
+		};
+	}
+
+	/**
+	 * Hand a settled job's result to custody once. An acknowledged or foreground-held job has no push; a held wave
+	 * member waits for its batch (see {@link #releaseWave}). A watched result is accepted and held back until the
+	 * watch ends.
+	 */
+	#acceptResult(job: AsyncJob): void {
+		if (this.#suppressedDeliveries.has(job.id) || job.waveHeldUntil !== undefined) return;
+		if (!job.resultId || !job.jobIncarnation) return;
+		let binding = job.ownerBinding ?? this.#unbound(job.ownerId);
+		// An owner known only by id when it launched follows its id: a session that attached since takes the result.
+		if (this.#isUnbound(binding) && job.ownerId !== undefined) {
+			binding = this.getResultOwnerBinding(job.ownerId) ?? binding;
+		}
+		if (this.#disposed && this.#isUnbound(binding)) return;
+		const identity: ResultIdentity = { resultId: job.resultId, jobIncarnation: job.jobIncarnation };
+		if (this.#custody.state(identity)) return;
+		this.#results.set(job.resultId, { jobId: job.id, holdsRun: holdsOwnerRun(job) });
+		this.#custody.accept(
+			this.#scope,
+			identity,
+			job.id,
+			job.ownerId,
+			binding,
+			this.#resultPayload(job),
+			false,
+			binding.attachmentId,
+		);
+	}
+
+	#onCustodyChange(record: ManagedResultRecord, deliveryOwner: ResultOwnerIdentity): void {
+		const known = this.#results.get(record.resultId);
+		// Another manager accepted it, and it is on its way through none of this manager's attachments.
+		if (!known && !this.#custody.captureAttachment(deliveryOwner, this.#scope)) return;
+		if (known && record.state.kind === "ended") {
+			this.#results.delete(record.resultId);
+			this.#offered.delete(record.resultId);
+			const row = this.#jobs.get(record.jobId);
+			if (row?.resultId === record.resultId && this.#consumedJobResults.has(row.id)) {
+				// A snapshot consumed the result while an attempt was on its way: that attempt kept the row (see
+				// #consumeJobResult), and the short grace starts now it settled.
+				if (this.#consumedResultMayShorten(row)) this.#scheduleEviction(row.id, this.#consumedResultEvictionMs);
+			} else if (
+				record.state.reason === "delivered" &&
+				!this.#withdrawing.has(record.resultId) &&
+				row?.resultId === record.resultId
+			) {
+				this.#consumeJobResult(row.id);
+			}
+			if (this.#retiredIdentities.get(record.jobId)?.resultId === record.resultId) {
+				this.#retiredIdentities.delete(record.jobId);
+				if (this.#watchedJobs.get(record.jobId)?.identity?.resultId === record.resultId) {
+					this.#watchedJobs.delete(record.jobId);
+				}
+			}
+			this.#armWaveEviction(record.jobId);
+		}
+		// The owner's last look saw this result on its way: tell it once that changed.
+		this.#notifyDeliverySettled();
+	}
+
+	#identityOf(jobId: string): ResultIdentity | undefined {
+		const row = this.#jobs.get(jobId);
+		if (row?.resultId && row.jobIncarnation) return { resultId: row.resultId, jobIncarnation: row.jobIncarnation };
+		return this.#retiredIdentities.get(jobId);
+	}
+
+	#stateOf(jobId: string): ResultCustodyState | undefined {
+		const identity = this.#identityOf(jobId);
+		return identity && this.#custody.state(identity);
+	}
+
+	/** End `jobId`'s open result without a push; true when custody still held it. */
+	#withdraw(jobId: string, reason: "delivered" | "withdrawn"): boolean {
+		const identity = this.#identityOf(jobId);
+		if (!identity) return false;
+		this.#withdrawing.add(identity.resultId);
+		try {
+			return this.#custody.withdraw(identity, reason);
+		} finally {
+			this.#withdrawing.delete(identity.resultId);
+		}
+	}
+
+	/** A row registered under a watched id: the watch holds this row's result. */
+	#watchRow(job: AsyncJob): void {
+		const watch = this.#watchedJobs.get(job.id);
+		if (!watch || !job.resultId || !job.jobIncarnation) return;
+		if (watch.identity) this.#custody.unwatch(this.#scope, watch.identity);
+		const identity: ResultIdentity = { resultId: job.resultId, jobIncarnation: job.jobIncarnation };
+		watch.identity = this.#custody.watch(this.#scope, identity) ? identity : undefined;
+	}
+
+	#dropWatch(jobId: string): void {
+		const watch = this.#watchedJobs.get(jobId);
+		if (!watch) return;
+		this.#watchedJobs.delete(jobId);
+		if (watch.identity) this.#custody.unwatch(this.#scope, watch.identity);
 	}
 
 	/**
@@ -1436,45 +1850,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	async drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean> {
 		const timeoutMs = options?.timeoutMs;
-		const filter = options?.filter;
-		const hasDeadline = timeoutMs !== undefined;
-		const deadline = hasDeadline ? Date.now() + Math.max(timeoutMs, 0) : Number.POSITIVE_INFINITY;
-
-		while (this.hasPendingDeliveries(filter)) {
-			if (filter) {
-				const delivered = await this.#deliverNextFiltered(filter, deadline);
-				if (delivered) continue;
-				return false;
-			}
-			const inFlightDeliveries = this.#filterInFlightDeliveries();
-			if (inFlightDeliveries.length > 0 && this.#filterDeliveries().length === 0) {
-				const delivered = await this.#waitForDeliveryPromise(inFlightDeliveries[0]?.promise, deadline);
-				if (delivered) continue;
-				return false;
-			}
-
-			this.#ensureDeliveryLoop();
-			const loop = this.#deliveryLoop;
-			if (!loop) {
-				continue;
-			}
-
-			if (!hasDeadline) {
-				await loop;
-				continue;
-			}
-
-			const remainingMs = deadline - Date.now();
-			if (remainingMs <= 0) {
-				return false;
-			}
-
-			await Promise.race([loop, Bun.sleep(remainingMs)]);
-			if (Date.now() >= deadline && this.hasPendingDeliveries(filter)) {
-				return false;
-			}
+		const deadline = timeoutMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + Math.max(timeoutMs, 0);
+		while (this.hasPendingDeliveries(options?.filter)) {
+			if (!(await this.#waitForDeliveryPromise(this.#custody.changed, deadline))) return false;
 		}
-
 		return true;
 	}
 
@@ -1487,6 +1866,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const jobsSettled = await this.#waitForAllUntil(deadline);
 		const drained = await this.drainDeliveries({ timeoutMs: Math.max(deadline - Date.now(), 0) });
 		this.#clearEvictionTimers();
+		// The scope's attachments go; a result bound to a session's conversation stays in custody for the next
+		// attachment that proves it owns that conversation, and one this manager routed by owner id alone ends.
+		this.#custody.disposeScope(this.#scope);
+		if (this.#isolated) this.#custody.close();
+		this.#unsubscribeCustody();
 		// Bypass the grace-period sleep: dispose has already drained/cancelled
 		// deliveries above, so there is nothing left for the model to read via
 		// `agent://<id>` — sleeping the retention window here would only leak
@@ -1494,16 +1878,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// process exit, since dispose does not await these cleanups).
 		for (const job of this.#jobs.values()) this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
 		for (const id of this.#jobs.keys()) this.#evictJob(id);
-		this.#deliveries.length = 0;
-		this.#notifyDeliveryQueueChanged();
-		this.#inFlightDeliveries.length = 0;
 		this.#suppressedDeliveries.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#usedAutoIds.clear();
-		this.#deliverySinks.clear();
+		this.#attachmentBindings.clear();
+		this.#results.clear();
+		this.#offered.clear();
+		this.#retiredIdentities.clear();
 		this.#notifySinks.clear();
 		this.widgets?.dispose();
 		this.widgets = undefined;
@@ -1539,10 +1923,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// the row until its delivery settles (see #scheduleEviction), which then
 		// arms the consumed grace. Clamping inside #scheduleEviction keeps a
 		// shorter configured retention the effective cap.
-		const deliveryPending =
-			this.#deliveries.some(delivery => delivery.jobId === jobId) ||
-			this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId);
-		if (!deliveryPending) {
+		if (!this.isDeliveryPending(jobId)) {
 			this.#scheduleEviction(jobId, this.#consumedResultEvictionMs);
 		}
 		return true;
@@ -1572,6 +1953,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.delete(id);
 		this.#consumedJobResults.delete(id);
 		this.#releasedForegroundJobs.delete(id);
+		this.#retiredIdentities.delete(id);
 		return id;
 	}
 
@@ -1636,7 +2018,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const jobId = job.id;
 		this.#artifactCleanups.add(job);
 		const bypassGrace = options?.bypassGrace === true;
-		void this.#waitForJobDeliverySettledBounded(jobId)
+		void this.#waitForJobDeliverySettledBounded(job)
 			.then(() =>
 				!bypassGrace && this.#retainedArtifactsCleanupGraceMs > 0
 					? Bun.sleep(this.#retainedArtifactsCleanupGraceMs)
@@ -1661,13 +2043,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * wait keeps running in the background after the bound trips; it is
 	 * harmless once orphaned since cleanup no longer depends on it.
 	 */
-	async #waitForJobDeliverySettledBounded(jobId: string): Promise<void> {
+	async #waitForJobDeliverySettledBounded(job: AsyncJob): Promise<void> {
+		const jobId = job.id;
 		const timedOut = Promise.withResolvers<true>();
 		const timer = setTimeout(() => timedOut.resolve(true), this.#retainedArtifactsCleanupMaxWaitMs);
 		timer.unref();
 		try {
 			const timedOutFirst = await Promise.race([
-				this.#waitForJobDeliverySettled(jobId).then(() => false as const),
+				this.#waitForJobDeliverySettled(job).then(() => false as const),
 				timedOut.promise,
 			]);
 			if (timedOutFirst) {
@@ -1685,22 +2068,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Resolve once no delivery for `jobId` is queued or in flight. Loops
-	 * because a failed in-flight attempt may requeue itself for retry;
-	 * terminates once the delivery succeeds, is dead-lettered (no live
-	 * sink), or stops retrying (job already evicted from `#jobs`).
+	 * Resolve once custody no longer holds `job`'s result: delivered, withdrawn, or never accepted. Loops because a
+	 * failed attempt reschedules the result for a retry.
 	 */
-	async #waitForJobDeliverySettled(jobId: string): Promise<void> {
+	async #waitForJobDeliverySettled(job: AsyncJob): Promise<void> {
+		if (!job.resultId || !job.jobIncarnation) return;
+		const identity: ResultIdentity = { resultId: job.resultId, jobIncarnation: job.jobIncarnation };
 		for (;;) {
-			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId);
-			if (inFlight) {
-				await inFlight.promise?.catch(() => {});
-				continue;
-			}
-			const queued = this.#deliveries.find(delivery => delivery.jobId === jobId);
-			if (!queued) return;
-			this.#ensureDeliveryLoop();
-			await this.#waitForDeliveryQueueChange(Math.max(50, queued.nextAttemptAt - Date.now()));
+			const state = this.#custody.state(identity);
+			if (!state || state.kind === "ended") return;
+			await this.#custody.changed;
 		}
 	}
 
@@ -1710,9 +2087,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#evictionTimers.delete(jobId);
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
-		this.#watchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
+		// Custody keeps an open result past its row: id-based calls still reach it, and its watch still holds it.
+		const identity = this.#identityOf(jobId);
+		const open = identity ? this.#custody.state(identity) : undefined;
+		if (identity && job && open && open.kind !== "ended") this.#retiredIdentities.set(jobId, identity);
+		else if (job) this.#dropWatch(jobId);
 		if (job) {
 			this.tailCursors.forgetJob(jobId, job.generation);
 			this.#runRetainedArtifactsCleanup(job);
@@ -1759,13 +2140,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * retention window; a consumed result passes the shorter
 	 * {@link #consumedResultEvictionMs}. The delay is clamped to the configured
 	 * retention so an explicit short retention always stays the effective cap.
-	 * A timer that fires while a suppressed job's delivery is in flight (its
-	 * async-result entry parked on a busy owner's yield queue) evicts only once
-	 * that attempt settles: the parked entry's isStale check resolves through
-	 * the suppression marker #evictJob clears, so evicting mid-park would
-	 * re-inject a result a foreground snapshot already consumed. Unsuppressed
-	 * in-flight deliveries keep the bounded lifecycle, so a receipt that never
-	 * settles cannot pin the row and its retained artifacts.
+	 * A timer that fires while a suppressed job's result is offered to or adopted by a sink evicts only once that
+	 * attempt settles: a sink that settles by returning reads the suppression marker {@link #evictJob} clears.
+	 * An unsuppressed attempt keeps the bounded lifecycle, so a sink that never settles cannot pin the row.
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
@@ -1784,19 +2161,28 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#evictionTimers.delete(jobId);
 				return;
 			}
-			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId)?.promise;
-			if (!inFlight || !this.isDeliverySuppressed(jobId)) {
+			if (!this.#attemptInFlight(jobId) || !this.isDeliverySuppressed(jobId)) {
 				this.#evictJob(jobId, "expired");
 				return;
 			}
-			// The settled attempt may re-arm this job's timer (consumed grace);
-			// only evict when nothing replaced this one in the meantime.
-			void inFlight.then(() => {
+			// The settled attempt may re-arm this job's timer (consumed grace); only evict when nothing replaced
+			// this one in the meantime.
+			void this.#attemptSettled(jobId).then(() => {
 				if (this.#evictionTimers.get(jobId) === timer) this.#evictJob(jobId, "expired");
 			});
 		}, delay);
 		timer.unref();
 		this.#evictionTimers.set(jobId, timer);
+	}
+
+	/** Whether `jobId`'s result is offered to or adopted by a sink right now. */
+	#attemptInFlight(jobId: string): boolean {
+		const state = this.#stateOf(jobId);
+		return state?.kind === "offered" || state?.kind === "adopted";
+	}
+
+	async #attemptSettled(jobId: string): Promise<void> {
+		while (this.#attemptInFlight(jobId)) await this.#custody.changed;
 	}
 
 	#clearEvictionTimers(): void {
@@ -1808,81 +2194,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#waveTimers.clear();
 	}
 
-	#currentDelivery(delivery: AsyncJobDelivery): boolean {
-		const current = this.#jobs.get(delivery.jobId);
-		return !current || current.generation === delivery.jobSnapshot?.generation;
-	}
-
-	#filterDeliveries(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDelivery[] {
-		return this.#deliveries.filter(
-			delivery =>
-				(!filter || delivery.ownerId === filter.ownerId) &&
-				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
-				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
-		);
-	}
-
-	#filterInFlightDeliveries(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDelivery[] {
-		return this.#inFlightDeliveries.filter(
-			delivery =>
-				(!filter || delivery.ownerId === filter.ownerId) &&
-				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
-				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
-		);
-	}
-
-	async #deliverNextFiltered(filter: AsyncJobFilter, deadline: number): Promise<boolean> {
-		while (true) {
-			let selected: AsyncJobDelivery | undefined;
-			for (const delivery of this.#deliveries) {
-				if (delivery.ownerId !== filter.ownerId) continue;
-				if (this.isDeliverySuppressed(delivery.jobId)) continue;
-				if (!selected || delivery.nextAttemptAt < selected.nextAttemptAt) {
-					selected = delivery;
-				}
-			}
-
-			if (!selected) {
-				const inFlight = this.#filterInFlightDeliveries(filter);
-				if (inFlight.length === 0) return true;
-				return this.#waitForDeliveryPromise(inFlight[0]?.promise, deadline);
-			}
-
-			const now = Date.now();
-			if (selected.nextAttemptAt > now) {
-				if (selected.nextAttemptAt > deadline) return false;
-				await this.#waitForDeliveryQueueChange(selected.nextAttemptAt - now);
-				continue;
-			}
-
-			const index = this.#deliveries.indexOf(selected);
-			if (index === -1) continue;
-			this.#deliveries.splice(index, 1);
-			this.#notifyDeliveryQueueChanged();
-			if (this.isDeliverySuppressed(selected.jobId)) continue;
-
-			return this.#waitForDeliveryPromise(this.#deliverDelivery(selected), deadline);
-		}
-	}
-
 	isDeliverySuppressed(jobId: string): boolean {
 		return this.#suppressedDeliveries.has(jobId) || this.#watchedJobs.has(jobId);
 	}
 
 	/**
-	 * True while a settled job's completion is queued or in flight — its push
-	 * is on the way rather than lost. A `wait` that returns such a result
-	 * handed it over first; the delivery it raced is not a missed push
-	 * (#16052). Watch suppression is not consulted: `watchJobs` blocks new
-	 * enqueue attempts, but a push already queued or in flight when the watch
-	 * began is still on the way, and treating it as lost mislabels the result
-	 * this snapshot hands over (#18635).
+	 * True while custody has a settled job's result scheduled for, offered to, or adopted by a live receiver — its
+	 * push is on the way rather than lost. A `wait` that returns such a result handed it over first; the delivery it
+	 * raced is not a missed push (#16052). Watch suppression is not consulted: a watched result custody already
+	 * scheduled is still on the way once the watch ends, and treating it as lost mislabels the result this snapshot
+	 * hands over (#18635). A held result waits for its owner's conversation, so it is not on the way.
 	 */
 	isDeliveryPending(jobId: string): boolean {
-		const matches = (entry: AsyncJobDelivery) => entry.jobId === jobId && this.#currentDelivery(entry);
-		return this.#deliveries.some(matches) || this.#inFlightDeliveries.some(matches);
+		const state = this.#stateOf(jobId);
+		return state?.kind === "scheduled" || state?.kind === "offered" || state?.kind === "adopted";
 	}
 
 	/**
@@ -1954,12 +2279,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#notifyJobsChanged(member.id);
 			const consumed = this.#consumedJobResults.has(member.id);
 			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
-			if (deliverable && !this.isDeliveryPending(member.id)) {
-				this.#enqueueDelivery(
-					member.id,
-					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
-				);
-			}
+			if (deliverable) this.#acceptResult(member);
 			// A job whose settle path is still running arms its own eviction.
 			if ((settledRunning && member === settled) || member.endTime === undefined) continue;
 			// An unspilled shell-child tail keeps full retention once consumed.
@@ -1973,202 +2293,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 	}
 
-	#enqueueDelivery(jobId: string, text: string): void {
-		// Skip delivery if already acknowledged
-		if (this.isDeliverySuppressed(jobId)) {
-			return;
-		}
-		const job = this.#jobs.get(jobId);
-		// A held wave push goes out with the rest of its batch (see #releaseWave).
-		if (job?.waveHeldUntil !== undefined) return;
-		this.#queueDelivery({
-			jobId,
-			text,
-			attempt: 0,
-			nextAttemptAt: Date.now(),
-			ownerId: job?.ownerId,
-			jobSnapshot: job
-				? {
-						generation: job.generation,
-						origin: job.origin,
-						holdsRun: job.holdsRun,
-						deadlineAt: job.deadlineAt,
-						resultTail: job.resultTail,
-						type: job.type,
-						status: job.status,
-						startTime: job.startTime,
-						endTime: job.endTime,
-						label: job.label,
-						intent: job.intent,
-						structured: job.structured,
-						agentId: job.agentId,
-						agentOutputPublished: job.agentOutputPublished,
-						latestDetails: job.latestDetails,
-						request: job.request,
-					}
-				: undefined,
-		});
-		this.#ensureDeliveryLoop();
-	}
-
-	#ensureDeliveryLoop(): void {
-		if (this.#deliveryLoop) {
-			return;
-		}
-
-		this.#deliveryLoop = this.#runDeliveryLoop()
-			.catch(error => {
-				logger.error("Async job delivery loop crashed", { error: String(error) });
-			})
-			.finally(() => {
-				this.#deliveryLoop = undefined;
-				if (this.#deliveries.length > 0) {
-					this.#ensureDeliveryLoop();
-				}
-			});
-	}
-
-	async #runDeliveryLoop(): Promise<void> {
-		while (this.#deliveries.length > 0) {
-			const delivery = this.#deliveries[0];
-			if (this.isDeliverySuppressed(delivery.jobId)) {
-				this.#deliveries.shift();
-				continue;
-			}
-			const waitMs = delivery.nextAttemptAt - Date.now();
-			if (waitMs > 0) {
-				await this.#waitForDeliveryQueueChange(waitMs);
-				continue;
-			}
-			if (this.#deliveries[0] !== delivery) {
-				continue;
-			}
-			if (this.isDeliverySuppressed(delivery.jobId)) {
-				this.#deliveries.shift();
-				continue;
-			}
-
-			this.#deliveries.shift();
-			void this.#deliverDelivery(delivery);
-		}
-	}
-
-	/**
-	 * Resolve the sink for one delivery attempt: owned deliveries route ONLY to
-	 * their owner's registered sink (a missing sink dead-letters — never the
-	 * default, which would misroute a dead owner's result into another
-	 * session); unowned deliveries use the constructor default. Resolved per
-	 * attempt so a sink registered between retries (e.g. a revived session)
-	 * picks up the retry.
-	 */
-	#resolveDeliverySink(ownerId: string | undefined): AsyncJobDeliverySink | undefined {
-		if (ownerId !== undefined) return this.#deliverySinks.get(ownerId);
-		return this.#onJobComplete;
-	}
-
-	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
-		if (!this.#currentDelivery(delivery)) return Promise.resolve();
-		const sink = this.#resolveDeliverySink(delivery.ownerId);
-		if (!sink) {
-			// Dead-letter: owned delivery with no live sink (session disposed or
-			// parked), or unowned delivery with no default sink. Drop it — the
-			// job row keeps its result/error text until retention eviction, so
-			// the outcome stays inspectable via job queries and agent:// reads.
-			logger.warn("Async job delivery dead-lettered: no delivery sink", {
-				jobId: delivery.jobId,
-				ownerId: delivery.ownerId,
-			});
-			delivery.promise = Promise.resolve();
-			this.#armWaveEviction(delivery.jobId);
-			return delivery.promise;
-		}
-		const promise = (async () => {
-			this.#inFlightDeliveries.push(delivery);
-			let delivered = false;
-			try {
-				const receipt = sink(
-					delivery.jobId,
-					delivery.text,
-					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
-				);
-				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
-				this.#armWaveEviction(delivery.jobId);
-				await receipt;
-				delivered = true;
-				// A foreground snapshot may have consumed this result while the
-				// sink receipt was parked. The receipt has now settled, so the
-				// suppression tombstone no longer needs the full retention window.
-				// An unspilled shell-child tail keeps full retention instead (see
-				// #consumeJobResult); a spilled or tailless one takes the short grace.
-				const consumedJob = this.#jobs.get(delivery.jobId);
-				if (
-					this.#consumedJobResults.has(delivery.jobId) &&
-					consumedJob &&
-					this.#consumedResultMayShorten(consumedJob)
-				) {
-					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
-				}
-			} catch (error) {
-				delivery.attempt += 1;
-				delivery.lastError = error instanceof Error ? error.message : String(error);
-				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
-				const suppressed = this.isDeliverySuppressed(delivery.jobId);
-				const retrying =
-					!suppressed &&
-					delivery.lastError !== CLOSED_ASYNC_DELIVERY &&
-					this.#jobs.get(delivery.jobId)?.generation === delivery.jobSnapshot?.generation;
-				if (retrying) this.#queueDelivery(delivery);
-				if (
-					delivery.lastError === CLOSED_ASYNC_DELIVERY ||
-					(suppressed && delivery.lastError === STALE_ASYNC_RESULT_ERROR)
-				) {
-					logger.debug("Async job completion delivery superseded", {
-						jobId: delivery.jobId,
-						error: delivery.lastError,
-					});
-				} else {
-					logger.warn("Async job completion delivery failed", {
-						jobId: delivery.jobId,
-						attempt: delivery.attempt,
-						nextRetryAt: retrying ? delivery.nextAttemptAt : undefined,
-						error: delivery.lastError,
-					});
-				}
-			} finally {
-				const index = this.#inFlightDeliveries.indexOf(delivery);
-				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);
-				if (this.#deliveries.length > 0) this.#ensureDeliveryLoop();
-			}
-			// A normally delivered result is consumed only after the attempt left
-			// #inFlightDeliveries, so it can arm the short eviction grace.
-			if (
-				delivered &&
-				this.#jobs.get(delivery.jobId)?.generation === delivery.jobSnapshot?.generation &&
-				!this.#consumedJobResults.has(delivery.jobId)
-			) {
-				this.#consumeJobResult(delivery.jobId);
-			}
-			this.#armWaveEviction(delivery.jobId);
-			// The owner's last look saw this attempt in flight: tell it once the attempt is gone.
-			this.#notifyDeliverySettled();
-		})();
-		delivery.promise = promise;
-		return promise;
-	}
-
 	/**
 	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows when the
 	 * first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its hold, then
-	 * its result until something takes it: its first delivery attempt starts (retention then bounds the receipt, as
-	 * for any job), a snapshot consumes it, or the `wait` watching it ends.
+	 * its result until something takes it: its first offer reaches a sink (retention then bounds the receipt, as
+	 * for any job), a snapshot consumes it, or the `wait` watching it ends. A result held for an owner with no live
+	 * receiver does not keep its row: custody keeps the result.
 	 */
 	#waveRowOwed(row: AsyncJob): boolean {
 		if (row.deliveryGroup === undefined) return false;
 		if (row.waveHeldUntil !== undefined) return true;
 		if (this.#consumedJobResults.has(row.id)) return false;
+		if (this.#watchedJobs.has(row.id)) return true;
 		return (
-			this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0) ||
-			this.#watchedJobs.has(row.id)
+			row.resultId !== undefined && !this.#offered.has(row.resultId) && this.#stateOf(row.id)?.kind === "scheduled"
 		);
 	}
 
@@ -2187,50 +2325,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		);
 	}
 
-	/**
-	 * Rebuild a minimal {@link AsyncJob} from a delivery's enqueue-time
-	 * snapshot when the live job row was already evicted by the time this
-	 * delivery attempt runs (retention elapsed while delivery kept retrying).
-	 * Lets the sink still render `type`/`label`/`structured` instead of
-	 * silently losing them, matching what `job.resultText` would have carried
-	 * had the row survived.
-	 */
-	#reconstructEvictedJob(delivery: AsyncJobDelivery): AsyncJob | undefined {
-		const snapshot = delivery.jobSnapshot;
-		if (!snapshot) return undefined;
-		return {
-			id: delivery.jobId,
-			...snapshot,
-			ownerId: delivery.ownerId,
-			abortController: new AbortController(),
-			promise: Promise.resolve(),
-			resultText: delivery.text,
-		};
-	}
-
-	#queueDelivery(delivery: AsyncJobDelivery): void {
-		const index = this.#deliveries.findIndex(candidate => candidate.nextAttemptAt > delivery.nextAttemptAt);
-		if (index === -1) this.#deliveries.push(delivery);
-		else this.#deliveries.splice(index, 0, delivery);
-		this.#notifyDeliveryQueueChanged();
-	}
-
-	async #waitForDeliveryQueueChange(delayMs: number): Promise<void> {
-		const timerElapsed = Promise.withResolvers<void>();
-		const timer = setTimeout(timerElapsed.resolve, delayMs);
-		timer.unref();
-		try {
-			await Promise.race([timerElapsed.promise, this.#deliveryQueueChanged.promise]);
-		} finally {
-			clearTimeout(timer);
-		}
-	}
-
-	#notifyDeliveryQueueChanged(): void {
-		this.#deliveryQueueChanged.resolve();
-		this.#deliveryQueueChanged = Promise.withResolvers<void>();
-	}
-
 	async #waitForDeliveryPromise(promise: Promise<void> | undefined, deadline: number): Promise<boolean> {
 		if (!promise) return true;
 		if (deadline === Number.POSITIVE_INFINITY) {
@@ -2247,12 +2341,5 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}),
 		]);
 		return !timedOut;
-	}
-
-	#getRetryDelay(attempt: number): number {
-		const exp = Math.min(Math.max(attempt - 1, 0), 8);
-		const backoffMs = DELIVERY_RETRY_BASE_MS * 2 ** exp;
-		const jitterMs = Math.floor(Math.random() * DELIVERY_RETRY_JITTER_MS);
-		return Math.min(DELIVERY_RETRY_MAX_MS, backoffMs + jitterMs);
 	}
 }

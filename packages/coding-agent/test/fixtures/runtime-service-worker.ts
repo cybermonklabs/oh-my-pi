@@ -5,6 +5,7 @@ import {
 	type AsyncJobRunResult,
 } from "../../src/async/job-manager";
 import { LineJournal, runJobOutputs } from "../../src/async/job-output";
+import type { ResultOwnerBinding } from "../../src/async/result-custody";
 import { Settings } from "../../src/config/settings";
 import { runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
@@ -20,6 +21,7 @@ import { RemoteArtifactManager, RemoteCostGate, RemoteEventBus } from "../../src
 import { settingsThreadService } from "../../src/thread/services/settings";
 import type { ToolSession } from "../../src/tools";
 import { EventBus, emitSubagentFrame } from "../../src/utils/event-bus";
+import { commitOffer } from "../helpers/async-result-owner";
 
 /** Worker-side probe the test calls through the function it registers at boot. */
 export type RuntimeProbe = (op: string, ...args: unknown[]) => unknown;
@@ -207,11 +209,38 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "cancelAllShutdown":
 			manager(args[0]).cancelAll(undefined, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 			return true;
-		case "sink":
-			manager(args[0]).registerDeliverySink(String(args[1]), (jobId, text, job) => {
-				deliveries.push({ jobId, text, status: job?.status, isRow: job instanceof RemoteAsyncJob });
-			});
+		case "sink": {
+			const jobs = manager(args[0]);
+			const owner = typeof args[1] === "string" ? args[1] : (args[1] as ResultOwnerBinding);
+			const launch = args[3] as ResultOwnerBinding | undefined;
+			jobs.registerDeliverySink(
+				owner,
+				(jobId, text, job, receipt) => {
+					if (job.jobIncarnation !== receipt.jobIncarnation || job.resultId !== receipt.resultId) {
+						throw new Error("Receipt did not identify the offered job");
+					}
+					deliveries.push({ jobId, text, status: job.status, isRow: job instanceof RemoteAsyncJob });
+					if (args[2] === "decline") return { kind: "declined", reason: "worker has no destination yet" };
+					if (args[2] === "hold") return Promise.withResolvers<never>().promise;
+					return commitOffer(jobs, receipt);
+				},
+				undefined,
+				undefined,
+				undefined,
+				launch ? () => structuredClone(launch) : undefined,
+			);
 			return true;
+		}
+		case "publishCompleted":
+			return manager(args[0]).publishCompleted(
+				"task",
+				"fixture result",
+				{ text: String(args[2]) },
+				{
+					id: String(args[1]),
+					ownerId: "Worker",
+				},
+			);
 		case "deliveries":
 			return deliveries.splice(0);
 		case "cost": {

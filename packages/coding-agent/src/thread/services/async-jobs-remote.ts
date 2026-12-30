@@ -27,11 +27,21 @@ import type {
 	AsyncJobFilter,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
+	AsyncJobPublishOptions,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
+	AsyncJobRunResult,
 	AsyncJobType,
 	JobNotify,
 } from "../../async/job-manager";
+import type {
+	JobIncarnation,
+	ResultId,
+	ResultOwnerBinding,
+	ResultOwnerIdentity,
+	ResultWitnessProof,
+	ResultWitnessReader,
+} from "../../async/result-custody";
 import type { JobOutputSet, JobResultTail } from "../../async/job-output";
 import { TailCursorStore } from "../../async/wait-output";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
@@ -142,6 +152,9 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
+	readonly resultId?: ResultId;
+	readonly jobIncarnation?: JobIncarnation;
+	readonly ownerBinding?: ResultOwnerBinding;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
@@ -178,6 +191,9 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.progressText = wire.progressText;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
+		this.resultId = wire.resultId;
+		this.jobIncarnation = wire.jobIncarnation;
+		this.ownerBinding = wire.ownerBinding;
 		this.agentId = wire.agentId;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
@@ -291,8 +307,6 @@ export class RemoteAsyncJobManager
 		notifyJob: "notify",
 		setResultTail: "callSync",
 		setEndTime: "callSync",
-		publishCompleted: "callSync",
-		publishFailed: "callSync",
 		cancel: "callSync",
 		backgroundJob: "callSync",
 		/** A notification: nothing to wait for, and every later call reaches main after it. */
@@ -316,6 +330,17 @@ export class RemoteAsyncJobManager
 		isDeliverySuppressed: "callSync",
 		isDeliveryPending: "callSync",
 		isDeliverySuperseded: "callSync",
+		getResultCustodyState: "callSync",
+		getResultOwnerBinding: "callSync",
+		isDeliveryCurrent: "callSync",
+		adoptDelivery: "callSync",
+		confirm: "callSync",
+		abandon: "callSync",
+		retireResultOwner: "callSync",
+		beginResultTransfer: "callSync",
+		finishResultTransfer: "callSync",
+		getPendingResultTransfers: "callSync",
+		supplyResultWitness: "callSync",
 		/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
 		setRetainedArtifactsCleanup: "notify",
 	})
@@ -326,6 +351,8 @@ export class RemoteAsyncJobManager
 	readonly #local = new Map<number, LocalInputs>();
 	readonly #settled = new Map<number, Promise<void>>();
 	readonly #controllers = new Map<number, AbortController>();
+	/** Launch-binding readers of this thread's session sinks, by owner id; main cannot call them synchronously. */
+	readonly #launchBindings = new Map<string, () => ResultOwnerBinding | undefined>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
 	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
@@ -376,6 +403,8 @@ export class RemoteAsyncJobManager
 			id: options?.id,
 			slug: options?.slug,
 			ownerId: options?.ownerId,
+			ownerBinding:
+				options?.ownerBinding ?? (options?.parentJob ? undefined : this.#launchBinding(options?.ownerId)),
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
@@ -404,6 +433,19 @@ export class RemoteAsyncJobManager
 		const row = this.#remote.callSync("register", type, label, wired, wireOptions);
 		if (local) this.#local.set(row.generation, local);
 		return row.id;
+	}
+
+	publishCompleted(
+		type: AsyncJobType,
+		label: string,
+		result: AsyncJobRunResult,
+		options: AsyncJobPublishOptions,
+	): string {
+		return this.#remote.callSync("publishCompleted", type, label, result, this.#publishOptions(options));
+	}
+
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: AsyncJobPublishOptions): string {
+		return this.#remote.callSync("publishFailed", type, label, errorText, this.#publishOptions(options));
 	}
 
 	getJob(id: string): AsyncJob | undefined {
@@ -453,15 +495,36 @@ export class RemoteAsyncJobManager
 		};
 	}
 
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
-		return localUnsubscribe(
+	registerDeliverySink(
+		owner: string | ResultOwnerBinding,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		proof?: ResultWitnessProof,
+		readProof?: ResultWitnessReader,
+		launchBinding?: () => ResultOwnerBinding | undefined,
+	): () => void {
+		const unsubscribe = localUnsubscribe(
 			this.#remote.callSync(
 				"registerDeliverySink",
-				ownerId,
-				(jobId, text, job) => sink(jobId, text, job ? this.#row(job) : undefined),
+				owner,
+				(jobId, text, job, receipt) => sink(jobId, text, this.#row(job), receipt),
 				notify,
+				proof,
+				readProof,
 			),
 		);
+		if (typeof owner === "string") return unsubscribe;
+		const ownerId = owner.owner.agentId;
+		if (launchBinding) this.#launchBindings.set(ownerId, launchBinding);
+		else this.#launchBindings.delete(ownerId);
+		return () => {
+			if (this.#launchBindings.get(ownerId) === launchBinding) this.#launchBindings.delete(ownerId);
+			unsubscribe();
+		};
+	}
+
+	freezeResultOwner(owner: ResultOwnerIdentity): () => void {
+		return localUnsubscribe(this.#remote.callSync("freezeResultOwner", owner));
 	}
 
 	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
@@ -503,6 +566,15 @@ export class RemoteAsyncJobManager
 
 	#row(wire: AsyncJobWire): RemoteAsyncJob {
 		return new RemoteAsyncJob(this, wire, this.#local.get(wire.generation));
+	}
+
+	/** The binding a job `ownerId` launches now carries, read from its session in this thread. */
+	#launchBinding(ownerId: string | undefined): ResultOwnerBinding | undefined {
+		return ownerId === undefined ? undefined : this.#launchBindings.get(ownerId)?.();
+	}
+
+	#publishOptions(options: AsyncJobPublishOptions): AsyncJobPublishOptions {
+		return options.ownerBinding ? options : { ...options, ownerBinding: this.#launchBinding(options.ownerId) };
 	}
 
 	#rows(wires: AsyncJobWire[]): AsyncJob[] {

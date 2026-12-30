@@ -2617,6 +2617,8 @@ export class SessionManager {
 	 * (see {@link #hold}).
 	 */
 	#heldBasis: StoredTranscriptState | undefined;
+	/** Settles when the hold {@link #hold} took ends (see {@link whenHeldTranscriptReleased}). */
+	#heldTranscriptRelease: PromiseWithResolvers<void> | undefined;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
 	#storeSend: Promise<void> | undefined;
 	/** The sends of a write a lock of the lease row keeps out, from its first refusal until its entries are stored. */
@@ -2719,6 +2721,10 @@ export class SessionManager {
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
+	/** Observers of a move or copy this writer goes on in (see {@link onResultJournalContinuation}). */
+	#resultContinuationCallbacks = new Set<(event: { from?: string; unprovedPath?: string }) => void>();
+	/** Observers of entries storage confirmed (see {@link onResultJournalConfirmed}). */
+	#resultConfirmationCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
@@ -3229,6 +3235,31 @@ export class SessionManager {
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
 		this.#notifyLocationListeners();
+	}
+
+	/**
+	 * Observe a move or a copy this writer explicitly goes on in: `from` is the journal it continues. With
+	 * `unprovedPath`, the writer may have gone on at that path, and no read proved it.
+	 */
+	onResultJournalContinuation(callback: (event: { from?: string; unprovedPath?: string }) => void): () => void {
+		this.#resultContinuationCallbacks.add(callback);
+		return () => this.#resultContinuationCallbacks.delete(callback);
+	}
+
+	/** Observe storage confirming entries of this journal: what {@link getResultJournalEvidence} proves grew. */
+	onResultJournalConfirmed(callback: () => void): () => void {
+		this.#resultConfirmationCallbacks.add(callback);
+		return () => this.#resultConfirmationCallbacks.delete(callback);
+	}
+
+	#notifyResultJournalConfirmed(): void {
+		for (const observer of this.#resultConfirmationCallbacks) this.#invokePersistenceObserver(observer, undefined);
+	}
+
+	#notifyResultJournalContinuation(from: string | undefined, unprovedPath?: string): void {
+		for (const observer of this.#resultContinuationCallbacks) {
+			this.#invokePersistenceObserver(observer, { from, unprovedPath });
+		}
 	}
 
 	/**
@@ -3795,6 +3826,7 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
 		this.#rememberBreadcrumb(this.#cwd, next);
+		this.#notifyResultJournalContinuation(childFile);
 		this.#claimSession();
 		this.#notifyPersistenceNotice({ reason: "open-elsewhere", from: childFile, to: next });
 		// The follow is over: the transcript is at its new path, and its publish is an ordinary one.
@@ -4691,6 +4723,7 @@ export class SessionManager {
 		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
 		this.#movedOffFrom.add(path.resolve(from));
+		this.#notifyResultJournalContinuation(from);
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
 		this.#claimSession();
@@ -4819,6 +4852,7 @@ export class SessionManager {
 
 	/** Announce the withheld entries that storage has confirmed. An open atomic batch announces them itself, at its end. */
 	#notifyStoredEntries(): void {
+		this.#notifyResultJournalConfirmed();
 		const withheld = this.#pendingDurabilityNotifications;
 		if (withheld.length === 0 || this.#atomicEntryBatch) return;
 		const durable = this.#durable;
@@ -8774,6 +8808,7 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#journal = { copiedFrom: this.#journal };
+		this.#notifyResultJournalContinuation(oldSessionFile);
 
 		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
 		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
@@ -9221,6 +9256,9 @@ export class SessionManager {
 				await this.flush();
 			}
 
+			if (previousSessionFile && this.#sessionFile !== previousSessionFile) {
+				this.#notifyResultJournalContinuation(previousSessionFile);
+			}
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} catch (error) {
 			this.#moveUnderWay = false;
@@ -9231,6 +9269,39 @@ export class SessionManager {
 				throw new AggregateError([error, restoreError], "Cannot restore the journal owner's location");
 			}
 			const relocating = this.#sessionFileRelocating;
+			// A move that failed after its rename may have left the journal at the destination: results follow it there
+			// only once a read of the destination proves it holds this conversation.
+			if (relocating?.phase === "dest" && this.#sessionFile === relocating.source) {
+				const live = this.getResultJournalEvidence();
+				const observed = await this.inspectResultJournal(relocating.dest).catch(() => undefined);
+				const witness = live?.entryIds.at(-1);
+				if (
+					live &&
+					observed?.sessionId === this.#sessionId &&
+					observed.resetEntryId === live.resetEntryId &&
+					(witness ? observed.entryIds.includes(witness) : live.empty)
+				) {
+					// The journal is at the destination: write there, not to the source path another session may hold now.
+					this.#sessionFile = relocating.dest;
+					this.#sessionDir = path.dirname(relocating.dest);
+					if (this.#sessionClaim?.release) {
+						this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, relocating.dest);
+						this.#sessionClaim.file = relocating.dest;
+					}
+					try {
+						this.#updateOwner(relocating.dest, this.#cwd, this.#additionalDirectories);
+					} catch (ownerError) {
+						this.#moveWriter.failClosed();
+						throw new AggregateError([error, ownerError], "Cannot point the journal owner at the moved journal");
+					}
+					this.#notifyResultJournalContinuation(relocating.source);
+				} else {
+					this.#notifyResultJournalContinuation(relocating.source, relocating.dest);
+				}
+			}
+			if (!relocating && previousSessionFile && this.#sessionFile && this.#sessionFile !== previousSessionFile) {
+				this.#notifyResultJournalContinuation(previousSessionFile, this.#sessionFile);
+			}
 			if (relocating?.phase === "source" && this.#sessionFile === relocating.source && this.#hasUnsavedEntries()) {
 				// A refused rename or a completed rollback left our journal at
 				// the source. Release the routing fence so its normal append /
@@ -9399,6 +9470,7 @@ export class SessionManager {
 			}
 			this.#atomicEntryBatch = undefined;
 			this.#notifyDurableEntries(batch.deferredNotifications);
+			this.#notifyResultJournalConfirmed();
 			if (batch.titleHeld && file === this.#sessionFile) {
 				// The batch is stored: a title the store refuses is reported, and the next full rewrite carries it.
 				await this.#storeTitle().catch(titleError => this.#noteDiskFailure(titleError));
@@ -10100,6 +10172,7 @@ export class SessionManager {
 	 */
 	async #hold(): Promise<void> {
 		this.#heldBasis = (await this.#readStoredTranscript()).state;
+		this.#heldTranscriptRelease ??= Promise.withResolvers<void>();
 		this.#joinStoreQueue();
 	}
 
@@ -10111,6 +10184,11 @@ export class SessionManager {
 	 */
 	holdsTranscript(): boolean {
 		return this.#heldBasis !== undefined;
+	}
+
+	/** Settles once the hold of a refused close ends; undefined while no hold is open. */
+	whenHeldTranscriptReleased(): Promise<void> | undefined {
+		return this.#heldTranscriptRelease?.promise;
 	}
 
 	/**
@@ -10141,6 +10219,8 @@ export class SessionManager {
 		if (held) {
 			SessionManager.#giveUpClaim(this.#sessionClaim);
 			this.#sessionClaim = undefined;
+			this.#heldTranscriptRelease?.resolve();
+			this.#heldTranscriptRelease = undefined;
 		}
 	}
 
@@ -10744,6 +10824,91 @@ export class SessionManager {
 	 */
 	getJournal(): Journal {
 		return this.#journal;
+	}
+
+	/**
+	 * The live reset key and the part of the active branch storage has confirmed: the evidence a result owner's
+	 * launch witness must be found in. `header` proves the stored journal holds this conversation from its start;
+	 * `empty` marks a conversation with nothing in it yet but its start.
+	 */
+	getResultJournalEvidence():
+		| { resetEntryId: string | null; entryIds: string[]; header: boolean; empty: boolean }
+		| undefined {
+		const branch = this.#index.branchView();
+		const reset = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		const resetEntryId = branch[reset]?.id ?? null;
+		const batch = this.#atomicEntryBatch;
+		// An open atomic batch has not landed: the evidence stops at the branch it started from.
+		const selected = batch ? (batch.preBatchLeafId ? this.#index.pathTo(batch.preBatchLeafId) : []) : branch;
+		const selectedReset = selected.findLastIndex(entry => entry.type === "reset_boundary");
+		const inSameConversation = (selected[selectedReset]?.id ?? null) === resetEntryId;
+		const durable = this.#durable?.generation === this.#entriesGeneration ? this.#durable : undefined;
+		const stored =
+			this.#storedEntries?.generation === this.#entriesGeneration && this.#storedEntries.file === this.#sessionFile
+				? this.#storedEntries
+				: undefined;
+		const count = durable?.confirmed ?? stored?.count ?? 0;
+		const confirmed = new Set(this.#entries.slice(0, count).map(entry => entry.id));
+		const entryIds = inSameConversation
+			? selected
+					.slice(Math.max(0, selectedReset))
+					.filter(entry => confirmed.has(entry.id))
+					.map(entry => entry.id)
+			: [];
+		// The SDK can launch a tool before its first prompt. Startup settings do
+		// not replace the newly minted journal header as that conversation's witness.
+		const startupOnly =
+			resetEntryId === null &&
+			!batch &&
+			!this.#durable &&
+			!this.#storedEntries &&
+			branch.every(
+				entry =>
+					entry.type === "thinking_level_change" || entry.type === "model_change" || entry.type === "session_init",
+			);
+		return {
+			resetEntryId,
+			entryIds,
+			header: Boolean(
+				this.#sessionFile &&
+				(durable || stored) &&
+				inSameConversation &&
+				(resetEntryId === null || confirmed.has(resetEntryId)),
+			),
+			empty: branch.length === reset + 1 || startupOnly,
+		};
+	}
+
+	/** True once neither `journal` nor `file` can still be published by this writer. */
+	async resultWriterFenced(journal: Journal, file: string): Promise<boolean> {
+		const canStillPublish = () =>
+			(this.#journal === journal || this.#sessionFile === file) &&
+			(!this.#released || this.#heldBasis !== undefined);
+		if (canStillPublish()) return false;
+		await this.#storage.drain(file).catch(() => undefined);
+		return !canStillPublish();
+	}
+
+	/** Independently read the journal at this exact key, even if this manager has moved or sealed. */
+	async inspectResultJournal(
+		file: string,
+	): Promise<{ sessionId: string; resetEntryId: string | null; entryIds: readonly string[] } | undefined> {
+		await this.#storage.refresh?.({ paths: [file] });
+		if (!(await this.#storage.exists(file))) return undefined;
+		const reader = await SessionManager.open(file, undefined, this.#storage, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		try {
+			const evidence = reader.getResultJournalEvidence();
+			if (reader.getSessionFile() !== file || !evidence?.header || reader.#loadedMalformedRecords > 0) {
+				throw new Error(`Cannot verify the session journal at ${file}`);
+			}
+			return { sessionId: reader.getSessionId(), resetEntryId: evidence.resetEntryId, entryIds: evidence.entryIds };
+		} finally {
+			reader.#releaseColdStore();
+			reader.#releaseHeldPaths();
+		}
 	}
 
 	/**
@@ -12864,6 +13029,7 @@ export class SessionManager {
 			this.#sessionFile = undefined;
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = false;
+			this.#notifyResultJournalContinuation(sourceSessionFile);
 			this.#notifySessionFileChanged(sourceSessionFile);
 			return undefined;
 		}
@@ -12878,6 +13044,7 @@ export class SessionManager {
 		}
 		this.#expectFile(null);
 		this.#oversizedLines = new Set();
+		if (sourceSessionFile) this.#notifyResultJournalContinuation(sourceSessionFile);
 		this.#rewriteSynchronously();
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		this.#notifySessionFileChanged(sourceSessionFile);

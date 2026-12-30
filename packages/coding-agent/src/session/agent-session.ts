@@ -38,6 +38,7 @@ import {
 	type AgentToolResult,
 	type AgentTurnEndContext,
 	type AsideMessage,
+	ASIDE_MESSAGE_DISCARD,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	extractIntent,
@@ -129,6 +130,7 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
 import {
 	$env,
+	errorText,
 	escapeXmlText,
 	formatDuration,
 	getAgentDbPath,
@@ -186,6 +188,17 @@ import {
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
+import {
+	type AttemptReceipt,
+	type ConversationAuthorityKey,
+	type PendingResultTransfer,
+	type ResultDeliveryOutcome,
+	type ResultOwnerBinding,
+	type ResultWitnessProof,
+	sameConversation,
+	sameResultOwner,
+} from "../async/result-custody";
+import type { Journal } from "./compaction-summary-entry";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
@@ -1332,6 +1345,20 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	requiresCompetingRun?: boolean;
 }
 
+/** An async result on the yield queue: the attempt custody offered it under, and whether the queue adopted it. */
+interface AsyncResultOffer extends AsyncResultEntry {
+	receipt: AttemptReceipt;
+	adopted: boolean;
+}
+
+/** The conversation this session receives results for, as of one read of its journal. */
+interface ResultDestination {
+	binding: ResultOwnerBinding;
+	journal: Journal;
+	selection: number;
+	proof: ResultWitnessProof;
+}
+
 /** Tagged asides a run took from the aside queue and has not recorded yet. */
 interface DrainedAsideRun {
 	idle: Promise<void>;
@@ -2156,6 +2183,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #asyncJobManager: AsyncJobManagerApi | undefined;
 	/** Clears this session's owner delivery sink registration; set when a manager + agent id exist. */
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
+	/** The process-root token this session's result owner identity carries (see {@link attachResultDelivery}). */
+	#resultRootToken: string = crypto.randomUUID();
+	/** The registry generation results are attached for; undefined until attached, and once retired. */
+	#resultOwnerGeneration: number | undefined;
+	/** A revived session receives results only once its registry entry reads it idle again. */
+	#awaitingResultRevival = false;
+	/** One stable id per in-memory journal, so an unsaved conversation is a result destination of its own. */
+	readonly #resultMemoryIds = new WeakMap<object, string>();
+	/** The destination the current delivery sink was registered for. */
+	#resultAttachment: ResultDestination | undefined;
+	/** Result owners frozen while a transition requested from outside is queued or running. */
+	readonly #resultTransitionFreezes = new Map<string, () => void>();
+	/** Journal moves and copies whose results wait for proof of the journal they continue in. */
+	readonly #resultContinuations = new Map<string, PendingResultTransfer & { journal: Journal }>();
+	/**
+	 * Failed journal moves that may have left the journal at an unproved path while this session still writes it.
+	 * Their results keep reaching this session; custody holds them for a read only once the writer closes.
+	 */
+	readonly #unprovedContinuations = new Set<{
+		source: ResultOwnerBinding;
+		target: ResultOwnerBinding;
+		journal: Journal;
+	}>();
 	/**
 	 * Async-delivery generation, bumped on every session transition that evicts
 	 * this owner's jobs (see {@link AgentSession.#cancelOwnAsyncJobs}). Stamped
@@ -2164,10 +2214,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#asyncDeliveryEpoch = 0;
 	/**
-	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
-	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
+	 * Outcomes a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
+	 * carries the attempt of the sibling's offer, so a later offer of the same result never takes an earlier outcome.
 	 */
-	readonly #waveClaims = new Map<string, { generation: number; receipt: Promise<void> }>();
+	readonly #waveClaims = new Map<string, { attemptId: string; receipt: Promise<ResultDeliveryOutcome> }>();
+	/**
+	 * The offers a released wave's members are under, recorded as each member's delivery arrives, so the first member
+	 * batches only siblings custody offered to this session, each under its own receipt.
+	 */
+	readonly #waveOffers = new Map<
+		string,
+		{ generation: number; receipt: AttemptReceipt; text: string; job: AsyncJob }
+	>();
 	/**
 	 * Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again.
 	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
@@ -2542,6 +2600,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resolveSessionTransition = undefined;
 			// Also after rollbacks: a hook may have started a kernel for the abandoned target.
 			this.#eval.releaseStaleKernels();
+			try {
+				// Results attach to whichever conversation the transition settled on.
+				this.#refreshResultDelivery();
+			} catch (error) {
+				logger.warn("Could not reattach result delivery after a session transition", { error: errorText(error) });
+			}
 			resolve?.();
 			// Deliveries held while the transcript was swapped go to whichever session it settled on.
 			this.yieldQueue.requestIdleFlush();
@@ -3331,7 +3395,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				delivery?.discard(toError(error));
 				// A notice the turn took and never sent goes to the next turn start or step.
 				if (promptChangeNotice) this.#tools.returnPromptChangeNotice([promptChangeNotice]);
-				if (error instanceof AgentBusyError) {
+				let busy = false;
+				try {
+					busy = error instanceof AgentBusyError;
+				} catch {
+					// A revoked proxy cannot be classified as a busy wake.
+				}
+				if (busy) {
 					releaseOpeners?.();
 					// Lost the prompt race after passing the checks above: an
 					// ordinary running turn takes these as asides, but a pooled
@@ -3346,9 +3416,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				turnError = error;
-				logger.warn("IRC wake turn failed", { error: String(error) });
-				// A record already written settled there; discard only those the failed turn never wrote.
-				this.#discardIrcRecords(records, toError(error));
+				try {
+					logger.warn("IRC wake turn failed", { error: errorText(error) });
+				} finally {
+					// A record already written settled there; discard only those the failed turn never wrote.
+					this.#discardIrcRecords(records, toError(error));
+				}
 			})
 			.finally(async () => {
 				releaseOpeners?.();
@@ -4256,6 +4329,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await this.agent.prompt(
 						promptChangeNotice ? [promptChangeNotice, ...messages] : messages.length === 1 ? first : messages,
 					);
+					this.#discardUnsettledAsyncAsides(messages);
 				} catch (error) {
 					turnError = error;
 					if (promptChangeNotice) this.#tools.returnPromptChangeNotice([promptChangeNotice]);
@@ -4349,7 +4423,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const records = this.#irc.drainPending({ keepPeerMessages });
 			this.#trackDrainedAsides(records);
 			const queued: AsideMessage[] = records.map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
+			for (const take of this.yieldQueue.drainLazy()) {
+				queued.push(() => {
+					const message = take();
+					// A result the run took but never recorded goes back to custody once the run ends.
+					if (message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE) {
+						void this.agent.waitForIdle().then(() => this.#discardUnsettledAsyncAsides([message]));
+					}
+					return message;
+				});
+			}
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			// A description that settled after its image was sent rides the next model call.
@@ -4567,30 +4650,64 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inheritedProviderPromptCacheKey =
 			config.providerPromptCacheKeySource === "fork" ? this.agent.promptCacheKey : undefined;
 		// Owner-routed async delivery: completions for jobs this agent owns are
-		// injected into THIS session's run as async-result follow-ups. Without a
-		// registered sink the manager dead-letters owned deliveries, so this
-		// registration is what makes background jobs usable — for the main
-		// session and for subagents inheriting the process manager alike.
+		// injected into THIS session's run as async-result follow-ups. Custody
+		// holds each result until a sink attached for the conversation that
+		// launched it takes it; an SDK-managed session attaches only once its
+		// registry has accepted it (see attachResultDelivery).
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
-			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
-				this.#agentId,
-				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
-				batch => this.#receiveJobNotify(batch),
-			);
+			if (!this.#agentRegistry) {
+				void this.attachResultDelivery(0).catch(error => {
+					logger.warn("Could not attach the result owner", { error: errorText(error) });
+				});
+			}
 			const dispatch = {
-				isStale: (entry: AsyncResultEntry) =>
-					entry.epoch !== this.#asyncDeliveryEpoch ||
-					manager.isDeliverySuppressed(entry.jobId) ||
-					manager.isJobResultConsumed(entry.jobId) ||
-					this.#staleJobDelivery(manager, entry.job),
-				build: (entries: AsyncResultEntry[]) => buildAsyncResultBatchMessage(entries, manager),
+				isStale: ({ receipt, job }: AsyncResultOffer): boolean | string => {
+					if (this.#isDisposed || this.isSessionTransitioning) return "old session epoch";
+					this.#refreshReselectedResultDelivery();
+					if (job && this.#passiveDeliveryClosed(job)) return CLOSED_ASYNC_DELIVERY;
+					if (manager.isDeliveryCurrent(receipt)) return false;
+					if (job && manager.isDeliverySuperseded(job.id)) return "delivered in the foreground";
+					if (job && manager.isDeliverySuppressed(job.id)) return "delivery suppressed";
+					return "delivery offer is no longer current";
+				},
+				adopt: (entry: AsyncResultOffer) => {
+					const claim = manager.adoptDelivery(entry.receipt, ASYNC_RESULT_MESSAGE_TYPE);
+					if (!claim) return undefined;
+					entry.adopted = true;
+					return {
+						commit: () => {
+							manager.confirm(claim);
+						},
+						discard: () => {
+							manager.abandon(claim);
+						},
+					};
+				},
+				build: (entries: AsyncResultOffer[]) => buildAsyncResultBatchMessage(entries, manager),
 			};
 			this.yieldQueue.register("async-result", dispatch);
 			this.yieldQueue.register("passive-job-result", {
 				...dispatch,
 				skipIdleFlush: this.backgroundLifecycle === "externalHost",
 			});
+			this.addDisposer(
+				this.sessionManager.onResultJournalContinuation(({ from, unprovedPath }) =>
+					this.#continueResultJournal(from, false, unprovedPath),
+				),
+			);
+			this.addDisposer(
+				this.sessionManager.onResultJournalConfirmed(() => {
+					if (
+						!this.isSessionTransitioning &&
+						(!this.#resultAttachment?.binding.witness ||
+							this.#resultAttachment.selection !== this.sessionManager.getBranchSelectionVersion() ||
+							this.#resultContinuations.size)
+					) {
+						this.#refreshResultDelivery();
+					}
+				}),
+			);
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
 		// deliver nothing), a delivery ending without starting a turn (stale, suppressed, folded)
@@ -5283,6 +5400,302 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	get asyncJobManager(): AsyncJobManagerApi | undefined {
 		return this.#asyncJobManager;
+	}
+
+	/**
+	 * Receive this agent's results from custody as registry generation `generation`. `rootToken` names the process
+	 * root whose jobs launched them; a revived session (`awaitingRevival`) waits until its registry entry reads it
+	 * idle, and a registration that replaces or removes this generation retires its result owner.
+	 */
+	async attachResultDelivery(
+		generation: number,
+		rootToken = this.#resultRootToken,
+		awaitingRevival = false,
+	): Promise<void> {
+		this.#resultOwnerGeneration = generation;
+		this.#resultRootToken = rootToken;
+		this.#awaitingResultRevival = awaitingRevival;
+		if (this.#agentRegistry) {
+			this.addDisposer(
+				this.#agentRegistry.onChange(event => {
+					if (event.ref.id !== this.#agentId || this.#resultOwnerGeneration !== generation) return;
+					if (
+						this.#awaitingResultRevival &&
+						event.type === "status_changed" &&
+						event.ref.generation === generation &&
+						(event.ref.session as unknown) === this &&
+						event.ref.status === "idle"
+					) {
+						this.#awaitingResultRevival = false;
+						this.#refreshResultDelivery();
+					}
+					const replaced = event.type === "registered" && event.ref.generation !== generation;
+					const removed = event.type === "removed" && event.ref.generation === generation;
+					if (!replaced && !removed) return;
+					this.#resultOwnerGeneration = undefined;
+					const owner = this.#resultAttachment?.binding.owner;
+					if (owner) this.#asyncJobManager?.retireResultOwner(owner);
+					this.#unregisterAsyncDeliverySink?.();
+					this.#unregisterAsyncDeliverySink = undefined;
+				}),
+			);
+		}
+		this.#refreshResultDelivery();
+	}
+
+	/** The owner binding a job launched now by this session carries; undefined while no attachment is current. */
+	captureResultOwnerBinding(): ResultOwnerBinding | undefined {
+		this.#refreshReselectedResultDelivery();
+		const attached = this.#resultAttachment;
+		if (this.#isDisposed || !attached) return undefined;
+		const current = this.#readResultDestination();
+		if (!current || !this.#sameResultSelection(attached, current)) return undefined;
+		const manager = this.#asyncJobManager;
+		const registered = manager?.getResultOwnerBinding(current.binding.owner.agentId);
+		if (!registered?.attachmentId || !sameResultOwner(registered.owner, current.binding.owner)) return undefined;
+		const binding = { ...current.binding, attachmentId: registered.attachmentId };
+		if (binding.witness && !attached.binding.witness) {
+			manager?.supplyResultWitness(binding);
+			this.#resultAttachment = current;
+		}
+		return binding;
+	}
+
+	#readResultDestination(): ResultDestination | undefined {
+		if (!this.#agentId || this.#resultOwnerGeneration === undefined || this.#awaitingResultRevival) return undefined;
+		const store = this.sessionManager;
+		const journal = store.getJournal();
+		const evidence = store.getResultJournalEvidence();
+		if (!evidence) return undefined;
+		const { resetEntryId, entryIds, header, empty } = evidence;
+		const file = store.getSessionFile();
+		let conversation: ConversationAuthorityKey;
+		if (file) {
+			conversation = { kind: "persistent", journalPath: file, sessionId: store.getSessionId(), resetEntryId };
+		} else {
+			let memoryId = this.#resultMemoryIds.get(journal);
+			if (!memoryId) {
+				memoryId = crypto.randomUUID();
+				this.#resultMemoryIds.set(journal, memoryId);
+			}
+			conversation = { kind: "memory", memoryId, resetEntryId };
+		}
+		const entryId = entryIds.at(-1);
+		const binding: ResultOwnerBinding = {
+			owner: {
+				rootToken: this.#resultRootToken,
+				agentId: this.#agentId,
+				generation: this.#resultOwnerGeneration,
+				conversation,
+			},
+			witness: !file
+				? { kind: "live" }
+				: entryId
+					? { kind: "entry", entryId }
+					: empty
+						? { kind: "header" }
+						: undefined,
+		};
+		return { binding, journal, selection: store.getBranchSelectionVersion(), proof: { entryIds, header } };
+	}
+
+	#sameResultSelection(left: ResultDestination, right: ResultDestination): boolean {
+		return (
+			left.journal === right.journal &&
+			left.selection === right.selection &&
+			sameResultOwner(left.binding.owner, right.binding.owner)
+		);
+	}
+
+	/**
+	 * Attach the delivery sink for the conversation this session now holds, when that changed, and finish each
+	 * pending journal continuation whose target that conversation's confirmed branch proves.
+	 */
+	#refreshResultDelivery(): void {
+		const manager = this.#asyncJobManager;
+		if (!manager || this.#isDisposed) return;
+		const destination = this.#readResultDestination();
+		if (!destination) {
+			this.#unregisterAsyncDeliverySink?.();
+			this.#unregisterAsyncDeliverySink = undefined;
+			this.#resultAttachment = undefined;
+			return;
+		}
+		const { binding, proof } = destination;
+		const prior = this.#resultAttachment;
+		const transfers = manager
+			.getPendingResultTransfers(binding.owner)
+			.filter(({ target }) => sameConversation(target.owner.conversation, binding.owner.conversation));
+		const verified = transfers.filter(({ target }) => {
+			const witness = target.witness;
+			return (
+				witness?.kind === "live" ||
+				(witness?.kind === "entry" && proof.entryIds.includes(witness.entryId)) ||
+				(witness?.kind === "header" && proof.header)
+			);
+		});
+		const sameSelection = prior !== undefined && this.#sameResultSelection(prior, destination);
+		if (sameSelection && !prior.binding.witness && binding.witness) {
+			const registered = manager.getResultOwnerBinding(binding.owner.agentId);
+			if (registered?.attachmentId && sameResultOwner(registered.owner, binding.owner)) {
+				manager.supplyResultWitness({ ...binding, attachmentId: registered.attachmentId });
+			}
+			this.#resultAttachment = destination;
+		}
+		if (!sameSelection || verified.length > 0) {
+			this.#unregisterAsyncDeliverySink?.();
+			if (this.isSessionTransitioning) this.#freezeResultDelivery(binding);
+			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
+				binding,
+				(jobId, text, job, receipt) =>
+					this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job, receipt)),
+				batch => this.#receiveJobNotify(batch),
+				proof,
+				undefined,
+				() => this.captureResultOwnerBinding(),
+			);
+			this.#resultAttachment = destination;
+		}
+		for (const { transferId } of verified) {
+			manager.finishResultTransfer(transferId, "destination");
+			this.#resultContinuations.delete(transferId);
+		}
+	}
+
+	/** Reattach when the active branch was reselected since the sink attached. */
+	#refreshReselectedResultDelivery(): void {
+		const attached = this.#resultAttachment;
+		if (attached && attached.selection !== this.sessionManager.getBranchSelectionVersion()) {
+			this.#refreshResultDelivery();
+		}
+	}
+
+	/** Hold `binding`'s results while a transition requested from outside is queued or running. */
+	#freezeResultDelivery(binding: ResultOwnerBinding): void {
+		const manager = this.#asyncJobManager;
+		const key = JSON.stringify(binding.owner);
+		if (manager && !this.#resultTransitionFreezes.has(key)) {
+			this.#resultTransitionFreezes.set(key, manager.freezeResultOwner(binding.owner));
+		}
+	}
+
+	/**
+	 * The journal at `from` goes on in the one this session now writes (a move, a fork, a branch): its held results
+	 * follow once that journal is proved. With `unprovedPath`, the journal may have gone on there and no read proved it.
+	 */
+	#continueResultJournal(from: string | undefined, emptySelection = false, unprovedPath?: string): void {
+		const manager = this.#asyncJobManager;
+		const prior = this.#resultAttachment;
+		const destination = this.#readResultDestination();
+		if (!manager || !prior || !destination || this.#isDisposed) return;
+		const source = prior.binding.owner.conversation;
+		if ((source.kind === "persistent" ? source.journalPath : undefined) !== from) return;
+		const journal = this.sessionManager.getJournal();
+		if (journal !== prior.journal && journal.copiedFrom !== prior.journal && !emptySelection) return;
+		const conversation = destination.binding.owner.conversation;
+		const owner =
+			unprovedPath && conversation.kind === "persistent"
+				? { ...destination.binding.owner, conversation: { ...conversation, journalPath: unprovedPath } }
+				: destination.binding.owner;
+		if (sameResultOwner(prior.binding.owner, owner)) return;
+		const leaf = this.sessionManager.getLeafId();
+		const target: ResultOwnerBinding = {
+			owner,
+			witness:
+				conversation.kind === "memory"
+					? { kind: "live" }
+					: journal === prior.journal && prior.binding.witness
+						? prior.binding.witness
+						: leaf
+							? { kind: "entry", entryId: leaf }
+							: { kind: "header" },
+		};
+		if (unprovedPath && journal === prior.journal) {
+			this.#unprovedContinuations.add({ source: prior.binding, target, journal });
+			return;
+		}
+		const transferId = manager.beginResultTransfer(prior.binding, target);
+		this.#resultContinuations.set(transferId, { transferId, source: prior.binding, target, journal });
+		if (unprovedPath) return;
+		if (!this.isSessionTransitioning) this.#refreshResultDelivery();
+	}
+
+	/**
+	 * Settle each pending continuation whose writer can no longer publish: to the target once a read of it proves
+	 * the continued journal, else back to the source once the target is missing and a read proves the source.
+	 */
+	async #reconcileResultContinuations(): Promise<void> {
+		const manager = this.#asyncJobManager;
+		if (!manager) return;
+		for (const pending of this.#unprovedContinuations) {
+			const targetKey = pending.target.owner.conversation;
+			try {
+				if (
+					targetKey.kind === "persistent" &&
+					!(await this.sessionManager.resultWriterFenced(pending.journal, targetKey.journalPath))
+				)
+					continue;
+			} catch (error) {
+				logger.warn("Could not check the writer of an unproved journal move", { error: errorText(error) });
+				continue;
+			}
+			// The writer closed: hold the source's results until a read proves where the journal went.
+			this.#unprovedContinuations.delete(pending);
+			const transferId = manager.beginResultTransfer(pending.source, pending.target);
+			this.#resultContinuations.set(transferId, { transferId, ...pending });
+		}
+		for (const { transferId, source, target, journal } of this.#resultContinuations.values()) {
+			try {
+				const targetKey = target.owner.conversation;
+				const sourceKey = source.owner.conversation;
+				if (targetKey.kind !== "persistent" || sourceKey.kind !== "persistent") continue;
+				if (!(await this.sessionManager.resultWriterFenced(journal, targetKey.journalPath))) continue;
+				const stored = await this.sessionManager.inspectResultJournal(targetKey.journalPath);
+				if (
+					stored?.sessionId === targetKey.sessionId &&
+					stored.resetEntryId === targetKey.resetEntryId &&
+					(target.witness?.kind === "header" ||
+						(target.witness?.kind === "entry" && stored.entryIds.includes(target.witness.entryId)))
+				) {
+					if (manager.finishResultTransfer(transferId, "destination")) {
+						this.#resultContinuations.delete(transferId);
+					}
+				} else if (!stored) {
+					const original = await this.sessionManager.inspectResultJournal(sourceKey.journalPath);
+					if (
+						original?.sessionId === sourceKey.sessionId &&
+						original.resetEntryId === sourceKey.resetEntryId &&
+						(source.witness?.kind === "header" ||
+							(source.witness?.kind === "entry" && original.entryIds.includes(source.witness.entryId)))
+					) {
+						if (manager.finishResultTransfer(transferId, "source")) this.#resultContinuations.delete(transferId);
+					}
+				}
+			} catch (error) {
+				logger.warn("Could not reconcile the original result journal continuation", {
+					transferId,
+					error: errorText(error),
+				});
+			}
+		}
+	}
+
+	/** Give back to custody each async result a run took and ended without recording. */
+	#discardUnsettledAsyncAsides(messages: readonly AgentMessage[]): void {
+		for (const message of messages) {
+			if (
+				message.role !== "custom" ||
+				message.customType !== ASYNC_RESULT_MESSAGE_TYPE ||
+				!Reflect.has(message, ASIDE_MESSAGE_DISCARD)
+			)
+				continue;
+			const reason = new Error("Agent run ended before its background result was submitted");
+			try {
+				logger.warn(reason.message, { sessionId: this.sessionManager.getSessionId() });
+			} finally {
+				discardRecordReceipts([message], reason);
+			}
+		}
 	}
 
 	/**
@@ -6079,16 +6492,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Delivery sink for async jobs owned by this agent: format the result
-	 * (spilling oversized output to an artifact), enqueue it as an async-result
-	 * follow-up, and settle only after the yield queue injects or discards it.
-	 * This keeps the job body recoverable through `proc://` while injection is pending.
-	 * A `/tan` job's completion takes {@link #deliverTanResult} instead.
+	 * A notice for `job` no longer belongs to this session: its row now names another run or another owner, or it
+	 * is passive work whose delivery an external host closed (see {@link #passiveDeliveryClosed}).
 	 */
 	#staleJobDelivery(manager: AsyncJobManagerApi, job?: AsyncJob): boolean {
 		if (!job) return false;
 		const current = manager.getJob(job.id);
 		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
+		return this.#passiveDeliveryClosed(job);
+	}
+
+	/** In an external host, observe-only work reaches only the live run that observed it. */
+	#passiveDeliveryClosed(job: AsyncJob): boolean {
 		return (
 			job.holdsRun === false &&
 			this.backgroundLifecycle === "externalHost" &&
@@ -6096,170 +6511,216 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * Delivery sink for the results custody offers this session: format the result (spilling oversized output to an
+	 * artifact), enqueue it as an async-result follow-up, and report how the offer ended. The yield queue adopts the
+	 * offer when it builds the follow-up and confirms it once the follow-up is recorded; a follow-up dropped before
+	 * that declines, and custody keeps the result for the next offer. A `/tan` job's completion takes
+	 * {@link #deliverTanResult} instead.
+	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
 		text: string,
-		job?: AsyncJob,
-	): Promise<void> {
-		if (this.#isDisposed) return;
-		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
-		const tanRequest = job?.request;
-		if (job && tanRequest !== undefined) {
-			await this.#deliverTanResult(jobId, job, tanRequest);
-			return;
+		job: AsyncJob,
+		receipt: AttemptReceipt,
+	): Promise<ResultDeliveryOutcome> {
+		this.#refreshReselectedResultDelivery();
+		if (this.#isDisposed || this.isSessionTransitioning || !manager.isDeliveryCurrent(receipt)) {
+			return { kind: "declined", reason: "attachment unavailable" };
+		}
+		if (this.#passiveDeliveryClosed(job)) return { kind: "withdrawn", reason: CLOSED_ASYNC_DELIVERY };
+		const tanRequest = job.request;
+		if (tanRequest !== undefined) {
+			const claim = manager.adoptDelivery(receipt, TAN_RESULT_MESSAGE_TYPE);
+			if (!claim) return { kind: "declined", reason: "offer was revoked before delivery" };
+			try {
+				await this.#deliverTanResult(jobId, job, tanRequest);
+			} catch (error) {
+				// The adopted attempt goes back to custody, which retries it after a backoff.
+				return { kind: "failed", error };
+			}
+			manager.confirm(claim);
+			return { kind: "adopted" };
 		}
 		// A tangent's later turns answer messages the user sent it, in its card: never this agent.
-		if (job?.agentId !== undefined && this.#isTangent(job.agentId)) return;
-		// Snapshot the generation before the async format step: a `/new` during it
-		// bumps the epoch, so this delivery belongs to the replaced session and
-		// must not enqueue — the suppression marker alone is unreliable because
-		// job-id reuse clears it.
-		const epoch = this.#asyncDeliveryEpoch;
-		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
-		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
-		if (!entry) return;
-		const passive = job?.holdsRun === false;
-		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(
-			passive ? "passive-job-result" : "async-result",
-			entry,
-		);
-		if (!passive) return delivery;
-		try {
-			await delivery;
-		} catch (error) {
-			if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
-			throw error;
+		if (job.agentId !== undefined && this.#isTangent(job.agentId)) {
+			const claim = manager.adoptDelivery(receipt, "tangent");
+			if (!claim) return { kind: "declined", reason: "offer was revoked before delivery" };
+			manager.confirm(claim);
+			return { kind: "adopted" };
 		}
+		if (job.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, receipt);
+		const entry = await this.#asyncResultEntry(manager, jobId, text, job, receipt);
+		if (!("receipt" in entry)) return entry;
+		return this.#enqueueAsyncResult(manager, job.holdsRun === false ? "passive-job-result" : "async-result", entry);
 	}
 
 	/**
-	 * One formatted async-result entry; undefined once the session, its generation, or the delivery moved on.
-	 * `checkSuppressed: false` leaves the watch/acknowledgement check to the caller (see {@link #deliverWave}).
+	 * One formatted async-result entry for the offer `receipt`, or how the offer ended once the session or the offer
+	 * moved on while the result was formatted. `judge: false` leaves that judgment to the caller (see
+	 * {@link #deliverWave}).
 	 */
 	async #asyncResultEntry(
 		manager: AsyncJobManagerApi,
 		jobId: string,
 		text: string,
-		job: AsyncJob | undefined,
-		epoch: number,
-		checkSuppressed = true,
-	): Promise<AsyncResultEntry | undefined> {
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
-			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
-			throw new Error(yieldQueueStaleMessage("async-result"));
-		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		return { jobId, result: formatted, job, durationMs, epoch };
+		job: AsyncJob,
+		receipt: AttemptReceipt,
+		judge = true,
+	): Promise<AsyncResultOffer | ResultDeliveryOutcome> {
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job.latestDetails?.meta);
+		const entry: AsyncResultOffer = {
+			jobId,
+			result: formatted,
+			job,
+			receipt,
+			adopted: false,
+			durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
+			epoch: this.#asyncDeliveryEpoch,
+		};
+		return judge ? (this.#judgeAsyncResult(manager, job, receipt) ?? entry) : entry;
+	}
+
+	/** How the offer `receipt` ended once the session or the offer moved on; undefined while it may still be queued. */
+	#judgeAsyncResult(
+		manager: AsyncJobManagerApi,
+		job: AsyncJob,
+		receipt: AttemptReceipt,
+	): ResultDeliveryOutcome | undefined {
+		this.#refreshReselectedResultDelivery();
+		if (this.#isDisposed || this.isSessionTransitioning || !manager.isDeliveryCurrent(receipt)) {
+			return { kind: "declined", reason: "offer was revoked before enqueue" };
+		}
+		if (this.#passiveDeliveryClosed(job)) return { kind: "withdrawn", reason: CLOSED_ASYNC_DELIVERY };
+		return undefined;
+	}
+
+	/**
+	 * Queue `entry` and report how its offer ended: adopted once the yield queue took it, declined (or withdrawn,
+	 * for passive work an external host closed) when the queue dropped it first.
+	 */
+	async #enqueueAsyncResult(
+		manager: AsyncJobManagerApi,
+		kind: "async-result" | "passive-job-result",
+		entry: AsyncResultOffer,
+	): Promise<ResultDeliveryOutcome> {
+		try {
+			await this.yieldQueue.enqueueWithReceipt<AsyncResultOffer>(kind, entry);
+		} catch (error) {
+			if (!entry.adopted) {
+				if (entry.job && this.#passiveDeliveryClosed(entry.job)) {
+					return { kind: "withdrawn", reason: CLOSED_ASYNC_DELIVERY };
+				}
+				return { kind: "declined", reason: errorText(error) };
+			}
+			return { kind: "adopted" };
+		}
+		// The queue settled the entry as delivered without building it through its dispatcher: take the offer now.
+		if (!entry.adopted) {
+			const claim = manager.adoptDelivery(entry.receipt, ASYNC_RESULT_MESSAGE_TYPE);
+			if (!claim) return { kind: "declined", reason: "offer was revoked before delivery" };
+			manager.confirm(claim);
+		}
+		return { kind: "adopted" };
 	}
 
 	/**
 	 * A released `wake: "all"` wave queues one delivery per member; formatting each on its own could reorder them,
-	 * or split them across follow-ups when an artifact write outlasts the idle window. The first member to arrive
-	 * formats every member still owed and enqueues them together in registration order; the others take the
-	 * receipts it left them.
+	 * or split them across follow-ups when an artifact write outlasts the idle window. Custody offers every member in
+	 * one pass, so each member's offer is recorded before the first await. The first member to go on formats every
+	 * member with a current offer and enqueues them together in registration order; the others take the outcomes
+	 * it left them.
 	 */
-	async #deliverWave(manager: AsyncJobManagerApi, job: AsyncJob, text: string, epoch: number): Promise<void> {
-		// The release queues its members synchronously, so one microtask later every one of them is pending.
+	async #deliverWave(
+		manager: AsyncJobManagerApi,
+		job: AsyncJob,
+		text: string,
+		receipt: AttemptReceipt,
+	): Promise<ResultDeliveryOutcome> {
+		this.#waveOffers.set(job.id, { generation: job.generation, receipt, text, job });
 		await Promise.resolve();
 		const claimed = this.#waveClaims.get(job.id);
 		if (claimed) {
 			this.#waveClaims.delete(job.id);
-			if (claimed.generation === job.generation) return claimed.receipt;
+			if (claimed.attemptId === receipt.attemptId) return claimed.receipt;
 		}
-		if (this.#isDisposed) return;
-		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
-		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
-		// Job rows list in registration order; this member reads as the row its delivery carries.
-		const members = manager
-			.getAllJobs({ ownerId: job.ownerId })
-			.filter(
-				member =>
-					member.id === job.id ||
-					(member.deliveryGroup === job.deliveryGroup &&
-						this.#waveClaims.get(member.id)?.generation !== member.generation &&
-						this.#waveQueued.get(member.id) !== member.generation &&
-						manager.isDeliveryPending(member.id) &&
-						!manager.isDeliverySuppressed(member.id)),
+		const own = this.#waveOffers.get(job.id);
+		if (own?.receipt.attemptId === receipt.attemptId) this.#waveOffers.delete(job.id);
+		if (this.#isDisposed || !manager.isDeliveryCurrent(receipt)) {
+			return { kind: "declined", reason: "offer was revoked before enqueue" };
+		}
+		// Job rows list in registration order; a member whose row is gone keeps its offer's place at the end.
+		const order = new Map(manager.getAllJobs({ ownerId: job.ownerId }).map((row, index) => [row.id, index]));
+		const members = [{ generation: job.generation, receipt, text, job }];
+		for (const [id, offer] of this.#waveOffers) {
+			if (
+				offer.job.deliveryGroup !== job.deliveryGroup ||
+				this.#waveQueued.get(id) === offer.generation ||
+				!manager.isDeliveryCurrent(offer.receipt)
 			)
-			.map(member => (member.id === job.id ? job : member));
-		if (!members.includes(job)) members.unshift(job);
-		const receipts = members.map(member => {
-			const receipt = Promise.withResolvers<void>();
-			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
-			receipt.promise.catch(() => {});
-			if (member !== job)
-				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
-			return receipt;
+				continue;
+			this.#waveOffers.delete(id);
+			members.push(offer);
+		}
+		members.sort(
+			(a, b) =>
+				(order.get(a.job.id) ?? Number.POSITIVE_INFINITY) - (order.get(b.job.id) ?? Number.POSITIVE_INFINITY),
+		);
+		const outcomes = members.map(member => {
+			const outcome = Promise.withResolvers<ResultDeliveryOutcome>();
+			if (member.job !== job) {
+				this.#waveClaims.set(member.job.id, { attemptId: member.receipt.attemptId, receipt: outcome.promise });
+			}
+			return outcome;
 		});
 		const entries = await Promise.allSettled(
-			members.map(member => {
-				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
-				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch, false);
-			}),
+			members.map(member =>
+				this.#asyncResultEntry(manager, member.job.id, member.text, member.job, member.receipt, false),
+			),
 		);
-		// Receipts before `next` are settled or handed to the yield queue.
+		// Outcomes before `next` are settled or handed to the yield queue.
 		let next = 0;
 		try {
-			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
-			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
-			// or comes back when the watch ends, and the next batch collects them together.
+			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the
+			// wave. A member a `wait` watches without having consumed it declines every member; custody offers each
+			// again, and the watched one once its watch ends.
 			const deferred = members.some(
-				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+				member => manager.isDeliverySuppressed(member.job.id) && !manager.isJobResultConsumed(member.job.id),
 			);
 			for (; next < entries.length; next++) {
 				const settled = entries[next]!;
-				const index = next;
-				const { resolve, reject } = receipts[index]!;
+				const { resolve } = outcomes[next]!;
+				const member = members[next]!;
 				if (settled.status === "rejected") {
-					reject(settled.reason);
+					resolve({ kind: "failed", error: settled.reason });
+					continue;
+				}
+				if (deferred) {
+					resolve({ kind: "declined", reason: yieldQueueStaleMessage("async-result") });
 					continue;
 				}
 				const entry = settled.value;
-				if (deferred) {
-					reject(new Error(yieldQueueStaleMessage("async-result")));
+				const ended = "receipt" in entry ? this.#judgeAsyncResult(manager, member.job, member.receipt) : entry;
+				if (ended || !("receipt" in entry)) {
+					resolve(ended ?? { kind: "declined", reason: "offer was revoked before enqueue" });
 					continue;
 				}
-				if (!entry) {
-					resolve();
-					continue;
-				}
-				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
-				if (manager.isDeliverySuppressed(entry.jobId)) {
-					reject(new Error(yieldQueueStaleMessage("async-result")));
-					continue;
-				}
-				const generation = members[index]!.generation;
-				this.#waveQueued.set(entry.jobId, generation);
-				this.yieldQueue
-					.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+				this.#waveQueued.set(member.job.id, member.generation);
+				void this.#enqueueAsyncResult(manager, "async-result", entry)
 					.finally(() => {
-						if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
+						if (this.#waveQueued.get(member.job.id) === member.generation) this.#waveQueued.delete(member.job.id);
 					})
-					.then(resolve, reject);
-			}
-			// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
-			for (const member of members) {
-				const claim = this.#waveClaims.get(member.id);
-				if (claim?.generation !== member.generation) continue;
-				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
-					this.#waveClaims.delete(member.id);
+					.then(resolve);
 			}
 		} catch (error) {
-			// A manager read failed (a worker's RPC can time out): settle every receipt not yet handed off and drop its
-			// claim, so each of those members' deliveries retries instead of awaiting a batch that never finishes.
-			for (let index = next; index < members.length; index++) {
-				const receipt = receipts[index]!;
-				receipt.reject(error);
-				const memberId = members[index]!.id;
-				if (this.#waveClaims.get(memberId)?.receipt === receipt.promise) this.#waveClaims.delete(memberId);
-			}
+			// A manager read failed (a worker's RPC can time out): every member not yet handed off fails, so custody
+			// retries each instead of leaving a sibling waiting on a batch that never finishes.
+			for (let index = next; index < members.length; index++) outcomes[index]!.resolve({ kind: "failed", error });
 		}
-		return receipts[members.indexOf(job)]!.promise;
+		// A sibling whose own delivery never arrives leaves its claim; it carries its offer's attempt, so a later
+		// offer of the same result does not take it.
+		return outcomes[members.findIndex(member => member.job === job)]!.promise;
 	}
 
 	/**
@@ -10527,7 +10988,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const done = Promise.withResolvers<void>();
 		parent.childTail = done.promise;
 		const fromOutside = parent === this.#sessionTransitionRoot;
-		if (fromOutside) this.#queuedSessionTransitions++;
+		if (fromOutside) {
+			this.#queuedSessionTransitions++;
+			// Results wait for the conversation the transition settles on.
+			if (this.#resultAttachment) this.#freezeResultDelivery(this.#resultAttachment.binding);
+		}
 		const turn: SessionTransitionTurn = { parent, nested: new Set(), childTail: Promise.resolve(), released: false };
 		const turns = new Map(outerTurns);
 		turns.set(this, turn);
@@ -10540,7 +11005,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
 			} finally {
-				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
+				try {
+					this.#refreshResultDelivery();
+					if (this.#resultContinuations.size || this.#unprovedContinuations.size) {
+						await this.#reconcileResultContinuations();
+					}
+				} catch (error) {
+					logger.warn("Could not reattach result delivery after a session transition", {
+						error: errorText(error),
+					});
+				} finally {
+					void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
+				}
 			}
 		})();
 		if (!fromOutside) {
@@ -10560,7 +11036,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<void> {
 		while (turn.nested.size > 0) await Promise.allSettled(turn.nested);
 		turn.released = true;
-		if (fromOutside) this.#queuedSessionTransitions--;
+		if (fromOutside && --this.#queuedSessionTransitions === 0) {
+			for (const release of this.#resultTransitionFreezes.values()) release();
+			this.#resultTransitionFreezes.clear();
+		}
 		done.resolve();
 	}
 
@@ -10840,6 +11319,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
+		// Results still offered to this session go back to custody for the next session of their conversation.
+		this.#unregisterAsyncDeliverySink?.();
+		this.#unregisterAsyncDeliverySink = undefined;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -11249,6 +11731,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.close();
 		} catch (error) {
 			closeError = { error };
+		}
+		// A journal move or copy left pending settles once its writer is closed, or once a held close's send ends.
+		if (this.#resultContinuations.size || this.#unprovedContinuations.size) {
+			await this.#reconcileResultContinuations();
+			if (this.#resultContinuations.size || this.#unprovedContinuations.size) {
+				void this.sessionManager
+					.whenHeldTranscriptReleased()
+					?.then(() => this.#reconcileResultContinuations())
+					.catch(error => {
+						logger.warn("Could not reconcile result custody after releasing the held transcript", {
+							error: errorText(error),
+						});
+					});
+			}
 		}
 
 		// Release retained conversation memory. dispose() is terminal, and every
@@ -19310,6 +19806,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.proposeHeadRefresh();
 
 			this.#reseedCostGate();
+			this.#refreshResultDelivery();
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -19484,6 +19981,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 
 			this.#recordActivation();
+			this.#refreshResultDelivery();
 			// Emit session_switch event with reason "fork" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -22396,6 +22894,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#maintenance.resetColdCompactionState();
 
 			this.#reseedCostGate();
+			this.#refreshResultDelivery();
 			await this.#secrets.load(
 				branchReferences(this.sessionManager).secretIds,
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
@@ -22865,6 +23364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.sessionManager.getHeader() ?? undefined,
 						),
 					});
+					this.#continueResultJournal(previousSessionFile, true);
 					this.#restoreSamplingOverrides();
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
