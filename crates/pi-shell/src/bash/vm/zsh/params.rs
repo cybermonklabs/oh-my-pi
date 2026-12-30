@@ -919,9 +919,10 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 				p.scope = scope;
 			}
 			// `typeset -U path`: the array side of a special tie is unique,
-			// marked on the record of its scalar, which holds its value.
+			// marked on the record of its scalar, which holds its value (the
+			// special's, past a local hiding it).
 			if let Special::TiedArray(t) = sp
-				&& state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
+				&& state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
 					.is_some_and(|v| v.attrs.contains(Attrs::ZSH_UNIQUE))
 			{
 				p.flags = p.flags.with(PmFlags::UNIQUE);
@@ -1889,18 +1890,17 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 /// zsh `arrfixenv`: a new `PATH` empties the command hash table. On
 /// Windows a new `PATHEXT` changes which file a bare name runs, so it
 /// empties it too. Both stores of a scalar call this: the general one
-/// ([`store_param_assignment`]) and [`store_direct`]. A local that
-/// hides the special (`typeset -h PATH`) is an ordinary parameter of
-/// that name, and the search still reads the special the scope never
-/// changed: zsh 5.9 keeps a `hash` entry made before such a store.
+/// ([`store_param_assignment`]) and [`store_direct`]. A function's local
+/// that hides the special (`local -h PATH`) is an ordinary parameter,
+/// which no search reads ([`state::lookup_special`]): a store into it
+/// leaves the table, as zsh 5.9 does. A global `typeset -h PATH` is the
+/// special itself, and a store into it empties the table.
 fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
-	if name == b"PATH" || (ex.k.engine.config().platform == Platform::Windows && name == b"PATHEXT")
+	if (name == b"PATH"
+		|| (ex.k.engine.config().platform == Platform::Windows && name == b"PATHEXT"))
+		&& !state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)?
 	{
-		let hidden = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
-			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE));
-		if !hidden {
-			crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
-		}
+		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 	}
 	Ok(())
 }
@@ -2043,6 +2043,13 @@ fn create(ex: &mut Expander<'_, '_>, name: &[u8], flags: PmFlags) -> X<Param> {
 	// stays special: zsh reuses its node, so the assignment sets the scalar.
 	pm.special = specials::as_started(ex, specials::lookup(name), name)?
 		.filter(|s| s.is_plain() || matches!(s, Special::TiedArray(_)));
+	// An unset local hiding the special (`local -h PATH; unset PATH`): zsh
+	// reuses that ordinary parameter's node, so `PATH=$C` sets the local,
+	// which no command search reads ([`state::lookup_special`]).
+	if pm.special.is_some() && state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)? {
+		pm.special = None;
+		pm.flags = pm.flags.with(PmFlags::HIDE);
+	}
 	if let Some(sp @ Special::TiedArray(_)) = pm.special {
 		pm.flags = sp.flags().with(pm.flags.without(PmFlags::UNSET));
 	}
@@ -3806,17 +3813,20 @@ pub fn set_flags(
 		}
 		// `typeset ±U path`: the array side of a special tie, whose value its
 		// scalar's record holds, marks its uniqueness there (scoped with
-		// it, `local -U path`) and drops repeated entries now.
+		// it, `local -U path`) and drops repeated entries now. That is the
+		// special scalar itself, past a local hiding it.
 		if let Special::TiedArray(t) = sp {
 			let unique = flags.contains(PmFlags::UNIQUE);
 			let scalar = t.scalar().as_bytes();
-			if let Some(mut var) = state::lookup(&ex.k.root, ex.cx.store, ex.vp, scalar)?.cloned() {
+			if let Some(mut var) =
+				state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, scalar)?.cloned()
+			{
 				var.attrs = if unique {
 					var.attrs.with(Attrs::ZSH_UNIQUE)
 				} else {
 					var.attrs.without(Attrs::ZSH_UNIQUE)
 				};
-				state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var), Level::Dynamic);
+				state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var));
 			}
 			if unique {
 				store_param(ex, &pm)?;

@@ -1,11 +1,19 @@
 //! The shell on a Windows engine (`EngineConfig::platform`), run on any
 //! host: what `omp zsh` and the bash tool show a Windows user.
 
+use std::{
+	io,
+	sync::{Arc, Mutex},
+	task::{Context, Poll},
+};
+
 use bstr::BString;
 
 use crate::{
-	bash::{EngineConfig, ModeId, Platform, Script, ShellInit},
-	testkit::{FakeHost, Fault, Rig},
+	bash::{
+		EngineConfig, ExitStatus, ExtProc, ModeId, Platform, Script, ShellInit, Signal, SpawnSpec,
+	},
+	testkit::{FakeHost, Fault, MemFs, Rig},
 };
 
 /// Run `src` as zsh on a Windows engine with `env`; stdout and stderr.
@@ -373,10 +381,6 @@ fn async_commands_forked_before_and_after_a_trap_ignore_int() {
 /// is the same whether `INT` is ignored or not.
 #[test]
 fn an_asynchronous_bash_command_ignores_int_on_every_platform() {
-	use std::sync::{Arc, Mutex};
-
-	use crate::bash::{Signal, SpawnSpec};
-
 	let src = "( kill -INT $BASHPID; echo a1 ) & wait; echo done";
 	for platform in [Platform::Windows, Platform::Linux] {
 		let windows = platform == Platform::Windows;
@@ -393,5 +397,357 @@ fn an_asynchronous_bash_command_ignores_int_on_every_platform() {
 		rig.run(Script::command(b"( /x/p ) & wait".to_vec()), Fault::None);
 		let masks = seen.lock().unwrap().clone();
 		assert!(masks.len() == 1 && masks[0].contains(Signal::Int), "windows={windows}: {masks:?}");
+	}
+}
+
+/// An external that has exited 0 by the time it exists.
+struct Ran;
+
+impl ExtProc for Ran {
+	fn pid(&self) -> u32 {
+		79
+	}
+
+	fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<ExitStatus> {
+		Poll::Ready(ExitStatus::Exited(0))
+	}
+
+	fn signal(&mut self, _sig: Signal) -> io::Result<()> {
+		Ok(())
+	}
+
+	fn stop(&mut self) -> io::Result<()> {
+		Ok(())
+	}
+
+	fn cont(&mut self) -> io::Result<()> {
+		Ok(())
+	}
+}
+
+/// Files a command search chooses among: `p` in `/a`, `/b` and `/c`, a
+/// script `scr` in `/a` and `/b` that prints which one it is, and `a.exe`
+/// and `a.bat` in `/w`.
+fn search_fs() -> MemFs {
+	let fs = MemFs::new();
+	for d in ["a", "b", "c"] {
+		fs.add_file(&format!("/{d}/p"), format!("#!/bin/sh\necho {d}\n").as_bytes(), 0o755);
+	}
+	for d in ["a", "b"] {
+		fs.add_file(&format!("/{d}/scr"), format!("print sourced-{d}\n").as_bytes(), 0o644);
+	}
+	fs.add_file("/w/a.exe", b"MZ", 0o755);
+	fs.add_file("/w/a.bat", b"@echo bat\r\n", 0o755);
+	fs
+}
+
+/// Run `src` as zsh on a `platform` engine over `fs`: its stdout, and the
+/// file each external it started runs, in order.
+fn zsh_search(fs: &MemFs, platform: Platform, src: &str) -> (String, Vec<String>) {
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let files = Arc::clone(&seen);
+	let host =
+		FakeHost::new()
+			.with_fs(fs.clone())
+			.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+				files.lock().unwrap().push(spec.path.to_string());
+				Ok(Box::new(Ran) as Box<dyn ExtProc>)
+			}));
+	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..ShellInit::default() };
+	let cfg = EngineConfig { platform, ..EngineConfig::default() };
+	let mut rig = Rig::with_config(host, init, cfg);
+	rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+	let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+	let ran = seen.lock().unwrap().clone();
+	(out, ran)
+}
+
+/// The files a run started, as [`zsh_search`] lists them.
+fn files(names: &[&str]) -> Vec<String> {
+	names.iter().map(|&n| n.to_owned()).collect()
+}
+
+/// A command search reads the special `PATH`, past a zsh local that hides
+/// it (`local -h PATH`, an ordinary parameter): zsh 5.9 runs `$A/p` for
+/// `PATH=$A; f() { local -h PATH=$B; p; }; f; p` both times, and `f() {
+/// local -h PATH=$B; hash p; }; f; hash` lists `p=$A/p`. The engine read
+/// the hidden local, ran `$B/p` and kept `p=$B/p` hashed after the
+/// return, so the caller ran a program its own `PATH` does not name. The
+/// controls in the same shapes: a hidden `path` gives the same answers,
+/// and a local `PATH` (the special itself) runs `$B/p` inside and empties
+/// the table at the return.
+#[test]
+fn a_command_search_reads_past_a_hidden_zsh_local() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let hashed = |decl: &str| {
+			zsh_search(&fs, platform, &format!("PATH=/a; f() {{ local {decl}; hash p; }}; f; hash")).0
+		};
+		assert_eq!(hashed("-h PATH=/b"), "p=/a/p\n", "hidden PATH on {platform:?}");
+		assert_eq!(hashed("-h path=(/b)"), "p=/a/p\n", "control: hidden path on {platform:?}");
+		assert_eq!(hashed("PATH=/b"), "", "control: local PATH on {platform:?}");
+		let ran = |decl: &str| {
+			zsh_search(&fs, platform, &format!("PATH=/a; f() {{ local {decl}; p; }}; f; p")).1
+		};
+		assert_eq!(ran("-h PATH=/b"), files(&["/a/p", "/a/p"]), "hidden PATH on {platform:?}");
+		assert_eq!(ran("-h path=(/b)"), files(&["/a/p", "/a/p"]), "control: hidden path");
+		assert_eq!(ran("PATH=/b"), files(&["/b/p", "/a/p"]), "control: local PATH on {platform:?}");
+	}
+}
+
+/// Every command search reads past a zsh local that hides `PATH`, as zsh
+/// 5.9 does (each answer measured there with `PATH=$A`, `local -h
+/// PATH=$B` and the same files): `whence`, `type` and `command -v`, `=p`
+/// and the `:c` modifier, `$commands`, `.` of a script on the path, the
+/// `path` array, and `whence -a` over a two-directory `PATH`. The
+/// engine's answers named `$B`. The control for each: a local `PATH`, the
+/// special itself, which every search reads.
+#[test]
+fn every_command_search_reads_past_a_hidden_zsh_local() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			';'
+		} else {
+			':'
+		};
+		for (site, hidden, local) in [
+			("whence -p p", "/a/p\n", "/b/p\n"),
+			("type p", "p is /a/p\n", "p is /b/p\n"),
+			("command -v p", "/a/p\n", "/b/p\n"),
+			("print -r -- =p", "/a/p\n", "/b/p\n"),
+			("x=p; print -r -- ${x:c}", "/a/p\n", "/b/p\n"),
+			("print -r -- ${commands[p]}", "/a/p\n", "/b/p\n"),
+			(". scr", "sourced-a\n", "sourced-b\n"),
+			("print -r -- $path", "/a\n", "/b\n"),
+		] {
+			let run = |decl: &str| {
+				zsh_search(&fs, platform, &format!("PATH=/a; f() {{ local {decl}; {site}; }}; f")).0
+			};
+			assert_eq!(run("-h PATH=/b"), hidden, "{site} on {platform:?}");
+			assert_eq!(run("PATH=/b"), local, "control: {site} on {platform:?}");
+		}
+		let all = |decl: &str| {
+			let src = format!("PATH='/a{sep}/b'; f() {{ local {decl}; whence -a p; }}; f");
+			zsh_search(&fs, platform, &src).0
+		};
+		assert_eq!(all("-h PATH=/c"), "/a/p\n/b/p\n", "whence -a on {platform:?}");
+		assert_eq!(all("PATH=/c"), "/c/p\n", "control: whence -a on {platform:?}");
+	}
+}
+
+/// zsh's `path` is the special `PATH`'s array, under a local that hides
+/// `PATH` too: zsh 5.9 reads `${path[1]}` there as the caller's `$A`, and
+/// `path=($C)` and `unset path` change the caller's `PATH`, which keeps
+/// the change after the return (`$C`; unset, so `p` is not found). The
+/// engine read and changed the hidden local, and the change was gone at
+/// the return. `typeset -gU path` there marks the special too, so
+/// `path+=($A)` keeps one `$A` (zsh 5.9 prints `$A`; the engine marked the
+/// hidden local and printed `$A:$A`). The control: under a local `PATH`
+/// (the special itself) `path=($C)` changes that local, and the caller's
+/// `PATH` comes back.
+#[test]
+fn zsh_path_is_the_special_under_a_hidden_local() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let (out, _) = zsh_search(
+			&fs,
+			platform,
+			"PATH=/a; f() { local -h PATH=/q; print -r -- $PATH ${path[1]}; }; f",
+		);
+		assert_eq!(out, "/q /a\n", "read on {platform:?}");
+		let set = |decl: &str| {
+			let src =
+				format!("PATH=/a; f() {{ local {decl}; path=(/c); p; }}; f; p; print -r -- $PATH");
+			zsh_search(&fs, platform, &src)
+		};
+		assert_eq!(set("-h PATH=/q"), ("/c\n".into(), files(&["/c/p", "/c/p"])), "{platform:?}");
+		assert_eq!(
+			set("PATH=/q"),
+			("/a\n".into(), files(&["/c/p", "/a/p"])),
+			"control: {platform:?}"
+		);
+		let (out, ran) = zsh_search(
+			&fs,
+			platform,
+			"PATH=/a; hash p=/b/p; f() { local -h PATH=/q; unset path; }; f; print -r -- \
+			 ${PATH-unset}; hash; p",
+		);
+		assert_eq!((out.as_str(), ran.len()), ("unset\n", 0), "unset path on {platform:?}");
+		let (out, _) = zsh_search(
+			&fs,
+			platform,
+			"PATH=/a; f() { local -h PATH=/b; typeset -gU path; path+=(/a); }; f; print -r -- $PATH",
+		);
+		assert_eq!(out, "/a\n", "typeset -gU path on {platform:?}");
+	}
+}
+
+/// zsh 5.9 makes a local whose name's visible parameter is no special an
+/// ordinary parameter (`typeset_single` makes a new special only over a
+/// special without `PM_HIDE`): under a function's `local -h PATH`, or
+/// after `typeset -h PATH` at the top level, a called function's `local
+/// PATH=$C` changes no search and its return keeps the hash table, and an
+/// unset hidden local assigned again stays ordinary. zsh runs the `hash`
+/// pin `$B/p`, or `$A/p` with no pin, in each. The engine made the
+/// special local, ran `$C/p` and dropped the pin. The controls: the same
+/// without `-h`, and `typeset +h PATH=$C` over the top-level mark (zsh
+/// makes the special local).
+#[test]
+fn a_local_under_a_hidden_zsh_path_is_ordinary() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, src);
+		let nested = |outer: &str| {
+			run(&format!(
+				"PATH=/a; hash p=/b/p; g() {{ local PATH=/c; }}; f() {{ local {outer}; g; }}; f; hash"
+			))
+			.0
+		};
+		assert_eq!(nested("-h PATH=/q"), "p=/b/p\n", "nested under -h on {platform:?}");
+		assert_eq!(nested("FOO=1"), "", "control: nested under FOO on {platform:?}");
+		let (_, ran) = run("PATH=/a; g() { local PATH=/c; p; }; f() { local -h PATH=/q; g; }; f; p");
+		assert_eq!(ran, files(&["/a/p", "/a/p"]), "search under nested on {platform:?}");
+		let top = |decl: &str| {
+			run(&format!("PATH=/a; typeset -h PATH; hash p=/b/p; f() {{ {decl}; p; }}; f; p")).1
+		};
+		assert_eq!(top("local PATH=/c"), files(&["/b/p", "/b/p"]), "top-level -h on {platform:?}");
+		assert_eq!(
+			top("typeset +h PATH=/c"),
+			files(&["/c/p", "/a/p"]),
+			"control: +h on {platform:?}"
+		);
+		let again = |decl: &str, name: &str, value: &str| {
+			let src = format!(
+				"PATH=/a; hash p=/b/p; f() {{ local {decl}; unset {name}; {name}={value}; p; }}; f; p"
+			);
+			run(&src).1
+		};
+		assert_eq!(again("-h PATH=/c", "PATH", "/c"), files(&["/b/p", "/b/p"]), "{platform:?}");
+		assert_eq!(again("-h path=(/c)", "path", "(/c)"), files(&["/b/p", "/b/p"]), "{platform:?}");
+		assert_eq!(
+			again("PATH=/c", "PATH", "/c"),
+			files(&["/c/p", "/a/p"]),
+			"control: local PATH on {platform:?}"
+		);
+	}
+}
+
+/// `typeset ±h` on an existing local changes neither an ordinary local
+/// into the special nor the special into an ordinary local, as in zsh
+/// 5.9: after `local -h PATH=$C; typeset +h PATH` the search still reads
+/// past the local (zsh runs the `hash` pin `$B/p` inside and after the
+/// return), and after `local PATH=$B; local -h PATH=$C` in one function
+/// the search reads that local (`$C/p`) and its return restores `$A`.
+/// Without the rule the first local became the special (the pin went at
+/// the return) and the second an ordinary one (the search read `$A`).
+/// The control: `typeset +h` of a local of another name keeps the pin.
+#[test]
+fn typeset_h_on_an_existing_zsh_local_keeps_its_kind() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, src).1;
+		assert_eq!(
+			run("PATH=/a; hash p=/b/p; f() { local -h PATH=/c; typeset +h PATH; p; }; f; p"),
+			files(&["/b/p", "/b/p"]),
+			"typeset +h on {platform:?}"
+		);
+		assert_eq!(
+			run("PATH=/a; f() { local PATH=/b; local -h PATH=/c; p; }; f; p"),
+			files(&["/c/p", "/a/p"]),
+			"local -h over a local PATH on {platform:?}"
+		);
+		assert_eq!(
+			run("PATH=/a; hash p=/b/p; f() { local -h FOO=1; typeset +h FOO; p; }; f; p"),
+			files(&["/b/p", "/b/p"]),
+			"control: typeset +h FOO on {platform:?}"
+		);
+	}
+}
+
+/// `typeset -h PATH` at the top level marks the global special, which
+/// stays special: zsh 5.9 empties the command hash table at an assignment
+/// after it, lists nothing for `PATH=$A; typeset -h PATH; hash p=/x/p;
+/// PATH=$B; hash` or for `hash p=/x/p; typeset -h PATH=$B; hash`, and
+/// searches `$B` after `typeset -h PATH=$B`. The engine read the mark as a
+/// function's hidden local and kept the pin. The controls: the same
+/// without `typeset -h` lists nothing, and a function's `local -h PATH`
+/// keeps the pin.
+#[test]
+fn a_top_level_hide_mark_keeps_path_assignments_emptying_the_hash_table() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, src).0;
+		let listed = |src: &str| run(src).matches("/x/p").count();
+		assert_eq!(listed("PATH=/a; typeset -h PATH; hash p=/x/p; PATH=/b; hash"), 0, "{platform:?}");
+		assert_eq!(listed("PATH=/a; hash p=/x/p; typeset -h PATH=/b; hash"), 0, "{platform:?}");
+		assert_eq!(run("PATH=/a; typeset -h PATH=/b; whence -p p"), "/b/p\n", "{platform:?}");
+		assert_eq!(listed("PATH=/a; hash p=/x/p; PATH=/b; hash"), 0, "control: {platform:?}");
+		assert_eq!(
+			listed("PATH=/a; f() { local -h PATH=/q; hash p=/x/p; PATH=/b; hash; }; f"),
+			1,
+			"control: a function's hidden local on {platform:?}"
+		);
+	}
+}
+
+/// On a Windows engine a command search reads the `PATHEXT` a zsh local
+/// hides (`local -h PATHEXT`), as it reads the `PATH` one hides (zsh has
+/// no `PATHEXT` and no Windows build to measure; the rule is the one zsh
+/// 5.9 applies to `PATH`): with `PATHEXT=.EXE` outside, `hash a` inside
+/// hashes `a.exe`, and after the return no entry names `a.bat`. The engine
+/// hashed `a.bat` inside and kept it. The control: a plain `local
+/// PATHEXT=.BAT` hashes `a.bat` inside and empties the table at the
+/// return.
+#[test]
+fn a_command_search_reads_past_a_hidden_zsh_local_pathext_on_windows() {
+	let fs = search_fs();
+	let run = |decl: &str| {
+		let src = format!(
+			"PATH=/w; PATHEXT=.EXE; f() {{ local {decl}; hash a; hash; }}; f; print -- --; hash"
+		);
+		zsh_search(&fs, Platform::Windows, &src).0
+	};
+	assert_eq!(run("-h PATHEXT=.BAT"), "a=/w/a.exe\n--\na=/w/a.exe\n");
+	assert_eq!(run("PATHEXT=.BAT"), "a=/w/a.bat\n--\n", "control: local PATHEXT");
+}
+
+/// zsh 5.9 empties the command hash table when `private` refuses `PATH`
+/// (`can't change scope of existing param`): `hash p=$B/p; f() { private
+/// PATH=$C; }; f; p` runs `$A/p`. The engine kept the pin. The control: a
+/// `private` of another name keeps it.
+#[test]
+fn a_refused_private_path_empties_the_hash_table() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |decl: &str| {
+			let src = format!(
+				"zmodload zsh/param/private; PATH=/a; hash p=/b/p; f() {{ private {decl}; }}; f; hash"
+			);
+			run_on(ModeId::Zsh, platform, &src)
+		};
+		assert_eq!(run("PATH=/c"), "", "private PATH on {platform:?}");
+		assert_eq!(run("FOO=1"), "p=/b/p\n", "control: private FOO on {platform:?}");
+	}
+}
+
+/// bash 5.2.37 empties the command hash table at `local PATH` and
+/// `declare PATH` without a value (`stupidly_hack_special_variables` runs
+/// for every name `declare` handles): after `hash -p $B/p p`, `f() { local
+/// PATH; p; }` finds no `p`. The engine ran the pin. The controls:
+/// `export PATH` and `readonly PATH`, which bash 5.2.37 lets keep the pin,
+/// and a local of another name.
+#[test]
+fn a_bash_declaration_of_path_without_a_value_empties_the_hash_table() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |decl: &str| {
+			let src =
+				format!("PATH=/a; hash -p /b/p p; f() {{ {decl}; hash -t p; echo \"[$?]\"; }}; f");
+			run_on(ModeId::Bash, platform, &src)
+		};
+		assert_eq!(run("local PATH"), "[1]\n", "local PATH on {platform:?}");
+		assert_eq!(run("declare PATH"), "[1]\n", "declare PATH on {platform:?}");
+		assert_eq!(run("export PATH"), "/b/p\n[0]\n", "control: export PATH on {platform:?}");
+		assert_eq!(run("readonly PATH"), "/b/p\n[0]\n", "control: readonly PATH on {platform:?}");
+		assert_eq!(run("local FOO"), "/b/p\n[0]\n", "control: local FOO on {platform:?}");
 	}
 }

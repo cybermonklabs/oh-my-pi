@@ -1102,8 +1102,12 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			scalar(BString::from(eval_context(ex.vp).join(&b":"[..])))
 		},
 		Special::TiedArray(t) => {
-			// The array side is unset with its scalar (`unset MANPATH`).
-			let Some(v) = state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())? else {
+			// The array side is unset with its scalar (`unset MANPATH`). It
+			// shows the special scalar itself, past a local hiding it: in
+			// zsh 5.9 `local -h PATH=/q; print $path` prints the caller's.
+			let Some(v) =
+				state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
+			else {
 				return Ok(None);
 			};
 			let sep = t.separator(ex.k.engine.config().platform);
@@ -1414,6 +1418,25 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 	out
 }
 
+/// The directories a command search reads: zsh's `path` array, the
+/// special `PATH` split at its separator, past a local hiding it
+/// ([`state::lookup_special`]); none when `PATH` is unset or empty. Raw,
+/// as [`super::params::getaparam`] returns them.
+///
+/// # Errors
+/// A store failure.
+pub fn search_dirs(ex: &mut Expander<'_, '_>) -> X<Vec<BString>> {
+	let sep = Tie::Path.separator(ex.k.engine.config().platform);
+	Ok(
+		match state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+			.and_then(|v| v.as_scalar())
+		{
+			Some(s) if !s.is_empty() => s.split(|&c| c == sep).map(BString::from).collect(),
+			_ => Vec::new(),
+		},
+	)
+}
+
 /// zsh `fillcmdnamtable` (`hashdir` of each directory of `$path` not
 /// checked yet): every entry of every absolute directory of `$PATH`
 /// (only executable plain files under `HASH_EXECUTABLES_ONLY`) not in the
@@ -1430,7 +1453,7 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 		fsprobe::FsReq,
 		proc::{Atom, Probe},
 	};
-	let path = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+	let path = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 		.and_then(|v| v.as_scalar().map(BString::from))
 		.unwrap_or_default();
 	if matches!(
@@ -1723,17 +1746,15 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 		Special::TiedArray(t) => {
 			let sep = t.separator(ex.k.engine.config().platform);
 			let joined = BString::from(as_array(value).join(&[sep][..]));
-			let attrs = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
+			// The special scalar itself, past a local hiding it: zsh 5.9's
+			// `local -h PATH=/q; path=($C)` sets the caller's `PATH`, which
+			// keeps `$C` after the function returns.
+			let name = t.scalar().as_bytes();
+			let attrs = state::lookup_special_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
 				.map_or(crate::bash::store::Attrs::NONE, |v| v.attrs)
 				.without(crate::bash::store::Attrs::INVISIBLE);
-			state::store_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				Some(state::Var::scalar(joined, attrs)),
-				state::Level::Dynamic,
-			);
+			let var = state::Var::scalar(joined, attrs);
+			state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
 			// zsh `arrfixenv`: a new `path` empties the command hash table.
 			if t.scalar() == "PATH" {
 				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
@@ -1970,8 +1991,9 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			Ok(())
 		},
 		Special::TiedArray(t) => {
-			let keeps = state::UnsetKeeps::AllScoped;
-			state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes(), keeps);
+			// The special scalar itself, past a local hiding it (zsh 5.9:
+			// `local -h PATH=/q; unset path` leaves the caller's unset).
+			state::unset_special(&mut ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes());
 			// zsh `arrfixenv`: `unset PATH`, and `unset path` with it,
 			// empty the command hash table, as an assignment to either
 			// does. zsh 5.9 runs no pinned command after the unset.

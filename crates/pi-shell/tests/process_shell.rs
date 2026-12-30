@@ -519,3 +519,55 @@ fn a_run_reaches_its_program_by_a_relative_path_from_another_directory() {
 		.go();
 	assert_eq!((linked.stdout.as_slice(), linked.end()), (&b"ok\n"[..], Some(Exit(0))));
 }
+
+/// zsh 5.9 runs the program the special `PATH` names, past a function's
+/// local that hides it (`local -h PATH`, an ordinary parameter), and a
+/// scope that binds only an ordinary local of that name keeps the `hash`
+/// pins. Three directories hold a `pinprobe` that prints `search`,
+/// `pinned` or `third`, and each script below prints in zsh 5.9 what it
+/// expects. obash, a real process starting real programs, ran `third`,
+/// the hidden local's, and dropped the pin. The control: a local `PATH`,
+/// the special itself, runs `third` inside and `search` after the return.
+#[test]
+fn a_hidden_zsh_local_path_runs_the_callers_program() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let dir = tempfile::tempdir().expect("probe directories");
+	for (name, word) in [("A", "search"), ("B", "pinned"), ("C", "third")] {
+		let sub = dir.path().join(name);
+		fs::create_dir(&sub).expect("probe directory");
+		let probe = sub.join("pinprobe");
+		fs::write(&probe, format!("#!/bin/sh\nprintf '%s\\n' {word}\n")).expect("probe file");
+		fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("probe mode");
+	}
+	let run = |body: &str| {
+		let script = format!("PATH=$A\n{body}\n");
+		let out = Run::script(env!("CARGO_BIN_EXE_obash"), "zsh", script)
+			.env("A", dir.path().join("A"))
+			.env("B", dir.path().join("B"))
+			.env("C", dir.path().join("C"))
+			.go();
+		assert_eq!(out.code, Some(0), "{body}: {out:?}");
+		String::from_utf8_lossy(&out.stdout).into_owned()
+	};
+	let pin = "hash pinprobe=$B/pinprobe";
+	assert_eq!(run("f() { local -h PATH=$C; pinprobe; }; f; pinprobe"), "search\nsearch\n");
+	assert_eq!(
+		run(&format!(
+			"g() {{ local PATH=$C; pinprobe; }}; f() {{ local -h PATH=$C; {pin}; g; pinprobe; }}; f; \
+			 pinprobe"
+		)),
+		"pinned\npinned\npinned\n"
+	);
+	assert_eq!(
+		run(&format!(
+			"{pin}; f() {{ local -h PATH=$C; unset PATH; PATH=$C; pinprobe; }}; f; pinprobe"
+		)),
+		"pinned\npinned\n"
+	);
+	assert_eq!(
+		run(&format!("{pin}; f() {{ local PATH=$C; pinprobe; }}; f; pinprobe")),
+		"third\nsearch\n",
+		"control: a local PATH"
+	);
+}

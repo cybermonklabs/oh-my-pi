@@ -73,7 +73,9 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		let search = match search_arg {
 			Some(p) if p.is_empty() => Some(BString::from(".")),
 			Some(p) => Some(p.clone()),
-			None if ctx.option(OptId::Sourcepath)? => Some(ctx.scalar(b"PATH")?.unwrap_or_default()),
+			None if ctx.option(OptId::Sourcepath)? => {
+				Some(ctx.search_scalar(b"PATH")?.unwrap_or_default())
+			},
 			None => None,
 		};
 		if let Some(search) = search {
@@ -216,7 +218,7 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			}
 		}
 	} else if path.is_none() {
-		let search = ctx.scalar(b"PATH")?.unwrap_or_default();
+		let search = ctx.search_scalar(b"PATH")?.unwrap_or_default();
 		let separator = crate::bash::vm::probe::path_separator(ctx.k.engine.config().platform);
 		for dir in search.split(|&c| c == separator) {
 			let cand = if dir.is_empty() || dir == b"." {

@@ -2895,6 +2895,17 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 					super::emit_assignment(ctx.k, ctx.cx, ctx.vp, name, level);
 				}
 				propagate_temp(ctx, name, kind, on, level);
+				// bash's `stupidly_hack_special_variables` runs for a name
+				// `declare`, `typeset` or `local` gives no value too: bash
+				// 5.2.37 drops a `hash -p` pin at `local PATH` and at
+				// `declare PATH`, while `export PATH` and `readonly PATH`
+				// keep it.
+				if !matches!(kind, DeclareKind::Readonly | DeclareKind::Export)
+					&& let Err(d) = flush_search_hash(ctx.k, ctx.cx, ctx.vp, name)
+				{
+					ctx.err(d);
+					status = 1;
+				}
 			},
 			Some(value) if on.contains(Attrs::NAMEREF) && index.is_none() => {
 				// `declare -n ref=target`: the reference itself, never its

@@ -850,6 +850,23 @@ fn typeset_single(
 			}
 			flags &= !off;
 		}
+		// On a local of a special's name the hide mark tells an ordinary
+		// parameter from the special ([`state::lookup_special`]), and
+		// `typeset ±h` on an existing local changes neither into the other:
+		// zsh 5.9 keeps `local -h PATH=$B; typeset +h PATH` ordinary (the
+		// search reads the caller's `$A`), and `local PATH=$B; local -h
+		// PATH=$C` the special (the search reads `$C`). A module's special
+		// keeps `±h` ([`params::set_flags`]).
+		if pm.scope.is_some()
+			&& pm.special.is_none_or(|s| s.module().is_none())
+			&& crate::bash::vm::zsh::specials::lookup(pname).is_some()
+		{
+			if pm.special.is_none() && pmf & PM_HIDE != 0 {
+				flags |= PM_HIDE;
+			} else if pm.special.is_some() {
+				flags &= !PM_HIDE;
+			}
+		}
 		let Ok(width) = setwidth(ctx, ts.ops, on, pm.width, false) else {
 			return Ok(Single::Fail);
 		};
@@ -986,6 +1003,24 @@ fn typeset_single(
 	let mut flags = on & !(PM_READONLY | PM_LOCAL);
 	if ts.unset && !value_given(&value) {
 		flags |= PM_DEFAULTED;
+	}
+	// zsh makes a local whose name's visible parameter is no special (a
+	// local hiding it, `local -h PATH`, or the special hidden at the top
+	// level, `typeset -h PATH`) an ordinary parameter, not the special:
+	// zsh 5.9 runs the caller's `$A/p` and keeps a `hash` pin for
+	// `g() { local PATH=$C; p; }; f() { local -h PATH=/q; g; }`. Here an
+	// ordinary local of a special's name carries the hide mark, which the
+	// command search reads past ([`state::lookup_special`]). `typeset +h`
+	// of the special hidden at the top level makes the special local.
+	if on & PM_LOCAL != 0
+		&& !newspecial
+		&& crate::bash::vm::zsh::specials::lookup(pname).is_some()
+		&& pm.as_ref().is_some_and(|p| {
+			p.special.is_none()
+				&& p.flags.contains(PmFlags::HIDE)
+				&& !(off & PM_HIDE != 0 && p.scope.is_none())
+		}) {
+		flags |= PM_HIDE;
 	}
 	let readonly_on = on & PM_READONLY;
 	let array_param = pm_type(flags) & (PM_ARRAY | PM_HASHED) != 0;

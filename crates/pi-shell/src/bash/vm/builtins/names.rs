@@ -335,7 +335,7 @@ fn search_path(ctx: &mut Ctx<'_, '_>, std_path: bool) -> Result<BString, Need> {
 	if std_path {
 		return Ok(BString::from(probe::standard_path(ctx.k.engine.config().platform)));
 	}
-	Ok(ctx.scalar(b"PATH")?.unwrap_or_default())
+	Ok(ctx.search_scalar(b"PATH")?.unwrap_or_default())
 }
 
 /// Every meaning of `name` (`all`) or the first one; `path_only` skips
@@ -859,7 +859,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if name.contains(&b'/') {
 			continue;
 		}
-		let path = ctx.scalar(b"PATH")?.unwrap_or_default();
+		let path = ctx.search_scalar(b"PATH")?.unwrap_or_default();
 		if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.clone(), path })? {
 			ctx.store_record(
 				KeyBuf::CmdHash(name.clone()),
