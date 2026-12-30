@@ -24,14 +24,8 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
-<<<<<<< HEAD
 import { unsavedModelPresetWarning } from "../../config/model-presets";
-||||||| 571236a1085b
-import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
-=======
-import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { formatModelStringWithRouting } from "../../config/model-resolver";
->>>>>>> 0937feb22ad2
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -53,13 +47,9 @@ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
-<<<<<<< HEAD
-import type { WorkingSpec } from "../../ui/dock";
-||||||| 571236a1085b
-=======
 import type { TranscriptEntryLike } from "../../session/transcript/transcript-entry";
 import type { TranscriptBlock } from "../../ui/shell";
->>>>>>> 0937feb22ad2
+import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod } from "../../session/compaction/presentation";
@@ -95,17 +85,11 @@ import {
 	runSessionWorktreeHook,
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
-<<<<<<< HEAD
-||||||| 571236a1085b
-import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
-=======
 import {
 	assertSessionsOnDisk,
 	SessionStorageUnsupportedError,
 	STATS_DISK_ONLY_REASON,
 } from "../../session/session-storage-config";
-import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
->>>>>>> 0937feb22ad2
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
@@ -150,15 +134,7 @@ import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
-<<<<<<< HEAD
-import { cfgTerminalShowImages } from "../settings";
-||||||| 571236a1085b
-import { cfgTerminalShowImages } from "../settings";
-import { cfgProviderAppendOnlyContext } from "../../session/settings";
-=======
 import { cfgTerminalShowImages, cfgTuiScrollbackRows } from "../settings";
-import { cfgProviderAppendOnlyContext } from "../../session/settings";
->>>>>>> 0937feb22ad2
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
@@ -724,17 +700,11 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
-<<<<<<< HEAD
 		const session = this.ctx.commandSession();
 		if (!session) return;
-		const stats = session.getSessionStats();
-||||||| 571236a1085b
-		const stats = this.ctx.session.getSessionStats();
-=======
 		// A collab guest reads the host's replica; only the host scans its persisted subagents.
-		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
-		const stats = this.ctx.session.getSessionStats();
->>>>>>> 0937feb22ad2
+		if (!this.ctx.collabGuest) await session.hydratePersistedSubagents();
+		const stats = session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
 				? stats.premiumRequests
@@ -1247,24 +1217,7 @@ export class CommandController {
 		const backend = await resolveMemoryBackend(settings);
 
 		if (action === "view") {
-<<<<<<< HEAD
-			const payload = await backend.buildDeveloperInstructions(agentDir, cwd, settings, session);
-||||||| 571236a1085b
-			const payload = await backend.buildDeveloperInstructions(
-				agentDir,
-				this.ctx.sessionManager.getCwd(),
-				this.ctx.settings,
-				this.ctx.session,
-			);
-=======
-			const payload = await viewMemoryInstructions(
-				backend,
-				agentDir,
-				this.ctx.sessionManager.getCwd(),
-				this.ctx.settings,
-				this.ctx.session,
-			);
->>>>>>> 0937feb22ad2
+			const payload = await viewMemoryInstructions(backend, agentDir, cwd, settings, session);
 			if (!payload) {
 				this.ctx.showWarning("Memory payload is empty (memory backend off, disabled, or no memory available).");
 				return;
@@ -1275,18 +1228,11 @@ export class CommandController {
 
 		if (action === "reset" || action === "clear") {
 			try {
-<<<<<<< HEAD
 				await backend.clear(agentDir, cwd, session);
+				// The cleared recall must not go out again in a request whose context lost it.
+				await session.withdrawMemoryRecall();
 				// Cleared memory must leave the prompt now, even while the cache is warm.
 				await session.forceHeadFold();
-||||||| 571236a1085b
-				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				await this.ctx.session.refreshBaseSystemPrompt();
-=======
-				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				// The cleared recall must not go out again in a request whose context lost it.
-				await this.ctx.session.withdrawMemoryRecall();
->>>>>>> 0937feb22ad2
 				this.ctx.showStatus("Memory data cleared and system prompt refreshed.");
 			} catch (error) {
 				this.ctx.showError(`Memory clear failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1617,15 +1563,7 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
-<<<<<<< HEAD
-		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
-		this.ctx.resetTranscript();
-||||||| 571236a1085b
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
-=======
-		this.ctx.replaceResetDisplay();
->>>>>>> 0937feb22ad2
+		this.ctx.replaceResetDisplay({ sessionReplaced: true });
 
 		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
@@ -1660,24 +1598,13 @@ export class CommandController {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
 			return;
 		}
-<<<<<<< HEAD
 		// Drop the rendered transcript so the UI matches the now-empty model
 		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
 		// the session id, title, and transcript file all survive).
 		this.ctx.eventController.resetTranscriptAnchors();
-||||||| 571236a1085b
-		// Drop the rendered transcript so the UI matches the now-empty model
-		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
-		// the session id, title, and transcript file all survive).
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
-=======
-		this.ctx.replaceResetDisplay();
->>>>>>> 0937feb22ad2
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+		this.ctx.replaceResetDisplay();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
 		this.ctx.present(() =>
 			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),
@@ -1900,12 +1827,6 @@ export class CommandController {
 	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
 	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
-<<<<<<< HEAD
-||||||| 571236a1085b
-		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
-=======
-		if (!(await this.ctx.sessionManager.isSessionOnDisk())) return "the current session has not been persisted yet";
->>>>>>> 0937feb22ad2
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		let forked: TernForked;
 		try {
@@ -2552,28 +2473,12 @@ export class CommandController {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
-<<<<<<< HEAD
-		const options =
-			baseOptions || effectiveMode || readerModel
-				? {
-						...baseOptions,
-						mode: effectiveMode,
-						readerModel: readerModel ?? baseOptions?.readerModel,
-					}
-				: undefined;
-||||||| 571236a1085b
-		const options =
-			baseOptions || effectiveMode || readerModel
-				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
-				: undefined;
-=======
 		const options = {
 			...baseOptions,
 			...(effectiveMode ? { mode: effectiveMode } : {}),
 			...(readerModel ? { readerModel } : {}),
 			...(origin ? { origin } : {}),
 		};
->>>>>>> 0937feb22ad2
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
 		if (

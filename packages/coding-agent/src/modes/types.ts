@@ -41,16 +41,8 @@ import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
-<<<<<<< HEAD
-import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
-import type { CompactMode, ShakeMode } from "../session/compaction";
-||||||| 571236a1085b
-import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
-import type { CompactMode } from "../session/compact-modes";
-=======
 import type { DroppedPrompt, InputOrigin, PromptFollowUp } from "../session/agent-session-types";
-import type { CompactMode } from "../session/compact-modes";
->>>>>>> 899836acd5f0
+import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -59,13 +51,7 @@ import type { SessionContext } from "../session/session-context";
 import type { ModelFallbackOf } from "../session/session-entries";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
-<<<<<<< HEAD
-||||||| 571236a1085b
-import type { ShakeMode } from "../session/shake-types";
-=======
 import type { RefreshSkillsOptions } from "../session/session-tools";
-import type { ShakeMode } from "../session/shake-types";
->>>>>>> 899836acd5f0
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
@@ -463,7 +449,6 @@ export interface RenderInitialMessagesOptions {
 	 */
 	renew?: boolean;
 	/**
-<<<<<<< HEAD
 	 * A focus change ({@link InteractiveModeContext.focusAgentSession} and back): the view's events
 	 * wait behind the rebuild, so it yields to input even while the session streams. Leaving the
 	 * view {@link InteractiveModeContext.parkView} took parks its blocks. A valid cursor catches up
@@ -472,16 +457,9 @@ export interface RenderInitialMessagesOptions {
 	 */
 	focus?: boolean;
 	/**
-	 * Called synchronously, once, with the session context the committed transcript was built from.
-	 * Not called when a newer replay supersedes this one.
-||||||| 571236a1085b
-	 * Called synchronously, once, with the session context the committed transcript was built from.
-	 * Not called when a newer replay supersedes this one.
-=======
 	 * Called synchronously, once, with the session context the committed transcript was built from
 	 * and how many of the session's entries it read. Not called when a newer replay supersedes
 	 * this one.
->>>>>>> 899836acd5f0
 	 */
 	onCommit?: (context: SessionContext, entriesRead: number) => void;
 }
@@ -860,20 +838,12 @@ export interface InteractiveModeContext {
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
-<<<<<<< HEAD
-	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
-||||||| 571236a1085b
-	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
-	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
-=======
 	 * The stored messages above the transcript shown under `display.historyReplayMessages`, read from the session;
 	 * empty while the transcript shows the whole history.
 	 */
 	historyBeforeTranscript(): readonly AgentMessage[];
 	/**
-	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
-	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
->>>>>>> 899836acd5f0
+	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -907,8 +877,12 @@ export interface InteractiveModeContext {
 	flushPendingCommandOutput(): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
-	/** Replays the reset conversation while retaining only its live command presentations. */
-	replaceResetDisplay(): void;
+	/**
+	 * Replays the reset conversation while retaining only its live command presentations. `sessionReplaced`
+	 * (the main session is a different one now) also drops the old run's status and progress, as
+	 * {@link clearTransientSessionUi} does.
+	 */
+	replaceResetDisplay(options?: { sessionReplaced?: boolean }): void;
 	showStatus(message: string, options?: ShowStatusOptions): void;
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
