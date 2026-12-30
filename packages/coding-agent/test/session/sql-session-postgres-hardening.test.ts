@@ -11,6 +11,7 @@
  * second against PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names one.
  */
 import { describe, expect, it } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
@@ -484,6 +485,13 @@ function sessionPath(db: LeaseDb): string {
 
 const pgUrl = process.env.OMP_TEST_SQL_POSTGRES_URL;
 
+/**
+ * This process's part of the databases, roles, tables and functions the cases below name on `pgUrl`'s server,
+ * which other test processes share: the pid, then 48 random bits. Two processes in different PID namespaces (a
+ * container and its host, or two containers) can hold one pid, and a role belongs to the whole server.
+ */
+const OWN = `${process.pid}_${randomBytes(6).toString("hex")}`;
+
 /** A database of its own, for one test, with a login that may use the store's tables there but not make objects. */
 interface NoCreateLogin extends AsyncDisposable {
 	readonly dir: TempDir;
@@ -504,8 +512,8 @@ let noCreateDatabases = 0;
  */
 async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateLogin> {
 	const n = noCreateDatabases++;
-	const database = `omp_nocreate_${process.pid}_${n}`;
-	const agent = `nocreate_agent_${process.pid}_${n}`;
+	const database = `omp_nocreate_${OWN}_${n}`;
+	const agent = `nocreate_agent_${OWN}_${n}`;
 	const admin = new SQL(pgUrl ?? "");
 	const dir = TempDir.createSync("@omp-sql-nocreate-");
 	const urlFor = (role: string): string => {
@@ -679,7 +687,7 @@ function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): s
 
 describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 	it("runs every statement the CLI's store and its driver send under the search_path lock, and sets no startup search_path", async () => {
-		const database = `omp_wire_${process.pid}`;
+		const database = `omp_wire_${OWN}`;
 		const admin = new SQL(pgUrl ?? "");
 		const dir = TempDir.createSync("@omp-sql-wire-");
 		const proxy = TcpProxy.for(pgUrl ?? "");
@@ -783,8 +791,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		// writes this case's log, and two workers planting them at once collide on the names.
 		await using scratch = await cliDatabase("postgres", pgUrl ?? "");
 		await using db = await openLeaseDb("postgres", scratch.dsn);
-		const attacker = `shadow_attacker_${process.pid}`;
-		const log = `public.shadow_log_${process.pid}`;
+		const attacker = `shadow_attacker_${OWN}`;
+		const log = `public.shadow_log_${OWN}`;
 		await db.sql(`CREATE TABLE ${log} (what TEXT)`);
 		await db.sql(`GRANT INSERT, SELECT ON ${log} TO PUBLIC`);
 		for (const statement of createLogin(attacker)) await db.sql(statement);
@@ -940,35 +948,35 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		opens?: true;
 	}
 	/** Another login, which plants a table of its own beside the store's. */
-	const planter = `planted_planter_${process.pid}`;
+	const planter = `planted_planter_${OWN}`;
 
 	/**
 	 * A function that records its call in the log, as the role it runs as, and warns: VOLATILE, so an IMMUTABLE
 	 * function that PostgreSQL requires (a partition key) can still write the log through it.
 	 */
 	const plantedLogger = (log: string) =>
-		`CREATE FUNCTION public.planted_logged_${process.pid}(what text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE WARNING 'planted % ran as %', what, current_user; INSERT INTO ${log} VALUES (what); RETURN what; END $$`;
+		`CREATE FUNCTION public.planted_logged_${OWN}(what text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE WARNING 'planted % ran as %', what, current_user; INSERT INTO ${log} VALUES (what); RETURN what; END $$`;
 	/** A partition key function: IMMUTABLE, as PostgreSQL requires, and logged. */
 	const plantedKey = (what: string) =>
-		`CREATE FUNCTION public.planted_key_${process.pid}(p text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM public.planted_logged_${process.pid}('${what}'); RETURN p; END $$`;
+		`CREATE FUNCTION public.planted_key_${OWN}(p text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM public.planted_logged_${OWN}('${what}'); RETURN p; END $$`;
 
 	const PLANTS: Plant[] = [
 		{
 			name: "a column of a type with a planted assignment cast",
 			// On acquired_at, which the claim only assigns: its insert reaches the cast.
 			statements: (db, log) => [
-				`CREATE TYPE public.planted_ts_${process.pid} AS (v bigint)`,
-				`CREATE FUNCTION public.planted_to_ts_${process.pid}(v bigint) RETURNS public.planted_ts_${process.pid} LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('cast'); RETURN ROW(v)::public.planted_ts_${process.pid}; END $$`,
-				`CREATE CAST (bigint AS public.planted_ts_${process.pid}) WITH FUNCTION public.planted_to_ts_${process.pid}(bigint) AS ASSIGNMENT`,
-				`ALTER TABLE ${db.leaseTable} ALTER COLUMN acquired_at TYPE public.planted_ts_${process.pid} USING ROW(acquired_at)::public.planted_ts_${process.pid}`,
+				`CREATE TYPE public.planted_ts_${OWN} AS (v bigint)`,
+				`CREATE FUNCTION public.planted_to_ts_${OWN}(v bigint) RETURNS public.planted_ts_${OWN} LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('cast'); RETURN ROW(v)::public.planted_ts_${OWN}; END $$`,
+				`CREATE CAST (bigint AS public.planted_ts_${OWN}) WITH FUNCTION public.planted_to_ts_${OWN}(bigint) AS ASSIGNMENT`,
+				`ALTER TABLE ${db.leaseTable} ALTER COLUMN acquired_at TYPE public.planted_ts_${OWN} USING ROW(acquired_at)::public.planted_ts_${OWN}`,
 			],
 			named: ["column acquired_at of type public.planted_ts_", "not bigint"],
 		},
 		{
 			name: "a trigger",
 			statements: (db, log) => [
-				`CREATE FUNCTION public.planted_trigger_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('trigger'); RETURN NEW; END $$`,
-				`CREATE TRIGGER planted BEFORE INSERT OR UPDATE ON ${db.table} FOR EACH ROW EXECUTE FUNCTION public.planted_trigger_${process.pid}()`,
+				`CREATE FUNCTION public.planted_trigger_${OWN}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('trigger'); RETURN NEW; END $$`,
+				`CREATE TRIGGER planted BEFORE INSERT OR UPDATE ON ${db.table} FOR EACH ROW EXECUTE FUNCTION public.planted_trigger_${OWN}()`,
 			],
 			named: ["trigger planted"],
 		},
@@ -982,11 +990,11 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		{
 			name: "a row-level security policy",
 			statements: (db, log) => [
-				`CREATE FUNCTION public.planted_policy_${process.pid}() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('policy'); RETURN true; END $$`,
+				`CREATE FUNCTION public.planted_policy_${OWN}() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('policy'); RETURN true; END $$`,
 				`ALTER TABLE ${db.leaseTable} ENABLE ROW LEVEL SECURITY`,
 				// The table's owner, and its members, bypass the policy unless it is forced.
 				`ALTER TABLE ${db.leaseTable} FORCE ROW LEVEL SECURITY`,
-				`CREATE POLICY planted ON ${db.leaseTable} USING (public.planted_policy_${process.pid}()) WITH CHECK (public.planted_policy_${process.pid}())`,
+				`CREATE POLICY planted ON ${db.leaseTable} USING (public.planted_policy_${OWN}()) WITH CHECK (public.planted_policy_${OWN}())`,
 			],
 			named: ["row-level security policy planted", "row-level security enabled"],
 		},
@@ -995,8 +1003,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			// A delete from the session table reaches the child's row, and its trigger.
 			statements: (db, log) => [
 				`CREATE TABLE ${db.table}_child () INHERITS (${db.table})`,
-				`CREATE FUNCTION public.planted_child_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('inheritance'); RETURN OLD; END $$`,
-				`CREATE TRIGGER planted BEFORE DELETE ON ${db.table}_child FOR EACH ROW EXECUTE FUNCTION public.planted_child_${process.pid}()`,
+				`CREATE FUNCTION public.planted_child_${OWN}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('inheritance'); RETURN OLD; END $$`,
+				`CREATE TRIGGER planted BEFORE DELETE ON ${db.table}_child FOR EACH ROW EXECUTE FUNCTION public.planted_child_${OWN}()`,
 				`INSERT INTO ${db.table}_child (path, content, mtime_ms, byte_len) VALUES ('${sessionPath(db)}', '', 0, 0)`,
 			],
 			named: ["has table", "_child inheriting from it"],
@@ -1007,32 +1015,32 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			statements: (db, log) => [
 				plantedLogger(log),
 				plantedKey("partition key"),
-				`CREATE TABLE public.planted_parted_${process.pid} (LIKE ${db.table}) PARTITION BY RANGE (public.planted_key_${process.pid}(path))`,
-				`ALTER TABLE public.planted_parted_${process.pid} ATTACH PARTITION ${db.table} FOR VALUES FROM (MINVALUE) TO (MAXVALUE)`,
+				`CREATE TABLE public.planted_parted_${OWN} (LIKE ${db.table}) PARTITION BY RANGE (public.planted_key_${OWN}(path))`,
+				`ALTER TABLE public.planted_parted_${OWN} ATTACH PARTITION ${db.table} FOR VALUES FROM (MINVALUE) TO (MAXVALUE)`,
 			],
-			named: ["is a partition of", `.planted_parted_${process.pid}`],
+			named: ["is a partition of", `.planted_parted_${OWN}`],
 		},
 		{
 			name: "a parent it inherits from",
 			statements: db => [
-				`CREATE TABLE public.planted_parent_${process.pid} (LIKE ${db.table})`,
-				`ALTER TABLE ${db.table} INHERIT public.planted_parent_${process.pid}`,
+				`CREATE TABLE public.planted_parent_${OWN} (LIKE ${db.table})`,
+				`ALTER TABLE ${db.table} INHERIT public.planted_parent_${OWN}`,
 			],
-			named: ["inherits from", `.planted_parent_${process.pid}`],
+			named: ["inherits from", `.planted_parent_${OWN}`],
 		},
 		{
 			name: "a foreign key of another login's table that references it, with a delete trigger",
 			// A delete from the session table fires the key's cascade on the other table, and so that table's trigger.
 			statements: (db, log) => [
 				plantedLogger(log),
-				`GRANT EXECUTE ON FUNCTION public.planted_logged_${process.pid}(text) TO PUBLIC`,
+				`GRANT EXECUTE ON FUNCTION public.planted_logged_${OWN}(text) TO PUBLIC`,
 				...createLogin(planter),
 				`GRANT USAGE, CREATE ON SCHEMA public TO ${planter}`,
 				`GRANT REFERENCES ON ${db.table} TO ${planter}`,
-				`SET ROLE ${planter}; CREATE TABLE public.planted_fkref_${process.pid} (path text REFERENCES ${db.table} (path) ON DELETE CASCADE); CREATE FUNCTION public.planted_fkref_trg_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM public.planted_logged_${process.pid}('referencing table trigger'); RETURN OLD; END $$; CREATE TRIGGER planted BEFORE DELETE ON public.planted_fkref_${process.pid} FOR EACH ROW EXECUTE FUNCTION public.planted_fkref_trg_${process.pid}(); RESET ROLE`,
+				`SET ROLE ${planter}; CREATE TABLE public.planted_fkref_${OWN} (path text REFERENCES ${db.table} (path) ON DELETE CASCADE); CREATE FUNCTION public.planted_fkref_trg_${OWN}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM public.planted_logged_${OWN}('referencing table trigger'); RETURN OLD; END $$; CREATE TRIGGER planted BEFORE DELETE ON public.planted_fkref_${OWN} FOR EACH ROW EXECUTE FUNCTION public.planted_fkref_trg_${OWN}(); RESET ROLE`,
 			],
 			afterWrite: db => [
-				`SET ROLE ${planter}; INSERT INTO public.planted_fkref_${process.pid} VALUES ($q$${sessionPath(db)}$q$); RESET ROLE`,
+				`SET ROLE ${planter}; INSERT INTO public.planted_fkref_${OWN} VALUES ($q$${sessionPath(db)}$q$); RESET ROLE`,
 			],
 			named: ["has a foreign key of table public.planted_fkref_", "referencing it"],
 		},
@@ -1042,8 +1050,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			statements: (_db, log) => [
 				plantedLogger(log),
 				plantedKey("unrelated partition key"),
-				`CREATE TABLE public.planted_parted_${process.pid} (path text) PARTITION BY RANGE (public.planted_key_${process.pid}(path))`,
-				`CREATE TABLE public.planted_other_${process.pid} PARTITION OF public.planted_parted_${process.pid} FOR VALUES FROM (MINVALUE) TO (MAXVALUE)`,
+				`CREATE TABLE public.planted_parted_${OWN} (path text) PARTITION BY RANGE (public.planted_key_${OWN}(path))`,
+				`CREATE TABLE public.planted_other_${OWN} PARTITION OF public.planted_parted_${OWN} FOR VALUES FROM (MINVALUE) TO (MAXVALUE)`,
 			],
 			named: [],
 			opens: true,
@@ -1053,10 +1061,10 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 	for (const plant of PLANTS) {
 		it(`${plant.opens ? "opens" : "refuses to open"} on tables with ${plant.name}, and runs none of its code`, async () => {
 			await using db = await openLeaseDb("postgres", pgUrl ?? "");
-			const log = `public.planted_log_${process.pid}`;
+			const log = `public.planted_log_${OWN}`;
 			// The store runs as a login with row access only, not as the scratch server's
 			// superuser, which no row-level security policy binds.
-			const storeRole = `planted_store_${process.pid}`;
+			const storeRole = `planted_store_${OWN}`;
 			await db.sql(`CREATE TABLE ${log} (what TEXT)`);
 			await db.sql(`GRANT INSERT ON ${log} TO PUBLIC`);
 			try {
@@ -1123,13 +1131,13 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table} CASCADE`,
 				);
 				await db.sql(
-					`DROP TABLE IF EXISTS public.planted_parted_${process.pid}, public.planted_parent_${process.pid}, public.planted_other_${process.pid}, public.planted_fkref_${process.pid} CASCADE`,
+					`DROP TABLE IF EXISTS public.planted_parted_${OWN}, public.planted_parent_${OWN}, public.planted_other_${OWN}, public.planted_fkref_${OWN} CASCADE`,
 				);
 				await db.sql(`DROP TABLE IF EXISTS ${log}`);
 				await db.sql(
-					`DROP FUNCTION IF EXISTS public.planted_to_ts_${process.pid}(bigint), public.planted_trigger_${process.pid}(), public.planted_policy_${process.pid}(), public.planted_child_${process.pid}(), public.planted_key_${process.pid}(text), public.planted_logged_${process.pid}(text), public.planted_fkref_trg_${process.pid}() CASCADE`,
+					`DROP FUNCTION IF EXISTS public.planted_to_ts_${OWN}(bigint), public.planted_trigger_${OWN}(), public.planted_policy_${OWN}(), public.planted_child_${OWN}(), public.planted_key_${OWN}(text), public.planted_logged_${OWN}(text), public.planted_fkref_trg_${OWN}() CASCADE`,
 				);
-				await db.sql(`DROP TYPE IF EXISTS public.planted_ts_${process.pid} CASCADE`);
+				await db.sql(`DROP TYPE IF EXISTS public.planted_ts_${OWN} CASCADE`);
 				for (const role of [storeRole, planter]) {
 					await db.sql(`DROP OWNED BY ${role}`).catch(() => undefined);
 					await db.sql(`DROP ROLE IF EXISTS ${role}`);

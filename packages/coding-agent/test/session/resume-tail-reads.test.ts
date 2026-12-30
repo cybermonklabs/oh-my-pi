@@ -66,7 +66,7 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
-import { reserveWrapped } from "./sql-session-lease-fixture";
+import { fixtureName, reserveWrapped } from "./sql-session-lease-fixture";
 import { raceAfterFirstChunk } from "./chunked-read-race";
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
@@ -322,11 +322,9 @@ class Counter {
 	}
 }
 
-let tableSeq = 0;
-
 /** One backend's store: a fresh table, the counter on its client, and the cleanup that drops the tables. */
 class Db {
-	readonly table = `omp_m6_reads_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly table = fixtureName("omp_m6_reads");
 	readonly client: InstanceType<typeof SQL>;
 	readonly counter = new Counter();
 	readonly #dir: TempDir | undefined;
@@ -1039,15 +1037,13 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 	}
 });
 
-let markSeq = 0;
-
 /**
  * A fresh table on `adapter`'s database, where the paired cases below store a session: `seed` writes `text` at
  * `file`, its first two lines whole and the rest in appends of just over 64 KiB; `open` gives a store of the table, and
  * `close` drops its tables.
  */
 async function reviewStore(adapter: SqlSessionStorageAdapter, url: string, root: string) {
-	const table = `omp_m6_marks_${process.pid}_${markSeq++}`;
+	const table = fixtureName("omp_m6_marks");
 	const client = new SQL(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
 	const wrapped = new Counter().wrap(client);
 	const open = () => SqlSessionStorage.create({ client: wrapped, table });

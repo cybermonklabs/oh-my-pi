@@ -38,6 +38,7 @@
  * closed=… error=…` before its assertions.
  */
 import { afterAll, beforeAll, describe, expect, test, vi } from "bun:test";
+import { randomBytes } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -221,7 +222,12 @@ function buildCases(): CaseSpec[] {
 }
 
 const CASES = buildCases();
-const SUFFIX = `${process.pid.toString(36)}${Date.now().toString(36)}`;
+/**
+ * This run's part of the role, database and table names below, on a server other test processes share: the pid and
+ * the clock in base 36, then 48 random bits, since two processes in different PID namespaces can hold one pid in
+ * one millisecond. `omp_left_<suffix>_<n>_leases_holder`, the longest name made from it, stays within 63 bytes.
+ */
+const SUFFIX = `${process.pid.toString(36)}${Date.now().toString(36)}${randomBytes(6).toString("hex")}`;
 const NORIGHTS_ROLE = `omp_left_${SUFFIX}_norights`;
 const READ_ONLY_LOGIN = `omp_left_${SUFFIX}_ro`;
 const READ_ONLY_DATABASE = `omp_left_${SUFFIX}_ro`;

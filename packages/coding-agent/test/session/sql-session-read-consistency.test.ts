@@ -34,7 +34,7 @@ import { SQL } from "bun";
 import { Longest, recordClient, recordStorage } from "../helpers/longest-value";
 import { raceAfterFirstChunk } from "./chunked-read-race";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
-import { reserveWrapped } from "./sql-session-lease-fixture";
+import { fixtureName, reserveWrapped } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -175,11 +175,9 @@ function longSession(id: string, cwd: string, bytes: number, tail: string): stri
 	return lines;
 }
 
-let tableSeq = 0;
-
 /** One backend's database: a fresh table name, and the cleanup that drops it. */
 class Db {
-	readonly table = `omp_read_consistency_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly table = fixtureName("omp_read_cons");
 	readonly client: SqlClient;
 	readonly #url: string;
 	readonly #dir: TempDir | undefined;

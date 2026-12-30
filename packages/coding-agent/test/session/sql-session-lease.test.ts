@@ -8,6 +8,7 @@
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it } from "bun:test";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -1413,7 +1414,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			"opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const role = `lease_agent_${process.pid}`;
+				const role = `lease_agent_${process.pid}_${randomBytes(6).toString("hex")}`;
 				const parts = `${db.table}_parts`;
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
@@ -1473,7 +1474,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			"opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const user = `lease_agent_${process.pid}`;
+				const user = `lease_agent_${process.pid}_${randomBytes(6).toString("hex")}`;
 				// The user is made for the host the server sees for this client (USER()'s host part), not '%': an
 				// account at a more specific host, such as MariaDB's anonymous ''@'localhost' that mariadb-install-db
 				// makes, outranks 'user'@'%' (MySQL manual, "Access Control, Stage 1: Connection Verification").

@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
-import { until } from "./sql-session-lease-fixture";
+import { fixtureName, until } from "./sql-session-lease-fixture";
 
 const primaryUrl = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const standbyUrl = process.env.OMP_TEST_SQL_POSTGRES_STANDBY_URL;
@@ -24,7 +24,7 @@ const IN_RECOVERY = "the PostgreSQL server is in recovery";
 
 describe.skipIf(!primaryUrl || !standbyUrl)("SqlSessionStorage on a PostgreSQL standby", () => {
 	it("refuses a store that claims sessions or makes tables on a server in recovery, naming it, and opens one that does neither", async () => {
-		const table = `sb_${process.pid}_${Date.now().toString(36)}`;
+		const table = fixtureName("sb");
 		const leaseTable = `${table}_leases`;
 		const primary = new SQL(primaryUrl ?? "", { max: 2 });
 		const standby = new SQL(standbyUrl ?? "", { max: 2 });

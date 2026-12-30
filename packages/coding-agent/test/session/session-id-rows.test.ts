@@ -12,6 +12,7 @@
  * login of the same database that may make roles.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { randomBytes } from "node:crypto";
 import type { SessionStorageIndexEntry } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { type SessionStorage, storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -819,7 +820,7 @@ describe("session id rows", () => {
 			await (await db.open({ claims: false })).drain();
 			await db.sql(`DROP TABLE ${ids}`);
 			const admin = new SQL(POSTGRES_ADMIN_URL ?? "");
-			const role = `id_rows_agent_${process.pid}`;
+			const role = `id_rows_agent_${process.pid}_${randomBytes(6).toString("hex")}`;
 			const tables = [db.table, `${db.table}_parts`, `${db.table}_blobs`, `${db.table}_refs`, db.leaseTable];
 			await admin.unsafe(`CREATE ROLE ${role} LOGIN`);
 			const url = new URL(db.dsn);
@@ -878,7 +879,8 @@ describe("session id rows", () => {
 			const ids = `${db.table}_ids`;
 			await (await db.open({ claims: false })).drain();
 			await db.sql(`DROP TABLE ${ids}`);
-			const user = `id_rows_agent_${process.pid}`;
+			// MySQL caps a user name at 32 characters.
+			const user = `id_rows_${process.pid}_${randomBytes(6).toString("hex")}`;
 			// For the host the server sees for this client: see sql-session-lease-fixture.ts.
 			const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
 			const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
