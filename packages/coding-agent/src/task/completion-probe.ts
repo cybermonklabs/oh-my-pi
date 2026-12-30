@@ -16,6 +16,7 @@
  * finishes, so without it the estimate stalls near 0% for minutes.
  */
 import { estimateTranscriptTokens, findTranscriptUsageAnchor } from "@oh-my-pi/pi-agent-core/compaction";
+import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import {
@@ -32,6 +33,7 @@ import type { Settings } from "../config/settings";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { promptTokensOf } from "../session/cache-warmer";
 import { completionRecord } from "../session/model-usage-journal";
 import { cfgTaskCompletionProbe } from "./settings";
 
@@ -51,31 +53,56 @@ const PROBE_MIN_CACHED_SHARE = 0.95;
 const PROBE_EXPIRY_MARGIN_MS = 30_000;
 
 /**
- * Whether a probe that asks `promptText` now would read at least {@link PROBE_MIN_CACHED_SHARE} of its prompt
- * from the cache. The cache holds what the agent's newest request read or wrote. The probe sends more: that
- * request's reply, everything after it (tool results), the reply still streaming (the text and thinking the
- * side turn preserves), the side-channel reminder and the question. Those are counted the way the
- * session counts its context: the provider's report for the request and reply, a local count for the rest.
+ * Prompt tokens a request left in the cache, read off its reply's usage; 0 when it reported no cache use. A
+ * reply that reports writes left what it read and wrote. One that reports reads but no writes left its whole
+ * prompt: OpenAI and Gemini report only what earlier requests cached, never what this one added (the session's
+ * side-turn check makes the same allowance).
  */
-function probePromptCached(session: AgentSession, promptText: string): boolean {
+function cachedPromptTokens(usage: Usage): number {
+	if (usage.cacheWrite > 0) return usage.cacheRead + usage.cacheWrite;
+	return usage.cacheRead > 0 ? promptTokensOf(usage) : 0;
+}
+
+/** Whether `reply` answers a request sent to `model` itself: a server-side fallback reports another model's cache. */
+function answersModel(reply: AssistantMessage, model: Model): boolean {
+	return (
+		reply.provider === model.provider &&
+		reply.model === model.id &&
+		!reply.content.some(block => block.type === "fallback")
+	);
+}
+
+/**
+ * Whether a probe that asks `promptText` now would read at least {@link PROBE_MIN_CACHED_SHARE} of its prompt
+ * from the cache. The cache holds what the agent's newest request left there. While a reply streams, that is the
+ * streaming reply's request, which already sent every message on the branch, once its usage reports cache use;
+ * before that, and between requests, it is the newest finished reply's. The probe sends more: everything after
+ * that request, the reply still streaming (the text and thinking the side turn preserves), the side-channel
+ * reminder and the question. Those are counted the way the session counts its context: the provider's report
+ * for the newest finished request and reply, a local count for the rest.
+ */
+function probePromptCached(session: AgentSession, model: Model, promptText: string): boolean {
 	const messages = session.messages;
 	const anchor = findTranscriptUsageAnchor(messages);
-	if (!anchor) return false;
-	const { tokenizer } = session.agent;
 	const streaming = session.agent.state.streamMessage;
-	const model = session.model;
-	const keepUnsignedThinking = model !== undefined && readerIncludesThinking(model);
-	const streamingTokens =
-		streaming?.role === "assistant" && Array.isArray(streaming.content)
-			? tokenizer.countMessage({
-					...streaming,
-					content: streaming.content.filter(
-						block =>
-							block.type === "text" ||
-							(block.type === "thinking" && (keepUnsignedThinking || !!block.thinkingSignature?.trim())),
-					),
-				})
-			: 0;
+	const streamingReply = streaming?.role === "assistant" && Array.isArray(streaming.content) ? streaming : undefined;
+	const cached = Math.max(
+		anchor ? cachedPromptTokens(anchor.message.usage) : 0,
+		streamingReply && answersModel(streamingReply, model) ? cachedPromptTokens(streamingReply.usage) : 0,
+	);
+	if (cached <= 0) return false;
+	const { tokenizer } = session.agent;
+	const keepUnsignedThinking = readerIncludesThinking(model);
+	const streamingTokens = streamingReply
+		? tokenizer.countMessage({
+				...streamingReply,
+				content: streamingReply.content.filter(
+					block =>
+						block.type === "text" ||
+						(block.type === "thinking" && (keepUnsignedThinking || !!block.thinkingSignature?.trim())),
+				),
+			})
+		: 0;
 	const reminderTokens = tokenizer.countMessage({
 		role: "developer",
 		content: [{ type: "text", text: sideChannelNoToolsReminder }],
@@ -88,8 +115,7 @@ function probePromptCached(session: AgentSession, promptText: string): boolean {
 	});
 	const probeTokens =
 		estimateTranscriptTokens(messages, tokenizer) + streamingTokens + reminderTokens + questionTokens;
-	const { cacheRead, cacheWrite } = anchor.message.usage;
-	return cacheRead + cacheWrite >= PROBE_MIN_CACHED_SHARE * probeTokens;
+	return cached >= PROBE_MIN_CACHED_SHARE * probeTokens;
 }
 
 /**
@@ -240,10 +266,10 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
  * overlap. A tick that finds the session idle is skipped, and so is one where the
  * probe could not read the agent's prompt cache: less than {@link PROBE_MIN_CACHED_SHARE}
  * of the probe's prompt is in the cache (a provider that keeps no cache reports none;
- * a large tool result came back after the agent's last request), the entry ends within
- * {@link PROBE_EXPIRY_MARGIN_MS}, or no lifetime is known ({@link AgentSession.promptCacheExpiresAt});
- * the progress line keeps its last estimate. Failures are logged. Every skip still
- * advances the schedule.
+ * a large tool result came back after the agent's newest request that reported cache use),
+ * the entry ends within {@link PROBE_EXPIRY_MARGIN_MS}, or no lifetime is known
+ * ({@link AgentSession.promptCacheExpiresAt}); the progress line keeps its last estimate.
+ * Failures are logged. Every skip still advances the schedule.
  */
 export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const { signal } = options;
@@ -254,27 +280,28 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
-		if (!session.model || !canCacheMidTurnSideTurn(session.model)) return;
-		const promptText = prompt.render(completionProbePrompt, {
-			inflight: inflightToolCalls(session),
-			previous: previous && {
-				percent: previous.percent,
-				stage: previous.stage,
-				ago: formatDuration(Date.now() - previous.at),
-			},
-		});
-		const cacheExpiresAt = session.promptCacheExpiresAt();
-		if (
-			cacheExpiresAt === undefined ||
-			Date.now() >= cacheExpiresAt - PROBE_EXPIRY_MARGIN_MS ||
-			!probePromptCached(session, promptText)
-		) {
-			logger.debug("Subagent completion probe skipped: it could not read the agent's prompt cache", {
-				cacheExpiresAt,
-			});
-			return;
-		}
+		const model = session.model;
+		if (!model || !canCacheMidTurnSideTurn(model)) return;
 		try {
+			const promptText = prompt.render(completionProbePrompt, {
+				inflight: inflightToolCalls(session),
+				previous: previous && {
+					percent: previous.percent,
+					stage: previous.stage,
+					ago: formatDuration(Date.now() - previous.at),
+				},
+			});
+			const cacheExpiresAt = session.promptCacheExpiresAt();
+			if (
+				cacheExpiresAt === undefined ||
+				Date.now() >= cacheExpiresAt - PROBE_EXPIRY_MARGIN_MS ||
+				!probePromptCached(session, model, promptText)
+			) {
+				logger.debug("Subagent completion probe skipped: it could not read the agent's prompt cache", {
+					cacheExpiresAt,
+				});
+				return;
+			}
 			const usageOwner = {
 				sessionId: session.sessionManager.getSessionId(),
 				parentId: session.sessionManager.getLeafId(),

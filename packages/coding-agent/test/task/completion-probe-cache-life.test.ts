@@ -19,6 +19,18 @@ const LARGE_TOOL_OUTPUT = Array.from(
 	(_, line) => `line ${line}: const value${line} = compute(${line});`,
 ).join("\n");
 
+/** The agent's tool result for {@link LARGE_TOOL_OUTPUT}. */
+function largeToolResult(): Message {
+	return {
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "read",
+		content: [{ type: "text", text: LARGE_TOOL_OUTPUT }],
+		isError: false,
+		timestamp: Date.now(),
+	};
+}
+
 function usage(cache: Partial<Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "cttl">>): Usage {
 	const input = cache.input ?? 10;
 	return {
@@ -176,19 +188,64 @@ describe("completion probe and the agent's prompt cache", () => {
 	it("sends no probe when a large tool result after the agent's last request is not in the cache", async () => {
 		// The agent's request cached its whole prompt, but the probe also sends the tool result that came back
 		// after it: under 95% of the probe's prompt would be cache reads.
-		const after: Message[] = [
-			{
-				role: "toolResult",
-				toolCallId: "call-1",
-				toolName: "read",
-				content: [{ type: "text", text: LARGE_TOOL_OUTPUT }],
-				isError: false,
-				timestamp: Date.now(),
-			},
-		];
-		expect(await probesSent(declared, cachedFiveMinutes(), [2], { after })).toEqual([0]);
+		expect(await probesSent(declared, cachedFiveMinutes(), [2], { after: [largeToolResult()] })).toEqual([0]);
 		// Control: the same session without the tool result probes.
 		expect(await probesSent(declared, cachedFiveMinutes(), [2])).toEqual([1]);
+	});
+
+	/** Puts a reply on the session as still streaming, sent `ageMs` before the schedule starts, reporting `usage`. */
+	const streamingReply =
+		(replyUsage: Usage, ageMs = 0) =>
+		(session: AgentSession) => {
+			session.agent.state.streamMessage = reply(declared, replyUsage, Date.now() - ageMs);
+		};
+
+	it("probes when the request still streaming its reply already cached a large tool result", async () => {
+		// The agent's next request sent the tool result and cached it before its reply started: the probe reads
+		// that request's entry, not the older one the last finished reply left.
+		const inflightCached = usage({ cacheRead: 40_000, cacheWrite: 25_000, cttl: { ephemeral5m: 25_000 } });
+		const after = [largeToolResult()];
+		expect(
+			await probesSent(declared, cachedFiveMinutes(), [2], { after, prepare: streamingReply(inflightCached) }),
+		).toEqual([1]);
+		// Control: the same request before its usage reports cache use.
+		expect(
+			await probesSent(declared, cachedFiveMinutes(), [2], { after, prepare: streamingReply(usage({})) }),
+		).toEqual([0]);
+	});
+
+	it("counts the cache lifetime from the request still streaming its reply", async () => {
+		// The last finished reply's entry ended 5 minutes after it was sent; the request still streaming read it
+		// again a minute before the schedule started, so the probe due 2 minutes later reads a live entry.
+		const replyAgeMs = 10 * MINUTE;
+		const inflightRead = usage({ cacheRead: 40_000, cacheWrite: 10, cttl: { ephemeral5m: 10 } });
+		expect(
+			await probesSent(declared, cachedFiveMinutes(), [2], {
+				replyAgeMs,
+				prepare: streamingReply(inflightRead, MINUTE),
+			}),
+		).toEqual([1]);
+		// Control: the same request before its usage reports cache use.
+		expect(
+			await probesSent(declared, cachedFiveMinutes(), [2], {
+				replyAgeMs,
+				prepare: streamingReply(usage({}), MINUTE),
+			}),
+		).toEqual([0]);
+	});
+
+	it("counts a reply that reports cache reads but no writes as caching its whole prompt", async () => {
+		// OpenAI and Gemini report only what earlier requests cached: this request read 20,000 tokens and left
+		// all 40,000 in the cache.
+		expect(await probesSent(declared, usage({ input: 20_000, cacheRead: 20_000 }), [2])).toEqual([1]);
+		// Control: a provider that reports writes and wrote almost nothing left the rest uncached.
+		expect(
+			await probesSent(
+				declared,
+				usage({ input: 20_000, cacheRead: 20_000, cacheWrite: 10, cttl: { ephemeral5m: 10 } }),
+				[2],
+			),
+		).toEqual([0]);
 	});
 
 	it.each([
