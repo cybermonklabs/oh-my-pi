@@ -353,9 +353,10 @@ describe("AgentSession entry patch persistence", () => {
 		try {
 			const resumed = await SessionManager.open(sessionFile, dir);
 			closes.push(() => resumed.close());
-			// A long session resumes from its newest compaction's cut on. Its transcript, the compaction divider and
-			// its dead-end badge included, reads the entries before the cut first (`renderInitialMessages` in
-			// modes/utils/ui-helpers.ts), and so does this reader. A fork reads the whole file.
+			// Every open reads the whole session (INFRA-9191); one that read it from its newest compaction's cut on
+			// would hold the entries before the cut unread. A transcript, the compaction divider and its dead-end badge
+			// included, reads those entries first (`renderInitialMessages` in modes/utils/ui-helpers.ts), and so does
+			// this reader. A fork reads the whole file.
 			if (!resumed.isHistoryLoaded()) await resumed.loadHistory();
 			const forked = await SessionManager.forkFrom(sessionFile, dir, path.join(dir, "fork"), undefined, {
 				copyArtifacts: false,

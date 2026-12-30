@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { memoryTranscriptReducer, memoryTranscriptWindow } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { extractMessagesFrom } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -17,6 +18,10 @@ import {
 	registerFoldedCards,
 	REOPEN_IDS,
 } from "./resume-tail-fixture";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 // These readers expose header/runtime metadata, not answers derived from entry history.
 const METADATA: Record<string, true> = {
@@ -86,6 +91,26 @@ const REDUCED: Record<string, Read> = {
 	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
 	// by design, and each ends with the branch from the cut.
 	getLoadedBranch: manager => manager.getLoadedBranch().slice(-manager.getBranchFromCut().length),
+	// One entry as far back as the manager holds it, never fenced, read as its consumer reads it (the persisted-key
+	// index's append cover in agent-session.ts): by parent links from the leaf, until an id the manager does not hold.
+	// The walk stops where `getLoadedBranch` ends, so no lookup answers from before what the open read. As for
+	// `getLoadedBranch`, a partial open holds fewer entries before the cut by design, and each walk ends with the branch
+	// from the cut.
+	getLoadedEntry: manager => {
+		const walked: SessionEntry[] = [];
+		for (let id = manager.getLeafId(); id !== null;) {
+			const entry = manager.getLoadedEntry(id);
+			if (entry === undefined) break;
+			walked.push(entry);
+			id = entry.parentId;
+		}
+		walked.reverse();
+		expect(
+			walked.map(entry => entry.id),
+			"getLoadedEntry: the walk ends where the loaded branch does",
+		).toEqual(manager.getLoadedBranch().map(entry => entry.id));
+		return walked.slice(-manager.getBranchFromCut().length);
+	},
 	buildTranscriptSinceCompaction: manager => manager.buildTranscriptSinceCompaction(),
 	// A read time after the records were built, the same for both opens: the answer's document time is the read's.
 	readReducerWindow: manager =>
@@ -105,6 +130,7 @@ const REDUCED: Record<string, Read> = {
 
 describe("partial session entry-accessor census", () => {
 	it("exercises every runtime entry reader against a full open and fences older-history queries", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-accessors-");
 		const undo = deterministic();
 		const fixture = await generateEveryKindSession(dir.path());
@@ -181,6 +207,7 @@ describe("partial session entry-accessor census", () => {
 	}, 120_000);
 
 	it("keeps cloned managers partial and independently loads their older entries", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-clone-");
 		const undo = deterministic();
 		const fixture = await generateEveryKindSession(dir.path());
@@ -206,6 +233,7 @@ describe("partial session entry-accessor census", () => {
 	}, 120_000);
 
 	it("applies the same fence to the actual extension session handle", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-handle-");
 		registerFoldedCards();
 		const undo = deterministic();

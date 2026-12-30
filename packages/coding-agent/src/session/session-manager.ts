@@ -15,6 +15,7 @@ import {
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
+	isBunTestRuntime,
 	isEexist,
 	isEnoent,
 	isEnotdir,
@@ -844,6 +845,14 @@ export function newestCopiedEntryId(path: readonly SessionEntry[]): string | und
 }
 
 /**
+ * Bumped each time entries already indexed are relinked in place (a failed batch's rollback,
+ * `#rollbackAtomicEntryBatch`). A session and its clones share entry objects ({@link SessionManager.cloneCurrentSession}),
+ * so a relink in one session can move the branch of another index holding those entries. A branch memo taken at an
+ * earlier epoch is checked against the links once before it is read again ({@link SessionEntryIndex}'s `#linksHold`).
+ */
+let entryLinkEpoch = 0;
+
+/**
  * Maintains the derived views over a session's entry list: id lookup, the
  * parent→children adjacency, the resolved label map, the active leaf, and the
  * running usage totals. Kept in lockstep with the manager's `#entries` so reads
@@ -870,7 +879,9 @@ export class SessionEntryIndex {
 	// read-only and live: it grows when such an insert lands, while a leaf
 	// change or rebuild starts a fresh array (the old one is never mutated).
 	#generation = 0;
-	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	#branchCache:
+		| { leaf: string | null | undefined; generation: number; links: number; branch: SessionEntry[] }
+		| undefined;
 	/**
 	 * The branch view from a cut on ({@link branchViewFrom}), and what it was taken at: the branch view, the cut's start
 	 * on it, the compactions the cut comes from and the entries' body revision. An insert that extends the branch memo
@@ -939,21 +950,25 @@ export class SessionEntryIndex {
 	insert(entry: SessionEntry): void {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
-		this.#entriesById.set(entry.id, entry);
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
-		this.#leaf = nextLeaf;
-		this.#generation++;
 		const cache = this.#branchCache;
-		if (
+		// Whether the entry extends the memo of the walk from the previous leaf. The memo's links are read last, and
+		// against the index before this entry joins it.
+		const extendsMemo =
 			isNew &&
 			nextLeaf === entry.id &&
 			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
+			cache.generation === this.#generation &&
 			cache.leaf === previousLeaf &&
+			// The walk follows a parent id only when it is not empty (`branchPath`).
+			!!entry.parentId &&
 			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
+			this.#linksHold(cache);
+		this.#entriesById.set(entry.id, entry);
+		this.#leaf = nextLeaf;
+		this.#generation++;
+		if (cache !== undefined && extendsMemo) {
 			cache.branch.push(entry);
 			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
 			if (this.#fromCut?.branch === cache.branch) this.#fromCut.view.push(entry);
@@ -1047,13 +1062,44 @@ export class SessionEntryIndex {
 
 	/** Internal folds can read the loaded suffix without claiming it is a whole branch. */
 	branchView(fenced = true): readonly SessionEntry[] {
-		if (fenced && this.#fence) this.#walk(this.#leaf);
 		const cache = this.#branchCache;
-		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
-		const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
-		const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
+		let branch: SessionEntry[];
+		if (cache !== undefined && cache.generation === this.#generation && this.#linksHold(cache)) {
+			branch = cache.branch;
+		} else {
+			const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
+			branch = leaf ? branchPath(leaf, this.#entriesById) : [];
+			this.#branchCache = { leaf: this.#leaf, generation: this.#generation, links: entryLinkEpoch, branch };
+		}
+		// A fenced walk from the leaf visits these same entries and meets the fence only where it stops: at the first
+		// entry, when the index lacks its parent. Check that entry instead of walking the whole branch again. The memo is
+		// that walk as the links stand: an indexed entry is relinked only by a batch rollback, which bumps the link epoch.
+		const first = branch[0];
+		// The walk starts at the leaf only when its id is not empty.
+		if (fenced && this.#fence && this.#leaf && first?.parentId && !this.#entriesById.has(first.parentId)) {
+			this.#fence.crossed(first);
+		}
 		return branch;
+	}
+
+	/**
+	 * Whether the branch memo is still the walk from its leaf after entries were relinked in place since it was taken
+	 * ({@link entryLinkEpoch}): each entry's parent is the entry before it, and the walk stops at the first one. Reads the
+	 * links once per relink, not once per read; a memo that holds stays the same array, so a view issued from it keeps
+	 * growing.
+	 */
+	#linksHold(cache: { links: number; branch: readonly SessionEntry[] }): boolean {
+		if (cache.links === entryLinkEpoch) return true;
+		const branch = cache.branch;
+		for (let index = branch.length - 1; index > 0; index--) {
+			const parentId = branch[index]!.parentId;
+			if (!parentId || this.#entriesById.get(parentId) !== branch[index - 1]) return false;
+		}
+		const parentId = branch[0]?.parentId;
+		// The walk ends at the first entry when its parent id is empty, the index lacks it, or the walk passed it already.
+		if (parentId && this.#entriesById.has(parentId) && !branch.some(entry => entry.id === parentId)) return false;
+		cache.links = entryLinkEpoch;
+		return true;
 	}
 
 	/**
@@ -2150,6 +2196,15 @@ export type SessionIdCreation =
  */
 export class SessionManager {
 	/**
+	 * Whether an open may read a session from its newest compaction's cut on (#loadTranscriptTail), the entries before
+	 * the cut unread. Off: every open reads the whole session, a resume, a switch and a subagent's revive included
+	 * (INFRA-9191; Sami's ruling of 2026-12-29 on INFRA-9347: the resume-record logic is to be deleted). Only the tests
+	 * of that logic turn it on, until it is deleted; `PI_SESSION_READ_FROM_CUT=1` turns it on in the processes and
+	 * workers those tests start. Outside a test runtime (isBunTestRuntime) the variable is ignored, so no omp a user
+	 * runs reads from a cut.
+	 */
+	static readFromCut = isBunTestRuntime() && process.env.PI_SESSION_READ_FROM_CUT === "1";
+	/**
 	 * Which way the loads of session transcripts in this process went: `partial` from the newest compaction on,
 	 * `full` the whole transcript, `history` a completed on-demand splice, and `recovery` a snapshot-proof read
 	 * attempted after the ordinary prefix disagreed with its record. For tests and measurements of resume reads.
@@ -2455,6 +2510,8 @@ export class SessionManager {
 	#suppressBreadcrumb = false;
 	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
+	/** @internal Overrides the span limit of this manager's resume records (`maxSpanEntries`); for tests. */
+	resumeRecordMaxSpanEntries: number | undefined;
 	/**
 	 * Shared provenance cell for the current journal; shared with snapshots and handover clones, preserved
 	 * across moves, rollbacks, same-journal reloads, and reclaims, and replaced for a new or unrelated journal.
@@ -6206,6 +6263,8 @@ export class SessionManager {
 			return id;
 		};
 		const retained = this.#entries.filter(entry => !batch.entryIds.has(entry.id));
+		// The relinks below move the branch of every index holding these entries, a clone's too.
+		entryLinkEpoch++;
 		for (const entry of retained) {
 			entry.parentId = retainedAncestor(entry.parentId);
 			// An off-branch entry captured a staged leaf; keep it pointing at a surviving entry.
@@ -6834,9 +6893,11 @@ export class SessionManager {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
 			const preloaded = refreshWithRead ? undefined : options?.preloaded;
-			// A refreshing store opens with one refreshing read, so it takes no tail read (#loadTranscriptTail): it
-			// reads the whole session, and its stored row with it.
-			const tailRead = !refreshWithRead;
+			// No open reads a session from its newest compaction's cut (#loadTranscriptTail) unless a test of that logic
+			// asks for it (readFromCut): every one reads the whole session, as a refreshing store's one refreshing read
+			// does. Readers of a session held from the cut on throw SessionHistoryNotLoadedError where they need an
+			// entry before it, and the interactive start had such readers (INFRA-9191).
+			const tailRead = !refreshWithRead && SessionManager.readFromCut;
 			// `gc --archive` leaves cold transcripts gzipped outside the sessions
 			// tree. Bring one back to its own path before anything reads or appends
 			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
@@ -6879,10 +6940,11 @@ export class SessionManager {
 					});
 				}
 			}
-			// A session that holds a compaction is read from its newest compaction's cut on, its older entries left
-			// for loadHistory(); an archived copy, and a transcript the caller already read whole, are read whole. So
-			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
-			// follow does), published whole, before any await could read the entries before a cut.
+			// With readFromCut, a session that holds a compaction is read from its newest compaction's cut on, its older
+			// entries left for loadHistory(); an archived copy, and a transcript the caller already read whole, are read
+			// whole. So is one whose claim another process refused: the adoption below moves it to a sibling (or its
+			// parent follow does), published whole, before any await could read the entries before a cut.
+			if (!tailRead) logger.debug("Every open reads the whole session", { sessionFile: resolvedSessionFile });
 			const refusedClaim = options?.claimed?.release === null;
 			loaded =
 				(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
@@ -10932,10 +10994,11 @@ export class SessionManager {
 	/**
 	 * The resume record of `compaction`, about to be appended at the leaf ({@link buildResumeRecord}), for the session
 	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
-	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
-	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
-	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
-	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed.
+	 * where this manager no longer holds its entries, and where building it fails (its span passes its entry limit, the
+	 * record passes its size cap, an entry's line cannot be written, an extension's carry rule throws): the compaction is
+	 * then written without a record, with a warning naming the cause, and a resume reads the whole session. A partial
+	 * manager composes the previous reducer states with the intervening entries; no synthetic pre-cut core entries are
+	 * reconstructed.
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
 		if (this.#released || this.#entriesReleased) return undefined;
@@ -10953,6 +11016,7 @@ export class SessionManager {
 			holdsEveryEntry: this.#history === undefined,
 			maskChanged: (entry, source) =>
 				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			maxSpanEntries: this.resumeRecordMaxSpanEntries,
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
 				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
@@ -11271,6 +11335,15 @@ export class SessionManager {
 		return entry;
 	}
 
+	/**
+	 * The entry with `id` when this manager holds it, read without the fence: undefined for an entry before the open's
+	 * cut that {@link loadHistory} has not read, as for an id no entry has. For a reader that walks parent links from an
+	 * entry this process appended and stops where the entries it holds end, as {@link getLoadedBranch}'s readers do.
+	 */
+	getLoadedEntry(id: string): SessionEntry | undefined {
+		return this.#index.get(id);
+	}
+
 	/** All direct children of an entry. */
 	getChildren(parentId: string): SessionEntry[] {
 		this.#assertHistoryLoaded("read entry children");
@@ -11369,6 +11442,8 @@ export class SessionManager {
 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 					...buildOptions,
 					fence: this.#index.fence(),
+					// The branch memo is the path the build would walk: it reads the memo instead.
+					branch: this.#index.branchView(false),
 				})
 			: this.readReducer(modelContextReducer, buildOptions);
 		if (boundary) {

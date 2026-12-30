@@ -25,6 +25,10 @@ import {
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const SHAPES: readonly NewestCompaction[] = [
 	"keeps",
@@ -42,6 +46,7 @@ describe("full-history reader answers through the real resumed SDK", () => {
 
 	for (const newest of SHAPES) {
 		it(`preserves the readers, hooks and first request with ${newest}`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-same-");
 			registerFoldedCards();
 			const cards = { ...foldedCardsReducer, id: `fixture.resume-same.cards.${newest}` };

@@ -22,6 +22,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 for (const reason of [
 	"native summary rejected by Anthropic",
@@ -30,6 +34,7 @@ for (const reason of [
 ] as const) {
 	describe(`real bounded open: ${reason}`, () => {
 		it("loads complete history and gives the full open's context, usage and first request", async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-bound-");
 			registerFoldedCards();
 			const undo = deterministic();
@@ -135,6 +140,7 @@ for (const reason of [
 // then meets the history fence, flush and close reject, and the guest's entries are in no file.
 describe("real bounded open beside a host that holds the session", () => {
 	it("reads the complete history, then moves to a sibling holding every entry, and writes neither file it left", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-bound-held-");
 		registerFoldedCards();
 		const undo = deterministic();
@@ -213,6 +219,7 @@ describe("real bounded open beside a host that holds the session", () => {
 describe("real bounded open on a session switch", () => {
 	for (const shape of ["unreplayable", "changed carry rule", "keeps"] as const) {
 		it(`gives the full read's context and reads history only where it needs it (${shape})`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-bound-switch-");
 			registerFoldedCards();
 			const undo = deterministic();

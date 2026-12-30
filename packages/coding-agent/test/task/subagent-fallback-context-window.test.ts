@@ -77,7 +77,7 @@ describe("subagent context window after a model swap", () => {
 					};
 					activeModel = fallback;
 					session.model = fallback;
-					await recovery.onAssistantSettledSuccessfully(SERVED_TURN);
+					await recovery.onAssistantSettledSuccessfully(SERVED_TURN, recovery.noteReplyEnded());
 					emit({
 						type: "retry_fallback_succeeded",
 						model: "openai-codex/gpt-6-sol",

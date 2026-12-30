@@ -741,8 +741,25 @@ async function storedBranchFor(
 	return leafId === null ? [] : sessionManager.getBranch(leafId);
 }
 
-/** How a retry saga's pending error entries are annotated when it closes. */
-type RetryErrorCompletion = { status: "recovered"; supersedingMessage: AssistantMessage } | { status: "superseded" };
+/**
+ * How a retry saga's pending error entries are annotated when it closes. A recovered saga closes on a successful
+ * reply, which writes in the same record the `continued` marks of the kept turns it continued from.
+ */
+type RetryErrorCompletion =
+	| { status: "recovered"; supersedingMessage: AssistantMessage; continuedFrom: readonly AssistantMessage[] }
+	| { status: "superseded" };
+
+/**
+ * An assistant reply's end as {@link TurnRecovery.noteReplyEnded} took it, as its `message_end` arrived and before
+ * anything the session awaits for that event: what its settle ({@link TurnRecovery.onAssistantSettledSuccessfully})
+ * reads, however late that settle runs.
+ */
+export interface ReplyEnd {
+	/** The reply's place in the order replies ended. */
+	readonly order: number;
+	/** The failed turns kept in context when the reply ended: the turns a successful reply continued from. */
+	readonly continuedFrom: readonly AssistantMessage[];
+}
 
 /** The `auto_retry_end` a closing retry saga publishes; its `retryErrors` come from the close itself. */
 type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>, "type" | "retryErrors">;
@@ -801,6 +818,13 @@ function isUsageSpent(health: ModelUsageHealth): boolean {
  */
 type RouteAfterFailure = "switch" | "await" | "same" | "end" | "cancelled";
 
+/** Whether two cache keys hold the same inputs, entry by entry (`Object.is`). */
+function sameEntries(a: readonly unknown[], b: readonly unknown[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+	return true;
+}
+
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
@@ -808,6 +832,24 @@ export class TurnRecovery {
 	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
 	#modelCandidates: ModelCandidates | undefined;
+	/**
+	 * The chain walk of {@link routeCandidates} per requested route and selector:
+	 * the candidates after the requested model, the configured-auth checks the walk
+	 * made, and the key of every other input it read ({@link #routeWalkKey}). A
+	 * rate-limit check, the compaction window and the continue hook each ask for the
+	 * candidates, often several times per turn event, and each walk resolves every
+	 * chain entry.
+	 */
+	#routeWalks = new Map<
+		string,
+		{
+			key: readonly unknown[];
+			rest: readonly RouteCandidate[];
+			authChecks: ReadonlyArray<readonly [Model, boolean]>;
+		}
+	>();
+	/** The available-model snapshot {@link #routeWalks} were read from, held weakly: a replaced catalog can go. */
+	#routeWalksSnapshot: WeakRef<readonly Model[]> | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -818,6 +860,15 @@ export class TurnRecovery {
 	 */
 	#retryCancelStopsTurn = false;
 	#retryAttempt = 0;
+	/**
+	 * How many assistant replies the session saw end ({@link noteReplyEnded}), and how many had ended when the
+	 * retry saga's latest attempt began. A reply's settle work ({@link onAssistantSettledSuccessfully}) runs after
+	 * its `message_end` notifications and its write, which the agent loop does not wait for, so a reply that asked
+	 * for a tool can settle after the run ran the tool, met a failure and began an attempt. Only a reply that ended
+	 * after that attempt began answers it.
+	 */
+	#repliesEnded = 0;
+	#repliesEndedAtAttempt = 0;
 	/**
 	 * The retry saga continues an answer a rate limit cut off after its text
 	 * rendered ({@link RetryPolicyOptions.continueCommittedText}), so a rate
@@ -920,9 +971,10 @@ export class TurnRecovery {
 	/**
 	 * Failed turns kept in context to be continued from: by a retry
 	 * (`preserveFailedTurn`), or by a stream-stall or malformed-call
-	 * continuation outside any retry. The next successful settle marks
-	 * `continued` those the live context still holds and forgets the rest; a
-	 * new prompt forgets them all.
+	 * continuation outside any retry. A reply takes those kept when it ends
+	 * ({@link noteReplyEnded}); its successful settle marks `continued` the ones
+	 * the live context still holds and forgets them. A new prompt forgets them
+	 * all, which leaves a reply that already ended its own selection.
 	 */
 	#keptTurns: AssistantMessage[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
@@ -1150,13 +1202,23 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Takes the end of an assistant reply ({@link ReplyEnd}) for {@link onAssistantSettledSuccessfully}: its place
+	 * in the order replies ended, and the kept turns it continued from. The session calls this as the reply's
+	 * `message_end` arrives, before anything it awaits for that event, so a later failure, a new prompt or a turn kept
+	 * meanwhile changes neither.
+	 */
+	noteReplyEnded(): ReplyEnd {
+		return { order: ++this.#repliesEnded, continuedFrom: [...this.#keptTurns] };
+	}
+
+	/**
 	 * Records which model produced this turn, re-arms the one-shot Responses
 	 * request-body-timeout recovery, marks an active fallback as having served,
 	 * marks `continued` the kept turns this turn continued from, and closes a
 	 * successful retry saga, annotating recovered persisted errors in the same
-	 * write.
+	 * write. `ended` is the reply's end as {@link noteReplyEnded} took it.
 	 */
-	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
+	async onAssistantSettledSuccessfully(message: AssistantMessage, ended: ReplyEnd): Promise<void> {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
@@ -1199,12 +1261,21 @@ export class TurnRecovery {
 			});
 		}
 		if (this.#retryAttempt === 0) {
-			await this.#writeRecoveryStamps(await this.#continuedStamps());
+			await this.#writeRecoveryStamps(await this.#continuedStamps(ended.continuedFrom));
+			return;
+		}
+		// A reply that ended before the saga's latest attempt began is not that attempt's answer: its notifications
+		// or its write held its settle while the run went on to the failure the attempt retries. Closing the saga here
+		// would leave the attempt's scheduled retry no saga to run for, and the prompt would end on the failure. The
+		// saga stays open for the attempt's own answer. The turns this reply continued from are marked now: an end of
+		// the saga that fails writes no mark, and a reopened session would leave them out of the model's context.
+		if (ended.order <= this.#repliesEndedAtAttempt) {
+			await this.#writeRecoveryStamps(await this.#continuedStamps(ended.continuedFrom));
 			return;
 		}
 		await this.#closeRetrySaga(
 			{ success: true, attempt: this.#retryAttempt },
-			{ retryErrors: { status: "recovered", supersedingMessage: message } },
+			{ retryErrors: { status: "recovered", supersedingMessage: message, continuedFrom: ended.continuedFrom } },
 		);
 	}
 
@@ -1853,7 +1924,7 @@ export class TurnRecovery {
 		pendingRetryErrors: readonly PendingRetryError[],
 		completion: RetryErrorCompletion,
 	): Promise<RetryErrorUpdate[]> {
-		const stamps = completion.status === "recovered" ? await this.#continuedStamps() : [];
+		const stamps = completion.status === "recovered" ? await this.#continuedStamps(completion.continuedFrom) : [];
 		// Each pending entry was found when its turn failed. A compaction this saga appended since can leave it before
 		// the newest cut: the whole branch is read for it then, as a full open reads it.
 		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
@@ -1909,21 +1980,27 @@ export class TurnRecovery {
 
 	/** Remembers `message`, a failed turn kept in context, until a successful turn continues from it. */
 	#keepTurn(message: AssistantMessage): void {
-		if (!this.#keptTurns.includes(message)) this.#keptTurns.push(message);
+		if (this.#keptTurns.includes(message)) return;
+		this.#keptTurns.push(message);
 	}
 
 	/**
-	 * The `continued` stamps for the kept turns a successful turn continued
-	 * from: each one the live context still holds (matched by persistence key)
-	 * and the current branch records. Forgets every kept turn: one the live
-	 * context dropped (a compaction, a switch across a compaction boundary, a
-	 * prune) stays unmarked, as the context rebuilt from the session leaves it
-	 * out too.
+	 * The `continued` stamps for `continuedFrom`, the kept turns a successful
+	 * reply continued from. This is the only place that writes the mark, and
+	 * `continuedFrom` is always the copy that reply's `message_end` took
+	 * ({@link ReplyEnd.continuedFrom}), never `#keptTurns` as it stands when the
+	 * settle runs: a later failure, a turn kept later or a new prompt's reset
+	 * changes that list, not the copy. Of the selected turns, each one the live
+	 * context still holds (matched by persistence key) and the current branch
+	 * records is marked; one the live context dropped since (a compaction, a
+	 * switch across a compaction boundary, a prune) stays unmarked, as the
+	 * context rebuilt from the session leaves it out too. The selected turns are
+	 * then forgotten; a turn kept after the reply ended stays for the reply that
+	 * continues from it.
 	 */
-	async #continuedStamps(): Promise<RecoveryStamp[]> {
-		if (this.#keptTurns.length === 0) return [];
-		const turns = this.#keptTurns;
-		this.#keptTurns = [];
+	async #continuedStamps(continuedFrom: readonly AssistantMessage[]): Promise<RecoveryStamp[]> {
+		if (continuedFrom.length === 0) return [];
+		this.#keptTurns = this.#keptTurns.filter(turn => !continuedFrom.includes(turn));
 		const liveKeys = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "assistant") continue;
@@ -1931,7 +2008,7 @@ export class TurnRecovery {
 			if (key) liveKeys.add(key);
 		}
 		const held: { turn: AssistantMessage; persistenceKey: string }[] = [];
-		for (const turn of turns) {
+		for (const turn of continuedFrom) {
 			const persistenceKey = sessionMessagePersistenceKey(turn);
 			if (persistenceKey === undefined || !liveKeys.has(persistenceKey)) continue;
 			await this.#host.waitForSessionMessagePersistence(turn);
@@ -2942,15 +3019,86 @@ export class TurnRecovery {
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
 		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
 		const sessionRequested = this.#host.requestedModel();
+		const requestedRoute = formatModelStringWithRouting(requested);
 		if (
 			this.#fallbackRouted &&
 			sessionRequested !== undefined &&
-			formatModelStringWithRouting(sessionRequested) === formatModelStringWithRouting(requested)
+			formatModelStringWithRouting(sessionRequested) === requestedRoute
 		) {
 			first.returning = true;
 		}
-		const candidates: RouteCandidate[] = [first];
-		const routes = new Set([formatModelStringWithRouting(requested)]);
+		// With model fallback off the walk reads no chain and no catalog snapshot: nothing to cache.
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) {
+			return [first, ...this.#walkRouteCandidates(requested, requestedSelector, requestedRoute).rest];
+		}
+		const available = this.#host.modelRegistry.getAvailable();
+		if (this.#routeWalksSnapshot?.deref() !== available) {
+			this.#routeWalks.clear();
+			this.#routeWalksSnapshot = new WeakRef(available);
+		}
+		const walkId = `${requestedRoute}\u0000${requestedSelector}`;
+		const key = this.#routeWalkKey(requested);
+		let walk = this.#routeWalks.get(walkId);
+		if (!walk || !sameEntries(walk.key, key) || !this.#sameAuth(walk.authChecks)) {
+			if (this.#routeWalks.size >= 32) this.#routeWalks.clear();
+			walk = { key, ...this.#walkRouteCandidates(requested, requestedSelector, requestedRoute) };
+			this.#routeWalks.set(walkId, walk);
+		}
+		// Each caller gets its own records, so the cached walk stays as it was read.
+		return [first, ...walk.rest.map(candidate => ({ ...candidate }))];
+	}
+
+	/**
+	 * Every input of the chain walk besides the requested route and selector, the
+	 * configured-auth checks it made ({@link #sameAuth}) and the registry's catalog
+	 * and credentials (its available-model snapshot, which changes with either:
+	 * {@link #routeWalksSnapshot}): the requested model, the settings (chains, roles,
+	 * provider order), the model usage order the resolver ranks matches by, the
+	 * registry's runtime registrations (its composition epoch: a discovery-only
+	 * provider changes which wildcard chain applies without changing the snapshot),
+	 * the session's recorded role, and its list candidates, by value, since their
+	 * arrays are exposed.
+	 */
+	#routeWalkKey(requested: Model): unknown[] {
+		const settings = this.#host.settings;
+		const registry = this.#host.modelRegistry;
+		const candidates = this.#modelCandidates;
+		return [
+			requested,
+			settings.revision,
+			settings.getStorage()?.getModelUsageOrder(),
+			registry.compositionEpoch,
+			this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true }),
+			candidates?.role,
+			candidates?.primary,
+			candidates && JSON.stringify(candidates.chain),
+			candidates && JSON.stringify(candidates.tail),
+		];
+	}
+
+	/**
+	 * Whether each configured-auth check of a cached walk still answers the same. The
+	 * check counts credential aliases (an `XAI_API_KEY` for `xai-oauth`), which the
+	 * available-model snapshot does not, so the walk records its checks and replays them.
+	 */
+	#sameAuth(checks: ReadonlyArray<readonly [Model, boolean]>): boolean {
+		const registry = this.#host.modelRegistry;
+		return checks.every(([model, configured]) => registry.hasConfiguredAuth(model) === configured);
+	}
+
+	/**
+	 * The candidates {@link routeCandidates} lists after `requested`, read from the settings and the registry,
+	 * and each configured-auth check the walk made, with its answer.
+	 */
+	#walkRouteCandidates(
+		requested: Model,
+		requestedSelector: string,
+		requestedRoute: string,
+	): { rest: RouteCandidate[]; authChecks: Array<readonly [Model, boolean]> } {
+		const candidates: RouteCandidate[] = [];
+		const authChecks: Array<readonly [Model, boolean]> = [];
+		const walk = { rest: candidates, authChecks };
+		const routes = new Set([requestedRoute]);
 		const add = (candidate: RouteCandidate): boolean => {
 			const route = formatModelStringWithRouting(candidate.model);
 			if (routes.has(route)) return false;
@@ -2959,6 +3107,11 @@ export class TurnRecovery {
 			return true;
 		};
 		const registry = this.#host.modelRegistry;
+		const configured = (model: Model): boolean => {
+			const answer = registry.hasConfiguredAuth(model);
+			authChecks.push([model, answer]);
+			return answer;
+		};
 		if (
 			this.#exclusiveRetryFallbackRole === undefined &&
 			requested.provider === "fireworks" &&
@@ -2967,7 +3120,7 @@ export class TurnRecovery {
 			const standard = registry.find("fireworks", toFireworksBaseModelId(requested.id));
 			if (standard) add({ model: standard, spelling: formatModelStringWithRouting(standard) });
 		}
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return walk;
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
 		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
 		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
@@ -2983,7 +3136,7 @@ export class TurnRecovery {
 					const model =
 						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 						registry.find(entry.provider, entry.id);
-					if (!model || !registry.hasConfiguredAuth(model)) continue;
+					if (!model || !configured(model)) continue;
 					const autoThinking = entry.thinkingLevel === AUTO_THINKING;
 					const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
 					if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
@@ -2998,9 +3151,9 @@ export class TurnRecovery {
 			const model =
 				resolveModelOverride([selector], registry, this.#host.settings).model ??
 				resolveSpawnModelIdentity(selector, registry);
-			if (model && registry.hasConfiguredAuth(model)) add({ model, spelling: selector });
+			if (model && configured(model)) add({ model, spelling: selector });
 		}
-		return candidates;
+		return walk;
 	}
 
 	/**
@@ -4033,6 +4186,8 @@ export class TurnRecovery {
 			this.#refusalRetries.clear();
 		}
 		this.#retryAttempt++;
+		// A reply that ended before this point settles as an older one (onAssistantSettledSuccessfully).
+		this.#repliesEndedAtAttempt = this.#repliesEnded;
 		if (this.#retryAttempt === 1) this.#usageLimitFailedCredentialIds.clear();
 		if (!this.#retryResolve) {
 			const { promise, resolve } = Promise.withResolvers<void>();

@@ -215,6 +215,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
 			await recovery.onAssistantSettledSuccessfully(
 				settledTurn([{ type: "toolCall", id: "call-progress", name: "bash", arguments: { command: "pwd" } }]),
+				recovery.noteReplyEnded(),
 			);
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
 		});
@@ -228,7 +229,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		it("does not re-arm on a settled turn that produced no output", async () => {
 			const recovery = new TurnRecovery(createHost(model, modelRegistry, { shakeSucceeds: true }));
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			await recovery.onAssistantSettledSuccessfully(settledTurn([]));
+			await recovery.onAssistantSettledSuccessfully(settledTurn([]), recovery.noteReplyEnded());
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-terminal");
 		});
 	});

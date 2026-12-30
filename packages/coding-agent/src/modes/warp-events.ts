@@ -161,9 +161,17 @@ function messageText(content: unknown): string {
 		.join("");
 }
 
-/** Internal event bridge installed only by the top-level interactive TUI runner. */
+/**
+ * Internal event bridge that main.ts adds to an interactive launch's extensions; that launch's same-thread child
+ * sessions bind the same factory again. Without a negotiated protocol when it binds, it registers no handler, as its
+ * emitter would be undefined: its session hooks declare no session reducer, so on a session read from its newest
+ * compaction on, the runner would load the whole history before each one. That check decides only whether the
+ * handlers exist; a bridge bound with the protocol on still checks it each time it builds its emitter. Warp sets the
+ * variable before omp starts, and nothing in omp sets it later.
+ */
 export function createWarpEventBridgeExtension(): ExtensionFactory {
 	return api => {
+		if (!isWarpCliAgentProtocolActive()) return;
 		let emitter: WarpEventEmitter | undefined;
 		let activePrompt: string | undefined;
 		let getCwd: (() => string) | undefined;

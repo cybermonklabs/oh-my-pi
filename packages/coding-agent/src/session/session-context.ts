@@ -338,6 +338,14 @@ export interface BuildSessionContextOptions {
 	 */
 	fence?: PathFence;
 	/**
+	 * The entries from the root to the leaf the build resolves, when the caller holds them already: what
+	 * `branchPath(leaf, byId)` returns, each entry linked to the one before it and no id twice (the `SessionManager`
+	 * branch memo). The build reads a copy of it instead of walking the entries again. It reads it only when its last
+	 * entry is the leaf the walk would start from: the entry `byId` maps the leaf id to, or, with no `byId`, the last of
+	 * `entries` when `branch` is `entries` itself. Never mutated.
+	 */
+	branch?: readonly SessionEntry[];
+	/**
 	 * The journal the entries belong to (`SessionManager.getJournal`). Each compaction summary the build makes is linked
 	 * to its compaction in that journal, for the reader of the compaction's snapcompact archive; unset, a summary is
 	 * linked to none.
@@ -488,14 +496,6 @@ export function buildSessionContext(
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,
 ): SessionContext {
-	// Build uuid index if not available
-	if (!byId) {
-		byId = new Map<string, SessionEntry>();
-		for (const entry of entries) {
-			byId.set(entry.id, entry);
-		}
-	}
-
 	// An explicit null or a replayed clear marker selects no active branch.
 	const resolvedLeafId = leafId === undefined ? resolveSessionLeafId(entries) : leafId;
 	if (resolvedLeafId === null) {
@@ -509,25 +509,54 @@ export function buildSessionContext(
 			mode: "none",
 		};
 	}
-	let leaf = byId.get(resolvedLeafId);
-	if (!leaf && leafId !== undefined) {
-		// An explicitly requested leaf is unavailable: use the replayed leaf, never a trailing usage marker.
-		const replayedLeafId = resolveSessionLeafId(entries);
-		leaf = replayedLeafId === null ? undefined : byId.get(replayedLeafId);
+	// A branch the caller holds that ends at the leaf is the path the walk below returns: read it, without building the
+	// index the walk needs or walking the whole branch again on every build. The leaf must be the entry the walk starts
+	// from: the one `byId` maps it to, or, when the branch is `entries` itself, its last entry (an index built from
+	// `entries` keeps the last entry of each id).
+	const held = options?.branch;
+	const heldLeaf = held?.at(-1);
+	let path: readonly SessionEntry[];
+	if (
+		held !== undefined &&
+		heldLeaf !== undefined &&
+		heldLeaf.id === resolvedLeafId &&
+		(byId ? byId.get(resolvedLeafId) === heldLeaf : held === entries)
+	) {
+		// A copy, as the walk's is: the holder (the session manager's memo) can grow its array while the build runs.
+		path = held.slice();
+		// The walk meets the fence where it stops: at the branch's first entry, when the entries lack its parent.
+		const first = path[0]!;
+		const parentId = first.parentId;
+		if (options?.fence && parentId && !(byId ? byId.has(parentId) : entries.some(entry => entry.id === parentId))) {
+			options.fence.crossed(first);
+		}
+	} else {
+		// Build uuid index if not available
+		if (!byId) {
+			byId = new Map<string, SessionEntry>();
+			for (const entry of entries) {
+				byId.set(entry.id, entry);
+			}
+		}
+		let leaf = byId.get(resolvedLeafId);
+		if (!leaf && leafId !== undefined) {
+			// An explicitly requested leaf is unavailable: use the replayed leaf, never a trailing usage marker.
+			const replayedLeafId = resolveSessionLeafId(entries);
+			leaf = replayedLeafId === null ? undefined : byId.get(replayedLeafId);
+		}
+		if (!leaf) {
+			return {
+				messages: [],
+				...(options?.includeTranscriptEntryIds ? { messageEntryIds: [] } : {}),
+				thinkingLevel: "off",
+				serviceTier: undefined,
+				models: {},
+				injectedTtsrRules: [],
+				mode: "none",
+			};
+		}
+		path = branchPath(leaf, byId, options?.fence);
 	}
-	if (!leaf) {
-		return {
-			messages: [],
-			...(options?.includeTranscriptEntryIds ? { messageEntryIds: [] } : {}),
-			thinkingLevel: "off",
-			serviceTier: undefined,
-			models: {},
-			injectedTtsrRules: [],
-			mode: "none",
-		};
-	}
-
-	const path = branchPath(leaf, byId, options?.fence);
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";

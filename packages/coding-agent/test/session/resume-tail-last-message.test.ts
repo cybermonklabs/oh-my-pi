@@ -30,6 +30,10 @@ import {
 	toolResult,
 	user,
 } from "./resume-tail-fixture";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const KiB = 1024;
 
@@ -347,6 +351,7 @@ describe("core.last-message against the walk it replaced", () => {
 	it.each(Object.keys(TAILS))(
 		"agrees with the old walk for a turn followed by %s, for every cut",
 		async tail => {
+			using _cut = readFromCutInThisCase();
 			const f = await base();
 			for (const cut of Object.keys(CUTS)) {
 				const outcome = await scenario(f, stepsFor(tail, cut));
@@ -368,6 +373,7 @@ describe("core.last-message against the walk it replaced", () => {
 	);
 
 	it("composes the state across two successive public compactions, each cut past the last message", async () => {
+		using _cut = readFromCutInThisCase();
 		const f = await base();
 		const steps: Step[] = [
 			{
@@ -423,6 +429,10 @@ describe("core.last-message against the walk it replaced", () => {
 	}, 180_000);
 
 	it("follows the leaf across a branch move, with and without a public compaction on the path", async () => {
+		// The subject is the reducer read of a partial manager (`read.partial`), which only a session read from its
+		// newest compaction's cut makes; a whole open walks the branch instead (INFRA-9191 review).
+		using _cut = readFromCutInThisCase();
+		using suffix = countSuffixReads();
 		const f = await base();
 		const steps: Step[] = [
 			{
@@ -459,11 +469,17 @@ describe("core.last-message against the walk it replaced", () => {
 				read: true,
 			},
 		];
+		const before = suffix.count;
 		const outcome = await scenario(f, steps);
+		// The partial runs read their windows back from the end; the full ones read none.
+		expect(suffix.count - before).toBeGreaterThan(0);
 		for (const read of outcome.reads) {
+			// The reducer read (partial manager) must never be the whole walk: the history is not loaded.
+			expect(read.partial.loaded).toBe(false);
 			expect(read.partial.decisions).toEqual(read.fullOld.decisions);
 			expect(read.partial.last).toBe(read.fullOld.last);
 		}
+		expect(outcome.reopened.partial.loaded).toBe(false);
 		expect(outcome.reopened.partial.decisions).toEqual(outcome.reopened.full.decisions);
 		expect(outcome.fences).toBe(0);
 	}, 180_000);

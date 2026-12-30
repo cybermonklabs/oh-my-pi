@@ -159,24 +159,34 @@ it("does not cut a service's ready wait across a forward step with a broker that
 	});
 }, 30_000);
 
+/** How long the second start of `replaceTakes` took from its request, and how far past the launch its ready wait ran. */
+interface ReplaceTimes {
+	took: number;
+	pastLaunch: number;
+}
+
 /**
  * Replaces a service that ignores TERM, ready once its trap is set, with one that never becomes ready: the replace takes
  * the broker's 2 s stop grace before the KILL, all before the new service's launch. Returns how long the second start
- * took from its request. With `released`, the start answers lose `launchedMsAgo`, as a released broker's do.
+ * took from its request, and how far past the new service's launch its ready wait ran. The launch is the broker's own
+ * count (`launchedMsAgo`), read on the monotonic clock as its answer arrives, so at or after the true launch. With
+ * `released`, the start answers then lose `launchedMsAgo`, as a released broker's do.
  */
 async function replaceTakes(
 	session: ToolSession,
 	client: brokerClients.DaemonBrokerClient,
 	released: boolean,
-): Promise<number> {
-	if (released) {
-		const realRequest = client.request.bind(client);
-		vi.spyOn(client, "request").mockImplementation(async (operation: DaemonOperation, signal?: AbortSignal) => {
-			const result = await realRequest(operation, signal);
-			if (result.op === "start") delete result.launchedMsAgo;
-			return result;
-		});
-	}
+): Promise<ReplaceTimes> {
+	let launchedAt: number | undefined;
+	const realRequest = client.request.bind(client);
+	vi.spyOn(client, "request").mockImplementation(async (operation: DaemonOperation, signal?: AbortSignal) => {
+		const result = await realRequest(operation, signal);
+		if (result.op === "start") {
+			launchedAt = result.launchedMsAgo === undefined ? undefined : performance.now() - result.launchedMsAgo;
+			if (released) delete result.launchedMsAgo;
+		}
+		return result;
+	});
 	const neverInterrupted = new AbortController();
 	const ignoring = await startService(
 		session,
@@ -197,26 +207,36 @@ async function replaceTakes(
 		undefined,
 		neverInterrupted.signal,
 	);
-	const took = performance.now() - requested;
+	const ended = performance.now();
 	expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
 		readyTimedOut: true,
 		interrupted: false,
 	});
-	return took;
+	if (launchedAt === undefined) throw new Error("the broker did not say when it launched the replacement");
+	return { took: ended - requested, pastLaunch: ended - launchedAt };
 }
 
 // At least the 2 s stop and then the whole 3 s wait; a wait counted from the request ends about 1 s after the launch,
 // 3 s after the request. 50 ms is the timers' own slack.
 const STOP_THEN_WAIT_MS = 2_000 + 3_000 - 50;
+// The wait runs its whole 3 s past the launch. One counted from the request ends at most 1 s past it, since the stop
+// used 2 s of it, and right at the launch when the stop used all of it: a replace that a loaded machine slows by 3 s
+// more then passes the bound above with no wait at all. 2 s lies between the two, with slack for the answer's way to
+// the client.
+const PAST_LAUNCH_MS = 2_000;
 
 it("counts a service's ready wait from its launch: the stop of the service it replaces does not use it up", async () => {
 	await withBroker("@omp-service-ready-launch-", async (session, client) => {
-		expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		const { took, pastLaunch } = await replaceTakes(session, client, false);
+		expect(took).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		expect(pastLaunch).toBeGreaterThanOrEqual(PAST_LAUNCH_MS);
 	});
 }, 30_000);
 
 it("counts a service's ready wait from its launch with a broker that does not say when it launched", async () => {
 	await withBroker("@omp-service-ready-released-", async (session, client) => {
-		expect(await replaceTakes(session, client, true)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		const { took, pastLaunch } = await replaceTakes(session, client, true);
+		expect(took).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		expect(pastLaunch).toBeGreaterThanOrEqual(PAST_LAUNCH_MS);
 	});
 }, 30_000);
