@@ -1457,11 +1457,12 @@ pub fn lookup_declared_scoped<'a>(
 }
 
 /// Whether `var`, bound in a scope, is a zsh local that hides the special
-/// parameter of its name ([`Attrs::ZSH_HIDE`]: `local -h PATH`, or a local
-/// made where the parameter of that name is no special): an ordinary
-/// parameter, which the special's own uses do not see.
+/// parameter of its name ([`Attrs::ZSH_ORDINARY`]: `local -h PATH`, or a
+/// local made where the visible parameter of that name is no special or
+/// carries `-h`): an ordinary parameter, which the special's own uses do
+/// not see.
 fn hides_special(var: Option<&Var>) -> bool {
-	var.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE))
+	var.is_some_and(|v| v.attrs.contains(Attrs::ZSH_ORDINARY))
 }
 
 /// Where `vp` binds the special parameter `name` itself: the innermost

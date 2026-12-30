@@ -29,7 +29,7 @@ use crate::bash::{
 		zsh::{
 			math::{self, FloatKind, Number},
 			params::{self, PValue, Param, PmFlags},
-			specials::Special,
+			specials::{self, Special},
 		},
 	},
 	zshopt::ZshOpt,
@@ -850,23 +850,6 @@ fn typeset_single(
 			}
 			flags &= !off;
 		}
-		// On a local of a special's name the hide mark tells an ordinary
-		// parameter from the special ([`state::lookup_special`]), and
-		// `typeset ±h` on an existing local changes neither into the other:
-		// zsh 5.9 keeps `local -h PATH=$B; typeset +h PATH` ordinary (the
-		// search reads the caller's `$A`), and `local PATH=$B; local -h
-		// PATH=$C` the special (the search reads `$C`). A module's special
-		// keeps `±h` ([`params::set_flags`]).
-		if pm.scope.is_some()
-			&& pm.special.is_none_or(|s| s.module().is_none())
-			&& crate::bash::vm::zsh::specials::lookup(pname).is_some()
-		{
-			if pm.special.is_none() && pmf & PM_HIDE != 0 {
-				flags |= PM_HIDE;
-			} else if pm.special.is_some() {
-				flags &= !PM_HIDE;
-			}
-		}
 		let Ok(width) = setwidth(ctx, ts.ops, on, pm.width, false) else {
 			return Ok(Single::Fail);
 		};
@@ -1004,55 +987,60 @@ fn typeset_single(
 	if ts.unset && !value_given(&value) {
 		flags |= PM_DEFAULTED;
 	}
-	// zsh makes a local whose name's visible parameter is no special (a
-	// local hiding it, `local -h PATH`, or the special hidden at the top
-	// level, `typeset -h PATH`) an ordinary parameter, not the special:
-	// zsh 5.9 runs the caller's `$A/p` and keeps a `hash` pin for
-	// `g() { local PATH=$C; p; }; f() { local -h PATH=/q; g; }`. Here an
-	// ordinary local of a special's name carries the hide mark, which the
-	// command search reads past ([`state::lookup_special`]). `typeset +h`
-	// of the special hidden at the top level makes the special local.
-	if on & PM_LOCAL != 0
-		&& !newspecial
-		&& crate::bash::vm::zsh::specials::lookup(pname).is_some()
-		&& pm.as_ref().is_some_and(|p| {
-			p.special.is_none()
-				&& p.flags.contains(PmFlags::HIDE)
-				&& !(off & PM_HIDE != 0 && p.scope.is_none())
-		}) {
-		flags |= PM_HIDE;
+	// zsh makes a local that is no new special (`newspecial`) a fresh,
+	// ordinary parameter, also of a special's name: under `local -h`, or
+	// where the visible parameter of the name is no special (a function's
+	// ordinary local) or carries `-h` (`typeset -h PATH` at the top level,
+	// or `local PATH; typeset -h PATH` in a caller). zsh 5.9 runs the
+	// caller's `$A/p` and keeps a `hash` pin for `g() { local PATH=$C; p;
+	// }; f() { local -h PATH=/q; g; }`. The local carries the ordinary
+	// mark, which the command search reads past
+	// ([`state::lookup_special`]); `-h` is only its flag, which `typeset
+	// ±h` changes without making either kind the other. On a Windows
+	// engine `PATHEXT`, which the search reads as it reads `PATH` but zsh
+	// has no special for, follows the same rule: a local of it is
+	// ordinary under `-h` or over a visible one that is ordinary or
+	// carries `-h` (zsh `newspecial` with the special flag taken as set).
+	let pathext =
+		pname == b"PATHEXT" && ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows;
+	let pathext_ordinary = pathext
+		&& (on & PM_HIDE != 0
+			|| pm.as_ref().is_some_and(|p| {
+				p.scope != locallevel
+					&& off & PM_HIDE == 0
+					&& p.flags.intersects(PmFlags::ORDINARY.with(PmFlags::HIDE))
+			}));
+	if on & PM_LOCAL != 0 && !newspecial && (specials::lookup(pname).is_some() || pathext_ordinary) {
+		flags |= PmFlags::ORDINARY.bits();
 	}
 	let readonly_on = on & PM_READONLY;
 	let array_param = pm_type(flags) & (PM_ARRAY | PM_HASHED) != 0;
-	// A local tied special (`local path`): zsh keeps it special at the new
-	// level, starting empty; here the scalar it is computed from (`PATH`)
-	// becomes local, keeping its export.
-	let tied_local = pm.as_ref().and_then(|p| p.special).and_then(|s| match s {
-		Special::TiedArray(t) if newspecial => Some(t.scalar()),
-		_ => None,
-	});
+	// One side of a special tie made local (zsh `newspecial`): `local path`
+	// makes the array itself local, `local PATH` the scalar.
+	let tie_local = pm.as_ref().and_then(|p| p.special).filter(|_| newspecial);
 	let r = px(ctx, |ex| {
-		if let Some(partner) = tied_local {
-			let partner = partner.as_bytes();
-			let cur = params::getparam(ex, partner)?;
-			// Already local here (`typeset MANPATH` then `typeset -T
-			// MANPATH manpath`): the special keeps its value.
-			if cur
-				.as_ref()
-				.is_none_or(|p| !matches!(scope, Where::Scope(s) if s == p.scope))
-			{
-				// `local -U path`: its uniqueness lives on the scalar's record
-				// ([`params::set_flags`]), local with it.
-				let kept = cur.map_or(0, |p| p.flags.bits() & PM_EXPORTED) | (flags & PM_UNIQUE);
-				create_in(ex, partner, PmFlags::from_bits(kept), (0, 0), scope);
-			}
-		} else {
-			// zsh `createparam` without `PM_LOCAL` over a private
-			// parameter (zsh/param/private) fails.
-			if matches!(scope, Where::Dynamic) {
-				params::refuse_private(ex, &name)?;
-			}
-			create_in(ex, &name, PmFlags::from_bits(flags), (width, base), scope);
+		match (tie_local, scope) {
+			(Some(sp @ Special::TiedArray(t)), Where::Scope(Some(i))) => {
+				let cur = params::getparam(ex, t.scalar().as_bytes())?;
+				let same_level = cur.is_some_and(|c| c.scope == Some(i) && !c.is_temp());
+				specials::make_local_array(ex, sp, &name, i, same_level, flags & PM_UNIQUE != 0)?;
+			},
+			(Some(Special::TiedScalar(t)), Where::Scope(Some(i))) => {
+				let array = t.array().as_bytes();
+				let kept = specials::hand_save_to_scalar(ex, array, i)?;
+				create_in(ex, &name, PmFlags::from_bits(flags), (width, base), scope);
+				if let (Some(v), AsgVal::None, Some(sp)) = (kept, &value, specials::lookup(array)) {
+					specials::set(ex, sp, array, v)?;
+				}
+			},
+			_ => {
+				// zsh `createparam` without `PM_LOCAL` over a private
+				// parameter (zsh/param/private) fails.
+				if matches!(scope, Where::Dynamic) {
+					params::refuse_private(ex, &name)?;
+				}
+				create_in(ex, &name, PmFlags::from_bits(flags), (width, base), scope);
+			},
 		}
 		assign(ex, &name, &value, array_param)?;
 		if readonly_on != 0 {

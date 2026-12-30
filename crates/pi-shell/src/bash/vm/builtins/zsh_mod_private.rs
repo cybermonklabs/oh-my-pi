@@ -212,10 +212,11 @@ fn plan_for(
 		return Ok(Ok(Plan::Keep));
 	}
 	let p = params::getparam(ex, pname)?;
-	// A local hiding the special (`typeset -h`) is no special here.
+	// A local hiding the special (`local -h PATH`), or a special marked
+	// `-h`, makes no new special here (zsh `typeset_single`).
 	if p
 		.as_ref()
-		.is_some_and(|p| p.special.is_none() && p.flags.contains(PmFlags::HIDE))
+		.is_some_and(|p| p.flags.intersects(PmFlags::ORDINARY.with(PmFlags::HIDE)))
 	{
 		return Ok(Ok(Plan::Keep));
 	}
