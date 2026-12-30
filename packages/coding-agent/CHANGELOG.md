@@ -164,6 +164,9 @@
 
 - `omp ps restart` and `omp ps mode <name> detached` no longer start a second process of a service whose stop left the first one running. Such a service now stays `stopping` until its process exits, also when a terminal run stops waiting for it or a daemon handover could not kill it, instead of being recorded as exited; the session that started it is still told when it exits. The restart reports `Service <name> did not stop`, as a replacing open already did, and a refused move to detached keeps the service's settings.
 - When a service's process outlives the stop's wait, `omp ps stop`, `omp ps kill` and the `omp ps` board report `Still stopping <name>` instead of stopped, and the commands exit with status 1. A `proc://<service>/kill` write also says `Still stopping`, and `o2ctl services stop` exits with status 1.
+### Fixed
+
+- A subagent without a `yield` tool that goes idle with no final message is now asked for it up to two times, with its tools, and returns the answer it then gives, instead of ending with "Subagent ended without a final message". A rate-limited turn that the session's retry removed left exactly this end, and the parent re-dispatched work one message would have resumed. A run whose last turn failed or was stopped is not asked again. (INFRA-9191)
 
 ## [19.9.0] - 2026-12-29
 
