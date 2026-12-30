@@ -941,7 +941,7 @@ describe("OpenAI tool strict mode", () => {
 		// Bundled Azure entries carry `provider: "azure"` with an empty baseUrl,
 		// so URL-only strict detection MUST NOT drop `supportsStrictMode` — the
 		// provider-id branch keeps `strict: true` on the wire for those models.
-		const model = buildModel({
+		const built = buildModel({
 			id: "codex-mini",
 			name: "Codex Mini via Azure",
 			api: "openai-responses",
@@ -953,6 +953,10 @@ describe("OpenAI tool strict mode", () => {
 			contextWindow: 128_000,
 			maxTokens: 8192,
 		} as ModelSpec<"openai-responses">);
+		// A blank root is refused before the payload is built, so the request uses the root a registry
+		// resolves at runtime. Compat was still resolved from the provider id alone, and the root names
+		// no Azure host.
+		const model = { ...built, baseUrl: "https://endpoint.example.com/v1" };
 
 		const payload = (await captureResponsesPayload(model)) as {
 			tools?: Array<{ strict?: boolean }>;
