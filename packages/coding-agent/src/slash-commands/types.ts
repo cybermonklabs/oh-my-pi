@@ -116,6 +116,11 @@ export interface SlashCommandRuntime {
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
 	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
 	setPlanMode?: (enabled: boolean) => Promise<void>;
+	/**
+	 * End the session while the process goes on serving others, the way the host ends a session it drops (ACP: a close
+	 * its connection's teardown waits for, or the exit once that teardown began). Absent: `closeSession`.
+	 */
+	endSession?: () => Promise<void>;
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
 	runLoopCommand?: (args: string) => LoopCommandResult;
 	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */
@@ -164,6 +169,7 @@ export type SlashCommandHost = Pick<
 	| "refreshCommands"
 	| "reloadPlugins"
 	| "setPlanMode"
+	| "endSession"
 	| "notifyTitleChanged"
 	| "notifySessionPinChanged"
 	| "notifyConfigChanged"

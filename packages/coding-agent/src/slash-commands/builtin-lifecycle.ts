@@ -42,6 +42,7 @@ import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
 import { DEBUG_TOOLS } from "../debug/menu";
 import type { ReloadOutcome } from "../session/agent-session-types";
+import { closeSession } from "../registry/session-close";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -334,7 +335,8 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 		await runtime.output(
 			`Move failed and rollback failed: ${errorMessage(rollbackError)} (failed to re-align workspace to ${actual}; process remains at source while session is at ${actual})`,
 		);
-		await runtime.session.dispose();
+		// The process goes on (an ACP server serves its other sessions); only its exit tears every agent down.
+		await (runtime.endSession ? runtime.endSession() : closeSession(runtime.session));
 		return commandConsumed();
 	}
 	const result = await usage(

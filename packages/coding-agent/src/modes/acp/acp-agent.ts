@@ -1901,6 +1901,9 @@ export class AcpAgent implements Agent {
 					modeId: enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID,
 				});
 			},
+			// A command that ends its own session (a `/move` whose rollback failed) ends it as the server ends the
+			// sessions it drops: a close the connection's teardown waits for, or the exit once that teardown began.
+			endSession: () => this.#endSessionFromCommand(record),
 			notifyTitleChanged: async () => {
 				await deliver(() =>
 					this.#connection.sessionUpdate({
@@ -4339,6 +4342,19 @@ export class AcpAgent implements Agent {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
 		await this.#cancelPromptForClose(record);
+		await this.#disposeSessionRecord(record);
+	}
+
+	/**
+	 * Ends a session that a command of its own ends (a `/move` whose rollback failed) as a `session/close` does: its
+	 * record is retired, its MCP servers disconnected and the session closed, a close the connection's teardown waits
+	 * for. The prompt turn that runs the command is not cancelled: it reports the failure and ends by itself.
+	 */
+	async #endSessionFromCommand(record: ManagedSessionRecord): Promise<void> {
+		// A `session/close` or the connection's teardown that took the record first ends the session itself.
+		if (this.#sessions.get(record.protocolSessionId) !== record) return;
+		record.closedError ??= RequestError.resourceNotFound(record.protocolSessionId);
+		this.#sessions.delete(record.protocolSessionId);
 		await this.#disposeSessionRecord(record);
 	}
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
@@ -7,7 +8,8 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AgentSideConnection, McpServer } from "@oh-my-pi/pi-utils/acp";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type AgentSideConnection, type McpServer, RequestError } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "./helpers/Ucodingagen10";
 
@@ -214,6 +216,36 @@ describe("an ACP server that drops one of its sessions", () => {
 			);
 
 			expect(roots[1]?.isDisposed).toBe(true);
+			expectKept(stayingAgents);
+		});
+	}, 60_000);
+
+	it("a /move whose rollback fails ends its own session and keeps another session's agents", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			const { sessionId: moved } = await acp.newSession({ cwd, mcpServers: [] });
+			await acp.newSession({ cwd, mcpServers: [] });
+			const [moving, staying] = roots;
+			if (!moving || !staying) throw new Error("Expected two concurrent ACP sessions");
+			const stayingAgents = adoptAgentsUnder(staying, "Staying");
+			const target = workspace.join("home", "target");
+			await fs.mkdir(target, { recursive: true });
+
+			// The process cannot enter the target, nor go back: the move, its rollback and the re-alignment all fail.
+			const chdir = vi.spyOn(process, "chdir").mockImplementation(() => {
+				throw new Error("chdir denied");
+			});
+			vi.spyOn(SessionManager.prototype, "rollbackMove").mockRejectedValue(new Error("rollback denied"));
+			try {
+				await acp.prompt({ sessionId: moved, prompt: [{ type: "text", text: `/move ${target}` }] });
+			} finally {
+				chdir.mockRestore();
+			}
+
+			expect(moving.isDisposed).toBe(true);
+			// The server no longer knows the session, as after a `session/close`: a later request on it is refused.
+			await expect(acp.prompt({ sessionId: moved, prompt: [{ type: "text", text: "still there?" }] })).rejects.toThrow(
+				RequestError.resourceNotFound(moved).message,
+			);
 			expectKept(stayingAgents);
 		});
 	}, 60_000);
