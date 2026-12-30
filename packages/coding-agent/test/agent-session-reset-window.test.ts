@@ -1896,6 +1896,108 @@ describe("AgentSession run starts inside a session reset", () => {
 		},
 	);
 
+	/** A session_switch hook that, once armed, runs one more reload, nested in the transition whose hook it is. */
+	function nestedReloadHook() {
+		let armed: AgentSession | undefined;
+		const hook = {
+			reloads: 0,
+			arm: (session: AgentSession): void => {
+				armed = session;
+			},
+			on: (pi: ExtensionAPI): void => {
+				pi.on("session_switch", async () => {
+					const session = armed;
+					armed = undefined;
+					if (!session) return;
+					await session.reload();
+					hook.reloads++;
+				});
+			},
+		};
+		return hook;
+	}
+
+	it("hands the IRC assignment wait back when a reload refuses the assignment prompt and its hook reloads again", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const nested = nestedReloadHook();
+			const { session, sessionManager, mock, dropped } = await createSession({
+				persisted: true,
+				config: { awaitingAssignment: true },
+				on: nested.on,
+			});
+			await sessionManager.ensureOnDisk();
+			nested.arm(session);
+			const setup = hold();
+			vi.spyOn(PrewalkCoordinator.prototype, "armPlanYoloIfNeeded").mockImplementationOnce(async () => {
+				await setup.pass();
+			});
+			const client = session.prompt("assignment task");
+			await setup.reached;
+			// The reload opens its window before its first await: the prompt's setup returns into it.
+			const reloading = session.reload();
+			setup.open();
+			await reloading;
+			await client;
+			expect(nested.reloads).toBe(1);
+			expect(dropped).toEqual(["assignment task"]);
+			await session.waitForIdle();
+			const from = mock.calls.length;
+			await session.deliverIrcMessage({
+				id: "irc-a",
+				from: "Main",
+				to: "Sub",
+				body: "FROM_PARENT_A",
+				ts: Date.now(),
+			});
+			await session.waitForIdle();
+			await session.prompt("client task");
+			const requests = mock.calls.slice(from).map(call => JSON.stringify(call.context.messages));
+			const assignment = requests.findIndex(request => request.includes("client task"));
+			expect(assignment).toBeGreaterThanOrEqual(0);
+			expect(requests.slice(0, assignment).some(request => request.includes("FROM_PARENT_A"))).toBe(false);
+			expect(occurrences(requests[assignment], "FROM_PARENT_A")).toBe(1);
+			expect(requests[assignment].indexOf("FROM_PARENT_A")).toBeLessThan(
+				requests[assignment].lastIndexOf("client task"),
+			);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it("keeps a pooled worker's peer wake parked before a reload whose hook reloads again", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const nested = nestedReloadHook();
+			const { session, sessionManager, mock } = await createSession({ persisted: true, on: nested.on });
+			await sessionManager.ensureOnDisk();
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const queueDeferredWake = vi.spyOn(IrcBridge.prototype, "queueDeferredWake");
+			await session.deliverIrcMessage({
+				id: "irc-pooled",
+				from: "Peer",
+				to: "Sub",
+				body: "FROM_PEER_POOLED",
+				ts: Date.now(),
+			});
+			await session.waitForIdle();
+			expect(JSON.stringify(queueDeferredWake.mock.calls)).toContain("FROM_PEER_POOLED");
+			const from = mock.calls.length;
+			nested.arm(session);
+			await session.reload();
+			expect(nested.reloads).toBe(1);
+			await session.setWorkPoolYieldItems([]);
+			await session.waitForIdle();
+			expect(
+				mock.calls.slice(from).filter(call => JSON.stringify(call.context.messages).includes("FROM_PEER_POOLED")),
+			).toHaveLength(1);
+			expect(messagesWith(session.agent.state.messages, "FROM_PEER_POOLED")).toBe(1);
+			expect(messagesWith(sessionManager.buildSessionContext().messages, "FROM_PEER_POOLED")).toBe(1);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("keeps an idle message sent after /clear's reset point in the live context and the session file alike", async () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
