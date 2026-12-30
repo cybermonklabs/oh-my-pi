@@ -428,6 +428,37 @@ describe("focus blackout and task progress across a focus rebuild", () => {
 		expect(ctx.transcriptBlocks.get(messages[1]!)).toBe(later);
 	});
 
+	it("resumes main's bounded transcript from its parked prefix instead of drawing it again", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		try {
+			const messages = [user("UNBOUNDED_OLD", 1), user("MAIN_PROMPT", 2)];
+			const main = makeSession(messages, false);
+			// Only a build bounded by display.historyReplayMessages leaves out the oldest message.
+			Object.assign(main.session, {
+				buildTranscriptSessionContext: (options?: { transcriptHistoryMessages?: number }) =>
+					({ messages: options?.transcriptHistoryMessages ? messages.slice(1) : messages }) as SessionContext,
+			});
+			const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 3)], false));
+			await ctx.renderInitialMessages();
+			const mounted = ctx.shell.transcript.blocks()[0]!;
+			expect(rendered(ctx)).not.toContain("UNBOUNDED_OLD");
+
+			await focus.focusAgent("Worker");
+			messages.push(user("NEW_WHILE_AWAY", 4));
+			await focus.unfocus();
+
+			expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+			expect(mounted.node.disposed).toBe(false);
+			expect(count(ctx, "MAIN_PROMPT")).toBe(1);
+			expect(count(ctx, "NEW_WHILE_AWAY")).toBe(1);
+			expect(rendered(ctx)).not.toContain("UNBOUNDED_OLD");
+		} finally {
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true });
+		}
+	});
+
 	it("drains a lost completion into the transcript before rebuilding the main session", async () => {
 		const { ctx, focus, main } = createFixture();
 		await ctx.renderInitialMessages();

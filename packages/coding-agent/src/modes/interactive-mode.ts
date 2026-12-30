@@ -327,7 +327,7 @@ import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/trans
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
 import type { SentPrompt } from "../ui/transcript/messages/user-message";
-import { imageLinksForMessage, UiHelpers } from "./utils/ui-helpers";
+import { imageLinksForMessage, liveTranscriptOptions, UiHelpers } from "./utils/ui-helpers";
 
 import {
 	askTimeoutMs,
@@ -341,6 +341,7 @@ import {
 	cfgDisplayAdvisorCollapsedLines,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
+	cfgDisplayHistoryReplayMessages,
 	cfgDisplayPinnedAgents,
 	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
@@ -595,6 +596,7 @@ const cfgLiveUiSettings = combine({
 	"display.advisorCollapsedLines": cfgDisplayAdvisorCollapsedLines,
 	"display.cacheMissMarker": cfgDisplayCacheMissMarker,
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
+	"display.historyReplayMessages": cfgDisplayHistoryReplayMessages,
 	"display.stepSummaries": cfgDisplayStepSummaries,
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
@@ -4018,6 +4020,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.shellVisualization",
 				"display.cacheMissMarker",
 				"display.collapseCompacted",
+				"display.historyReplayMessages",
 				"display.stepSummaries",
 				"display.usage.enabled",
 				"display.usage.items",
@@ -4416,10 +4419,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			tool.seal();
 		}
 		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory,
-			includeLiveTranscript: true,
-		});
+		const context = this.viewSession.buildTranscriptSessionContext(liveTranscriptOptions(this.viewSession));
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
