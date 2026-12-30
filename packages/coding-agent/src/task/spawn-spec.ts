@@ -17,6 +17,7 @@ import {
 } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { type CacheRetentionSettingValue, isCacheRetentionSettingValue } from "../config/cache-retention";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions } from "../sdk";
 import type { PersistedSessionInit } from "../session/session-entries";
@@ -53,6 +54,10 @@ export interface SpawnSpecSettings {
 	layers: { global: JsonRecord; overrides: JsonRecord; derived: boolean };
 	/** Root compaction thresholds the spawn chain pins; absent when it pins none. */
 	rootThresholds?: RootCompactionThresholds;
+	/** The chain root's `providers.cacheRetention`; absent in a spec stored before the chain root held it. */
+	cacheRetention?: CacheRetentionSettingValue;
+	/** The chain root's `spotlight.experiment.enabled`, when an agent above pinned it (see `SubagentChainRoot`). */
+	spotlightEnabled?: boolean;
 }
 
 /** Tool options the spec stores as the spawn passed them. */
@@ -202,7 +207,7 @@ export interface RuntimeSubagentSpawnSpec extends Omit<
 	"settings" | "tools" | "prompt" | "wake" | "thinkingLevelCeiling"
 > {
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
-	settings: { layers: SubagentSettingsSnapshot["layers"]; rootThresholds?: RootCompactionThresholds };
+	settings: Omit<SpawnSpecSettings, "layers"> & { layers: SubagentSettingsSnapshot["layers"] };
 	tools: Omit<SpawnSpecTools, "outputSchema"> & { outputSchema?: unknown };
 	prompt: Omit<SpawnSpecPrompt, "outputSchema"> & { outputSchema?: unknown };
 	wake: Omit<SpawnSpecWake, "agent" | "outputSchema"> & {
@@ -585,7 +590,7 @@ function jsonRecord(value: Readonly<Record<string, unknown>>): JsonRecord {
 
 /** A subagent overlay's own writes (`Settings.overlayLayers()`) and the root thresholds its chain pins, as the spec stores them. */
 export function spawnSpecSettings(snapshot: SubagentSettingsSnapshot): SpawnSpecSettings {
-	const { layers, rootThresholds } = snapshot;
+	const { layers, rootThresholds, cacheRetention, spotlightEnabled } = snapshot;
 	// Match persistedSpawnSpec's safe projection: the warm state, not JSON, keeps exceptional settings.
 	if (!isPlainJson(definedMembers(snapshot))) {
 		return { layers: { global: {}, overrides: {}, derived: layers.derived } };
@@ -593,6 +598,8 @@ export function spawnSpecSettings(snapshot: SubagentSettingsSnapshot): SpawnSpec
 	return definedMembers({
 		layers: { global: jsonRecord(layers.global), overrides: jsonRecord(layers.overrides), derived: layers.derived },
 		rootThresholds: rootThresholds ? definedMembers({ ...rootThresholds }) : undefined,
+		cacheRetention,
+		spotlightEnabled,
 	});
 }
 
@@ -906,7 +913,9 @@ function isSettings(value: unknown): value is SpawnSpecSettings {
 		isRecord(layers.global) &&
 		isRecord(layers.overrides) &&
 		isBoolean(layers.derived) &&
-		(value.rootThresholds === undefined || isRootThresholds(value.rootThresholds))
+		(value.rootThresholds === undefined || isRootThresholds(value.rootThresholds)) &&
+		(value.cacheRetention === undefined || isCacheRetentionSettingValue(value.cacheRetention)) &&
+		(value.spotlightEnabled === undefined || isBoolean(value.spotlightEnabled))
 	);
 }
 

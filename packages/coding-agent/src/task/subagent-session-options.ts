@@ -424,8 +424,8 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		settings =
 			launch?.settings ??
 			restoreSubagentSettings(live.settingsParent, {
+				...spec.settings,
 				layers: revivedLayers(spec.settings.layers, revive?.cache?.settingsWrites),
-				rootThresholds: spec.settings.rootThresholds,
 			});
 		if (heldInit) {
 			const prompt = revive?.cache ? heldInit.systemPrompt : revivedSystemPrompt(heldInit, settings);
