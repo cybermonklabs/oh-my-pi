@@ -320,6 +320,7 @@ describe("headless persistence-failure surface", () => {
 					return () => {};
 				},
 				onPersistenceNotice: () => () => {},
+				onWaitNotice: () => () => {},
 				getPersistenceFailure: () => persistenceError,
 			},
 			getLastAssistantMessage: () => assistant(""),

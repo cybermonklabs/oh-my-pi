@@ -54,6 +54,7 @@ function createMockSession(
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
+			onWaitNotice: () => () => {},
 		},
 		extensionRunner: undefined,
 		subscribe: () => () => {},
