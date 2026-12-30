@@ -810,9 +810,12 @@ def gv_control(log, exit_code, secs, row, unit, who):
 
 
 def unreadable_shape(r, test):
-    """The shape no row of the table names that an attempt of TEST carried, else "". A test with
-    one is read UNKNOWN wherever a reading of it is published: the reader cannot say what that
-    attempt did, so neither a known-failure entry nor a later pass of the same test is an answer."""
+    """The shape no row of the table names that an attempt of TEST carried, else "". The reader
+    cannot say what that attempt did, so wherever a reading of the test is published it is no
+    KNOWN: UNKNOWN when a known-failure entry names the test (a retry could have made it KNOWN),
+    and NEW, naming the shape, when none does (no retry can make it KNOWN); cmd_summary's
+    unread_reading. A unit that holds such a test fails when a failure of it can be read, and
+    reads UNKNOWN when none can."""
     return (r.get("unreadable") or {}).get(test, "")
 
 
@@ -1012,17 +1015,19 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     if unrecorded:
         return r("UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(unrecorded[:12]))
     # Decision of the round: the shared table is closed. A result whose shape no row of it names is
-    # a failure (it is in `failures` already), and the unit reads UNKNOWN naming this file, the
-    # test and the type, so the shape is never passed over and the table gets its row.
+    # a failure (it is in `failures` already), named with this file, the test and the type, so the
+    # shape is never passed over and the table gets its row: every such test, with no cap. The unit
+    # reads UNKNOWN when it has no other failure; a failure it can read (a test with no such shape)
+    # outranks the tests it cannot, and the unit reads FAIL with that failure, naming them.
     unnamed = [f"{c[0]}: {p}" for c in cases for p in c[4][4]]
-    if unnamed:
-        return r("UNKNOWN", f"{os.path.basename(__file__)}: a result this reader has no row for: "
-                            + "; ".join(unnamed[:6]))
+    said = f"{os.path.basename(__file__)}: a result this reader has no row for: " + "; ".join(unnamed)
+    if unnamed and not [f for f in failures if f not in unreadable]:
+        return r("UNKNOWN", said)
     counted = len(hard) + len(unchecked)
     if (code in ok_exits) != (not counted):
-        said = f" ({len(unchecked)} of them checked nothing)" if unchecked else ""
-        return r("UNKNOWN", f"exit {exit_code} with {counted} failed{said}")
-    return skip_verdict(r("FAIL" if failures else "PASS"))
+        said_unchecked = f" ({len(unchecked)} of them checked nothing)" if unchecked else ""
+        return r("UNKNOWN", f"exit {exit_code} with {counted} failed{said_unchecked}" + (f"; {said}" if unnamed else ""))
+    return skip_verdict(r("FAIL" if failures else "PASS", said if unnamed else ""))
 
 
 def parse_bun(junit, log, exit_code, secs, row, unit):
@@ -1429,6 +1434,13 @@ def read_tsv(path):
     return [dict(zip(rows[0], r)) for r in rows[1:]] if rows else None
 
 
+# The words by which the platform checks' report puts UNKNOWN before the verdict it counted for a
+# leg that holds a shape no row of the outcome table names (pc.py leg_line).
+LEG_COUNTED = " over the counted verdict: "
+# How platform_results names a passing case whose output says it checked nothing.
+SAID_NO_CHECK = "a pass that said it checked nothing"
+
+
 def platform_results(pc_dir, commit):
     """One result per platform in PLATFORMS from the platform checks' own report (pc-report:
     summary.md, verdicts.tsv, tests.tsv) and each leg's meta.env and JUnit report, all found
@@ -1478,6 +1490,7 @@ def platform_results(pc_dir, commit):
         return ""
 
     out = []
+    rules = partial_rules()
     for p in PLATFORMS:
         key = lambda row: (row.get("platform"), row.get("tree"), row.get("user")) == (p, "head", "user")
         lines = [v.get("verdict", "") for v in verdicts if key(v)]
@@ -1515,6 +1528,12 @@ def platform_results(pc_dir, commit):
             of = len({c[0] for c in cases if c[1] != "skipped"})
             for c in cases:
                 kinds.setdefault(c[0], set()).add(c[1])
+                # A pass whose output says it checked nothing (a skip marker no partial-skip entry
+                # lets it print, as parse_junit reads a passing case) is no pass. The report holds
+                # a passing test's output only with the platform checks' keep_success_output.
+                said_skip = skip_reading(c[0], c[3], rules) if c[1] == "ok" else None
+                if said_skip and not said_skip[1]:
+                    kinds[c[0]].add(SAID_NO_CHECK)
                 outcomes, first, elements, _, case_unnamed = c[4]
                 # Each of nextest's retry elements has its record, as parse_junit requires: else the
                 # reading of them is broken, and the case would read without its retries.
@@ -1526,45 +1545,71 @@ def platform_results(pc_dir, commit):
                     unreadable[c[0]] = "; ".join(dict.fromkeys(was + case_unnamed))
                 retries.setdefault(c[0], []).extend(
                     own_retry(o, i, outcomes, of, first, case_unnamed) for i, o in enumerate(outcomes, 1))
+        # The report's own shape of each test (tests.tsv's `shape`, which the platform checks write
+        # from the same leg) is that test's shape too where this reader did not read it from the leg:
+        # the leg's download can fail while the report's lands. The reading published of the test is
+        # then the same with the leg as without it.
+        for t in mine:
+            n, shape = f"{t.get('binary')}::{t.get('test')}", (t.get("shape") or "").strip()
+            if shape and shape not in unreadable.get(n, ""):
+                unnamed.append(f"{n}: {shape}")
+                unreadable[n] = "; ".join(([unreadable[n]] if n in unreadable else []) + [shape])
         secs = max((int(kv.get("run_seconds") or 0) for kv, _ in legs.get(p, ())), default=0)
         exit_code = ",".join(kv.get("run_exit", "?") for kv, _ in legs.get(p, ())) or "-"
         ign = re.search(r"\bignored=(\d+)", line)
-        status = {"PASS": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(line.split(" ", 1)[0], "UNKNOWN")
+        # The report reads a leg that holds a shape no row names UNKNOWN over the verdict it counted
+        # (pc.py leg_line). Where this reader names such shapes too, it weighs the counted verdict
+        # below, as it weighs its own: a failure it can read outranks a test it cannot.
+        word = line.split(" ", 1)[0]
+        if word == "UNKNOWN" and unnamed and LEG_COUNTED in line:
+            word = line.split(LEG_COUNTED, 1)[1].split(" ", 1)[0]
+        status = {"PASS": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(word, "UNKNOWN")
         note = line if status == "UNKNOWN" else ""
         if (status == "PASS" and (bad or not mine)) or (status == "FAIL" and not bad):
             status, note = "UNKNOWN", f"the verdict ({line}) and the report's test list disagree"
         if unrecorded:
             status, note = "UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
-        # The table is closed on this path too: a leg holding an outcome no row names reads UNKNOWN
-        # and names the reader, the test and the type, whatever the platform report's verdict says.
+        # The table is closed on this path too: each test of the platform whose outcome no row names
+        # is named, with the reader and the type, with no cap. The unit reads UNKNOWN for them unless
+        # a failure of it can be read: that failure outranks them, and the unit reads FAIL naming them.
         if unnamed:
-            status, note = "UNKNOWN", (f"{os.path.basename(__file__)}: a result this reader has no row for: "
-                                       + "; ".join(dict.fromkeys(unnamed))[:400])
+            said = f"{os.path.basename(__file__)}: a result this reader has no row for: " + "; ".join(dict.fromkeys(unnamed))
+            if status == "FAIL" and [f for f in bad if not unreadable.get(named[f])]:
+                note = said
+            else:
+                status, note = "UNKNOWN", said
         # Where this reader's own read of the leg contradicts the report's test list, the leg wins:
         # a test tests.tsv counts as passed whose JUnit case this reader reads as no pass (a
-        # failure, an attempt that checked nothing, a flaky case, or a shape no row names) is not
-        # counted as passed. It is a failure of the unit that reads UNKNOWN, with that reading as
-        # its shape, so every reading published of the test is UNKNOWN. A report written by
-        # another revision of the platform checks can count such a test as passed.
+        # failure, an attempt that checked nothing, a flaky case, a pass that said it checked
+        # nothing, or a shape no row names) is not counted as passed. It is a failure of the unit
+        # that reads UNKNOWN, with that reading as its shape, and every reading published of the
+        # test is UNKNOWN (`contradicted`): two reports of it disagree. A report written by another
+        # revision of the platform checks can count such a test as passed.
         passed_here = [f"{t.get('binary')}::{t.get('test')}" for t in mine if t.get("verdict") == "PASS"]
         contradicted = [n for n in dict.fromkeys(passed_here)
-                        if n in unreadable or kinds.get(n, set()) & {"failed", "unchecked", "flaky"}]
+                        if n in unreadable or kinds.get(n, set()) & {"failed", "unchecked", "flaky", SAID_NO_CHECK}]
         for n in contradicted:
             read = ", ".join(sorted(kinds.get(n, set()) - {"ok", "skipped"})) or "no pass"
             said = f"tests.tsv reads PASS, but this reader reads its JUnit case as {read}"
             unreadable[n] = "; ".join(dict.fromkeys(([unreadable[n]] if n in unreadable else []) + [said]))
             bad.append(n)
             named[n] = n
+        # The unit's note keeps what it said before: the verdict line when that line counted a
+        # failure (a fault was found beside the contradiction), and the tests no row names.
         if contradicted:
             told = (f"{os.path.basename(__file__)}: the platform report's test list counts as passed what its "
-                    "JUnit report does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in contradicted))[:400]
-            status, note = "UNKNOWN", (note + "; " + told if status == "UNKNOWN" and note else told)
+                    "JUnit report does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in contradicted))
+            kept = ([line] if status == "FAIL" else []) + ([note] if note else [])
+            status, note = "UNKNOWN", "; ".join(kept + [told])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
-        out.append(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
-                          int(ign.group(1)) if ign else 0, bad, times, note,
-                          retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
-                          unreadable={f: unreadable[named[f]] for f in bad if unreadable.get(named[f])}))
+        res = result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
+                     int(ign.group(1)) if ign else 0, bad, times, note,
+                     retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
+                     unreadable={f: unreadable[named[f]] for f in bad if unreadable.get(named[f])})
+        if contradicted:
+            res["contradicted"] = contradicted
+        out.append(res)
     return out
 
 
@@ -1969,16 +2014,19 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", runner="n
         record["unnamed"] = unnamed
     if unreadable:
         # Each test of the retry whose shape has no row keeps it on the unit's result, so that the
-        # reading published for that test is UNKNOWN here too, whatever a later retry of it does.
+        # reading published for that test is no KNOWN here either, whatever a later retry of it does.
         for case in unreadable:
             name, _, problem = case.partition(": ")
             was = r.setdefault("unreadable", {}).get(name, "")
             r["unreadable"][name] = "; ".join(dict.fromkeys(([was] if was else []) + [problem]))
-        # The unit reads UNKNOWN naming this file, each case of the retry the reader has no row
-        # for, and its type — the selected test's own shape among them.
+        # The unit names this file, each case of the retry the reader has no row for, and its type
+        # (the selected test's own shape among them), with no cap. It reads UNKNOWN unless a failure
+        # of it can still be read: a failure whose test has no such shape outranks them, and the
+        # unit stays FAIL with it.
         said = (f"{os.path.basename(__file__)}: a retry this reader has no row for: "
-                + "; ".join(dict.fromkeys(unreadable))[:400])
-        r["status"] = "UNKNOWN"
+                + "; ".join(dict.fromkeys(unreadable)))
+        if not [f for f in r["failures"] if f not in r["unreadable"]]:
+            r["status"] = "UNKNOWN"
         r["note"] = f"{r['note']}; {said}" if r.get("note") else said
     r.setdefault("retries", {}).setdefault(test, []).append(record)
     json.dump(r, open(result_path, "w", encoding="utf-8"))
@@ -2164,7 +2212,8 @@ def row_first_seen(row, rs, index, reading, keep=None):
     naming it here is then listed), with the evidence in `previous`; and one entry for each unit with
     failures that has no result there at all, whose failures none could be compared: it counts them
     (`failed`) and names the first FIRST_SEEN_NAMED and each that KEEP(f) holds (`failures`: a planted
-    run's plant). READING(r, f): the summary's word for a failure, NEW or KNOWN. On a Rust row one
+    run's plant). READING(r, f): the summary's word for a failure, NEW, KNOWN or UNKNOWN (cmd_summary's
+    finding_reading); a unit entry has none (null). On a Rust row one
     finding is one fault, which two jobs of the row report when both ran (the cold control is the
     seeded job again), so there a finding is compared by whether the previous cut had it, not by how
     many places have it, and one entry names it."""
@@ -2460,19 +2509,35 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     known = read_known(known_path)
     skips = read_known_skips(known_path)
 
+    def unread_reading(r, row, f):
+        """The reading of failure f of result r when an attempt of its test carried a shape no row of
+        the table names (unreadable_shape), else None. The reader cannot say what that attempt did,
+        so the reading is never KNOWN, and neither a known-failure entry nor a later pass of the
+        same test answers for it: UNKNOWN when a known-failure entry names the failure (a retry
+        could have made it KNOWN), and when the platform report's test list and the leg disagree
+        about the test (`contradicted`: which of them is right is not known); else NEW, since no
+        retry can make a failure no entry names KNOWN."""
+        if not unreadable_shape(r, f):
+            return None
+        if f in (r.get("contradicted") or ()) or known_reason(known, row, r["who"], r["unit"], f) is not None:
+            return "UNKNOWN"
+        return "NEW"
+
     def failure_reason(r, row, f):
         """(the reason, how the summary shows it) for failure f of result r; no reason when the
         failure is NEW. A flaky entry gives its reason only when the test passed in a retry of the
         shape it failed in, in the same job: the whole unit again (set.sh, nextest.sh, ts.sh), or,
         where each test has a process of its own (nextest), that process again (record_retry's
         scope): a retry of a test alone from a shared process does not show the race of the full run."""
-        # A test an attempt of which carried a shape no row of the table names is read UNKNOWN
-        # here, before any entry or any retry of it: the reader cannot say what that attempt did,
-        # so neither a known-failure entry nor a later pass of the same test answers for it. The
-        # unit says the same of itself; this says it of the test, wherever a reading is published.
+        # A test an attempt of which carried a shape no row of the table names is read here, before
+        # any entry or any retry of it (unread_reading), and the line names the shape. The unit
+        # says the same of itself; this says it of the test, wherever a reading is published.
         shape = unreadable_shape(r, f)
         if shape:
-            return None, f"UNKNOWN ({os.path.basename(__file__)}: a result this reader has no row for: {f}: {shape})"
+            said = f"{os.path.basename(__file__)}: a result this reader has no row for: {f}: {shape}"
+            if unread_reading(r, row, f) == "UNKNOWN":
+                return None, f"UNKNOWN ({said})"
+            return None, f"**NEW** (no known-failure entry names it, so no retry could make it KNOWN; {said})"
         why = known_reason(known, row, r["who"], r["unit"], f)
         tries = r.get("retries", {}).get(f, [])
         outcomes = [t["outcome"] for t in tries]
@@ -2504,12 +2569,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         return None, f"**NEW** (listed as `{why}`, but no retry of its shape passed it: {seen}{first(tries[0])})"
 
     def finding_reading(r, row, f):
-        """What verdict.json's first_seen publishes as the reading of failure F: UNKNOWN where an
-        attempt of that test has a shape no row of the table names (failure_reason says so too),
-        else NEW when no known-failure entry answers for it, else KNOWN."""
-        if unreadable_shape(r, f):
-            return "UNKNOWN"
-        return "NEW" if failure_reason(r, row, f)[0] is None else "KNOWN"
+        """What verdict.json's first_seen publishes as the reading of failure F: NEW, KNOWN or
+        UNKNOWN. A failure whose test had an attempt of a shape no row of the table names reads
+        as unread_reading says (failure_reason says the same); any other reads NEW when no
+        known-failure entry answers for it, else KNOWN."""
+        return unread_reading(r, row, f) or ("NEW" if failure_reason(r, row, f)[0] is None else "KNOWN")
 
     run_rows = summary_rows()
     # Only the rows this run planned are read: a row it did not plan reads NOT RUN, and no unit of it is expected.
@@ -2568,6 +2632,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     lines.append("| Row | Verdict | Units: pass / known / fail / UNKNOWN | Tests: passed / failed / ignored / skipped themselves | Longest unit |")
     lines.append("|---|---|---|---|---|")
     details = []
+    # The failures of the units in rows that read UNKNOWN: the summary's first line does not say that
+    # it found no fault while such a unit lists one.
+    held = []
     verdicts = {}
     row_verdicts = {}
     for title, key in ROWS:
@@ -2603,6 +2670,13 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                         r.update(status="KNOWN", note=f"{len(listed)} test(s) skipped themselves as the known-failure list says")
                     else:
                         r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
+            # A unit that failed beside a test this reader could not read (a shape no row of the
+            # table names) fails for a failure that reads NEW: a failure it can read outranks the
+            # tests it cannot. A known failure is no fault, so with no failure NEW the unit reads
+            # UNKNOWN, naming each such test; it never reads KNOWN.
+            if r["status"] == "FAIL" and r.get("unreadable") and "NEW" not in [finding_reading(r, key, f) for f in r["failures"]]:
+                r = dict(r, status="UNKNOWN", note="no failure of it reads NEW, and a result of these tests has no row in this reader: "
+                                                   + "; ".join(f"{n}: {s}" for n, s in r["unreadable"].items()))
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
             # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
@@ -2631,6 +2705,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         lines.append(f"| {title} | **{verdict}** | {counts} | {tp} / {tf} / {ti} / {ts} | {lu} |")
         verdicts[key] = (verdict, rs)
         row_verdicts[key] = verdict
+        if verdict == "UNKNOWN":
+            held += [f for r in rs if r["status"] in ("FAIL", "UNKNOWN") for f in r["failures"]]
         # This row's failures that the previous cut's report does not hold (row_first_seen); on a
         # planted run, a unit entry of the planted row names the plant among its failures.
         planted_here = os.environ.get("SC_PLANT", "") == key and key in PLANTS
@@ -2642,6 +2718,13 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         for r in rs:
             if r["status"] == "UNKNOWN":
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNKNOWN: {r['note']}")
+            else:
+                # A unit that fails beside a test it could not read names here each such test that
+                # no FAILED line below names (a test that passed, of a whole-unit retry's report).
+                for n, shape in (r.get("unreadable") or {}).items():
+                    if n not in r["failures"]:
+                        details.append(f"- **{title}** `{r['unit']}` ({r['who']}): `{n}`: UNKNOWN ({os.path.basename(__file__)}: "
+                                       f"a result this reader has no row for: {n}: {shape})")
             # A unit that counts its findings (breakdown: the builtins-lint row, thousands of them)
             # lists the first of each kind here; its section below counts them all by lint and file.
             cap = LISTED_PER_KIND if "breakdown" in r else None
@@ -2708,6 +2791,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  if rs else "-")
         lines.append(f"| {title} | **{verdict}** | {units} | {sum(len(r['failures']) for r in rs)} finding(s) | - |")
         row_verdicts[job] = verdict
+        if verdict == "UNKNOWN":
+            held += [f for r in rs if r["status"] in ("FAIL", "UNKNOWN") for f in r["failures"]]
         rust_read[job] = ([r["unit"] for r in rs if r["status"] in ("PASS", "FAIL")],
                           [(r["unit"], r["note"]) for r in rs if r["status"] == "UNKNOWN"])
         if verdict != "PASS":
@@ -2768,11 +2853,17 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     "No failure the comparison could read is new at this cut; it could not compare what is under \"Not "
                     "compared\" below, and a new failure may be there." if blind else
                     "Every failure of this run was in the previous cut's report too: none is new at this cut.", ""]
+        # A NEW failure whose test had an attempt of a shape no row of the table names says so here
+        # too, as its detail line does (unread_reading): NEW names the shape wherever it is shown.
+        shaped = {(r["row"], r["unit"], r["who"], f) for r in results for f in r.get("failures", []) if unreadable_shape(r, f)}
         for e in first_seen[:200]:
             name = row_title[e["row"]]
             if e["kind"] == "failure":
-                said = ("**NEW**" if e["reading"] == "NEW" else
-                        "UNKNOWN (an attempt of it has a shape no row of the outcome table names; the detail below "
+                said = (("**NEW** (an attempt of it has a shape no row of the outcome table names, and no known-failure "
+                         "entry names it, so no retry could make it KNOWN; the detail below names the shape)"
+                         if (e["row"], e["unit"], e["who"], e["finding"]) in shaped else "**NEW**") if e["reading"] == "NEW" else
+                        "UNKNOWN (an attempt of it has a shape no row of the outcome table names, and a known-failure "
+                        "entry names it or the platform report's test list and leg disagree on it; the detail below "
                         "names the shape)" if e["reading"] == "UNKNOWN" else "KNOWN (on the known-failure list)")
                 seen_top.append(f"- **{name}** `{e['unit']}` ({e['who']}): FAILED `{e['finding']}`: {said}; {e['previous']}")
             elif e["kind"] == "unit":
@@ -2956,8 +3047,12 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             f" These rows could not be read either and read UNKNOWN: {named('UNKNOWN')}. A fault outranks a row that "
             "could not be read, so the exit is 1, not 2." if "UNKNOWN" in shown else "")
     elif "UNKNOWN" in shown:
-        said = (f"it found no fault, but these rows could not be read and read UNKNOWN: {named('UNKNOWN')}. This run did "
-                "not look at everything it was to check; each reason is in the list below. 2 is not the failure code.")
+        said = (f"it found no fault, but these rows could not be read and read UNKNOWN: {named('UNKNOWN')}." if not held else
+                f"these rows could not be read and read UNKNOWN: {named('UNKNOWN')}. They list {len(held)} failure(s) "
+                "beside what could not be read, each named in the list below with its reading: a fault may be among "
+                "them.")
+        said += (" This run did not look at everything it was to check; each reason is in the list below. 2 is not "
+                 "the failure code.")
     else:
         said = f"every row that ran passed, but {unwritten}, so no reader can see this pass. 2 is not the failure code."
     top[:0] = [f"**Exit {code} ({verdict})**: {said}", ""]
@@ -3245,6 +3340,39 @@ def selftest():
         check("  and the result keeps that shape against the test itself",
               (r["unreadable"].get("p::t1", "").startswith("nextest_outcomes.py:"), type_ in r["unreadable"].get("p::t1", "")),
               (True, True))
+    # A failure the reader can read outranks a test it cannot: a unit with a failure of a named type
+    # beside a test of a type no row names fails with that failure, names the other test with its
+    # type, and keeps that shape against that test alone. Red before: the unit read UNKNOWN, and its
+    # summary said that it found no fault. The control: the same test beside a pass alone reads UNKNOWN.
+    def cases_xml(fn, cases):
+        p = os.path.join(d, fn)
+        with open(p, "w") as f:
+            f.write('<testsuites><testsuite name="pi-builtins">' + "".join(
+                f'<testcase classname="pi-builtins" name="{n}" time="1">' + "".join(
+                    f"<{tag} type=\"{t}\">thread '{n}' (1) panicked at src/lib.rs:1:1:\nleft 1, right 2\n</{tag}>"
+                    for tag, t in elements) + "</testcase>" for n, elements in cases) + "</testsuite></testsuites>")
+        return p
+
+    def cases_junit(fn, cases):
+        return parse_junit(cases_xml(fn, cases), "100", 1, "builtins", "pi-builtins", "runner", (0,), (100,))
+
+    named_fail, wat = [("failure", "test failure with exit code 101")], [("failure", "test wat")]
+    r = cases_junit("readable-beside-unnamed.xml", [("x", named_fail), ("z", wat), ("a", [])])
+    check("nextest a failure of a named type beside a test of a type no row names: the unit fails, naming that test",
+          (r["status"], r["failures"], sorted(r["unreadable"]),
+           r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: pi-builtins::z: "
+                                "nextest_outcomes.py:") and "'test wat'" in r["note"]),
+          ("FAIL", ["pi-builtins::x", "pi-builtins::z"], ["pi-builtins::z"], True))
+    r = cases_junit("unnamed-beside-pass.xml", [("z", wat), ("a", [])])
+    check("  the control: that test beside a pass alone reads UNKNOWN",
+          (r["status"], r["failures"], sorted(r["unreadable"])), ("UNKNOWN", ["pi-builtins::z"], ["pi-builtins::z"]))
+    # The unit's note names each test of a type no row names, however many. Red before: it named
+    # the first six of seven. The control: six, each named.
+    for n in (7, 6):
+        r = cases_junit(f"unnamed-{n}.xml", [(f"t{i}", wat) for i in range(1, n + 1)] + [("a", [])])
+        check("nextest the unit's note names each of seven tests of a type no row names" if n == 7
+              else "  the control: six, each named",
+              [i for i in range(1, n + 1) if f"pi-builtins::t{i}: nextest_outcomes.py:" in r["note"]], list(range(1, n + 1)))
     # The same closed table on the retry path: a retry whose type no row names is `unknown`, not a
     # failure the summary can lay at the test's door, and its record carries the type.
     r = shaped("unnamed-retry.xml", "rerunFailure", "test wat")
@@ -3327,8 +3455,10 @@ def selftest():
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
     # `retried` reads every case of the retry report, not the selected test alone: that retry ran
     # the whole unit, so a shape no row of the table names anywhere in it is a result of this unit
-    # the reader cannot read, and the unit says UNKNOWN naming that case and its type. The selected
-    # test keeps its own record: a pass of its attempt is still a pass of that attempt.
+    # the reader cannot read, and the unit names that case and its type. The unit's failure of the
+    # selected test, which the reader did read, outranks that case: the unit still fails, and the
+    # summary reads it UNKNOWN when no failure of it reads NEW. The selected test keeps its own
+    # record: a pass of its attempt is still a pass of that attempt.
     whole = os.path.join(d, "whole-unit-retry.xml")
     for type_, want in (("test wat", "UNKNOWN"), ("test failure with exit code 101", "FAIL")):
         with open(whole, "w") as f:
@@ -3347,12 +3477,29 @@ def selftest():
               (got, back["retries"]["pi-builtins::t2"][-1]["outcome"], back["status"],
                "pi-builtins::t1" in back["note"] and type_ in back["note"],
                type_ in back.get("unreadable", {}).get("pi-builtins::t1", "")),
-              ("pass", "pass", want, want == "UNKNOWN", want == "UNKNOWN"))
+              ("pass", "pass", "FAIL", want == "UNKNOWN", want == "UNKNOWN"))
+    # The note names each case of the retry that the reader has no row for, however many. Red
+    # before: it stopped at 400 characters, in the fourth of eight. The control: three, each named.
+    for n in (8, 3):
+        many = os.path.join(d, f"retry-{n}-unnamed.xml")
+        with open(many, "w") as f:
+            f.write('<testsuites><testsuite name="pi-builtins"><testcase classname="pi-builtins" name="t2" time="1"/>' + "".join(
+                f'<testcase classname="pi-builtins" name="u{i}" time="1"><failure type="test wat">no</failure></testcase>'
+                for i in range(1, n + 1)) + "</testsuite></testsuites>")
+        rjm = os.path.join(d, f"retry-{n}-unnamed.json")
+        json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, passed=0, failed=1,
+                         failures=["pi-builtins::t2"], tests=[("pi-builtins::t2", 1.0)]), open(rjm, "w"))
+        record_retry(rjm, "pi-builtins::t2", many, "the whole unit again")
+        back = json.load(open(rjm))
+        check("record_retry names each of eight cases of a retry the reader has no row for" if n == 8
+              else "  the control: three, each named",
+              [i for i in range(1, n + 1) if f"pi-builtins::u{i}: nextest_outcomes.py:" in back["note"]], list(range(1, n + 1)))
     # A retry element alone, with no <failure> or <error> on its case: nextest writes a retry only
     # beside the failure it retried, so no row reads one alone, whatever its type. The case is a
     # failure, never a pass, and its unit reads UNKNOWN naming the shape; a whole-unit retry that
-    # holds it on another case says the same of its unit. Red before: the reader left the element
-    # out, the case read as a pass and the unit's row read KNOWN, for a named type as for another.
+    # holds it on another case names it too, beside the failure of the unit it read. Red before: the
+    # reader left the element out, the case read as a pass and the unit's row read KNOWN, for a
+    # named type as for another.
     for type_ in ("test wat", "test failure with exit code 101"):
         with open(whole, "w") as f:
             f.write('<testsuites><testsuite name="pi-builtins">'
@@ -3375,7 +3522,7 @@ def selftest():
         check(f"record_retry of a whole-unit retry holding a lone <rerunFailure> of type {type_!r} on another case",
               (got, back["status"], "pi-builtins::t1" in back["note"] and "with no <failure> or <error>" in back["note"],
                "with no <failure> or <error>" in back.get("unreadable", {}).get("pi-builtins::t1", "")),
-              ("pass", "UNKNOWN", True, True))
+              ("pass", "FAIL", True, True))
     # The shared outcome table is cargo-nextest's vocabulary. bun writes the class of the exception
     # its test raised in `type` (AssertionError, RangeError, a driver's error class), which says
     # nothing in that vocabulary: in its report a typed <failure> is the test failing, with its
@@ -5044,7 +5191,10 @@ def selftest():
     # published for that test is UNKNOWN, naming the shape, however its retries ended. The record
     # of nextest's own flaky attempt holds only the pass the case ended with, and a whole-unit
     # retry that could not be read may be followed by a clean one; neither is an answer, because
-    # what the attempt before them did is not known. Its unit says the same of itself.
+    # what the attempt before them did is not known. A known-failure entry names k, so a retry could
+    # have made it KNOWN: it reads UNKNOWN. Its unit failed, but no failure of it reads NEW, so the
+    # unit reads UNKNOWN too (a known failure is no fault), naming k, and the first line does not say
+    # that the run found no fault while that unit lists one.
     shape_said = "nextest_outcomes.py:45: no row names a <flakyFailure> of type 'test infrastructure failure'"
     for label, tries, unreadable in (
             ("whose only record is the pass nextest's own retry ended with", [rt("pass")], True),
@@ -5055,10 +5205,80 @@ def selftest():
             fixture["unreadable"] = {"k": shape_said}
         json.dump(fixture, open(os.path.join(res, "zle-runner.json"), "w"))
         rc, out = summary()
+        top = next((l for l in out.splitlines() if l.startswith("**Exit ")), "")
         check(f"a flaky failure {label} reads {'UNKNOWN' if unreadable else 'KNOWN'}",
               (f"FAILED `k`: UNKNOWN ({os.path.basename(__file__)}: a result this reader has no row for: "
-               f"k: {shape_said})" in out, "FAILED `k`: KNOWN (flaky: a race;" in out, rc),
-              (unreadable, not unreadable, 1 if unreadable else 0))
+               f"k: {shape_said})" in out, "FAILED `k`: KNOWN (flaky: a race;" in out,
+               "| pi-shell set (runner) | **UNKNOWN** |" in out, "found no fault" in top, rc),
+              (unreadable, not unreadable, unreadable, False, 2 if unreadable else 0))
+    # A unit's failure that the reader can read outranks its test that it cannot (a type no row of
+    # the outcome table names), end to end: the unit fails, the row fails and the summary exits 1;
+    # that test reads NEW, its shape named, as no known-failure entry names it. Red before: the
+    # unit read UNKNOWN, the summary exited 2 and its first line said that it found no fault. The
+    # control: both types named.
+    zle_file = os.path.join(res, "zle-runner.json")
+    kept_known = open(known_file).read()
+    open(known_file, "w").write("# none\n")
+
+    def zle_unit(fn, cases, retry=None):
+        json.dump(dict(cases_junit(fn, cases), row="set-runner", unit="pi-shell::zle_pty", who="runner"), open(zle_file, "w"))
+        if retry:
+            record_retry(zle_file, *retry)
+        rc, out = summary()
+        return rc, out, next((l for l in out.splitlines() if l.startswith("**Exit ")), "")
+
+    rc, out, top = zle_unit("set-readable-beside-unnamed.xml", [("x", named_fail), ("z", wat), ("p", [])])
+    check("summary: a failure the reader can read beside a test of a type no row names fails the unit, the shape named",
+          ("| pi-shell set (runner) | **FAIL** |" in out, top.startswith("**Exit 1 (FAIL)**: it found a fault"),
+           "FAILED `pi-builtins::x`: **NEW**" in out,
+           "FAILED `pi-builtins::z`: **NEW** (no known-failure entry names it, so no retry could make it KNOWN; "
+           f"{os.path.basename(__file__)}: a result this reader has no row for: pi-builtins::z: nextest_outcomes.py:" in out, rc),
+          (True, True, True, True, 1))
+    rc, out, top = zle_unit("set-both-named.xml", [("x", named_fail), ("z", named_fail), ("p", [])])
+    check("  the control: the same unit with both types named fails", ("| pi-shell set (runner) | **FAIL** |" in out, rc), (True, 1))
+    # A unit whose only failure is of a type no row names reads UNKNOWN (no failure of it can be
+    # read), and that failure reads NEW, its shape named; the first line names the failure such a
+    # row lists and does not say that the run found no fault. Red before: the failure read UNKNOWN
+    # and the first line said so. The control, in the same run: a unit that could not be read and
+    # lists no failure (exit 100 with every test passed) does say that it found no fault.
+    rc, out, top = zle_unit("set-unnamed-alone.xml", [("z", wat), ("p", [])])
+    check("summary: a unit whose only failure is of a type no row names reads UNKNOWN, the failure NEW, and the "
+          "first line names it and does not say that the run found no fault",
+          ("| pi-shell set (runner) | **UNKNOWN** |" in out, "FAILED `pi-builtins::z`: **NEW** (no known-failure entry" in out,
+           top.startswith("**Exit 2 (UNKNOWN)**: these rows could not be read and read UNKNOWN: pi-shell set (runner) "
+                          "(`set-runner`). They list 1 failure(s)"), "found no fault" in top, rc),
+          (True, True, True, False, 2))
+    rc, out, top = zle_unit("set-all-passed-exit-100.xml", [("p", [])])
+    check("  the control: a unit that could not be read and lists no failure says that it found no fault",
+          ("| pi-shell set (runner) | **UNKNOWN** |" in out, top.startswith("**Exit 2 (UNKNOWN)**: it found no fault, but"), rc),
+          (True, True, 2))
+    # A unit whose failures it can read are all known, beside a test of a whole-unit retry whose
+    # type no row names, reads UNKNOWN, never KNOWN, naming that test; with a failure that reads NEW
+    # beside them it fails, and the summary names that test in its own line. Red before (the
+    # second): the unit read UNKNOWN and the test was named only in its note. The control: the same
+    # retry with that test passing reads KNOWN.
+    open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tpi-builtins::k\tflaky: a race\n")
+    for label, cases, p_case, want in (
+            ("a known failure and a test a retry could not read: UNKNOWN, never KNOWN",
+             [("k", named_fail), ("p", [])], wat, ("UNKNOWN", True, True, False, 2)),
+            ("a NEW failure beside them fails, the test named in its own line",
+             [("k", named_fail), ("x", named_fail), ("p", [])], wat, ("FAIL", False, True, True, 1)),
+            ("  the control: the same retry with that test passing reads KNOWN",
+             [("k", named_fail), ("p", [])], [], ("KNOWN", False, True, False, 0))):
+        again = [(n, {"k": [], "p": p_case}.get(n, e)) for n, e in cases]
+        rc, out, top = zle_unit(f"set-retry-{len(cases)}-{len(p_case)}.xml", cases,
+                                ("pi-builtins::k", cases_xml(f"set-retry-{len(cases)}-{len(p_case)}-again.xml", again),
+                                 "the binary again"))
+        check(f"summary: {label}",
+              (next((v for v in ("UNKNOWN", "FAIL", "KNOWN", "PASS") if f"| pi-shell set (runner) | **{v}** |" in out), None),
+               "`pi-shell::zle_pty` (runner): UNKNOWN: no failure of it reads NEW, and a result of these tests has no row in "
+               "this reader: pi-builtins::p: nextest_outcomes.py:" in out,
+               "FAILED `pi-builtins::k`: KNOWN (flaky: a race; it passed on retry 1 of 1" in out,
+               f"`pi-shell::zle_pty` (runner): `pi-builtins::p`: UNKNOWN ({os.path.basename(__file__)}: a result this reader "
+               "has no row for: pi-builtins::p: nextest_outcomes.py:" in out, rc),
+              want)
+    open(known_file, "w").write(kept_known)
+    json.dump(zle_runner, open(zle_file, "w"))
     json.dump(dict(zle_runner, retries={"k": [rt("fail"), rt("fail")]}), open(os.path.join(res, "zle-runner.json"), "w"))
     rc, out = summary()
     check("a flaky failure that failed every try",
@@ -5341,21 +5561,26 @@ def selftest():
     # shared reader: a flaky entry gives KNOWN only when a retry passed (<flakyFailure> then a pass);
     # failing every try (<rerunFailure>) reads NEW; a repeat that passed is not a retry and counts
     # for nothing; a test that passed only on its retry and has no entry reads NEW, as flaky.
-    def platform_run(name, line, verdict, passed, cases):
+    def platform_run(name, line, verdict, passed, cases, other=("PASS", "2/2", ""), shape=None, leg=True):
+        """platform_results and the summary on one platform report: tests.tsv's rows for transposes
+        (VERDICT, PASSED) and for other (OTHER: verdict, passed, its case in every repeat), with
+        SHAPE as transposes' shape in a last `shape` column when it is given; and, with LEG, the
+        leg's JUnit report, one repeat per case of CASES for transposes."""
         os.makedirs(os.path.join(d, name, "pc-report"))
-        leg = os.path.join(d, name, "pc-results-macos-head-user-1")
-        os.makedirs(leg)
         write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
         write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
-        write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
-              f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0\n"
-              "macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\tPASS\t2/2\t0\t0\t0\t0\n")
-        write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
-        suites = "".join(f'<testsuite name="pi-shell::zle_widgets_pty@stress-{i}">'
-                         f'<testcase classname="pi-shell::zle_widgets_pty" name="transposes" time="1">{c}</testcase>'
-                         '<testcase classname="pi-shell::zle_widgets_pty" name="other" time="1"/></testsuite>'
-                         for i, c in enumerate(cases))
-        write(f"{name}/pc-results-macos-head-user-1/junit.xml", f"<testsuites>{suites}</testsuites>")
+        last = ("", "") if shape is None else ("\tshape", "\t")
+        write(f"{name}/pc-report/tests.tsv", f"platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run{last[0]}\n"
+              f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0{last[1]}{shape or ''}\n"
+              f"macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\t{other[0]}\t{other[1]}\t0\t0\t0\t0{last[1]}\n")
+        if leg:
+            os.makedirs(os.path.join(d, name, "pc-results-macos-head-user-1"))
+            write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
+            suites = "".join(f'<testsuite name="pi-shell::zle_widgets_pty@stress-{i}">'
+                             f'<testcase classname="pi-shell::zle_widgets_pty" name="transposes" time="1">{c}</testcase>'
+                             f'<testcase classname="pi-shell::zle_widgets_pty" name="other" time="1">{other[2]}</testcase></testsuite>'
+                             for i, c in enumerate(cases))
+            write(f"{name}/pc-results-macos-head-user-1/junit.xml", f"<testsuites>{suites}</testsuites>")
         r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit)}["macos"]
         json.dump(r, open(os.path.join(res, "macos.json"), "w"))
         return r, summary()
@@ -5403,22 +5628,24 @@ def selftest():
           ("UNKNOWN", ["unknown"], True, True, True, True, True))
     # A test that timed out is shown with its verdict after its name, which no entry names; that
     # suffix is for display only. What this reader read of the test is found by the test's own key,
-    # so a timeout whose retry has a type no row names reads UNKNOWN with that shape, in the result
-    # and in the summary's detail; the same timeout with a named retry reads NEW and keeps its
-    # retry. Red before: the lookup used the shown name, found nothing, and the detail read NEW.
+    # so a timeout whose retry has a type no row names keeps that shape, in the result and in the
+    # summary's detail, and reads NEW with it: no known-failure entry names the shown name, so no
+    # retry could make it KNOWN. The same timeout with a named retry reads NEW and keeps its retry.
+    # Red before: the detail read UNKNOWN (round 15; before it, the lookup used the shown name, found
+    # nothing, and the detail read NEW with no shape).
     shown = f"{tn} (TIMEOUT)"
-    for type_, want in (("test wat", "UNKNOWN"), ("test failure with exit code 101", "NEW")):
+    for type_, unnamed_type in (("test wat", True), ("test failure with exit code 101", False)):
         timed = f'<failure type="test timeout" message="no end"/><rerunFailure type="{type_}" message="no end"/>'
-        r, (rc, out) = platform_run(f"pcf-timeout-{want}", "TIMEOUT (1 past the time bound: x) run=2 ignored=0",
+        r, (rc, out) = platform_run(f"pcf-timeout-{unnamed_type}", "TIMEOUT (1 past the time bound: x) run=2 ignored=0",
                                     "TIMEOUT", "0/1", [timed])
-        check(f"a platform timeout whose retry has {'a type no row names' if want == 'UNKNOWN' else 'a named type'} "
-              f"reads {want} for that test",
+        check(f"a platform timeout whose retry has {'a type no row names reads NEW, the shape named' if unnamed_type else 'a named type reads NEW'}",
               (r["failures"], "no row names a <rerunFailure> of type 'test wat'" in r.get("unreadable", {}).get(shown, ""),
-               f"FAILED `{shown}`: UNKNOWN ({os.path.basename(__file__)}: a result this reader has no row for: {shown}: "
-               "nextest_outcomes.py:" in out, f"FAILED `{shown}`: **NEW**" in out, rc),
-              ([shown], want == "UNKNOWN", want == "UNKNOWN", want == "NEW", 2 if want == "UNKNOWN" else 1))
+               f"FAILED `{shown}`: **NEW** (no known-failure entry names it, so no retry could make it KNOWN; "
+               f"{os.path.basename(__file__)}: a result this reader has no row for: {shown}: nextest_outcomes.py:" in out,
+               f"FAILED `{shown}`: **NEW**" in out, rc),
+              ([shown], unnamed_type, unnamed_type, True, 2 if unnamed_type else 1))
         check("  and its retry record is found by the test's own key",
-              [x["outcome"] for x in r["retries"].get(shown, [])], ["unknown" if want == "UNKNOWN" else "fail"])
+              [x["outcome"] for x in r["retries"].get(shown, [])], ["unknown" if unnamed_type else "fail"])
     # Where this reader's own read of a leg contradicts the report's test list, the leg wins. A
     # report an older platform-checks wrote counts a test whose case holds a retry element alone
     # (no <failure> or <error>) as passed; this reader reads that case as a failure of a shape no
@@ -5440,6 +5667,59 @@ def selftest():
                                 "1/1", [""])
     check("  the control: the same list beside a leg in which the test passed reads PASS",
           (r["status"], r["passed"], r["failed"], r.get("unreadable")), ("PASS", 2, 0, {}))
+    # A pass whose output says that it checked nothing (a skip marker, as parse_junit reads a passing
+    # case; the platform checks keep a passing test's output with keep_success_output) is no pass:
+    # where tests.tsv counts that test as passed, the leg wins as above, and the test reads UNKNOWN
+    # whatever the known-failure list says (two reports of it disagree). Red before: 2 passed, 0
+    # failed, PASS, exit 0. The control: a pass whose output says nothing of the kind reads PASS.
+    for said_out, want in (("UNKNOWN: fixture prerequisite absent", ("UNKNOWN", 1, 1, [tn], True, True, True, 2)),
+                           ("ran to its end", ("PASS", 2, 0, [], False, False, False, 0))):
+        r, (rc, out) = platform_run(f"pcf-listed-pass-said-{len(said_out)}", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
+                                    "PASS", "1/1", [f"<system-out>{said_out}\n</system-out>"])
+        check("a test the report's list counts as passed whose pass said it checked nothing reads UNKNOWN" if want[0] == "UNKNOWN"
+              else "  the control: a pass that said nothing of the kind reads PASS",
+              (r["status"], r["passed"], r["failed"], r["failures"], SAID_NO_CHECK in r.get("unreadable", {}).get(tn, ""),
+               "tests.tsv reads PASS" in r.get("unreadable", {}).get(tn, ""), f"FAILED {t}: UNKNOWN (" in out, rc), want)
+    # A platform failure this reader can read outranks a test of a type no row names: the unit fails
+    # with it and names that test. The platform report's line puts UNKNOWN over the verdict it
+    # counted for such a leg (pc.py leg_line); this reader weighs the counted verdict. Red before:
+    # the unit read UNKNOWN. The control: the same line with that test failing alone reads UNKNOWN.
+    wat_retry = shape_problem("rerunFailure", "test wat")
+    over = f"UNKNOWN (pc.py: a result this reader has no row for: {tn}: {wat_retry}){LEG_COUNTED}"
+    other_n = "pi-shell::zle_widgets_pty::other"
+    r, (rc, out) = platform_run("pcf-readable-beside-unnamed", over + "FAIL (2 failed: x, y) run=2 ignored=0", "FAIL", "0/1",
+                                [unnamed_retry], other=("FAIL", "0/1", '<failure message="left 1, right 2"/>'))
+    check("a platform failure this reader can read beside a test of a type no row names: FAIL, naming that test",
+          (r["status"], sorted(r["failures"]), sorted(r["unreadable"]),
+           r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: {tn}: {wat_retry}"),
+           f"FAILED `{other_n}`: **NEW**" in out, "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
+          ("FAIL", sorted([tn, other_n]), [tn], True, True, True, 1))
+    r, (rc, out) = platform_run("pcf-unnamed-alone-counted", over + "FAIL (1 failed: x) run=2 ignored=0", "FAIL", "0/1",
+                                [unnamed_retry])
+    check("  the control: that test failing alone reads UNKNOWN", (r["status"], rc), ("UNKNOWN", 2))
+    # The unit's note names each test and shape no row names, however many. Red before: it stopped
+    # at 400 characters, in the fourth of eight. The control: two, each named.
+    many = [f'<failure message="m"/><rerunFailure type="test wat {i}" message="m"/>' for i in range(1, 9)]
+    for n in (8, 2):
+        r, _ = platform_run(f"pcf-shapes-{n}", f"FAIL (1 failed: x) run={2 * n} ignored=0", "FAIL", f"0/{n}", many[:n])
+        check("a platform unit's note names each of eight shapes no row names" if n == 8 else "  the control: two, each named",
+              [i for i in range(1, n + 1) if f"'test wat {i}'" in r["note"]], list(range(1, n + 1)))
+    # A unit whose report counted a failure beside a pass its leg contradicts reads UNKNOWN (the
+    # contradiction), and says that a fault was found: the unit's note keeps the verdict line before
+    # the contradiction, and the summary's first line counts the failures it lists, never "it found
+    # no fault". Red before: the note held the contradiction alone, and the first line said that the
+    # run found no fault. The control: the same report with that pass agreed reads FAIL, exit 1.
+    for case, want in ((flaky_pass, ("UNKNOWN", True, True, sorted([tn, other_n]), True, True, False, 2)),
+                       ("", ("FAIL", False, False, [other_n], True, False, False, 1))):
+        r, (rc, out) = platform_run(f"pcf-fail-beside-contradicted-{bool(case)}", "FAIL (1 failed: y) run=2 ignored=0", "PASS", "1/1",
+                                    [case], other=("FAIL", "0/1", '<failure message="left 1, right 2"/>'))
+        top = next((l for l in out.splitlines() if l.startswith("**Exit ")), "")
+        check("a platform unit's counted failure beside a contradicted pass: UNKNOWN, the note keeps the failure"
+              if case else "  the control: the pass agreed: FAIL",
+              (r["status"], r["note"].startswith("FAIL (1 failed: y) run=2 ignored=0; "),
+               "the platform report's test list counts as passed what its JUnit report does not" in r["note"],
+               sorted(r["failures"]), f"FAILED `{other_n}`: **NEW**" in out, "They list 2 failure(s)" in top,
+               "found no fault" in top, rc), want)
     # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
     # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
@@ -5450,6 +5730,31 @@ def selftest():
            f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it: skip" in out,
            "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
           (["skip"], True, True, 1))
+    # tests.tsv names each test's shape no row names (its `shape` column). Where the leg's own JUnit
+    # report did not land (its download failed while the report's landed), that column is the
+    # test's shape for this reader too, so the reading of the test is the same with the leg as
+    # without it: UNKNOWN for a test a known-failure entry names (a retry could have made it KNOWN),
+    # NEW with the shape for one no entry names (a timeout: no entry names its shown name). Red
+    # before: without the leg the shape was lost, the listed test read NEW ("no retry of its unit
+    # ran") and the timeout's line named no shape. The control, in the same run: the same report
+    # beside its leg.
+    timed_wat = '<failure type="test timeout" message="no end"/><rerunFailure type="test wat" message="no end"/>'
+    for leg_here in (False, True):
+        r, (rc, out) = platform_run(f"pcf-shape-listed-{leg_here}", over + "FAIL (1 failed: x) run=2 ignored=0", "FAIL", "0/1",
+                                    [unnamed_retry], shape=wat_retry, leg=leg_here)
+        check(("  the control: " if leg_here else "") + "a listed platform test whose retry has a type no row names reads "
+              f"UNKNOWN with that shape, {'beside' if leg_here else 'without'} its leg",
+              (r["status"], wat_retry in r.get("unreadable", {}).get(tn, ""),
+               f"FAILED {t}: UNKNOWN ({os.path.basename(__file__)}: a result this reader has no row for: {tn}: {wat_retry}" in out, rc),
+              ("UNKNOWN", True, True, 2))
+        r, (rc, out) = platform_run(f"pcf-shape-timeout-{leg_here}", over + "TIMEOUT (1 past the time bound: x) run=2 ignored=0",
+                                    "TIMEOUT", "0/1", [timed_wat], shape=wat_retry, leg=leg_here)
+        check(("  the control: " if leg_here else "") + "a platform timeout whose retry has a type no row names reads NEW "
+              f"with that shape, {'beside' if leg_here else 'without'} its leg",
+              (r["status"], r["failures"], wat_retry in r.get("unreadable", {}).get(shown, ""),
+               f"FAILED `{shown}`: **NEW** (no known-failure entry names it, so no retry could make it KNOWN; "
+               f"{os.path.basename(__file__)}: a result this reader has no row for: {shown}: {wat_retry}" in out, rc),
+              ("UNKNOWN", [shown], True, True, 2))
     # A case with nextest's retry elements and no record of them is UNKNOWN by name (the reading of the
     # elements planted broken, as for parse_junit).
     g = globals()
@@ -6367,21 +6672,45 @@ def selftest():
              ("row", "rust_test", None, "the row reads FAIL", None, "it read PASS at the previous cut, and no unit of it "
               "could be read here, so its findings were not compared")]
     # The same reading in verdict.json: a failure whose test has a shape no row of the table names
-    # publishes `UNKNOWN`, not the `NEW` or `KNOWN` the comparison would give it. The control is the
-    # same fixture without that shape.
+    # is never KNOWN there either. With no known-failure entry for it, no retry can make it KNOWN, so
+    # it reads NEW, and the detail names the shape; with an entry, a retry could have, so it reads
+    # UNKNOWN. Red before: both read UNKNOWN. The control is the same fixture without that shape.
+    # The unit holds a failure the reader read (standing::t), so it reads FAIL.
     shape_seen = "nextest_outcomes.py:45: no row names a <rerunFailure> of type 'test infrastructure failure'"
-    json.dump(dict(unit3(set3, here3[set3]), status="UNKNOWN", unreadable={"newly::t": shape_seen}), open(at3[set3], "w"))
-    out, rec = summary3(previous3(prev_units3, about={"from": from3, "why": None}))
-    check("first seen: a failure whose shape has no row reads UNKNOWN, and the summary names the shape",
-          ([e["reading"] for e in rec["first_seen"] if e["finding"] == "newly::t"],
-           f"FAILED `newly::t`: UNKNOWN ({os.path.basename(__file__)}: a result this reader has no row for: "
-           f"newly::t: {shape_seen})" in out,
-           "an attempt of it has a shape no row of the outcome table names" in out),
-          (["UNKNOWN"], True, True))
+    json.dump(dict(unit3(set3, here3[set3]), unreadable={"newly::t": shape_seen}), open(at3[set3], "w"))
+    for entry, want in ((None, "NEW"), ("flaky: a race", "UNKNOWN")):
+        open(known3, "w").write(f"set-runner\trunner\t{set3[1]}\tnewly::t\t{entry}\n" if entry else "# none\n")
+        out, rec = summary3(previous3(prev_units3, about={"from": from3, "why": None}))
+        said_seen = (f"{os.path.basename(__file__)}: a result this reader has no row for: newly::t: {shape_seen})")
+        check(f"first seen: a failure whose shape has no row {'and no known-failure entry reads NEW' if want == 'NEW' else 'and a known-failure entry reads UNKNOWN'}, "
+              "and the summary names the shape",
+              ([e["reading"] for e in rec["first_seen"] if e["finding"] == "newly::t"],
+               (f"FAILED `newly::t`: **NEW** (no known-failure entry names it, so no retry could make it KNOWN; {said_seen}" if want == "NEW"
+                else f"FAILED `newly::t`: UNKNOWN ({said_seen}") in out,
+               "an attempt of it has a shape no row of the outcome table names, and a known-failure entry names it" in out,
+               "FAILED `newly::t`: **NEW** (an attempt of it has a shape no row of the outcome table names, and no "
+               "known-failure entry names it, so no retry could make it KNOWN; the detail below names the shape); "
+               "it passed at the previous cut" in out),
+              ([want], True, want == "UNKNOWN", want == "NEW"))
+    open(known3, "w").write("# none\n")
     json.dump(unit3(set3, here3[set3]), open(at3[set3], "w"))
     out, rec = summary3(previous3(prev_units3, about={"from": from3, "why": None}))
-    check("  the control: the same failure with no such shape reads NEW",
-          [e["reading"] for e in rec["first_seen"] if e["finding"] == "newly::t"], ["NEW"])
+    check("  the control: the same failure with no such shape reads NEW, and its first-seen line names no shape",
+          ([e["reading"] for e in rec["first_seen"] if e["finding"] == "newly::t"],
+           "FAILED `newly::t`: **NEW**; it passed at the previous cut" in out), (["NEW"], True))
+    # The workflow's account of first_seen names each reading an entry can have, with its rule, and
+    # row_first_seen's own account names them too. Red before: it named NEW and KNOWN only, and
+    # nothing of UNKNOWN or of a unit entry's null. The control: the account is found and names NEW.
+    lines = open(WORKFLOW).read().splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith("# First seen at this cut")), None)
+    told = " ".join(l[2:] for l in lines[start:next(i for i in range(start, len(lines)) if lines[i].startswith("# Artifacts:"))]) if start is not None else ""
+    check("the workflow's account of first_seen names each reading with its rule, and a unit entry's null",
+          ("The reading of a failure is NEW, KNOWN or UNKNOWN" in told, "KNOWN when the known-failure list answers for it" in told,
+           "UNKNOWN when an attempt of its test has a shape no row of" in told, "a known-failure entry names the test" in told,
+           "list and its leg disagree on the test" in told, "NEW, the shape named when there is one" in told,
+           "A unit entry's reading is null" in told, all(w in (row_first_seen.__doc__ or "") for w in ("NEW", "KNOWN", "UNKNOWN", "null"))),
+          (True,) * 8)
+    check("  the control: the account is found, and names NEW", (start is not None, "NEW" in told), (True, True))
     check("first seen: a new finding (the plant's link) is in first_seen",
           (isinstance(seen3(rec), list), plant_entry in (seen3(rec) if isinstance(seen3(rec), list) else [])), (True, True))
     check("first seen: a finding at both cuts is not (a set test that failed at both, a docs link and a clippy finding at "
