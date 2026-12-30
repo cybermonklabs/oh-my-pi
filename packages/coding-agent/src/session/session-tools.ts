@@ -827,6 +827,8 @@ export class SessionTools {
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/** See {@link turnPromptPrepared}. */
+	#turnPromptPrepared = false;
 	#headSignature: string | undefined;
 	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
@@ -1072,14 +1074,16 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
+		this.#turnPromptPrepared = true;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
 	/**
 	 * Runs `commit`, which puts the system prompt of a turn on the agent, and hands `onCommitted` the call that takes it
-	 * off again if the turn never starts. An agent's turn gets no prompt of its own and would go out with it. The call
-	 * puts back the prompt it replaced, or the base if that was rebuilt since, and leaves a later turn's prompt alone.
+	 * off again if the turn never starts. A request with no preparation of its own (an idle `/compact`, `/btw`) would
+	 * go out with it. The call puts back the prompt it replaced, or the base if that was rebuilt since, and leaves a
+	 * later turn's prompt alone.
 	 */
 	commitTurnSystemPrompt<T>(commit: () => T | undefined, onCommitted: (undo: () => void) => void): T | undefined {
 		const { agent } = this.#host;
@@ -1092,6 +1096,7 @@ export class SessionTools {
 		onCommitted(() => {
 			if (this.#turnSystemPromptOverride === committed) this.#turnSystemPromptOverride = undefined;
 			if (agent.state.systemPrompt !== committed) return;
+			this.#turnPromptPrepared = false;
 			if (this.#baseSystemPrompt !== base) {
 				agent.setSystemPrompt(this.#baseSystemPrompt);
 				return;
@@ -1117,7 +1122,13 @@ export class SessionTools {
 	 */
 	clearTurnSystemPromptOverride(options?: { applyBase?: boolean }): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = options?.applyBase === true;
 		if (options?.applyBase) this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+	}
+
+	/** Whether a preparation put the system prompt of the turn in progress on the agent, with an override or without. */
+	get turnPromptPrepared(): boolean {
+		return this.#turnPromptPrepared;
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -3007,8 +3018,8 @@ export class SessionTools {
 	}
 
 	/**
-	 * Prepares the notice the next turn start takes ({@link takePromptChangeNotice}) for a turn that runs no
-	 * `before_agent_start` preparation, such as a wake that an agent or an extension message starts.
+	 * Prepares the notice the next turn start takes ({@link takePromptChangeNotice}) for input that gets no
+	 * preparation of its own: the messages of agents and extensions that join a run which has one.
 	 */
 	preparePromptChangeNotice(): Promise<void> {
 		return this.#preparePromptChangeNotice();
@@ -3952,13 +3963,17 @@ export class SessionTools {
 		});
 	}
 
-	/** Stages memory prompt injection; the owning turn commits it together with extension policy. */
+	/**
+	 * Stages memory prompt injection; the owning turn commits it together with extension policy. A turn that no
+	 * prompt starts passes no `promptText`: nothing is recalled for it.
+	 */
 	async buildSystemPromptForAgentStart(
-		promptText: string,
+		promptText: string | undefined,
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
 	): Promise<SystemPromptPreparation> {
 		await this.#preparePromptChangeNotice();
+		if (promptText === undefined) return { systemPrompt: this.#baseSystemPrompt };
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 

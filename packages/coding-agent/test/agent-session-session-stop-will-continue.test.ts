@@ -1,11 +1,14 @@
 /**
  * Producer contract: when a session_stop hook schedules a hidden continuation turn, the
  * extension agent_end for that intermediate settle sets willContinue so subscribers (Warp)
- * do not emit a terminal stop before the continuation runs.
+ * do not emit a terminal stop before the continuation runs. A run that ends with no reply runs
+ * the hooks too, so a subscriber can tell it from an answered one, but nothing they answer restarts it.
  */
 import { expect, it } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { SessionStopEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness({ openai: "openai-test-key" });
@@ -47,3 +50,50 @@ it("marks extension agent_end willContinue when session_stop schedules a hidden 
 	expect(agentEnds[1]).toBeFalsy();
 	expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 });
+
+it.each<{ name: string; answer: SessionStopEventResult | undefined }>([
+	{ name: "nothing", answer: undefined },
+	{ name: "a continuation", answer: { continue: true, additionalContext: "HOOK_CONTEXT" } },
+	{ name: "a block", answer: { decision: "block", reason: "HOOK_CONTEXT" } },
+])(
+	"runs every session_stop handler once when a run ends with no reply, and drops the answer: $name",
+	async ({ answer }) => {
+		const events: string[] = [];
+		const sessionManager = SessionManager.inMemory(h.dir.path());
+		const extensionRunner = await h.extensions(pi => {
+			pi.on("session_stop", event => {
+				const noReply = event.last_assistant_message === undefined;
+				events.push(noReply ? "stop with no reply" : "stop after a reply");
+				return noReply ? answer : undefined;
+			});
+			pi.on("session_stop", () => {
+				events.push("later handler");
+			});
+			pi.on("agent_end", event => {
+				events.push(event.willContinue ? "loop end" : "run end");
+			});
+		}, sessionManager);
+		const { session, agent, mock } = h.create({
+			model: getBundledModel("openai", "gpt-5")!,
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+			defaultRole: true,
+			sessionManager,
+			extensionRunner,
+		});
+		const answered = ["stop after a reply", "later handler", "run end"];
+		await session.prompt("one");
+		await session.waitForIdle();
+		const lift = agent.addBeforeModelCall(() => ({ stop: true, reason: "Stopped before the first request." }));
+		await session.prompt("two");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(events).toEqual([...answered, "stop with no reply", "later handler", "run end"]);
+
+		lift();
+		await session.prompt("three");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]?.context.messages)).not.toContain("HOOK_CONTEXT");
+		expect(events.slice(6)).toEqual(answered);
+	},
+);

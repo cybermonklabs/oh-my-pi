@@ -211,6 +211,11 @@ import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, configured
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
 	automaticContinuationBlocked?: boolean;
+	/**
+	 * Set with `automaticContinuationBlocked` when no method could compact at all: none was usable, or the last one
+	 * failed (the provider refused the summary). A `session_stop` handler may then still continue the run.
+	 */
+	noMethodCompacted?: boolean;
 	historyRewritten?: boolean;
 	/** A `session_before_compact` hook returned `cancel`; nothing was committed. */
 	vetoedByHook?: boolean;
@@ -230,6 +235,10 @@ const COMPACTION_CHECK_CONTINUATION: CompactionCheckResult = {
 const COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION: CompactionCheckResult = {
 	continuationScheduled: false,
 	automaticContinuationBlocked: true,
+};
+const COMPACTION_CHECK_NO_METHOD_COMPACTED: CompactionCheckResult = {
+	...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION,
+	noMethodCompacted: true,
 };
 
 const FIXED_CONTEXT_DEAD_END_WARNING =
@@ -4034,7 +4043,7 @@ export class SessionMaintenance {
 		this.#host.emitNotice(
 			"warning",
 			`Compaction failed: context is still ~${formatNumber(tokens)} tokens, over the ${formatNumber(ceiling)}-token ceiling. ` +
-				"omp tries again at the end of each turn, and starts no goal or other follow-up turns until it succeeds.",
+				"omp tries again at the end of each turn, and starts no goal or other follow-up turns of its own until it succeeds.",
 			"compaction",
 		);
 		return result;
@@ -7531,7 +7540,9 @@ export class SessionMaintenance {
 		if (!method) {
 			const committed = await commitHeldSmolscan();
 			if (committed) return committed;
-			return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
+			if (reason !== "threshold") return COMPACTION_CHECK_NONE;
+			// Past the first index, an earlier method ran and freed too little.
+			return startIndex === 0 ? COMPACTION_CHECK_NO_METHOD_COMPACTED : COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		}
 
 		// A speculative pass may have already produced this compaction's summary
@@ -8688,7 +8699,7 @@ export class SessionMaintenance {
 		if (compactionCommitted || autoCompactionSignal.aborted) return COMPACTION_CHECK_NONE;
 		return (
 			(await commitHeldSmolscan()) ??
-			(reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE)
+			(reason === "threshold" ? COMPACTION_CHECK_NO_METHOD_COMPACTED : COMPACTION_CHECK_NONE)
 		);
 	}
 

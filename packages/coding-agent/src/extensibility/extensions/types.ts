@@ -1540,12 +1540,15 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 
 /**
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
- * (`reason: "prompt"`), and once with an empty `prompt` when a parked subagent is revived
- * (`reason: "revive"`, result discarded).
+ * (`reason: "prompt"`); once with an empty `prompt` when a parked subagent is revived
+ * (`reason: "revive"`, result discarded); and with an empty `prompt` before a run that no prompt starts
+ * (`reason: "wake"`: `systemPrompt` governs that run, `message` is ignored): an agent-attributed custom
+ * message that triggers a turn, a peer's message, a background result, agent messages alone that start a
+ * run, or a continuation after its governing turn ended, such as a manual retry.
  */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
-	reason: "prompt" | "revive";
+	reason: "prompt" | "revive" | "wake";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */

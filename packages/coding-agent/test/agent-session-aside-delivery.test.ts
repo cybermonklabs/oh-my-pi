@@ -745,6 +745,119 @@ describe("AgentSession aside delivery", () => {
 		expect(transcriptCount(session, marker)).toBe(0);
 	});
 
+	/**
+	 * Another run takes the agent while the turn of a job's result is prepared, so that run takes the result as an
+	 * aside. `firstResponse` answers the other run's first request.
+	 */
+	async function deliverJobResultDuringAnotherRun(
+		firstResponse: MockHandler,
+		duringPreparation?: (current: AgentSession) => void,
+	) {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				let wakes = 0;
+				pi.on("before_agent_start", event => {
+					if (event.reason !== "wake" || wakes++ > 0) return;
+					void created.agent.prompt("other work").catch(() => {});
+					duringPreparation?.(created.session);
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"run-starting-hook",
+		);
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const created = createSession({
+			responses: [firstResponse],
+			config: {
+				sessionManager,
+				extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+				agentId: "Main",
+				ownedAsyncJobManager: manager,
+			},
+		});
+		const { session: current, mock } = created;
+		const flushed = Promise.withResolvers<void>();
+		const flush = current.yieldQueue.flush.bind(current.yieldQueue);
+		spyOn(current.yieldQueue, "flush").mockImplementation(async mode => {
+			await flush(mode);
+			flushed.resolve();
+		});
+		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
+
+		manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+		await flushed.promise;
+		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
+		if (!receipt) throw new Error("Expected the job result's delivery");
+		let outcome: "delivered" | "discarded" | undefined;
+		const settled = receipt.then(
+			() => {
+				outcome = "delivered";
+			},
+			() => {
+				outcome = "discarded";
+			},
+		);
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		return { current, mock, settled, outcome: () => outcome };
+	}
+
+	it("keeps a job result's receipt pending while its aside waits for the running turn, and discards it when newSession clears the aside first", async () => {
+		const { current, settled, outcome } = await deliverJobResultDuringAnotherRun({
+			content: ["working"],
+			delayMs: 60_000,
+		});
+		expect(outcome()).toBeUndefined();
+		expect(JSON.stringify(current.agent.state.messages)).not.toContain("BUILD_RESULT_TEXT");
+
+		// newSession() aborts that turn before it writes the aside, and clears it with the outgoing session.
+		expect(await current.newSession()).toBe(true);
+		await settled;
+		expect(outcome()).toBe("discarded");
+	});
+
+	it("settles a job result's receipt when the running turn writes its aside", async () => {
+		const release = Promise.withResolvers<void>();
+		const { current, mock, settled, outcome } = await deliverJobResultDuringAnotherRun(async () => {
+			await release.promise;
+			return { content: ["working"] };
+		});
+		expect(outcome()).toBeUndefined();
+
+		release.resolve();
+		await settled;
+		await current.waitForIdle();
+		expect(outcome()).toBe("delivered");
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("BUILD_RESULT_TEXT");
+		expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("BUILD_RESULT_TEXT");
+	});
+
+	it("discards a job result's receipt when the session is disposed during the preparation of the result's turn while another run takes the agent", async () => {
+		const release = Promise.withResolvers<void>();
+		let disposed: Promise<void> | undefined;
+		const { settled, outcome } = await deliverJobResultDuringAnotherRun(
+			// The other run streams until released, through the dispose's abort too.
+			async () => {
+				await release.promise;
+				return { content: ["working"] };
+			},
+			current => {
+				disposed = current.dispose();
+			},
+		);
+		if (!disposed) throw new Error("Expected the dispose to start during the preparation");
+		expect(outcome()).toBe("discarded");
+
+		release.resolve();
+		await disposed;
+		await settled;
+	}, 15_000);
+
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
 		// newSession() disconnects the agent before bumping the generation; an aside resolving in that
 		// gap must not wake agent.prompt() on the disconnected agent.
