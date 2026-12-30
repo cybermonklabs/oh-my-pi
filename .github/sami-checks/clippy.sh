@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# The clippy row: `cargo clippy` of each crate in SC_CLIPPY_CRATES, one unit per crate, with the
-# targets of the fork's hand-run clippy gate (kit-clippy driver.sh): --tests --no-deps --keep-going
-# -- --cap-lints warn, at the tree's pinned toolchain, with --message-format=json so each finding
-# carries its lint code. Every lint is capped at warn, not denied (-D warnings, the kit's deny
-# pass): a denied lint stops its unit's compile, and cargo builds no unit that needs it, so one
-# finding in a crate's lib hid every test and bin of the crate (pi-shell at Cut15, Cut16 and Cut17:
-# its 71 tests and obash). A lint at warn reports the same finding, by the same code and message,
-# and stops nothing; only a compile error still does. The verdict reads findings, not the exit: 0,
+# The clippy row: `cargo clippy` of each crate in SC_CLIPPY_CRATES, one unit per crate:
+# --all-targets --no-deps --keep-going -- --cap-lints warn, at the tree's pinned toolchain, with
+# --message-format=json so each finding carries its lint code. --all-targets, not the hand-run
+# kit's --tests: --tests builds no bench and no example, and builds a library as itself only when
+# another target needs it, so pi-shell's benches, pi-walker's examples and the `cfg(not(test))`
+# code of each library-only crate were linted nowhere. Every lint is capped at warn, not denied
+# (-D warnings, the kit's deny pass): a denied lint stops its unit's compile, and cargo builds no
+# unit that needs it, so one finding in a crate's lib hid every test and bin of the crate (pi-shell
+# at Cut15, Cut16 and Cut17: its 71 tests and obash). A lint at warn reports the same finding, by
+# the same code and message, and stops nothing; only a compile error still does. The verdict
+# reads findings, not the exit: 0,
 # or 101 when a unit did not compile. One crate a run, so each crate has its own exit; with
 # --no-deps a crate's run never reports another workspace crate's findings. Before its run each
 # crate's sources are touched, so cargo lints all its targets then and never takes them as fresh
@@ -45,7 +48,7 @@ lint() { # <crate> <log>: prints "<exit> <seconds>"
 	local s r
 	if [ "${dir[$1]}" != - ]; then find "${dir[$1]}" -type f -name '*.rs' -exec touch {} +; fi
 	s=$(date +%s)
-	timeout -k 30 2700 cargo clippy -p "$1" --tests --no-deps --keep-going --message-format=json -- --cap-lints warn > "$2" 2>&1
+	timeout -k 30 2700 cargo clippy -p "$1" --all-targets --no-deps --keep-going --message-format=json -- --cap-lints warn > "$2" 2>&1
 	r=$?
 	echo "$r $(($(date +%s) - s))"
 }

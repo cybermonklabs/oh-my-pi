@@ -200,7 +200,7 @@ ROWS = (
     ("check:ts", "checkts"),
     ("macOS: pi-shell, platform checks", "macos"),
     ("Windows: pi-shell, platform checks", "windows"),
-    ("clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt)", "clippy"),
+    ("clippy --all-targets, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt)", "clippy"),
     ("skip prints the summary reads", "skipforms"),
     ("pi-shell set, gVisor (uid 1000)", "gv-set-uid1000"),
     ("pi-shell set, gVisor (root)", "gv-set-root"),
@@ -1097,33 +1097,37 @@ def clippy_unit_target(unit):
 
 
 def clippy_units(metadata, crate):
-    """(manifest path, [unit]) for the units `cargo clippy -p CRATE --tests` builds, from `cargo
-    metadata --no-deps`: its build script, each target cargo tests (`test` true in the metadata),
-    built as a test, and `lib` when another of those targets needs the library. None when the
-    metadata cannot be read, names no such package, or names no unit of it: a crate with no unit
-    to compare has not been seen linted, so it can never read clean."""
+    """(manifest path, [unit]) for the units `cargo clippy -p CRATE --all-targets` builds, from
+    `cargo metadata --no-deps`: its build script; its library, each bin and each example as itself,
+    and again as a test when cargo tests it (`test` true in the metadata); each test target cargo
+    tests; and each bench target, which --all-targets builds whatever its `test`. (`--tests` built
+    no bench, no example, and the library as itself only when another target needed it, so the
+    `cfg(not(test))` code of a library-only crate was linted nowhere.) None when the metadata cannot
+    be read, names no such package, or names no unit of it: a crate with no unit to compare has not
+    been seen linted, so it can never read clean."""
     try:
         pkg = next((p for p in json.load(open(metadata, encoding="utf-8"))["packages"] if p["name"] == crate), None)
         if pkg is None:
             return None
-        units, has_lib, needs_lib = [], False, False
+        units = []
         for t in pkg["targets"]:
             target = clippy_target(t["kind"], t["name"])
-            has_lib |= target == "lib"
-            if target == "build script":
+            if target == "build script" or target.startswith("bench "):
                 units.append(target)
-            elif t.get("test", target == "lib" or t["kind"][0] in ("bin", "test")):
-                units.append(clippy_unit(t["kind"], t["name"], True))
-                needs_lib |= target != "lib"
-        if has_lib and needs_lib:
-            units.insert(units.index("lib test") if "lib test" in units else len(units), "lib")
+            elif target.startswith("test "):
+                if t.get("test", True):
+                    units.append(target)
+            else:
+                units.append(target)
+                if t.get("test", target == "lib" or target.startswith("bin ")):
+                    units.append(clippy_unit(t["kind"], t["name"], True))
         return (pkg["manifest_path"], units) if units else None
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return None
 
 
 def clippy_not_linted(log, crate, metadata):
-    """Each unit of CRATE that its `cargo clippy --tests --message-format=json` log (stdout and
+    """Each unit of CRATE that its `cargo clippy --all-targets --message-format=json` log (stdout and
     stderr) shows clippy did not lint, with why, and the number it did lint: ([[unit, why]],
     linted); None when the metadata names no units of the crate. A unit was linted when cargo
     reports its artifact, or reports that it did not compile while every error rustc gave its
@@ -2993,9 +2997,10 @@ def selftest():
                f"pi-shell\tcrates/pi-shell/src/b.rs\tunused_variables\t1\tunused variable: `x`\n")
 
     # The crate's targets, as `cargo metadata --no-deps` gives them: a lib, a bin and two tests that
-    # cargo tests, a bench it does not (`test` false), and a build script. An artifact or a "could
-    # not compile" line of a log names one of its units; the forms below are the ones the tree's
-    # pinned nightly-2026-11-08 printed for a scratch crate of these targets.
+    # cargo tests, a bench it does not (`test` false; --all-targets still builds it), and a build
+    # script. An artifact or a "could not compile" line of a log names one of its units; the forms
+    # below are the ones the tree's pinned nightly-2026-11-08 printed for a scratch crate of these
+    # targets under --all-targets (lib and bin each as itself and as a test, the bench as `bench "bb"`).
     vfs_manifest = "/t/crates/pi-vfs/Cargo.toml"
 
     def tgt(kind, name, test):
@@ -3011,8 +3016,8 @@ def selftest():
                            "profile": {"test": test}, "fresh": False}) + "\n"
 
     build_script = art("custom-build", "build-script-build", False)
-    whole = (build_script + art("lib", "pi_vfs", False) + art("lib", "pi_vfs", True) + art("bin", "vb", True)
-             + art("test", "ta", True) + art("test", "tb", True))
+    whole = (build_script + art("lib", "pi_vfs", False) + art("lib", "pi_vfs", True) + art("bin", "vb", False) + art("bin", "vb", True)
+             + art("test", "ta", True) + art("test", "tb", True) + art("bench", "bb", True))
 
     def cl(text, ex, c=ctl, base=bl, arts=whole):
         return parse_clippy(write("c.log", arts + text), str(ex), 1, "pi-vfs", "crates/pi-vfs", c, "crates/pi-vfs/src/lib.rs", cmeta, base)
@@ -3066,7 +3071,7 @@ def selftest():
     cut = noise + own_a + broken[:60] + "\n"
     r = cl(cut, 101)
     check("clippy: a cargo message line that does not parse", (r["status"], r["note"]),
-          ("UNKNOWN", "log line(s) 11 look like cargo messages and do not parse, so their findings are unread"))
+          ("UNKNOWN", "log line(s) 13 look like cargo messages and do not parse, so their findings are unread"))
     # A fallen count names the line that replaces it.
     r = cl(own_a, 101, base=write("baseline-3.txt", f"pi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::needless_raw_string_hashes\t3\t{hashes}\n"))
     check("clippy: a fallen count names its replacement line", (r["status"], r["baseline_fell"]),
@@ -3087,17 +3092,19 @@ def selftest():
     # did not compile: at Cut17 (run 45948734940) pi-shell's lib stopped on one lint under -D
     # warnings, cargo built none of its 71 tests nor obash, and the crate read FAIL on that one
     # finding while it listed 16 baseline lines of those tests for deletion.
-    check("clippy units: the build script, the lib its tests and bin need, each target cargo tests, in cargo's words",
-          clippy_units(cmeta, "pi-vfs"), (vfs_manifest, ["lib", "lib test", 'bin "vb" test', 'test "ta"', 'test "tb"', "build script"]))
+    check("clippy units: the build script, the lib and bin each as itself and as a test, each test target cargo tests, each bench, in cargo's words",
+          clippy_units(cmeta, "pi-vfs"), (vfs_manifest, ["lib", "lib test", 'bin "vb"', 'bin "vb" test', 'test "ta"', 'test "tb"', 'bench "bb"',
+                                                         "build script"]))
     natives = write("clippy-metadata-natives.json", json.dumps({"packages": [{
         "name": "pi-natives", "manifest_path": "/t/crates/pi-natives/Cargo.toml",
         "targets": [dict(tgt("lib", "pi_natives", True), kind=["cdylib"]), tgt("example", "ex", False)]}]}))
-    check("clippy units: a cdylib-only crate is its lib test; an example cargo does not test is none",
-          clippy_units(natives, "pi-natives"), ("/t/crates/pi-natives/Cargo.toml", ["lib test"]))
+    check("clippy units: a cdylib-only crate is its lib and lib test; an example cargo does not test is itself only",
+          clippy_units(natives, "pi-natives"), ("/t/crates/pi-natives/Cargo.toml", ["lib", "lib test", 'example "ex"']))
     no_units = write("clippy-metadata-none.json", json.dumps({"packages": [
         {"name": "pi-vfs", "manifest_path": vfs_manifest, "targets": []},
-        {"name": "pi-walker", "manifest_path": "/t/crates/pi-walker/Cargo.toml", "targets": [tgt("lib", "pi_walker", False)]}]}))
-    check("clippy units: a package the metadata lacks, no metadata, and a package with no unit `--tests` builds",
+        {"name": "pi-walker", "manifest_path": "/t/crates/pi-walker/Cargo.toml", "targets": [tgt("test", "tx", False)]}]}))
+    check("clippy units: a package the metadata lacks, no metadata, and a package with no unit `--all-targets` builds (a test "
+          "target cargo does not test)",
           (clippy_units(cmeta, "pi-x"), clippy_units(os.path.join(d, "absent.json"), "pi-vfs"), clippy_units(no_units, "pi-vfs"),
            clippy_units(no_units, "pi-walker")), (None, None, None, None))
     r = parse_clippy(write("c.log", ""), "0", 1, "pi-vfs", "crates/pi-vfs", ctl, "crates/pi-vfs/src/lib.rs", no_units, bl)
@@ -3128,8 +3135,8 @@ def selftest():
           (lib_stopped["status"], lib_stopped["failures"], lib_stopped["not_linted"], lib_stopped["baseline_fell"],
            lib_stopped["note"].split("; ")[-2:]),
           ("FAIL", [f"crates/pi-vfs/src/lib.rs:12: clippy::too_long_first_doc_paragraph: {long_doc}"],
-           [['bin "vb" test', skipped], ['test "ta"', skipped], ['test "tb"', skipped]], [],
-           ["3 of 6 unit(s) of pi-vfs were not linted, each named UNKNOWN",
+           [['bin "vb"', skipped], ['bin "vb" test', skipped], ['test "ta"', skipped], ['test "tb"', skipped], ['bench "bb"', skipped]], [],
+           ["5 of 8 unit(s) of pi-vfs were not linted, each named UNKNOWN",
             "3 baseline line(s) with fewer places here are not listed for removal, as a unit not linted may hold them"]))
     mismatched = cmsg("crates/pi-vfs/src/lib.rs", 7, "E0308", "mismatched types")
     no_lints = "it did not compile (error: mismatched types), so rustc did not run all its lints"
@@ -3137,22 +3144,24 @@ def selftest():
     check("clippy: a lib that does not compile: it and each unit cargo skipped are named UNKNOWN, its error fails, no line is listed for removal",
           (r["status"], r["failures"], r["not_linted"], r["baseline_fell"]),
           ("FAIL", ["crates/pi-vfs/src/lib.rs:7: E0308: mismatched types"],
-           [["lib", no_lints], ["lib test", no_lints], ['bin "vb" test', skipped], ['test "ta"', skipped], ['test "tb"', skipped]], []))
+           [["lib", no_lints], ["lib test", no_lints], ['bin "vb"', skipped], ['bin "vb" test', skipped], ['test "ta"', skipped],
+            ['test "tb"', skipped], ['bench "bb"', skipped]], []))
     # Another crate's artifacts (a dependency's, or a crate with the same target names) count for none of its units.
     foreign = "".join(art(k, n, t, "/t/crates/pi-walker/Cargo.toml") for k, n, t in (
-        ("lib", "pi_vfs", False), ("lib", "pi_vfs", True), ("bin", "vb", True), ("test", "ta", True), ("test", "tb", True)))
+        ("lib", "pi_vfs", False), ("lib", "pi_vfs", True), ("bin", "vb", False), ("bin", "vb", True), ("test", "ta", True), ("test", "tb", True),
+        ("bench", "bb", True)))
     r = cl(foreign + mismatched + stopped("lib") + mismatched + stopped("lib test"), 101, arts=build_script)
     check("clippy: another crate's artifacts of the same names count for none of the crate's units",
-          [u for u, _ in r["not_linted"]], ["lib", "lib test", 'bin "vb" test', 'test "ta"', 'test "tb"'])
+          [u for u, _ in r["not_linted"]], ["lib", "lib test", 'bin "vb"', 'bin "vb" test', 'test "ta"', 'test "tb"', 'bench "bb"'])
     a_lint = cmsg("crates/pi-vfs/src/a.rs", 3, "clippy::needless_raw_string_hashes", hashes)
     r = cl(a_lint + stopped("lib") + a_lint + stopped("lib test"), 101, arts=build_script)
     check("clippy: findings within the baseline beside units not linted read UNKNOWN, not KNOWN, and list no line for removal",
-          (r["status"], r["failed"], len(r["not_linted"]), r["baseline_fell"], r["note"].startswith("3 of 6 unit(s) of pi-vfs were not linted")),
-          ("UNKNOWN", 0, 3, [], True))
+          (r["status"], r["failed"], len(r["not_linted"]), r["baseline_fell"], r["note"].startswith("5 of 8 unit(s) of pi-vfs were not linted")),
+          ("UNKNOWN", 0, 5, [], True))
     r = cl("error: could not compile `pi-walker` (lib) due to 2 previous errors\n", 101, arts="")
     check("clippy: a dependency that does not compile leaves every unit not linted, each named",
           (r["status"], [u for u, _ in r["not_linted"]], {w for _, w in r["not_linted"]}),
-          ("UNKNOWN", ["lib", "lib test", 'bin "vb" test', 'test "ta"', 'test "tb"', "build script"],
+          ("UNKNOWN", ["lib", "lib test", 'bin "vb"', 'bin "vb" test', 'test "ta"', 'test "tb"', 'bench "bb"', "build script"],
            {"cargo did not build it: `pi-walker` (lib) did not compile"}))
     ta_lint = cmsg("crates/pi-vfs/tests/ta.rs", 4, "clippy::len_zero", "length comparison to zero", "test", "ta")
     r = cl(ta_lint + stopped('test "ta"'), 101, arts=whole.replace(art("test", "ta", True), ""))
@@ -3167,13 +3176,25 @@ def selftest():
     r = cl(stopped('test "tb"'), 101, arts=whole.replace(art("test", "tb", True), ""))
     check("clippy: a unit that stopped with no error message was not linted",
           (r["status"], r["not_linted"]), ("UNKNOWN", [['test "tb"', "it did not compile (no error message), so rustc did not run all its lints"]]))
+    # --all-targets: a bench (and an example, and the lib as itself) is a unit of its own. `--tests`
+    # built none of them, so a finding there was never read and a bench that was never built was
+    # never missed.
+    r = cl(dep_f, 0, arts=whole.replace(art("bench", "bb", True), ""))
+    check("clippy: a bench cargo neither built nor reported is named UNKNOWN",
+          (r["status"], r["not_linted"]), ("UNKNOWN", [['bench "bb"', "cargo neither built it nor said that it failed"]]))
+    bb_lint = cmsg("crates/pi-vfs/benches/bb.rs", 3, "unused_imports", "unused import: `std::collections::BTreeMap as Bb`", "bench", "bb")
+    r = cl(bb_lint, 0)
+    check("clippy: a finding in a bench at warn, at exit 0: FAIL, the place named",
+          (r["status"], r["failures"], r["not_linted"]),
+          ("FAIL", ["crates/pi-vfs/benches/bb.rs:3: unused_imports: unused import: `std::collections::BTreeMap as Bb`"], []))
     r = parse_clippy(write("c.log", whole + dep_f), "0", 1, "pi-vfs", "crates/pi-vfs", ctl, "crates/pi-vfs/src/lib.rs", os.path.join(d, "absent.json"), bl)
     check("clippy: no metadata of the crate", (r["status"], r["note"].endswith("so what clippy linted is not known")), ("UNKNOWN", True))
     with contextlib.redirect_stdout(io.StringIO()) as buf:
         clippy_baseline_lines(write("c.log", build_script + cut17), "pi-vfs", "crates/pi-vfs", cmeta, bl_t)
     check("clippy: a regenerated baseline of a crate not linted whole keeps its baseline lines, after a comment naming its units",
           (buf.getvalue().splitlines()[0], read_clippy_baseline(write("regen-partial.txt", buf.getvalue()))),
-          ('# pi-vfs: not linted whole (3 unit(s) were not linted: bin "vb" test, test "ta", test "tb"), so its lines are the baseline\'s, unchanged',
+          ('# pi-vfs: not linted whole (5 unit(s) were not linted: bin "vb", bin "vb" test, test "ta", test "tb", bench "bb"), so its lines are '
+           'the baseline\'s, unchanged',
            {k: v for k, v in read_clippy_baseline(bl_t).items() if k[0] == "pi-vfs"}))
     # Every lint is a warning (clippy.sh: --cap-lints warn), so clippy's exit no longer says that it
     # found something. Under -D warnings any lint of the crate made it exit 101, and exit 101 with no
@@ -4221,7 +4242,7 @@ def selftest():
     check("summary other rows pass", "| pi-shell set (runner) | **PASS** | 2 / 0 / 0 / 0 |" in out, True)
     check("summary names the silent clippy crate UNKNOWN", "`pi-vfs` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent clippy crate",
-          "| clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt) | **UNKNOWN** | 5 / 0 / 0 / 1 |" in out, True)
+          "| clippy --all-targets, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt) | **UNKNOWN** | 5 / 0 / 0 / 1 |" in out, True)
     check("summary row of the silent platform", "| Windows: pi-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out, True)
     check("summary row of a platform that reported", "| macOS: pi-shell, platform checks | **PASS** | 1 / 0 / 0 / 0 |" in out, True)
     check("summary names the silent rustfmt workspace UNKNOWN", f"`{fmt_ws[-1]}` (runner): UNKNOWN: no result" in out, True)
@@ -5509,14 +5530,14 @@ def selftest():
     check("summary: a clippy crate whose lib stopped names its finding FAILED and each unit it did not lint UNKNOWN",
           (f"| {clippy_title} | **FAIL** | 5 / 0 / 1 / 0 |" in out,
            f"`pi-vfs` (runner): FAILED `crates/pi-vfs/src/lib.rs:12: clippy::too_long_first_doc_paragraph: {long_doc}`" in out,
-           f'`pi-vfs` (runner): UNKNOWN: 3 unit(s) not linted, so their findings are not known: {skipped}: `bin "vb" test`, '
-           '`test "ta"`, `test "tb"`' in out, "fewer here than in the clippy baseline" in out, rc), (True, True, True, False, 1))
+           f'`pi-vfs` (runner): UNKNOWN: 5 unit(s) not linted, so their findings are not known: {skipped}: `bin "vb"`, `bin "vb" test`, '
+           '`test "ta"`, `test "tb"`, `bench "bb"`' in out, "fewer here than in the clippy baseline" in out, rc), (True, True, True, False, 1))
     known_c = write("known-clippy.txt", f"clippy\trunner\tpi-vfs\tcrates/pi-vfs/src/lib.rs:12: clippy::too_long_first_doc_paragraph: "
                                         f"{long_doc}\tbeing fixed\n")
     rc, out = summary2(rows_env="clippy", known_path=known_c)
     check("summary: a clippy crate whose every failure is known reads UNKNOWN beside units it did not lint",
           (f"| {clippy_title} | **UNKNOWN** | 5 / 0 / 0 / 1 |" in out,
-           "`pi-vfs` (runner): UNKNOWN: every failure is known, but 3 unit(s) of the crate were not linted, each named below" in out),
+           "`pi-vfs` (runner): UNKNOWN: every failure is known, but 5 unit(s) of the crate were not linted, each named below" in out),
           (True, True))
     json.dump(result("clippy", "pi-vfs", "runner", "PASS", "0", 1, 1), open(os.path.join(res2, vfs_file), "w"))
     # The memory bench: a planted run names the shell line, and the summary lists every line it printed.
