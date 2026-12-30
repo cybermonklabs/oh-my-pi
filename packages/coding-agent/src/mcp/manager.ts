@@ -4,6 +4,7 @@
  * Discovers, connects to, and manages MCP servers.
  * Handles tool loading and lifecycle.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
@@ -408,6 +409,10 @@ export interface MCPManagerGlobal {
  */
 export class MCPManager implements MCPManagerApi {
 	static #instance: MCPManager | undefined;
+	/** The newest live top-level session's manager ({@link setSessionInstance}); wins over {@link #instance}. */
+	static #sessionInstance: MCPManager | undefined;
+	/** A starting session's own manager, for calls made inside {@link withStartupInstance} until it settles. */
+	static readonly #startupScope = new AsyncLocalStorage<{ manager: MCPManager | undefined }>();
 	static #deferred: (() => Promise<MCPManager>) | undefined;
 	static #deferredLoad: Promise<MCPManager> | undefined;
 	static #global: MCPManagerGlobal | undefined;
@@ -420,15 +425,47 @@ export class MCPManager implements MCPManagerApi {
 		MCPManager.#global = global;
 	}
 
-	/** Process-global instance shared by internal URL protocol handlers and tools. */
+	/**
+	 * Process-global instance shared by internal URL protocol handlers and tools: a starting session's own
+	 * manager inside {@link withStartupInstance}, else the newest live session's ({@link setSessionInstance}),
+	 * else the host's ({@link setInstance}, or what {@link load} created).
+	 */
 	static instance(): MCPManagerApi | undefined {
 		if (MCPManager.#global) return MCPManager.#global.instance();
-		return MCPManager.#instance;
+		return MCPManager.#startupScope.getStore()?.manager ?? MCPManager.#sessionInstance ?? MCPManager.#instance;
 	}
 
-	/** Install or clear the process-global instance. */
+	/** Install or clear the host's process-global instance. */
 	static setInstance(value: MCPManager | undefined): void {
 		MCPManager.#instance = value;
+	}
+
+	/**
+	 * Install or clear the newest live top-level session's manager, which wins over the host's while set. Sessions
+	 * publish it through their process-snapshot hold; a host's own instance and a deferred load stay apart from it.
+	 */
+	static setSessionInstance(value: MCPManager | undefined): void {
+		MCPManager.#sessionInstance = value;
+	}
+
+	/** The live session's manager {@link setSessionInstance} installed, if any. */
+	static sessionInstance(): MCPManager | undefined {
+		return MCPManager.#sessionInstance;
+	}
+
+	/**
+	 * Runs `run` with `manager` as what {@link instance}, {@link load} and {@link available} answer for calls made
+	 * inside it, until it settles: a starting session's extension and custom tool factories run before the session
+	 * publishes its manager, and still reach their own. Work they leave running reads the process's again afterwards.
+	 */
+	static async withStartupInstance<T>(manager: MCPManager | undefined, run: () => Promise<T>): Promise<T> {
+		if (!manager) return run();
+		const scope = { manager: manager as MCPManager | undefined };
+		try {
+			return await MCPManager.#startupScope.run(scope, run);
+		} finally {
+			scope.manager = undefined;
+		}
 	}
 
 	/**
@@ -443,13 +480,20 @@ export class MCPManager implements MCPManagerApi {
 	/** Whether {@link load} can yield an instance: one is installed or a deferred loader is set. */
 	static available(): boolean {
 		if (MCPManager.#global) return MCPManager.#global.available();
-		return MCPManager.#instance !== undefined || MCPManager.#deferred !== undefined;
+		return (
+			MCPManager.#startupScope.getStore()?.manager !== undefined ||
+			MCPManager.#sessionInstance !== undefined ||
+			MCPManager.#instance !== undefined ||
+			MCPManager.#deferred !== undefined
+		);
 	}
 
 	/** The process-global instance, running the deferred loader once if none is installed yet. */
 	static async load(): Promise<MCPManagerApi | undefined> {
 		if (MCPManager.#global) return MCPManager.#global.load();
-		if (MCPManager.#instance) return MCPManager.#instance;
+		const current =
+			MCPManager.#startupScope.getStore()?.manager ?? MCPManager.#sessionInstance ?? MCPManager.#instance;
+		if (current) return current;
 		if (!MCPManager.#deferred) return undefined;
 		if (!MCPManager.#deferredLoad) {
 			const pending = MCPManager.#deferred().then(manager => {
@@ -465,6 +509,7 @@ export class MCPManager implements MCPManagerApi {
 	/** Reset the process-global instance and any deferred loader. Test-only. */
 	static resetForTests(): void {
 		MCPManager.#instance = undefined;
+		MCPManager.#sessionInstance = undefined;
 		MCPManager.setDeferredInstance(undefined);
 	}
 

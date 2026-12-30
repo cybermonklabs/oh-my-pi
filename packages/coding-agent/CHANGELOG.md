@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A top-level session now publishes its skills, rules, `local://` mapping and MCP manager for callers that name no session (the TUI's `skill://` completion, `rule://` without a session, a revived subagent's MCP tools) only once it holds its agent id. When it ends, or its startup fails after that, it hands them back to the previous live session. An older session's prompt rebuild no longer takes them from a newer one, and the MCP manager is handed back before the ending session disconnects it.
+- Custom tool factories get their own session's `local://` mapping and MCP manager on `CustomToolAPI` (`localProtocolOptions`, `mcpManager`). They run before the session holds the process-wide ones, which still name another session.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

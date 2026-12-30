@@ -72,13 +72,7 @@ import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
-import {
-	MAIN_AGENT_RULE_NAME,
-	type Rule,
-	ruleCapability,
-	setActiveRules,
-	SUB_AGENT_RULE_NAME,
-} from "./capability/rule";
+import { MAIN_AGENT_RULE_NAME, type Rule, ruleCapability, SUB_AGENT_RULE_NAME } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
@@ -185,15 +179,15 @@ import {
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 	withExplicitSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
-import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
+import type { LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
 import { trackPerfSession } from "./perf/sampler";
+import { holdProcessSnapshots, type ProcessSnapshotHold } from "./process-snapshots";
 import { holdSharedMcp } from "./mcp/host/access";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
@@ -1108,10 +1102,12 @@ export interface CreateAgentSessionOptions {
 	requireYieldTool?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
-	 * follows one settings instance (setting effects and capability provider toggles), and publishes
-	 * its skills and rules as the lists `skill://` and `rule://` read for a caller that names no
-	 * session. Helper sessions a host session spawns on its behalf (security scan, agent-spec
-	 * generation) pass `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
+	 * follows one settings instance (setting effects and capability provider toggles) and, once it
+	 * holds its agent id, the snapshots callers that name no session read: the skills and rules
+	 * `skill://` and `rule://` fall back to, its `localProtocolOptions` as the `local://` override and
+	 * its MCP manager as `MCPManager.instance()`. Helper sessions a host session spawns on its behalf
+	 * (security scan, agent-spec generation) pass `false`. Subagents (`parentTaskPrefix`/`taskDepth`)
+	 * never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
@@ -2917,6 +2913,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
+	/** This session's hold on the process-wide `skill://`/`rule://` snapshots, `local://` override and MCP manager. */
+	let processSnapshots: ProcessSnapshotHold | undefined;
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
@@ -3370,21 +3368,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
-		// Top-level sessions that bind process state install the active snapshots;
-		// subagents inherit them, and helper sessions leave the host's.
+		// A top-level session that binds process state publishes its skill and rule
+		// snapshots, its `local://` mapping and its MCP manager once it holds its
+		// agent id (after the registration below); subagents inherit them, and helper
+		// sessions leave the host's.
 		// Artifact and agent-output URLs resolve via `AgentRegistry.global()` —
 		// the protocol handlers walk each ref's `sessionManager.getArtifactsDir()`,
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
-		if (bindsProcessState) {
-			setActiveSkills(skills);
-			// Include TTSR rules so `rule://<name>` can resolve them too. They are
-			// registered with the manager and bucketed out before rulebook/always,
-			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
-			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
-		}
 		if (!options.parentTaskPrefix && asyncJobManager && !AsyncJobManager.instance()) {
 			AsyncJobManager.setInstance(asyncJobManager);
 		}
@@ -3392,9 +3384,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getArtifactsDir,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 		};
-		if (options.localProtocolOptions && !options.parentTaskPrefix) {
-			LocalProtocolHandler.setOverride(options.localProtocolOptions);
-		}
 		toolSession.getArtifactsDir = getArtifactsDir;
 		toolSession.localProtocolOptions = localProtocolOptions;
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
@@ -3573,11 +3562,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				initialMcpManagerTools.push(...loadedMcpTools);
 			}
 		}
-		// Only top-level sessions own the global MCPManager. Subagents already
-		// receive the parent's manager via `options.mcpManager`, and reassigning
-		// the singleton to the same value is a no-op — keep the gate explicit
-		// to mirror the AsyncJobManager ownership rule.
-		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+		// A top-level session's own manager becomes the process-global MCPManager through its snapshot hold, from
+		// the moment it holds its agent id until it ends. Subagents receive the parent's manager via
+		// `options.mcpManager` and never publish one. Its extension and custom tool factories run before that, and
+		// still read its own manager as `MCPManager.instance()` while each load runs; no other caller does.
+		const startupMcpManager = mcpManager instanceof MCPManager && !options.parentTaskPrefix ? mcpManager : undefined;
+		const withStartupMcp = <T>(load: () => Promise<T>): Promise<T> =>
+			MCPManager.withStartupInstance(startupMcpManager, load);
 
 		const builtInToolNames = [...toolRegistry.keys()];
 		let customToolPaths: ToolPathWithSource[] = [];
@@ -3595,8 +3586,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// pending-action queueing.
 			customToolPaths = await (customToolPathsPromise ?? Promise.resolve<ToolPathWithSource[]>([]));
 			if (customToolPaths.length > 0) await hydrateFullStartupModelCaches();
+			// Factories run before this session holds its id, so the process-global `local://` mapping and MCP
+			// manager still name another session: hand them this session's.
 			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+				withStartupMcp(() =>
+					loadCustomTools(
+						customToolPaths,
+						cwd,
+						builtInToolNames,
+						action => queueResolveHandler(toolSession, action),
+						false,
+						{ localProtocolOptions, mcpManager },
+					),
+				),
 			);
 			for (const { path, error } of customToolsLoadResult.errors) {
 				logger.error("Custom tool load failed", { path, error });
@@ -3651,19 +3653,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = preparedExtensions
 				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
 				.map(prepared => prepared.path);
-			extensionsResult = await logger.time(
-				"bindPreparedExtensions",
-				bindPreparedExtensions,
-				preparedExtensions,
-				cwd,
-				eventBus,
+			extensionsResult = await logger.time("bindPreparedExtensions", () =>
+				withStartupMcp(() => bindPreparedExtensions(preparedExtensions, cwd, eventBus)),
 			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to bind extension", { path, error });
 			}
 		} else if (options.preloadedExtensionPaths) {
 			extensionPaths = options.preloadedExtensionPaths;
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await logger.time("loadExtensions", () =>
+				withStartupMcp(() => loadExtensions(extensionPaths, cwd, eventBus)),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3671,7 +3671,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
 				discoverSessionExtensionPaths(options, cwd, settings),
 			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await logger.time("loadExtensions", () =>
+				withStartupMcp(() => loadExtensions(extensionPaths, cwd, eventBus)),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3701,7 +3703,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
-				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+				const loaded = await withStartupMcp(() =>
+					loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId),
+				);
 				extensionsResult.extensions.push(loaded);
 				if (i < rebindableInlineExtensionCount) {
 					extensionsResult.preparedExtensions ??= [];
@@ -3724,12 +3728,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!restrictToolNames) {
 			const scopeKey = path.resolve(cwd);
 			const extension = customToolsFactory
-				? await loadExtensionFromFactory(
-						customToolsFactory,
-						cwd,
-						eventBus,
-						extensionsResult.runtime,
-						customToolsSourceId(scopeKey),
+				? await withStartupMcp(() =>
+						loadExtensionFromFactory(
+							customToolsFactory,
+							cwd,
+							eventBus,
+							extensionsResult.runtime,
+							customToolsSourceId(scopeKey),
+						),
 					)
 				: undefined;
 			if (extension) extensionsResult.extensions.push(extension);
@@ -5044,9 +5050,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// the read tool rejects and hand children the stale set.
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
-				if (bindsProcessState) {
-					setActiveRules(nextActiveRules);
-				}
+				processSnapshots?.setRules(nextActiveRules);
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const memoryInstructions = memoryBackend
@@ -5404,6 +5408,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A reused parked ref remains parked until the new AgentSession is fully
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
+
+		// Only a top-level session that binds process state and holds its id publishes the state callers that name
+		// no session read: the skills `skill://` and the rules `rule://` fall back to, its `local://` mapping, and
+		// the MCP manager `MCPManager.instance()` names. A startup refused its id above, such as one that outlived
+		// its caller while another session took `Main`, publishes nothing; a startup that fails later and the
+		// session's end hand them back (the startup-failure path below and the dispose wrapper release the hold).
+		if (bindsProcessState) {
+			processSnapshots = holdProcessSnapshots({
+				skills,
+				// Include TTSR rules so `rule://<name>` can resolve them too. They are
+				// registered with the manager and bucketed out before rulebook/always,
+				// so without this a TTSR-only rule (e.g. a triggered builtin) is not
+				// addressable and `rule://` reports "Available: none".
+				rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+				localProtocolOptions: options.localProtocolOptions,
+				mcpManager: mcpManager instanceof MCPManager ? mcpManager : undefined,
+			});
+		}
 
 		// With `eval` selected, MCP tools of every server (`mcp.evalNamespaces`, exclusive) or of
 		// servers above `mcp.namespaceThreshold` present as eval namespace methods (same rule as
@@ -6855,6 +6877,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					builtInToolNames,
 					action => queueResolveHandler(toolSession, action),
 					reload,
+					// The manager the session uses now: a host may have installed its own since startup.
+					{ localProtocolOptions, mcpManager: toolSession.mcpManager },
 				);
 				for (const { path: toolPath, error } of loaded.errors) {
 					logger.error("Custom tool load failed", { path: toolPath, error });
@@ -7164,6 +7188,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
+					// Hand the process snapshots back before the teardown below disconnects this session's own MCP
+					// manager (`AgentSession.dispose`): a caller that names no session must not reach it in between.
+					processSnapshots?.release();
 					if (agentKind === "main") {
 						// Top-level teardown owns the global agent lifecycle: park timers,
 						// adopted subagent sessions, revivers. Tear it down while shared
@@ -7186,6 +7213,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					await originalDispose(disposeOptions);
 				} finally {
+					// A throw before the release above still hands the snapshots back; a second release is a no-op.
+					processSnapshots?.release();
 					// The tiny-model client is a process singleton shared by every session.
 					// Only the session that owns process state drops its connections, once:
 					// that fails every request still in flight, and a repeat dispose must not
@@ -7660,6 +7689,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
+		// A failed start hands the process snapshots back before its teardown disconnects its own MCP manager.
+		processSnapshots?.release();
 		try {
 			if (hasSession) {
 				await session.dispose();
