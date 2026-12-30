@@ -8,7 +8,10 @@
 # report), both through .github/sami/known_unchecked.py, by one rule:
 # - an UNCHECKED test listed for its leg is reported with this reason (its unit reads KNOWN);
 # - an UNCHECKED test not listed for its leg fails the gate (its unit reads UNKNOWN, naming it);
-# - a listed test that passed on its leg, or that its leg no longer has, is reported as stale;
+# - a listed test that passed on its leg, or that its unit (for `*`, its row) no longer has, is
+#   reported as stale; an entry is not judged where its unit did not report (its binary is not
+#   built at this commit; or no job reported it, and the summary reads that unit UNKNOWN), read
+#   UNKNOWN, or failed the test;
 # - a list that cannot be read (missing, a symbolic link, a malformed line, a repeated entry) stops
 #   the summary and the platform report, each naming this file.
 # One per line, tab-separated: <row> <user> <unit> <test> <reason>.
