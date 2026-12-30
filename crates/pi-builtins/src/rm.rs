@@ -787,7 +787,8 @@ fn verbose_removed_directory(host: &mut Host, path: &Path, options: &Options) {
 /// `error`; a filesystem's permission refusal that carries no OS error reads
 /// as EACCES does. Returns the error status, `true`.
 fn show_removal_error(host: &mut Host, error: io::Error, path: &Path) -> bool {
-	let reason = if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none() {
+	let reason = if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+	{
 		"Permission denied".to_owned()
 	} else {
 		strip_errno(&error)
@@ -813,7 +814,8 @@ fn show_permission_denied_error(host: &mut Host, path: &Path) -> bool {
 fn is_missing_under_force(e: &io::Error, options: &Options) -> bool {
 	options.force
 		&& !matches!(options.interactive, InteractiveMode::Always | InteractiveMode::Once)
-		&& (matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) || names_no_file(e))
+		&& (matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+			|| names_no_file(e))
 }
 
 /// GNU's `nonexistent_file_errno` (remove.c) also counts EINVAL and EILSEQ: a
@@ -1543,8 +1545,12 @@ fn is_writable_metadata(_metadata: &Metadata) -> bool {
 /// filesystems copied with this, as GNU mv removes with rm's code.
 #[cfg(all(feature = "util.mv", unix, not(target_os = "redox")))]
 pub(crate) fn remove_moved(host: &mut Host, path: &Path, verbose: bool) -> bool {
-	let options =
-		Options { recursive: true, interactive: InteractiveMode::Never, verbose, ..Options::default() };
+	let options = Options {
+		recursive: true,
+		interactive: InteractiveMode::Never,
+		verbose,
+		..Options::default()
+	};
 	remove_dir_recursive(host, path, &options, None)
 }
 
@@ -1586,7 +1592,8 @@ fn remove_dir_recursive(host: &mut Host,
 fn remove_dir_tree(host: &mut Host, path: &Path, options: &Options, progress_bar: Option<&ProgressBar>) -> bool {
 	// Base case 2: this is a non-empty directory, but the user
 	// doesn't want to descend into it.
-	let descent_approved = options.interactive == InteractiveMode::Always && !is_dir_empty(host, path);
+	let descent_approved =
+		options.interactive == InteractiveMode::Always && !is_dir_empty(host, path);
 	if descent_approved && !prompt_descend(host, path) {
 		return false;
 	}
@@ -1634,7 +1641,10 @@ fn remove_dir_recursive_with_provider(
 	let entries = match filesystem.read_dir(&fs_path) {
 		Ok(entries) => entries,
 		Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-			if !descent_approved && options.interactive == InteractiveMode::Always && !prompt_dir(host, path, options) {
+			if !descent_approved
+				&& options.interactive == InteractiveMode::Always
+				&& !prompt_dir(host, path, options)
+			{
 				return false;
 			}
 			// An unreadable directory may still be empty and removable.
@@ -2104,8 +2114,8 @@ mod tests {
 			}
 		}
 		eprintln!(
-			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping {swapped}: {escapes} removed a file outside the \
-			 tree, {refusals} refused the swapped directory",
+			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping {swapped}: {escapes} removed \
+			 a file outside the tree, {refusals} refused the swapped directory",
 			piece + 1
 		);
 		escapes
@@ -2182,8 +2192,16 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn force_ignores_what_gnu_counts_as_nonexistent() {
-		let force = super::Options { force: true, interactive: super::InteractiveMode::Never, ..super::Options::default() };
-		let plain = super::Options { force: false, interactive: super::InteractiveMode::Never, ..super::Options::default() };
+		let force = super::Options {
+			force: true,
+			interactive: super::InteractiveMode::Never,
+			..super::Options::default()
+		};
+		let plain = super::Options {
+			force: false,
+			interactive: super::InteractiveMode::Never,
+			..super::Options::default()
+		};
 		for (errno, ignored) in [
 			(libc::ENOENT, true),
 			(libc::ENOTDIR, true),
@@ -2214,7 +2232,8 @@ mod tests {
 		let other = cwd.path().join("other");
 		std::fs::create_dir(&other).unwrap();
 		let ran = std::sync::Arc::new(AtomicBool::new(false));
-		let (sub, parked, seen) = (tree.join("sub"), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
+		let (sub, parked, seen) =
+			(tree.join("sub"), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
 		crate::host::hook_at(Path::new(TREE).join("sub"), move || {
 			std::fs::rename(&sub, &parked).unwrap();
 			std::fs::rename(&other, &sub).unwrap();
@@ -2223,9 +2242,15 @@ mod tests {
 		let (code, capture) = run_util::<Rm>(&["-r", TREE], "", cwd.path());
 		let err = capture.err();
 		assert!(ran.load(Ordering::SeqCst), "the swap at rm's seam did not run: ({code}, {err:?})");
-		assert!(tree.join("sub").is_dir(), "removed a directory that was not the one it stat'd: ({code}, {err:?})");
+		assert!(
+			tree.join("sub").is_dir(),
+			"removed a directory that was not the one it stat'd: ({code}, {err:?})"
+		);
 		assert_eq!(code, 1, "{err}");
-		assert!(err.starts_with("rm: cannot remove 'rm-seam-empty-swap/sub': Not a directory"), "{err}");
+		assert!(
+			err.starts_with("rm: cannot remove 'rm-seam-empty-swap/sub': Not a directory"),
+			"{err}"
+		);
 	}
 
 	/// The same for the operand: rm -r keeps an empty directory put in its
@@ -2245,7 +2270,8 @@ mod tests {
 			let other = cwd.path().join("other");
 			std::fs::create_dir(&other).unwrap();
 			let ran = std::sync::Arc::new(AtomicBool::new(false));
-			let (moved, parked, seen) = (operand.clone(), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
+			let (moved, parked, seen) =
+				(operand.clone(), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
 			crate::host::hook_at(Path::new(OPERAND).to_path_buf(), move || {
 				std::fs::rename(&moved, &parked).unwrap();
 				std::fs::rename(&other, &moved).unwrap();
@@ -2253,9 +2279,18 @@ mod tests {
 			});
 			let (code, capture) = run_util::<Rm>(&[flags, OPERAND], "", cwd.path());
 			let err = capture.err();
-			assert!(ran.load(Ordering::SeqCst), "{flags}: the swap at rm's seam did not run: ({code}, {err:?})");
-			assert!(operand.is_dir(), "{flags}: removed a directory that was not the one it lstat'd: ({code}, {err:?})");
-			assert!(cwd.path().join("parked/in").exists(), "{flags}: touched the directory it lstat'd: ({code}, {err:?})");
+			assert!(
+				ran.load(Ordering::SeqCst),
+				"{flags}: the swap at rm's seam did not run: ({code}, {err:?})"
+			);
+			assert!(
+				operand.is_dir(),
+				"{flags}: removed a directory that was not the one it lstat'd: ({code}, {err:?})"
+			);
+			assert!(
+				cwd.path().join("parked/in").exists(),
+				"{flags}: touched the directory it lstat'd: ({code}, {err:?})"
+			);
 			assert_eq!((code, err.trim_end()), (want_code, want_err), "{flags}");
 		}
 	}
@@ -2374,7 +2409,11 @@ mod tests {
 	#[cfg(unix)]
 	#[async_trait::async_trait]
 	impl pi_vfs::FileSystem for ListingFailureFs {
-		async fn open(&self, path: &Path, options: &pi_vfs::OpenOptions) -> std::io::Result<pi_vfs::File> {
+		async fn open(
+			&self,
+			path: &Path,
+			options: &pi_vfs::OpenOptions,
+		) -> std::io::Result<pi_vfs::File> {
 			self.native.open_with(path, options)
 		}
 
@@ -2410,17 +2449,26 @@ mod tests {
 	#[test]
 	fn interactive_provider_permission_failure_requires_confirmation() {
 		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
-			for (fail_probe, answer, removed) in [(false, "n\n", false), (false, "y\n", true), (true, "y\n", true)] {
+			for (fail_probe, answer, removed) in
+				[(false, "n\n", false), (false, "y\n", true), (true, "y\n", true)]
+			{
 				let cwd = tempdir().unwrap();
 				let target = cwd.path().join(unreadable);
 				std::fs::create_dir_all(&target).unwrap();
-				let provider = std::sync::Arc::new(ListingFailureFs::new(target.clone(), libc::EACCES, fail_probe));
+				let provider =
+					std::sync::Arc::new(ListingFailureFs::new(target.clone(), libc::EACCES, fail_probe));
 				// Approve the parent's descent, but keep it at its final
 				// prompt so only the target's answer determines its fate.
-				let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
+				let stdin = if operand == unreadable {
+					answer.to_owned()
+				} else {
+					format!("y\n{answer}n\n")
+				};
 				let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
 				host.set_test_fs(&pi_vfs::Fs::new(provider.clone()));
-				let code = Rm::try_parse_from(["rm", "-ri", operand]).unwrap().run(&mut host);
+				let code = Rm::try_parse_from(["rm", "-ri", operand])
+					.unwrap()
+					.run(&mut host);
 				let err = capture.err();
 				assert_eq!(code, 0, "{operand}, {fail_probe}, {answer:?}: {err}");
 				assert_eq!(!target.exists(), removed, "{operand}, {fail_probe}, {answer:?}: {err}");
@@ -2428,8 +2476,16 @@ mod tests {
 				assert_eq!(capture.out(), "");
 				assert!(!err.contains("cannot remove"), "{err}");
 				assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
-				assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), fail_probe, "{err}");
-				assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
+				assert_eq!(
+					err.contains(format!("descend into directory '{unreadable}'?").as_str()),
+					fail_probe,
+					"{err}"
+				);
+				assert_eq!(
+					err.matches('?').count(),
+					if operand == unreadable { 1 } else { 3 },
+					"{err}"
+				);
 			}
 		}
 	}
@@ -2439,7 +2495,9 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn provider_nonpermission_listing_failure_does_not_attempt_removal() {
-		for (errno, reason) in [(libc::EIO, "Input/output error"), (libc::EMFILE, "Too many open files")] {
+		for (errno, reason) in
+			[(libc::EIO, "Input/output error"), (libc::EMFILE, "Too many open files")]
+		{
 			for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
 				let cwd = tempdir().unwrap();
 				let target = cwd.path().join(unreadable);
@@ -2449,13 +2507,18 @@ mod tests {
 				// remove the target instead of reporting the listing error.
 				let (mut host, capture) = Host::for_test(Rm::NAME, "y\ny\n", cwd.path());
 				host.set_test_fs(&pi_vfs::Fs::new(provider.clone()));
-				let code = Rm::try_parse_from(["rm", "-ri", operand]).unwrap().run(&mut host);
+				let code = Rm::try_parse_from(["rm", "-ri", operand])
+					.unwrap()
+					.run(&mut host);
 				let err = capture.err();
 				assert_eq!(provider.removals.load(Ordering::SeqCst), 0, "{operand}, {errno}: {err}");
 				assert!(target.is_dir(), "{operand}, {errno}: {err}");
 				assert_eq!(code, 1, "{operand}, {errno}: {err}");
 				assert_eq!(capture.out(), "");
-				assert!(err.ends_with(&format!("rm: cannot remove '{unreadable}': {reason}\n")), "{err}");
+				assert!(
+					err.ends_with(&format!("rm: cannot remove '{unreadable}': {reason}\n")),
+					"{err}"
+				);
 				assert!(!err.contains(format!("'{unreadable}'?").as_str()), "{err}");
 				assert_eq!(err.matches('?').count(), usize::from(operand != unreadable), "{err}");
 			}
@@ -2475,11 +2538,9 @@ mod tests {
 		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
 		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
 			for spare_fds in [0, 1] {
-				for (answer, removed, descended) in [
-					("n\n", false, false),
-					("y\n", true, false),
-					("y\n", true, true),
-				] {
+				for (answer, removed, descended) in
+					[("n\n", false, false), ("y\n", true, false), ("y\n", true, true)]
+				{
 					let cwd = tempdir().unwrap();
 					let target = cwd.path().join(unreadable);
 					std::fs::create_dir_all(&target).unwrap();
@@ -2487,7 +2548,11 @@ mod tests {
 					if descended {
 						std::fs::write(&child, b"").unwrap();
 					}
-					let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
+					let stdin = if operand == unreadable {
+						answer.to_owned()
+					} else {
+						format!("y\n{answer}n\n")
+					};
 					let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
 					let rm = Rm::try_parse_from(["rm", "-ri", operand]).unwrap();
 					let ran = std::sync::Arc::new(AtomicBool::new(false));
@@ -2502,7 +2567,10 @@ mod tests {
 						// the runner may leave gaps below an open descriptor.
 						// SAFETY: F_GETFD only reads flags; unused fds fail.
 						let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
-						let unavailable = (0..libc::c_int::MAX).filter(|&fd| !open(fd)).nth(spare_fds).unwrap();
+						let unavailable = (0..libc::c_int::MAX)
+							.filter(|&fd| !open(fd))
+							.nth(spare_fds)
+							.unwrap();
 						crate::deep_tree::limit_descriptors(unavailable as libc::rlim_t);
 						seen.store(true, Ordering::SeqCst);
 					});
@@ -2512,12 +2580,24 @@ mod tests {
 					let err = capture.err();
 					assert!(ran.load(Ordering::SeqCst), "the descriptor limit did not change: {err}");
 					assert_eq!(code, 0, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
-					assert_eq!(!target.exists(), removed, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
+					assert_eq!(
+						!target.exists(),
+						removed,
+						"{operand}, {spare_fds}, {answer:?}, {descended}: {err}"
+					);
 					assert_eq!(capture.out(), "");
 					assert!(!err.contains("cannot remove"), "{err}");
 					assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
-					assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), descended, "{err}");
-					assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
+					assert_eq!(
+						err.contains(format!("descend into directory '{unreadable}'?").as_str()),
+						descended,
+						"{err}"
+					);
+					assert_eq!(
+						err.matches('?').count(),
+						if operand == unreadable { 1 } else { 3 },
+						"{err}"
+					);
 				}
 			}
 		}
@@ -2800,7 +2880,10 @@ mod tests {
 			Some((code, capture.err()))
 		};
 		let Some((code, err)) = run("-rf") else {
-			eprintln!("skipped: this user writes into a directory of mode 555 (root), so nothing is unremovable");
+			eprintln!(
+				"skipped: this user writes into a directory of mode 555 (root), so nothing is \
+				 unremovable"
+			);
 			return;
 		};
 
@@ -2830,7 +2913,10 @@ mod tests {
 				assert_eq!(run(&[flags, operand]), (0, String::new()), "{flags} {operand}");
 			}
 		}
-		assert_eq!(run(&["missing"]), (1, "rm: cannot remove 'missing': No such file or directory\n".to_owned()));
+		assert_eq!(
+			run(&["missing"]),
+			(1, "rm: cannot remove 'missing': No such file or directory\n".to_owned())
+		);
 		assert_eq!(run(&["file/x"]), (1, "rm: cannot remove 'file/x': Not a directory\n".to_owned()));
 		assert!(cwd.path().join("file").is_file());
 	}
@@ -2853,11 +2939,15 @@ mod tests {
 		std::fs::write(cwd.path().join("tree/full/f"), b"").unwrap();
 		let set_mode = |mode| {
 			for dir in dirs {
-				let _ = std::fs::set_permissions(cwd.path().join(dir), std::fs::Permissions::from_mode(mode));
+				let _ = std::fs::set_permissions(
+					cwd.path().join(dir),
+					std::fs::Permissions::from_mode(mode),
+				);
 			}
 		};
 		set_mode(0o000);
-		// A privileged user searches and reads them regardless; nothing to test then.
+		// A privileged user searches and reads them regardless; nothing to test
+		// then.
 		if std::fs::symlink_metadata(cwd.path().join("locked/x")).is_ok() {
 			set_mode(0o755);
 			eprintln!("skipped: this user may search a directory of mode 000");
@@ -2867,12 +2957,18 @@ mod tests {
 			let (code, capture) = run_util::<Rm>(args, "", cwd.path());
 			(code, capture.err())
 		};
-		let lookups = [&["-f", "locked/x"][..], &["-rf", "locked/x"], &["-r", "locked/x"], &["locked/x"]].map(run);
+		let lookups =
+			[&["-f", "locked/x"][..], &["-rf", "locked/x"], &["-r", "locked/x"], &["locked/x"]]
+				.map(run);
 		let tree = run(&["-rf", "tree"]);
 		set_mode(0o755);
 
 		for (args, result) in ["-f", "-rf", "-r", "(none)"].iter().zip(lookups) {
-			assert_eq!(result, (1, "rm: cannot remove 'locked/x': Permission denied\n".to_owned()), "{args}");
+			assert_eq!(
+				result,
+				(1, "rm: cannot remove 'locked/x': Permission denied\n".to_owned()),
+				"{args}"
+			);
 		}
 		assert!(cwd.path().join("locked/x").exists());
 		assert_eq!(tree, (1, "rm: cannot remove 'tree/full': Permission denied\n".to_owned()));
@@ -2894,7 +2990,8 @@ mod tests {
 		let cwd = tempdir().unwrap();
 		// A chain deeper than the descriptors left below: the walk holds one
 		// for each level it has entered, and one more while it lists one.
-		let deepest = (0..12).fold(cwd.path().join("tree"), |dir, level| dir.join(format!("d{level}")));
+		let deepest =
+			(0..12).fold(cwd.path().join("tree"), |dir, level| dir.join(format!("d{level}")));
 		std::fs::create_dir_all(&deepest).unwrap();
 		std::fs::write(deepest.join("f"), b"").unwrap();
 		let (mut host, capture) = Host::for_test(Rm::NAME, "", cwd.path());
@@ -2907,7 +3004,10 @@ mod tests {
 		// SAFETY: F_GETFD only reads a descriptor's flags, and fails (EBADF)
 		// for one that is not open.
 		let open = |fd: libc::c_int| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
-		let fifth_free = (0..libc::c_int::MAX).filter(|&fd| !open(fd)).nth(4).unwrap();
+		let fifth_free = (0..libc::c_int::MAX)
+			.filter(|&fd| !open(fd))
+			.nth(4)
+			.unwrap();
 		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
 		// SAFETY: getrlimit and setrlimit only read and write `limit`.
 		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
@@ -2927,7 +3027,10 @@ mod tests {
 			.strip_prefix("rm: cannot remove '")
 			.and_then(|rest| rest.strip_suffix("': Too many open files\n"));
 		assert!(named.is_some_and(|path| path.starts_with("tree/d0/")), "{err}");
-		assert!(deepest.join("f").exists(), "the removal went on below the directory it could not open");
+		assert!(
+			deepest.join("f").exists(),
+			"the removal went on below the directory it could not open"
+		);
 	}
 
 	/// GNU rm -f reports a mount point it cannot remove (EBUSY) under that
@@ -2956,7 +3059,10 @@ mod tests {
 		let (code, capture) = run_util::<Rm>(&["-rf", "tree"], "", cwd.path());
 		let unmounted = std::process::Command::new("umount").arg(&point).status();
 
-		assert_eq!((code, capture.err().as_str()), (1, "rm: cannot remove 'tree/point': Device or resource busy\n"));
+		assert_eq!(
+			(code, capture.err().as_str()),
+			(1, "rm: cannot remove 'tree/point': Device or resource busy\n")
+		);
 		assert!(point.is_dir());
 		assert!(!cwd.path().join("tree/other").exists());
 		assert!(unmounted.is_ok_and(|status| status.success()));

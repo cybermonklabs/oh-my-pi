@@ -530,7 +530,7 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 		// mv and cp refuse their own.
 		if let Some(backup) = &backup {
 			let (linked, follow) = if settings.symbolic {
-				let at = parent_path(&dst_fs).unwrap_or(Path::new("."));
+				let at = parent_path(&dst_fs).unwrap_or_else(|| Path::new("."));
 				(Cow::Owned(at.join(&*source)), false)
 			} else {
 				(Cow::Borrowed(src_fs.as_path()), settings.logical)
@@ -540,8 +540,7 @@ fn link(host: &mut Host, src: &Path, dst: &Path, settings: &Settings) -> LnResul
 					"backing up {} might destroy source;  {} not linked",
 					dst.quote(),
 					src.quote()
-				))
-				.into());
+				)));
 			}
 		}
 		if settings.backup == BackupMode::Existing && !settings.symbolic {
@@ -827,7 +826,8 @@ mod tests {
 	#[test]
 	fn numbered_backups_count_every_entry_at_a_backup_name() {
 		crate::file_backup::tests::check_numbered_backups(|dir, control| {
-			let (code, capture) = run_util::<Ln>(&[&format!("--backup={control}"), "src", "dest"], "", dir);
+			let (code, capture) =
+				run_util::<Ln>(&[&format!("--backup={control}"), "src", "dest"], "", dir);
 			(code, capture.err())
 		});
 	}
@@ -897,8 +897,16 @@ mod tests {
 			let (code, capture) = run_util::<Ln>(&[control, "-s", "dest~", "d/dest"], "", &dir);
 			assert_eq!((code, capture.err()), refused("d/dest", "dest~"), "{control} -s");
 			for sub in ["", "d/"] {
-				assert_eq!(fs::read_to_string(dir.join(format!("{sub}dest~"))).unwrap(), "payload", "{control}: {sub}dest~");
-				assert_eq!(fs::read_to_string(dir.join(format!("{sub}dest"))).unwrap(), "old", "{control}: {sub}dest");
+				assert_eq!(
+					fs::read_to_string(dir.join(format!("{sub}dest~"))).unwrap(),
+					"payload",
+					"{control}: {sub}dest~"
+				);
+				assert_eq!(
+					fs::read_to_string(dir.join(format!("{sub}dest"))).unwrap(),
+					"old",
+					"{control}: {sub}dest"
+				);
 			}
 		}
 		let dir = case("numbered");
@@ -972,7 +980,8 @@ mod tests {
 	/// `ln -s -b dest~ dest` with nothing at `dest~` links `dest` to `dest~`
 	/// and backs `dest` up there, as GNU ln 9.4 and 9.7 do: the backup
 	/// replaces no entry, so it cannot replace the source. With `dest~`
-	/// present it is refused ([`a_source_that_is_the_destinations_backup_is_not_linked_over_it`]).
+	/// present it is refused
+	/// ([`a_source_that_is_the_destinations_backup_is_not_linked_over_it`]).
 	#[cfg(unix)]
 	#[test]
 	fn a_symbolic_link_to_a_free_backup_name_is_made() {

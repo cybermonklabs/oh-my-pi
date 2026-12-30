@@ -744,7 +744,9 @@ mod foreign_owner {
 	/// retry prints upstream's notice.
 	#[test]
 	fn inplace_partial_retry_refuses_a_foreign_symlink_swapped_in() {
-		if !crate::rsync::paths::can_give_files_away("inplace_partial_retry_refuses_a_foreign_symlink_swapped_in") {
+		if !crate::rsync::paths::can_give_files_away(
+			"inplace_partial_retry_refuses_a_foreign_symlink_swapped_in",
+		) {
 			return;
 		}
 		let another = Some(crate::rsync::paths::ANOTHER_USER);
@@ -769,7 +771,10 @@ mod foreign_owner {
 		result.unwrap();
 		let messages = fx.messages();
 		assert!(messages.contains(crate::rsync::paths::UNTRUSTED_SYMLINK_NOTICE), "{messages}");
-		let shown = format!("open \"{}\" failed: Too many levels of symbolic links", fx.path("pdir/f").display());
+		let shown = format!(
+			"open \"{}\" failed: Too many levels of symbolic links",
+			fx.path("pdir/f").display()
+		);
 		assert!(messages.contains(&shown), "{messages}");
 		assert_eq!(std::fs::read(fx.path("secret/f")).unwrap(), b"OTHER-SECRET!!!");
 		assert!(!fx.path("f").exists());
@@ -779,7 +784,9 @@ mod foreign_owner {
 	/// is refused even though it stays inside the tree.
 	#[test]
 	fn inplace_partial_dir_refuses_a_foreign_owned_symlink() {
-		if !crate::rsync::paths::can_give_files_away("inplace_partial_dir_refuses_a_foreign_owned_symlink") {
+		if !crate::rsync::paths::can_give_files_away(
+			"inplace_partial_dir_refuses_a_foreign_owned_symlink",
+		) {
 			return;
 		}
 		let another = Some(crate::rsync::paths::ANOTHER_USER);

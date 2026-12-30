@@ -104,6 +104,10 @@ mod cut;
 mod date;
 #[cfg(feature = "util.dd")]
 mod dd;
+/// Removes a test's deep directory tree without one descriptor per level.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+mod deep_tree;
 #[cfg(feature = "util.df")]
 mod df;
 #[cfg(feature = "util.diff")]
@@ -152,6 +156,11 @@ mod nl;
 mod nproc;
 #[cfg(feature = "util.od")]
 mod od;
+/// Runs a test that changes or reads what the whole process shares in a
+/// process of its own.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+mod own_process;
 #[cfg(feature = "util.paste")]
 mod paste;
 #[cfg(feature = "util.pgrep")]
@@ -207,6 +216,10 @@ mod tac;
 mod tail;
 #[cfg(feature = "util.tee")]
 mod tee;
+/// Writes the programs a test runs from a child, so no fork holds them busy.
+#[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+mod testprog;
 #[cfg(feature = "util.touch")]
 mod touch;
 #[cfg(feature = "util.tr")]
@@ -231,19 +244,6 @@ mod whoami;
 mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
-/// Runs a test that changes or reads what the whole process shares in a
-/// process of its own.
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
-mod own_process;
-/// Removes a test's deep directory tree without one descriptor per level.
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
-mod deep_tree;
-/// Writes the programs a test runs from a child, so no fork holds them busy.
-#[cfg(all(test, unix))]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
-mod testprog;
 
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};

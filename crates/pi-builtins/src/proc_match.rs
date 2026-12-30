@@ -182,7 +182,8 @@ pub(crate) fn run<'a>(
 							if !options.quiet {
 								let why = match &host.unread {
 									Some((unread, error)) if !host.protects(process.pid()) => format!(
-										"cannot read process {unread} to check it is not the shell's ancestor: {error}"
+										"cannot read process {unread} to check it is not the shell's \
+										 ancestor: {error}"
 									),
 									_ => "this shell or one of its ancestors".to_owned(),
 								};
@@ -613,7 +614,10 @@ async fn parse_proc_match_args(
 				"--euid" => parse_user_list(value.unwrap_or_default(), &mut options.effective_users)?,
 				"--uid" => parse_user_list(value.unwrap_or_default(), &mut options.real_users)?,
 				"--group" => parse_group_list(value.unwrap_or_default(), &mut options.real_groups)?,
-				"--terminal" => parse_terminal_list(value.unwrap_or_default(), &mut options.terminals, paths).await?,
+				"--terminal" => {
+					parse_terminal_list(value.unwrap_or_default(), &mut options.terminals, paths)
+						.await?;
+				},
 				"--pidfile" => options
 					.pid_files
 					.push(value.unwrap_or_default().to_string()),

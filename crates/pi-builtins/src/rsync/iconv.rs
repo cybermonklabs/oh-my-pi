@@ -62,7 +62,7 @@ fn ascii_codeset() -> &'static str {
 }
 
 /// How the bytes of a message are checked before they are printed, derived
-/// from the locale charset: upstream's `ic_chck`, which setup_iconv opens as
+/// from the locale charset: upstream's `ic_chck`, which `setup_iconv` opens as
 /// `iconv_open(defset, defset)` for a client that escapes, and log.c's
 /// `rwrite` runs every message through — each byte the charset cannot
 /// represent is printed as `\#ddd`, the rest as it is.
@@ -72,7 +72,8 @@ pub(crate) enum MsgCharset {
 	/// no byte above 0x7F converts, so every one of them is escaped.
 	#[default]
 	Ascii,
-	/// A UTF-8 locale: valid sequences pass, each byte of an invalid one is escaped.
+	/// A UTF-8 locale: valid sequences pass, each byte of an invalid one is
+	/// escaped.
 	Utf8,
 	/// Any other charset, checked through iconv like upstream.
 	Other(Arc<MsgCheck>),
@@ -103,10 +104,13 @@ pub(crate) struct MsgCheck {
 }
 
 impl MsgCheck {
-	/// None when `iconv_open` refuses the charset (or the platform has no iconv).
+	/// None when `iconv_open` refuses the charset (or the platform has no
+	/// iconv).
 	fn open(charset: &str) -> Option<Self> {
 		#[cfg(unix)]
-		return sys::Converter::open(charset, charset).ok().map(|conv| Self { conv });
+		return sys::Converter::open(charset, charset)
+			.ok()
+			.map(|conv| Self { conv });
 		#[cfg(not(unix))]
 		{
 			let _ = charset;

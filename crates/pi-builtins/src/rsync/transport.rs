@@ -1317,7 +1317,7 @@ pub(crate) mod wait {
 			Self {
 				// SAFETY: gettid has no preconditions.
 				#[cfg(target_os = "linux")]
-				tid: unsafe { libc::gettid() },
+				tid:                             unsafe { libc::gettid() },
 			}
 		}
 
@@ -1334,7 +1334,9 @@ pub(crate) mod wait {
 					// The state follows the command name, which may hold spaces
 					// and parentheses.
 					let stat = std::fs::read_to_string(&path).unwrap_or_default();
-					let state = stat.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next());
+					let state = stat
+						.rsplit_once(") ")
+						.and_then(|(_, rest)| rest.chars().next());
 					ended = matches!(state, None | Some('Z' | 'X'));
 					ended || state == Some('S')
 				});
@@ -1740,7 +1742,9 @@ mod tests {
 			LINGER.set(true);
 			let rsh = script(dir.path(), "forked-rsh", "exit 3\n");
 			LINGER.set(false);
-			let lingering = LINGERING.get().expect("a child was forked during the write");
+			let lingering = LINGERING
+				.get()
+				.expect("a child was forked during the write");
 			// SAFETY: signal 0 sends nothing.
 			let alive = unsafe { libc::kill(lingering, 0) } == 0;
 			let cancel = Arc::new(AtomicBool::new(false));

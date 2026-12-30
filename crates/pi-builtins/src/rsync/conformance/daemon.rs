@@ -57,7 +57,11 @@ impl Daemon {
 		// root names a `gid`: rsyncd calls setgroups(2) for it, which fails for
 		// any other user.
 		let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
-		let ids = if uid.is_root() { format!("uid = {uid}\ngid = {gid}\n") } else { String::new() };
+		let ids = if uid.is_root() {
+			format!("uid = {uid}\ngid = {gid}\n")
+		} else {
+			String::new()
+		};
 		let (d, w) = (dir.display(), w.display());
 		let conf = format!(
 			"{ids}pid file = {d}/pid\nlog file = {d}/log\nmotd file = {d}/motd\nuse chroot = no\n\
