@@ -50,6 +50,7 @@ async function loadAgentsApi(
 				getSessionFile: () => (typeof sessionFile === "function" ? sessionFile() : sessionFile),
 				getStorage: () => defaultSessionStorage(),
 			},
+			discoverStartupSkillPaths: async () => {},
 		} as unknown as AgentSession,
 		{
 			reportSendError: (_action, error) => {

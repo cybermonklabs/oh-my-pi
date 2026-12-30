@@ -47,7 +47,12 @@ describe("bash job widgets", () => {
 	});
 
 	async function start(command: string) {
-		await new BashTool(session).execute("bench", { command, timeout: 1, pty: false });
+		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
+		try {
+			await new BashTool(session).execute("bench", { command, timeout: 15, pty: false });
+		} finally {
+			promote.mockRestore();
+		}
 		const [job] = manager.getAllJobs({ ownerId: "Main" });
 		if (!job) throw new Error("No bash job started");
 		return job;
@@ -109,14 +114,7 @@ describe("bash job widgets", () => {
 		await Bun.write(path.join(cwd, "token-file"), `${token}\n`);
 		manager.widgets = new JobWidgets({ minIngestMs: 0 });
 		const command = `cd '${cwd}' && printf 'public status\\n'; cat token-file | { cat >/dev/null; sleep 30; }`;
-		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
-		try {
-			await new BashTool(session).execute("bench", { command, timeout: 10, pty: false });
-		} finally {
-			promote.mockRestore();
-		}
-		const [job] = manager.getAllJobs({ ownerId: "Main" });
-		if (!job) throw new Error("No bash job started");
+		const job = await start(command);
 		await until(
 			() => snapshotJobs(session, [job], true)[0]?.widget?.stage,
 			stage => stage === token,
@@ -161,7 +159,7 @@ describe("bash job widgets", () => {
 			const job = await start(`cd '${dir}' && { printf 'round 1/3\\nround 2/3\\n'; sleep 30; } > bench.log 2>&1`);
 			const inspection = await until(
 				() => inspectAsyncJob(manager, "Main", job.id),
-				view => Boolean(view?.streams?.[0]?.bytes && view.trace),
+				view => Boolean(view?.streams?.[0]?.bytes && view.trace?.units.some(unit => unit.nodes.length > 0)),
 			);
 			expect(job.status).toBe("running");
 			expect(inspection?.output ?? "").toBe("");
