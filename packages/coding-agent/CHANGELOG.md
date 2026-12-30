@@ -185,6 +185,9 @@
 ### Fixed
 
 - An asynchronous call across a worker thread link no longer waits forever when the handler on the other side throws or returns a value that cannot be read (for example, an error whose `message` getter throws), or when its first reply cannot be sent: the caller gets an error. Only when no fallback reply can be sent either does the caller still wait until the link closes.
+### Fixed
+
+- `/retry` and `omp --restore` no longer run a tool batch again unless every result confirms that its tool never ran: a failed or "outcome unknown" result does not prove the call had no effect.
 
 ## [19.9.0] - 2026-12-29
 

@@ -83,13 +83,17 @@ const snapshotEntry: Step = m =>
 	void m.appendCustomMessageEntry(EVAL_STATE_CONTEXT_TYPE, "<system-reminder>eval</system-reminder>", false);
 const extensionPrompt: Step = m => void m.appendCustomMessageEntry("extension-prompt", "check the build", true);
 /** The records resume-time exit recovery (sdk.ts) closes a cut-off turn with. */
-const recover: Step = m => {
-	const branch = m.getBranch();
-	const closing = createInterruptedTurnAbortMessage(branch, undefined, { assumeExit: true });
-	if (!closing) throw new Error("Expected an unfinished turn to close");
-	for (const result of createInterruptedToolResults(branch)) m.appendMessage(result);
-	m.appendMessage(closing);
-};
+const recover: Step = m => closedWith(result => result)(m);
+/** Exit recovery's closing of the cut-off batch, each result passed through `edit`. */
+function closedWith(edit: (result: ToolResultMessage) => ToolResultMessage): (manager: SessionManager) => void {
+	return m => {
+		const branch = m.getBranch();
+		const closing = createInterruptedTurnAbortMessage(branch, undefined, { assumeExit: true });
+		if (!closing) throw new Error("Expected an unfinished turn to close");
+		for (const result of createInterruptedToolResults(branch)) m.appendMessage(edit(result));
+		m.appendMessage(closing);
+	};
+}
 const answered: Step[] = [user("say hi"), assistantMessage(model, [{ type: "text", text: "hi" }])];
 
 function transcript(...steps: Step[]): SessionManager {
@@ -177,6 +181,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		return { manager, toolSession, tools: [waitTool as AgentTool], replayedText: () => replayedText };
 	}
 
+	/** The model's answer to a cut-off `wait` whose outcome is unknown: it calls `wait` again. */
+	const waitAgain: MockResponse = { content: [{ type: "toolCall", name: "wait", arguments: {} }] };
+
 	/** A wait harness plus a session restoring a turn exit recovery closed in `wait` after backgrounding `command` as bg_1. */
 	function openWait(command: string, responses: MockHandler[], ...between: Step[]) {
 		const wait = waitHarness();
@@ -213,18 +220,40 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 	const largeHeredoc = `cat <<'EOF'\n${"echo payload-line\n".repeat(1_200)}EOF_SENTINEL\nEOF`;
 
-	it("goes on with a turn a crash cut off before its tool call started, running the call", async () => {
+	it("goes on with a crash-cut turn without replaying the call whose outcome is unknown", async () => {
 		const executed: string[] = [];
-		// The process died before `probe` started: no start marker, no tool result, no session_exit record.
+		// The process died with `probe` unanswered: no start marker, no tool result, no session_exit record.
 		const { session, mock } = open(
 			transcript(user("run the probe"), call("call_1", "probe", { value: "again" })),
 			[probeTool(v => executed.push(v))],
 			[reply("done after restore")],
 		);
 		await restoreAndSettle(session);
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(mock.calls[0]?.context.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call_1",
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
 		expect(mock.calls.length).toBe(1);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "done after restore" }] });
+	});
+
+	it("replays a cut-off batch whose every result proves its call never ran", async () => {
+		const executed: string[] = [];
+		const { session, mock } = open(
+			transcript(
+				user("run the probe"),
+				call("call_1", "probe", { value: "again" }),
+				closedWith(result => ({ ...result, details: { __synthetic: true, executed: false } })),
+			),
+			[probeTool(v => executed.push(v))],
+			[reply("done")],
+		);
+		await restoreAndSettle(session);
+		expect(executed).toEqual(["again"]);
+		expect(mock.calls.length).toBe(1);
 	});
 
 	it.each([
@@ -269,8 +298,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(sent).not.toContain("Stale");
 	});
 
-	it("reports an unfinished background bash job, its label bounded, with unknown outcome to wait and proc without preempting tool replay", async () => {
-		const { manager, toolSession, replayedText, session, mock } = openWait(largeHeredoc, [reply("done")]);
+	it("reports an unfinished background bash job, its label bounded, with unknown outcome to the wait the model calls again and to proc", async () => {
+		const { manager, toolSession, replayedText, session, mock } = openWait(largeHeredoc, [waitAgain, reply("done")]);
 		await restoreAndSettle(session);
 
 		const label = manager.getJob("bg_1")?.label ?? "";
@@ -285,7 +314,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(proc.content).toContain(label);
 		expect(`${replayedText()}${proc.content}`).not.toContain("EOF_SENTINEL");
 		expect(replayedText()).not.toContain("Nothing to wait for");
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls.length).toBe(2);
 		expect(asyncResultText(session)).toBeUndefined();
 
 		manager.evictCompletedJobs();
@@ -383,7 +412,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		}
 	});
 
-	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
+	it("answers a cut-off tool batch from its unknown outcome before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
 		const executed: string[] = [];
 		const { manager, toolSession } = waitHarness();
 		const batch = open(
@@ -403,7 +432,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			toolSession,
 		);
 		await restoreAndSettle(batch.session);
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
 		const batchText = asyncResultText(batch.session);
 		expect(batchText).toContain("outcome is unknown");
 		expect(batchText).toContain(`── Job bg_1 (${manager.getJob("bg_1")?.label}) ──`);
@@ -419,7 +448,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 	});
 
 	it("does not turn delivered Bash results into process-exit failures", async () => {
-		const { manager, replayedText, session } = openWait("sleep 1", [reply("done")], m => {
+		const { manager, replayedText, session } = openWait("sleep 1", [waitAgain, reply("done")], m => {
 			m.appendMessage(call("child", "bash", { command: "sleep 2 &" }));
 			m.appendMessage(
 				toolResult("child", "bash", "proc://sleep-2", {
@@ -441,7 +470,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(manager.getAllJobs()).toEqual([]);
 	});
 
-	it("goes on with a turn exit recovery closed when the eval state snapshot follows it (#16195)", async () => {
+	it("goes on with a turn exit recovery closed when the eval state snapshot follows it, answering from its outcome (#16195)", async () => {
 		const executed: string[] = [];
 		// Eval history makes the reopened session persist an eval state snapshot right
 		// after the turn the previous process's exit cut off and resume recovery closed.
@@ -465,7 +494,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(session.hasAbortedToolCallTail).toBe(true);
 
 		await restoreAndSettle(session);
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
 	});
 

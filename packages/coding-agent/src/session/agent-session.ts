@@ -18631,8 +18631,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A turn cut off without an exit record (a crash, SIGKILL or power loss records
 	 * none) is first closed the way exit recovery closes one whose exit was recorded:
 	 * its unfinished tool calls get "outcome unknown" results and an interrupted-turn
-	 * abort ends it. That turn is then retried as `/retry` does: a batch whose every
-	 * call was cut off before any of them started runs again, otherwise the model
+	 * abort ends it. That turn is then retried as `/retry` does: a batch runs again
+	 * only when every result proves its call never ran (a synthetic `executed: false`
+	 * result; an "outcome unknown" result is no such proof), otherwise the model
 	 * answers from where the transcript stops. A batch with a call that started never
 	 * runs again: its effects may have landed (a `pkill` that took this process down
 	 * would take the restored one down too). Nor does a batch holding a call whose
