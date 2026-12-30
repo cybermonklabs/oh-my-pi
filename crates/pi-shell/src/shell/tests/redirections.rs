@@ -168,29 +168,99 @@ async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
 /// as it reaches `make`. And `/dev/fd/N` naming such a host descriptor, which
 /// is no descriptor of the script, fails as `3<&N` does, in its place after
 /// the FIFO open: the process never takes the host's object through it, and
-/// the FIFO's reader (`cat fifo`) gets end of file.
+/// the FIFO's reader (`cat fifo2`) gets end of file.
+///
+/// Each part's command writes to a FIFO of its own. In a process whose other
+/// threads fork, the last close of part one's reader can come after part
+/// one's `cat` has closed it, close-on-exec or not: a process another thread
+/// forked holds a copy until its exec, and a thread with a reference to it
+/// for a moment (a fork, or a listing of `/proc/self/fd`, under way) closes
+/// it last when that thread runs again. Part two's `> fifo` would open
+/// against that reader, and part two's `cat fifo` would then wait for a
+/// writer until the token (CI run 52454695456). The rows
+/// [`a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_of_the_dev_fd_test`]
+/// and [`a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_when_its_cat_opens_first`]
+/// check that part two opens no FIFO of part one.
 ///
 /// A failed check prints what the run did: the first command's own
 /// descriptors with their targets (`ls -l /proc/$$/fd`), and the record of
-/// the FIFO ([`fifo_watch`]), with the marks `after-cat` and `after-wait`
+/// the FIFOs ([`fifo_watch`]), with the marks `after-cat` and `after-wait`
 /// that the script leaves where part one's `cat` and `wait` returned.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_fd() {
+	dev_fd_run(None).await;
+}
+
+/// Part two of
+/// [`a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_fd`]
+/// opens no FIFO of part one, also while a reader of part one's FIFO
+/// outlives part one's `cat fifo`. Here the reader is one the test opens
+/// once part one's command has opened the FIFO (`opened`), and keeps until
+/// the run ends; part one's command waits for it (`held`) before it ends.
+/// This row runs part two as the test does: its command (the writer)
+/// starts, then its `cat` (the reader) opens. So with part two on part
+/// one's FIFO, the writer opens against the reader the test keeps, and is
+/// gone before `cat` opens, which then waits for a writer until the token,
+/// as in CI run 52454695456.
+///
+/// The verdict is the record of the run's directory (inotify, in the
+/// kernel's order), not the run's end: an open of `fifo` after `after-wait`
+/// is part two on part one's FIFO, and fails the row on every schedule.
+/// Part one's reader must have had end of file before part two (the last
+/// close of part one's writer before `after-cat`). A record without
+/// `after-cat` or `after-wait`, without an open of part two's FIFO after
+/// `after-wait`, or that lost events, cannot tell: the row panics with
+/// `UNKNOWN`. Off Linux there is no record, and no row.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_of_the_dev_fd_test() {
+	dev_fd_run(Some(Schedule::WriterFirst)).await;
+}
+
+/// [`a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_of_the_dev_fd_test`],
+/// with part two's `cat` started first: its writer starts only once a
+/// thread of this process waits in the open of part two's FIFO (the test
+/// reads `/proc/self/task/<tid>/syscall` and makes `late`). With part two
+/// on part one's FIFO, the writer then opens against `cat` and the reader
+/// the test keeps, and `cat` gets end of file: the run ends as it should,
+/// so only the record shows that part two opened part one's FIFO. Where no
+/// thread's system call can be read, `late` comes 500 ms after `after-wait`,
+/// and the row prints that it did not see the order.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_when_its_cat_opens_first() {
+	dev_fd_run(Some(Schedule::ReaderFirst)).await;
+}
+
+/// The order of part two's opens in a row.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the rows run on Linux only"))]
+#[derive(Clone, Copy)]
+enum Schedule {
+	/// Part two's command (the writer) starts, then its `cat`.
+	WriterFirst,
+	/// Part two's `cat` waits in its open, then its command starts.
+	ReaderFirst,
+}
+
+/// The run and checks of
+/// [`a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_fd`];
+/// with `stray`, of the row with that order of part two's opens.
+async fn dev_fd_run(stray: Option<Schedule>) {
 	use std::{
 		io::Write as _,
 		os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
 	};
 
 	let dir = tempfile::tempdir().expect("temp dir");
-	let fifo = std::ffi::CString::new(
-		dir.path()
-			.join("fifo")
-			.into_os_string()
-			.into_encoded_bytes(),
-	)
-	.expect("path");
-	// SAFETY: `fifo` is a NUL-terminated string that outlives the call.
-	assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+	// Part two's FIFO, the one name part two opens.
+	let two = "fifo2";
+	for name in ["fifo", "fifo2"] {
+		let fifo =
+			std::ffi::CString::new(dir.path().join(name).into_os_string().into_encoded_bytes())
+				.expect("path");
+		// SAFETY: `fifo` is a NUL-terminated string that outlives the call.
+		assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo {name}");
+	}
 	// The host's descriptor: a pipe's read end without close-on-exec, at 50
 	// or above, holding a line; its write end is closed, so a read ends.
 	let (read, mut write) = std::io::pipe().expect("pipe");
@@ -203,21 +273,11 @@ async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_
 	// SAFETY: `n` is a new descriptor nothing else owns.
 	let host = unsafe { OwnedFd::from_raw_fd(n) };
 	drop(read);
-	let script = format!(
-		"/bin/sh -c 'ls -l /proc/$$/fd > fds 2>&1; if [ -e /dev/fd/{n} ]; then echo has; else echo \
-		 none; fi > kept' > fifo &
-cat fifo
-: > after-cat
-wait
-: > after-wait
-/bin/sh -c 'cat <&3 > took' > fifo 3< /dev/fd/{n} &
-cat fifo
-wait $!
-echo \"status $?\"
-cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
-	);
+	let script = dev_fd_script(stray, two, n);
 	let (tx, rx) = flume::unbounded::<String>();
-	let watch = fifo_watch::Watch::start(dir.path(), &["fifo"], rx);
+	let watch = fifo_watch::Watch::start(dir.path(), &["fifo", two], rx);
+	let late = matches!(stray, Some(Schedule::ReaderFirst)).then_some(two);
+	let reader = stray.map(|_| fifo_watch::stray_reader(dir.path(), "fifo", late));
 	let result = Shell::new(None)
 		.run(
 			ShellRunOptions {
@@ -231,11 +291,33 @@ cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
 		.await
 		.expect("run");
 	drop(host);
-	let (raw, record) = watch.finish();
+	let reader = reader.map(|r| {
+		r.join()
+			.unwrap_or_else(|_| Err("the reader thread panicked".to_owned()))
+	});
+	let (raw, record, events) = watch.finish();
 	let output = strip_prefixes(&raw);
 	let fds = std::fs::read_to_string(dir.path().join("fds"))
 		.unwrap_or_else(|error| format!("UNKNOWN: the command wrote no list ({error})\n"));
-	let report = format!("-- the first command's descriptors (ls -l /proc/$$/fd) --\n{fds}{record}");
+	let schedule = match &reader {
+		Some(Ok((_, seen))) if !seen.is_empty() => format!("-- part two's order --\n{seen}\n"),
+		_ => String::new(),
+	};
+	let report =
+		format!("-- the first command's descriptors (ls -l /proc/$$/fd) --\n{fds}{schedule}{record}");
+	if let Some(Err(error)) = &reader {
+		panic!(
+			"UNKNOWN: the test's reader of part one's FIFO failed ({error}): {output:?}\n{report}"
+		);
+	}
+	if !schedule.is_empty() {
+		println!("{schedule}");
+	}
+	drop(reader);
+	let verdict = stray.map(|_| fifo_watch::verdict(&events, two));
+	if let Some(Err(why)) = &verdict {
+		panic!("{why}: {output:?}\n{report}");
+	}
 	assert!(!result.timed_out, "{output}\n{report}");
 	let lines: Vec<&str> = output
 		.lines()
@@ -255,11 +337,51 @@ cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
 	);
 }
 
-/// What a run did to its FIFOs, for the report of a failed check: every
-/// open, last close and creation in the run's directory, in the kernel's
-/// order (inotify), each with the time the record read it; the FIFOs'
-/// holders, read once, if the run has not ended after 5 s; and the run's
-/// output, with the time each chunk came.
+/// The script of [`dev_fd_run`]: part two's FIFO is `two`, and `n` the
+/// host's descriptor.
+fn dev_fd_script(stray: Option<Schedule>, two: &str, n: i32) -> String {
+	// With `stray`, part one's command marks that its `> fifo` has opened
+	// (`opened`), and ends only once the reader is open (`held`).
+	let held = if stray.is_some() {
+		": > opened; until [ -e held ]; do :; done; "
+	} else {
+		""
+	};
+	let part_two = if matches!(stray, Some(Schedule::ReaderFirst)) {
+		format!(
+			"cat {two} &
+until [ -e late ]; do :; done
+/bin/sh -c 'cat <&3 > took' > {two} 3< /dev/fd/{n} &
+wait $!
+echo \"status $?\"
+wait"
+		)
+	} else {
+		format!(
+			"/bin/sh -c 'cat <&3 > took' > {two} 3< /dev/fd/{n} &
+cat {two}
+wait $!
+echo \"status $?\""
+		)
+	};
+	format!(
+		"/bin/sh -c '{held}ls -l /proc/$$/fd > fds 2>&1; if [ -e /dev/fd/{n} ]; then echo has; else \
+		 echo none; fi > kept' > fifo &
+cat fifo
+: > after-cat
+wait
+: > after-wait
+{part_two}
+cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
+	)
+}
+
+/// What a run did to its FIFOs, for the rows' verdict (`verdict`)
+/// and the report of a failed check: every open, last close and creation in
+/// the run's directory, in the kernel's order (inotify), each with the time
+/// the record read it, read until the queue is empty after the run; the
+/// FIFOs' holders, read once, if the run has not ended after 5 s; and the
+/// run's output, with the time each chunk came.
 ///
 /// A last close is that of an open file description, which every copy of it
 /// keeps open: a copy in a process another thread of this process forked,
@@ -274,10 +396,14 @@ cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
 mod fifo_watch {
 	use std::{
 		fmt::Write as _,
+		fs::File,
 		io,
 		os::{
 			fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-			unix::ffi::OsStrExt as _,
+			unix::{
+				ffi::OsStrExt as _,
+				fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _},
+			},
 		},
 		path::{Path, PathBuf},
 		sync::{
@@ -291,10 +417,17 @@ mod fifo_watch {
 	/// How long a run goes before the record reads the FIFOs' holders.
 	const HUNG: Duration = Duration::from_secs(5);
 
+	/// inotify's `IN_Q_OVERFLOW`: the queue lost events.
+	const OVERFLOW: u32 = 0x0000_4000;
+
+	/// The events of a record: each one's name and mask, in the kernel's
+	/// order.
+	pub(super) type Events = Vec<(String, u32)>;
+
 	/// The threads that record one run until [`Watch::finish`].
 	pub(super) struct Watch {
 		stop:   Arc<AtomicBool>,
-		events: JoinHandle<String>,
+		events: JoinHandle<(String, Events)>,
 		chunks: JoinHandle<(String, String)>,
 	}
 
@@ -326,13 +459,14 @@ mod fifo_watch {
 			Self { stop, events, chunks }
 		}
 
-		/// Stops the threads: the run's whole output, and the record.
-		pub(super) fn finish(self) -> (String, String) {
+		/// Stops the threads: the run's whole output, the record, and its
+		/// events.
+		pub(super) fn finish(self) -> (String, String, Events) {
 			self.stop.store(true, Ordering::SeqCst);
-			let events = self
+			let (events, list) = self
 				.events
 				.join()
-				.unwrap_or_else(|_| "UNKNOWN: the event thread panicked\n".to_owned());
+				.unwrap_or_else(|_| ("UNKNOWN: the event thread panicked\n".to_owned(), Events::new()));
 			let (raw, chunks) = self.chunks.join().unwrap_or_else(|_| {
 				(String::new(), "UNKNOWN: the output thread panicked\n".to_owned())
 			});
@@ -340,8 +474,159 @@ mod fifo_watch {
 				"-- the opens, last closes and creations in the run's directory (inotify, in the \
 				 kernel's order) --\n{events}-- output chunks over time --\n{chunks}"
 			);
-			(raw, record)
+			(raw, record, list)
 		}
+	}
+
+	/// A reader of the FIFO `name` in `dir` that nobody reads, opened once
+	/// `opened` is made in `dir` (by a writer of the FIFO whose open has
+	/// returned, so the FIFO's first reader has opened it too), and then
+	/// the file `held` in `dir`. With `late` (part two's FIFO), then the
+	/// file `late` in `dir`, once [`part_two_order`] has seen what it looks
+	/// for; with what it saw. `held` and `late` are made also after an
+	/// error, so a command that waits for them ends. `opened` goes by an
+	/// event, not by a look at the name.
+	pub(super) fn stray_reader(
+		dir: &Path,
+		name: &str,
+		late: Option<&str>,
+	) -> JoinHandle<Result<(File, String), String>> {
+		// Watched before the run starts, so that no event is missed.
+		let inotify = watch_dir(dir);
+		let (dir, name) = (dir.to_path_buf(), name.to_owned());
+		let late = late.map(|two| dir.join(two));
+		std::thread::Builder::new()
+			.name("fifo-stray".to_owned())
+			.spawn(move || {
+				let end = Instant::now() + Duration::from_secs(8);
+				let inotify = inotify.map_err(|error| format!("no inotify watch ({error})"));
+				let opened = inotify.as_ref().map_err(String::clone).and_then(|fd| {
+					let mut marked = false;
+					while !marked {
+						if Instant::now() > end {
+							return Err("no `opened` in 8 s".to_owned());
+						}
+						read_events(fd, 5, |named, mask| {
+							marked |= named == "opened" && mask & libc::IN_CREATE != 0;
+						});
+					}
+					File::options()
+						.read(true)
+						.custom_flags(libc::O_NONBLOCK)
+						.open(dir.join(&name))
+						.map_err(|error| format!("open of {name}: {error}"))
+				});
+				let held = File::create(dir.join("held")).map_err(|error| format!("held: {error}"));
+				let order = late.map_or_else(
+					|| Ok(String::new()),
+					|two| {
+						let seen = inotify
+							.as_ref()
+							.map_err(String::clone)
+							.and_then(|fd| part_two_order(&two, fd, end));
+						File::create(dir.join("late"))
+							.map_err(|error| format!("late: {error}"))
+							.and(seen)
+					},
+				);
+				let reader = opened?;
+				held?;
+				Ok((reader, order?))
+			})
+			.expect("the reader thread")
+	}
+
+	/// Once a thread of this process waits in the open of the FIFO `fifo`
+	/// ([`waiting_open`]), which thread, and when; an error if none does
+	/// before `end`. Where this thread's own
+	/// `/proc/thread-self/syscall` shows no system call (a kernel without
+	/// that file), 500 ms after `after-wait` (an event of `fd`), and a note
+	/// that the order was not seen.
+	fn part_two_order(fifo: &Path, fd: &OwnedFd, end: Instant) -> Result<String, String> {
+		let meta =
+			std::fs::metadata(fifo).map_err(|error| format!("stat of {}: {error}", fifo.display()))?;
+		let id = (meta.dev(), meta.ino());
+		let start = Instant::now();
+		let readable = std::fs::read_to_string("/proc/thread-self/syscall").is_ok_and(|call| {
+			call
+				.split_whitespace()
+				.next()
+				.is_some_and(|nr| nr.parse::<libc::c_long>().is_ok())
+		});
+		if !readable {
+			let mut made = false;
+			while !made && Instant::now() < end {
+				read_events(fd, 5, |named, mask| {
+					made |= named == "after-wait" && mask & libc::IN_CREATE != 0;
+				});
+			}
+			std::thread::sleep(Duration::from_millis(500));
+			return Ok("no system call in /proc/thread-self/syscall: `late` came 500 ms after \
+			           after-wait, and the order of part two's opens was not seen"
+				.to_owned());
+		}
+		let mem = File::open("/proc/self/mem")
+			.map_err(|error| format!("open of /proc/self/mem: {error}"))?;
+		while Instant::now() < end {
+			if let Some(found) = waiting_open(id, &mem) {
+				return Ok(format!(
+					"reader first: {found}, {:.3} ms after the look began; then `late`",
+					ms(start.elapsed())
+				));
+			}
+			std::thread::sleep(Duration::from_micros(200));
+		}
+		Err(format!("no thread of this process waited in an open of {} in 8 s", fifo.display()))
+	}
+
+	/// A thread of this process that waits in an `openat` of the file `id`
+	/// (device, inode) that can wait (no `O_PATH`, no `O_NONBLOCK`): its id
+	/// and name and the path, read from `/proc/self/task/<tid>/syscall`
+	/// (number, then the arguments) and, at the path's address, from `mem`.
+	fn waiting_open(id: (u64, u64), mem: &File) -> Option<String> {
+		let quick = u64::try_from(libc::O_PATH | libc::O_NONBLOCK).ok()?;
+		std::fs::read_dir("/proc/self/task")
+			.ok()?
+			.flatten()
+			.find_map(|task| {
+				let tid = task.file_name().to_string_lossy().into_owned();
+				let call = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).ok()?;
+				let mut fields = call.split_whitespace();
+				if fields.next()?.parse::<libc::c_long>().ok()? != libc::SYS_openat {
+					return None;
+				}
+				let mut arg = || u64::from_str_radix(fields.next()?.trim_start_matches("0x"), 16).ok();
+				let (dirfd, at, flags) = (arg()?, arg()?, arg()?);
+				if flags & quick != 0 {
+					return None;
+				}
+				let bytes = path_at(mem, at)?;
+				let path = std::ffi::OsStr::from_bytes(&bytes);
+				// Relative to a descriptor of the thread's table, unless the path
+				// is absolute or the descriptor is `AT_FDCWD` (a negative int).
+				let dirfd = dirfd & 0xffff_ffff;
+				let full = if bytes.starts_with(b"/") || dirfd >= 0x8000_0000 {
+					PathBuf::from(path)
+				} else {
+					PathBuf::from(format!("/proc/self/task/{tid}/fd/{dirfd}")).join(path)
+				};
+				let meta = std::fs::metadata(&full).ok()?;
+				((meta.dev(), meta.ino()) == id).then(|| {
+					let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+						.unwrap_or_default();
+					format!("thread {tid} ({}) waited in openat of {}", comm.trim(), full.display())
+				})
+			})
+	}
+
+	/// The NUL-terminated string at the address `at` of `mem` (this
+	/// process's memory).
+	fn path_at(mem: &File, at: u64) -> Option<Vec<u8>> {
+		let mut buf = vec![0_u8; 4096];
+		let n = mem.read_at(&mut buf, at).ok()?;
+		let end = buf.get(..n)?.iter().position(|&b| b == 0)?;
+		buf.truncate(end);
+		Some(buf)
 	}
 
 	/// Milliseconds in `d`.
@@ -403,8 +688,7 @@ mod fifo_watch {
 			(libc::IN_CLOSE_WRITE, "last-close(written)"),
 			(libc::IN_CLOSE_NOWRITE, "last-close(not-written)"),
 			(libc::IN_CREATE, "create"),
-			// IN_Q_OVERFLOW: the queue lost events.
-			(0x0000_4000, "QUEUE-OVERFLOW"),
+			(OVERFLOW, "QUEUE-OVERFLOW"),
 		]
 		.into_iter()
 		.filter(|&(bit, _)| mask & bit != 0)
@@ -413,25 +697,28 @@ mod fifo_watch {
 		.join("+")
 	}
 
-	/// Every event `inotify` reports until `stop`, one line each with the
-	/// time it was read; and, once, the holders of `fifos` if the run has
-	/// not ended after [`HUNG`].
+	/// Every event `inotify` reports until `stop`, and those it has then:
+	/// one line each with the time it was read, and the list; and, once,
+	/// the holders of `fifos` if the run has not ended after [`HUNG`].
 	fn events(
 		inotify: io::Result<OwnedFd>,
 		fifos: &[PathBuf],
 		stop: &AtomicBool,
 		start: Instant,
-	) -> String {
+	) -> (String, Events) {
 		let fd = match inotify {
 			Ok(fd) => fd,
-			Err(error) => return format!("UNKNOWN: no inotify watch ({error})\n"),
+			Err(error) => return (format!("UNKNOWN: no inotify watch ({error})\n"), Events::new()),
 		};
 		let mut out = String::new();
-		let (mut seen, mut looked) = (0_usize, false);
+		let mut list = Events::new();
+		let mut looked = false;
 		loop {
 			let done = stop.load(Ordering::SeqCst);
-			seen += read_events(&fd, 5, |named, mask| {
+			// After the stop, no wait: read until the queue is empty.
+			let read = read_events(&fd, if done { 0 } else { 5 }, |named, mask| {
 				let _ = writeln!(out, "{:>10.3} ms {named} {}", ms(start.elapsed()), kinds(mask));
+				list.push((named.to_owned(), mask));
 			});
 			if !done && !looked && start.elapsed() >= HUNG {
 				looked = true;
@@ -442,14 +729,55 @@ mod fifo_watch {
 					holders(fifos)
 				);
 			}
-			if done {
+			if done && read == 0 {
 				break;
 			}
 		}
-		if seen == 0 {
+		if list.is_empty() {
 			out.push_str("UNKNOWN: the watch reported no event, not even the FIFOs'\n");
 		}
-		out
+		(out, list)
+	}
+
+	/// What the record `events` of a row says of part two, whose FIFO is
+	/// `two`: `Err` with why, which starts with `UNKNOWN` where the record
+	/// cannot tell. In this order: a record that lost events, or has no
+	/// `after-cat` or no `after-wait`, cannot tell; part one's reader must
+	/// have had end of file before part two (a last close of a writer of
+	/// `fifo` before `after-cat`); part two must open no FIFO of part one
+	/// (no open of `fifo` after `after-wait`); and a record without an open
+	/// of `two` after `after-wait` cannot tell.
+	pub(super) fn verdict(events: &[(String, u32)], two: &str) -> Result<(), String> {
+		let first = |name: &str| {
+			events
+				.iter()
+				.position(|(n, m)| n == name && m & libc::IN_CREATE != 0)
+		};
+		let any = |list: &[(String, u32)], name: &str, bit: u32| {
+			list.iter().any(|(n, m)| n == name && m & bit != 0)
+		};
+		if events.iter().any(|(_, m)| m & OVERFLOW != 0) {
+			return Err("UNKNOWN: the record lost events (QUEUE-OVERFLOW)".to_owned());
+		}
+		let (Some(cat), Some(wait)) = (first("after-cat"), first("after-wait")) else {
+			return Err("UNKNOWN: the record has no after-cat or no after-wait".to_owned());
+		};
+		if !any(&events[..cat], "fifo", libc::IN_CLOSE_WRITE) {
+			return Err(
+				"part one's reader had no end of file before part two: no last close of a writer of \
+				 fifo before after-cat"
+					.to_owned(),
+			);
+		}
+		if any(&events[wait..], "fifo", libc::IN_OPEN) {
+			return Err(
+				"part two opened part one's FIFO: an open of fifo after after-wait".to_owned(),
+			);
+		}
+		if !any(&events[wait..], two, libc::IN_OPEN) {
+			return Err(format!("UNKNOWN: the record has no open of {two} after after-wait"));
+		}
+		Ok(())
 	}
 
 	/// The access an fdinfo `flags` value gives: `path`, `r`, `w` or `rw`.
@@ -580,9 +908,24 @@ mod fifo_watch {
 			Self(rx)
 		}
 
-		/// The run's whole output, and a record that says nothing was read.
-		pub(super) fn finish(self) -> (String, String) {
-			(self.0.drain().collect(), "-- no FIFO record off Linux --\n".to_owned())
+		/// The run's whole output, a record that says nothing was read, and
+		/// no events.
+		pub(super) fn finish(self) -> (String, String, Vec<(String, u32)>) {
+			(self.0.drain().collect(), "-- no FIFO record off Linux --\n".to_owned(), Vec::new())
 		}
+	}
+
+	/// No reader: there is no inotify to say when to open it.
+	pub(super) fn stray_reader(
+		_dir: &std::path::Path,
+		_name: &str,
+		_late: Option<&str>,
+	) -> std::thread::JoinHandle<Result<(std::fs::File, String), String>> {
+		std::thread::spawn(|| Err("no inotify off Linux".to_owned()))
+	}
+
+	/// No record to read.
+	pub(super) fn verdict(_events: &[(String, u32)], _two: &str) -> Result<(), String> {
+		Err("UNKNOWN: no record off Linux".to_owned())
 	}
 }
