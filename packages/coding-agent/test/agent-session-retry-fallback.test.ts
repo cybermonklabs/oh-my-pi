@@ -3099,23 +3099,26 @@ describe("AgentSession retry fallback", () => {
 			{ target: "is not in the chain", chain: [OTHER], server: OTHER },
 		])("moves to $server when its target $target", async ({ target, chain, server }) => {
 			const mock = createMockModel({ provider: "anthropic", id: bundled(FABLE).id });
+			const refusal = cyberRefusal("Declined.", {
+				fallbackCreditHandle: {
+					token: "fct_test",
+					prefillClaim: true,
+					params: { model: bundled(FABLE).id, messages: [], max_tokens: 1024, stream: true },
+					betas: [],
+					expiresAt: Date.now() + 60_000,
+				},
+			});
 			const script: MockResponse[] = [
 				{ content: [{ type: "thinking", thinking: "Signed.", thinkingSignature: "signature" }, "Seeded turn"] },
-				cyberRefusal("Declined.", {
-					fallbackCreditHandle: {
-						token: "fct_test",
-						prefillClaim: true,
-						params: { model: bundled(FABLE).id, messages: [], max_tokens: 1024, stream: true },
-						betas: [],
-						expiresAt: Date.now() + 60_000,
-					},
-				}),
+				refusal,
+				refusal,
+				refusal,
 				{ content: ["Recovered"] },
 			];
 			const { session, agent, requested } = h.fallback({
 				model: FABLE,
 				chains: chain,
-				settings: { "retry.maxRetries": 1 },
+				settings: { "retry.maxRetries": 3 },
 				respond: (model, { context }) => {
 					mock.push(script[requested.length - 1]!);
 					return mock.stream(model, context);
@@ -3125,7 +3128,7 @@ describe("AgentSession retry fallback", () => {
 			restampLastAssistant(agent, bundled(FABLE));
 			if (target === "cools") h.registry.suppressSelector(TARGET, Date.now() + 3_600_000, { cause: "overloaded" });
 			await turn(session, "Recover from the refusal");
-			expect(requested).toEqual([FABLE, FABLE, server]);
+			expect(requested).toEqual([FABLE, FABLE, FABLE, FABLE, server]);
 			expect(lastAssistant(session).stopReason).toBe("stop");
 		});
 	});
