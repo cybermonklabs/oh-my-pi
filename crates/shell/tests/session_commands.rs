@@ -409,7 +409,7 @@ async fn cancelling_the_run_abandons_a_pending_call() {
 	assert!(began.load(Ordering::Acquire), "the run ended before its call began: {result:?}");
 	assert!(result.timed_out);
 	assert_eq!(result.exit_code, None);
-	assert!(!result.output_incomplete, "the cancelled run did not end by itself: {result:?}");
+	assert!(!result.incomplete, "the cancelled run did not end by itself: {result:?}");
 	// Only a call that is kept uses this up, so it is past any stall of a host.
 	assert!(
 		eventually(&dropped, Duration::from_secs(30)).await,

@@ -27,13 +27,8 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 		filesystem: Fs::native(),
 		cwd,
 		errexit: false,
-<<<<<<< HEAD
 		jobs: Vec::new(),
-||||||| 571236a1085b
-	ShellSessionCore { session, slot, filesystem: Fs::native(), cwd, errexit: false }
-=======
 		reader_grace: super::super::CANCEL_READER_GRACE,
->>>>>>> 899836acd5f0
 	}
 }
 

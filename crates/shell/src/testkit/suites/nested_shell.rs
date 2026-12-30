@@ -4,15 +4,11 @@
 //! Goldens from bash 5.3.20 (`bash -c SRC` with `$0` = `bash`, the nested
 //! `bash`/`sh` being 5.3.20 too).
 
-<<<<<<< HEAD
-use super::run;
-||||||| 571236a1085b
-=======
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
->>>>>>> 899836acd5f0
+use super::run;
 use crate::{
 	bash::{SigSet, Signal, SpawnSpec},
 	testkit::{FakeHost, Fault, MemFs, run_script},

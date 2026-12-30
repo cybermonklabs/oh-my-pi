@@ -23,16 +23,8 @@ use crate::{
 		Script, Shell, ShellApi, SigTarget, Signal, StateStore, Step, StoreError, UnitId, VarValue,
 		Vpid,
 		store::{
-<<<<<<< HEAD
-			BlobSlot, Change, Elem, Job, JobOrigin, JobState, Key, KeyBuf, LossyKind, MiscKey, OptId,
-			Record, Sticky, Table, TrapKey, Var, ZshScope,
-||||||| 571236a1085b
-			BlobSlot, Change, Elem, Job, JobState, Key, KeyBuf, LossyKind, MiscKey, OptId, Record,
-			Sticky, Table, TrapKey, Var, ZshScope,
-=======
-			BlobSlot, Change, Elem, Job, JobFact, JobProc, JobProcs, JobState, Key, KeyBuf, LossyKind,
-			MiscKey, OptId, ProcState, Record, Sticky, Table, TrapKey, Var, ZshScope,
->>>>>>> 899836acd5f0
+			BlobSlot, Change, Elem, Job, JobFact, JobOrigin, JobProc, JobProcs, JobState, Key, KeyBuf,
+			LossyKind, MiscKey, OptId, ProcState, Record, Sticky, Table, TrapKey, Var, ZshScope,
 		},
 		zshopt::{ZshOpt, ZshOpts},
 	},
@@ -285,31 +277,6 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 		(
 			KeyBuf::Job(JobId(1)),
 			Record::Job(Job {
-<<<<<<< HEAD
-				id:       JobId(1),
-				number:   1,
-				vpid:     Vpid(Vpid::BASE + 1),
-				text:     bytes(b"sleep 1"),
-				state:    JobState::Stopped(Signal::Tstp),
-				control:  true,
-				notified: false,
-				nohup:    true,
-				origin:   JobOrigin::Own,
-				wd:       bytes(b"/t\xffmp"),
-				os_pid:   Some(4242),
-||||||| 571236a1085b
-				id:        JobId(1),
-				number:    1,
-				vpid:      Vpid(Vpid::BASE + 1),
-				text:      bytes(b"sleep 1"),
-				state:     JobState::Stopped(Signal::Tstp),
-				control:   true,
-				notified:  false,
-				nohup:     true,
-				inherited: false,
-				wd:        bytes(b"/t\xffmp"),
-				os_pid:    Some(4242),
-=======
 				id:         JobId(1),
 				number:     1,
 				vpid:       Vpid(Vpid::BASE + 1),
@@ -318,7 +285,7 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				control:    true,
 				notified:   false,
 				nohup:      true,
-				inherited:  false,
+				origin:     JobOrigin::Own,
 				wd:         bytes(b"/t\xffmp"),
 				os_pid:     Some(4242),
 				signal:     None,
@@ -326,37 +293,11 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				foreground: false,
 				unreaped:   false,
 				held_kill:  false,
->>>>>>> 899836acd5f0
 			}),
 		),
 		(
 			KeyBuf::Job(JobId(2)),
 			Record::Job(Job {
-<<<<<<< HEAD
-				id:       JobId(2),
-				number:   2,
-				vpid:     Vpid(Vpid::BASE + 2),
-				text:     bytes(b"{ :; }"),
-				state:    JobState::Done(137),
-				control:  false,
-				notified: true,
-				nohup:    false,
-				origin:   JobOrigin::Own,
-				wd:       bytes(b"/"),
-				os_pid:   None,
-||||||| 571236a1085b
-				id:        JobId(2),
-				number:    2,
-				vpid:      Vpid(Vpid::BASE + 2),
-				text:      bytes(b"{ :; }"),
-				state:     JobState::Done(137),
-				control:   false,
-				notified:  true,
-				nohup:     false,
-				inherited: false,
-				wd:        bytes(b"/"),
-				os_pid:    None,
-=======
 				id:         JobId(2),
 				number:     2,
 				vpid:       Vpid(Vpid::BASE + 2),
@@ -365,7 +306,7 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				control:    false,
 				notified:   true,
 				nohup:      false,
-				inherited:  false,
+				origin:     JobOrigin::Own,
 				wd:         bytes(b"/"),
 				os_pid:     None,
 				signal:     None,
@@ -373,7 +314,6 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				foreground: false,
 				unreaped:   false,
 				held_kill:  false,
->>>>>>> 899836acd5f0
 			}),
 		),
 		(
@@ -412,7 +352,7 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				control:    false,
 				notified:   false,
 				nohup:      false,
-				inherited:  false,
+				origin:     JobOrigin::Own,
 				wd:         bytes(b"/"),
 				os_pid:     None,
 				signal:     None,
@@ -433,7 +373,7 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 				control:    true,
 				notified:   false,
 				nohup:      false,
-				inherited:  false,
+				origin:     JobOrigin::Own,
 				wd:         bytes(b"/"),
 				os_pid:     Some(4246),
 				signal:     None,

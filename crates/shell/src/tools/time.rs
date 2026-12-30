@@ -315,13 +315,7 @@ impl Time {
 			Phase::Start(opts) => {
 				self
 					.child
-<<<<<<< HEAD
-					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "");
-||||||| 571236a1085b
-					.start(api, turn, &self.call, opts.command.clone(), false, "");
-=======
-					.start(api, turn, &self.call, opts.command.clone(), false, "", false);
->>>>>>> 899836acd5f0
+					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "", false);
 				Phase::Running { opts, start: turn.now }
 			},
 			Phase::Running { opts, start } => match self.child.status {

@@ -4,12 +4,7 @@
 //! learns of a stop asynchronously its run had a short `sleep` after the
 //! `kill -STOP`, which the engine does not need.
 
-<<<<<<< HEAD
 use super::run;
-use crate::testkit::{FakeHost, Fault, run_script};
-||||||| 571236a1085b
-use crate::testkit::{FakeHost, Fault, run_script};
-=======
 use crate::{
 	bash::{Budget, EngineConfig, Script, Signal},
 	testkit::{
@@ -19,7 +14,6 @@ use crate::{
 		run_script,
 	},
 };
->>>>>>> 899836acd5f0
 
 const LOOP: &str = "while :; do\n    :;\ndone";
 

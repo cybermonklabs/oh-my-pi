@@ -168,7 +168,7 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		(result.exit_code, result.timed_out, result.cancelled, result.output_dropped),
 		(Some(0), false, false, true)
 	);
-	assert!(result.output_incomplete);
+	assert!(result.incomplete);
 	assert!(
 		ran >= DEADLINE + DRAIN_STALL && ran < bound,
 		"the run ended after {ran:?}, not between the stall ({:?}) and {bound:?}",
@@ -209,7 +209,13 @@ async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk()
 		let cancel = CancellationToken::new();
 		let drained = time::timeout(
 			watchdog,
-			drain_readers(std::future::pending::<()>(), &heard, &deadline, &cancel),
+			drain_readers(
+				std::future::pending::<()>(),
+				&heard,
+				&deadline,
+				&cancel,
+				DrainLimits::PACED,
+			),
 		)
 		.await
 		.unwrap_or_else(|_| panic!("a chunk taken at {taken:?}: the drain never ended"));
@@ -256,7 +262,7 @@ async fn a_no_deadline_drain_waits_at_its_consumers_pace_without_a_stall_bound()
 		.expect("run");
 	let ran = started.elapsed();
 	assert_eq!((result.exit_code, result.cancelled, result.timed_out), (Some(0), false, false));
-	assert!(!result.output_incomplete, "a slow consumer must not lose the tail");
+	assert!(!result.incomplete, "a slow consumer must not lose the tail");
 	assert!(!result.output_dropped, "no deadline passed");
 	assert_eq!(consumer.await.expect("consumer"), ["chunk0\n", "chunk1\n"]);
 	assert!(ran >= pause, "the run ended before the second chunk was taken: {ran:?}");
@@ -289,7 +295,7 @@ async fn an_explicit_abort_bounds_a_progressing_drain() {
 			.expect("run");
 		let ran = started.elapsed();
 		assert_eq!((result.exit_code, result.cancelled, result.timed_out), (None, true, false));
-		assert!(result.output_incomplete);
+		assert!(result.incomplete);
 		assert!(!result.output_dropped, "explicit cancellation is not a deadline stall");
 		assert!(
 			ran <= Duration::from_secs(2) + CANCEL_RUN_GRACE + Duration::from_millis(250),
@@ -326,7 +332,7 @@ async fn an_explicit_abort_bounds_the_drain_and_keeps_its_session() {
 			.expect("run");
 		assert!(result.cancelled);
 		assert!(!result.timed_out);
-		assert!(result.output_incomplete);
+		assert!(result.incomplete);
 		assert!(!result.output_dropped);
 		let next = shell
 			.run(

@@ -14,7 +14,13 @@ async fn a_cancelled_reader_of_an_empty_pipe_a_job_holds_stops() {
 	let cancel = CancellationToken::new();
 	let (tx, rx) = flume::unbounded::<Bytes>();
 	let (activity, _seen) = flume::bounded::<()>(1);
-	let reading = tokio::spawn(read_output_bytes(reader, Some(tx), cancel.clone(), activity));
+	let reading = tokio::spawn(read_output_bytes(
+		reader,
+		Some(tx),
+		cancel.clone(),
+		activity,
+		OnDisconnect::ClosePipe,
+	));
 	// Before or after the reader's read starts: either way the read that the
 	// reader waits in when it takes the cancel has to be ended.
 	tokio::task::yield_now().await;

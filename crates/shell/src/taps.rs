@@ -293,6 +293,8 @@ impl PipeStream {
 				open:       true,
 				modified:   SystemTime::now(),
 			}),
+			#[cfg(test)]
+			writers_gone: std::sync::atomic::AtomicBool::new(false),
 		})
 	}
 
@@ -585,37 +587,7 @@ impl PipeTaps {
 			return None;
 		}
 		inner.opened += 1;
-<<<<<<< HEAD
 		let stream = PipeStream::new(inner.opened, producer.to_string(), consumer.to_string(), node);
-||||||| 571236a1085b
-		let stream = Arc::new(PipeStream {
-			id: inner.opened,
-			producer: producer.to_string(),
-			consumer: consumer.to_string(),
-			node,
-			state: Mutex::new(StreamState {
-				tail:     VecDeque::new(),
-				total:    0,
-				open:     true,
-				modified: SystemTime::now(),
-			}),
-		});
-=======
-		let stream = Arc::new(PipeStream {
-			id: inner.opened,
-			producer: producer.to_string(),
-			consumer: consumer.to_string(),
-			node,
-			state: Mutex::new(StreamState {
-				tail:     VecDeque::new(),
-				total:    0,
-				open:     true,
-				modified: SystemTime::now(),
-			}),
-			#[cfg(test)]
-			writers_gone: std::sync::atomic::AtomicBool::new(false),
-		});
->>>>>>> 899836acd5f0
 		inner.streams.push(Arc::clone(&stream));
 		Some(stream)
 	}

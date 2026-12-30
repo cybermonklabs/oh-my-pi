@@ -38,23 +38,11 @@
 //!
 //! **Cancellation.** A cancelled run is stopped through the engine's
 //! [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel): first `TERM`
-<<<<<<< HEAD
 //! (signal traps run, externals get `TERM`, status 143), then `KILL` after
-//! [`TERM_GRACE`]. A direct `SIGTERM` to a Unix process shell only forwards
-//! `TERM`. A hangup still starts the grace period, even after `SIGTERM`.
-//! That process owns its stop: every process it runs, `nohup`'s included, gets
-//! one `TERM`, and the run ends once they are all gone.
-||||||| 571236a1085b
-//! (signal traps run, externals get `TERM`, status 143), then, if the run
-//! has not ended after [`TERM_GRACE`], `KILL` (no traps, status 137).
-//! Unwinding drops the externals the run waits for; the spawner sends their
-//! process groups `TERM` and `KILL` after [`TERM_GRACE`] in the background.
-=======
-//! (signal traps run, externals get `TERM`, status 143), then, if the run
-//! has not ended after [`SessionConfig::term_grace`], `KILL` (no traps, status
-//! 137). Unwinding drops the externals the run waits for; the spawner sends
-//! their process groups `TERM` and `KILL` after that grace in the background.
->>>>>>> 899836acd5f0
+//! [`SessionConfig::term_grace`]. A direct `SIGTERM` to a Unix process shell
+//! only forwards `TERM`. A hangup still starts the grace period, even after
+//! `SIGTERM`. That process owns its stop: every process it runs, `nohup`'s
+//! included, gets one `TERM`, and the run ends once they are all gone.
 //! The cancel request reaches the engine only from the driver, while the run
 //! it targets is still in flight, so a late cancel never leaks into the next
 //! command. What `nohup` started ([`crate::tools`]) is detached: neither a
@@ -99,14 +87,8 @@ use crate::{
 	},
 	cancel::CancelToken,
 	commands::SessionCommands,
-<<<<<<< HEAD
 	host::{PiHost, SpawnObserver, TERM_GRACE},
 	proctree::{KILL_SIGNAL, Process, TERM_SIGNAL},
-||||||| 571236a1085b
-	host::{PiHost, SpawnObserver, TERM_GRACE},
-=======
-	host::{PiHost, SpawnObserver},
->>>>>>> 899836acd5f0
 	sys::{OutputDecoding, Sessions},
 	taps::PipeTaps,
 	tools::{ToolCalls, ToolConfig},
@@ -635,15 +617,9 @@ impl Wake for Bell {
 /// session's runtime (see the module docs), and state persists between them.
 pub struct Session {
 	/// Requests for the driver; `None` once the session is closed.
-<<<<<<< HEAD
-	jobs:     Option<Arc<flume::Sender<Request>>>,
-	units:    UnitControl,
-	driver:   tokio::task::AbortHandle,
-||||||| 571236a1085b
-	jobs:     Option<flume::Sender<Request>>,
-=======
-	jobs:       Option<flume::Sender<Request>>,
->>>>>>> 899836acd5f0
+	jobs:       Option<Arc<flume::Sender<Request>>>,
+	units:      UnitControl,
+	driver:     tokio::task::AbortHandle,
 	/// Rings the driver's bell.
 	waker:      Waker,
 	children:   Children,
@@ -726,14 +702,8 @@ impl Session {
 		let waker = Waker::from(Arc::clone(&bell));
 		let extras = extras.unwrap_or_else(|| runtime.clone());
 		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
-<<<<<<< HEAD
-		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions);
-		host.units = units.clone();
-||||||| 571236a1085b
-		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions);
-=======
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions, term_grace);
->>>>>>> 899836acd5f0
+		host.units = units.clone();
 		if output_decoding.is_some() {
 			host.set_output_decoding(output_decoding);
 		}
@@ -788,18 +758,10 @@ impl Session {
 			image: image.clone(),
 			source_jobs,
 		};
-<<<<<<< HEAD
 		let driver = runtime.spawn(driver.serve()).abort_handle();
 		let jobs = Arc::new(jobs);
 		let units = UnitControl { units, jobs: Arc::downgrade(&jobs), waker: waker.clone(), runtime };
-		Ok(Self { jobs: Some(jobs), units, driver, waker, children, image })
-||||||| 571236a1085b
-		runtime.spawn(driver.serve());
-		Ok(Self { jobs: Some(jobs), waker, children, image })
-=======
-		runtime.spawn(driver.serve());
-		Ok(Self { jobs: Some(jobs), waker, children, image, term_grace })
->>>>>>> 899836acd5f0
+		Ok(Self { jobs: Some(jobs), units, driver, waker, children, image, term_grace })
 	}
 
 	/// The session's state as of its last command boundary; see
@@ -919,42 +881,14 @@ impl Session {
 		};
 		let outcome = tokio::select! {
 			r = &mut reply => Some(r),
-<<<<<<< HEAD
 			() = stop => {
-				if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+				if let Ok(r) = tokio::time::timeout(self.term_grace, &mut reply).await {
 					Some(r)
 				} else {
 					guard.raise(CancelLevel::KILL);
 					tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
 				}
 			},
-||||||| 571236a1085b
-			() = cancel.cancelled() => None,
-		};
-		let outcome = if let Some(r) = outcome {
-			Some(r)
-		} else {
-			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
-				Some(r)
-			} else {
-				guard.raise(CancelLevel::KILL);
-				tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
-			}
-=======
-			() = cancel.cancelled() => None,
-		};
-		let outcome = if let Some(r) = outcome {
-			Some(r)
-		} else {
-			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(self.term_grace, &mut reply).await {
-				Some(r)
-			} else {
-				guard.raise(CancelLevel::KILL);
-				tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
-			}
->>>>>>> 899836acd5f0
 		};
 		guard.armed = false;
 		drop(guard);
@@ -1577,12 +1511,12 @@ impl Driver {
 	fn step(&mut self, budget: Budget) -> Step {
 		// The source sessions' jobs end here as they ended there.
 		self.source_jobs.retain(|job| {
-			let Some(&status) = job.end.get() else {
+			let Some(&(status, died_of)) = job.end.get() else {
 				return true;
 			};
 			self
 				.shell
-				.source_job_ended(&mut self.store, job.vpid, status);
+				.source_job_ended(&mut self.store, job.vpid, status, died_of);
 			false
 		});
 		self
@@ -1817,7 +1751,6 @@ mod tests {
 		capture(session, RunOptions::new(command)).await
 	}
 
-<<<<<<< HEAD
 	fn observed(command: impl Into<String>) -> RunOptions {
 		RunOptions { observe_units: true, text_capture: true, ..RunOptions::new(command) }
 	}
@@ -2084,18 +2017,14 @@ mod tests {
 	fn alive(pid: i32) -> bool {
 		// SAFETY: signal 0 only probes existence.
 		unsafe { libc::kill(pid, 0) == 0 }
-||||||| 571236a1085b
-	fn alive(pid: i32) -> bool {
-		// SAFETY: signal 0 only probes existence.
-		unsafe { libc::kill(pid, 0) == 0 }
-=======
+	}
+
 	/// A shell loop that ends once `go` exists, looking every 10 ms. The
 	/// interval stays: the `sleep` runs in the engine, not as a process, and
 	/// in `background_output_is_captured_when_waited_in_starting_run` the job
 	/// parked in it is the Blocked event the test waits for.
 	fn until_exists(go: &std::path::Path) -> String {
 		format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display())
->>>>>>> 899836acd5f0
 	}
 
 	/// Exercise tracing through the real engine, native tools, spawner and

@@ -95,17 +95,10 @@ fn obash_as_zsh_and_zsh_leave_the_same_screen() -> io::Result<()> {
 	}
 	let script = "if [ -t 0 ]; then print tty; fi; stty size; read line; print -r -- \"got:$line\"";
 	let run = |pty: &mut pty_support::Pty| -> io::Result<()> {
-<<<<<<< HEAD
-		// Wait for the size line's CRLF before typing; otherwise terminal echo
-		// can insert input between the size digits and their line ending.
-||||||| 571236a1085b
-		pty.read_until("24 80", TIMEOUT)?;
-=======
 		// Type only once the size line has ended, newline and all. Linux's
 		// n_tty_write writes text and its ONLCR newline in separate steps
 		// (process_output_block, then process_output). Echo can take the
 		// output lock between them, putting keys inside the size line.
->>>>>>> 899836acd5f0
 		pty.read_until("24 80\r\n", TIMEOUT)?;
 		pty.write("abc\r")?;
 		pty.read_until("got:abc", TIMEOUT)?;

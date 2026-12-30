@@ -20,12 +20,6 @@ rust_library(
     version = "18.1.5",
     deps = all_crate_deps(normal = True) + [
         "//crates/ast",
-<<<<<<< HEAD
-||||||| 571236a1085b
-        "//crates/diff",
-=======
-        "//crates/diff",
->>>>>>> 899836acd5f0
         "//crates/vfs",
         "//crates/xfs",
     ],

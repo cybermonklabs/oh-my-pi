@@ -14,13 +14,7 @@ workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
 omp-ast.workspace = true
-<<<<<<< HEAD
 stencil-diff.workspace = true
-||||||| 571236a1085b
-omp-diff.workspace = true
-=======
-omp-diff.workspace = true
->>>>>>> 899836acd5f0
 omp-vfs.workspace = true
 omp-xfs.workspace = true
 # Parse notebook metadata decimals without losing precision to double rounding.

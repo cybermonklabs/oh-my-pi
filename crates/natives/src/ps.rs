@@ -28,26 +28,14 @@ pub struct ProcessTerminateOptions<'env> {
 	pub root_forwards_term: Option<bool>,
 	/// Milliseconds to wait after polite termination before hard-killing.
 	/// Omit to use the default grace period. Pass a negative value to skip the
-<<<<<<< HEAD
-	/// graceful phase and hard-kill immediately.
-	pub graceful_ms:        Option<i32>,
-	/// Milliseconds to wait after hard-kill for the process tree to exit.
-	pub timeout_ms:         Option<u32>,
-||||||| 571236a1085b
-	/// graceful phase and hard-kill immediately.
-	pub graceful_ms: Option<i32>,
-	/// Milliseconds to wait after hard-kill for the process tree to exit.
-	pub timeout_ms:  Option<u32>,
-=======
 	/// graceful phase and hard-kill immediately. The wait keeps this bound by
 	/// the clock, and can end one check past it (in group mode, a scan of the
 	/// process table).
-	pub graceful_ms: Option<i32>,
+	pub graceful_ms:        Option<i32>,
 	/// Milliseconds to wait after hard-kill for the process tree to exit. The
 	/// wait keeps this bound by the clock, and can end one check past it (in
 	/// group mode, a scan of the process table).
-	pub timeout_ms:  Option<u32>,
->>>>>>> 899836acd5f0
+	pub timeout_ms:         Option<u32>,
 	/// Abort signal for cancelling termination while waiting.
 	pub signal:             Option<Unknown<'env>>,
 }
@@ -499,25 +487,9 @@ mod scan {
 			.filter(|p| pids.contains(&p.pid))
 			.cloned()
 			.collect();
-<<<<<<< HEAD
 		let members = proc::family(&table, &roots);
-		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
-||||||| 571236a1085b
-		let mut members = proc::family(&table, &roots);
-		if spare_hangup_ignoring {
-			let spared = hangup_spared(&members);
-			members.retain(|p| !spared.contains(&p.pid));
-		}
-		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
-=======
-		let mut members = proc::family(&table, &roots);
-		if spare_hangup_ignoring {
-			let spared = hangup_spared(&members);
-			members.retain(|p| !spared.contains(&p.pid));
-		}
 		let sent = proc::signal_each(&members, libc::SIGKILL)?;
 		Ok(u32::try_from(sent).unwrap_or(u32::MAX))
->>>>>>> 899836acd5f0
 	}
 }
 

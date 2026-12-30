@@ -5,7 +5,6 @@ use super::*;
 #[cfg(unix)]
 use crate::sys::proc::{self, ProcInfo, ProcState};
 
-<<<<<<< HEAD
 /// The system awk passes the full value to exit. Both `&&` and `wait`
 /// must see only its low byte.
 #[cfg(target_os = "macos")]
@@ -38,8 +37,7 @@ async fn every_spawned_program_is_the_oom_killers_first_pick() {
 	assert_eq!(scores.len(), 50 * reports.len(), "{output}");
 	assert!(scores.iter().all(|score| *score == "1000"), "{output}");
 }
-||||||| 571236a1085b
-=======
+
 /// A `sh -c` script: a TERM trap that exits 42, the ready file `$1` written
 /// once the trap is set, then about 30 s of short sleeps before it ends by
 /// itself with status 0. A test waits for its end with no deadline: the
@@ -47,7 +45,6 @@ async fn every_spawned_program_is_the_oom_killers_first_pick() {
 #[cfg(unix)]
 const TRAPPED_TERM_EXITS_42: &str = "trap 'exit 42' TERM; : > \"$1\"; i=0; while [ \"$i\" -lt 600 \
                                      ]; do sleep 0.05; i=$((i + 1)); done";
->>>>>>> 899836acd5f0
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]

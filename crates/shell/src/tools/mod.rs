@@ -741,15 +741,8 @@ struct Child {
 
 impl Child {
 	/// Run `argv` (`"$@"`, so functions, builtins and externals run as
-<<<<<<< HEAD
 	/// anywhere) in a subshell of the caller under a fresh label, placed as
 	/// `placement` says; `redirect` is appended to the command (`>&2`).
-||||||| 571236a1085b
-	/// anywhere) in a subshell of the caller under a fresh label;
-	/// `redirect` is appended to the command (`>&2`).
-=======
-	/// anywhere) in a subshell of the caller under a fresh label;
-	/// `redirect` is appended to the command (`>&2`).
 	///
 	/// With `reports` (`timeout`, `nohup`), a name that is no function and
 	/// no builtin is a program, which the subshell `exec`s: the shell's own
@@ -765,7 +758,6 @@ impl Child {
 	/// or RETURN traps see its words. A builtin that hands such a refusal up
 	/// itself (`env` under `timeout` under `xargs`) runs as `"$@"` and is
 	/// heard of the same way.
->>>>>>> 899836acd5f0
 	fn start(
 		&mut self,
 		api: &mut ShellApi<'_, '_>,
@@ -807,35 +799,14 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
-<<<<<<< HEAD
-		self.status = None;
-		let detached = placement != Placement::Attached;
-		let lineage = Lineage { label: self.label, detached, unit: None };
-		self.run = Some(match placement {
-			Placement::Exec => api.exec_subshell_in(script, lineage),
-			Placement::Attached | Placement::Fork => api.run_subshell_in(script, lineage),
-		});
-||||||| 571236a1085b
-		self.status = None;
-		let lineage = Lineage { label: self.label, detached };
-		// `nohup` (the detached tool) execs its operand: its subshell stands
-		// for the command, so `$!` of `nohup cmd &` is the program's pid.
-		self.run = Some(if detached {
-			api.exec_subshell_in(script, lineage)
-		} else {
-			api.run_subshell_in(script, lineage)
-		});
-=======
 		script.too_long_to_host = too_long_to_host;
 		script.refusals_to_host = refusals_to_host;
 		script.as_program = as_program;
-		let lineage = Lineage { label: self.label, detached };
-		// `nohup` (the detached tool) execs its operand: its subshell stands
-		// for the command, so `$!` of `nohup cmd &` is the program's pid.
-		let started = if detached {
-			api.exec_subshell_in(script, lineage)
-		} else {
-			api.run_subshell_in(script, lineage)
+		let detached = placement != Placement::Attached;
+		let lineage = Lineage { label: self.label, detached, unit: None };
+		let started = match placement {
+			Placement::Exec => api.exec_subshell_in(script, lineage),
+			Placement::Attached | Placement::Fork => api.run_subshell_in(script, lineage),
 		};
 		self.run = started;
 		if started.is_none() {
@@ -845,7 +816,6 @@ impl Child {
 			api.diag(BStr::new("fork: Resource temporarily unavailable"));
 			self.status = Some(254);
 		}
->>>>>>> 899836acd5f0
 	}
 
 	fn on_done(&mut self, run: RunId, status: i32, refusal: Option<ExecRefusal>) -> bool {
@@ -1113,7 +1083,7 @@ mod tests {
 			..SpawnConfig::default()
 		});
 		let log = SpawnLog::default();
-		let lineage = Lineage { label: 1, detached: false };
+		let lineage = Lineage { label: 1, detached: false, unit: None };
 		let argv = [BString::from("/bin/sleep"), BString::from("30")];
 		let env = EnvView::default();
 		let spawn = || {

@@ -735,7 +735,7 @@ impl Lookup {
 		}
 	}
 
-	fn path_for<'a>(&'a self, changes: &'a [EnvChange]) -> &'a str {
+	fn path_for<'a>(&'a self, changes: &'a [EnvChange]) -> &'a OsStr {
 		changes
 			.iter()
 			.fold(self.path.as_ref().map(OsStr::new), |path, change| match change {
@@ -744,30 +744,7 @@ impl Lookup {
 				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_os_str()),
 				_ => path,
 			})
-<<<<<<< HEAD
-			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH));
-		if builtin == Some(Builtin::Shell) {
-			// A builtin of the shell stands in for a program of its name, and
-			// runs unless `PATH` holds only files that cannot be executed under
-			// the name (`.` is a directory in each entry): `execvp` refuses it
-			// then.
-			return if only_unexecutable(path, cwd, name) {
-				Err(io::ErrorKind::PermissionDenied.into())
-			} else {
-				Ok(Program::Builtin)
-||||||| 571236a1085b
-			.unwrap_or(DEFAULT_PATH);
-		if builtin == Some(Builtin::Shell) {
-			// A builtin of the shell stands in for a program of its name, and
-			// runs unless `PATH` holds only files that cannot be executed under
-			// the name (`.` is a directory in each entry): `execvp` refuses it
-			// then.
-			return if only_unexecutable(path, cwd, name) {
-				Err(io::ErrorKind::PermissionDenied.into())
-			} else {
-				Ok(Program::Builtin)
-=======
-			.unwrap_or(DEFAULT_PATH)
+			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH))
 	}
 
 	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
@@ -776,17 +753,10 @@ impl Lookup {
 				Some(Candidate::Runs(path)) => Ok(path),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
->>>>>>> 899836acd5f0
 			};
 		}
 		let mut denied = false;
-<<<<<<< HEAD
-		for dir in std::env::split_paths(path) {
-||||||| 571236a1085b
-		for dir in std::env::split_paths(OsStr::new(path)) {
-=======
-		for dir in std::env::split_paths(OsStr::new(self.path_for(changes))) {
->>>>>>> 899836acd5f0
+		for dir in std::env::split_paths(self.path_for(changes)) {
 			match executable(cwd.join(dir).join(name), cwd) {
 				Some(Candidate::Runs(path)) => return Ok(path),
 				Some(Candidate::Denied) => denied = true,

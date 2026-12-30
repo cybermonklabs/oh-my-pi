@@ -62,13 +62,9 @@ pub mod edit;
 pub mod fd;
 #[cfg(not(target_family = "wasm"))]
 pub mod file_lock;
-<<<<<<< HEAD
-#[cfg(not(target_family = "wasm"))]
-||||||| 571236a1085b
-=======
 /// Rename that refuses to replace an existing destination.
 pub mod fs_publication;
->>>>>>> 899836acd5f0
+#[cfg(not(target_family = "wasm"))]
 pub mod glob;
 #[cfg(not(target_family = "wasm"))]
 pub mod grammars;
@@ -192,15 +188,16 @@ const RAYON_RESERVED_NON_RAYON_THREADS: usize = 1;
 /// filesystem runtime instead (`task::FS_RUNTIME`), so walks parked on slow
 /// storage use up that runtime's cap, not this one. 64 is a resource limit,
 /// not a liveness guarantee.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 const NAPI_TOKIO_WORKER_THREADS_CAP: usize = 64;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 const RAYON_THREADS_CAP: usize = 16;
 
 /// The worker count of a capped pool. A positive integer in `var`, the
 /// variable the pool's own library reads for its default size, wins over the
 /// cap, as it won over that default before the caps; any other value is
 /// ignored. Otherwise the host's CPU count, at most `cap`.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn pool_threads(var: &str, cap: usize) -> usize {
 	if let Some(threads) = std::env::var(var)
 		.ok()
@@ -411,53 +408,31 @@ pub fn pi_natives_build_version() -> Option<String> {
 }
 
 /// Native module entry point: install crash diagnostics before any tool can
-<<<<<<< HEAD
-/// invoke a panicking or allocating native call, and make the programs the
-/// shell starts for the model the out-of-memory killer's first pick
-/// ([`omp_builtins::oom`]), not the host. This runs during `.node`
-/// load, while the dynamic-loader lock is held, so it MUST NOT spawn threads —
-/// the Tokio runtime is installed afterwards on Windows by
-/// [`omp_install_tokio_runtime`], which the JS loader calls once `dlopen` has
-/// returned.
-||||||| 571236a1085b
-/// invoke a panicking or allocating native call. This runs during `.node`
-/// load, while the dynamic-loader lock is held, so it MUST NOT spawn threads —
-/// the Tokio runtime is installed afterwards on Windows by
-/// [`omp_install_tokio_runtime`], which the JS loader calls once `dlopen` has
-/// returned.
-=======
-/// invoke a panicking or allocating native call, and size napi-rs's built-in
-/// Tokio runtime. This runs during `.node` load, while the dynamic-loader lock
-/// is held, so it MUST NOT spawn threads; recording the runtime's thread counts
+/// invoke a panicking or allocating native call, make the programs the shell
+/// starts for the model the out-of-memory killer's first pick
+/// ([`omp_builtins::oom`]), not the host, and size napi-rs's built-in Tokio
+/// runtime. This runs during `.node` load, while the dynamic-loader lock is
+/// held, so it MUST NOT spawn threads; recording the runtime's thread counts
 /// spawns none. It must happen here: module registration, which follows this
 /// and precedes the loader's [`omp_install_tokio_runtime`] call, already builds
 /// that runtime.
->>>>>>> 899836acd5f0
 ///
 /// On Windows, a custom Tokio runtime is host-sized to prevent aborts under
 /// memory limits (see [`create_windows_napi_tokio_runtime`]). Elsewhere the
 /// counts are fixed with no probe: a thread probe in this initializer or in
 /// post-load setup can deadlock Linux source builds.
 #[module_init]
-<<<<<<< HEAD
 fn init_native_module() {
 	#[cfg(not(target_family = "wasm"))]
 	{
 		crash_handler::install();
 		omp_builtins::oom::enable();
 	}
-||||||| 571236a1085b
-fn install_native_crash_handler() {
-	crash_handler::install();
-=======
-fn install_native_crash_handler() {
-	crash_handler::install();
-	#[cfg(not(target_os = "windows"))]
+	#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 	napi::bindgen_prelude::set_default_tokio_worker_threads(pool_threads(
 		"TOKIO_WORKER_THREADS",
 		NAPI_TOKIO_WORKER_THREADS_CAP,
 	));
->>>>>>> 899836acd5f0
 }
 
 /// Guards [`omp_install_tokio_runtime`] so its pools are built at most once
@@ -497,7 +472,7 @@ pub fn omp_install_tokio_runtime() {
 		}
 		configure_rayon_pool();
 	}
-	#[cfg(not(target_os = "windows"))]
+	#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 	{
 		// A pool that is already built keeps its size; the lazy default would
 		// otherwise start one thread per CPU at the first parallel iterator.

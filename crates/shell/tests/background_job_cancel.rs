@@ -14,7 +14,7 @@ use omp_shell::{Shell, ShellOptions, ShellRunOptions, cancel::CancelToken, testk
 /// abort of the run task (`CANCEL_RUN_GRACE`). A run whose cancel never
 /// reaches its background job, or whose output shutdown waits for the reader
 /// grace, hits that abort, which marks its output incomplete. Asserting
-/// `!result.output_incomplete` rejects that fallback rather than a wall-clock
+/// `!result.incomplete` rejects that fallback rather than a wall-clock
 /// assertion that a loaded host beats. Each job outlives the runner's bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_run_stops_waiting_on_its_background_job() {
@@ -41,7 +41,7 @@ async fn cancelled_run_stops_waiting_on_its_background_job() {
 		assert!(!output.contains("after"), "`{script}` kept running: {output:?}");
 		assert_eq!((result.exit_code, result.timed_out), (None, true), "`{script}`");
 		assert!(
-			!result.output_incomplete,
+			!result.incomplete,
 			"`{script}` did not complete cancellation and output shutdown: {result:?}"
 		);
 	}

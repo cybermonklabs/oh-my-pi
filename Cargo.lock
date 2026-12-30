@@ -5882,7 +5882,6 @@ dependencies = [
  "objc2-foundation",
  "omp-ast",
  "omp-iso",
- "omp-shell",
  "omp-vfs",
  "omp-xfs",
  "onig",
@@ -5929,12 +5928,6 @@ version = "19.9.0"
 dependencies = [
  "async-trait",
  "omp-ast",
-<<<<<<< HEAD
-||||||| 571236a1085b
- "omp-diff",
-=======
- "omp-diff",
->>>>>>> 899836acd5f0
  "omp-vfs",
  "omp-xfs",
  "parking_lot",
@@ -6138,7 +6131,6 @@ version = "19.9.0"
 dependencies = [
  "async-trait",
  "libc",
- "memchr",
  "parking_lot",
  "tokio",
  "tokio-util",

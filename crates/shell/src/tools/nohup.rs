@@ -102,13 +102,7 @@ impl Nohup {
 		if let Some(command) = self.command.take() {
 			self
 				.child
-<<<<<<< HEAD
-				.start(api, turn, &self.call, command, Placement::Exec, "");
-||||||| 571236a1085b
-			self.child.start(api, turn, &self.call, command, true, "");
-=======
-				.start(api, turn, &self.call, command, true, "", true);
->>>>>>> 899836acd5f0
+				.start(api, turn, &self.call, command, Placement::Exec, "", true);
 		}
 		let code = self.exit.or(self.child.status)?;
 		let outcome = if self.exit.is_some() {

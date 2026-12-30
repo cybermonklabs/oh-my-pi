@@ -172,7 +172,7 @@ async fn a_run_whose_consumer_stopped_reading_lasts_until_its_abort() {
 	assert_eq!(result.exit_code, None);
 	assert!(result.cancelled, "the run ended before its abort, while its consumer was parked");
 	assert!(!result.timed_out);
-	assert!(result.output_incomplete, "aborting the parked reader must report missing output");
+	assert!(result.incomplete, "aborting the parked reader must report missing output");
 	assert!(!result.output_dropped, "no run deadline passed");
 }
 
@@ -211,7 +211,7 @@ fn a_streams_run_whose_consumer_stopped_reading_lasts_until_its_abort() {
 	assert_eq!(result.exit_code, None);
 	assert!(result.cancelled, "the run ended before its abort, while its consumer was parked");
 	assert!(!result.timed_out);
-	assert!(result.output_incomplete, "aborting the parked byte reader must report missing output");
+	assert!(result.incomplete, "aborting the parked byte reader must report missing output");
 	assert!(!result.output_dropped, "no run deadline passed");
 }
 
@@ -229,7 +229,7 @@ async fn a_streams_run_reports_a_dropped_output_sink() {
 	)
 	.await
 	.expect("execute should succeed");
-	assert!(result.output_incomplete, "a dropped sink must report missing output");
+	assert!(result.incomplete, "a dropped sink must report missing output");
 	assert!(!result.cancelled);
 	assert!(!result.timed_out);
 }
@@ -243,7 +243,10 @@ async fn output_readers_report_io_failure() {
 	cancel.cancel();
 	let (activity, _seen) = flume::bounded::<()>(1);
 	let reader = || fs::File::open(dir.path()).unwrap();
-	assert!(read_output_bytes(reader(), None, cancel.clone(), activity.clone()).await);
+	assert!(
+		!read_output_bytes(reader(), None, cancel.clone(), activity.clone(), OnDisconnect::ClosePipe)
+			.await
+	);
 	assert!(read_output(reader(), None, cancel.clone(), activity.clone()).await);
 	let output = read_output_buffered(reader(), None, cancel, activity, 1 << 20).await;
 	assert!(output.incomplete, "a buffered reader must report its I/O failure");
@@ -258,6 +261,6 @@ async fn a_run_reports_a_dropped_output_callback() {
 	let result = execute_shell(options, Some(tx), CancelToken::default())
 		.await
 		.unwrap();
-	assert!(result.output_incomplete, "a dropped callback must report missing output");
+	assert!(result.incomplete, "a dropped callback must report missing output");
 	assert_eq!(result.exit_code, Some(0));
 }

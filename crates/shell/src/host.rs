@@ -29,21 +29,10 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-<<<<<<< HEAD
 		Deadline, EnvView, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId,
-		Invocation, JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage,
+		Invocation, JobToken, Lineage, Mark, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage,
 		ResolveCtx, Resolved, Rlimit, RunId, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
 		SystemTimeLike, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
-||||||| 571236a1085b
-		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture,
-		SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
-=======
-		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		Mark, ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal,
-		SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo,
-		Verdict,
->>>>>>> 899836acd5f0
 	},
 	commands::{self, SessionCommands},
 	output_decode,
@@ -689,33 +678,20 @@ impl Launcher {
 		Ok(())
 	}
 
-<<<<<<< HEAD
-	/// Start the external `spec` names, now, in its [`launch_env`]. Text
-	/// routing and the observer see a spawn only once it succeeded.
-||||||| 571236a1085b
-	/// Start the external `spec` names, now. Text routing and the observer
-	/// see a spawn only once it succeeded.
-=======
-	/// Start the external `spec` names. Busy programs wait on `runtime`'s
-	/// timers; tracking, text routing and the observer wrap the settled child.
->>>>>>> 899836acd5f0
+	/// Start the external `spec` names in its [`launch_env`]. Busy programs
+	/// wait on `runtime`'s timers; tracking, text routing and the observer wrap
+	/// the settled child.
 	fn launch(
 		&self,
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
-<<<<<<< HEAD
-	) -> io::Result<Box<dyn ExtProc>> {
+		runtime: &tokio::runtime::Handle,
+	) -> SpawnFuture {
 		let env = launch_env(spec.path, spec.env);
 		let mut spec = match &env {
 			Some(env) => SpawnSpec { env, ..spec },
 			None => spec,
 		};
-||||||| 571236a1085b
-	) -> io::Result<Box<dyn ExtProc>> {
-=======
-		runtime: &tokio::runtime::Handle,
-	) -> SpawnFuture {
->>>>>>> 899836acd5f0
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
@@ -728,22 +704,9 @@ impl Launcher {
 			return Box::pin(std::future::ready(Err(e)));
 		}
 		let lineage = spec.lineage;
-<<<<<<< HEAD
 		// Custody of observed work belongs to its controller. Dropping its
 		// native handle (including at external-host exit) is not cancellation.
 		spec.lineage.detached |= lineage.unit.is_some();
-		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, changes)?
-		} else {
-			self.spawner.spawn_tracked(spec, changes)?
-		};
-||||||| 571236a1085b
-		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, changes)?
-		} else {
-			self.spawner.spawn_tracked(spec, changes)?
-		};
-=======
 		// Only Unix kernels refuse a busy program.
 		#[cfg(not(unix))]
 		let _ = runtime;
@@ -778,7 +741,6 @@ impl Launcher {
 		relays: Option<Relays<'_>>,
 		lineage: crate::bash::Lineage,
 	) -> Box<dyn ExtProc> {
->>>>>>> 899836acd5f0
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}

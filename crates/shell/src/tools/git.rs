@@ -82,42 +82,7 @@ impl Git {
 						}
 						self.stage = Some(match next {
 							Next::Exit(code) => Stage::Exit(code),
-<<<<<<< HEAD
-							Next::Git { args, to_stderr } => {
-								if let Some(git) = git_path(&self.call) {
-									let argv = std::iter::once(git).chain(args).collect();
-									let redirect = if to_stderr { " >&2" } else { "" };
-									self.child.start(
-										api,
-										turn,
-										&self.call,
-										argv,
-										Placement::Attached,
-										redirect,
-									);
-									Stage::Running
-								} else {
-									self.out.push(2, "git: command not found\n");
-									Stage::Exit(127)
-								}
-							},
-||||||| 571236a1085b
-							Next::Git { args, to_stderr } => {
-								if let Some(git) = git_path(&self.call) {
-									let argv = std::iter::once(git).chain(args).collect();
-									let redirect = if to_stderr { " >&2" } else { "" };
-									self
-										.child
-										.start(api, turn, &self.call, argv, false, redirect);
-									Stage::Running
-								} else {
-									self.out.push(2, "git: command not found\n");
-									Stage::Exit(127)
-								}
-							},
-=======
 							Next::Git { args, to_stderr } => Stage::Noting { args, to_stderr },
->>>>>>> 899836acd5f0
 						});
 					},
 					Err(flume::TryRecvError::Empty) => {
@@ -142,7 +107,7 @@ impl Git {
 						let redirect = if to_stderr { " >&2" } else { "" };
 						self
 							.child
-							.start(api, turn, &self.call, argv, false, redirect, false);
+							.start(api, turn, &self.call, argv, Placement::Attached, redirect, false);
 						Stage::Running
 					} else {
 						self.out.push(2, "git: command not found\n");

@@ -900,152 +900,6 @@ impl EditSession {
 		let cancel = task::CancelToken::new(None, request.signal);
 		let request =
 			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
-<<<<<<< HEAD
-		// Apply never reuses preview-time answers (resolved before approval,
-		// without this call's abort signal): every URL target the payload names
-		// is asked again, in one pass, before the first stage.
-		let mut resolved = HashSet::new();
-		let resolver = shared.resolver();
-		if let Some(resolver) = &resolver {
-			for url in session.begin_apply_url_targets() {
-				let resolution = resolve_one(resolver, &url).await;
-				resolved.insert(url.clone());
-				session.provide(url, resolution);
-			}
-		}
-		// Missing paths are answered before staging for real, so no write is
-		// ever retried. Misses the payload projection did not predict surface
-		// before the first write, so a retry is safe; each one follows a newly
-		// resolved URL or recovered path, bounding attempts by distinct URLs and
-		// paths + 1.
-		let mut recovered = HashSet::new();
-		let outcome = loop {
-			let mut missing = session.apply_recovery_misses();
-			missing.retain(|authored| recovered.insert(authored.clone()));
-			if !missing.is_empty() {
-				for (authored, answer) in recover_all(&shared.cwd, missing).await {
-					session.provide_recovery(authored, answer);
-				}
-				continue;
-			}
-			let outcome = session.apply(request.clone(), &writer).await;
-			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
-				&& let Some(resolver) = &resolver
-				&& resolve_misses(&mut session, resolver, &mut resolved).await
-			{
-				continue;
-			}
-			break outcome;
-		};
-		Shared::release(&mut session);
-		drop(session);
-		drop(resolver);
-		shared.release_resolver();
-		Ok(match outcome {
-			Ok(outcome) => EditApplyOutcome {
-				text:       outcome.text,
-				files:      outcome
-					.files
-					.into_iter()
-					.map(|file| EditFileOutcome {
-						path:               file.absolute.to_string_lossy().into_owned(),
-						display_path:       file.display,
-						op:                 file.op.as_str().to_owned(),
-						move_to:            file.move_to.map(|p| p.to_string_lossy().into_owned()),
-						diff:               file.diff,
-						first_changed_line: file.first_changed_line,
-						old_text:           file.old_text,
-						new_text:           file.new_text,
-						snapshots_pruned:   file.snapshots_pruned,
-						diagnostics_json:   file.diagnostics_json,
-						warnings:           file.warnings,
-						text:               file.text,
-						parse_regressed:    file.parse_regressed,
-						rejection:          file.rejection,
-					})
-					.collect(),
-				is_error:   false,
-				error_kind: None,
-			},
-			Err(err) => EditApplyOutcome {
-				error_kind: Some(err.kind().to_owned()),
-				text:       err.to_string(),
-				files:      Vec::new(),
-				is_error:   true,
-			},
-||||||| 571236a1085b
-		// Apply never reuses preview-time answers (resolved before approval,
-		// without this call's abort signal): every URL target the payload names
-		// is asked again, in one pass, before the first stage.
-		let mut resolved = HashSet::new();
-		let resolver = shared.resolver();
-		if let Some(resolver) = &resolver {
-			for url in session.begin_apply_url_targets() {
-				let resolution = resolve_one(resolver, &url).await;
-				resolved.insert(url.clone());
-				session.provide(url, resolution);
-			}
-		}
-		// Missing paths are answered before staging for real, so no write is
-		// ever retried. Misses the payload projection did not predict surface
-		// before the first write, so a retry is safe; each one follows a newly
-		// resolved URL or recovered path, bounding attempts by distinct URLs and
-		// paths + 1.
-		let mut recovered = HashSet::new();
-		let outcome = loop {
-			let mut missing = session.apply_recovery_misses();
-			missing.retain(|authored| recovered.insert(authored.clone()));
-			if !missing.is_empty() {
-				for (authored, answer) in recover_all(&shared.cwd, missing).await {
-					session.provide_recovery(authored, answer);
-				}
-				continue;
-			}
-			let outcome = session.apply(request.clone(), &writer).await;
-			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
-				&& let Some(resolver) = &resolver
-				&& resolve_misses(&mut session, resolver, &mut resolved).await
-			{
-				continue;
-			}
-			break outcome;
-		};
-		Shared::release(&mut session);
-		drop(session);
-		drop(resolver);
-		shared.release_resolver();
-		Ok(match outcome {
-			Ok(outcome) => EditApplyOutcome {
-				text:       outcome.text,
-				files:      outcome
-					.files
-					.into_iter()
-					.map(|file| EditFileOutcome {
-						path:               file.absolute.to_string_lossy().into_owned(),
-						display_path:       file.display,
-						op:                 file.op.as_str().to_owned(),
-						move_to:            file.move_to.map(|p| p.to_string_lossy().into_owned()),
-						diff:               file.diff,
-						first_changed_line: file.first_changed_line,
-						old_text:           file.old_text,
-						new_text:           file.new_text,
-						snapshots_pruned:   file.snapshots_pruned,
-						diagnostics_json:   file.diagnostics_json,
-						warnings:           file.warnings,
-						text:               file.text,
-						parse_regressed:    file.parse_regressed,
-					})
-					.collect(),
-				is_error:   false,
-				error_kind: None,
-			},
-			Err(err) => EditApplyOutcome {
-				error_kind: Some(err.kind().to_owned()),
-				text:       err.to_string(),
-				files:      Vec::new(),
-				is_error:   true,
-			},
-=======
 		// Claimed here, not in the worker: a `close()` between this call and the
 		// worker's first poll must leave the arguments and the resolver to the
 		// apply that was already handed them. The worker owns the claim; a
@@ -1061,7 +915,6 @@ impl EditSession {
 			let writer = TsfnWriter { tsfn: writer, cancel: cancel.clone() };
 			let outcome = apply_locked(&shared, &mut session, &writer, request, &cancel).await;
 			Ok(outcome_to_js(outcome))
->>>>>>> 899836acd5f0
 		})
 	}
 
@@ -1094,6 +947,7 @@ fn outcome_to_js(outcome: EditResult<ApplyOutcome>) -> EditApplyOutcome {
 					warnings:           file.warnings,
 					text:               file.text,
 					parse_regressed:    file.parse_regressed,
+					rejection:          file.rejection,
 				})
 				.collect(),
 			is_error:   false,

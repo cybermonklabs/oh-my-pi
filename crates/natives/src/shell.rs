@@ -969,40 +969,24 @@ pub struct ShellRunResult {
 	/// The command ended with `errexit` (`set -e`) on; the next run starts
 	/// with it off.
 	pub errexit:           bool,
-<<<<<<< HEAD
-	/// The output callback stopped receiving output before the command's
-	/// output ended: a forward stalled past the per-chunk deadline or the
-	/// callback failed, and later output was discarded so the child could not
-	/// wedge. The exit status is still the command's own.
-	///
-	/// With `runStreams`, also set when a stream was cut off before its end:
-	/// by a read error, a cancel or timeout, or because a background job still
-	/// held it open when the command exited.
-||||||| 571236a1085b
-	/// The output callback stopped receiving output before the command's
-	/// output ended: a forward stalled past the per-chunk deadline or the
-	/// callback failed, and later output was discarded so the child could not
-	/// wedge. The exit status is still the command's own.
-=======
 	/// Output may be missing: a reader failed with an I/O error, a sink
 	/// disconnected, a reader was cancelled before EOF without draining,
 	/// a reader exceeded its shutdown deadline, a forward stalled past the
 	/// per-chunk deadline, or the callback failed. The exit status is still
 	/// the command's own.
->>>>>>> 899836acd5f0
+	///
+	/// With `runStreams`, also set when a stream was cut off before its end:
+	/// by a read error, a cancel or timeout, or because a background job still
+	/// held it open when the command exited.
 	pub output_incomplete: bool,
-<<<<<<< HEAD
 	/// With `observeJobs`: tracked units still live at the run's end. Empty
 	/// otherwise.
 	pub jobs:              Vec<ShellJobInfo>,
-||||||| 571236a1085b
-=======
 	/// True when output the command wrote was dropped: the command ended
 	/// within its timeout, but past the timeout the output consumer took
 	/// nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
 	/// The exit code is still the command's. Absent otherwise.
 	pub output_dropped:    Option<bool>,
->>>>>>> 899836acd5f0
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -1016,15 +1000,9 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			working_dir:       value.working_dir,
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
-<<<<<<< HEAD
 			jobs:              value.jobs.into_iter().map(Into::into).collect(),
 			output_incomplete: value.incomplete,
-||||||| 571236a1085b
-			output_incomplete: false,
-=======
-			output_incomplete: value.output_incomplete,
 			output_dropped:    value.output_dropped.then_some(true),
->>>>>>> 899836acd5f0
 		}
 	}
 }
@@ -1866,12 +1844,8 @@ mod tests {
 			moved_cwd: false,
 			errexit: false,
 			output_incomplete: false,
-<<<<<<< HEAD
 			jobs: Vec::new(),
-||||||| 571236a1085b
-=======
 			output_dropped: None,
->>>>>>> 899836acd5f0
 		}
 	}
 
@@ -2001,11 +1975,12 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
-<<<<<<< HEAD
 						term_signal:  None,
-						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
+						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; exec 3<>\"$HOLD\"; read -r \
+						               line <&3'"
+							.to_string(),
 						cwd:          None,
-						env:          None,
+						env:          Some(env),
 						timeout_ms:   None,
 						filesystem:   None,
 						pipe_taps:    None,
@@ -2014,29 +1989,6 @@ mod tests {
 						commands:     None,
 						observe_jobs: false,
 						job_limit:    None,
-||||||| 571236a1085b
-						command:    "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
-						cwd:        None,
-						env:        None,
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
-=======
-						command:    "/bin/sh -c 'printf \"%d\\n\" \"$$\"; exec 3<>\"$HOLD\"; read -r \
-						             line <&3'"
-							.to_string(),
-						cwd:        None,
-						env:        Some(env),
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
->>>>>>> 899836acd5f0
 					},
 					Some(tx),
 					CancelToken::default(),
@@ -2115,9 +2067,10 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
-<<<<<<< HEAD
 						term_signal:  None,
-						command:      "/bin/sh -c 'sleep 30 & wait'".to_string(),
+						// `sh` prints its pid once the background job holds the
+						// output pipe, then waits for that job.
+						command:      "/bin/sh -c 'sleep 30 & printf \"%d\\n\" \"$$\"; wait'".to_string(),
 						cwd:          None,
 						env:          None,
 						timeout_ms:   None,
@@ -2128,29 +2081,6 @@ mod tests {
 						commands:     None,
 						observe_jobs: false,
 						job_limit:    None,
-||||||| 571236a1085b
-						command:    "/bin/sh -c 'sleep 30 & wait'".to_string(),
-						cwd:        None,
-						env:        None,
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
-=======
-						// `sh` prints its pid once the background job holds the
-						// output pipe, then waits for that job.
-						command:    "/bin/sh -c 'sleep 30 & printf \"%d\\n\" \"$$\"; wait'".to_string(),
-						cwd:        None,
-						env:        None,
-						timeout_ms: None,
-						filesystem: None,
-						pipe_taps:  None,
-						trace:      None,
-						speech:     None,
-						commands:   None,
->>>>>>> 899836acd5f0
 					},
 					Some(tx),
 					cancel,

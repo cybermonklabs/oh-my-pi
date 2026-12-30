@@ -433,16 +433,7 @@ impl Timeout {
 			Phase::Start(opts) => {
 				self
 					.child
-<<<<<<< HEAD
-					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "");
-				let deadline = opts.limit.map(|d| now.saturating_add(nanos(d)));
-				Phase::Running { opts, deadline }
-||||||| 571236a1085b
-					.start(api, turn, &self.call, opts.command.clone(), false, "");
-				let deadline = opts.limit.map(|d| now.saturating_add(nanos(d)));
-				Phase::Running { opts, deadline }
-=======
-					.start(api, turn, &self.call, opts.command.clone(), false, "", true);
+					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "", true);
 				if self.child.status.is_some() {
 					// Nothing was found to run.
 					self.ended(&opts)
@@ -450,7 +441,6 @@ impl Timeout {
 					let deadline = self.limit_at(now, &opts);
 					Phase::Running { opts, deadline }
 				}
->>>>>>> 899836acd5f0
 			},
 			Phase::Running { opts, deadline } => match self.child.status {
 				Some(_) => {

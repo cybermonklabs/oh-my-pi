@@ -18,8 +18,14 @@ async fn readers_report_complete_output_at_eof() {
 	let (activity, _seen) = flume::unbounded();
 	let (bytes, received_bytes) = flume::unbounded();
 	assert!(
-		!read_output_bytes(ended_output(), Some(bytes), CancellationToken::new(), activity.clone())
-			.await
+		read_output_bytes(
+			ended_output(),
+			Some(bytes),
+			CancellationToken::new(),
+			activity.clone(),
+			OnDisconnect::ClosePipe,
+		)
+		.await
 	);
 	let read: Vec<u8> = received_bytes
 		.drain()
@@ -49,11 +55,15 @@ async fn a_cancelled_byte_reader_reports_incomplete_before_eof() {
 	let cancel = CancellationToken::new();
 	cancel.cancel();
 	let (activity, _seen) = flume::unbounded();
-	let result =
-		time::timeout(Duration::from_secs(5), read_output_bytes(reader, None, cancel, activity))
-			.await;
+	// A sink asks for the stream: an ignored stream cut off is complete.
+	let (sink, _received) = flume::unbounded();
+	let result = time::timeout(
+		Duration::from_secs(5),
+		read_output_bytes(reader, Some(sink), cancel, activity, OnDisconnect::ClosePipe),
+	)
+	.await;
 	drop(writer);
-	assert!(result.expect("byte reader must stop without EOF"));
+	assert!(!result.expect("byte reader must stop without EOF"));
 }
 
 #[cfg(not(unix))]
