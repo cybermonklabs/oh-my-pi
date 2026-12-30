@@ -4518,6 +4518,14 @@ def selftest():
           got_arms, want_arms)
     check("  the control: without the refusal, in the runner's shape, the arms read FAIL, PASS and PASS",
           runner_shape, ["FAIL", "PASS", "PASS"])
+    # reach-probe.py's own rows (its --selftest): a descriptor route reaches; with neither descriptor
+    # route the name route gives no reading; an edit the ctime sample cannot see is caught by the
+    # digest after the run; and its control.
+    probe_rows = subprocess.run([sys.executable, os.path.join(os.path.dirname(sc_self), "reach-probe.py"), "--selftest"],
+                                capture_output=True, text=True, timeout=300)
+    check("reach-probe.py --selftest: four rows, none red",
+          (probe_rows.returncode, probe_rows.stdout.count(" reach-probe: "), "MISMATCH" in probe_rows.stdout),
+          (0, 4, False))
     # gvisor-run.sh's digest, end to end: the set part of one gVisor job as root, from the REACH
     # probe to the unit records, run here outside a sandbox (SC_GV_ROOT holds its /sc and
     # /scratch). Four runs: no build.env in /sc/meta, an empty obash_sha256, another file's digest,

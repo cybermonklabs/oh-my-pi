@@ -1,14 +1,20 @@
 """The REACH probe: does WHO, as root of a user namespace of its own, run the obash this job built?
 
 usage: python3 reach-probe.py <path to obash> <the sha256 the job recorded for it>
+       python3 reach-probe.py --selftest
 Writes one line: "reaches <path>: ..." or "does not reach <path>: <why>".
 
 It reads nothing by name twice: the file is opened once, without following a link (O_NOFOLLOW) and
 without waiting for a writer (O_NONBLOCK), fstat must call it a regular file, the bytes of that one
-descriptor are hashed, and the program run is that same descriptor (/proc/self/fd/N), so the digest
-reported is the digest of what ran. A version line proved too little (any bash prints one), and a
-text match on the feature list proved too little as well: partial or malformed output holding the
-marker passed, and so did another program printing the list. So the output must decode whole, as
+descriptor are hashed, and the program run is that same descriptor: execveat(AT_EMPTY_PATH) on it,
+else /proc/<pid>/fd/N. A kernel that runs neither gives no reading: a run by the path can run another
+file than the one hashed (a directory above it swapped while it runs), so that route never reads
+"reaches". After the run the descriptor must still be the same file (device, inode, size and ctime)
+and must hash to the same digest, so the digest reported is the digest of what ran. One edit stays
+unseen: one written after the hash and put back before the hash after the run, inside one tick of
+the file system's ctime (the hosted legs mount the build read-only). A version line proved too
+little (any bash prints one), and a text match on the feature list proved too little as well:
+partial or malformed output holding the marker passed, and so did another program printing the list. So the output must decode whole, as
 JSON, into obash's shape (a list of feature names holding "job-control"), and the digest must be
 the one the job recorded for the binary it built.
 
@@ -22,6 +28,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 # obash's own feature names (SUPPORTED in crates/pi-shell/src/bin/obash/main.rs). The answer must
@@ -136,49 +143,23 @@ def reading(path, want):
     # The program run is the descriptor that was hashed. execveat(AT_EMPTY_PATH) runs that
     # descriptor with no name and no /proc at all, and gVisor runs it for a mapped user (measured
     # on both gVisor legs of run 52634280586), so it is the route here. A kernel without it falls
-    # back to /proc/<pid>/fd/N, which gVisor refuses for a mapped user (EACCES, run 52586523264),
-    # and only then to the path itself, which is the one route where something could be put in
-    # the way; the line says which route ran.
+    # back to /proc/<pid>/fd/N, which gVisor refuses for a mapped user (EACCES, run 52586523264).
+    # There is no third route. A run by the path can run another file than the one hashed: a reader
+    # swapped a directory above it between the checks and the run, and another program ran under
+    # this digest. So a kernel that runs neither descriptor route gives no reading, and says so.
     by = "descriptor by execveat"
     before = os.fstat(fd)
     try:
         r = run_fd(fd)
-    except OSError:
+    except OSError as no_execveat:
         by = "descriptor by /proc"
         try:
             r = run_it(f"/proc/{os.getpid()}/fd/{fd}", fd)
-        except OSError:
-            by = "name"
-            # The name route runs the absolute path of the file that was hashed, never a bare name
-            # a PATH lookup could answer with another program, and it runs it only while that path
-            # still holds the hashed file: the reader watched this route run a different inode
-            # from the one the digest came from.
-            program = os.path.abspath(path)
-            try:
-                at = os.stat(program, follow_symlinks=False)
-            except OSError as e:
-                os.close(fd)
-                return f"the kernel refused it: {e}"
-            if (at.st_dev, at.st_ino) != (before.st_dev, before.st_ino):
-                os.close(fd)
-                return (f"the path no longer holds the file that was hashed: {program} is "
-                        f"device {at.st_dev} inode {at.st_ino}, the hashed descriptor is "
-                        f"device {before.st_dev} inode {before.st_ino}")
-            try:
-                r = run_it(program, fd)
-            except OSError as e:
-                os.close(fd)
-                return f"the kernel refused it: {e}"
-            try:
-                after_path = os.stat(program, follow_symlinks=False)
-            except OSError as e:
-                os.close(fd)
-                return f"the path could not be read after it ran: {e}"
-            if (after_path.st_dev, after_path.st_ino) != (before.st_dev, before.st_ino):
-                os.close(fd)
-                return (f"the path changed while it ran: {program} was "
-                        f"device {before.st_dev} inode {before.st_ino}, it is now "
-                        f"device {after_path.st_dev} inode {after_path.st_ino}")
+        except OSError as no_proc:
+            os.close(fd)
+            return (f"the kernel ran the hashed descriptor by neither route (execveat: {no_execveat}; "
+                    f"/proc/<pid>/fd: {no_proc}), and a run by name is no reading: that route cannot tie "
+                    f"the program that ran to the digest")
     except subprocess.TimeoutExpired:
         os.close(fd)
         return f"it did not answer --supported within {BOUND} s"
@@ -220,7 +201,63 @@ def stat_is_regular(mode):
     return (mode & 0o170000) == 0o100000
 
 
+def selftest():
+    """The probe's own rows, on a stand-in obash (a script that answers --supported) in a directory of
+    its own. A script's descriptor is close-on-exec, so execveat refuses it and the rows take the
+    /proc route; the CI legs take execveat. Each row has its control."""
+    global run_fd, run_it, identity
+    real = (run_fd, run_it, identity)
+
+    def no_execveat(fd):
+        raise OSError(38, "execveat refused for this row")
+
+    def no_proc(program, fd):
+        if program.startswith("/proc/"):
+            raise OSError(13, "/proc refused for this row")
+        return real[1](program, fd)
+
+    def ctime_blind(st):
+        # The sample a coarse ctime gives when an edit lands inside one tick: the same file, nothing
+        # else to compare.
+        return (st.st_dev, st.st_ino)
+
+    bad = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        prog = os.path.join(tmp, "obash")
+        text = ("#!/bin/sh\n"
+                "echo '[\"trap\", \"kill\", \"job-control\"]'\n"
+                "if [ -n \"${REACH_SELFTEST_EDIT:-}\" ]; then printf '#' >> \"$REACH_SELFTEST_EDIT\"; fi\n"
+                "exit 0\n")
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        for name, patch, edit, want in (
+                ("a descriptor route reaches the stand-in (the control)", {}, False, "reaches"),
+                ("with neither descriptor route the name route gives no reading, and the line names it",
+                 {"run_fd": no_execveat, "run_it": no_proc}, False,
+                 "the kernel ran the hashed descriptor by neither route"),
+                ("an edit the ctime sample cannot see is caught by the digest after the run",
+                 {"identity": ctime_blind}, True, "the file changed while it ran: " + digest),
+                ("  its control: the same blind sample and no edit reaches", {"identity": ctime_blind}, False, "reaches")):
+            with open(prog, "w") as f:
+                f.write(text)
+            os.chmod(prog, 0o755)
+            run_fd, run_it, identity = (patch.get(k, v) for k, v in zip(("run_fd", "run_it", "identity"), real))
+            if edit:
+                os.environ["REACH_SELFTEST_EDIT"] = prog
+            try:
+                got = reading(prog, digest)
+            finally:
+                run_fd, run_it, identity = real
+                os.environ.pop("REACH_SELFTEST_EDIT", None)
+            said_ = got if isinstance(got, str) else f"reaches (run by {got[3]})"
+            ok = said_.startswith(want)
+            print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: {name}: {said_[:300]}")
+            bad += not ok
+    return 1 if bad else 0
+
+
 def main(argv):
+    if argv[:1] == ["--selftest"]:
+        return selftest()
     path = argv[0]
     want = argv[1] if len(argv) > 1 else ""
     try:
