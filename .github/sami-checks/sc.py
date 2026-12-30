@@ -4459,6 +4459,19 @@ def selftest():
               [got[("macos", c)]["status"] for c in PLATFORM_UNITS]
               + ["pi-walker::c::q: the platform report's test list does not hold it" in walker["note"]],
               ["FAIL", "PASS", want, bool(extra)])
+    # The same for a pass the report's line names as unselected that no leg report read here holds:
+    # its own crate reads UNKNOWN, naming it, beside another crate's failure. Red before (spool
+    # r18's rule read for one unit per platform only): pi-walker read PASS. The control: the same
+    # line naming no such test reads PASS in pi-walker.
+    for said, want in ((f" (and the reports hold 1 {UNSELECTED}: pi-walker c::q (PASS))", "UNKNOWN"), ("", "PASS")):
+        pc_report(commit, [("macos", f"FAIL (1 failed: pi-shell a::x) run=3 ignored=0{said}")])
+        got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+        walker = got[("macos", "pi-walker")]
+        check("a pass the report's line names as unselected, held by no leg read here, makes its own crate UNKNOWN "
+              "beside another crate's failure" if said else "  the control: the same line naming none reads PASS in that crate",
+              [got[("macos", c)]["status"] for c in PLATFORM_UNITS]
+              + [f"pi-walker::c::q: {UNPLACED}" in walker["note"], "pi-walker::c::q" in (walker.get("unreadable") or {})],
+              ["FAIL", "PASS", want, bool(said), bool(said)])
     os.remove(junit)
     # A platform with a result no row names and an UNCHECKED test is read, the UNCHECKED test in its
     # crate's unit with its self-skip line. Red before (the reader's word for the results no row
