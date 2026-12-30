@@ -53,7 +53,7 @@
 - A session returns to a model that refused its content 5 minutes after the refusal instead of staying on the fallback.
 - A model whose classifier refuses a request is asked up to twice more, unchanged and within `retry.maxRetries`, before the turn or the advisor's review moves to a fallback or ends. The single lower-effort request after a repeated `reasoning_extraction` refusal is gone.
 - After a refusal, a turn also skips the same model on another provider, under another spelling or on another route of it. Another product of the same version, such as GPT-5.6 Luna after GPT-5.6, is still asked.
-- When every model a turn can use is already cooling, the turn waits for the first one within `retry.maxDelayMs` instead of failing.
+- When every model a turn can use is already cooling, the turn waits for the first one within `retry.maxDelayMs` instead of failing. A task at work does the same at its next turn when another session cools its model meanwhile, and keeps its tool results.
 - A model that failed in one session is skipped by the other sessions and subagents of the process until its cooldown ends, also after a resume. Refreshing the model list or picking the model no longer lifts the cooldown. A session with no other model is not held back by a cooldown whose end the provider did not state.
 
 ### Fixed
