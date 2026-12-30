@@ -38,12 +38,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "../native/index.js";
-<<<<<<< HEAD
-||||||| 571236a1085b
-import { evalScript, useTempDirs } from "./helpers/tnatives1";
-=======
 import { nativeAddonStatus } from "../native/loader-state.js";
->>>>>>> 899836acd5f0
 import { evalScript, spawnText, useTempDirs } from "./helpers/tnatives1";
 
 const addonUrl = new URL("../native/index.js", import.meta.url).href;

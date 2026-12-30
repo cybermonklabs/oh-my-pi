@@ -93,14 +93,10 @@ beforeAll(async () => {
 		"native/loader-state.js",
 		"native/embedded-addon.js",
 		"native/version-sentinel.js",
-<<<<<<< HEAD
-		"native/wasm.js",
-||||||| 571236a1085b
-=======
 		"native/natives-dir.js",
 		"native/regular-file.js",
 		"native/workspace-sources.js",
->>>>>>> 899836acd5f0
+		"native/wasm.js",
 		"package.json",
 	]) {
 		await fs.copyFile(path.join(packageDir, file), path.join(loaderDir, file));

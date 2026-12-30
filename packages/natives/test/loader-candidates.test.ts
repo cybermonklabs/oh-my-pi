@@ -292,11 +292,6 @@ describe("platform leaf beside a bun-cache copy of the core package", () => {
 		const manifest = { name: "@oh-my-pi/pi-natives", version: VERSION };
 		const optional = declaresLeaf ? { optionalDependencies: { [LEAF_PACKAGE]: VERSION } } : {};
 		fs.writeFileSync(path.join(coreDir, "package.json"), JSON.stringify({ ...manifest, ...optional }));
-<<<<<<< HEAD
-		for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js", "wasm.js"]) {
-||||||| 571236a1085b
-		for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js"]) {
-=======
 		for (const file of [
 			"loader-state.js",
 			"embedded-addon.js",
@@ -304,8 +299,8 @@ describe("platform leaf beside a bun-cache copy of the core package", () => {
 			"natives-dir.js",
 			"regular-file.js",
 			"workspace-sources.js",
+			"wasm.js",
 		]) {
->>>>>>> 899836acd5f0
 			fs.copyFileSync(path.join(import.meta.dir, "..", "native", file), path.join(native, file));
 		}
 		// loader-state.js imports wasm.js, whose @emnapi dependencies resolve

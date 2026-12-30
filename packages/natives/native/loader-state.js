@@ -1,15 +1,11 @@
 import * as childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-<<<<<<< HEAD
 import * as workerThreads from "node:worker_threads";
 import * as zlib from "node:zlib";
-||||||| 571236a1085b
-=======
-import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
->>>>>>> 899836acd5f0
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
 import { getNativesDir } from "./natives-dir.js";
@@ -229,48 +225,6 @@ export function cpuinfoHasAvx2(text) {
 	return /\bavx2\b/i.test(text);
 }
 
-<<<<<<< HEAD
-function isOlderReleaseVersion(candidate, current) {
-	const candidateParts = parseReleaseVersion(candidate);
-	// A prerelease (`19.4.11-canary.1`) counts as its release here: every release below
-	// 19.4.11 is older, 19.4.11 itself and anything above stays.
-	const currentParts = parseReleaseVersion(current.replace(/-[0-9A-Za-z.-]+$/, ""));
-	if (!candidateParts || !currentParts) return false;
-	for (let index = 0; index < candidateParts.length; index++) {
-		if (candidateParts[index] !== currentParts[index]) {
-			return candidateParts[index] < currentParts[index];
-		}
-	}
-	return false;
-}
-
-// A concurrently starting older OMP binary creates or refreshes this directory
-// before extracting its addon. Keep fresh directories long enough for that
-// startup to finish; a later launch can reclaim them once they are genuinely
-// stale.
-const NATIVE_CACHE_CLEANUP_GRACE_MS = 10 * 60_000;
-
-||||||| 571236a1085b
-function isOlderReleaseVersion(candidate, current) {
-	const candidateParts = parseReleaseVersion(candidate);
-	const currentParts = parseReleaseVersion(current);
-	if (!candidateParts || !currentParts) return false;
-	for (let index = 0; index < candidateParts.length; index++) {
-		if (candidateParts[index] !== currentParts[index]) {
-			return candidateParts[index] < currentParts[index];
-		}
-	}
-	return false;
-}
-
-// A concurrently starting older OMP binary creates or refreshes this directory
-// before extracting its addon. Keep fresh directories long enough for that
-// startup to finish; a later launch can reclaim them once they are genuinely
-// stale.
-const NATIVE_CACHE_CLEANUP_GRACE_MS = 10 * 60_000;
-
-=======
->>>>>>> 899836acd5f0
 /**
  * Hidden env key for the resolved x64 variant. The first context that detects it writes it
  * here, so the child processes started afterwards inherit the verdict: they select the
@@ -542,13 +496,13 @@ const VARIANT_THREAD_DATA_KEY = "@oh-my-pi/pi-natives/cpu-variant";
 function resolveCpuVariant() {
 	const result = selectCpuVariant({
 		arch: process.arch,
-		inherited: getEnvironmentData(VARIANT_THREAD_DATA_KEY),
+		inherited: workerThreads.getEnvironmentData(VARIANT_THREAD_DATA_KEY),
 		override: process.env.PI_NATIVE_VARIANT,
 		env: process.env,
 		detectAvx2: detectAvx2Support,
 	});
 	if (result.cacheEnvKey) process.env[result.cacheEnvKey] = result.cacheEnvValue;
-	setEnvironmentData(VARIANT_THREAD_DATA_KEY, result.variant);
+	workerThreads.setEnvironmentData(VARIANT_THREAD_DATA_KEY, result.variant);
 	return result.variant;
 }
 
@@ -578,7 +532,6 @@ function isCachedAddonCurrent(targetPath, file) {
 }
 
 /**
-<<<<<<< HEAD
  * macOS attaches `com.apple.quarantine` to every file a quarantine-enabled
  * process writes, including `omp` when Chrome spawns it as the extension's
  * native messaging host, and Gatekeeper then judges the addon at `dlopen()`
@@ -614,12 +567,7 @@ function zstdDecompressSync(data) {
 	);
 }
 
-function writeEmbeddedAddonFile(targetPath, content) {
-	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-||||||| 571236a1085b
-function writeEmbeddedAddonFile(targetPath, content) {
-	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-=======
+/**
  * Throw unless `content` has the size and SHA-256 its manifest records for `file`;
  * `kind` names the manifest (`Embedded`, `Staged`) in the error.
  */
@@ -627,7 +575,7 @@ function checkAddonBytes(kind, file, content) {
 	if (content.length !== file.size) {
 		throw new Error(`${kind} addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 	}
-	const digest = new Bun.CryptoHasher("sha256").update(content).digest("hex");
+	const digest = createHash("sha256").update(content).digest("hex");
 	if (digest !== file.sha256) {
 		throw new Error(`${kind} addon digest mismatch for ${file.filename}: expected sha256 ${file.sha256}, got ${digest}`);
 	}
@@ -640,16 +588,7 @@ function checkAddonBytes(kind, file, content) {
  * a directory).
  */
 function writeCachedAddon(targetPath, content) {
->>>>>>> 899836acd5f0
 	try {
-<<<<<<< HEAD
-		fs.writeFileSync(tempPath, content, { mode: 0o755 });
-		clearQuarantine(tempPath);
-		fs.renameSync(tempPath, targetPath);
-||||||| 571236a1085b
-		fs.writeFileSync(tempPath, content, { mode: 0o755 });
-		fs.renameSync(tempPath, targetPath);
-=======
 		writeCachedAddonOnce(targetPath, content);
 	} catch (err) {
 		// Cleanup can claim a directory a start marked used a moment before
@@ -673,8 +612,8 @@ function writeCachedAddonOnce(targetPath, content) {
 		} finally {
 			io.closeSync(fd);
 		}
+		clearQuarantine(tempPath);
 		io.renameSync(tempPath, targetPath);
->>>>>>> 899836acd5f0
 	} catch (err) {
 		try {
 			io.unlinkSync(tempPath);
@@ -719,20 +658,8 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 	}
 	if (isCachedAddonCurrent(targetPath, file)) return null;
 	if (prepareError) throw prepareError;
-<<<<<<< HEAD
-	const content = zstdDecompressSync(fs.readFileSync(file.zstdPath));
-	if (content.length !== file.size) {
-		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
-	}
-||||||| 571236a1085b
-	const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
-	if (content.length !== file.size) {
-		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
-	}
-=======
-	const content = Bun.zstdDecompressSync(io.readFileSync(file.zstdPath));
+	const content = zstdDecompressSync(io.readFileSync(file.zstdPath));
 	checkAddonBytes("Embedded", file, content);
->>>>>>> 899836acd5f0
 	try {
 		writeCachedAddon(targetPath, content);
 	} catch (err) {
@@ -1093,7 +1020,7 @@ const staleNoticeState = { reported: false };
  */
 export function reportStaleWorkspaceAddon(ctx, addon, deps = {}) {
 	const state = deps.state ?? staleNoticeState;
-	if (!ctx.isWorkspaceLoad || !addon.stale || state.reported || !Bun.isMainThread) return false;
+	if (!ctx.isWorkspaceLoad || !addon.stale || state.reported || !workerThreads.isMainThread) return false;
 	state.reported = true;
 	try {
 		(deps.write ?? (text => fs.writeSync(2, text)))(staleWorkspaceAddonNotice(addon));
@@ -1297,7 +1224,6 @@ export function openNativeAddon(candidate) {
 	return addonModule.exports;
 }
 
-<<<<<<< HEAD
 const WASM_FILENAME = "pi_natives.wasm32-wasip1.wasm";
 
 /**
@@ -1324,6 +1250,7 @@ function maybeLoadWasm(ctx, errors) {
 			version: bindingsReleaseVersion(bindings),
 			packageVersion: ctx.packageVersion,
 			stale: false,
+			builtFromOtherSources: false,
 		};
 		startupMarker("native:loadNative:done");
 		return bindings;
@@ -1334,8 +1261,6 @@ function maybeLoadWasm(ctx, errors) {
 	}
 }
 
-||||||| 571236a1085b
-=======
 /**
  * Restore only this build's own cached candidate after a cleanup claimed its
  * directory between the size check and dlopen. Ordinary candidates never retry.
@@ -1353,21 +1278,13 @@ function restoreCachedAddon(ctx, file, errors, candidate) {
 }
 
 /** Load, validate, and initialize the native addon. */
->>>>>>> 899836acd5f0
 export function loadNative() {
 	startupMarker("native:loadNative:start");
 	const ctx = initLoaderContext();
 
 	const errors = [];
-<<<<<<< HEAD
 	const wasmBindings = maybeLoadWasm(ctx, errors);
 	if (wasmBindings) return wasmBindings;
-	const embeddedFile = matchingEmbeddedAddonFile(ctx);
-	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embeddedFile, errors);
-||||||| 571236a1085b
-	const embeddedFile = matchingEmbeddedAddonFile(ctx);
-	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embeddedFile, errors);
-=======
 	const embedded = matchingEmbeddedAddonFiles(ctx);
 	const probeFiles = embedded ? [embedded.primary, embedded.fallback].filter(Boolean) : [];
 	// Every addon the build embeds keeps its extraction, whichever this start chose: a start under
@@ -1378,7 +1295,6 @@ export function loadNative() {
 	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embedded?.primary ?? null, errors);
 	// Extracted only after the modern addon failed, so a start that loads the modern addon writes one file, not two.
 	const fallbackCandidate = embedded?.fallback ? embeddedAddonPath(ctx.versionedDir, embedded.fallback) : null;
->>>>>>> 899836acd5f0
 	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
 	const runtimeCandidates = resolveRuntimeCandidates({
 		candidates: ctx.candidates,
@@ -1395,7 +1311,11 @@ export function loadNative() {
 		configureGrammarDir(bindings, ctx.nativesDir);
 		if (loadedAddon?.path !== candidate) loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
 		reportStaleWorkspaceAddon(ctx, loadedAddon);
-		if (Bun.isMainThread) {
+		// Only the launched binary prunes: after a rebuild, a worker of a
+		// still-running session re-enters the older build's loader, whose
+		// "other builds" include the binary now on disk. Workers would also
+		// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
+		if (workerThreads.isMainThread) {
 			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentDir: ctx.versionedDir });
 			if (keepHashes.length > 0) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHashes });
 		}
@@ -1406,43 +1326,7 @@ export function loadNative() {
 	for (const candidate of runtimeCandidates) {
 		if (candidate === fallbackCandidate && !maybeExtractEmbeddedAddon(ctx, embedded.fallback, errors)) continue;
 		try {
-<<<<<<< HEAD
-			startupMarker(`native:require:${path.basename(candidate)}`);
-			const bindings = openNativeAddon(candidate);
-			validateLoadedBindings(ctx, bindings, candidate);
-			installNativeTokioRuntime(bindings);
-			configureGrammarDir(bindings, ctx.nativesDir);
-			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			// Only the launched binary prunes: after a rebuild, a worker of a
-			// still-running session re-enters the older build's loader, whose
-			// "other builds" include the binary now on disk. Workers would also
-			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
-			if (workerThreads.isMainThread) {
-				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
-				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
-			}
-			startupMarker("native:loadNative:done");
-			return bindings;
-||||||| 571236a1085b
-			startupMarker(`native:require:${path.basename(candidate)}`);
-			const bindings = openNativeAddon(candidate);
-			validateLoadedBindings(ctx, bindings, candidate);
-			installNativeTokioRuntime(bindings);
-			configureGrammarDir(bindings, ctx.nativesDir);
-			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			// Only the launched binary prunes: after a rebuild, a worker of a
-			// still-running session re-enters the older build's loader, whose
-			// "other builds" include the binary now on disk. Workers would also
-			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
-			if (Bun.isMainThread) {
-				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
-				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
-			}
-			startupMarker("native:loadNative:done");
-			return bindings;
-=======
 			return load(candidate);
->>>>>>> 899836acd5f0
 		} catch (err) {
 			let failure = err;
 			const file = probeFiles.find(own => candidate === embeddedAddonPath(ctx.versionedDir, own)) ?? null;

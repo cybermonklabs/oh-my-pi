@@ -17,7 +17,9 @@ const SIZE = String.raw`(0(?![.\d])(?:\s+[A-Za-z]+)?|\d+(?:\.\d+)?(?:\s+[A-Za-z]
 const BIN_S_LINE = new RegExp(String.raw`^\s*bin\s+S\s+(\d+)\s*:\s*${SIZE}\s*${SIZE}\s*${SIZE}`);
 
 interface SmallBins {
-	/** Live bytes of each bin, by bin index. */
+	/** What a key of `bins` is: a Bun ≤1.4 `bin S` index, or a Bun ≥1.5 block size. */
+	key: "bin S" | "size";
+	/** Live bytes of each bin, by `key`. */
 	bins: Map<number, number>;
 	total: number;
 }
@@ -28,21 +30,14 @@ const SMALL_BLOCK_MAX = 10 * 1024;
 const BLOCK_ROW = /^\s*(\d+|huge)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/;
 
 /**
-<<<<<<< HEAD
  * Live bytes in a mimalloc dump's small blocks. Bun ≤1.4 prints `bin S` lines whose third size is the current
- * bytes; Bun 1.5 prints a `blocks of size` table of block counts, summed here as size × current over the same
- * small range. Any unknown format throws, so a changed Bun dump format fails the test rather than silently passing.
-||||||| 571236a1085b
- * Sums the `current` column (the third size) of a mimalloc dump's `bin S` lines. Any unknown format throws, so
- * a changed Bun dump format fails the test rather than silently passing.
-=======
- * Reads the `current` column (the third size) of a mimalloc dump's `bin S` lines. Any unknown format throws, so a
- * changed Bun dump format fails the test rather than silently passing.
->>>>>>> 899836acd5f0
+ * bytes, read here by bin index; Bun 1.5 prints a `blocks of size` table of block counts, summed here as size ×
+ * current over the same small range, by block size. Any unknown format throws, so a changed Bun dump format fails
+ * the test rather than silently passing.
  */
-<<<<<<< HEAD
-function smallBinBytes(dump: string): number {
+function smallBins(dump: string): SmallBins {
 	const lines = dump.split(/\r?\n/);
+	const bins = new Map<number, number>();
 	const header = lines.findIndex(line => /^\s*blocks of size\s+peak\s+total\s+current\s*$/.test(line));
 	if (header !== -1) {
 		let total = 0;
@@ -53,27 +48,17 @@ function smallBinBytes(dump: string): number {
 			const row = BLOCK_ROW.exec(line);
 			if (!row) throw new Error(`malformed mimalloc block line: ${line}`);
 			rows++;
-			if (row[1] !== "huge" && Number(row[1]) <= SMALL_BLOCK_MAX) total += Number(row[1]) * Number(row[4]);
+			if (row[1] !== "huge" && Number(row[1]) <= SMALL_BLOCK_MAX) {
+				const bytes = Number(row[1]) * Number(row[4]);
+				bins.set(Number(row[1]), bytes);
+				total += bytes;
+			}
 		}
 		if (rows === 0) throw new Error("mimalloc dump contained no block rows");
-		return total;
+		return { key: "size", bins, total };
 	}
-||||||| 571236a1085b
-function smallBinBytes(dump: string): number {
-=======
-function smallBins(dump: string): SmallBins {
-	const bins = new Map<number, number>();
->>>>>>> 899836acd5f0
 	let total = 0;
-<<<<<<< HEAD
-	let bins = 0;
 	for (const line of lines) {
-||||||| 571236a1085b
-	let bins = 0;
-	for (const line of dump.split(/\r?\n/)) {
-=======
-	for (const line of dump.split(/\r?\n/)) {
->>>>>>> 899836acd5f0
 		if (!/^\s*bin\s+S\s+\d+\s*:/.test(line)) continue;
 		const fields = BIN_S_LINE.exec(line);
 		if (!fields) throw new Error(`malformed mimalloc bin S line: ${line}`);
@@ -88,7 +73,7 @@ function smallBins(dump: string): SmallBins {
 		total += bytes;
 	}
 	if (bins.size === 0) throw new Error("mimalloc dump contained no bin S lines");
-	return { bins, total };
+	return { key: "bin S", bins, total };
 }
 
 function formatBinsDiff(before: SmallBins, after: SmallBins): string {
@@ -96,7 +81,7 @@ function formatBinsDiff(before: SmallBins, after: SmallBins): string {
 	const rows = indices.map(index => {
 		const b = before.bins.get(index) ?? 0;
 		const a = after.bins.get(index) ?? 0;
-		return `  bin S ${String(index).padStart(2)}: before=${b} B, after=${a} B, delta=${a - b >= 0 ? "+" : ""}${a - b} B`;
+		return `  ${after.key} ${String(index).padStart(2)}: before=${b} B, after=${a} B, delta=${a - b >= 0 ? "+" : ""}${a - b} B`;
 	});
 	return [
 		`total: before=${before.total} B, after=${after.total} B, growth=${after.total - before.total} B`,
