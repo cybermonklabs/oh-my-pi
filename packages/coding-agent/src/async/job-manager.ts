@@ -1665,6 +1665,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return held !== undefined && held.holder !== "reporting";
 	}
 
+	/**
+	 * Whether a claim that holds for good is on `job`'s own result: by its id while the row is live, else on the result
+	 * a delivery kept when an eviction took the row ({@link #claimOf}).
+	 */
+	#isResultConsumed(job: AsyncJob): boolean {
+		const held = this.#claimOf({ id: job.id, registration: job.registration });
+		return held !== undefined && held.holder !== "reporting";
+	}
+
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
 		const job = this.#resultRow(ref);
 		if (!job) return { won: false, reason: "gone" };
@@ -2333,14 +2342,28 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#cancelJobs(filter, reason);
 	}
 
+	/**
+	 * A cancel for `ownerId` (a dispose, `/new`, a branch, a context reset) hands each message notice the owner still
+	 * holds to the next owner captured with it, so the retirement that follows the cancel does not take it. The notices
+	 * are on the owner's live rows, and on the rows an eviction (retention, zero retention, or an explicit one) took
+	 * while a delivery of theirs was queued or in flight, which that delivery keeps ({@link EvictedResult}). A row
+	 * goes on as the object itself, never a copy: its result is held beside it ({@link rowResults}), keyed by the row,
+	 * and the next owner's sink and claim read it there. A consumed notice stays. A notice whose push was acknowledged,
+	 * or whose registration was retired, goes on too, and the delivery drops it there as it would have dropped it at
+	 * the owner ({@link #isDeliveryDropped}).
+	 */
 	#handoffMessageJobs(ownerId: string): void {
-		for (const job of this.#jobs.values()) {
+		const rows = new Set(this.#jobs.values());
+		for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
+			if (delivery.evicted) rows.add(delivery.evicted.row);
+		}
+		for (const job of rows) {
 			if (job.ownerId !== ownerId || (job.status !== "running" && job.status !== "failed")) continue;
 			const owners = this.#messageOwners.get(job);
 			if (!owners) continue;
 			const remaining = owners.slice(owners.findIndex(owner => owner.ownerId === ownerId) + 1);
 			const fallback = this.#liveMessageOwner(remaining);
-			if (!fallback || this.isJobResultConsumed(job.id)) continue;
+			if (!fallback || this.#isResultConsumed(job)) continue;
 			this.#handMessageJob(job, fallback);
 			// A promise of this result is out, addressed to the owner that had the row: the owner that has it now
 			// is told the same thing, so whoever lists the job holds a notice for it ({@link #holdLostResult}).
