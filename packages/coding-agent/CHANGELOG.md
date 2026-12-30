@@ -32,7 +32,7 @@
 - RPC `get_state` reports `requestedModel`, the model the session asks for, beside `model`, the one that serves, and `thinkingLevel` is the effort `model` runs at.
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
 - `retry.fallbackNotice` (off by default): after a fallback, and again after the return, the model is told in a hidden note which model it stands in for and why.
-- `retry.rateLimitFallbackMaxContextTokens` (100,000 by default): a rate limit moves no session with a larger context to another model, whichever session met it. The turn retries on its model within `retry.maxDelayMs` instead of writing the whole context to a cold prompt cache.
+- `retry.rateLimitFallbackMaxContextTokens` (100,000 by default): a session's own rate limit does not move it to another model while its context is larger. The turn retries on its model within `retry.maxDelayMs` instead of writing the whole context to a cold prompt cache.
 - `task.namedModelFallback: false` holds a subagent whose model a selector names to the models that selector lists: no configured fallback chain, parent's model, prewalk target, context promotion or server-side fallback takes its place, also after a revive. A spawn none of whose models has working credentials fails.
 
 ### Changed

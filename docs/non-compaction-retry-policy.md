@@ -51,7 +51,7 @@ The agent asks the session once per run, before the run sends or records anythin
 
 When every candidate cools, the run waits for the soonest cooldown if it ends within `retry.maxDelayMs`. Past that bound the run records its input, sends nothing and ends with an error turn; its `agent_end` carries `stop: { code: "model_cooldown", reason, retryable: true, route, retryAtMs }`. When no candidate may serve and none cools, the code is `no_route`, which is not retryable. A candidate passed over for its credential alone still serves as a last resort, and its request fails with the missing key.
 
-A rate limit (HTTP 429 that is no usage limit) moves no session whose context is past `retry.rateLimitFallbackMaxContextTokens` to another model: that model would have to write the whole context to its prompt cache. The session's own rate limit is retried on the same model, within `retry.maxRetries` and `retry.maxDelayMs`, and then ends the turn with the provider's error. One that another session of the process met leaves a run on its model; before a new prompt it is waited for like the cooldown of a session's only model. Other failures move such a session as they move any.
+A session's own rate limit (HTTP 429 that is no usage limit) does not move it to another model while its context is past `retry.rateLimitFallbackMaxContextTokens`: that model would have to write the whole context to its prompt cache. The turn is retried on the same model, within `retry.maxRetries` and `retry.maxDelayMs`, and then ends with the provider's error. The bound judges only that failure: a model that another session of the process cooled is passed over whatever the context, and other failures move such a session as they move any.
 
 ### Return to the requested model
 
@@ -240,7 +240,7 @@ Defined in `packages/coding-agent/src/session/settings.ts`:
 - `retry.modelFallback` (default `true`; gates configured retry model-fallback switching)
 - `retry.fallbackOn` (default `"any"`; `"usage-limit"` or `"except-usage-limit"` restrict which errors walk the chains)
 - `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn, including after signed thinking, instead of keeping the failing model for its whole retry budget)
-- `retry.rateLimitFallbackMaxContextTokens` (default `100000`; a rate limit never moves a session with a larger context to another model)
+- `retry.rateLimitFallbackMaxContextTokens` (default `100000`; a session with a larger context does not go to another model for its own rate limit)
 - `retry.fallbackChains`
 - `retry.fallbackRevertPolicy` (`"cooldown-expiry"` by default; `"never"` disables the [return](#return-to-the-requested-model))
 - `retry.fallbackNotice` (default `false`; `true` [tells the model](#telling-the-model) that it serves in another one's place, and why)

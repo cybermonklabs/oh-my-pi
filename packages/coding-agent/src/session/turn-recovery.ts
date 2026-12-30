@@ -3108,18 +3108,15 @@ export class TurnRecovery {
 			admits: cfgRetryUsageAwareFallback.get(this.#host.settings)
 				? (candidate, signal) => this.#admitsUsage(candidate, signal)
 				: undefined,
-			staysOnRateLimit: candidate => {
-				const stands = candidates.some(({ model }) => formatModelStringWithRouting(model) === servingRoute)
-					? servingRoute
-					: formatModelStringWithRouting(requested);
-				return formatModelStringWithRouting(candidate.model) === stands && this.#staysOnRateLimit(failed);
-			},
 		};
 	}
 
-	/** Whether the context the next request sends is too large to go to another model for a rate limit. */
-	#staysOnRateLimit(failed?: AssistantMessage): boolean {
-		return this.#host.contextTokens(failed) > cfgRetryRateLimitFallbackMaxContextTokens.get(this.#host.settings);
+	/**
+	 * Whether the context the retry of a rate-limited request sends (without `dropped`, the failed turn it replaces) is
+	 * too large to go to another model for that limit.
+	 */
+	#staysOnRateLimit(dropped?: AssistantMessage): boolean {
+		return this.#host.contextTokens(dropped) > cfgRetryRateLimitFallbackMaxContextTokens.get(this.#host.settings);
 	}
 
 	/**
@@ -4462,7 +4459,6 @@ export class TurnRecovery {
 								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
 								estimated: usageCooldownMs !== undefined && !usageLimitWaitStated,
 								errorMessage,
-								rateLimited,
 							},
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,

@@ -30,10 +30,6 @@
  * stands over a walk-only one of the same route. Where no provider stated the end, it is a guess
  * (`RouteFailure`, `estimated`) that holds no session without another model, whichever session failed.
  *
- * A session whose context is past `retry.rateLimitFallbackMaxContextTokens` goes to no other model for a rate limit,
- * whichever session's request met it: the choice ends at the route it stands on (`RouteRequest.staysOnRateLimit`),
- * so a run goes on there and a new one waits for that route or ends as for a session without another model.
- *
  * What it answers. {@link ModelRouter.choose} takes the candidates in their order (the requested
  * model, then its chain) and answers the first that a host's test does not pass over (`excludes`),
  * whose effort fits the cap, that is not cooling, passes the host's own test (`admits`) and has a key,
@@ -89,16 +85,10 @@ const FAILURE_KINDS: Record<Exclude<RouteFailureCause, "error">, string> = {
 	refusal: "content refused",
 };
 const COOLING_CAUSES: ReadonlySet<string> = new Set([...Object.values(LIMIT_KINDS), ...Object.values(FAILURE_KINDS)]);
-const RATE_LIMIT_KINDS: ReadonlySet<string | undefined> = new Set([
-	LIMIT_KINDS.RATE_LIMIT_EXCEEDED,
-	LIMIT_KINDS.CONCURRENT_LIMIT,
-]);
 
 /** The kind of failure a cooldown's record names. The provider's text stays with the session whose request failed. */
-function coolingCause({ cause, errorMessage = "", rateLimited }: RouteFailure): string {
-	if (cause !== "error") return FAILURE_KINDS[cause];
-	const kind = LIMIT_KINDS[parseRateLimitReason(errorMessage)];
-	return rateLimited && !RATE_LIMIT_KINDS.has(kind) ? LIMIT_KINDS.RATE_LIMIT_EXCEEDED : kind;
+function coolingCause({ cause, errorMessage = "" }: RouteFailure): string {
+	return cause === "error" ? LIMIT_KINDS[parseRateLimitReason(errorMessage)] : FAILURE_KINDS[cause];
 }
 
 /** `cause` when it names a kind of failure: a transcript of an older build can hold the provider's text instead. */
@@ -118,8 +108,6 @@ export interface RouteFailure {
 	/** `retryAfterMs` is the caller's guess, not a time the provider gave. */
 	estimated?: boolean;
 	errorMessage?: string;
-	/** The provider answered with a rate limit (HTTP 429, no usage limit), whatever its text reads as. */
-	rateLimited?: boolean;
 	/** Only walks read a cooldown whose end the provider stated: see the module's doc comment. */
 	walkOnly?: true;
 }
@@ -180,13 +168,6 @@ export interface RouteRequest<T extends RouteCandidate> {
 	ceiling?: ThinkingLevelCeiling;
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
-	/**
-	 * Whether a rate limit that cools `candidate` ends the choice there, so no candidate after it is walked to: the
-	 * session stands on this route with a context it takes to no other model for a rate limit
-	 * (`retry.rateLimitFallbackMaxContextTokens`). Read only for a candidate that cools for one, whichever session's
-	 * request met it.
-	 */
-	staysOnRateLimit?(candidate: T): boolean;
 	/**
 	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
 	 * `"spent"` passes it over as a candidate whose usage is spent, `"reserve"` keeps it for when no candidate after it
@@ -407,19 +388,13 @@ export class ModelRouter {
 
 	/**
 	 * The one candidate a choice found cooling, when that does not hold it: the requested model, once no other
-	 * candidate can serve or is worth waiting for, or the route a rate limit ended the choice on (`stayed`), and a
-	 * cooldown whose end is a guess. The failure can be another session's. A return is no exception: a fallback that
-	 * could still serve would have been the answer.
+	 * candidate can serve or is worth waiting for, and a cooldown whose end is a guess. The failure can be another
+	 * session's. A return is no exception: a fallback that could still serve would have been the answer.
 	 */
-	#unheld<T extends RouteCandidate>(cooling: readonly T[], stayed: boolean): T | undefined {
+	#unheld<T extends RouteCandidate>(cooling: readonly T[]): T | undefined {
 		const [sole] = cooling;
-		if (cooling.length !== 1 || !(sole?.requested || stayed)) return undefined;
-		return this.cooldownOf(sole!)?.estimated ? sole : undefined;
-	}
-
-	/** Whether the choice ends at `candidate`, which `cooling` holds: see {@link RouteRequest.staysOnRateLimit}. */
-	#staysAt<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T, cooling: CoolingRoute): boolean {
-		return RATE_LIMIT_KINDS.has(cooling.cause) && request.staysOnRateLimit?.(candidate) === true;
+		if (cooling.length !== 1 || !sole?.requested) return undefined;
+		return this.cooldownOf(sole)?.estimated ? sole : undefined;
 	}
 
 	/** The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates. */
@@ -442,14 +417,12 @@ export class ModelRouter {
 		const capped: CappedRoute[] = [];
 		const cappedSoFar = (): readonly CappedRoute[] | undefined => (capped.length > 0 ? capped : undefined);
 		const cooled: T[] = [];
-		let stayed = false;
 		const cooling = (candidate: T): boolean => {
 			const found = this.cooldownOf(candidate);
 			if (!found) return false;
 			cooled.push(candidate);
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 			passOver(describeCooling(found));
-			stayed ||= this.#staysAt(request, candidate, found);
 			return true;
 		};
 		// The candidates passed over for their key alone (`none` names them).
@@ -492,7 +465,6 @@ export class ModelRouter {
 		// Candidates at their usage reserve: they serve only when no candidate past them can.
 		const reserved: T[] = [];
 		for (const candidate of request.candidates) {
-			if (stayed) break;
 			if (signal?.aborted) return ABORTED;
 			if (request.excludes?.(candidate)) continue;
 			const overCap = this.#overEffortCap(request, candidate);
@@ -519,11 +491,10 @@ export class ModelRouter {
 			if (answer) return answer;
 		}
 		for (const candidate of reserved) {
-			if (stayed) break;
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		const unheld = this.#unheld(cooled, stayed);
+		const unheld = this.#unheld(cooled);
 		if (unheld) {
 			const answer = await serve(unheld, true);
 			if (answer) return answer;
@@ -543,7 +514,6 @@ export class ModelRouter {
 		let soonest: CoolingRoute | undefined;
 		let passedOver: string | undefined;
 		const cooled: T[] = [];
-		let stayed = false;
 		for (const candidate of request.candidates) {
 			if (request.excludes?.(candidate)) continue;
 			const overCap = this.#overEffortCap(request, candidate);
@@ -553,10 +523,8 @@ export class ModelRouter {
 			if (!found) continue;
 			cooled.push(candidate);
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
-			stayed = this.#staysAt(request, candidate, found);
-			if (stayed) break;
 		}
-		const unheld = this.#unheld(cooled, stayed);
+		const unheld = this.#unheld(cooled);
 		return unheld ? { kind: "model", candidate: unheld, apiKey: undefined } : this.#waitOrBlock(soonest);
 	}
 

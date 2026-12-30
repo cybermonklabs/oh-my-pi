@@ -1026,52 +1026,24 @@ describe("a rate limit and a context past retry.rateLimitFallbackMaxContextToken
 	});
 
 	it.each([
-		{ size: "big", text: BIG, next: [] as string[], stop: "model_cooldown" },
-		{ size: "small", text: SMALL, next: [MINI] as string[], stop: undefined },
-	])("of another session, before the next prompt of a $size one", async ({ text, next, stop }) => {
-		const { session, requested, events } = h.fallback({ chains: [MINI], settings });
+		{ size: "big", text: BIG },
+		{ size: "small", text: SMALL },
+	])("of another session, before the next prompt, moves a $size one", async ({ text }) => {
+		const { session, requested } = h.fallback({ chains: [MINI], settings });
 		await turn(session, text);
 		await anotherSession();
 		await turn(session, "Go on");
-		expect(requested.slice(1)).toEqual(next);
-		expect(events("agent_end").at(-1)?.stop?.code).toBe(stop);
+		expect(requested).toEqual([SONNET, MINI]);
 	});
 
-	it.each([
-		{ size: "big", text: BIG, next: SONNET },
-		{ size: "small", text: SMALL, next: MINI },
-	])("of another session, at a turn boundary of a $size one's run", async ({ text, next }) => {
-		const { call, ...tools } = stepTool(anotherSession);
+	it("moves a big session for a server error", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
-			settings,
-			...tools,
-			respond: { [SONNET]: [{ content: [call("one")] }] },
-		});
-		await turn(session, text);
-		expect(requested).toEqual([SONNET, next]);
-	});
-
-	it("holds a big session on the fallback it serves on, and not on one another failure took", async () => {
-		const { session, requested } = h.fallback({
-			chains: [MINI, GPT4O],
 			settings,
 			respond: { [SONNET]: [{ throw: `503 overloaded retry-after-ms=${LONG_MS}` }] },
 		});
 		await turn(session, BIG);
 		expect(requested.at(-1)).toBe(MINI);
-		h.registry.suppressSelector(MINI, Date.now() + HOUR, { cause: "rate limit" });
-		await turn(session, "Go on");
-		expect(requested.at(-1)).toBe(MINI);
-		expect(requested).not.toContain(GPT4O);
-	});
-
-	it("sends a big session on at once where nobody stated the end", async () => {
-		const { session, requested } = h.fallback({ chains: [MINI], settings });
-		await turn(session, BIG);
-		h.registry.suppressSelector(SONNET, Date.now() + HOUR, { cause: "rate limit", estimated: true });
-		await turn(session, "Go on");
-		expect(requested).toEqual([SONNET, SONNET]);
 	});
 });
 
