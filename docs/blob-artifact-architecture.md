@@ -47,7 +47,7 @@ Artifact types live in this directory:
 
 The spill root is `resolveLocalRoot()`: `<session-dir>/local`, except that Windows paths of 180+ characters fall back to `$TMPDIR/omp-local/<sessionId>`. A session without a session file (`--no-session`) spills to `$TMPDIR/omp-local/<sessionId>` on disk; there are no in-memory artifacts.
 
-Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one `local://` root and one numeric spill ID space.
+Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one `local://` root. Spill IDs come from one source per process; subagents in worker threads claim theirs on main (`allocatePath` over RPC).
 
 ## ID and name allocation schemes
 
@@ -62,18 +62,19 @@ Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one
 
 No session-local counter is used.
 
-### Artifact IDs: session-local monotonic integer
+### Artifact IDs: clock-based integers, unique without a scan
 
-`ArtifactManager` creates the `local://` root lazily and scans existing `<N>.log` files on first allocation to find the maximum numeric ID, setting `nextId = max + 1`. Concurrent first allocations share the same initialization promise so they cannot reseed the counter and hand out duplicates.
+`ArtifactManager` creates the `local://` root lazily. It reads no transcript to pick an ID: each process has one ID source (`spillIdSource`). The first ID is `Date.now() * 1000` (the clock in microseconds) plus a random 0-999 drawn once per process; each later ID is the larger of the previous ID plus one and the clock plus that same random part. Each manager also has its own floor: one past the largest `<N>.log` at the root, read once at the manager's first spill (after a move's copy into the root settles; concurrent first spills share that one read). A manager whose floor is ahead of the clock's run gets IDs at or above its floor, off the run, so other sessions' IDs stay with the clock; the run passes over those IDs when it reaches them, so no ID repeats in the process. IDs stop below `SPILL_ID_CEILING` (2^53 - 2^32): a root name at or above it sets no floor, and a spill that would need a higher ID fails.
 
 Allocation behavior:
 
 - file format: `{id}.log` (no tool type in the name; the tool type passed to `allocateOutputArtifact()` is ignored)
-- IDs are sequential strings (`"0"`, `"1"`, ...)
-- each id's file is claimed exclusively (`wx`) before content lands, so a model-written `7.log` at the `local://` root is skipped, never overwritten; the spill root is shared with the agent's own `local://` writes
-- resume does not overwrite existing spills because the scan happens before allocation
+- IDs are plain decimal strings (`"1798414502811456"`): 16 digits until about the year 2255, below 2^53. IDs an older omp gave count from `"0"`, so they never equal a new one and still resolve.
+- each id's file is claimed exclusively (`wx`) before content lands, so a model-written file at an ID's name is passed over for the next ID, never overwritten; the spill root is shared with the agent's own `local://` writes
+- a session whose root lacks spills its transcript names (moved, branched or forked without them) gives none of their IDs to new output: new IDs are past the clock, and so past every ID an earlier process of this clock gave
+- known limit: a new ID can repeat an ID X another process gave only when X's file is gone from the root, X is above every spill ID the root held at the manager's first spill, and this process's clock, in microseconds, has not passed X: the clock went back past X (an NTP step, a VM restore, a move to a machine whose clock is behind), this process takes IDs within about a millisecond of the one that gave X (the same millisecond, or the next after a run of IDs that counted past that millisecond's end) with a random part that reaches X, or X was given above the clock because its root held a spill name ahead of the clock (a file written under a clock that was ahead, or named by hand). The exclusive create catches a repeat whose file exists.
 
-If the root is missing, initialization creates it and allocation starts from `0`.
+If the root is missing, the first spill creates it.
 
 `ArtifactManager.save()` uses `writeArtifact()`: writes to a temporary sibling, verifies byte count, file size, and readability, then publishes atomically. Failure removes the temporary file and preserves an existing destination.
 
@@ -213,8 +214,7 @@ Read tool integration:
 
 ID implications after fork:
 
-- if copy succeeded, artifact counters in the new session continue after max copied ID when the new `ArtifactManager` first scans,
-- if copy failed/skipped, new session artifact IDs start from `0`.
+- new spill IDs in the new session come from the process's ID source whether the copy succeeded or not, so they take neither a copied spill's ID nor a missing one's (within the known limit above).
 
 Blob implications after fork:
 

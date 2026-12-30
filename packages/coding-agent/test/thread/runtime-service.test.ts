@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
-import { ArtifactManager } from "../../src/session/artifacts";
+import { ArtifactManager, spillIdSource } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
 import type { ThreadService, WorkerPeer } from "../../src/thread/services";
@@ -349,13 +349,22 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 
 	it("allocates artifact ids on main so two workers never collide", async () => {
 		const sessionDir = path.join(tmp, "session");
-		const artifacts = new ArtifactManager(path.join(sessionDir, "local"), sessionDir);
+		// A stopped clock in main: its ids are consecutive, so main's next id tells that it gave all 80.
+		const artifacts = new ArtifactManager(
+			path.join(sessionDir, "local"),
+			sessionDir,
+			undefined,
+			spillIdSource(
+				() => 1_000,
+				() => 0,
+			),
+		);
 		const [first, second] = await Promise.all([startWorker(), startWorker()]);
 		const [a, b] = await Promise.all([first("allocate", artifacts, 40), second("allocate", artifacts, 40)]);
 		if (!Array.isArray(a) || !Array.isArray(b)) throw new Error("allocate returned no ids");
 		const all = new Set<unknown>([...a, ...b]);
 		expect(all.size).toBe(80);
-		expect((await artifacts.allocatePath()).id).toBe("80");
+		expect((await artifacts.allocatePath()).id).toBe("1000080");
 
 		const saved = await first("save", artifacts, "worker content");
 		expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir });
