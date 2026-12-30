@@ -2680,7 +2680,10 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	// then. A group that launched a program for each look would keep obash's
 	// launcher thread busy with them, and so the shell awake.
 	let first = |end: &str| format!("/bin/sh -c 'p=$PPID; {SLEEPS}; {end}'");
-	let group = |cmd: &str| format!("{{ /bin/sh -c 'p=$1; {SLEEPS}' sh $$; {cmd}; }}");
+	const EACH: &str = each_thread_in!("SZ");
+	let group = |cmd: &str| {
+		format!("{{ until /bin/sh -c 'p=$1; {EACH}' sh $$; do sleep 0.01; done; {cmd}; }}")
+	};
 	let e0 = first("exit 0");
 	let k = first("kill -KILL $$");
 	let echo = group("echo x");
