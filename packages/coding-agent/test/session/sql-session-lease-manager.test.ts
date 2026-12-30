@@ -37,7 +37,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { countHeapStringsMatching, settledHeapCount } from "../helpers/heap-snapshot";
 import {
 	appendAsOlderBuild,
 	type GatedClient,
@@ -235,21 +235,14 @@ function namesPath(text: string, [head, tag]: PathMarker): boolean {
 
 /**
  * How many strings of the heap name each marker's path, after full collections: once each count is at most its
- * `atMost`, or {@link SETTLE_MS} passed.
+ * `atMost`, or as counted by a snapshot that began {@link SETTLE_MS} after the first.
  */
 async function settledPathCounts(bounds: ReadonlyArray<{ marker: PathMarker; atMost: number }>): Promise<number[]> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		await collectGarbage();
-		const heap = takeV8HeapSnapshot();
-		const counts = bounds.map(({ marker, atMost }) => ({
-			count: countHeapStringsMatching(heap, text => namesPath(text, marker)),
-			atMost,
-		}));
-		if (counts.every(({ count, atMost }) => count <= atMost) || Date.now() >= deadline) {
-			return counts.map(({ count }) => count);
-		}
-		await Bun.sleep(100);
-	}
+	return settledHeapCount(
+		SETTLE_MS,
+		heap => bounds.map(({ marker }) => countHeapStringsMatching(heap, text => namesPath(text, marker))),
+		counts => counts.every((count, index) => count <= bounds[index]!.atMost),
+	);
 }
 
 /** The row of `target` and its parts, removed straight from the database. */

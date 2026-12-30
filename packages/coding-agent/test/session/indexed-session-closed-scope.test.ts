@@ -16,7 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
-import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { countHeapStringsMatching, settledHeapCount } from "../helpers/heap-snapshot";
 import { openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
 
 const ID = "01a1f100-0000-7000-8000-0000000000c1";
@@ -102,15 +102,16 @@ function loadedSubagents(storage: SessionStorage, stem: string, marker: PathMark
 	return loaded;
 }
 
-/** How many strings of the heap name `marker`'s paths, after full collections: once none does, or {@link SETTLE_MS} passed. */
+/**
+ * How many strings of the heap name `marker`'s paths, after full collections: once none does, or as counted by a
+ * snapshot that began {@link SETTLE_MS} after the first.
+ */
 async function settledPathCount(marker: PathMarker): Promise<number> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		await collectGarbage();
-		const count = countHeapStringsMatching(takeV8HeapSnapshot(), text => namesPath(text, marker));
-		if (count === 0 || Date.now() >= deadline) return count;
-		// A real wait: a transient holder lets go on its own schedule, which no fake timer drives.
-		await Bun.sleep(100);
-	}
+	return settledHeapCount(
+		SETTLE_MS,
+		heap => countHeapStringsMatching(heap, text => namesPath(text, marker)),
+		count => count === 0,
+	);
 }
 
 /**
