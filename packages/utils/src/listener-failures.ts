@@ -31,10 +31,7 @@ export function consumeObserverRejection(promise: Promise<unknown>, reason: unkn
 }
 
 function observeRejection(result: object, report: RejectionReporter): void {
-	if (!isPromise(result)) {
-		void Promise.resolve(result).then(undefined, report);
-		return;
-	}
+	if (!isPromise(result)) return;
 	try {
 		void Promise.prototype.then.call(result, undefined, report);
 	} catch (error) {
