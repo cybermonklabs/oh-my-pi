@@ -1844,9 +1844,16 @@ def platform_results(pc_dir, commit):
                     status_c, note_c = ("FAIL" if bad_c else "PASS"), (told_c if unnamed_c else "")
                 if unplaced_c:
                     status_c = "UNKNOWN" if status_c == "PASS" else status_c
-                    note_c = "; ".join(([note_c] if note_c else []) + [
+                    # As the platform's note above: where the report's test list holds no test of the
+                    # platform, the crate's tests that passed are counted, not named one by one.
+                    shown_c = [n for n in unplaced_c if n not in counted_only]
+                    counted_c = len(unplaced_c) - len(shown_c)
+                    note_c = "; ".join(([note_c] if note_c else []) + ([
                         f"{os.path.basename(__file__)}: the leg's JUnit report holds tests the platform report's test "
-                        "list does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in unplaced_c)])
+                        "list does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in shown_c)] if shown_c else []) + ([
+                        f"{os.path.basename(__file__)}: the platform report's test list holds no test of this platform, so "
+                        f"this reader places none of the {counted_c} tests of {c} its leg's JUnit report reads as passed "
+                        "(results.json's `unreadable` names each)"] if counted_c else []))
             res = result(p, c, "runner", status_c, exit_code, secs, len(mine_c) - len(bad_c) + len(unplaced_failed_c) - len(unchecked_c),
                          len(bad_c),
                          len(ignored.get(c, ())), bad_c, [x for x in times if platform_crate(x[0]) == c], note_c,
@@ -6496,6 +6503,19 @@ def selftest():
                f"{ex}: the platform report's test list does not hold it" in r["note"],
                other_n in (r.get("unreadable") or {}) if not listed else ex in (r.get("unreadable") or {}),
                f"FAILED `{tn}`: " in out, row_is(out), rc), want)
+    # The same rule in each crate's own note: a line that counted a failure, from a report with no
+    # test list for the platform, reads each crate from the leg alone, and the crate's note names
+    # the tests that did not pass and counts the ones that passed. Red before: the crate's note
+    # named every passed test. The control: with a test list, the crate's note names the test the
+    # list does not hold and counts nothing.
+    for listed, want in ((False, ("UNKNOWN", True, True, False, "UNKNOWN", 2)), (True, ("FAIL", False, False, True, "FAIL", 1))):
+        r, (rc, out) = platform_run(f"pcf-unplaced-no-list-crate-{listed}", counted, "FAIL", "0/1", [plain_fail],
+                                    extra=[("unlisted", "")], listed=listed)
+        check("a FAIL line from a report with no test list: the crate's note names its failure and counts its passes"
+              if not listed else "  the control: with a test list, the crate's note names the test the list does not hold",
+              (r["status"], "this reader places none of the 2 tests of pi-shell its leg's JUnit report reads as passed" in r["note"],
+               f"{tn}: the platform report's test list does not hold it" in r["note"],
+               f"{ex}: the platform report's test list does not hold it" in r["note"], row_is(out), rc), want)
     # A test the report's line names as one its list did not select, that no leg report read here
     # holds (its leg's directory is not in this download, though the report is), is kept by that
     # name. One the reports read as failed is a failure of the unit that reads UNKNOWN whatever an
