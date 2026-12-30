@@ -370,6 +370,7 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 	});
 	let mut release = Release { fifo: &fifo, spawner: Some(spawner) };
 	let Ok(spawning) = spawning.recv() else { release.spawn_failed() };
+	let task = Path::new("/proc/self/task").join(spawning.to_string());
 	let children = format!("/proc/self/task/{spawning}/children");
 	// The spawn is in flight once its child sleeps in that open. Each pass
 	// ends the wait on a fact: the child asleep there; the spawner ended,
@@ -385,6 +386,11 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 			Ok(listed) => listed,
 			// The thread's directory goes only once the thread has ended.
 			Err(_) if release.spawner_ended() => release.spawn_failed(),
+			// The kernel has no such file: the spawn's child is this
+			// process's only child, found by its parent pid.
+			Err(error) if no_children_file(&task, &error) => {
+				children_by_parent().iter().map(i32::to_string).collect::<Vec<_>>().join(" ")
+			},
 			Err(error) => panic!("{children}: {error}; the spawn's child cannot be found without it"),
 		};
 		if let Some(child) = listed.split_whitespace().next() {
@@ -551,7 +557,55 @@ fn a_competing_reaper_does_not_turn_the_query_into_a_stray_signal() {
 	}
 	// Nothing is left for the kernel to carry: every query either reaped
 	// its own child or never started one.
-	assert_no_task_has_children(|task| fs::read_to_string(task.join("children")));
+	assert_no_child_left();
+}
+
+/// Fails when this process has a child left: as each task's
+/// `/proc/self/task/<tid>/children` lists them
+/// ([`assert_no_task_has_children`]), or, where the kernel has no such file
+/// (built without `CONFIG_PROC_CHILDREN`, as some Kata and microVM guests
+/// are), as the parent pid in each process's `/proc/<pid>/stat` names this
+/// one ([`children_by_parent`]).
+#[cfg(target_os = "linux")]
+fn assert_no_child_left() {
+	assert_no_child_left_reading(|task| fs::read_to_string(task.join("children")));
+}
+
+/// [`assert_no_child_left`], with `read` reading one task's `children` file
+/// (a test hooks it). The kernel has no such file when the main thread's
+/// read finds none while the main thread runs ([`no_children_file`]); then
+/// one scan of every process's parent pid decides, as a child of any thread
+/// names the process, not the thread, as its parent.
+#[cfg(target_os = "linux")]
+fn assert_no_child_left_reading(mut read: impl FnMut(&Path) -> std::io::Result<String>) {
+	// SAFETY: getpid has no preconditions.
+	let main = Path::new("/proc/self/task").join(unsafe { libc::getpid() }.to_string());
+	match read(&main) {
+		Err(error) if no_children_file(&main, &error) => {
+			let left = children_by_parent();
+			assert!(left.is_empty(), "children left behind, by their parent pid: {left:?}");
+		},
+		_ => assert_no_task_has_children(read),
+	}
+}
+
+/// Whether `error`, from reading the `children` file of `task` (a
+/// `/proc/self/task/<tid>` directory), says the kernel has no such file: it
+/// was not found while the task is still there.
+#[cfg(target_os = "linux")]
+fn no_children_file(task: &Path, error: &std::io::Error) -> bool {
+	error.kind() == std::io::ErrorKind::NotFound && task.is_dir()
+}
+
+/// The children of this process, by the parent pid in each process's
+/// `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn children_by_parent() -> Vec<i32> {
+	// SAFETY: getpid has no preconditions.
+	let me = unsafe { libc::getpid() };
+	crate::proc_sys::pids()
+		.filter(|&pid| crate::proc_sys::parent_pid(pid) == Some(me))
+		.collect()
 }
 
 /// Fails when any task of this process has a child, as each task's
@@ -642,11 +696,13 @@ fn a_task_that_has_gone_is_read_as_gone_on_either_kernel() {
 		// With nothing left behind, the walk ends: the task that has gone
 		// voids its pass, and the passes after it read every task.
 		let mut first = true;
-		assert_no_task_has_children(|task| {
+		assert_no_task_has_children(|_| {
 			if std::mem::take(&mut first) {
 				return Err(std::io::Error::from_raw_os_error(gone));
 			}
-			fs::read_to_string(task.join("children"))
+			// Nothing listed: the walk's passes are under test here, not this
+			// process's children, which a kernel without the file cannot list.
+			Ok(String::new())
 		});
 		// And a child listed in the same pass is still reported, so reading a
 		// task as gone cannot be a way of passing the check.
@@ -718,11 +774,23 @@ fn a_task_that_has_gone_is_read_as_gone_on_either_kernel() {
 /// [`assert_no_task_has_children`] catches a child whose holder hands it, by
 /// exiting, to a thread the pass already read. The holder's own read in that
 /// pass is empty, so only an earlier pass sees the child: a check of the last
-/// pass alone passes here.
+/// pass alone passes here. Only a kernel that lists each thread's children
+/// shows the handover: elsewhere this checks nothing, and says so.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_child_handed_to_a_task_already_read_is_still_caught() {
 	if !crate::own_process::own_process() {
+		return;
+	}
+	// SAFETY: getpid has no preconditions.
+	let main = Path::new("/proc/self/task").join(unsafe { libc::getpid() }.to_string());
+	if let Err(error) = fs::read_to_string(main.join("children"))
+		&& no_children_file(&main, &error)
+	{
+		eprintln!(
+			"UNKNOWN: this kernel has no /proc/self/task/<tid>/children (CONFIG_PROC_CHILDREN off), \
+			 so a child handed between threads cannot be seen; nothing was checked"
+		);
 		return;
 	}
 	let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
@@ -795,6 +863,37 @@ fn a_child_handed_to_a_task_already_read_is_still_caught() {
 		libc::waitpid(child_pid as libc::pid_t, std::ptr::null_mut(), 0);
 	}
 	assert!(caught.is_err(), "a child handed to a task already read was not caught");
+}
+
+/// [`assert_no_child_left`] where the kernel has no `children` file: every
+/// read of one fails with `ENOENT` while its task runs. A child of this
+/// process is still reported, found by its parent pid, and once it is
+/// reaped the check passes. A check that read the files alone never saw two
+/// passes it could trust there, and failed whatever was left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_left_is_found_by_its_parent_where_no_children_file_exists() {
+	if !crate::own_process::own_process() {
+		return;
+	}
+	let hidden = |_: &Path| -> std::io::Result<String> { Err(std::io::Error::from_raw_os_error(libc::ENOENT)) };
+	let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+	let left = std::panic::catch_unwind(|| assert_no_child_left_reading(hidden));
+	child.kill().unwrap();
+	child.wait().unwrap();
+	let why = left.err().map_or_default(|caught| {
+		caught
+			.downcast_ref::<String>()
+			.cloned()
+			.or_else(|| caught.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+			.unwrap_or_default()
+	});
+	assert!(
+		why.contains("children left behind") && why.contains(&child.id().to_string()),
+		"the child {} was not reported with every children file hidden: {why:?}",
+		child.id()
+	);
+	assert_no_child_left_reading(hidden);
 }
 
 /// Every caller of [`crate::locale::locale_loadable`] models
@@ -2412,7 +2511,7 @@ fn a_clone3_that_answers_enosys_leaves_clone_to_start_the_utility() {
 	};
 	assert!(not_started(&refused, why), "{refused:?}");
 	assert_eq!(open_descriptors(), descriptors);
-	assert_no_task_has_children(|task| fs::read_to_string(task.join("children")));
+	assert_no_child_left();
 }
 
 /// A thread can gain a seccomp filter after its probe found `clone3`, and
@@ -2441,7 +2540,7 @@ fn a_clone3_that_answers_enosys_at_the_call_leaves_clone_to_start_the_utility() 
 		assert!(not_started(&cloned, &format!("os error {}", libc::ENOSYS)), "{cloned:?}");
 	}
 	assert_eq!(open_descriptors(), descriptors);
-	assert_no_task_has_children(|task| fs::read_to_string(task.join("children")));
+	assert_no_child_left();
 }
 
 /// A probe is the asking thread's own: another thread whose `clone3` is
@@ -2473,7 +2572,7 @@ fn another_threads_refused_clone3_does_not_choose_this_threads_call() {
 	} else {
 		assert!(not_started(&answer, &format!("os error {}", libc::ENOSYS)), "{answer:?}");
 	}
-	assert_no_task_has_children(|task| fs::read_to_string(task.join("children")));
+	assert_no_child_left();
 }
 
 /// Failure mode: the locale utility, a process a command starts, keeps the
