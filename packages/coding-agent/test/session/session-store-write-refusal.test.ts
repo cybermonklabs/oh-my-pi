@@ -8,7 +8,10 @@
  * shapes are the ones Bun 1.4.5's client gives against MySQL 8.4.13, MySQL 5.7.44 and MariaDB 11.8.10:
  * a connection refused (no listener, or a new one after a shutdown), not answered, or closed (a killed
  * connection or query, a proxy that ends or resets it, a shutdown, and on MySQL 5.7 and MariaDB an idle
- * timeout); MySQL 8's shutdown and idle-timeout errors; a duplicate key; and MariaDB's killed query.
+ * timeout); MySQL 8's shutdown and idle-timeout errors; a duplicate key; and MariaDB's killed query. The
+ * MySQL server errors of a server that refuses writes for now (too many connections, read-only, a full
+ * disk or table) take that shape with their own numbers, as PostgreSQL's take theirs; a read-only server
+ * (1290) is measured in sql-session-mysql-outage-resend.test.ts.
  */
 import { describe, expect, it } from "bun:test";
 import { SessionPersistenceIndeterminateError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -20,6 +23,10 @@ import {
 	SessionLockError,
 	SessionWriteConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	SessionAppendUnverifiedError,
+	SessionWriteTooLargeError,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 
 function shaped(fields: Record<string, unknown>, message = "store error"): Error {
 	return Object.assign(new Error(message), fields);
@@ -88,6 +95,54 @@ const cases: Array<[string, unknown, Kind]> = [
 			"The client was disconnected by the server because of inactivity. See wait_timeout and interactive_timeout for configuring this behavior.",
 		),
 		"outage",
+	],
+	["too many MySQL connections (1040)", mysqlServerError(1040, "08004", "Too many connections"), "outage"],
+	[
+		"too many MySQL connections of one user (1203)",
+		mysqlServerError(1203, "42000", "User omp already has more than 'max_user_connections' active connections"),
+		"outage",
+	],
+	[
+		"a read-only MySQL server (1290)",
+		mysqlServerError(
+			1290,
+			"HY000",
+			"The MySQL server is running with the --read-only option so it cannot execute this statement",
+		),
+		"outage",
+	],
+	["a MySQL server in read-only mode (1836)", mysqlServerError(1836, "HY000", "Running in read-only mode"), "outage"],
+	[
+		"a read-only MySQL transaction (1792)",
+		mysqlServerError(1792, "25006", "Cannot execute statement in a READ ONLY transaction."),
+		"outage",
+	],
+	[
+		"a full MySQL disk (1021)",
+		mysqlServerError(1021, "HY000", "Disk full (/var/lib/mysql/x); waiting for someone to free some space..."),
+		"outage",
+	],
+	["a full MySQL table (1114)", mysqlServerError(1114, "HY000", "The table 'omp_sessions_parts' is full"), "outage"],
+	[
+		"an append whose read-back of a landed append lost its connection",
+		new SessionAppendUnverifiedError(
+			"/sessions/a.jsonl",
+			shaped({ name: "MySQLError", code: "ERR_MYSQL_CONNECTION_CLOSED" }, "Connection closed"),
+		),
+		"outage",
+	],
+	[
+		"an append whose read-back of a landed append met an error that is no outage",
+		new SessionAppendUnverifiedError(
+			"/sessions/a.jsonl",
+			mysqlServerError(1317, "70100", "Query execution was interrupted"),
+		),
+		"none",
+	],
+	[
+		"a write the server's max_allowed_packet cannot hold",
+		new SessionWriteTooLargeError("/sessions/a.jsonl", 300_000, 262_144),
+		"none",
 	],
 	["a MySQL duplicate key (1062)", mysqlServerError(1062, "23000", "Duplicate entry '1' for key 'PRIMARY'"), "none"],
 	["a query MariaDB killed (1317)", mysqlServerError(1317, "70100", "Query execution was interrupted"), "none"],

@@ -4,7 +4,9 @@
  * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
  * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
  * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path.
+ * flush or close. A path that a landed write showed failing, and whose write fails again (a session the store
+ * queue sends again after another session's write landed, refused again), fails on its own: no other path's
+ * drain hears it. A drain with no path reports the first failure of any path.
  */
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -139,6 +141,32 @@ describe("IndexedSessionStorage.drain", () => {
 		await expect(storage.drain(b)).resolves.toBeUndefined();
 		await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain(a)).resolves.toBeUndefined();
+	});
+
+	it("a path's write that fails again after another path's write landed is its own failure, reported to no other path's drain", async () => {
+		const { backend, storage, a, b } = await storeWithRefusedAppend();
+		await storage.writeTextAtomic(b, "b, later\n");
+		// The refused session is sent again after b's write landed (SessionManager's store queue), and refused again.
+		backend.failing = a;
+		const writer = storage.openWriter(a);
+		writer.appendSync?.("refused again\n");
+		await writer.flush().catch(() => undefined);
+		backend.failing = undefined;
+		expect(backend.refused).toBe(2);
+
+		await expect(storage.drain(b)).resolves.toBeUndefined();
+		await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
+
+		// The control: a failure on a path no landed write showed failing may still be the store refusing every
+		// write, so the drain of every other path hears it.
+		const c = "/sessions/c.jsonl";
+		backend.failing = c;
+		// A queued publish, which a drain tracks; let it fail without any drain, which could take its failure.
+		storage.writeTextSync(c, "c\n");
+		await until(() => backend.refused === 3, "c's refused publish");
+		await nextTurn();
+		backend.failing = undefined;
+		await expect(storage.drain(b)).rejects.toThrow(`the store refused a write to ${c}`);
 	});
 
 	it("kept as before: a drain with no path reports the first failure of any path, once", async () => {

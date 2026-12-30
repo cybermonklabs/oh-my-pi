@@ -975,9 +975,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
 	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
 	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
-	 * and the failure counts only against its own paths (see {@link #drainErrors}).
+	 * and the failure counts only against its own paths (see {@link #drainErrors}). A failure of an op whose
+	 * every path a landed write already showed failing on its own ({@link #ownFailures}) is never this
+	 * failure: a session sent again after another session's write landed, and refused again, fails on its own.
 	 */
 	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
+	/** Paths whose last drain-tracked op failed, with no op on them landed since. */
+	readonly #failingPaths = new Set<string>();
+	/**
+	 * Of {@link #failingPaths}, those that were failing when a write to another path landed: the store took
+	 * that write, so what these paths meet is their own, until an op on them lands.
+	 */
+	readonly #ownFailures = new Set<string>();
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1174,6 +1183,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#pathBusy(path) || this.#inRefreshWindow(path) || this.#backend.claimsPath?.(path)) return;
 		this.#releasedPaths.delete(path);
 		this.#loadedPaths.delete(path);
+		this.#failingPaths.delete(path);
+		this.#ownFailures.delete(path);
 		// A directory, key prefix or whole load still answers for the path: its entry stays with that load.
 		if (!this.#pathLoaded(path)) this.#index.delete(path);
 	}
@@ -1403,7 +1414,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * With `path`: the first failure on `path`, else a failure on another path while no write has landed
 	 * on the store since it (it may be the store refusing every write), once per path. Without `path`: the
 	 * first failure on any path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain.
+	 * `path`'s drain, nor is a failure of that path again once a landed write showed it its own
+	 * ({@link #ownFailures}).
 	 */
 	async drain(path?: string): Promise<void> {
 		// Quiesce EVERY pending backend operation, not just the drain-tracked
@@ -2681,8 +2693,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			)
 			.then(wrote => {
 				// A write landed: the store accepts writes, so an earlier failure
-				// was not the whole store's.
-				if (wrote !== false) this.#unconfirmedFailure = undefined;
+				// was not the whole store's, and a path still failing fails on its own.
+				if (wrote === false) return;
+				this.#unconfirmedFailure = undefined;
+				for (const path of unique) {
+					this.#failingPaths.delete(path);
+					this.#ownFailures.delete(path);
+				}
+				for (const path of this.#failingPaths) this.#ownFailures.add(path);
 			});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
@@ -2690,7 +2708,10 @@ export class IndexedSessionStorage implements SessionStorage {
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
 				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				if (!unique.every(path => this.#ownFailures.has(path))) {
+					this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				}
+				for (const path of unique) this.#failingPaths.add(path);
 			}
 			throw error;
 		});
