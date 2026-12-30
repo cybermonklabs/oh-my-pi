@@ -2677,16 +2677,26 @@ export class InteractiveMode implements InteractiveModeContext {
 		// and orphan background bash/task processes (issue #4080). The registered
 		// callback and `shutdown()` share one promise-memoized teardown, so a
 		// signal arriving mid-Ctrl+C no-ops instead of racing a second dispose.
+		// The status line's dispose aborts its git and `gh` reads at once; the
+		// teardown then awaits their reaping beside the session's own dispose, so
+		// an exit through it (a keypress quit, or postmortem's cleanup) leaves no
+		// such child running. The status line bounds that wait itself.
+		let statusLineDisposed: Promise<void> | undefined;
 		this.#signalTeardown = createSessionTeardown({
 			getDraftText: () => this.#inputController.getDraftText(),
 			beginDispose: () => {
 				this.session.beginDispose();
-				this.statusLine.dispose();
+				statusLineDisposed = this.statusLine.dispose();
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
-				await this.#btwController.dispose();
-				await this.#disposeSession(reason);
+				await Promise.all([
+					statusLineDisposed,
+					(async () => {
+						await this.#btwController.dispose();
+						await this.#disposeSession(reason);
+					})(),
+				]);
 			},
 		});
 		// Forward the postmortem reason (SIGTERM/SIGHUP/uncaughtException/…) so the

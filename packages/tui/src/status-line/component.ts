@@ -200,6 +200,18 @@ const GIT_STATUS_BACKOFF_FACTOR = 5;
 const GIT_STATUS_SLOW_LOG_MS = 1000;
 const JJ_REFRESH_TTL_MS = 5000;
 const JJ_COMMAND_TIMEOUT_MS = 5_000;
+/**
+ * How long `dispose` waits for the child-process reads it aborted. The abort
+ * sends SIGTERM to each git's process group at once (on Windows it ends the
+ * Job); a process that ignores SIGTERM gets SIGKILL from the read's own thread
+ * after its 5 s grace. One second past that grace, every child is gone. A
+ * read can stay pending up to 5 s more while a process outside the tree holds
+ * its pipes; the wait does not cover that, as no git is left running then.
+ * The status read's index refresh (`update-index --refresh`, unix only) is the
+ * exception: it gets the SIGTERM alone, never a SIGKILL that could leave
+ * `index.lock`, and its read settles at once while git ends on its own.
+ */
+const DISPOSE_REAP_BOUND_MS = 6_000;
 const WATCHER_FAILURE_POLL_TTL_MS = 5000;
 /** Brand-color fade duration across working-state edges (rust omp's `BRAND_FADE`). */
 const BRAND_FADE_MS = 450;
@@ -830,6 +842,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#gitStatusLastFetch = 0;
 	#gitStatusGeneration = 0;
 	#gitStatusInFlightCwd: string | undefined = undefined;
+	/** Aborts the in-flight git status; `dispose` fires it so the native read ends its git child. */
+	#gitStatusAbort: AbortController | undefined = undefined;
 	/** Refresh interval in effect, grown when a repository stays slow. */
 	#gitStatusTtlMs = GIT_STATUS_TTL_MS;
 	/** Previous call's duration; 0 before any call for the current repository. */
@@ -858,6 +872,11 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#cachedPrContext: PrCacheContext | undefined = undefined;
 	#cachedPrExpired = false;
 	#prLookupInFlight = false;
+	/** Reads in flight that run a child process; `dispose` awaits them. */
+	readonly #childReads = new Set<Promise<void>>();
+	/** Aborted by `dispose`: the default-branch and pull-request lookups listen to it. */
+	readonly #childReadsAbort = new AbortController();
+	#disposePromise: Promise<void> | undefined;
 	#defaultBranch?: string;
 	#defaultBranchCwd: string | undefined = undefined;
 	#lastTokensPerSecond: number | null = null;
@@ -1390,10 +1409,25 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		unwatch?.();
 	}
 
-	dispose(): void {
+	/**
+	 * Stop the status line. Every read it runs as a child process (git status,
+	 * a reftable repository's HEAD and default-branch reads, the `gh pr view`
+	 * lookup) is aborted here, which ends the child's process tree at once. The
+	 * returned promise settles when those reads have settled, which is after
+	 * their children were reaped, or after {@link DISPOSE_REAP_BOUND_MS}; a host
+	 * that awaits it before it exits leaves no such child running. Repeat calls
+	 * return the same promise.
+	 */
+	dispose(): Promise<void> {
+		if (this.#disposePromise) return this.#disposePromise;
 		this.#disposed = true;
+		this.#childReadsAbort.abort();
 		this.#branchResolveActive?.controller.abort();
 		this.#branchResolveActive = undefined;
+		// The git status runs as a child process: without the abort it runs to its end after this
+		// status line, and after the process that owns it when that process exits first.
+		this.#gitStatusAbort?.abort();
+		this.#gitStatusAbort = undefined;
 		this.#resetJjRequests();
 		this.#onBranchChange = null;
 		this.#stopSpeculationBlink();
@@ -1408,6 +1442,30 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#onResetExpiryNotice = undefined;
 		this.#codexResetSnapshots.clear();
 		this.#retireGitWatcher();
+		this.#disposePromise = this.#awaitChildReads([...this.#childReads]);
+		return this.#disposePromise;
+	}
+
+	async #awaitChildReads(reads: Promise<void>[]): Promise<void> {
+		if (reads.length === 0) return;
+		const bound = Promise.withResolvers<void>();
+		const timer = setTimeout(bound.resolve, DISPOSE_REAP_BOUND_MS);
+		try {
+			await Promise.race([Promise.all(reads), bound.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/** Record `read` (a read that runs a child process) for `dispose` to await, and return it. */
+	#trackChildRead<T>(read: Promise<T>): Promise<T> {
+		const settled = read.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#childReads.add(settled);
+		void settled.then(() => this.#childReads.delete(settled));
+		return read;
 	}
 
 	/**
@@ -1801,6 +1859,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		// #getStatus and the Jujutsu label path above.
 		const repoInfo = vcs.gitInfo(gitCwd);
 		if (repoInfo?.isReftable) {
+			// A disposed status line starts no git child: `dispose` aborted the
+			// reads it awaits, and this request's own controller is a fresh one
+			// that nothing would abort.
+			if (this.#disposed) return this.#cachedBranchCwd === gitCwd ? (this.#cachedBranch ?? null) : null;
 			if (this.#branchResolveActive !== undefined) {
 				return this.#branchResolveActive.cwd === gitCwd && this.#cachedBranchCwd === gitCwd
 					? (this.#cachedBranch ?? null)
@@ -1823,7 +1885,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				let next: string | null = null;
 				let repoId: string | null = null;
 				try {
-					const headState = await gitRepository.head(request.controller.signal);
+					const headState = await this.#trackChildRead(gitRepository.head(request.controller.signal));
 					repoId = repoInfo.headPath;
 					next = headState.kind === "ref" ? (headState.branch ?? headState.refName ?? "HEAD") : "detached";
 				} catch {
@@ -1881,18 +1943,27 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			this.#defaultBranchCwd = effectiveGitCwd;
 		}
 
-		if (this.#defaultBranch === undefined) {
+		// A disposed status line starts no child: `dispose` already aborted the reads it awaits.
+		if (this.#defaultBranch === undefined && !this.#disposed) {
 			this.#defaultBranch = "main";
 			const lookupCwd = effectiveGitCwd;
-			(async () => {
-				const resolved = await vcs.git(lookupCwd)?.defaultBranch();
-				if (this.#disposed || this.#defaultBranchCwd !== lookupCwd) return;
-				if (resolved) {
-					this.#defaultBranch = resolved;
-					this.#invalidateStatusLineRenderCache();
-					this.#onBranchChange?.();
-				}
-			})();
+			// A reftable repository reads the remote HEAD with git: abortable, and awaited by `dispose`.
+			const lookup = this.#trackChildRead(
+				(async () => (await vcs.git(lookupCwd)?.defaultBranch(this.#childReadsAbort.signal)) ?? null)(),
+			);
+			lookup.then(
+				resolved => {
+					if (this.#disposed || this.#defaultBranchCwd !== lookupCwd) return;
+					if (resolved) {
+						this.#defaultBranch = resolved;
+						this.#invalidateStatusLineRenderCache();
+						this.#onBranchChange?.();
+					}
+				},
+				() => {
+					// Keep the "main" guess: an aborted or failed lookup names no other branch.
+				},
+			);
 		}
 		return branch === this.#defaultBranch;
 	}
@@ -1943,7 +2014,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			return this.#cachedJjStatus;
 		}
 
-		if (this.#gitStatusInFlightCwd !== undefined) {
+		// A disposed status line starts no git child: nothing would abort it.
+		if (this.#disposed || this.#gitStatusInFlightCwd !== undefined) {
 			return this.#cachedGitStatusCwd === gitCwd ? this.#cachedGitStatus : null;
 		}
 		if (this.#cachedGitStatusCwd !== gitCwd) {
@@ -1958,16 +2030,19 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 
 		this.#gitStatusInFlightCwd = gitCwd;
 		const generation = this.#gitStatusGeneration;
+		const abort = new AbortController();
+		this.#gitStatusAbort = abort;
 
 		(async () => {
 			let nextStatus: { staged: number; unstaged: number; untracked: number } | null = null;
 			const startedAt = Date.now();
 			let elapsedMs = 0;
 			try {
-				nextStatus = (await repository.statusSummary()) ?? null;
+				nextStatus = (await this.#trackChildRead(repository.statusSummary(abort.signal))) ?? null;
 			} catch {
 				nextStatus = null;
 			} finally {
+				if (this.#gitStatusAbort === abort) this.#gitStatusAbort = undefined;
 				elapsedMs = Date.now() - startedAt;
 				if (this.#gitStatusInFlightCwd === gitCwd) {
 					const prev = this.#cachedGitStatusCwd === gitCwd ? this.#cachedGitStatus : null;
@@ -2059,7 +2134,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 
 		// Detached HEAD and the default branch never carry a PR; no lookup.
 		if (branch === "detached" || this.#isDefaultBranch(branch, gitCwd)) return null;
-		if (this.#prLookupInFlight) return stalePr;
+		if (this.#prLookupInFlight || this.#disposed) return stalePr;
 
 		this.#prLookupInFlight = true;
 		const lookupContext = currentContext;
@@ -2090,7 +2165,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				// hard-terminates on the git command deadline instead of stalling
 				// the status-line indefinitely (#4234). Requires `gh repo set-default`;
 				// non-zero exit still falls through to the null cache below.
-				const result = await this.host.lookupPullRequest(lookupCwd);
+				const result = await this.#trackChildRead(
+					this.host.lookupPullRequest(lookupCwd, this.#childReadsAbort.signal),
+				);
 				if (this.#disposed) return;
 				if (result.exitCode !== 0) {
 					setCachedPr(null);

@@ -8,7 +8,7 @@ use std::{
 
 use napi::{Env, Result, bindgen_prelude::*};
 use napi_derive::napi;
-use pi_vcs::types as core;
+use pi_vcs::{git::GitCancel, types as core};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -493,6 +493,58 @@ fn repo_blocking<T: Send + 'static + ToNapiValue + TypeName>(
 		catch_panic(tag, || f(&repo))
 	})
 }
+/// The token and [`GitCancel`] of a cancellable read: the cancel fires inside
+/// `signal`'s abort, on the JS thread (see
+/// [`task::CancelToken::with_abort_hook`]), so git's process tree is signalled
+/// at the abort itself, and still is when the process exits in the same tick.
+/// No signal, no cancel: the read is then an ordinary one (a status may repair
+/// the stat cache).
+fn read_cancel(signal: Option<Unknown>) -> (task::CancelToken, Option<GitCancel>) {
+	let Some(signal) = signal else {
+		return (task::CancelToken::new(None, None), None);
+	};
+	let cancel = GitCancel::new();
+	let fire = cancel.clone();
+	let ct = task::CancelToken::with_abort_hook(None, Some(signal), move || fire.cancel());
+	(ct, Some(cancel))
+}
+/// [`blocking`] for a read that runs git: `f` gets the [`GitCancel`] that
+/// `signal` fires (see [`read_cancel`]). The Promise settles only once `f`
+/// returned. For a read that does not write, that is after git is reaped, so
+/// a caller that aborts and awaits the Promise leaves no process of git's
+/// tree running. One exception: a cancelled stat-cache refresh (unix) may
+/// hold `index.lock` and is never killed, so `f` returns while that git still
+/// runs its SIGTERM handler; a pi-vcs reaper thread waits for it and kills
+/// what it started once it exits.
+fn blocking_cancellable<T: Send + 'static + ToNapiValue + TypeName>(
+	tag: &'static str,
+	repo: Arc<pi_vcs::git::GitRepo>,
+	signal: Option<Unknown>,
+	f: impl FnOnce(&pi_vcs::git::GitRepo, Option<&GitCancel>) -> pi_vcs::Result<T> + Send + 'static,
+) -> Promise<T> {
+	let (ct, cancel) = read_cancel(signal);
+	task::blocking_mapped(tag, ct, rich_error, canceled_error, move |ct| {
+		if ct.heartbeat().is_err() {
+			return Err(pi_vcs::Error::Canceled);
+		}
+		catch_panic(tag, || f(&repo, cancel.as_ref()))
+	})
+}
+/// [`repo_blocking`] with the cancellation of [`blocking_cancellable`].
+fn repo_blocking_cancellable<T: Send + 'static + ToNapiValue + TypeName>(
+	tag: &'static str,
+	repo: pi_vcs::Repo,
+	signal: Option<Unknown>,
+	f: impl FnOnce(&pi_vcs::Repo, Option<&GitCancel>) -> pi_vcs::Result<T> + Send + 'static,
+) -> Promise<T> {
+	let (ct, cancel) = read_cancel(signal);
+	task::blocking_mapped(tag, ct, rich_error, canceled_error, move |ct| {
+		if ct.heartbeat().is_err() {
+			return Err(pi_vcs::Error::Canceled);
+		}
+		catch_panic(tag, || f(&repo, cancel.as_ref()))
+	})
+}
 
 /// Backend-agnostic repository handle for portable VCS reads.
 #[napi]
@@ -601,8 +653,8 @@ impl VcsRepo {
 	/// Status counts.
 	#[napi]
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
-		repo_blocking("vcs.statusSummary", self.inner.clone(), signal, |repo| {
-			repo.status_summary().map(Into::into)
+		repo_blocking_cancellable("vcs.statusSummary", self.inner.clone(), signal, |repo, cancel| {
+			repo.status_summary_with_cancel(cancel).map(Into::into)
 		})
 	}
 
@@ -614,12 +666,18 @@ impl VcsRepo {
 		signal: Option<Unknown>,
 	) -> Promise<String> {
 		let options = core::StatusOptions::try_from(options);
-		repo_blocking("vcs.statusPorcelain", self.inner.clone(), signal, move |repo| {
-			repo.status_porcelain(&options.map_err(|error| pi_vcs::Error::Backend {
-				context: "vcs status options",
-				message: error.to_string(),
-			})?)
-		})
+		repo_blocking_cancellable(
+			"vcs.statusPorcelain",
+			self.inner.clone(),
+			signal,
+			move |repo, cancel| {
+				let options = options.map_err(|error| pi_vcs::Error::Backend {
+					context: "vcs status options",
+					message: error.to_string(),
+				})?;
+				repo.status_porcelain_with_cancel(&options, cancel)
+			},
+		)
 	}
 
 	/// Render a patch.
@@ -686,9 +744,16 @@ impl VcsRepo {
 	/// Commit details.
 	#[napi]
 	pub fn commit_details(&self, rev: String, signal: Option<Unknown>) -> Promise<VcsCommitDetails> {
-		repo_blocking("vcs.commitDetails", self.inner.clone(), signal, move |repo| {
-			repo.commit_details(&rev).map(Into::into)
-		})
+		repo_blocking_cancellable(
+			"vcs.commitDetails",
+			self.inner.clone(),
+			signal,
+			move |repo, cancel| {
+				repo
+					.commit_details_with_cancel(&rev, cancel)
+					.map(Into::into)
+			},
+		)
 	}
 
 	/// List tracked or untracked paths.
@@ -699,8 +764,8 @@ impl VcsRepo {
 		exclude_standard: bool,
 		signal: Option<Unknown>,
 	) -> Promise<Vec<String>> {
-		repo_blocking("vcs.lsFiles", self.inner.clone(), signal, move |repo| {
-			repo.ls_files(others, exclude_standard)
+		repo_blocking_cancellable("vcs.lsFiles", self.inner.clone(), signal, move |repo, cancel| {
+			repo.ls_files_with_cancel(others, exclude_standard, cancel)
 		})
 	}
 }
@@ -765,25 +830,33 @@ impl VcsGitRepo {
 	/// Resolve HEAD.
 	#[napi]
 	pub fn head(&self, signal: Option<Unknown>) -> Promise<VcsHeadState> {
-		blocking("vcs.head", self.inner.clone(), signal, |r| r.head().map(Into::into))
+		blocking_cancellable("vcs.head", self.inner.clone(), signal, |r, cancel| {
+			r.head_with_cancel(cancel).map(Into::into)
+		})
 	}
 
 	/// Resolve HEAD SHA.
 	#[napi]
 	pub fn head_sha(&self, signal: Option<Unknown>) -> Promise<Option<String>> {
-		blocking("vcs.headSha", self.inner.clone(), signal, |r| r.head_sha())
+		blocking_cancellable("vcs.headSha", self.inner.clone(), signal, |r, cancel| {
+			r.head_sha_with_cancel(cancel)
+		})
 	}
 
 	/// Current branch.
 	#[napi]
 	pub fn current_branch(&self, signal: Option<Unknown>) -> Promise<Option<String>> {
-		blocking("vcs.currentBranch", self.inner.clone(), signal, |r| r.current_branch())
+		blocking_cancellable("vcs.currentBranch", self.inner.clone(), signal, |r, cancel| {
+			r.current_branch_with_cancel(cancel)
+		})
 	}
 
 	/// Default remote branch.
 	#[napi]
 	pub fn default_branch(&self, signal: Option<Unknown>) -> Promise<Option<String>> {
-		blocking("vcs.defaultBranch", self.inner.clone(), signal, |r| r.default_branch())
+		blocking_cancellable("vcs.defaultBranch", self.inner.clone(), signal, |r, cancel| {
+			r.default_branch_with_cancel(cancel)
+		})
 	}
 
 	/// Resolve a revision.
@@ -825,19 +898,20 @@ impl VcsGitRepo {
 		signal: Option<Unknown>,
 	) -> Promise<String> {
 		let options = core::StatusOptions::try_from(options);
-		blocking("vcs.statusPorcelain", self.inner.clone(), signal, move |r| {
-			r.status_porcelain(&options.map_err(|error| pi_vcs::Error::Backend {
+		blocking_cancellable("vcs.statusPorcelain", self.inner.clone(), signal, move |r, cancel| {
+			let options = options.map_err(|error| pi_vcs::Error::Backend {
 				context: "git status options",
 				message: error.to_string(),
-			})?)
+			})?;
+			r.status_porcelain_with_cancel(&options, cancel)
 		})
 	}
 
 	/// Status counts.
 	#[napi]
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
-		blocking("vcs.statusSummary", self.inner.clone(), signal, |r| {
-			r.status_summary().map(Into::into)
+		blocking_cancellable("vcs.statusSummary", self.inner.clone(), signal, |r, cancel| {
+			r.status_summary_with_cancel(cancel).map(Into::into)
 		})
 	}
 
@@ -1004,12 +1078,13 @@ impl VcsGitRepo {
 	/// Commit details.
 	#[napi]
 	pub fn commit_details(&self, rev: String, signal: Option<Unknown>) -> Promise<VcsCommitDetails> {
-		blocking("vcs.commitDetails", self.inner.clone(), signal, move |r| {
-			r.commit_details(&rev).map(Into::into)
+		blocking_cancellable("vcs.commitDetails", self.inner.clone(), signal, move |r, cancel| {
+			r.commit_details_with_cancel(&rev, cancel).map(Into::into)
 		})
 	}
 
-	/// List index or untracked paths.
+	/// List index or untracked paths. An abort of `signal` ends git's process
+	/// tree, or the in-process walk at its next entry.
 	#[napi]
 	pub fn ls_files(
 		&self,
@@ -1017,8 +1092,8 @@ impl VcsGitRepo {
 		exclude_standard: bool,
 		signal: Option<Unknown>,
 	) -> Promise<Vec<String>> {
-		blocking("vcs.lsFiles", self.inner.clone(), signal, move |r| {
-			r.ls_files(others, exclude_standard)
+		blocking_cancellable("vcs.lsFiles", self.inner.clone(), signal, move |r, cancel| {
+			r.ls_files_with_cancel(others, exclude_standard, cancel)
 		})
 	}
 
