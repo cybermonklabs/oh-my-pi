@@ -1612,6 +1612,27 @@ describe("retry.fallbackReturn: where a held session compacts", () => {
 		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
 	});
 
+	it.each([
+		{ label: "small instructions: returns", focus: "small focus", want: OPUS_ROUTE },
+		{
+			label: "instructions over the limit: stays",
+			focus: `BIG ${"lorem ipsum dolor sit ".repeat(6_000)}`,
+			want: GPT_ROUTE,
+		},
+	])(
+		"retry.fallbackReturnMaxTokens counts the handoff's own instructions of a held session resumed over the same transcript, $label",
+		async ({ focus, want }) => {
+			const limit = { "retry.fallbackReturnMaxTokens": 20_000 };
+			const first = detour(RATE_LIMITED, { settings: limit });
+			await fallBack(first.live);
+			const second = resume(first, limit);
+			await settle(second.live.compact(focus, { mode: "handoff" }));
+			const side = second.requests.filter(request => request.by === "side");
+			expect(JSON.stringify(side[0]?.context.messages)).toContain(focus.slice(0, 11));
+			expect(routesOf(side)).toEqual([want]);
+		},
+	);
+
 	it("compaction: a held session resumed over the same transcript does not compact natively on Opus", async () => {
 		const first = detour(RATE_LIMITED);
 		await fallBack(first.live);
