@@ -61,6 +61,7 @@
 - `/new` and a session switch that are refused or undone leave the queued messages in the queue, instead of sending them at once. A queue that holds a message of an agent runs on.
 - After you approve a plan, the next request carries it also when a queued message starts that request, and when the prompt that was to start the work was refused. A plan you approve while a prompt is prepared or waits goes out with that prompt, instead of the plan approved before.
 - A subagent whose assignment was handed back by a refused `/new` or a reload keeps messages of other agents until the assignment comes again, instead of answering them first.
+- A prompt that was refused or stopped before its request no longer leaves the system prompt an extension made for it to the next turn that a message of an agent starts.
 - Whoever sends input that is refused because the session is being replaced or reloaded learns it: ACP `session/prompt` and RPC `steer` and `follow_up` fail, `pi.sendUserInput` rejects, a live voice call says that the request was not carried out, and a plan approval, `/guided-goal`, `/ratchet` and a message to a subagent show it. Before, an ACP request waited forever and the others looked sent.
 - `RpcClient.steer()` and `RpcClient.followUp()` reject when the agent answers with an error, instead of resolving.
 - After `/clear` or `/new`, the screen shows what the conversation that follows already holds, such as the result of a `!` command, and keeps the output of a command that still runs in it.

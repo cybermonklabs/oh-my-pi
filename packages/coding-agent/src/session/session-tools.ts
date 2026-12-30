@@ -1007,6 +1007,32 @@ export class SessionTools {
 	}
 
 	/**
+	 * Runs `commit`, which puts the system prompt of a turn on the agent, and hands `onCommitted` the call that takes it
+	 * off again if the turn never starts. An agent's turn gets no prompt of its own and would go out with it. The call
+	 * puts back the prompt it replaced, or the base if that was rebuilt since, and leaves a later turn's prompt alone.
+	 */
+	commitTurnSystemPrompt<T>(commit: () => T | undefined, onCommitted: (undo: () => void) => void): T | undefined {
+		const { agent } = this.#host;
+		const replaced = agent.state.systemPrompt;
+		const base = this.#baseSystemPrompt;
+		const lastOverride = this.#lastTurnSystemPromptOverride;
+		const result = commit();
+		if (result === undefined) return undefined;
+		const committed = agent.state.systemPrompt;
+		onCommitted(() => {
+			if (this.#turnSystemPromptOverride === committed) this.#turnSystemPromptOverride = undefined;
+			if (agent.state.systemPrompt !== committed) return;
+			if (this.#baseSystemPrompt !== base) {
+				agent.setSystemPrompt(this.#baseSystemPrompt);
+				return;
+			}
+			this.#lastTurnSystemPromptOverride = lastOverride;
+			agent.setSystemPrompt(replaced);
+		});
+		return result;
+	}
+
+	/**
 	 * The base prompt a system prompt the agent sent was built from: the hook's input when it is a
 	 * per-turn override, else the prompt itself, since every other prompt applied to the agent is a base.
 	 */

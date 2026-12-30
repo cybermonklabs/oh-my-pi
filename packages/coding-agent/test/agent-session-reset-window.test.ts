@@ -1830,6 +1830,72 @@ describe("AgentSession run starts inside a session reset", () => {
 		},
 	);
 
+	it.each([
+		"was refused by /new and ended before it failed",
+		"was refused by /new and ended after it failed",
+		"was stopped",
+	] as const)(
+		"starts an agent's turn with the system prompt last sent, not with that of a prompt that %s",
+		async ending => {
+			const answered = Promise.withResolvers<void>();
+			const { session, mock } = await createSession({
+				responses: [
+					{ content: ["first answer"] },
+					() => {
+						answered.resolve();
+						return { content: ["agent's answer"] };
+					},
+				],
+				on: pi => {
+					pi.on("before_agent_start", event => ({ systemPrompt: [`system prompt of the ${event.prompt}`] }));
+				},
+			});
+			await session.prompt("first task");
+			const setup = hold();
+			const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+				async function (
+					this: SessionMaintenance,
+					...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+				) {
+					await setup.pass();
+					return maintenance.apply(this, args);
+				},
+			);
+			const unsent = session.prompt("unsent task");
+			await setup.reached;
+			const askForTurn = () =>
+				session.sendCustomMessage(
+					{ customType: "reset-window-agent", content: "agent's message", display: false, attribution: "agent" },
+					{ triggerTurn: true },
+				);
+			if (ending === "was stopped") {
+				const stopping = session.abort();
+				setup.open();
+				await Promise.all([unsent, stopping]);
+				await askForTurn();
+			} else {
+				const { starting, held } = newSessionHeldBeforeReset(session, true);
+				await held.reached;
+				await askForTurn();
+				if (ending === "was refused by /new and ended before it failed") {
+					setup.open();
+					await unsent;
+				}
+				held.open();
+				await expect(starting).rejects.toThrow("recorder drain failed");
+				await answered.promise;
+				setup.open();
+				await unsent;
+			}
+			await session.waitForIdle();
+			expect(mock.calls.map(call => call.context.systemPrompt)).toEqual([
+				["system prompt of the first task"],
+				["system prompt of the first task"],
+			]);
+		},
+	);
+
 	it("keeps an idle message sent after /clear's reset point in the live context and the session file alike", async () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");

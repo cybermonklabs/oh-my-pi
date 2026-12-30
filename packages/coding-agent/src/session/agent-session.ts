@@ -14407,9 +14407,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/**
-	 * Brings the approved plan that no request carried yet with a delivered queued batch (`batch`), and tells a held prompt change
-	 * after it, whoever queued the batch: a person's batch prepared the notice with its turn's preparation (`pending`);
-	 * a batch an agent or an extension queued prepares it here.
+	 * Brings the approved plan that no request carried yet with a delivered queued batch (`batch`), and tells a held
+	 * prompt change after it, whoever queued the batch: a person's batch prepared the notice with its turn's
+	 * preparation (`pending`); a batch an agent or an extension queued prepares it here.
 	 */
 	async #withDeliveryNotices(
 		batch: readonly AgentMessage[],
@@ -14692,7 +14692,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The place where a prompt that never claimed its run gives back what its preparation took: the tool notices, the
-	 * auto-prewalk arm, the assignment wait. A step of {@link #promptWithMessage} that takes something
+	 * auto-prewalk arm, the assignment wait, the system prompt. A step of {@link #promptWithMessage} that takes something
 	 * for the request pushes its return to `taken`; it learns whether an open window refused the prompt in a session
 	 * that goes on. A window refuses every prompt in preparation when it opens, and takes everything back at its close,
 	 * the newest prompt's first, also from a prompt that has not ended by then. Next-turn messages return through
@@ -14708,7 +14708,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Prepares a run, then asks for its usage admission: a `before_agent_start` handler may switch the model, and the
-	 * check judges the one the run will go to. Undefined when the run was cancelled or not admitted.
+	 * check judges the one the run will go to. Undefined when the run was cancelled or not admitted. `onSystemPrompt`
+	 * gets the call that takes the run's system prompt off the agent again, for a run that then does not start.
 	 */
 	async #prepareAdmittedStart(
 		message: AgentMessage,
@@ -14716,15 +14717,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images: ImageContent[] | undefined,
 		generation: number,
 		signal: AbortSignal,
+		onSystemPrompt: (undo: () => void) => void,
 	): Promise<PreparedRunStart | undefined> {
 		const prepare = () => this.#prepareAgentStart(message, prompt, images, generation, signal, "direct");
 		let preparation = await prepare();
 		if (!(await this.#admitRun(signal))) return undefined;
-		let messages = preparation.commit();
+		const commit = () => this.#tools.commitTurnSystemPrompt(() => preparation.commit(), onSystemPrompt);
+		let messages = commit();
 		if (!messages && !signal.aborted && this.#promptGeneration === generation) {
 			// The tools or the base prompt changed while the check waited, for its confirmation for one.
 			preparation = await prepare();
-			messages = preparation.commit();
+			messages = commit();
 		}
 		if (!messages) return undefined;
 		await this.#serveUsageFallback();
@@ -14963,7 +14966,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const prepared = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAdmittedStart(message, expandedText, options?.images, generation, setupAbort.signal),
+				this.#prepareAdmittedStart(message, expandedText, options?.images, generation, setupAbort.signal, undo =>
+					taken.push(undo),
+				),
 			);
 			if (!prepared) return false;
 			messages.push(...prepared.messages);
@@ -16441,6 +16446,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const inFlightEpoch = this.#beginInFlight();
 		const setupAbort = this.#beginTurnSetup();
 		let claimed = false;
+		let returnSystemPrompt: (() => void) | undefined;
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		let prepared: AgentMessage[] | undefined;
@@ -16452,7 +16458,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
+			prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration, undo => {
+				returnSystemPrompt = undo;
+			});
 			// An open reset window holds the message ({@link #holdSendForReset}).
 			if (this.#resetWindowDepth > 0) return false;
 			if (!prepared || setupAbort.signal.aborted) {
@@ -16486,6 +16494,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!claimed && turnError === undefined) {
 				this.#holdSendForReset(message, options, sessionGeneration, outcome);
 			}
+			if (!claimed) returnSystemPrompt?.();
 			// A notice the preparation took for a turn that did not start goes to the next turn start or step.
 			if (prepared && (!claimed || turnError !== undefined)) this.#tools.returnPromptChangeNotice(prepared);
 			// The per-turn before_agent_start override lives only for this turn.
@@ -16527,6 +16536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		signal: AbortSignal,
 		sessionGeneration: number,
+		onSystemPrompt: (undo: () => void) => void,
 	): Promise<AgentMessage[] | undefined> {
 		if (!isUserAuthoredQueuedMessage(message)) {
 			return (await this.#admitRun(signal)) ? this.#leadWithPromptChangeNotice([message]) : undefined;
@@ -16543,6 +16553,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				images.length > 0 ? images : undefined,
 				this.#promptGeneration,
 				signal,
+				onSystemPrompt,
 			);
 		} catch (error) {
 			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
